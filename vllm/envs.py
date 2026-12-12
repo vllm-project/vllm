@@ -199,6 +199,7 @@ if TYPE_CHECKING:
     VLLM_USE_STANDALONE_COMPILE: bool = True
     VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME: bool = False
     VLLM_USE_BREAKABLE_CUDAGRAPH: bool = False
+    VLLM_CUDAGRAPH_REWRITE_SMALL_MEMSETS: bool = True
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
     VLLM_RANDOMIZE_DP_DUMMY_INPUTS: bool = False
@@ -805,6 +806,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Experimental: breakable cudagraph does not rely on torch.compile
     "VLLM_USE_BREAKABLE_CUDAGRAPH": lambda: (
         os.environ.get("VLLM_USE_BREAKABLE_CUDAGRAPH", "0") == "1"
+    ),
+    # Rewrite memset nodes of at most 8 KiB in captured CUDA graphs into fill
+    # kernels with torch.cuda.graphs.rewrite_small_memsets(). Since PyTorch
+    # 2.15, zero_() on a small tensor records a memset node, which replays
+    # slower than a kernel node. Takes effect only with PyTorch >= 2.17,
+    # cuda-bindings >= 13.2 and a CUDA 13.2+ driver; set to 0 to disable.
+    "VLLM_CUDAGRAPH_REWRITE_SMALL_MEMSETS": lambda: (
+        os.environ.get("VLLM_CUDAGRAPH_REWRITE_SMALL_MEMSETS", "1") == "1"
     ),
     # Debug pattern matching inside custom passes.
     # Should be set to the fx.Node name (e.g. 'getitem_34' or 'scaled_mm_3').

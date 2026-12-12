@@ -82,6 +82,7 @@ steps:
     - pytest -v -s tests/v1/cudagraph/test_breakable_cudagraph.py
     - pytest -v -s tests/v1/cudagraph/test_encoder_cudagraph.py
     - pytest -v -s tests/v1/cudagraph/test_encoder_only_full_cudagraph.py
+    - pytest -v -s tests/v1/cudagraph/test_cudagraph_memset_rewrite.py
   mirror:
     amd:
       automatic_shard: true
