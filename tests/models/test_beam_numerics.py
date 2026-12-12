@@ -104,6 +104,48 @@ def test_dense_activation_rounds_after_product(default_vllm_config, dtype, rows,
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("shape", [(33, 513), (17, 6, 128)])
 @torch.inference_mode()
+def test_dense_activation_handles_strided_input(dtype, shape):
+    """Non-contiguous slices and transposed views must match contiguous inputs."""
+    from vllm.models.beam import beam_silu_mul
+
+    width = shape[-1]
+    generator = torch.Generator(device="cuda").manual_seed(42)
+
+    # Row-gap slice with non-zero canary values outside the active slice.
+    storage = torch.full(
+        (*shape[:-1], 2 * width + 64),
+        1024.0,
+        device="cuda",
+        dtype=dtype,
+    )
+    active = (
+        torch.randn(
+            (*shape[:-1], 2 * width),
+            device="cuda",
+            dtype=dtype,
+            generator=generator,
+        )
+        * 4
+    )
+    storage[..., 1 : 2 * width + 1] = active
+    strided_slice = storage[..., 1 : 2 * width + 1]
+    assert not strided_slice.is_contiguous()
+
+    expected = beam_silu_mul(active)
+    actual_slice = beam_silu_mul(strided_slice)
+    torch.testing.assert_close(actual_slice, expected, rtol=0, atol=0)
+
+    # Transposed view with non-contiguous outer dimensions.
+    transposed = active.transpose(0, 1).contiguous().transpose(0, 1)
+    assert not transposed.is_contiguous()
+    actual_transposed = beam_silu_mul(transposed)
+    torch.testing.assert_close(actual_transposed, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(33, 513), (17, 6, 128)])
+@torch.inference_mode()
 def test_fused_norm_preserves_fp32_affine_for_strided_rows(dtype, shape):
     """QKV slices and near-epsilon values retain the reference's FP32 affine."""
     from vllm.models.beam import beam_rms_norm
