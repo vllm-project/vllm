@@ -2,13 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek-V4.1 decode attention on Hopper datacenter GPUs (H100, H200, SM90).
 
-The stock SM90 path decodes with FlashMLA's FP8 sparse kernel, which takes 64
-or 128 query heads. Under tensor parallelism a rank holds 8 to 32 heads, so
-the queries are zero-padded to 64 and most of the kernel's work goes to
-padding; the call also plans its KV splits with a metadata kernel and merges
-them with a combine kernel. Here decode tokens run the CuTe DSL sparse MLA of
-the SM80 package (`ampere/sparse_mla.py`) instead, which takes the rank's
-heads as they are and reads the 584-byte V4 records FlashMLA reads. On decode
+Decode tokens use the SM80 package's CuTe DSL sparse MLA (`ampere/sparse_mla.py`)
+with the rank's local heads and the same 584-byte V4 records as FlashMLA. On decode
 steps the indexer's two-level selection bounds its candidate work by each
 row's length: the candidate source ranks only the blocks below the row's
 length (the specialized decode's cooperative selection) instead of the whole
