@@ -782,6 +782,34 @@ def moe_q4_wmma_gemm_rdna3(
     )
 
 
+def moe_fp8_block_decode_rdna4(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    workspace: torch.Tensor,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+) -> None:
+    torch.ops._rocm_C.moe_fp8_block_decode_rdna4(
+        out,
+        x,
+        x_scale,
+        topk_ids,
+        topk_weights,
+        expert_map,
+        workspace,
+        w13,
+        w13_scale,
+        w2,
+        w2_scale,
+    )
+
+
 # cutlass
 def cutlass_scaled_mm_supports_fp4(cuda_device_capability: int) -> bool:
     return torch.ops._C.cutlass_scaled_mm_supports_fp4(cuda_device_capability)
