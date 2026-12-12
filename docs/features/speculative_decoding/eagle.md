@@ -101,6 +101,10 @@ vllm serve openai/gpt-oss-20b \
     }'
 ```
 
+## Draft Vocabulary Coverage
+
+EAGLE-3 heads usually draft over a pruned vocabulary (`d2t`), often the most frequent tokens of their training data. If the text you serve needs tokens outside it, every accepted run ends at the first such token, whatever `num_speculative_tokens` is. For many non-Latin scripts the missing tokens are the ones that start a character, so a head trained mostly on another language can be slower than no speculation. Before deploying a head for a language, check it with [`vllm bench draft-coverage`](../../cli/README.md#draft-coverage) on a sample of that language's text.
+
 ## Pre-Trained Eagle Draft Models
 
 A variety of EAGLE draft models are available on the Hugging Face hub:
