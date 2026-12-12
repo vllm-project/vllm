@@ -797,7 +797,10 @@ def test_mono_decode_matches_the_model(
     copies = arch == "gfx942"
     from vllm.models.deepseek_v41.amd.largestep.moe import MIN_ROWS
 
-    large = arch == "gfx942" and rows >= MIN_ROWS
+    # Packed gfx942 BF16xMXFP4 a16w4 handles TP4 M >= MIN_ROWS directly (so
+    # LargeStepHook yields to it at TP4 and stays active at TP8 where N1 % 128 != 0).
+    large = arch == "gfx942" and rows >= MIN_ROWS and tp != 4
+    packed_large = arch == "gfx942" and rows >= MIN_ROWS and tp == 4
     for rank in probe_on:
         assert rank["layers"] == {
             i: ["whole" if i in WHOLE else "ffn", True, copies] for i in WHOLE + FFN
@@ -808,6 +811,8 @@ def test_mono_decode_matches_the_model(
             # requests arrive late, so this bounds the count from both sides.
             n_min, n_max = STEPS * decodes, 2 * STEPS * decodes
             assert all(n_min <= n <= n_max for n in rank["large_steps"].values()), rank
+        elif packed_large:
+            assert all(v is None for v in rank["large_steps"].values()), rank
         else:
             assert rank["epoch"] >= launches * STEPS * decodes, rank
             assert rank["epoch"] % launches == 0, rank
@@ -989,8 +994,13 @@ def test_largestep_in_padded_cuda_graphs(
     )
     for rank in probe:
         captured = [n for n in rank["large_captured"].values() if n is not None]
-        assert len(captured) == len(WHOLE + FFN), rank
-        assert all(n >= 1 for n in captured), rank
+        if tp == 4:
+            # TP4 packs a16w4 weights to 5D, so LargeStepHook yields and the
+            # padded CUDA graph captures packed BF16xMXFP4 a16w4 directly.
+            assert not captured, rank
+        else:
+            assert len(captured) == len(WHOLE + FFN), rank
+            assert all(n >= 1 for n in captured), rank
     # Eager and graph runs differ in more than the padding (other attention and
     # GEMM launches, other batch shapes), so their log-probabilities differ a
     # little. The random-weight model's next-token distribution is nearly flat

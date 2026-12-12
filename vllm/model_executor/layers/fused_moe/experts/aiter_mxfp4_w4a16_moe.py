@@ -241,6 +241,7 @@ def aiter_triton_kernel_w4a16_moe_forward(
     hash_indices_table: torch.Tensor | None = None,
     activation_config: ApplyMoEActivationConfig | None = None,
     routing_replay_out: torch.Tensor | None = None,
+    packed_w1_dense_scales: torch.Tensor | None = None,
 ):
     assert quant_config is not None and rocm_aiter_ops.is_enabled()
     from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
@@ -400,6 +401,50 @@ def aiter_triton_kernel_w4a16_moe_forward(
         swiglu_limit = activation_config.clamp_limit
         swiglu_add_residual = activation_config.beta == 1.0
 
+    if w1_data.dim() == 5:
+        from .aiter_mxfp4_w4a16_packed import (
+            packed_moe_gemm_a16w4,
+        )
+
+        if routing_data.block_m != 16:
+            if packed_w1_dense_scales is None:
+                raise RuntimeError(
+                    "Packed MXFP4 W4A16 prefill requires dense w1 scales "
+                    "prepared at weight load time."
+                )
+            w1_wscale = packed_w1_dense_scales
+
+        intermediate = packed_moe_gemm_a16w4(
+            hidden_states,
+            w1_data,
+            w1_wscale,
+            quant_config.w1_bias,
+            routing_data,
+            gather_indx=gather_idx,
+            gammas=gammas if apply_router_weight_on_input else None,
+            apply_swiglu=True,
+            alpha=swiglu_alpha,
+            limit=swiglu_limit,
+            swiglu_add_residual=swiglu_add_residual,
+            unpadded_N=unpadded_N_w1,
+            unpadded_K=unpadded_K_w1,
+            gate_valid=gate_valid,
+        )
+
+        out = packed_moe_gemm_a16w4(
+            intermediate,
+            w2_data,
+            w2_wscale,
+            quant_config.w2_bias,
+            routing_data,
+            scatter_indx=scatter_idx,
+            gammas=None if apply_router_weight_on_input else gammas,
+            unpadded_N=unpadded_N_w2,
+            unpadded_K=unpadded_K_w2,
+            gate_valid=gate_valid,
+        )
+        return out
+
     swz = get_aiter_mx_scale_swizzle()
 
     # AITER's gfx950 Gluon a16w4 kernel (default backend="None"/auto-detect
@@ -492,6 +537,17 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             RoutingMethodType.DeepseekV4,
             RoutingMethodType.DeepSeekV3,
             RoutingMethodType.MiniMax2,
+        )
+        self._packed_dense_w1_scales: torch.Tensor | None = None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        from .aiter_mxfp4_w4a16_packed import (
+            prepare_packed_mxfp4_layer,
+        )
+
+        self._packed_dense_w1_scales = prepare_packed_mxfp4_layer(
+            layer, self.moe_config, self.quant_config
         )
 
     @staticmethod
@@ -635,6 +691,24 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             score_mode = "sigmoid"
         else:
             score_mode = None
+        if self._packed_dense_w1_scales is not None:
+            assert self.moe_config.intermediate_size_per_partition_unpadded is not None
+            assert self.moe_config.hidden_dim_unpadded is not None
+            # Pass real unpadded sizes so decode skips zero-padded intermediate
+            # columns, matching the paired decode scales and W4A4/W4A8 backends.
+            unpadded_n_w1: int | None = (
+                self.moe_config.intermediate_size_per_partition_unpadded * 2
+            )
+            unpadded_k_w1: int | None = self.moe_config.hidden_dim_unpadded
+            unpadded_n_w2: int | None = self.moe_config.hidden_dim_unpadded
+            unpadded_k_w2: int | None = (
+                self.moe_config.intermediate_size_per_partition_unpadded
+            )
+        else:
+            unpadded_n_w1 = None
+            unpadded_k_w1 = None
+            unpadded_n_w2 = None
+            unpadded_k_w2 = None
         return aiter_triton_kernel_w4a16_moe_forward(
             hidden_states=hidden_states,
             w1=w1,
@@ -647,10 +721,10 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             expert_map=expert_map,
             quant_config=self.quant_config,
             apply_router_weight_on_input=apply_router_weight_on_input,
-            unpadded_N_w1=None,
-            unpadded_K_w1=None,
-            unpadded_N_w2=None,
-            unpadded_K_w2=None,
+            unpadded_N_w1=unpadded_n_w1,
+            unpadded_K_w1=unpadded_k_w1,
+            unpadded_N_w2=unpadded_n_w2,
+            unpadded_K_w2=unpadded_k_w2,
             num_expert_group=num_expert_group,
             topk_group=topk_group,
             e_score_correction_bias=e_score_correction_bias,
@@ -660,4 +734,5 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             hash_indices_table=hash_indices_table,
             activation_config=self.activation_config,
             routing_replay_out=routing_replay_out,
+            packed_w1_dense_scales=self._packed_dense_w1_scales,
         )
