@@ -25,6 +25,9 @@ class Dory2Config(PreTrainedConfig):
     n_output_layers: int = 14
     n_recurrent_loops: int = 4
     recurrent_kv_cache_mode: str = "per_loop"
+    # Serve one loop count (n_recurrent_loops) with each loop's conditioning folded
+    # into per-loop copies of the conditioned layers' first and last matrices.
+    fold_loop_conditioning: bool = False
     per_tensor_quantization: dict[str, Any] | None = None
     num_attention_heads: int = 24
     num_key_value_heads: int = 8
@@ -124,11 +127,24 @@ class Dory2Config(PreTrainedConfig):
                 "per_tensor_quantization requires version 1 and an allocation filename"
             )
 
+    def validate_fold_loop_conditioning(self):
+        if self.fold_loop_conditioning and self.per_tensor_quantization is not None:
+            raise ValueError(
+                "fold_loop_conditioning needs BF16 matrices and cannot be combined "
+                "with per_tensor_quantization"
+            )
+
     def get_num_loops(self, extra_args: dict[str, Any] | None) -> int:
         num_loops = (extra_args or {}).get("num_loops", self.n_recurrent_loops)
         if type(num_loops) is not int or not 1 <= num_loops <= self.n_recurrent_loops:
             raise VLLMValidationError(
                 f"num_loops must be an integer in [1, {self.n_recurrent_loops}]",
+                parameter="num_loops",
+            )
+        if self.fold_loop_conditioning and num_loops != self.n_recurrent_loops:
+            raise VLLMValidationError(
+                f"num_loops must be {self.n_recurrent_loops} "
+                "(fold_loop_conditioning serves one loop count)",
                 parameter="num_loops",
             )
         return num_loops

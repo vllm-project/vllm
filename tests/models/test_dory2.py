@@ -4,12 +4,16 @@
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.dory2 import (
+    Dory2DecoderLayer,
+    Dory2FoldedMatrices,
     Dory2LoopConditioning,
     Dory2LoopSeam,
+    fold_loop_conditioning,
 )
 from vllm.transformers_utils.configs.dory2 import (
     Dory2Config,
@@ -48,6 +52,83 @@ def test_loop_table_reload_preserves_captured_storage(seam):
     torch.testing.assert_close(captured_table, module.table)
     torch.testing.assert_close(captured_table[:, 8:16], before[:, 8:16] + 1)
     assert "table" not in module.state_dict()
+
+
+@pytest.mark.parametrize("rank", [0, 4])
+@torch.no_grad()
+def test_fold_loop_conditioning_matches_conditioned_sublayer(dist_init, rank):
+    """Folded matrices reproduce scale, shift, adapter and gate around a core."""
+    hidden, inner, rows = 8, 12, 5
+    config = Dory2Config(
+        hidden_size=hidden,
+        loop_conditioning_hidden_size=4,
+        loop_adapter_rank=rank,
+        n_recurrent_loops=2,
+    )
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
+        cond = Dory2LoopConditioning(config, "test").double()
+    torch.manual_seed(0)
+    for param in cond.parameters():
+        param.copy_(torch.randn_like(param))
+    cond.update([torch.randn(4, dtype=torch.float64) for _ in range(rows)])
+    w_in = torch.randn(inner, hidden, dtype=torch.float64)
+    w_out = torch.randn(hidden, inner, dtype=torch.float64)
+    x = torch.randn(3, hidden, dtype=torch.float64)
+
+    def core(h):
+        return torch.relu(h).square()
+
+    for row in range(rows):
+        conditioned, gate = cond(x, torch.full((3,), row))
+        expected = gate * F.linear(core(F.linear(conditioned, w_in)), w_out)
+        scale, shift, row_gate, adapter_gate = cond.table[row].split(
+            [hidden] * 3 + [rank]
+        )
+        folded_in, bias, folded_out = fold_loop_conditioning(
+            w_in,
+            w_out,
+            scale,
+            shift,
+            row_gate,
+            adapter_gate if rank else None,
+            cond.up_proj.weight if rank else None,
+            cond.down_proj.weight if rank else None,
+        )
+        actual = F.linear(core(F.linear(x, folded_in, bias)), folded_out)
+        torch.testing.assert_close(actual, expected)
+
+
+@torch.no_grad()
+def test_folded_mlp_layer_matches_conditioned_layer(dist_init):
+    """A layer on its folded matrices computes what the conditioned layer computes."""
+    config = Dory2Config(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        layer_types=["mlp"],
+        n_input_layers=0,
+        n_recurrent_layers=1,
+        n_output_layers=0,
+        n_recurrent_loops=2,
+        loop_conditioning_hidden_size=4,
+        loop_adapter_rank=4,
+    )
+    vllm_config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    with set_current_vllm_config(vllm_config):
+        layer = Dory2DecoderLayer(config, vllm_config, "model.layers.0", 0)
+    layer.norm = torch.nn.Identity()  # same in both paths; keeps the test on CPU
+    torch.manual_seed(0)
+    for param in layer.parameters():
+        param.copy_(torch.randn_like(param) * 0.5)
+    layer.loop_conditioning.update([torch.randn(4) for _ in range(5)])
+    x = torch.randn(3, config.hidden_size)
+    for row in range(5):
+        folded = Dory2FoldedMatrices(layer, row)
+        folded.update(layer)
+        expected = layer(x, cond_idx=torch.full((3,), row))
+        torch.testing.assert_close(
+            layer(x, folded=folded), expected, rtol=1e-4, atol=1e-4
+        )
 
 
 def _cache_layout(model):
@@ -112,6 +193,138 @@ def test_loop_cache_modes(vllm_runner, tmp_path, cache_mode, gdp_dims):
             )
         attention_caches = 2 if cache_mode == "per_loop" else 1
         assert runner.apply_model(_cache_layout) == [(attention_caches, 2)]
+
+
+def _set_test_weights(model):
+    """Give a dummy-loaded model non-trivial weights, the same for every engine."""
+    generator = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if param.ndim >= 2:
+                value = torch.randn(param.shape, generator=generator)
+                param.copy_(value * 0.5 / param.shape[-1] ** 0.5)
+            elif "norm" in name:
+                param.fill_(1.0)
+        model.process_weights_after_loading()
+
+
+def _folded_matrix_error(model):
+    """Largest relative error of a folded projection against the conditioned one
+    (0.0 when the loop conditioning is not folded)."""
+    worst = 0.0
+    stages = model.model.stages
+    with torch.no_grad():
+        for stage in (*stages.loops, stages.output_block):
+            for layer, folded in zip(stage.layers, stage.folded or ()):
+                w_in, w_out = layer.fold_weights()
+                x = torch.randn(4, w_in.shape[1], device=w_in.device, dtype=w_in.dtype)
+                y = torch.randn(4, w_out.shape[1], device=w_in.device, dtype=w_in.dtype)
+                rows = torch.full((4,), folded.row, device=w_in.device)
+                conditioned, gate = layer.loop_conditioning(x, rows)
+                folded_in = F.linear(x, folded.w_in, folded.b_in)
+                pairs = [
+                    (F.linear(conditioned, w_in), folded_in),
+                    (gate * F.linear(y, w_out), F.linear(y, folded.w_out)),
+                ]
+                for expected, actual in pairs:
+                    error = (actual.float() - expected.float()).norm()
+                    worst = max(worst, (error / expected.float().norm()).item())
+    return worst
+
+
+@pytest.mark.usefixtures("enable_pickle")
+@pytest.mark.parametrize("enforce_eager", [True, False])
+@pytest.mark.parametrize("cache_mode", ["per_loop", "last_loop"])
+def test_folded_loop_conditioning_matches_conditioned_model(
+    vllm_runner, tmp_path, cache_mode, enforce_eager
+):
+    """Folding the loop conditioning into the matrices must not change outputs."""
+    from tests.models.utils import check_logprobs_close
+    from vllm import SamplingParams
+
+    Dory2Config(
+        architectures=["Dory2ForCausalLM"],
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=8,
+        layer_types=[
+            "linear_attention",
+            "mlp",
+            "linear_attention",
+            "full_attention",
+            "mlp",
+            "mlp",
+            "full_attention",
+            "linear_attention",
+        ],
+        n_input_layers=2,
+        n_recurrent_layers=3,
+        n_output_layers=3,
+        n_recurrent_loops=3,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=64,
+        linear_value_head_dim=32,
+        loop_conditioning_hidden_size=8,
+        loop_adapter_rank=8,
+    ).save_pretrained(tmp_path)
+    prompts = [{"prompt_token_ids": [1, 2, 3]}, {"prompt_token_ids": [4, 5]}]
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=5)
+    results = []
+    for fold in (False, True):
+        with vllm_runner(
+            str(tmp_path),
+            load_format="dummy",
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            enforce_eager=enforce_eager,
+            max_model_len=64,
+            max_num_seqs=2,
+            enable_prefix_caching=False,
+            hf_overrides={
+                "recurrent_kv_cache_mode": cache_mode,
+                "fold_loop_conditioning": fold,
+            },
+        ) as runner:
+            runner.apply_model(_set_test_weights)
+            errors = runner.apply_model(_folded_matrix_error)
+            # A folded matrix is rounded to bfloat16 once, so it differs slightly
+            # from the conditioned projection; an unfolded engine has none.
+            assert all(0 < e < 0.05 for e in errors) if fold else errors == [0.0]
+            outputs = runner.llm.generate(prompts, params)
+            for output in outputs:
+                completion = output.outputs[0]
+                assert len(completion.token_ids) == 8
+                assert all(
+                    torch.isfinite(torch.tensor(step[token].logprob))
+                    for token, step in zip(completion.token_ids, completion.logprobs)
+                )
+            results.append(
+                [
+                    (
+                        list(o.outputs[0].token_ids),
+                        o.outputs[0].text,
+                        o.outputs[0].logprobs,
+                    )
+                    for o in outputs
+                ]
+            )
+            if fold:
+                with pytest.raises(VLLMValidationError, match="num_loops"):
+                    runner.llm.generate(
+                        prompts[:1],
+                        SamplingParams(max_tokens=1, extra_args={"num_loops": 1}),
+                    )
+    check_logprobs_close(
+        outputs_0_lst=results[0],
+        outputs_1_lst=results[1],
+        name_0="conditioned",
+        name_1="folded",
+    )
 
 
 @pytest.mark.parametrize(
@@ -367,4 +580,39 @@ def test_packed_model_rejects_invalid_allocation(
         )
     )
     with set_current_vllm_config(config), pytest.raises(ValueError, match=match):
+        Dory2ForCausalLM(vllm_config=config)
+
+
+def test_folded_model_rejects_tensor_parallelism(dist_init, tmp_path):
+    from vllm.config import ModelConfig, ParallelConfig
+    from vllm.model_executor.models.dory2 import (
+        Dory2ForCausalLM,
+    )
+
+    Dory2Config(
+        architectures=["Dory2ForCausalLM"],
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        layer_types=["mlp"],
+        n_input_layers=0,
+        n_recurrent_layers=1,
+        n_output_layers=0,
+        n_recurrent_loops=1,
+        loop_conditioning_hidden_size=8,
+        loop_adapter_rank=0,
+        fold_loop_conditioning=True,
+    ).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            max_model_len=64,
+            enforce_eager=True,
+        ),
+        parallel_config=ParallelConfig(tensor_parallel_size=2),
+    )
+    with set_current_vllm_config(config), pytest.raises(ValueError, match="TP=1"):
         Dory2ForCausalLM(vllm_config=config)
