@@ -11,6 +11,7 @@ rotate_half, matching HF transformers' apply_rotary_pos_emb.
 import torch
 
 from .base import RotaryEmbedding
+from .common import rope_phase_dtype
 
 
 class Gemma4RotaryEmbedding(RotaryEmbedding):
@@ -60,9 +61,10 @@ class Gemma4RotaryEmbedding(RotaryEmbedding):
         Key difference from base: exponent denominator is head_size (not
         rotary_dim), and non-rotated dims are zero-padded.
         """
+        phase_dtype = rope_phase_dtype()
         # HF formula: base ** (arange(0, 2*rope_angles, 2) / head_dim)
         freq_exponents = (
-            torch.arange(0, 2 * self.rope_angles, 2, dtype=torch.float) / self.head_size
+            torch.arange(0, 2 * self.rope_angles, 2, dtype=phase_dtype) / self.head_size
         )
         inv_freq = 1.0 / (base**freq_exponents)
 
@@ -71,7 +73,7 @@ class Gemma4RotaryEmbedding(RotaryEmbedding):
             inv_freq = torch.cat(
                 [
                     inv_freq,
-                    torch.zeros(self.nope_angles, dtype=torch.float),
+                    torch.zeros(self.nope_angles, dtype=phase_dtype),
                 ]
             )
         return inv_freq

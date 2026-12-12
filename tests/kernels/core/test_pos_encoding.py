@@ -245,3 +245,81 @@ def test_rotary_embedding_fp32_cache_with_bf16_query(cache_dtype, default_vllm_c
     if cache_dtype == torch.float32:
         _assert_gptj_fp64_rotation(out_query, query, saved_table, positions)
         _assert_gptj_fp64_rotation(out_key, key, saved_table, positions)
+
+
+@pytest.mark.parametrize("base", [10_000.0, 1_000_000.0, 10_000_000.0])
+@torch.inference_mode()
+def test_rotary_embedding_long_context_cache_precision(
+    base: float, default_vllm_config
+):
+    """At 1M positions, cos_sin_cache stays accurate to float32 precision."""
+    max_pos = 1_048_576
+    rotary_dim = 128
+    rope = RotaryEmbedding(
+        head_size=rotary_dim,
+        rotary_dim=rotary_dim,
+        max_position_embeddings=max_pos,
+        base=base,
+        is_neox_style=True,
+        dtype=torch.float32,
+    )
+    sample_pos = torch.tensor(
+        [0, 65_536, 262_144, 524_288, max_pos - 1], dtype=torch.int64
+    )
+    inv_freq_ref = 1.0 / (
+        base ** (torch.arange(0, rotary_dim, 2, dtype=torch.float64) / rotary_dim)
+    )
+    freqs_ref = torch.outer(sample_pos.to(torch.float64), inv_freq_ref)
+    ref = torch.cat((freqs_ref.cos(), freqs_ref.sin()), dim=-1).to(torch.float32)
+
+    got = rope.cos_sin_cache[sample_pos].cpu()
+    torch.testing.assert_close(got, ref.cpu(), atol=1e-6, rtol=0)
+
+
+@torch.inference_mode()
+def test_yarn_long_context_cache_precision(default_vllm_config):
+    """YaRN cos_sin_cache avoids float32 phase drift at 1M scaled positions."""
+    from vllm.model_executor.layers.rotary_embedding.common import (
+        yarn_find_correction_range,
+        yarn_get_mscale,
+        yarn_linear_ramp_mask,
+    )
+    from vllm.model_executor.layers.rotary_embedding.yarn_scaling_rope import (
+        YaRNScalingRotaryEmbedding,
+    )
+
+    rotary_dim = 128
+    orig_max_pos = 262_144
+    scaling_factor = 4.0
+    base = 1_000_000.0
+    rope = YaRNScalingRotaryEmbedding(
+        head_size=rotary_dim,
+        rotary_dim=rotary_dim,
+        max_position_embeddings=orig_max_pos,
+        base=base,
+        is_neox_style=True,
+        scaling_factor=scaling_factor,
+        dtype=torch.float32,
+    )
+    sample_pos = torch.tensor(
+        [0, 262_144, 524_288, int(orig_max_pos * scaling_factor) - 1],
+        dtype=torch.int64,
+    )
+    pos_freqs = base ** (
+        torch.arange(0, rotary_dim, 2, dtype=torch.float64) / rotary_dim
+    )
+    low, high = yarn_find_correction_range(
+        32, 1, rotary_dim, base, orig_max_pos, truncate=True
+    )
+    mask = 1.0 - yarn_linear_ramp_mask(low, high, rotary_dim // 2, dtype=torch.float64)
+    inv_freq_ref = (1.0 / (scaling_factor * pos_freqs)) * (1.0 - mask) + (
+        1.0 / pos_freqs
+    ) * mask
+    freqs_ref = torch.outer(sample_pos.to(torch.float64), inv_freq_ref)
+    mscale = yarn_get_mscale(scaling_factor)
+    ref = torch.cat(
+        (freqs_ref.cos() * mscale, freqs_ref.sin() * mscale), dim=-1
+    ).to(torch.float32)
+
+    got = rope.cos_sin_cache[sample_pos].cpu()
+    torch.testing.assert_close(got, ref.cpu(), atol=1e-6, rtol=0)

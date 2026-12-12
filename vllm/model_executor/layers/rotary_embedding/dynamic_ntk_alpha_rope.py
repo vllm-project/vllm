@@ -4,6 +4,7 @@
 import torch
 
 from .base import RotaryEmbedding
+from .common import compute_cos_sin_cache
 
 
 class DynamicNTKAlphaRotaryEmbedding(RotaryEmbedding):
@@ -34,10 +35,7 @@ class DynamicNTKAlphaRotaryEmbedding(RotaryEmbedding):
             self.rotary_dim / (self.rotary_dim - 2)
         )
         inv_freq = self._compute_inv_freq(base)
-        t = torch.arange(max_len, dtype=torch.float)
-
-        freqs = torch.einsum("i,j -> ij", t, inv_freq)
-        cos = freqs.cos()
-        sin = freqs.sin()
-        cache = torch.cat((cos, sin), dim=-1)
-        return cache
+        t = torch.arange(
+            max_len, device=inv_freq.device, dtype=inv_freq.dtype
+        )
+        return compute_cos_sin_cache(t, inv_freq)
