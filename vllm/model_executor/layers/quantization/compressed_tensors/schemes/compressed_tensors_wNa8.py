@@ -19,8 +19,10 @@ from compressed_tensors.quantization import (
     QuantizationStrategy,
 )
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
+    HummingLinearKernel,
     MPLinearLayerConfig,
     choose_mp_linear_kernel,
 )
@@ -71,8 +73,16 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
         self.group_size = -1 if group_size is None else group_size
         self.symmetric = symmetric
         self.input_quant = input_quant
-        # On CUDA only Humming accepts int8 act_type; others run WNA16.
-        self.int8_act = input_quant is not None and current_platform.is_cuda()
+        # On CUDA only Humming accepts int8 act_type; others run WNA16. Hopper
+        # prefills faster as WNA16 on Machete, so it keeps that unless strict.
+        self.int8_act = (
+            input_quant is not None
+            and current_platform.is_cuda()
+            and (
+                envs.VLLM_STRICT_QUANT_SCHEME
+                or not current_platform.is_device_capability(90)
+            )
+        )
         self.layer_name = layer_name
         self.quant_format = quant_format
 
@@ -175,7 +185,12 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
                 raise
             mp_config = dataclasses.replace(mp_config, act_type=params_dtype)
             kernel_type = choose_mp_linear_kernel(mp_config)
-        fell_back = self.input_quant is not None and mp_config.act_type != torch.int8
+        # Humming reads the declared input config itself and warns on its fallbacks.
+        fell_back = (
+            self.input_quant is not None
+            and mp_config.act_type != torch.int8
+            and not issubclass(kernel_type, HummingLinearKernel)
+        )
         if fell_back and (
             reason := check_activation_quant_fallback(
                 kernel_type.__name__, kInt8DynamicTokenSym, None

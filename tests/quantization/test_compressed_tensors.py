@@ -354,7 +354,8 @@ def test_compressed_tensors_wNa8_int(vllm_runner, backend):
 
         def check_model(model):
             kernel = model.model.layers[0].mlp.down_proj.scheme.kernel
-            if backend == "marlin":  # falls back to WNA16
+            # Marlin, and Hopper's default Machete, fall back to WNA16.
+            if backend == "marlin" or current_platform.is_device_capability(90):
                 assert kernel.config.act_type != torch.int8
                 return
             assert isinstance(kernel, HummingLinearKernel)
