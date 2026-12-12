@@ -152,19 +152,15 @@ __global__ void gemm_half_q_half_gptq_4bit_kernel(
   // Preload block_a
   __shared__ half block_a[m_count][BLOCK_KN_SIZE];
 
-  if (offset_k + t < end_k) {
-    for (int m = 0; m < m_count; ++m) {
-      const half* a_ptr = a_.item_ptr(offset_m + m, 0);
-      half* block_a_ptr = block_a[m];
-
-      block_a_ptr[t] = a_ptr[offset_k + t];
-    }
+  const half a_zero = __int2half_rn(0);
+  for (int m = 0; m < m_count; ++m) {
+    block_a[m][t] =
+        (offset_k + t < end_k) ? a_.item(offset_m + m, offset_k + t) : a_zero;
   }
 
-  // Zero output
-  if (n >= size_n) return;
-
   __syncthreads();
+
+  if (n >= size_n) return;
 
   // Find initial group
   int groupsize = size_k / groups;
@@ -193,9 +189,35 @@ __global__ void gemm_half_q_half_gptq_4bit_kernel(
   // Column result
   float block_c[m_count][4] = {};
 
+  auto step_8 = [&]() {
+    const int4* b_ptr4 = (const int4*)b_ptr;
+    int4 load_int4 = *b_ptr4;
+
+    half2 dq[4][4];
+    dequant_4bit_8_gptq(load_int4.x, dq[0], z1z16[0], y1y16[0], size_n, false);
+    dequant_4bit_8_gptq(load_int4.y, dq[1], z1z16[1], y1y16[1], size_n, false);
+    dequant_4bit_8_gptq(load_int4.z, dq[2], z1z16[2], y1y16[2], size_n, false);
+    dequant_4bit_8_gptq(load_int4.w, dq[3], z1z16[3], y1y16[3], size_n, false);
+
+#pragma unroll
+    for (int m = 0; m < m_count; m++) {
+      block_c[m][0] =
+          fma(dot22_8_f(dq[0], a_ptr + m * a_stride), scales[0], block_c[m][0]);
+      block_c[m][1] =
+          fma(dot22_8_f(dq[1], a_ptr + m * a_stride), scales[1], block_c[m][1]);
+      block_c[m][2] =
+          fma(dot22_8_f(dq[2], a_ptr + m * a_stride), scales[2], block_c[m][2]);
+      block_c[m][3] =
+          fma(dot22_8_f(dq[3], a_ptr + m * a_stride), scales[3], block_c[m][3]);
+    }
+
+    b_ptr += size_n;
+    a_ptr += 8;
+  };
+
   // Dequantize and multiply
   int k = offset_k;
-  while (k < end_k) {
+  while (k + 32 <= end_k) {
     if (k == nextgroup) {
       group++;
       nextgroup += groupsize;
@@ -209,36 +231,26 @@ __global__ void gemm_half_q_half_gptq_4bit_kernel(
 
 #pragma unroll
     for (int j = 0; j < 4; j++) {
-      const int4* b_ptr4 = (int4*)b_ptr;
-      int4 load_int4 = *b_ptr4;
-
-      half2 dq[4][4];
-      dequant_4bit_8_gptq(load_int4.x, dq[0], z1z16[0], y1y16[0], size_n,
-                          false);
-      dequant_4bit_8_gptq(load_int4.y, dq[1], z1z16[1], y1y16[1], size_n,
-                          false);
-      dequant_4bit_8_gptq(load_int4.z, dq[2], z1z16[2], y1y16[2], size_n,
-                          false);
-      dequant_4bit_8_gptq(load_int4.w, dq[3], z1z16[3], y1y16[3], size_n,
-                          false);
-
-#pragma unroll
-      for (int m = 0; m < m_count; m++) {
-        block_c[m][0] = fma(dot22_8_f(dq[0], a_ptr + m * a_stride), scales[0],
-                            block_c[m][0]);
-        block_c[m][1] = fma(dot22_8_f(dq[1], a_ptr + m * a_stride), scales[1],
-                            block_c[m][1]);
-        block_c[m][2] = fma(dot22_8_f(dq[2], a_ptr + m * a_stride), scales[2],
-                            block_c[m][2]);
-        block_c[m][3] = fma(dot22_8_f(dq[3], a_ptr + m * a_stride), scales[3],
-                            block_c[m][3]);
-      }
-
-      b_ptr += size_n;
-      a_ptr += 8;
+      step_8();
     }
 
     k += 32;
+  }
+
+  while (k < end_k) {
+    if (k == nextgroup) {
+      group++;
+      nextgroup += groupsize;
+      b_gptq_qzeros_.item4(zeros, group, n);
+      b_gptq_scales_.item4_f(scales, group, n);
+      dequant_4bit_8_prep_zero(zeros[0] + zero_offset, z1z16[0], y1y16[0]);
+      dequant_4bit_8_prep_zero(zeros[1] + zero_offset, z1z16[1], y1y16[1]);
+      dequant_4bit_8_prep_zero(zeros[2] + zero_offset, z1z16[2], y1y16[2]);
+      dequant_4bit_8_prep_zero(zeros[3] + zero_offset, z1z16[3], y1y16[3]);
+    }
+
+    step_8();
+    k += 8;
   }
 
   for (int m = 0; m < m_count; m++) {
@@ -281,19 +293,15 @@ __global__ void gemm_half_q_half_gptq_2bit_kernel(
   // Preload block_a
   __shared__ half block_a[m_count][BLOCK_KN_SIZE];
 
-  if (offset_k + t < end_k) {
-    for (int m = 0; m < m_count; ++m) {
-      const half* a_ptr = a_.item_ptr(offset_m + m, 0);
-      half* block_a_ptr = block_a[m];
-
-      block_a_ptr[t] = a_ptr[offset_k + t];
-    }
+  const half a_zero = __int2half_rn(0);
+  for (int m = 0; m < m_count; ++m) {
+    block_a[m][t] =
+        (offset_k + t < end_k) ? a_.item(offset_m + m, offset_k + t) : a_zero;
   }
 
-  // Zero output
-  if (n >= size_n) return;
-
   __syncthreads();
+
+  if (n >= size_n) return;
 
   // Find initial group
   int groupsize = size_k / groups;
@@ -393,19 +401,15 @@ __global__ void gemm_half_q_half_gptq_3bit_kernel(
   // Preload block_a
   __shared__ half block_a[m_count][BLOCK_KN_SIZE];
 
-  if (offset_k + t < end_k) {
-    for (int m = 0; m < m_count; ++m) {
-      const half* a_ptr = a_.item_ptr(offset_m + m, 0);
-      half* block_a_ptr = block_a[m];
-
-      block_a_ptr[t] = a_ptr[offset_k + t];
-    }
+  const half a_zero = __int2half_rn(0);
+  for (int m = 0; m < m_count; ++m) {
+    block_a[m][t] =
+        (offset_k + t < end_k) ? a_.item(offset_m + m, offset_k + t) : a_zero;
   }
 
-  // Zero output
-  if (n >= size_n) return;
-
   __syncthreads();
+
+  if (n >= size_n) return;
 
   // Find initial group
   int groupsize = size_k / groups;
@@ -512,19 +516,15 @@ __global__ void gemm_half_q_half_gptq_8bit_kernel(
   // Preload block_a
   __shared__ half block_a[m_count][BLOCK_KN_SIZE];
 
-  if (offset_k + t < end_k) {
-    for (int m = 0; m < m_count; ++m) {
-      const half* a_ptr = a_.item_ptr(offset_m + m, 0);
-      half* block_a_ptr = block_a[m];
-
-      block_a_ptr[t] = a_ptr[offset_k + t];
-    }
+  const half a_zero = __int2half_rn(0);
+  for (int m = 0; m < m_count; ++m) {
+    block_a[m][t] =
+        (offset_k + t < end_k) ? a_.item(offset_m + m, offset_k + t) : a_zero;
   }
 
-  // Zero output
-  if (n >= size_n) return;
-
   __syncthreads();
+
+  if (n >= size_n) return;
 
   // Find initial group
   int groupsize = size_k / groups;
@@ -546,9 +546,43 @@ __global__ void gemm_half_q_half_gptq_8bit_kernel(
   // Column result
   half block_c[m_count][4] = {};
 
+  auto step_8 = [&](bool has_second_row) {
+    int4 load_int4[2];
+    load_int4[0] = *((const int4*)b_ptr);
+    b_ptr += size_n;
+    if (has_second_row) {
+      load_int4[1] = *((const int4*)b_ptr);
+      b_ptr += size_n;
+    } else {
+      load_int4[1] = make_int4(0, 0, 0, 0);
+    }
+
+    half2 dq[4][4];
+    dequant_8bit_8(load_int4[0].x, load_int4[1].x, dq[0], size_n,
+                   zeros[0] + zero_offset);
+    dequant_8bit_8(load_int4[0].y, load_int4[1].y, dq[1], size_n,
+                   zeros[1] + zero_offset);
+    dequant_8bit_8(load_int4[0].z, load_int4[1].z, dq[2], size_n,
+                   zeros[2] + zero_offset);
+    dequant_8bit_8(load_int4[0].w, load_int4[1].w, dq[3], size_n,
+                   zeros[3] + zero_offset);
+
+    for (int m = 0; m < m_count; m++) {
+      block_c[m][0] =
+          dot22_8_h(dq[0], a_ptr + m * a_stride, block_c[m][0], scales[0]);
+      block_c[m][1] =
+          dot22_8_h(dq[1], a_ptr + m * a_stride, block_c[m][1], scales[1]);
+      block_c[m][2] =
+          dot22_8_h(dq[2], a_ptr + m * a_stride, block_c[m][2], scales[2]);
+      block_c[m][3] =
+          dot22_8_h(dq[3], a_ptr + m * a_stride, block_c[m][3], scales[3]);
+    }
+    a_ptr += 8;
+  };
+
   // Dequantize and multiply
   int k = offset_k;
-  while (k < end_k) {
+  while (k + 32 <= end_k) {
     if (k == nextgroup) {
       group++;
       nextgroup += groupsize;
@@ -558,35 +592,21 @@ __global__ void gemm_half_q_half_gptq_8bit_kernel(
 
 #pragma unroll
     for (int j = 0; j < 4; j++) {
-      int4 load_int4[2];
-      load_int4[0] = *((int4*)b_ptr);
-      b_ptr += size_n;
-      load_int4[1] = *((int4*)b_ptr);
-      b_ptr += size_n;
-
-      half2 dq[4][4];
-      dequant_8bit_8(load_int4[0].x, load_int4[1].x, dq[0], size_n,
-                     zeros[0] + zero_offset);
-      dequant_8bit_8(load_int4[0].y, load_int4[1].y, dq[1], size_n,
-                     zeros[1] + zero_offset);
-      dequant_8bit_8(load_int4[0].z, load_int4[1].z, dq[2], size_n,
-                     zeros[2] + zero_offset);
-      dequant_8bit_8(load_int4[0].w, load_int4[1].w, dq[3], size_n,
-                     zeros[3] + zero_offset);
-
-      for (int m = 0; m < m_count; m++) {
-        block_c[m][0] =
-            dot22_8_h(dq[0], a_ptr + m * a_stride, block_c[m][0], scales[0]);
-        block_c[m][1] =
-            dot22_8_h(dq[1], a_ptr + m * a_stride, block_c[m][1], scales[1]);
-        block_c[m][2] =
-            dot22_8_h(dq[2], a_ptr + m * a_stride, block_c[m][2], scales[2]);
-        block_c[m][3] =
-            dot22_8_h(dq[3], a_ptr + m * a_stride, block_c[m][3], scales[3]);
-      }
-      a_ptr += 8;
+      step_8(true);
     }
     k += 32;
+  }
+
+  while (k < end_k) {
+    if (k == nextgroup) {
+      group++;
+      nextgroup += groupsize;
+      b_gptq_qzeros_.item4(zeros, group, n);
+      b_gptq_scales_.item4(scales, group, n);
+    }
+
+    step_8(k + 4 < end_k);
+    k += 8;
   }
 
   for (int m = 0; m < m_count; m++) {
@@ -698,7 +718,37 @@ __global__ void reconstruct_exllama_8bit_kernel(
   int k = offset_k;
   int lk = 0;
 
-  while (k < end_k) {
+  auto step_8 = [&](bool has_second_row, int valid_pairs) {
+    int4 load_int4[2];
+    load_int4[0] = *((const int4*)b_ptr);
+    b_ptr += size_n;
+    if (has_second_row) {
+      load_int4[1] = *((const int4*)b_ptr);
+      b_ptr += size_n;
+    } else {
+      load_int4[1] = make_int4(0, 0, 0, 0);
+    }
+
+    half2 dq[4][4];
+    dequant_8bit_8(load_int4[0].x, load_int4[1].x, dq[0], size_n,
+                   zeros[0] + zero_offset);
+    dequant_8bit_8(load_int4[0].y, load_int4[1].y, dq[1], size_n,
+                   zeros[1] + zero_offset);
+    dequant_8bit_8(load_int4[0].z, load_int4[1].z, dq[2], size_n,
+                   zeros[2] + zero_offset);
+    dequant_8bit_8(load_int4[0].w, load_int4[1].w, dq[3], size_n,
+                   zeros[3] + zero_offset);
+
+    for (int j = 0; j < valid_pairs; j++) {
+      for (int v = 0; v < 4; v++) dq[v][j] = __hmul2(scales[v], dq[v][j]);
+      b_.set4(offset_k + lk++, n, __low2half(dq[0][j]), __low2half(dq[1][j]),
+              __low2half(dq[2][j]), __low2half(dq[3][j]));
+      b_.set4(offset_k + lk++, n, __high2half(dq[0][j]), __high2half(dq[1][j]),
+              __high2half(dq[2][j]), __high2half(dq[3][j]));
+    }
+  };
+
+  while (k + 32 <= end_k) {
     if (k == nextgroup) {
       group++;
       nextgroup += groupsize;
@@ -707,32 +757,22 @@ __global__ void reconstruct_exllama_8bit_kernel(
     }
 
     for (int p = 0; p < 4; p++) {
-      int4 load_int4[2];
-      load_int4[0] = *((int4*)b_ptr);
-      b_ptr += size_n;
-      load_int4[1] = *((int4*)b_ptr);
-      b_ptr += size_n;
-
-      half2 dq[4][4];
-      dequant_8bit_8(load_int4[0].x, load_int4[1].x, dq[0], size_n,
-                     zeros[0] + zero_offset);
-      dequant_8bit_8(load_int4[0].y, load_int4[1].y, dq[1], size_n,
-                     zeros[1] + zero_offset);
-      dequant_8bit_8(load_int4[0].z, load_int4[1].z, dq[2], size_n,
-                     zeros[2] + zero_offset);
-      dequant_8bit_8(load_int4[0].w, load_int4[1].w, dq[3], size_n,
-                     zeros[3] + zero_offset);
-
-      for (int j = 0; j < 4; j++) {
-        for (int v = 0; v < 4; v++) dq[v][j] = __hmul2(scales[v], dq[v][j]);
-        b_.set4(offset_k + lk++, n, __low2half(dq[0][j]), __low2half(dq[1][j]),
-                __low2half(dq[2][j]), __low2half(dq[3][j]));
-        b_.set4(offset_k + lk++, n, __high2half(dq[0][j]),
-                __high2half(dq[1][j]), __high2half(dq[2][j]),
-                __high2half(dq[3][j]));
-      }
+      step_8(true, 4);
     }
     k += 32;
+  }
+
+  while (k < end_k) {
+    if (k == nextgroup) {
+      group++;
+      nextgroup += groupsize;
+      b_gptq_qzeros_.item4(zeros, group, n);
+      b_gptq_scales_.item4_h2(scales, group, n);
+    }
+
+    const bool has_second_row = (k + 4 < end_k);
+    step_8(has_second_row, has_second_row ? 4 : 2);
+    k += 8;
   }
 }
 
@@ -784,7 +824,27 @@ __global__ void reconstruct_exllama_4bit_kernel(
   int k = offset_k;
   int lk = 0;
 
-  while (k < end_k) {
+  auto step_8 = [&]() {
+    half2 dq[4][4];
+    const int4* b_ptr4 = (const int4*)b_ptr;
+    int4 load_int4 = *b_ptr4;
+
+    dequant_4bit_8_gptq(load_int4.x, dq[0], z1z16[0], y1y16[0], size_n, false);
+    dequant_4bit_8_gptq(load_int4.y, dq[1], z1z16[1], y1y16[1], size_n, false);
+    dequant_4bit_8_gptq(load_int4.z, dq[2], z1z16[2], y1y16[2], size_n, false);
+    dequant_4bit_8_gptq(load_int4.w, dq[3], z1z16[3], y1y16[3], size_n, false);
+
+    b_ptr += size_n;
+    for (int j = 0; j < 4; j++) {
+      for (int v = 0; v < 4; v++) dq[v][j] = __hmul2(scales[v], dq[v][j]);
+      b_.set4(offset_k + lk++, n, __low2half(dq[0][j]), __low2half(dq[1][j]),
+              __low2half(dq[2][j]), __low2half(dq[3][j]));
+      b_.set4(offset_k + lk++, n, __high2half(dq[0][j]), __high2half(dq[1][j]),
+              __high2half(dq[2][j]), __high2half(dq[3][j]));
+    }
+  };
+
+  while (k + 32 <= end_k) {
     if (k == nextgroup) {
       group++;
       nextgroup += groupsize;
@@ -797,30 +857,25 @@ __global__ void reconstruct_exllama_4bit_kernel(
     }
 
     for (int p = 0; p < 4; p++) {
-      half2 dq[4][4];
-      const int4* b_ptr4 = (int4*)b_ptr;
-      int4 load_int4 = *b_ptr4;
-
-      dequant_4bit_8_gptq(load_int4.x, dq[0], z1z16[0], y1y16[0], size_n,
-                          false);
-      dequant_4bit_8_gptq(load_int4.y, dq[1], z1z16[1], y1y16[1], size_n,
-                          false);
-      dequant_4bit_8_gptq(load_int4.z, dq[2], z1z16[2], y1y16[2], size_n,
-                          false);
-      dequant_4bit_8_gptq(load_int4.w, dq[3], z1z16[3], y1y16[3], size_n,
-                          false);
-
-      b_ptr += size_n;
-      for (int j = 0; j < 4; j++) {
-        for (int v = 0; v < 4; v++) dq[v][j] = __hmul2(scales[v], dq[v][j]);
-        b_.set4(offset_k + lk++, n, __low2half(dq[0][j]), __low2half(dq[1][j]),
-                __low2half(dq[2][j]), __low2half(dq[3][j]));
-        b_.set4(offset_k + lk++, n, __high2half(dq[0][j]),
-                __high2half(dq[1][j]), __high2half(dq[2][j]),
-                __high2half(dq[3][j]));
-      }
+      step_8();
     }
     k += 32;
+  }
+
+  while (k < end_k) {
+    if (k == nextgroup) {
+      group++;
+      nextgroup += groupsize;
+      b_gptq_qzeros_.item4(zeros, group, n);
+      b_gptq_scales_.item4_h2(scales, group, n);
+      dequant_4bit_8_prep_zero(zeros[0] + zero_offset, z1z16[0], y1y16[0]);
+      dequant_4bit_8_prep_zero(zeros[1] + zero_offset, z1z16[1], y1y16[1]);
+      dequant_4bit_8_prep_zero(zeros[2] + zero_offset, z1z16[2], y1y16[2]);
+      dequant_4bit_8_prep_zero(zeros[3] + zero_offset, z1z16[3], y1y16[3]);
+    }
+
+    step_8();
+    k += 8;
   }
 }
 
@@ -956,27 +1011,24 @@ __global__ void reconstruct_exllama_2bit_kernel(
       b_gptq_scales_.item4_h2(scales, group, n);
     }
 
-    for (int p = 0; p < 2; p++) {
-      const int4* b_ptr4 = (int4*)b_ptr;
-      int4 load_int4 = *b_ptr4;
+    const int4* b_ptr4 = (const int4*)b_ptr;
+    int4 load_int4 = *b_ptr4;
 
-      half2 dq[4][8];
-      dequant_2bit_16(load_int4.x, dq[0], size_n, zeros[0] + zero_offset);
-      dequant_2bit_16(load_int4.y, dq[1], size_n, zeros[1] + zero_offset);
-      dequant_2bit_16(load_int4.z, dq[2], size_n, zeros[2] + zero_offset);
-      dequant_2bit_16(load_int4.w, dq[3], size_n, zeros[3] + zero_offset);
+    half2 dq[4][8];
+    dequant_2bit_16(load_int4.x, dq[0], size_n, zeros[0] + zero_offset);
+    dequant_2bit_16(load_int4.y, dq[1], size_n, zeros[1] + zero_offset);
+    dequant_2bit_16(load_int4.z, dq[2], size_n, zeros[2] + zero_offset);
+    dequant_2bit_16(load_int4.w, dq[3], size_n, zeros[3] + zero_offset);
 
-      b_ptr += size_n;
-      for (int j = 0; j < 8; j++) {
-        for (int v = 0; v < 4; v++) dq[v][j] = __hmul2(scales[v], dq[v][j]);
-        b_.set4(offset_k + lk++, n, __low2half(dq[0][j]), __low2half(dq[1][j]),
-                __low2half(dq[2][j]), __low2half(dq[3][j]));
-        b_.set4(offset_k + lk++, n, __high2half(dq[0][j]),
-                __high2half(dq[1][j]), __high2half(dq[2][j]),
-                __high2half(dq[3][j]));
-      }
+    b_ptr += size_n;
+    for (int j = 0; j < 8; j++) {
+      for (int v = 0; v < 4; v++) dq[v][j] = __hmul2(scales[v], dq[v][j]);
+      b_.set4(offset_k + lk++, n, __low2half(dq[0][j]), __low2half(dq[1][j]),
+              __low2half(dq[2][j]), __low2half(dq[3][j]));
+      b_.set4(offset_k + lk++, n, __high2half(dq[0][j]), __high2half(dq[1][j]),
+              __high2half(dq[2][j]), __high2half(dq[3][j]));
     }
-    k += 32;
+    k += 16;
   }
 }
 
@@ -988,7 +1040,7 @@ void reconstruct_exllama(const uint32_t* b_q_weight,
   blockDim.x = BLOCK_KN_SIZE;
   blockDim.y = 1;
   gridDim.y = DIVIDE(height, BLOCK_KN_SIZE);
-  gridDim.x = DIVIDE(width, BLOCK_KN_SIZE);
+  gridDim.x = DIVIDE(width, BLOCK_KN_SIZE * 4);
 
   auto reconstruct_exllama_kernel = reconstruct_exllama_4bit_kernel;
   if (bit == 2) {
@@ -1040,6 +1092,7 @@ __global__ void gemm_half_q_half_alt_4bit_kernel(
   }
 
   __syncthreads();
+  if (w >= width) return;
 
   int i = width * h + w;
   int g_h = h * 8;
@@ -1133,6 +1186,7 @@ __global__ void gemm_half_q_half_alt_8bit_kernel(
   }
 
   __syncthreads();
+  if (w >= width) return;
 
   int i = width * h + w;
   int g_h = h * 4;
@@ -1216,7 +1270,7 @@ void gemm_half_q_half_alt(const half* a, const uint32_t* b_q_weight,
   const cudaStream_t stream = get_current_cuda_stream();
   kernel<<<gridDim, blockDim, 0, stream>>>(
       (const half2*)a, b_q_weight, c, b_gptq_scales, b_gptq_qzeros, size_m,
-      size_k / 32 * bit, size_n, groups, use_v2_format);
+      size_k / (32 / bit), size_n, groups, use_v2_format);
 }
 
 template <class T, int bit>
@@ -1460,17 +1514,47 @@ torch::stable::Tensor gptq_gemm(torch::stable::Tensor a,
                                 int64_t bit) {
   const torch::stable::accelerator::DeviceGuard device_guard(
       a.get_device_index());
+  STD_TORCH_CHECK(bit == 2 || bit == 3 || bit == 4 || bit == 8,
+                  "Unsupported GPTQ bit width: ", bit);
+  const int64_t pack_factor = 32 / bit;
+  const int64_t size_m = a.size(0);
+  const int64_t size_k = a.size(1);
+  const int64_t size_n = b_q_weight.size(1);
+  STD_TORCH_CHECK(bit != 3 || b_q_weight.size(0) % 3 == 0,
+                  "3-bit GPTQ qweight rows must be divisible by 3");
+  const int64_t expected_k = (bit == 3) ? (b_q_weight.size(0) / 3) * 32
+                                        : b_q_weight.size(0) * pack_factor;
+  STD_TORCH_CHECK(size_k == expected_k, "Input size K = ", size_k,
+                  " does not match packed qweight K = ", expected_k);
+  const int64_t n_align = (bit == 3) ? 32 : pack_factor;
+  STD_TORCH_CHECK(size_n % n_align == 0, "Output size N = ", size_n,
+                  " must be divisible by ", n_align);
   const int64_t num_groups = b_gptq_qzeros.size(0);
   STD_TORCH_CHECK(num_groups > 0, "GPTQ requires at least one scale group");
   STD_TORCH_CHECK(b_gptq_scales.size(0) == num_groups,
                   "GPTQ scales and zero-points must have the same number of "
                   "groups");
-  STD_TORCH_CHECK(a.size(1) % num_groups == 0, "Input size K = ", a.size(1),
+  STD_TORCH_CHECK(size_k % num_groups == 0, "Input size K = ", size_k,
                   " is not divisible by the number of groups = ", num_groups);
-  auto c = torch::stable::new_zeros(a, {a.size(0), b_q_weight.size(1)});
-  auto temp_dq =
-      torch::stable::empty({b_q_weight.size(0) * 32 / bit, b_q_weight.size(1)},
-                           a.scalar_type(), std::nullopt, a.device());
+  const int64_t expected_qzeros_n =
+      (bit == 3) ? (size_n / 32) * 3 : size_n / pack_factor;
+  STD_TORCH_CHECK(
+      b_gptq_qzeros.size(1) == expected_qzeros_n &&
+          b_gptq_scales.size(1) == size_n,
+      "GPTQ qzeros/scales column dimensions do not match N = ", size_n);
+  STD_TORCH_CHECK(b_q_weight.is_contiguous() && b_gptq_qzeros.is_contiguous() &&
+                      b_gptq_scales.is_contiguous(),
+                  "GPTQ weight, qzeros, and scales tensors must be contiguous");
+
+  if (!a.is_contiguous()) {
+    a = torch::stable::contiguous(a);
+  }
+  auto c = torch::stable::new_zeros(a, {size_m, size_n});
+  if (size_m == 0 || size_n == 0) {
+    return c;
+  }
+  auto temp_dq = torch::stable::empty({size_k, size_n}, a.scalar_type(),
+                                      std::nullopt, a.device());
 
   vllm::gptq::gemm_half_q_half_cuda(
       get_current_cuda_blas_handle(), (const half*)a.data_ptr(),
@@ -1478,9 +1562,9 @@ torch::stable::Tensor gptq_gemm(torch::stable::Tensor a,
       (const uint32_t*)b_gptq_qzeros.data_ptr(),
       (const half*)b_gptq_scales.data_ptr(), (half*)c.data_ptr(),
       (half*)temp_dq.data_ptr(),
-      c.size(0),  // m
-      c.size(1),  // n
-      a.size(1),  // k
+      size_m,  // m
+      size_n,  // n
+      size_k,  // k
       num_groups, use_exllama, use_v2_format, bit);
   return c;
 }
@@ -1488,7 +1572,16 @@ torch::stable::Tensor gptq_gemm(torch::stable::Tensor a,
 void gptq_shuffle(torch::stable::Tensor q_weight, int64_t bit) {
   const torch::stable::accelerator::DeviceGuard device_guard(
       q_weight.get_device_index());
-  vllm::gptq::shuffle_exllama_weight((uint32_t*)q_weight.data_ptr(),
-                                     q_weight.size(0) * 32 / bit,
+  STD_TORCH_CHECK(bit == 2 || bit == 3 || bit == 4 || bit == 8,
+                  "Unsupported GPTQ bit width: ", bit);
+  STD_TORCH_CHECK(q_weight.is_contiguous(), "q_weight must be contiguous");
+  STD_TORCH_CHECK(bit != 3 || q_weight.size(0) % 3 == 0,
+                  "3-bit GPTQ qweight rows must be divisible by 3");
+  if (q_weight.numel() == 0) {
+    return;
+  }
+  const int64_t height =
+      (bit == 3) ? (q_weight.size(0) / 3) * 32 : q_weight.size(0) * (32 / bit);
+  vllm::gptq::shuffle_exllama_weight((uint32_t*)q_weight.data_ptr(), height,
                                      q_weight.size(1), bit);
 }
