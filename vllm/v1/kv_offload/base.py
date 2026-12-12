@@ -185,6 +185,10 @@ class LoadStoreSpec:
     """
 
 
+class LoadFailed(LoadStoreSpec):
+    """The source lost a committed hit before it could be read."""
+
+
 @dataclass(slots=True)
 class PrepareStoreOutput:
     keys_to_store: list[OffloadKey]

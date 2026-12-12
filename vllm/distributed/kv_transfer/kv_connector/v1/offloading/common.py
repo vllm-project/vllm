@@ -64,6 +64,8 @@ class TransferJob:
     dst_spec: LoadStoreSpec
     # Load only: completed before this step's forward pass.
     sync: bool = False
+    # Only the last window wakes a request waiting on its KV.
+    last: bool = True
 
 
 @dataclass(slots=True)
@@ -80,6 +82,7 @@ class TransferJobStatus:
     is_store: bool
     # Unlike an async load, store jobs may be created next to it.
     is_sync_load: bool = False
+    last: bool = True
     failed: bool = False
     # Store source blocks fenced after the request finishes.
     deferred_fence_block_ids: list[int] | None = None
