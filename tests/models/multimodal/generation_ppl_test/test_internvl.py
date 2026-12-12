@@ -35,7 +35,7 @@ MODELS = [
         image_token_id=151667,
         ignore_token_ids=[151665, 151666],
         image_placeholder="<image>",
-        hf_ppl=11.342517983007545,
+        hf_ppl=11.319575987539864,
     ),
     GenerateModelInfo(
         "nvidia/Llama-3.1-Nemotron-Nano-VL-8B-V1",
@@ -43,7 +43,7 @@ MODELS = [
         image_token_id=128256,
         ignore_token_ids=[128257, 128258],
         image_placeholder="<image>",
-        hf_ppl=15.006861667834757,
+        hf_ppl=15.131391305801998,
     ),
 ]
 
