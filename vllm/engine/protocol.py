@@ -29,7 +29,12 @@ from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceR
 from vllm.v1.kv_hints import KvHintsEnvelope
 
 if TYPE_CHECKING:
-    from vllm.v1.engine import PauseMode, WeightCheckerModel
+    from vllm.v1.engine import (
+        PauseMode,
+        WeightCheckerModel,
+        WeightChecksumsResult,
+        WeightResetResult,
+    )
 
 
 @dataclass(slots=True)
@@ -315,12 +320,14 @@ class EngineClient(ABC):
 
     async def compute_weight_checksums(
         self, model: "WeightCheckerModel" = "target"
-    ) -> list[dict[str, str] | str]:
+    ) -> list["WeightChecksumsResult"]:
         """Return rank-qualified weight digests from every worker of every engine."""
         raise NotImplementedError
 
-    async def reset_weights(self, model: "WeightCheckerModel" = "target") -> str | None:
-        """Reset weights on every engine, or return a validation error."""
+    async def reset_weights(
+        self, model: "WeightCheckerModel" = "target"
+    ) -> "WeightResetResult":
+        """Reset weights on every engine, or return a conflict result."""
         raise NotImplementedError
 
     async def handle_fault(

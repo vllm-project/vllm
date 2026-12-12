@@ -76,10 +76,6 @@ from vllm.model_executor.model_loader.base_loader import (
     get_bound_model_loader,
     unbind_model_loader,
 )
-from vllm.model_executor.model_loader.weight_checksum import (
-    compute_model_weight_checksums,
-    reset_model_weights,
-)
 from vllm.model_executor.model_loader.weight_utils import (
     release_checkpoint_page_cache,
 )
@@ -117,7 +113,11 @@ from vllm.utils.torch_utils import (
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm.v1.engine import WeightCheckerModel
+from vllm.v1.engine import (
+    WeightCheckerModel,
+    WeightChecksumsResult,
+    WeightResetResult,
+)
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
@@ -143,6 +143,10 @@ from vllm.v1.worker.sentinel.gpu_worker_sentinel import WorkerSentinel
 from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
+)
+from vllm.v1.worker.weight_checker import (
+    compute_worker_weight_checksums,
+    reset_worker_weights,
 )
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager
@@ -412,30 +416,31 @@ class Worker(WorkerBase):
 
     def compute_weight_checksums(
         self, model: WeightCheckerModel = "target"
-    ) -> dict[str, str] | str:
-        return compute_model_weight_checksums(
+    ) -> WeightChecksumsResult:
+        return compute_worker_weight_checksums(
             model,
             self.parallel_config,
             self.speculative_config,
             self.get_model,
             self.get_draft_model,
+            weight_update_active=self._weight_update_active,
+            has_incomplete_weight_update=self.has_incomplete_weight_update(),
         )
 
-    def reset_weights(self, model: WeightCheckerModel = "target") -> str | None:
-        if self._weight_update_active:
-            return "Cannot reset weights while a weight update is active."
-        error = reset_model_weights(
+    def reset_weights(self, model: WeightCheckerModel = "target") -> WeightResetResult:
+        result = reset_worker_weights(
             model,
             self.parallel_config,
             self.speculative_config,
             self.get_model,
             self.get_draft_model,
             self.supports_draft_weight_updates,
+            weight_update_active=self._weight_update_active,
+            has_incomplete_weight_update=self.has_incomplete_weight_update(),
         )
-        if error is not None:
-            return error
-        self.synchronize_device()
-        return None
+        if result["status"] == "ok":
+            self.synchronize_device()
+        return result
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         if (

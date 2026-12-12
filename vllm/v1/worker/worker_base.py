@@ -219,6 +219,9 @@ class WorkerBase:
     def get_model(self) -> nn.Module:
         raise NotImplementedError
 
+    def get_draft_model(self) -> nn.Module | None:
+        return None
+
     def supports_draft_weight_updates(self) -> bool:
         """Whether this worker can update its configured speculative model."""
         return False

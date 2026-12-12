@@ -253,8 +253,11 @@ async def weight_checker(
     action, model, baseline = body.action, body.model, body.baseline
     client = engine_client(raw_request)
     if action == "reset":
-        if error := await client.reset_weights(model):
-            raise HTTPException(status_code=HTTPStatus.CONFLICT.value, detail=error)
+        result = await client.reset_weights(model)
+        if result["status"] == "conflict":
+            raise HTTPException(
+                status_code=HTTPStatus.CONFLICT.value, detail=result["error"]
+            )
         return JSONResponse(content={"status": "reset"})
     if action == "compare" and baseline is None:
         raise HTTPException(
@@ -273,11 +276,13 @@ async def _weight_checksums(
     client: EngineClient, model: WeightCheckerModel = "target"
 ) -> dict[str, str]:
     checksums: dict[str, str] = {}
-    for worker_checksums in await client.compute_weight_checksums(model):
-        if isinstance(worker_checksums, str):
+    for worker_result in await client.compute_weight_checksums(model):
+        if worker_result["status"] == "conflict":
             raise HTTPException(
-                status_code=HTTPStatus.CONFLICT.value, detail=worker_checksums
+                status_code=HTTPStatus.CONFLICT.value,
+                detail=worker_result["error"],
             )
+        worker_checksums = worker_result["checksums"]
         if duplicates := checksums.keys() & worker_checksums.keys():
             raise HTTPException(
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,

@@ -233,11 +233,19 @@ def test_dplb_weight_checksums_gather_every_engine(model):
 
     async def call_utility(method, *args, engine):
         assert (method, args) == ("compute_weight_checksums", (model,))
-        return [{f"dp{engine[0]}:tp{tp}:w": "x"} for tp in (0, 1)]
+        return [
+            {"status": "ok", "checksums": {f"dp{engine[0]}:tp{tp}:w": "x"}}
+            for tp in (0, 1)
+        ]
 
     client._call_utility_async = call_utility  # type: ignore[method-assign]
     workers = asyncio.run(client.compute_weight_checksums_async(model))
-    assert [key for worker in workers for key in worker] == [
+    assert [
+        key
+        for worker in workers
+        if worker["status"] == "ok"
+        for key in worker["checksums"]
+    ] == [
         "dp0:tp0:w",
         "dp0:tp1:w",
         "dp1:tp0:w",
@@ -253,13 +261,14 @@ def test_dplb_reset_sends_the_selection_to_every_engine():
     async def call_utility(method, *args, engine):
         calls.append((method, args, engine))
         if engine == client.core_engines[1]:
-            return "Missing resident draft model"
+            return {"status": "conflict", "error": "Missing resident draft model"}
+        return {"status": "ok"}
 
     client._call_utility_async = call_utility  # type: ignore[method-assign]
-    assert (
-        asyncio.run(client.reset_weights_async("both"))
-        == "Missing resident draft model"
-    )
+    assert asyncio.run(client.reset_weights_async("both")) == {
+        "status": "conflict",
+        "error": "Missing resident draft model",
+    }
     assert calls == [
         ("reset_weights", ("both",), engine) for engine in client.core_engines
     ]

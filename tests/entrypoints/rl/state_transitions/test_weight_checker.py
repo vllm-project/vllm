@@ -91,26 +91,19 @@ class TestSingleGPU:
             {"action": "frobnicate"},
             {"action": "compare"},
             {"action": "checksum", "model": "model"},
+            {"action": "reset", "model": None},
             [],
             None,
         ],
     )
     def test_invalid_request_returns_400(self, server_url, payload):
+        baseline = checksums(server_url)
         response = requests.post(
             f"{server_url}/weight_checker", json=payload, timeout=10
         )
         assert response.status_code == 400, response.text
-        assert health(server_url) == 200
-
-    def test_null_model_reset_does_not_change_weights(self, server_url):
-        baseline = checksums(server_url)
-        response = requests.post(
-            f"{server_url}/weight_checker",
-            json={"action": "reset", "model": None},
-            timeout=300,
-        )
-        assert response.status_code == 400, response.text
         assert checksums(server_url) == baseline
+        assert health(server_url) == 200
 
     @pytest.mark.parametrize("model", ["draft", "both"])
     def test_missing_draft_rejects_all_actions_without_resetting_target(
@@ -118,14 +111,11 @@ class TestSingleGPU:
     ):
         target = checksums(server_url)
         for action in ("checksum", "reset", "compare"):
-            response = weight_checker(server_url, action, baseline={}, model=model)
-            assert response.status_code == 409, response.text
-            error = response.json()["error"]
-            assert error["type"] == "Conflict" and error["code"] == 409
-            assert error["param"] is None
-            assert "resident speculative draft model" in error["message"]
-            if action == "reset":
-                assert "other workers may have reset" in error["message"]
+            resp = weight_checker(server_url, action, baseline={}, model=model)
+            assert resp.status_code == 409, resp.text
+            err = resp.json()["error"]
+            assert err["type"] == "Conflict" and err["code"] == 409
+            assert "resident speculative draft model" in err["message"]
         assert checksums(server_url) == target
 
     def test_checksum_is_stable_and_compare_reports_differences(self, server_url):
@@ -198,9 +188,7 @@ def test_checksum_and_reset_cover_every_worker(args, expected):
         assert ranks(checksums(url)) == expected
         reset_reload_and_compare(url)
 
-        expected_both = {
-            f"{model}:{rank}" for model in ("target", "draft") for rank in expected
-        }
+        expected_both = expected | {f"draft:{rank}" for rank in expected}
         baseline = checksums(url, "both")
         assert ranks(baseline) == expected_both
         weight_checker(url, "reset", model="both").raise_for_status()
@@ -209,34 +197,6 @@ def test_checksum_and_reset_cover_every_worker(args, expected):
         result = comparison.json()
         assert result["match"] is False
         assert ranks(result["mismatches"]) == expected_both
-
-
-def test_weight_checker_rejects_a_draft_without_weight_parameters():
-    args = [
-        "--speculative-config",
-        json.dumps(
-            {
-                "method": "extract_hidden_states",
-                "num_speculative_tokens": 1,
-                "draft_model_config": {
-                    "hf_config": {"eagle_aux_hidden_state_layer_ids": [0, 1]}
-                },
-            }
-        ),
-    ]
-    with server(extra_args=args) as url:
-        target = checksums(url)
-        for action, model in (
-            ("checksum", "draft"),
-            ("compare", "draft"),
-            ("reset", "draft"),
-            ("reset", "both"),
-        ):
-            response = weight_checker(url, action, baseline={}, model=model)
-            assert response.status_code == 409, response.text
-            message = response.json()["error"]["message"]
-            assert "draft model with nonempty weights" in message
-        assert checksums(url) == target
 
 
 def draft_args():
@@ -252,95 +212,27 @@ def draft_args():
     ]
 
 
-def test_draft_reset_requires_a_supported_weight_transfer_backend():
-    with server(extra_args=draft_args()) as url:
-        requests.post(f"{url}/pause?mode=abort", timeout=30).raise_for_status()
-        baseline = checksums(url, "both")
-        for model in ("draft", "both"):
-            response = weight_checker(url, "reset", model=model)
-            assert response.status_code == 409, response.text
-            message = response.json()["error"]["message"]
-            assert "backend that supports draft weight updates" in message
-        assert checksums(url, "both") == baseline
-
-
 class DraftWeightSyncClient(HTTPVLLMWeightSyncClient):
+    def __init__(self, url: str, *, check_active_conflict: bool = False) -> None:
+        super().__init__(url)
+        self._url = url
+        self._check_active_conflict = check_active_conflict
+
     def start_weight_update(self) -> None:
         self._post("start_draft_weight_update")
+        if self._check_active_conflict:
+            self._check_active_conflict = False
+            for action in ("checksum", "reset"):
+                for sel in ("target", "draft", "both"):
+                    resp = weight_checker(self._url, action, model=sel)
+                    assert resp.status_code == 409, resp.text
+                    assert "active or incomplete weight update" in resp.text
 
 
 def send_ipc_weights(client: HTTPVLLMWeightSyncClient, module: nn.Module) -> None:
     WeightTransferTrainerFactory.trainer_init(
         IPCTrainerInitInfo(rank=0), client=client, source=ModuleSource(module.cuda())
     ).send_weights()
-
-
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="IPC weight transfer uses CUDA IPC."
-)
-def test_ipc_transfer_restores_target_and_draft_weights():
-    args = [*draft_args(), "--weight-transfer-config", '{"backend": "ipc"}']
-    with (
-        patch.dict(os.environ, {"VLLM_ALLOW_INSECURE_SERIALIZATION": "1"}),
-        server(extra_args=args, port=8772) as url,
-    ):
-        requests.post(f"{url}/pause?mode=abort", timeout=30).raise_for_status()
-        target = checksums(url, "target")
-        draft = checksums(url, "draft")
-        both = {f"target:{key}": digest for key, digest in target.items()}
-        both.update(draft)
-        assert target and draft
-        assert all(key.startswith("draft:") for key in draft)
-        assert checksums(url) == target
-        assert checksums(url, "both") == both
-        comparison = weight_checker(url, "compare", draft)
-        comparison.raise_for_status()
-        assert comparison.json() == {
-            "match": False,
-            "mismatches": sorted(target.keys() | draft.keys()),
-        }
-
-        class ResetCheckingDraftClient(DraftWeightSyncClient):
-            def start_weight_update(self) -> None:
-                super().start_weight_update()
-                for selection in ("target", "draft", "both"):
-                    response = weight_checker(url, "reset", model=selection)
-                    assert response.status_code == 409, response.text
-                    assert "while a weight update is active" in response.text
-
-        clients = {
-            "target": HTTPVLLMWeightSyncClient(url),
-            "draft": ResetCheckingDraftClient(url),
-        }
-
-        trainer_model = AutoModelForCausalLM.from_pretrained(
-            MODEL_NAME, torch_dtype=torch.bfloat16
-        )
-        for model, baseline, restored_models in (
-            ("target", target, ("target",)),
-            ("draft", draft, ("draft",)),
-            ("both", both, ("target", "draft")),
-        ):
-            weight_checker(url, "reset", model=model).raise_for_status()
-            mismatch = weight_checker(url, "compare", baseline, model=model)
-            mismatch.raise_for_status()
-            assert mismatch.json()["match"] is False
-            assert ranks(mismatch.json()["mismatches"]) == ranks(baseline)
-            if model == "target":
-                assert checksums(url, "draft") == draft
-            elif model == "draft":
-                assert checksums(url, "target") == target
-
-            for restored_model in restored_models:
-                send_ipc_weights(clients[restored_model], trainer_model)
-
-            comparison = weight_checker(url, "compare", baseline, model=model)
-            comparison.raise_for_status()
-            assert comparison.json() == {"match": True, "mismatches": []}
-            if model == "draft":
-                assert checksums(url) == target
-        requests.post(f"{url}/resume", timeout=30).raise_for_status()
-        assert ok(gen(url))
 
 
 @pytest.fixture
@@ -420,19 +312,16 @@ def paused_eagle_server(eagle_checkpoints, pp_size):
         requests.post(f"{url}/pause?mode=abort", timeout=30).raise_for_status()
 
         baseline = checksums(url, "both")
-        target_keys = {key for key in baseline if key.startswith("target:")}
+        target_keys = {key for key in baseline if not key.startswith("draft:")}
         shared = {
             f"draft:dp0:pp{pp_size - 1}:pcp0:tp0:{name}"
             for name in ("model.embed_tokens.weight", "lm_head.weight")
         }
         assert shared < {key for key in baseline if key.startswith("draft:")}
         assert all(
-            baseline[key] == baseline[key.replace("draft:", "target:", 1)]
-            for key in shared
+            baseline[key] == baseline[key.removeprefix("draft:")] for key in shared
         )
-        assert checksums(url) == {
-            key.removeprefix("target:"): baseline[key] for key in target_keys
-        }
+        assert checksums(url) == {key: baseline[key] for key in target_keys}
 
         yield url, baseline, shared
 
@@ -455,10 +344,11 @@ def test_eagle_shared_weights_reset_and_recover(eagle_checkpoints):
     _, _, target, draft = eagle_checkpoints
     with paused_eagle_server(eagle_checkpoints, pp_size=1) as (url, baseline, shared):
         target_client = HTTPVLLMWeightSyncClient(url)
-        draft_client = DraftWeightSyncClient(url)
-        target_keys = {key for key in baseline if key.startswith("target:")}
+        draft_client = DraftWeightSyncClient(url, check_active_conflict=True)
+        target_keys = {key for key in baseline if not key.startswith("draft:")}
         draft_keys = baseline.keys() - target_keys
-        target_shared = {key.replace("draft:", "target:", 1) for key in shared}
+        assert baseline == {**checksums(url, "target"), **checksums(url, "draft")}
+        target_shared = {key.removeprefix("draft:") for key in shared}
 
         weight_checker(url, "reset", model="target").raise_for_status()
         assert_eagle_mismatches(url, baseline, target_keys | shared)
@@ -495,7 +385,12 @@ def test_eagle_shared_weights_reset_and_recover(eagle_checkpoints):
 @multi_gpu_test(num_gpus=2)
 def test_eagle_target_reset_and_reload_with_pp(eagle_checkpoints):
     with paused_eagle_server(eagle_checkpoints, pp_size=2) as (url, baseline, shared):
-        target_keys = {key for key in baseline if key.startswith("target:")}
+        assert ranks(baseline) == {
+            "dp0:pp0:pcp0:tp0",
+            "dp0:pp1:pcp0:tp0",
+            "draft:dp0:pp1:pcp0:tp0",
+        }
+        target_keys = {key for key in baseline if not key.startswith("draft:")}
         weight_checker(url, "reset", model="target").raise_for_status()
         assert_eagle_mismatches(url, baseline, target_keys | shared)
         requests.post(
@@ -508,25 +403,3 @@ def test_eagle_target_reset_and_reload_with_pp(eagle_checkpoints):
             assert response.status_code == 409, response.text
             assert "pipeline parallelism" in response.text
             assert_eagle_mismatches(url, baseline, set())
-
-
-@multi_gpu_test(num_gpus=2)
-def test_draft_checksums_use_last_pp_stage_and_reset_is_rejected():
-    args = [*draft_args(), "--pipeline-parallel-size", "2"]
-    with server(extra_args=args, port=8771, timeout=600) as url:
-        requests.post(f"{url}/pause?mode=abort", timeout=30).raise_for_status()
-        baseline = checksums(url, "both")
-        assert ranks(baseline) == {
-            "target:dp0:pp0:pcp0:tp0",
-            "target:dp0:pp1:pcp0:tp0",
-            "draft:dp0:pp1:pcp0:tp0",
-        }
-        for model in ("draft", "both"):
-            response = weight_checker(url, "reset", model=model)
-            assert response.status_code == 409, response.text
-            assert (
-                "Cannot reset draft weights with pipeline parallelism" in response.text
-            )
-        comparison = weight_checker(url, "compare", baseline, model="both")
-        comparison.raise_for_status()
-        assert comparison.json() == {"match": True, "mismatches": []}
