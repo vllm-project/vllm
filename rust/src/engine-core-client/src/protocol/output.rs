@@ -160,6 +160,9 @@ pub struct EngineCoreOutput {
     /// output when `AuxOutputConfig.object_key_prefix` is set.
     #[serde(default)]
     pub aux_objects: Option<Vec<AuxObject>>,
+    /// The scheduler dropped this streaming input before merging its prompt.
+    #[serde(default)]
+    pub streaming_update_dropped: bool,
 }
 
 /// One entry of an auxiliary-output object listing: token positions
@@ -682,6 +685,7 @@ mod tests {
                             error: None,
                             watermarking: None,
                             aux_objects: None,
+                            streaming_update_dropped: false,
                         },
                     ],
                     scheduler_stats: None,
