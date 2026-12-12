@@ -11,6 +11,10 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.models.interfaces import (
+    supports_combine_on_target,
+    supports_draft_combine,
+)
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -112,6 +116,8 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Fixed-address inputs of the FULL graph's context step: the target's aux
         # hidden states and, for an anchor that reads them, the rejected counts.
         self._aux_staging: torch.Tensor | None = None
+        # Set at load when the target applies the draft's combine.
+        self._aux_combined_by_target = False
         self._num_rejected: torch.Tensor | None = None
         aux_layers = get_eagle3_aux_layers_from_config(speculative_config)
         cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
@@ -288,8 +294,27 @@ class DFlashSpeculator(DraftModelSpeculator):
             freed_bytes / (1 << 30),
         )
 
+    def _bind_target_combine(self, target_model: nn.Module) -> None:
+        """Let a `SupportsDraftCombine` target apply the draft's combine: its
+        aux hidden state is then the combined context features, with nothing
+        to stage for a FULL graph."""
+        target = (
+            target_model.get_language_model()
+            if hasattr(target_model, "get_language_model")
+            else target_model
+        )
+        self._aux_combined_by_target = (
+            supports_draft_combine(target)
+            and supports_combine_on_target(self.model)
+            and self.vllm_config.parallel_config.pipeline_parallel_size == 1
+        )
+        if self._aux_combined_by_target:
+            target.set_draft_combine(self.model.combine_hidden_states)
+            self._aux_staging = None
+
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
+        self._bind_target_combine(target_model)
         if self.dcp_size == 1:
             return
         # The default draft DCP is resolved from config; catch drafts whose built
@@ -468,7 +493,9 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
         if start == num_tokens:
             return
-        if aux_hidden_states:
+        if aux_hidden_states and self._aux_combined_by_target:
+            hidden_states = aux_hidden_states[0][start:num_tokens]
+        elif aux_hidden_states:
             hidden_states = self.model.combine_hidden_states(
                 torch.cat([h[start:num_tokens] for h in aux_hidden_states], dim=-1)
             )

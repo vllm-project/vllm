@@ -51,15 +51,34 @@ cache keeps the loop's NaNs, and the rejection sampler rejects any sampled draft
 from a row with a NaN logit (its draft log-sum-exp is NaN), so the drafted token
 of such a row cannot change the output.
 
+When verification reads only this TP rank's vocabulary columns
+(`DraftLogitsCache.vocab_shard`, set by vocab-sharded verification) and the
+draft's lm_head splits the vocabulary the same way, each rank runs the steps on
+its own columns: its shard of the base logits (no gather), the bias GEMM on its
+rows of the replicated Markov head, and the round kernel over its columns,
+caching only those. The Gumbel noise is keyed by the global token id and the
+winner is the maximum (score, ~id) key, so one all-gather per step of each
+rank's winning key gives every rank the token of the full-vocabulary step.
+
 The scratch buffers are allocated once for `max_num_reqs` rows, so the launches
 are CUDA-graph safe; the ticket counters and slots are reset by the last program
 of each row. The draft installs `MuseSparkFusedMarkov.sample` as its
 `sample_sequential` hook where `use_fused_markov_sampling` holds.
 """
 
+import copy
+from typing import Any
+
 import torch
 
+from vllm.distributed import (
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
+)
 from vllm.logger import init_logger
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+)
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
@@ -73,11 +92,13 @@ NUM_WARPS = 4
 
 def use_fused_markov_sampling(vllm_config) -> bool:
     """Whether the draft takes this module's launches: on gfx950, except with
-    --monokernel (`ops.fused_markov`) or batch-sharded sampling (its own
-    sharded loop)."""
-    if (
+    batch-sharded sampling (its own sharded loop), or with --monokernel
+    (`ops.fused_markov`) unless verification runs on vocabulary shards, which
+    only these launches draft on."""
+    spec = vllm_config.speculative_config
+    if vllm_config.parallel_config.enable_batch_sharded_sampling or (
         vllm_config.kernel_config.monokernel
-        or vllm_config.parallel_config.enable_batch_sharded_sampling
+        and not (spec is not None and spec.vocab_sharded_verification)
     ):
         return False
     from vllm.platforms.rocm import on_gfx950
@@ -111,11 +132,13 @@ def _markov_round_kernel(
     count_ptr,  # [max_rows] int32 ticket
     blk_max_ptr,  # [max_rows, num_progs] int64 bits of fp64 maxima (USE_FP64)
     blk_arg_ptr,  # [max_rows, num_progs] int64 their token ids (USE_FP64)
+    send_ptr,  # [max_rows] uint64: the row's (score, ~id) winner (SHARDED)
     step,
     mult,
     inv_cap,
     cap,
     vocab,
+    vocab_start,
     num_progs,
     RANK: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -125,6 +148,7 @@ def _markov_round_kernel(
     HAS_CACHE: tl.constexpr,
     USE_FP64: tl.constexpr,
     WRITE_EMB: tl.constexpr,
+    SHARDED: tl.constexpr,
 ):
     r = tl.program_id(0)
     p = tl.program_id(1)
@@ -154,7 +178,7 @@ def _markov_round_kernel(
         # The loop casts to the cache dtype before Gumbel reads it back as fp32.
         x = x.to(cache_ptr.dtype.element_ty)
         tl.store(
-            cache_ptr + row * cache_stride0 + step * cache_stride1 + v,
+            cache_ptr + row * cache_stride0 + step * cache_stride1 + vocab_start + v,
             x,
             mask=mask & (row >= 0),
         )
@@ -164,7 +188,7 @@ def _markov_round_kernel(
     lf = tl.where(mask & (lf == lf), lf, float("-inf"))
     value, idx = gumbel_noised_argmax(
         lf,
-        v,
+        vocab_start + v,
         mask,
         seed,
         pos,
@@ -173,7 +197,7 @@ def _markov_round_kernel(
         USE_FP64=USE_FP64,
         APPLY_TEMPERATURE=True,
     )
-    token = (p * BLOCK + idx).to(tl.int64)
+    token = (vocab_start + p * BLOCK + idx).to(tl.int64)
     # Agent-scope atomics are performed at the device coherence point, so
     # relaxed ones suffice: the ticket increment depends on the values the
     # program's atomics return, so it issues only after they are performed,
@@ -221,27 +245,78 @@ def _markov_round_kernel(
         else:
             win = tl.atomic_xchg(slot_ptr + r * 16, tl.zeros_like(key), sem="relaxed")
             tok = (0xFFFFFFFF - (win & 0xFFFFFFFF)).to(tl.int64)
-        # Keep the token in the vocabulary for the store and the gather,
-        # whatever the scores.
-        tok = tl.minimum(tl.maximum(tok, 0), vocab - 1)
         tl.atomic_xchg(count_ptr + r * 32, 0, sem="relaxed")
-        tl.store(tokens_ptr + r * tokens_stride + step, tok)
-        if WRITE_EMB:
-            k = tl.arange(0, RANK)
-            e = tl.load(w1_ptr + tok * w1_stride + k)
-            tl.store(emb_ptr + r * emb_stride + k, e)
+        if SHARDED:
+            # _markov_merge_kernel takes the ranks' winners from here.
+            tl.store(send_ptr + r, win)
+        else:
+            # Keep the token in the vocabulary for the store and the gather,
+            # whatever the scores.
+            tok = tl.minimum(tl.maximum(tok, 0), vocab - 1)
+            tl.store(tokens_ptr + r * tokens_stride + step, tok)
+            if WRITE_EMB:
+                k = tl.arange(0, RANK)
+                e = tl.load(w1_ptr + tok * w1_stride + k)
+                tl.store(emb_ptr + r * emb_stride + k, e)
+
+
+@triton.jit
+def _markov_merge_kernel(
+    gathered_ptr,  # [tp_size * rows] uint64, rank-major: each rank's winner
+    rows,
+    tokens_ptr,
+    tokens_stride,
+    w1_ptr,
+    w1_stride,
+    emb_ptr,
+    emb_stride,
+    step,
+    vocab,
+    RANK: tl.constexpr,
+    TP_SIZE: tl.constexpr,
+    WRITE_EMB: tl.constexpr,
+):
+    """The row's token from the ranks' (score, ~id) winners: the highest key,
+    as the full-vocabulary step's atomic max over all blocks keeps."""
+    r = tl.program_id(0)
+    keys = tl.load(gathered_ptr + tl.arange(0, TP_SIZE) * rows + r)
+    win = tl.max(keys, axis=0)
+    tok = (0xFFFFFFFF - (win & 0xFFFFFFFF)).to(tl.int64)
+    tok = tl.minimum(tl.maximum(tok, 0), vocab - 1)
+    tl.store(tokens_ptr + r * tokens_stride + step, tok)
+    if WRITE_EMB:
+        k = tl.arange(0, RANK)
+        e = tl.load(w1_ptr + tok * w1_stride + k)
+        tl.store(emb_ptr + r * emb_stride + k, e)
+
+
+def _row_slice(head: torch.nn.Module, start: int, end: int) -> torch.nn.Module:
+    """A shallow copy of an unquantized replicated vocabulary head that
+    computes only the output columns [start, end), sharing the weight. It
+    does not follow a weight update that replaces the Parameter."""
+    sliced = copy.copy(head)
+    sliced._parameters = dict(head._parameters)
+    sliced.weight = torch.nn.Parameter(head.weight[start:end], requires_grad=False)
+    return sliced
 
 
 class MuseSparkFusedMarkov:
     """The Markov steps of `DSparkSpeculator._sample_sequential` as one launch
     each. Installed as the draft model's `sample_sequential` hook."""
 
-    def __init__(self, model: torch.nn.Module) -> None:
+    def __init__(self, model: torch.nn.Module, fallback: Any = None) -> None:
         self.model = model
+        # The hook that drafts when these launches cannot draft on vocabulary
+        # shards (--monokernel: `ops.fused_markov`), else None.
+        self._fallback = fallback
         self._reason: str | None = None
         self._checked = False
         self._scratch: tuple[torch.Tensor, ...] | None = None
         self._fp64_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
+        # This rank's vocabulary columns (start, end, shard width) and the
+        # Markov head's rows for them, when the steps run sharded.
+        self._shard: tuple[int, int, int] | None = None
+        self._w2_local: torch.nn.Module | None = None
 
     def why_not(self, spec) -> str | None:
         """Why the speculator's Markov loop cannot take the fused launches."""
@@ -271,6 +346,42 @@ class MuseSparkFusedMarkov:
             return "the Markov embedding layout"
         return None
 
+    def why_not_sharded(self, spec) -> str | None:
+        """Why the steps run on the full vocabulary rather than on the columns
+        that verification reads on this rank."""
+        cache = spec.draft_logits
+        if cache is None or cache.vocab_shard is None:
+            return "verification reads full rows"
+        if cache.row_mapping is not None:
+            return "batch-sharded draft logits"
+        if spec.use_fp64_gumbel:
+            return "fp64 Gumbel noise"
+        tp_size = get_tensor_model_parallel_world_size()
+        if tp_size & (tp_size - 1):
+            return f"TP size {tp_size}"
+        lm_head: Any = getattr(self.model, "lm_head", None)
+        if getattr(lm_head, "tp_size", 1) != tp_size:
+            return "the draft lm_head is not vocabulary-parallel"
+        # Rank-invariant, so that every rank takes the per-step all-gather.
+        if (
+            lm_head.num_embeddings_per_partition != cache.vocab_shard[2]
+            or lm_head.org_vocab_size != cache.values.shape[-1]
+            or lm_head.org_vocab_size != getattr(self.model, "target_vocab_size", None)
+            or lm_head.num_added_embeddings
+        ):
+            return "the draft lm_head splits the vocabulary unlike the target's"
+        w2 = self.model.model.markov_head.markov_w2
+        if not isinstance(w2.quant_method, UnquantizedEmbeddingMethod):
+            return "a quantized Markov head"
+        return None
+
+    def set_shard(self, start: int, end: int, width: int) -> None:
+        """Run the steps on vocabulary columns [start, end) of shards of
+        `width` columns."""
+        w2 = self.model.model.markov_head.markov_w2
+        self._shard = (start, end, width)
+        self._w2_local = _row_slice(w2, start, end)
+
     def sample(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
         """`DSparkSpeculator._sample_sequential` with the fused launches.
         Returns False, having done nothing, when the loop must run."""
@@ -286,24 +397,49 @@ class MuseSparkFusedMarkov:
                     if not has_cache
                     else ("fp64 Gumbel" if use_fp64 else "fp32 Gumbel")
                 )
+                shard_reason = self.why_not_sharded(spec)
+                if shard_reason is None:
+                    start, end, width = spec.draft_logits.vocab_shard
+                    self.set_shard(start, end, width)
+                    spec.draft_logits.vocab_shard_only = True
+                    mode += f", vocabulary columns [{start}, {end}) on this rank"
+                elif self._fallback is not None:
+                    # With a fallback, these launches draft only on shards.
+                    self._reason = shard_reason
+                elif spec.draft_logits is not None:
+                    mode += f", full vocabulary ({shard_reason})"
+                if self._reason is None:
+                    logger.info_once(
+                        "DSpark fused Markov sampling: %d steps, block %d, %s.",
+                        spec.num_speculative_steps,
+                        BLOCK,
+                        mode,
+                    )
+            if self._reason is not None:
                 logger.info_once(
-                    "DSpark fused Markov sampling: %d steps, block %d, %s.",
-                    spec.num_speculative_steps,
-                    BLOCK,
-                    mode,
+                    "DSpark fused Markov sampling off: %s%s.",
+                    self._reason,
+                    "; the monokernel's Markov hook drafts"
+                    if self._fallback is not None
+                    else "",
                 )
-            else:
-                logger.info_once("DSpark fused Markov sampling off: %s.", self._reason)
         if self._reason is not None:
-            return False
+            return self._fallback is not None and self._fallback(
+                spec, num_reqs, head_hidden
+            )
 
         model = self.model
         n_spec = spec.num_speculative_steps
         num_sample = num_reqs * n_spec
         sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
-        base_logits = model.compute_draft_logits(sample_hidden)
-        vocab = base_logits.shape[-1]
-        base_logits = base_logits.view(num_reqs, n_spec, vocab)
+        if self._shard is not None:
+            vocab_start, vocab_end, width = self._shard
+            vocab = vocab_end - vocab_start
+            base_logits = model.compute_draft_logits_local(sample_hidden)
+        else:
+            base_logits = model.compute_draft_logits(sample_hidden)
+            vocab_start, vocab, width = 0, base_logits.shape[-1], base_logits.shape[-1]
+        base_logits = base_logits.view(num_reqs, n_spec, width)
         if base_logits.stride(-1) != 1:
             base_logits = base_logits.contiguous()
         idx_map = spec.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
@@ -337,8 +473,9 @@ class MuseSparkFusedMarkov:
                 torch.zeros(n * 16, dtype=torch.uint64, device=device),
                 torch.zeros(n * 32, dtype=torch.int32, device=device),
                 torch.zeros(n, rank, dtype=w1.dtype, device=device),
+                torch.zeros(n, dtype=torch.uint64, device=device),
             )
-        slot, count, emb = self._scratch
+        slot, count, emb, send = self._scratch
         # Unused without fp64 Gumbel (USE_FP64=False): any tensors.
         blk_max, blk_arg = slot, slot
         if use_fp64:
@@ -350,8 +487,12 @@ class MuseSparkFusedMarkov:
                 )
             blk_max, blk_arg = self._fp64_scratch
         markov_embed = model.markov_embed(prev)
+        w2_local = self._w2_local
         for i in range(n_spec):
-            bias = model.markov_bias(markov_embed)
+            if w2_local is not None:
+                bias = model.logits_processor(w2_local, markov_embed, skip_gather=True)
+            else:
+                bias = model.markov_bias(markov_embed)
             _markov_round_kernel[(num_reqs, num_progs)](
                 base_logits[:, i],
                 base_logits.stride(0),
@@ -377,11 +518,13 @@ class MuseSparkFusedMarkov:
                 count,
                 blk_max,
                 blk_arg,
+                send,
                 i,
                 mult,
                 inv_cap,
                 cap,
                 vocab,
+                vocab_start,
                 num_progs,
                 RANK=rank,
                 BLOCK=BLOCK,
@@ -391,7 +534,30 @@ class MuseSparkFusedMarkov:
                 HAS_CACHE=has_cache,
                 USE_FP64=use_fp64,
                 WRITE_EMB=i + 1 < n_spec,
+                SHARDED=w2_local is not None,
                 num_warps=NUM_WARPS,
             )
+            if w2_local is not None:
+                # One uint64 key per row, gathered as int64 (the all-gather
+                # copies bytes; no arithmetic on the values).
+                gathered = tensor_model_parallel_all_gather(
+                    send[:num_reqs].view(torch.int64), dim=0
+                )
+                _markov_merge_kernel[(num_reqs,)](
+                    gathered.view(torch.uint64),
+                    num_reqs,
+                    out_tokens,
+                    out_tokens.stride(0),
+                    w1,
+                    w1.stride(0),
+                    emb,
+                    emb.stride(0),
+                    i,
+                    model.model.markov_head.markov_w2.org_vocab_size,
+                    RANK=rank,
+                    TP_SIZE=get_tensor_model_parallel_world_size(),
+                    WRITE_EMB=i + 1 < n_spec,
+                    num_warps=1,
+                )
             markov_embed = emb[:num_reqs]
         return True

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Batch-sharded sampling must be a drop-in for replicated sampling under
-speculative decoding.
+"""Batch-sharded sampling and vocab-sharded verification must be drop-ins for
+replicated sampling under speculative decoding.
 
 The non-spec arm of this claim lives in tests/v1/e2e/general/
 test_sharded_sampling.py. Spec decode is the harder case: draft tokens give
@@ -12,6 +12,7 @@ per-request arithmetic and the rejection sampler are both exercised.
 import pytest
 import torch
 
+from tests.models.utils import check_logprobs_close
 from tests.utils import wait_for_memory_to_settle
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
@@ -180,3 +181,159 @@ def test_dspark_sharded_sampling_equivalence(monkeypatch: pytest.MonkeyPatch):
                 f"{name}: {len(divergent)}/{len(ref_outputs)} prompts diverged "
                 f"at {divergent}, beyond near-tie noise"
             )
+
+
+def _is_vocab_sharded_verification_active(worker) -> bool:
+    return worker.model_runner.vocab_sharded_verifier is not None
+
+
+def _record_vocab_sharded_compiles(worker) -> None:
+    """Record compiles of the vocab-sharded verification kernels from now on."""
+    from triton import knobs
+
+    from vllm.v1.worker.gpu.spec_decode import vocab_sharded_verify
+
+    previous = knobs.runtime.jit_post_compile_hook
+    worker.vocab_sharded_compiles = compiles = []
+
+    def hook(**kwargs):
+        fn = kwargs["fn"]  # triton.runtime.jit.JitFunctionInfo
+        if fn.module == vocab_sharded_verify.__name__:
+            compiles.append(fn.name)
+        return previous(**kwargs) if previous is not None else None
+
+    knobs.runtime.jit_post_compile_hook = hook
+
+
+def _spy_on_vocab_sharded_verifier(worker) -> None:
+    """Count the steps the verifier took and the steps it left to the gathered
+    path, to show that the test exercises both."""
+    from vllm.v1.worker.gpu.spec_decode.vocab_sharded_verify import (
+        VocabShardedVerifier,
+    )
+
+    original = VocabShardedVerifier.__call__
+    worker.verifier_steps = steps = {"taken": 0, "skipped": 0}
+
+    def spy(self, *args, **kwargs):
+        output = original(self, *args, **kwargs)
+        steps["taken" if output is not None else "skipped"] += 1
+        return output
+
+    VocabShardedVerifier.__call__ = spy  # type: ignore[method-assign]
+
+
+def _take_verifier_steps(worker) -> dict[str, int]:
+    steps = dict(worker.verifier_steps)
+    worker.verifier_steps.update(taken=0, skipped=0)
+    return steps
+
+
+def _vocab_sharded_late_compiles(worker) -> list[str]:
+    return worker.vocab_sharded_compiles
+
+
+@pytest.mark.parametrize("draft_sample_method", ["greedy", "probabilistic"])
+def test_vocab_sharded_verification_equivalence(
+    monkeypatch: pytest.MonkeyPatch, draft_sample_method: str
+):
+    """Vocab-sharded verification must match gathered verification for greedy
+    and top-k requests up to near-tie noise, and requests it does not cover
+    (repetition penalty, top-p, logprobs) must keep their gathered-path
+    outputs, also when they share steps with covered requests."""
+    tp_size = 2
+    _skip_if_insufficient_gpus_for_tp(tp_size)
+    model_name = "Qwen/Qwen3-0.6B"
+    test_prompts = get_test_prompts(mm_enabled=False, num_prompts=20)
+    top_k = SamplingParams(temperature=1.0, top_k=20, seed=33, max_tokens=32)
+    top_p = SamplingParams(temperature=1.0, top_k=20, top_p=0.5, seed=33, max_tokens=32)
+    sampling = {
+        "greedy": greedy_sampling(),
+        "top_k": top_k,
+        "penalty": SamplingParams(
+            temperature=1.0, top_k=20, repetition_penalty=1.3, seed=33, max_tokens=32
+        ),
+        # Covered and uncovered requests in the same steps.
+        "mixed": [top_p if i % 2 else top_k for i in range(len(test_prompts))],
+        "logprobs": SamplingParams(temperature=0, logprobs=5, max_tokens=16),
+    }
+
+    with monkeypatch.context() as m:
+        m.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        m.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+
+        verifier_steps: dict[str, dict[str, int]] = {}
+
+        def run(enabled: bool):
+            llm = LLM(
+                model=model_name,
+                tensor_parallel_size=tp_size,
+                speculative_config={
+                    "method": "draft_model",
+                    "model": model_name,
+                    "num_speculative_tokens": 3,
+                    "draft_sample_method": draft_sample_method,
+                    "vocab_sharded_verification": enabled,
+                },
+                max_model_len=2048,
+                max_num_seqs=len(test_prompts),
+                enable_flashinfer_autotune=False,
+            )
+            try:
+                modes = llm.llm_engine.collective_rpc(
+                    _is_vocab_sharded_verification_active
+                )
+                assert all(mode == enabled for mode in modes)
+                llm.llm_engine.collective_rpc(_record_vocab_sharded_compiles)
+                if enabled:
+                    llm.llm_engine.collective_rpc(_spy_on_vocab_sharded_verifier)
+                outputs = {}
+                for name, params in sampling.items():
+                    outputs[name] = llm.chat(test_prompts, params)
+                    if enabled:
+                        (steps, *_) = llm.llm_engine.collective_rpc(
+                            _take_verifier_steps
+                        )
+                        verifier_steps[name] = steps
+                # The verifier warms up its kernels at startup, so serving
+                # does not compile them.
+                late = llm.llm_engine.collective_rpc(_vocab_sharded_late_compiles)
+                assert late == [[]] * len(late), late
+                return outputs
+            finally:
+                del llm
+                torch.accelerator.empty_cache()
+                cleanup_dist_env_and_memory()
+                wait_for_memory_to_settle()
+
+        ref = run(enabled=False)
+        out = run(enabled=True)
+
+    # The comparison is not vacuous: covered batches ran on the verifier, and
+    # batches with an uncovered request fell back to the gathered path.
+    for name in ("greedy", "top_k"):
+        assert verifier_steps[name]["taken"] > 0, (name, verifier_steps)
+    for name in ("penalty", "mixed", "logprobs"):
+        assert verifier_steps[name]["skipped"] > 0, (name, verifier_steps)
+    for name in ("greedy", "top_k", "penalty", "mixed"):
+        divergent = [
+            i
+            for i, (r, o) in enumerate(zip(ref[name], out[name]))
+            if list(r.outputs[0].token_ids) != list(o.outputs[0].token_ids)
+        ]
+        assert len(divergent) <= MAX_DIVERGENT_PROMPTS, (
+            f"{name}: {len(divergent)}/{len(ref[name])} prompts diverged "
+            f"at {divergent}, beyond near-tie noise"
+        )
+    check_logprobs_close(
+        outputs_0_lst=[
+            (r.outputs[0].token_ids, r.outputs[0].text, r.outputs[0].logprobs)
+            for r in ref["logprobs"]
+        ],
+        outputs_1_lst=[
+            (o.outputs[0].token_ids, o.outputs[0].text, o.outputs[0].logprobs)
+            for o in out["logprobs"]
+        ],
+        name_0="gathered",
+        name_1="vocab_sharded",
+    )

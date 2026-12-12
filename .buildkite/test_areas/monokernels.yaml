@@ -245,6 +245,25 @@ steps:
   - pytest -v -s tests/models/test_dsv4_mono_numerics.py
   - pytest -v -s tests/models/test_dsv4_mono_layers.py
 
+- label: ':amd: (MI355) Muse Spark DSpark Fused Draft Head'
+  key: muse-spark-fused-draft-head-amd
+  automatic_shard: true
+  dind: false
+  device: mi355_8
+  num_devices: 8
+  timeout_in_minutes: 30
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/muse_spark/amd/
+  - vllm/v1/worker/gpu/sample/gumbel.py
+  - vllm/v1/worker/gpu/spec_decode/draft_logits.py
+  - tests/distributed/test_muse_spark_fused_draft_head.py
+  - tests/models/test_muse_spark_rocm_fused_markov_sampling.py
+  commands:
+  - pytest -v -s tests/distributed/test_muse_spark_fused_draft_head.py
+
 - label: ":amd: (MI355) MiniMax M3 MonoKernel"
   key: minimax-m3-monokernel-mi355
   automatic_shard: true

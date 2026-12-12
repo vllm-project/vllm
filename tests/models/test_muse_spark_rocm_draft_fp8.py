@@ -352,3 +352,122 @@ def test_fp8_draft_keeps_its_head_when_the_target_head_is_equal(drafts) -> None:
     hidden = torch.randn(9, HIDDEN, generator=gen, device="cuda").bfloat16()
     logits = [model.compute_draft_logits(hidden) for model in (bf16, fp8)]
     assert 0 < _rel(logits[1], logits[0]) < W8A8_REL
+
+
+def test_draft_layer_boundaries_track_the_unfused_layer(drafts) -> None:
+    """The draft layers run the target layer's fused attention / MLP boundary (in
+    the FP8 draft the MLP norm also quantizes the gate_up_proj input). It stays
+    within rounding error of the unfused BF16 layer."""
+    from vllm.models.muse_spark.common.layers import norm_then_gated_residual
+
+    bf16, fp8 = drafts
+    gen = torch.Generator(device="cuda").manual_seed(2)
+    stream = torch.randn(9, HIDDEN, generator=gen, device="cuda")
+    attn_out = torch.randn(9, HIDDEN, generator=gen, device="cuda").bfloat16()
+    layer = bf16.model.layers[0]
+    mid = layer.add_attn(stream=stream, branch=layer.post_attn_norm(attn_out))
+    mlp = layer.feed_forward(layer.pre_ffn_norm(mid.to(torch.bfloat16)))
+    ref = layer.add_ffn(stream=mid, branch=layer.post_ffn_norm(mlp))
+    for model, bound in ((bf16, 2**-7), (fp8, W8A8_REL)):
+        out = model.model.layers[0].after_attention(stream.clone(), attn_out)
+        assert _rel(norm_then_gated_residual(out), ref) < bound
+
+
+def _unfused_forward(model, positions, embeds) -> torch.Tensor:
+    """The draft model's forward with each layer's pre-attention norm and
+    attention as separate ops (BF16 attention input)."""
+    from vllm.models.muse_spark.amd.model import norm_residual_then_norm
+
+    dtype = model.model.default_dtype
+    x = embeds.to(model.model.config.residual_dtype)
+    for layer in model.model.layers:
+        norm = layer.self_attn.pre_qkv_proj_norm
+        if isinstance(x, torch.Tensor):
+            stream, attn_in = x, norm(x, out_dtype=dtype)
+        else:
+            attn_in, stream = norm_residual_then_norm(x, norm, out_dtype=dtype)
+        attn_out = layer.self_attn(positions=positions, hidden_states=attn_in)
+        x = layer.after_attention(stream, attn_out)
+    return norm_residual_then_norm(x, model.model.norm, out_dtype=dtype)[0]
+
+
+def _draft_step(model, seed: int, unfused: bool = False) -> torch.Tensor:
+    """The draft model's forward (or `_unfused_forward`) on two requests of 7
+    query rows (random input embeddings), with random context in the draft
+    layers' KV caches and real attention metadata."""
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        dense_kv_cache_views,
+    )
+    from vllm.forward_context import set_forward_context
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
+    from vllm.v1.kv_cache_interface import AttentionSpec
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+    from vllm.v1.worker.utils import bind_kv_cache
+
+    device = torch.device("cuda", 0)
+    vllm_config = model.vllm_config
+    names = [layer.self_attn.attn.layer_name for layer in model.model.layers]
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=KV_HEADS, head_size=HEAD_DIM, dtype=torch.bfloat16
+    )
+    # contexts below and past the sliding window
+    query_lens, seq_lens = [7, 7], [300, 2400]
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=seq_lens, query_lens=query_lens),
+        16,
+        device,
+        arange_block_indices=True,
+    )
+    builder = AiterFlashAttentionBackend.get_builder_cls()(
+        spec, names, vllm_config, device
+    )
+    metadata = builder.build(0, common)
+    num_blocks = int(common.block_table_tensor.max()) + 1
+    gen = torch.Generator().manual_seed(seed)
+    kv_caches = {}
+    for name in names:
+        raw = torch.zeros(
+            num_blocks * spec.page_size_bytes, dtype=torch.int8, device=device
+        )
+        (view,) = dense_kv_cache_views(raw, spec, num_blocks, 1, KVCacheLayout.LBHNC)
+        view.copy_(torch.randn(view.shape, generator=gen).to(device, torch.bfloat16))
+        kv_caches[name] = view
+    context = vllm_config.compilation_config.static_forward_context
+    bind_kv_cache(kv_caches, context, [])
+    positions = torch.cat(
+        [torch.arange(s - q, s) for s, q in zip(seq_lens, query_lens)]
+    ).to(device)
+    # The draft shares the target's embedding, which the draft checkpoint lacks.
+    embeds = torch.randn(sum(query_lens), HIDDEN, generator=gen).to(
+        device, torch.bfloat16
+    )
+    with (
+        set_current_vllm_config(vllm_config),
+        set_forward_context(
+            dict.fromkeys(names, metadata),
+            vllm_config,
+            num_tokens=sum(query_lens),
+            slot_mapping=dict.fromkeys(names, common.slot_mapping),
+        ),
+    ):
+        if unfused:
+            return _unfused_forward(model, positions, embeds)
+        return model(None, positions, embeds)
+
+
+def test_fp8_draft_step_tracks_the_unfused_layers(drafts) -> None:
+    """A draft step through the whole FP8 draft model (each layer's forward on
+    the FP8 qkv path, with attention on a KV cache) stays within activation
+    rounding error of the same layers run as separate ops."""
+    from vllm.models.muse_spark.amd import fp8_dense
+
+    _, fp8 = drafts
+    assert all(
+        fp8_dense.takes_fp8_input(layer.self_attn.qkv_proj)
+        for layer in fp8.model.layers
+    )
+    fused = _draft_step(fp8, seed=5)
+    ref = _draft_step(fp8, seed=5, unfused=True)
+    assert _rel(fused, ref) < W8A8_REL

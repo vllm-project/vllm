@@ -10,19 +10,36 @@ import torch.nn as nn
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
+)
 from vllm.logger import init_logger
-from vllm.model_executor.layers.linear import LinearBase, ReplicatedLinear
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
+from vllm.model_executor.layers.linear import (
+    LinearBase,
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     lm_head_padding_size,
     lm_head_quant_method,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+)
+from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     DEFAULT_VOCAB_PADDING_SIZE,
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.models.interfaces import SupportsCombineOnTarget
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Model
 from vllm.model_executor.models.qwen3_dspark import (
     DSparkConfidenceHead,
@@ -36,20 +53,32 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.model_executor.utils import refill_derived
-from vllm.models.muse_spark.amd.model import MuseSparkDecoderLayer
+from vllm.models.muse_spark.amd.model import (
+    MuseSparkDecoderLayer,
+    TokenShard,
+    _norm_residual_norm_fp8,
+    norm_residual_then_norm,
+)
 from vllm.models.muse_spark.amd.mono.drafter import maybe_attach_drafter
 from vllm.models.muse_spark.amd.ops import fused_markov
+from vllm.models.muse_spark.amd.ops.fused_draft_head import MuseSparkFusedDraftHead
 from vllm.models.muse_spark.amd.ops.fused_markov_sampling import (
     MuseSparkFusedMarkov,
     use_fused_markov_sampling,
 )
 from vllm.models.muse_spark.common.layers import (
+    MuseSparkResidualStream,
     MuseSparkRMSNorm,
     materialize_residual_path_constants,
 )
+from vllm.models.muse_spark.common.ops.fused_rmsnorm import fused_rmsnorm_fwd
 from vllm.transformers_utils.configs.muse_spark import MuseSparkDSparkConfig
 
 logger = init_logger(__name__)
+
+# Up to this many rows (decode and spec-verify batches), the draft fc runs on this
+# rank's output columns of its replicated weight, followed by an all-gather.
+FC_COLUMN_SHARD_MAX_ROWS = 1024
 
 
 class MuseSparkDSparkDecoderLayer(MuseSparkDecoderLayer):
@@ -64,24 +93,46 @@ class MuseSparkDSparkDecoderLayer(MuseSparkDecoderLayer):
                 "Muse Spark DSpark layers must share their positional mode"
             )
 
-    def forward(  # type: ignore[override]
+    def after_attention(
         self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        residual: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, None]:
-        stream = hidden_states.to(self.residual_dtype)
-        attn_out = self.self_attn(
-            positions=positions,
-            # Round to the draft compute dtype before each trained input norm.
-            hidden_states=self.self_attn.pre_qkv_proj_norm(
-                stream.to(self.default_dtype), out_dtype=self.default_dtype
-            ),
+        stream: torch.Tensor,
+        attn_out: torch.Tensor,
+        shard: TokenShard | None = None,
+        fused: object = None,
+    ) -> MuseSparkResidualStream:
+        """Attention boundary and MLP, whose norm quantizes the input of an FP8
+        gate_up_proj; the MLP boundary is returned unblended."""
+        # The draft's rows are never token-sharded, and its MLP has no pooler to
+        # fuse the attention output's all-reduce into (`fused`).
+        assert shard is None and fused is None
+        boundary = MuseSparkResidualStream(
+            stream=stream,
+            branch=attn_out,
+            post_norm=self.post_attn_norm,
+            connection=self.add_attn,
         )
-        stream = self.add_attn(stream=stream, branch=self.post_attn_norm(attn_out))
-        ffn_out = self.feed_forward(self.pre_ffn_norm(stream.to(self.default_dtype)))
-        stream = self.add_ffn(stream=stream, branch=self.post_ffn_norm(ffn_out))
-        return stream, None
+        out = None
+        if get_input_quant_key(self.feed_forward.gate_up_proj) == kFp8DynamicTokenSym:
+            out = _norm_residual_norm_fp8(boundary, self.pre_ffn_norm, out_dtype=None)
+        if out is None:
+            mlp_in, stream = norm_residual_then_norm(
+                boundary, self.pre_ffn_norm, out_dtype=self.default_dtype
+            )
+        else:
+            _, stream, xq, xs = out
+            mlp_in = QuantizedActivation(
+                data=xq,
+                scale=xs.view(-1, 1),
+                orig_dtype=self.default_dtype,
+                orig_shape=attn_out.shape,
+                quant_key=kFp8DynamicTokenSym,
+            )
+        return MuseSparkResidualStream(
+            stream=stream,
+            branch=self.feed_forward(mlp_in),
+            post_norm=self.post_ffn_norm,
+            connection=self.add_ffn,
+        )
 
 
 def _weight_rows(linear: LinearBase, start: int, end: int) -> torch.Tensor:
@@ -225,7 +276,7 @@ class MuseSparkDSparkModel(DFlashQwen3Model):
         self._kv_size = attn0.kv_size
         self._head_dim = attn0.head_dim
         self._num_kv_heads = attn0.num_kv_heads
-        self._rms_norm_eps = attn0.qk_norm.variance_epsilon
+        self._k_norm = attn0.qk_norm
         self._rotary_emb = attn0.rotary_emb
         self._attn_layers = [attn.attn for attn in layers_attn]
         for attn in layers_attn[1:]:
@@ -233,7 +284,7 @@ class MuseSparkDSparkModel(DFlashQwen3Model):
                 attn.kv_size != self._kv_size
                 or attn.head_dim != self._head_dim
                 or attn.num_kv_heads != self._num_kv_heads
-                or attn.qk_norm.variance_epsilon != self._rms_norm_eps
+                or attn.qk_norm.variance_epsilon != self._k_norm.variance_epsilon
             ):
                 raise ValueError("Muse Spark DSpark layers must share KV geometry")
 
@@ -243,9 +294,18 @@ class MuseSparkDSparkModel(DFlashQwen3Model):
     def _project_muse_context_kv(self, context_states: torch.Tensor) -> torch.Tensor:
         """Apply the two trained Muse input norms, then each layer's K/V map."""
         fc_output = self.hidden_norm(context_states)
-        per_layer_context = torch.stack(
-            [norm(fc_output) for norm in self._context_pre_norms], dim=0
-        )
+        # The pre-norms write into one buffer.
+        norms = self._context_pre_norms
+        per_layer_context = fc_output.new_empty((len(norms), *fc_output.shape))
+        for norm, out in zip(norms, per_layer_context):
+            fused_rmsnorm_fwd(
+                fc_output,
+                norm.weight if norm.has_weight else None,
+                norm.variance_epsilon,
+                gain_center=norm.fused_gain_center,
+                input_scale=norm.applies_weight_before_norm and norm.has_weight,
+                out=out,
+            )
         return torch.bmm(per_layer_context, self._stacked_kv_weight.transpose(1, 2))
 
     def precompute_and_store_context_kv(
@@ -270,9 +330,7 @@ class MuseSparkDSparkModel(DFlashQwen3Model):
         )
         all_k = all_kv[0]
         all_v = all_kv[1]
-        k_fp32 = all_k.float()
-        variance = k_fp32.pow(2).mean(dim=-1, keepdim=True)
-        all_k = (k_fp32 * torch.rsqrt(variance + self._rms_norm_eps)).to(all_k.dtype)
+        all_k = self._k_norm(all_k)
         all_k_flat = all_k.view(
             num_layers * num_ctx, self._num_kv_heads, self._head_dim
         )
@@ -315,13 +373,14 @@ class MuseSparkDSparkModel(DFlashQwen3Model):
         hidden_states = (
             self.embed_input_ids(input_ids) if input_embeds is None else input_embeds
         )
-        hidden_states = hidden_states.to(self.config.residual_dtype)
+        x = hidden_states.to(self.config.residual_dtype)
         for layer in self.layers:
-            hidden_states, _ = layer(positions, hidden_states, None)
-        return self.norm(hidden_states.to(self.default_dtype))
+            x = layer(positions, x)
+        # The final norm joins the last layer's boundary.
+        return norm_residual_then_norm(x, self.norm, out_dtype=self.default_dtype)[0]
 
 
-class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
+class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM, SupportsCombineOnTarget):
     """Muse DSpark head with the target's output-distribution transform."""
 
     has_own_lm_head = True
@@ -396,8 +455,17 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
         ):
             self.sample_sequential = fused_markov.sample_sequential  # type: ignore[assignment]
         if use_fused_markov_sampling(vllm_config):
-            fused = MuseSparkFusedMarkov(self)
+            # With --monokernel, these launches draft only on vocabulary shards;
+            # otherwise the monokernel's Markov hook drafts.
+            fused = MuseSparkFusedMarkov(
+                self, fallback=getattr(self, "sample_sequential", None)
+            )
             self.sample_sequential = fused.sample  # type: ignore[assignment]
+            if vllm_config.kernel_config.monokernel:
+                # Steps of 1-2 requests take the lm_head and the Markov steps
+                # as one launch.
+                self.fused_draft_head = MuseSparkFusedDraftHead(self, fused)
+                self.sample_sequential = self.fused_draft_head.sample  # type: ignore[assignment]
 
     def forward(  # type: ignore[override]
         self,
@@ -426,10 +494,56 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
             self.lm_head, hidden_states.to(self.lm_head.params_dtype)
         )
 
-    def combine_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def compute_draft_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This TP rank's vocabulary shard of compute_draft_logits, not
+        gathered."""
+        return self.logits_processor(
+            self.lm_head, hidden_states.to(self.lm_head.params_dtype), skip_gather=True
+        )
+
+    def combine_hidden_states(
+        self, hidden_states: torch.Tensor, rows_replicated: bool = True
+    ) -> torch.Tensor:
+        """Apply the fc to the concatenated aux states. `rows_replicated`: every TP
+        rank holds the same rows."""
         # Target residuals are FP32; the training collator casts features before FC.
-        return super().combine_hidden_states(
-            hidden_states.to(self.model.fc.params_dtype)
+        hidden_states = hidden_states.to(self.model.fc.params_dtype)
+        fc_columns = getattr(self, "_fc_columns", None)
+        if (
+            rows_replicated
+            and fc_columns is not None
+            and hidden_states.dim() == 2
+            and hidden_states.shape[0] <= FC_COLUMN_SHARD_MAX_ROWS
+        ):
+            # Every TP rank holds the same (gathered) target rows: compute this
+            # rank's output columns and all-gather them, so each rank reads 1/tp
+            # of the weight.
+            out = dispatch_unquantized_gemm()(self.model.fc, hidden_states, fc_columns)
+            return tensor_model_parallel_all_gather(out, dim=-1)
+        return super().combine_hidden_states(hidden_states)
+
+    def _bind_fc_columns(self) -> None:
+        """This rank's output rows of the replicated (BF16) fc weight, as a view;
+        None: the fc runs whole."""
+        self._fc_columns: torch.Tensor | None = None
+        fc = self.model.fc
+        tp = get_tensor_model_parallel_world_size()
+        if (
+            tp == 1
+            or not isinstance(fc.quant_method, UnquantizedLinearMethod)
+            or fc.output_size % tp
+        ):
+            return
+        cols = fc.output_size // tp
+        start = get_tensor_model_parallel_rank() * cols
+        self._fc_columns = fc.weight[start : start + cols]
+        logger.info_once(
+            "Muse Spark DSpark draft: fc on output columns [%d, %d) of each rank "
+            "for up to %d replicated rows, then an all-gather.",
+            start,
+            start + cols,
+            FC_COLUMN_SHARD_MAX_ROWS,
+            scope="local",
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -456,7 +570,10 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
         materialize_residual_path_constants(self.model)
+        self._bind_fc_columns()
         maybe_attach_drafter(self)
+        if (head := getattr(self, "fused_draft_head", None)) is not None:
+            head.prepare()
         if hasattr(self, "sample_sequential"):
             # The fused rounds sample in draft ids, so they need d2t = 0.
             self.d2t_is_identity = not self.draft_id_to_target_id.any().item()
