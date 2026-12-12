@@ -1253,6 +1253,7 @@ def test_kv_event_fields_are_the_ones_the_rust_frontend_forwards():
             "ownership",
             "session_id",
             "lookahead_token_ids",
+            "reuse_report",
         ],
         "BlockRemoved": [
             "block_hashes",
@@ -1261,7 +1262,7 @@ def test_kv_event_fields_are_the_ones_the_rust_frontend_forwards():
             "locality",
             "ownership",
         ],
-        "AllBlocksCleared": [],
+        "AllBlocksCleared": ["medium"],
     }, (
         "KV cache events changed: update the decoder in "
         "rust/src/engine-core-client/src/protocol/kv_events.rs and the messages "
@@ -1293,9 +1294,10 @@ def test_kv_event_batch_matches_rust_frontend_vector():
                 "GPU",
                 None,
                 [("salt", b"digest", ("img", 3)), None, None],
+                reuse_report=True,
             ),
             BlockRemoved([7], "GPU"),
-            AllBlocksCleared(),
+            AllBlocksCleared(medium="GPU"),
         ],
         0,
     )

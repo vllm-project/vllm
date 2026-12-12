@@ -99,6 +99,10 @@ class BlockStored(KVCacheEvent):
     None when lookahead hashing is disabled.
     """
     lookahead_token_ids: list[list[int]] | None = None
+    """True when the event reports blocks a request reused from the prefix
+    cache: they were already stored, and no copy was added.
+    """
+    reuse_report: bool = False
 
     def __hash__(self) -> int:
         return hash(
@@ -119,6 +123,7 @@ class BlockStored(KVCacheEvent):
                 tuple(map(tuple, self.lookahead_token_ids))
                 if self.lookahead_token_ids is not None
                 else None,
+                self.reuse_report,
             )
         )
 
@@ -145,7 +150,10 @@ class BlockRemoved(KVCacheEvent):
 
 
 class AllBlocksCleared(KVCacheEvent):
-    pass
+    medium: str | None = None
+
+    def __hash__(self) -> int:
+        return hash(self.medium)
 
 
 class KVEventBatch(EventBatch):
@@ -657,6 +665,7 @@ class EventPublisherFactory:
         kwargs.pop("publisher")
         if isinstance(config, KVEventsConfig):
             kwargs.pop("enable_kv_cache_events")
+            kwargs.pop("grpc_snapshot", None)
             kwargs.pop("_frontend_endpoint", None)
         elif isinstance(config, ECEventsConfig):
             kwargs.pop("enable_ec_cache_events")

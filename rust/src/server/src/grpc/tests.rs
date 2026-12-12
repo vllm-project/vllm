@@ -3612,6 +3612,7 @@ fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
         hwm: 100_000,
         max_queue_size: 100_000,
         topic: "kv".to_string(),
+        grpc_snapshot: false,
         frontend_endpoint: None,
     });
 
@@ -3646,6 +3647,11 @@ fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
             ..Default::default()
         }
     );
+
+    let config = ready.kv_events_config.as_mut().unwrap();
+    config.grpc_snapshot = true;
+    let [_, grpc] = kv_event_sources(&ready).try_into().expect("both sources");
+    assert!(grpc.grpc_snapshot);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4000,21 +4006,38 @@ async fn kv_events_service(
     )
     .await;
     let shutdown = tokio_util::sync::CancellationToken::new();
-    (KvEventsServiceImpl::new(state, shutdown), engine_task)
+    (KvEventsServiceImpl::new(state, shutdown).await, engine_task)
 }
 
-/// Subscribe to rank 0.
-async fn subscribe_kv_events(service: &KvEventsServiceImpl) -> Result<KvEventStream, Status> {
+/// Subscribe to rank 0, from the next batch or, with `snapshot`, from a snapshot.
+async fn subscribe_kv_events_from(
+    service: &KvEventsServiceImpl,
+    snapshot: bool,
+) -> Result<KvEventStream, Status> {
     use pb::kv_events_server::KvEvents as _;
 
     let request = pb::SubscribeKvEventsRequest {
         data_parallel_rank: 0,
+        start: snapshot.then_some(pb::subscribe_kv_events_request::Start::Snapshot(
+            pb::KvSnapshotStart {},
+        )),
     };
     Ok(service.subscribe_kv_events(Request::new(request)).await?.into_inner())
 }
 
+/// Subscribe to rank 0 from the next batch.
+async fn subscribe_kv_events(service: &KvEventsServiceImpl) -> Result<KvEventStream, Status> {
+    subscribe_kv_events_from(service, false).await
+}
+
 async fn next_kv_event_batch(stream: &mut KvEventStream) -> Result<pb::KvEventBatch, Status> {
-    stream.next().await.expect("the stream never ends on its own")
+    use pb::subscribe_kv_events_response::Item;
+
+    let response = stream.next().await.expect("the stream never ends on its own")?;
+    match response.item {
+        Some(Item::Batch(batch)) => Ok(batch),
+        other => panic!("expected a batch, got {other:?}"),
+    }
 }
 
 fn kv_event_batch(events: Vec<KvCacheEvent>) -> KvEventBatch {
@@ -4062,6 +4085,7 @@ fn kv_event_batch_with_every_field() -> (KvEventBatch, pb::KvEventBatch) {
             ownership: Some("kvcr".to_string()),
             session_id: Some("session-1".to_string()),
             lookahead_token_ids: Some(vec![vec![12], vec![13]]),
+            reuse_report: true,
         }),
         KvCacheEvent::BlockRemoved(BlockRemoved {
             block_hashes: vec![ExternalBlockHash::Unsigned(1)],
@@ -4070,7 +4094,11 @@ fn kv_event_batch_with_every_field() -> (KvEventBatch, pb::KvEventBatch) {
             locality: Some("REMOTE".to_string()),
             ownership: Some("kvcr".to_string()),
         }),
-        KvCacheEvent::AllBlocksCleared,
+        KvCacheEvent::AllBlocksCleared(
+            vllm_engine_core_client::protocol::kv_events::AllBlocksCleared {
+                medium: Some("GPU".to_string()),
+            },
+        ),
     ]);
 
     let hash = |value| pb::BlockHash { value: Some(value) };
@@ -4107,6 +4135,7 @@ fn kv_event_batch_with_every_field() -> (KvEventBatch, pb::KvEventBatch) {
             ownership: Some("kvcr".to_string()),
             session_id: Some("session-1".to_string()),
             lookahead_token_ids: vec![tokens(&[12]), tokens(&[13])],
+            reuse_report: true,
         }),
         Event::BlockRemoved(pb::BlockRemoved {
             block_hashes: vec![hash(Hash::UnsignedValue(1))],
@@ -4115,7 +4144,9 @@ fn kv_event_batch_with_every_field() -> (KvEventBatch, pb::KvEventBatch) {
             locality: Some("REMOTE".to_string()),
             ownership: Some("kvcr".to_string()),
         }),
-        Event::AllBlocksCleared(pb::AllBlocksCleared {}),
+        Event::AllBlocksCleared(pb::AllBlocksCleared {
+            medium: Some("GPU".to_string()),
+        }),
     ];
     let streamed = pb::KvEventBatch {
         sequence_number: 0,
@@ -4172,4 +4203,227 @@ async fn kv_events_require_an_engine_that_publishes_them() {
     let (service, _engine_task) = kv_events_service(None).await;
     let status = subscribe_kv_events(&service).await.err().unwrap();
     assert_eq!(status.code(), Code::FailedPrecondition);
+}
+
+/// A store of one-token blocks in the device cache, as the engine publishes it.
+fn kv_blocks_stored(hashes: &[u64], parent: Option<u64>, token_ids: &[u32]) -> BlockStored {
+    BlockStored {
+        block_hashes: hashes.iter().copied().map(ExternalBlockHash::Unsigned).collect(),
+        parent_block_hash: parent.map(ExternalBlockHash::Unsigned),
+        token_ids: token_ids.to_vec(),
+        block_size: 1,
+        medium: Some("GPU".to_string()),
+        ..Default::default()
+    }
+}
+
+/// A store of one-token blocks after no other, as a snapshot carries it.
+fn kv_snapshot_store(hashes: &[u64], token_ids: &[u32]) -> pb::BlockStored {
+    let hash = |&hash| pb::BlockHash {
+        value: Some(pb::block_hash::Value::UnsignedValue(hash)),
+    };
+    pb::BlockStored {
+        block_hashes: hashes.iter().map(hash).collect(),
+        token_ids: token_ids.to_vec(),
+        block_size: 1,
+        medium: Some("GPU".to_string()),
+        ..Default::default()
+    }
+}
+
+/// Subscribe to rank 0 from a snapshot: the snapshot's stores, its end, and
+/// the stream after it.
+async fn kv_snapshot(
+    service: &KvEventsServiceImpl,
+) -> (Vec<pb::BlockStored>, pb::KvSnapshotEnd, KvEventStream) {
+    use pb::subscribe_kv_events_response::Item;
+
+    let mut stream = subscribe_kv_events_from(service, true)
+        .await
+        .expect("snapshot subscription should succeed once the service is built");
+    let mut stores = Vec::new();
+    loop {
+        match stream.next().await.expect("a snapshot ends with `snapshot_end`").unwrap().item {
+            Some(Item::SnapshotBlocks(blocks)) => {
+                for event in blocks.events {
+                    match event.event {
+                        Some(pb::kv_cache_event::Event::BlockStored(store)) => stores.push(store),
+                        other => panic!("expected BlockStored in GPU-only snapshot, got {other:?}"),
+                    }
+                }
+            }
+            Some(Item::SnapshotEnd(end)) => return (stores, end, stream),
+            other => panic!("expected a snapshot item, got {other:?}"),
+        }
+    }
+}
+
+/// Reads `stream` up to its batch numbered `sequence_number`.
+async fn read_kv_events_up_to(stream: &mut KvEventStream, sequence_number: u64) {
+    while next_kv_event_batch(stream).await.unwrap().sequence_number != sequence_number {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_snapshot_holds_the_device_cache_and_joins_the_stream() {
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let mut publisher = MockKvEventPublisher::bind(&ipc).await;
+    let (service, _engine_task) = kv_events_service(Some(publisher.config.clone())).await;
+
+    // Publish batch 0 with stores and no AllBlocksCleared before any subscriber connects.
+    let stores = [
+        kv_blocks_stored(&[1, 2, 3], None, &[11, 12, 13]),
+        kv_blocks_stored(&[4], Some(2), &[14]),
+        kv_blocks_stored(&[5], Some(3), &[15]),
+        // A second copy of block 1.
+        kv_blocks_stored(&[1], None, &[11]),
+    ];
+    let batch0 = kv_event_batch(stores.map(KvCacheEvent::BlockStored).to_vec());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut last_publish = None;
+    loop {
+        if last_publish.is_none_or(|t: tokio::time::Instant| t.elapsed() >= Duration::from_secs(1))
+        {
+            publisher.publish(0, &batch0).await;
+            last_publish = Some(tokio::time::Instant::now());
+        }
+        if kv_snapshot(&service).await.1.next_sequence_number > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "observer did not receive batch 0"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Block 5 loses its parent while still no live subscriber is open.
+    let removed = BlockRemoved {
+        block_hashes: vec![ExternalBlockHash::Unsigned(3)],
+        medium: Some("GPU".to_string()),
+        ..Default::default()
+    };
+    publisher
+        .publish(
+            1,
+            &kv_event_batch(vec![KvCacheEvent::BlockRemoved(removed)]),
+        )
+        .await;
+    let (stores, end, mut stream) = loop {
+        let result = kv_snapshot(&service).await;
+        if result.1.next_sequence_number == 2 {
+            break result;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "observer did not receive batch 1"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        stores,
+        [
+            kv_snapshot_store(&[1, 2, 4], &[11, 12, 14]),
+            kv_snapshot_store(&[1], &[11])
+        ]
+    );
+    assert_eq!((end.next_sequence_number, end.complete), (2, true));
+
+    // The stream continues contiguously from `end.next_sequence_number` and ends at a gap.
+    publisher
+        .publish(
+            2,
+            &kv_event_batch(vec![KvCacheEvent::BlockStored(kv_blocks_stored(
+                &[6],
+                Some(4),
+                &[16],
+            ))]),
+        )
+        .await;
+    assert_eq!(
+        next_kv_event_batch(&mut stream).await.unwrap().sequence_number,
+        2
+    );
+    publisher.publish(4, &kv_event_batch(vec![])).await;
+    let status = next_kv_event_batch(&mut stream).await.unwrap_err();
+    assert_eq!(status.code(), Code::DataLoss);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_snapshot_is_incomplete_after_lost_batches_until_the_cache_is_cleared() {
+    use vllm_engine_core_client::protocol::kv_events::AllBlocksCleared;
+
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let mut publisher = MockKvEventPublisher::bind(&ipc).await;
+    let (service, _engine_task) = kv_events_service(Some(publisher.config.clone())).await;
+    let mut live = subscribe_kv_events(&service).await.unwrap();
+    publish_kv_events_until_received(&mut publisher, 0, &mut live).await;
+
+    let cleared_then_stored = |medium: &str, hash, token_id| {
+        let cleared = KvCacheEvent::AllBlocksCleared(AllBlocksCleared {
+            medium: Some(medium.to_string()),
+        });
+        let stored = KvCacheEvent::BlockStored(kv_blocks_stored(&[hash], None, &[token_id]));
+        kv_event_batch(vec![cleared, stored])
+    };
+    publisher.publish(1, &cleared_then_stored("GPU", 1, 11)).await;
+    read_kv_events_up_to(&mut live, 1).await;
+    assert!(kv_snapshot(&service).await.1.complete);
+
+    // Batch 2 is lost: pre-gap blocks are dropped and the snapshot stays incomplete.
+    publisher
+        .publish(
+            3,
+            &kv_event_batch(vec![KvCacheEvent::BlockStored(kv_blocks_stored(
+                &[2],
+                None,
+                &[22],
+            ))]),
+        )
+        .await;
+    read_kv_events_up_to(&mut live, 3).await;
+    let (stores, end, _) = kv_snapshot(&service).await;
+    assert_eq!(
+        (stores, end.next_sequence_number, end.complete),
+        (vec![kv_snapshot_store(&[2], &[22])], 4, false)
+    );
+
+    // A non-GPU clear does not drop GPU blocks or clear `incomplete`.
+    publisher
+        .publish(
+            4,
+            &kv_event_batch(vec![KvCacheEvent::AllBlocksCleared(AllBlocksCleared {
+                medium: Some("CPU".to_string()),
+            })]),
+        )
+        .await;
+    read_kv_events_up_to(&mut live, 4).await;
+    let (stores, end, _) = kv_snapshot(&service).await;
+    assert_eq!(
+        (stores, end.next_sequence_number, end.complete),
+        (vec![kv_snapshot_store(&[2], &[22])], 5, false)
+    );
+
+    publisher.publish(5, &cleared_then_stored("GPU", 8, 18)).await;
+    read_kv_events_up_to(&mut live, 5).await;
+    let (stores, end, _) = kv_snapshot(&service).await;
+    assert_eq!(
+        (stores, end.complete),
+        (vec![kv_snapshot_store(&[8], &[18])], true)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_snapshot_can_be_opted_out_and_the_stream_still_works() {
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let mut publisher = MockKvEventPublisher::bind(&ipc).await;
+    let config = KvEventsConfig {
+        grpc_snapshot: false,
+        ..publisher.config.clone()
+    };
+    let (service, _engine_task) = kv_events_service(Some(config)).await;
+
+    let status = subscribe_kv_events_from(&service, true).await.err().unwrap();
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    let mut live = subscribe_kv_events(&service).await.unwrap();
+    publish_kv_events_until_received(&mut publisher, 0, &mut live).await;
 }
