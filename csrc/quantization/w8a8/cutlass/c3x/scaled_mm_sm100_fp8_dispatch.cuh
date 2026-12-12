@@ -18,7 +18,8 @@ using c3x::cutlass_gemm_caller;
 template <typename ElementAB_, typename ElementD_,
           template <typename, typename, typename> typename Epilogue_,
           typename TileShape, typename ClusterShape, typename KernelSchedule,
-          typename EpilogueSchedule, bool swap_ab_ = false>
+          typename EpilogueSchedule, bool swap_ab_ = false,
+          int max_swizzle_size_ = 1>
 struct cutlass_3x_gemm_sm100_fp8 {
   using ElementAB = ElementAB_;
   using ElementC = ElementD_;
@@ -38,6 +39,9 @@ struct cutlass_3x_gemm_sm100_fp8 {
 
   // Compile-time swap_ab flag
   static constexpr bool swap_ab = swap_ab_;
+
+  // Compile-time swizzle size
+  static constexpr int max_swizzle_size = max_swizzle_size_;
 
   // -----------------------------------------------------------
   // Layout definitions
@@ -233,9 +237,11 @@ void cutlass_gemm_caller_sm100_fp8(torch::stable::Tensor& out,
       Gemm::Epilogue::prepare_args(
           std::forward<EpilogueArgs>(epilogue_params)...),
       c_ptr, c_stride, c_ptr, c_stride};
+  typename GemmKernel::TileSchedulerArguments scheduler{};
+  scheduler.max_swizzle_size = Gemm::max_swizzle_size;
 
   c3x::cutlass_gemm_caller<GemmKernel>(a.device(), prob_shape, mainloop_args,
-                                       epilogue_args);
+                                       epilogue_args, scheduler);
 }
 
 template <typename InType, typename OutType, bool EnableBias,
