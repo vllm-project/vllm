@@ -1050,7 +1050,7 @@ def _enable_gfx942_dsa_topk(monkeypatch, enabled: bool = True) -> None:
 def test_gfx942_dsa_topk_kernel_selection(
     monkeypatch, gfx942_enabled: bool, overrides: dict, expected: bool
 ) -> None:
-    """MI300X/MI325X take AITER only for DSA decode at k=2048, within the
+    """MI300X/MI325X/MI308X take AITER only for DSA decode at k=2048, within the
     measured length bound and row count; everything else stays in-tree."""
     from vllm._aiter_ops import rocm_aiter_ops
 
@@ -1064,6 +1064,28 @@ def test_gfx942_dsa_topk_kernel_selection(
     )
     kwargs = long_decode_row | overrides
     assert rocm_aiter_ops.is_indexer_top_k_supported(**kwargs) is expected
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
+@pytest.mark.parametrize(
+    ("cu_count", "expected"),
+    [(304, True), (80, True), (228, False)],
+)
+def test_gfx942_dsa_decode_topk_cu_counts(
+    monkeypatch, cu_count: int, expected: bool
+) -> None:
+    """Only the gfx942 parts the bounds were measured on take FlyDSL."""
+    import vllm._aiter_ops as aiter_ops_mod
+    import vllm.platforms.rocm as rocm_platform
+    import vllm.utils.platform_utils as platform_utils
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(aiter_ops_mod, "is_aiter_found_and_supported", lambda: True)
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: 3)
+    monkeypatch.setattr(platform_utils, "num_compute_units", lambda: cu_count)
+
+    assert rocm_aiter_ops.is_gfx942_dsa_decode_top_k_enabled() is expected
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
@@ -1153,7 +1175,7 @@ def test_gfx942_flydsl_decode_topk_warmup_covers_decode(monkeypatch, tmp_path) -
 
     monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
     if not rocm_aiter_ops.is_gfx942_dsa_decode_top_k_enabled():
-        pytest.skip("Requires gfx942 at 304 CUs and AITER's FlyDSL top-k")
+        pytest.skip("Requires gfx942 at 304 or 80 CUs and AITER's FlyDSL top-k")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / "flydsl"))
     _run_gfx942_flydsl_decode_topk_warmup()

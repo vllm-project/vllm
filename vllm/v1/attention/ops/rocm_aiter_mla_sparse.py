@@ -1408,7 +1408,7 @@ def _max_decode_logits_rows(num_batched_tokens: int) -> int:
 class Gfx942FlyDslDecodeTopKKernel(
     VllmJitKernel["Gfx942FlyDslDecodeTopKKernel.CompileKey"]
 ):
-    """Warm the FlyDSL decode top-k that MI300X/MI325X run for DSA decode.
+    """Warm the FlyDSL decode top-k that MI300X/MI325X/MI308X run for DSA decode.
 
     Full decode graphs build it during capture. Any other decode step picks it
     from the batch's context length, so without warmup the first one at 16K+
