@@ -4,12 +4,16 @@
 health state, and AsyncLLM aggregates the ranks into one answer."""
 
 import asyncio
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, WeightTransferConfig
+from vllm.entrypoints.serve.instrumentator.health import router as health_router
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.engine import EngineHealthState
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -119,3 +123,94 @@ async def test_concurrent_health_checks_share_one_probe():
     await engine.check_health_generate(0.05)
 
     assert engine.engine_core.check_health_generate_async.await_count == 1
+
+
+def make_weight_transfer_core(busy: bool) -> EngineCoreProc:
+    core = object.__new__(EngineCoreProc)
+    core.vllm_config = VllmConfig(weight_transfer_config=WeightTransferConfig())
+    core.has_work = Mock(return_value=busy)  # type: ignore[method-assign]
+    core.scheduler = SimpleNamespace(pause_state=PauseState.UNPAUSED)
+    core.model_executor = SimpleNamespace(
+        is_sleeping=False, probe_forward=Mock(), collective_rpc=Mock()
+    )
+    core.set_weight_version("step-0")
+    return core
+
+
+@pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
+def test_generation_readiness_requires_committed_weights(busy):
+    core = make_weight_transfer_core(busy)
+
+    def worker_rpc(method, *_args):
+        if method == "finish_weight_update":
+            return [None]
+        assert method == "get_weight_update_state"
+        # The worker finished; only the engine's version commit is pending.
+        return ["committed"]
+
+    core.model_executor.collective_rpc.side_effect = worker_rpc
+    engine = make_async_engine(OK)
+
+    async def probe(_rank):
+        return core.check_health_generate()
+
+    engine.engine_core.check_health_generate_async.side_effect = probe
+    app = FastAPI()
+    app.include_router(health_router)
+    app.state.engine_client = engine
+
+    with TestClient(app) as client:
+        assert client.get("/health_generate").status_code == 200
+        core.model_executor.probe_forward.reset_mock()
+
+        core.finish_weight_update("step-1")
+        assert core.get_weight_info() == ("step-0", "incomplete")
+        response = client.get("/health_generate")
+        assert response.status_code == 503
+        assert response.json()["reason"] == "probe_failed"
+        assert client.get("/health").status_code == 200
+        core.model_executor.probe_forward.assert_not_called()
+
+        core.commit_weight_version("step-1")
+        assert core.get_weight_info() == ("step-1", "committed")
+        assert client.get("/health_generate").status_code == 200
+        assert core.model_executor.probe_forward.called == (not busy)
+
+
+@pytest.mark.asyncio
+async def test_weight_state_wait_can_outlive_readiness_timeout():
+    """The caller times out without cancelling the in-flight worker query."""
+    core = make_weight_transfer_core(busy=True)
+    engine = make_async_engine(OK)
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = Event()
+
+    def worker_rpc(method, *_args):
+        assert method == "get_weight_update_state"
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=10), "test did not release worker"
+        return ["committed"]
+
+    async def probe(_rank):
+        # Stand in for the separate EngineCore process without blocking the
+        # frontend's event loop. The probe and weight-state lookup are real.
+        return await asyncio.to_thread(core.check_health_generate)
+
+    core.model_executor.collective_rpc.side_effect = worker_rpc
+    engine.engine_core.check_health_generate_async.side_effect = probe
+    try:
+        with pytest.raises(EngineUnhealthyError) as exc_info:
+            await engine.check_health_generate(0.05)
+        assert exc_info.value.reason == "probe_timeout"
+        await asyncio.wait_for(started.wait(), timeout=5)
+        with pytest.raises(EngineUnhealthyError) as exc_info:
+            await engine.check_health_generate(0.05)
+        assert exc_info.value.reason == "probe_timeout"
+        assert engine.engine_core.check_health_generate_async.await_count == 1
+        core.model_executor.probe_forward.assert_not_called()
+    finally:
+        release.set()
+        if task := engine._health_probe_tasks.get(0):
+            await asyncio.wait_for(task, timeout=5)
+    core.model_executor.collective_rpc.assert_called_once()
