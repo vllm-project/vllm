@@ -780,7 +780,7 @@ def trainer_broadcast_tensor(
     # Create and broadcast the tensor
     dtype = getattr(torch, tensor_dtype)
     tensor_to_send = torch.ones(tensor_shape, dtype=dtype, device=device)
-    comm.broadcast(tensor_to_send, src=0, stream=torch.cuda.current_stream())
+    comm.broadcast(tensor_to_send, src=0, stream=torch.accelerator.current_stream())
     torch.accelerator.synchronize()
 
     return True
@@ -1219,8 +1219,8 @@ def test_sparse_nccl_checkpoint_chunks_to_ep_local_experts_cpu(monkeypatch):
         def finish_weight_update(self):
             self.order.append("finish")
 
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_, **__: None)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda *_, **__: None)
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     monkeypatch.setattr(torch.accelerator, "device_index", lambda *_: nullcontext())
 
     client = CaptureClient()
@@ -1349,8 +1349,8 @@ def _replay_sparse_patches(monkeypatch, patches, batch_bytes):
         batch_bytes,
         raising=False,
     )
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_, **__: None)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda *_, **__: None)
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     monkeypatch.setattr(torch.accelerator, "device_index", lambda *_: nullcontext())
 
     client = RecordingClient()
@@ -2993,7 +2993,7 @@ def test_nccl_worker_reuses_metadata_per_model(monkeypatch):
         master_address="127.0.0.1", master_port=29500, rank_offset=2, world_size=3
     )
     engine.init_transfer_engine(init_info)
-    monkeypatch.setattr(torch.cuda, "current_stream", MagicMock())
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock())
 
     def update(model, src, name=None, shape=None):
         engine.set_weight_update_target(model, None)
@@ -3063,7 +3063,7 @@ def _mock_group_engine(source, monkeypatch, **kwargs):
         client=RecordingClient(), source=source, packed=False, **kwargs
     )
     engine.model_update_group = MagicMock(rank=0)
-    monkeypatch.setattr(torch.cuda, "current_stream", MagicMock())
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock())
     return engine
 
 
@@ -3244,7 +3244,7 @@ def test_nccl_trainer_send_weights_raises_instead_of_hanging(monkeypatch):
         client=_BlockingClient(), source=_FailingSource(), packed=False
     )
     engine.model_update_group = MagicMock(rank=0)
-    monkeypatch.setattr(torch.cuda, "current_stream", MagicMock())
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock())
 
     started = time.perf_counter()
     try:
@@ -3343,7 +3343,7 @@ def test_sparse_nccl_trainer_send_weights_drives_client_in_order(monkeypatch):
     engine.model_update_group.device = torch.device("cpu")
     # The group is a mock, so the stream is just a handle it is handed (and a
     # handle _post_send_sync can synchronize).
-    monkeypatch.setattr(torch.cuda, "current_stream", MagicMock())
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock())
 
     engine.send_weights([_sparse_patch()])
 

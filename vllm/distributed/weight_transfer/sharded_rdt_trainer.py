@@ -787,7 +787,7 @@ class _RDTProducerServer:
         if flat.is_cuda:
             # Ray synchronizes the device under its cache lock; do it here so
             # its wait is empty.
-            torch.cuda.current_stream(flat.device).synchronize()
+            torch.accelerator.current_stream(flat.device).synchronize()
         return flat
 
     def _track_free(self, flat: torch.Tensor, offset: int) -> None:
@@ -1322,7 +1322,7 @@ class ShardedRDTTrainerWeightTransferEngine(
         device = next((t.device for t in refs.values() if t.is_cuda), None)
         if device is not None:
             ready = torch.cuda.Event(interprocess=True)
-            ready.record(torch.cuda.current_stream(device))
+            ready.record(torch.accelerator.current_stream(device))
             handle = ready.ipc_handle()
         # Storages exported last sync too (parameters, export slots) stay
         # imported; only temporaries are dropped, so the trainer can reuse them.
