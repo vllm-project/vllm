@@ -256,6 +256,89 @@ def test_glimmer_engine_has_no_gpu_sync(monkeypatch, vllm_runner) -> None:
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_glimmer_profile_covers_concurrent_videos(monkeypatch, vllm_runner) -> None:
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    arch = "MuseGlimmerForConditionalGeneration"
+    model_info = HF_EXAMPLE_MODELS.get_hf_info(arch)
+    model_info.check_available_online(on_fail="skip")
+    model_info.check_transformers_version(on_fail="skip")
+    encoded_tokens: list[int] = []
+
+    def record_encoded_tokens(module, args):
+        if isinstance(module, MuseGlimmerVisionEncoder):
+            encoded_tokens.append(args[0].shape[0] // module.merge_size**2)
+
+    rng = np.random.default_rng(0)
+    prompts = [
+        {
+            "prompt": "<|video|>Describe.",
+            "multi_modal_data": {
+                "video": rng.integers(0, 255, (128, 280, 336, 3), dtype=np.uint8)
+            },
+        }
+        for _ in range(2)
+    ]
+    with (
+        torch.nn.modules.module.register_module_forward_pre_hook(record_encoded_tokens),
+        vllm_runner(
+            model_info.default,
+            load_format="dummy",
+            enforce_eager=True,
+            max_model_len=32768,
+            max_num_seqs=16,
+            enable_chunked_prefill=True,
+            max_num_batched_tokens=16384,
+            limit_mm_per_prompt={"image": 0, "video": 1},
+            media_io_kwargs={"video": {"num_frames": 128}},
+            hf_overrides=partial(dummy_hf_overrides, model_arch=arch),
+        ) as runner,
+    ):
+        profiled_tokens = max(encoded_tokens)
+        encoded_tokens.clear()
+        outputs = runner.llm.generate(
+            prompts, SamplingParams(temperature=0, max_tokens=2)
+        )
+
+    assert [len(output.outputs[0].token_ids) for output in outputs] == [2, 2]
+    assert max(encoded_tokens) == 2 * 7680
+    assert profiled_tokens >= max(encoded_tokens)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_glimmer_engine_short_context_video(vllm_runner) -> None:
+    arch = "MuseGlimmerForConditionalGeneration"
+    model_info = HF_EXAMPLE_MODELS.get_hf_info(arch)
+    model_info.check_available_online(on_fail="skip")
+    model_info.check_transformers_version(on_fail="skip")
+    rng = np.random.default_rng(0)
+
+    with vllm_runner(
+        model_info.default,
+        load_format="dummy",
+        enforce_eager=True,
+        max_model_len=2048,
+        max_num_seqs=1,
+        enable_chunked_prefill=True,
+        max_num_batched_tokens=1024,
+        limit_mm_per_prompt={"image": 0, "video": 1},
+        mm_processor_kwargs={"max_video_frame_tokens": 576},
+        hf_overrides=partial(dummy_hf_overrides, model_arch=arch),
+    ) as runner:
+        outputs = runner.llm.generate(
+            {
+                "prompt": "<|video|>Describe.",
+                "multi_modal_data": {
+                    "video": rng.integers(0, 255, (8, 448, 784, 3), dtype=np.uint8)
+                },
+            },
+            SamplingParams(temperature=0, max_tokens=4),
+        )
+
+    assert len(outputs[0].prompt_token_ids) <= 2048
+    assert len(outputs[0].outputs[0].token_ids) == 4
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 def test_glimmer_vision_encoder_has_no_gpu_sync(
     monkeypatch, default_vllm_config, dist_init
 ) -> None:
