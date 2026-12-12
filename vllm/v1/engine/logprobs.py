@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 import itertools
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 
 import numpy as np
 
 from vllm.logprobs import (
     FlatLogprobs,
+    Logprob,
     PromptLogprobs,
     SampleLogprobs,
     append_logprobs_for_next_position,
@@ -18,10 +21,38 @@ from vllm.tokenizers.detokenizer_utils import (
     TokenizerLike,
     convert_ids_list_to_tokens,
 )
+from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
 
 NONES = itertools.repeat(None)
+DEDUP_TOKEN_IDS_MIN_ELEMENTS = 256
+DEFER_PROMPT_LOGPROBS_MIN_ELEMENTS = 16_384
+PROMPT_LOGPROBS_CHUNK_ELEMENTS = 2_048
+
+
+def _logprobs_width(tensor_width: int, num_logprobs: int) -> int:
+    return tensor_width if num_logprobs == -1 else min(tensor_width, num_logprobs + 1)
+
+
+def _append_untracked_position(
+    container: list[dict[int, Logprob] | None],
+    row_ids: list[int],
+    row_logprobs: list[float],
+    decoded_tokens: Iterable[str | None],
+    rank: int,
+    num_logprobs: int,
+) -> None:
+    if num_logprobs == -1:
+        num_logprobs = len(row_logprobs)
+    ranks = itertools.chain((rank,), range(1, num_logprobs + 1))
+    pos = {
+        token_id: gc_untrack(Logprob(logprob=logprob, rank=r, decoded_token=token))
+        for token_id, logprob, r, token in zip(
+            row_ids, row_logprobs, ranks, decoded_tokens
+        )
+    }
+    container.append(gc_untrack(pos))
 
 
 @dataclass(slots=True)
@@ -40,6 +71,10 @@ class LogprobsProcessor:
     prompt_token_id_logprobs: np.ndarray | None = None
     # False keeps sample logprobs without decoded token strings.
     detokenize_sample_logprobs: bool = True
+    # Deferred large prompt_logprobs tensors materialized cooperatively by
+    # RequestOutputCollector.get().
+    _pending_prompt_logprobs: list[LogprobsTensors] | None = None
+    _prompt_logprobs_deferred: bool = False
 
     @classmethod
     def from_new_request(
@@ -131,24 +166,38 @@ class LogprobsProcessor:
         logprobs: np.ndarray,
         ranks: np.ndarray,
         detokenize: bool,
+        token_cache: dict[int, str] | None = None,
+        replacement_ids: set[int] | None = None,
+        *,
+        untrack_objects: bool = False,
     ) -> None:
         """Appends `[n, S]` engine rows, cut to the requested width, with the
         `[n]` ranks of their sampled tokens."""
-        width = token_ids.shape[1] if num_logprobs == -1 else num_logprobs + 1
+        width = _logprobs_width(token_ids.shape[1], num_logprobs)
         token_ids, logprobs = token_ids[:, :width], logprobs[:, :width]
         decoded = (
-            self._decode_rows(token_ids, container)
+            self._decode_rows(
+                token_ids,
+                container,
+                token_cache=token_cache,
+                replacement_ids=replacement_ids,
+            )
             if detokenize and self.tokenizer is not None
             else None
         )
         if isinstance(container, FlatLogprobs):
             container.append_rows(token_ids, logprobs, ranks, decoded)
             return
+        append_fn = (
+            _append_untracked_position
+            if untrack_objects
+            else append_logprobs_for_next_position
+        )
         for i, (row_ids, row_logprobs, rank) in enumerate(
             zip(token_ids.tolist(), logprobs.tolist(), ranks.tolist())
         ):
-            append_logprobs_for_next_position(
-                container,
+            append_fn(
+                container,  # type: ignore[arg-type]
                 row_ids,
                 row_logprobs,
                 NONES if decoded is None else decoded[i * width : (i + 1) * width],
@@ -156,10 +205,28 @@ class LogprobsProcessor:
                 num_logprobs,
             )
 
+    def _fill_token_cache(
+        self,
+        unique_ids: Iterable[int],
+        token_cache: dict[int, str],
+        replacement_ids: set[int] | None,
+    ) -> None:
+        assert self.tokenizer is not None
+        missing = [tid for tid in unique_ids if tid not in token_cache]
+        if missing:
+            for tid, tok in zip(
+                missing, convert_ids_list_to_tokens(self.tokenizer, missing)
+            ):
+                token_cache[tid] = tok
+                if replacement_ids is not None and tok.endswith("\ufffd"):
+                    replacement_ids.add(tid)
+
     def _decode_rows(
         self,
         token_ids: np.ndarray,
         logprobs_source: SampleLogprobs | PromptLogprobs,
+        token_cache: dict[int, str] | None = None,
+        replacement_ids: set[int] | None = None,
     ) -> list[str]:
         """The decoded tokens of `[n, S]` rows about to be appended to
         `logprobs_source`, flattened. Rows with a byte-fallback piece are
@@ -167,7 +234,18 @@ class LogprobsProcessor:
         source's last positions and this batch's earlier rows."""
         assert self.tokenizer is not None
         width = token_ids.shape[1]
-        decoded = convert_ids_list_to_tokens(self.tokenizer, token_ids.ravel().tolist())
+        flat_ids = token_ids.ravel().tolist()
+        if token_cache is not None or len(flat_ids) > DEDUP_TOKEN_IDS_MIN_ELEMENTS:
+            if token_cache is None:
+                token_cache = {}
+                replacement_ids = set()
+            chunk_unique = dict.fromkeys(flat_ids)
+            self._fill_token_cache(chunk_unique, token_cache, replacement_ids)
+            decoded = [token_cache[tid] for tid in flat_ids]
+            if replacement_ids is not None and replacement_ids.isdisjoint(chunk_unique):
+                return decoded
+        else:
+            decoded = convert_ids_list_to_tokens(self.tokenizer, flat_ids)
         for row in sorted(
             {i // width for i, t in enumerate(decoded) if t.endswith("�")}
         ):
@@ -200,9 +278,156 @@ class LogprobsProcessor:
 
         """
         plp = self.prompt_logprobs
-        if plp:
-            self.prompt_logprobs = []
+        if plp or self._pending_prompt_logprobs:
+            self.prompt_logprobs = (
+                FlatLogprobs() if isinstance(plp, FlatLogprobs) else []
+            )
+        self._prompt_logprobs_deferred = False
         return plp
+
+    def take_pending_prompt_logprobs(
+        self,
+        container: PromptLogprobs | None,
+    ) -> Callable[[], Awaitable[None]] | None:
+        """Take deferred prompt_logprobs tensors and return an async
+        materializer that appends them to `container` cooperatively."""
+        pending = self._pending_prompt_logprobs
+        if not pending:
+            return None
+        self._pending_prompt_logprobs = None
+        if container is None:
+            return None
+
+        pending.reverse()
+
+        async def _materialize() -> None:
+            assert self.num_prompt_logprobs is not None
+            token_cache: dict[int, str] | None = (
+                {} if self.tokenizer is not None else None
+            )
+            replacement_ids: set[int] | None = (
+                set() if token_cache is not None else None
+            )
+            yielded = False
+
+            async def _yield() -> None:
+                nonlocal yielded
+                if yielded:
+                    await asyncio.sleep(0)
+                yielded = True
+
+            while pending:
+                token_ids, logprobs, ranks, *_ = pending.pop()
+                width = _logprobs_width(token_ids.shape[1], self.num_prompt_logprobs)
+                token_ids_np = token_ids.numpy()[:, :width]
+                logprobs_np = logprobs.numpy()[:, :width]
+                ranks_np = ranks.numpy()
+                chunk = PROMPT_LOGPROBS_CHUNK_ELEMENTS
+
+                if width > chunk:
+                    await self._materialize_wide_rows(
+                        container,
+                        token_ids_np,
+                        logprobs_np,
+                        ranks_np,
+                        width,
+                        chunk,
+                        token_cache,
+                        replacement_ids,
+                        _yield,
+                    )
+                else:
+                    chunk_rows = max(1, chunk // max(width, 1))
+                    for start in range(0, token_ids_np.shape[0], chunk_rows):
+                        await _yield()
+                        end = start + chunk_rows
+                        self._append_rows(
+                            container,
+                            self.num_prompt_logprobs,
+                            token_ids_np[start:end],
+                            logprobs_np[start:end],
+                            ranks_np[start:end],
+                            detokenize=True,
+                            token_cache=token_cache,
+                            replacement_ids=replacement_ids,
+                            untrack_objects=True,
+                        )
+
+        return _materialize
+
+    async def _materialize_wide_rows(
+        self,
+        container: PromptLogprobs,
+        token_ids_np: np.ndarray,
+        logprobs_np: np.ndarray,
+        ranks_np: np.ndarray,
+        width: int,
+        chunk: int,
+        token_cache: dict[int, str] | None,
+        replacement_ids: set[int] | None,
+        yield_fn: Callable[[], Awaitable[None]],
+    ) -> None:
+        is_flat = isinstance(container, FlatLogprobs)
+        for row in range(token_ids_np.shape[0]):
+            row_tids = token_ids_np[row]
+            row_lps = logprobs_np[row]
+            row_rank = int(ranks_np[row])
+            context: list[int] | None = None
+
+            def _decode_slice(sub_ids: list[int]) -> list[str]:
+                nonlocal context
+                assert token_cache is not None
+                sub_unique = dict.fromkeys(sub_ids)
+                self._fill_token_cache(sub_unique, token_cache, replacement_ids)
+                decoded = [token_cache[tid] for tid in sub_ids]
+                if replacement_ids and not replacement_ids.isdisjoint(sub_unique):
+                    if context is None:
+                        context = self._get_sampled_context_ids(container, 4)
+                    decoded = self._verify_tokens(decoded, sub_ids, context)
+                return decoded
+
+            if is_flat:
+                if token_cache is None:
+                    await yield_fn()
+                    row_decoded: list[str] | None = None
+                else:
+                    row_decoded = []
+                    for col_start in range(0, width, chunk):
+                        await yield_fn()
+                        col_end = min(col_start + chunk, width)
+                        row_decoded.extend(
+                            _decode_slice(row_tids[col_start:col_end].tolist())
+                        )
+                assert isinstance(container, FlatLogprobs)
+                container.append_rows(
+                    token_ids_np[row : row + 1],
+                    logprobs_np[row : row + 1],
+                    ranks_np[row : row + 1],
+                    row_decoded,
+                )
+            else:
+                pos: dict[int, Logprob] = {}
+                for col_start in range(0, width, chunk):
+                    await yield_fn()
+                    col_end = min(col_start + chunk, width)
+                    sub_ids = row_tids[col_start:col_end].tolist()
+                    sub_lps = row_lps[col_start:col_end].tolist()
+                    sub_decoded: Iterable[str | None] = (
+                        _decode_slice(sub_ids) if token_cache is not None else NONES
+                    )
+                    ranks_iter: Iterable[int] = (
+                        itertools.chain((row_rank,), range(1, col_end))
+                        if col_start == 0
+                        else range(col_start, col_end)
+                    )
+                    for tid, lp, r, tok in zip(
+                        sub_ids, sub_lps, ranks_iter, sub_decoded
+                    ):
+                        pos[tid] = gc_untrack(
+                            Logprob(logprob=lp, rank=r, decoded_token=tok)
+                        )
+                assert isinstance(container, list)
+                container.append(gc_untrack(pos))
 
     def pop_prompt_token_id_logprobs(self) -> np.ndarray | None:
         """Pop and return the fixed-ID prompt scores."""
@@ -349,7 +574,7 @@ class LogprobsProcessor:
 
         return decoded_tokens_list
 
-    def update_from_output(
+    def update_sample_from_output(
         self,
         output: EngineCoreOutput,
         packed_logprobs: LogprobsLists | None = None,
@@ -362,7 +587,51 @@ class LogprobsProcessor:
                 # Drop the rows of tokens trimmed at a stop string.
                 sample_logprobs = sample_logprobs.slice_request(0, num_tokens)
             self._update_sample_logprobs(sample_logprobs)
+
+    def update_prompt_logprobs(
+        self,
+        tensors: LogprobsTensors,
+        *,
+        defer_prompt_logprobs: bool = False,
+    ) -> None:
+        assert self.num_prompt_logprobs is not None
+        rows, cols = tensors.logprob_token_ids.shape
+        num_elements = rows * _logprobs_width(cols, self.num_prompt_logprobs)
+        if defer_prompt_logprobs and (
+            self._prompt_logprobs_deferred
+            or self._pending_prompt_logprobs
+            or num_elements >= DEFER_PROMPT_LOGPROBS_MIN_ELEMENTS
+        ):
+            if self._pending_prompt_logprobs is None:
+                self._pending_prompt_logprobs = []
+            self._pending_prompt_logprobs.append(tensors)
+            self._prompt_logprobs_deferred = True
+        else:
+            self._update_prompt_logprobs(tensors)
+
+    def update_prompt_from_output(
+        self,
+        output: EngineCoreOutput,
+        *,
+        defer_prompt_logprobs: bool = False,
+    ) -> None:
         if output.new_prompt_logprobs_tensors is not None:
-            self._update_prompt_logprobs(output.new_prompt_logprobs_tensors)
+            self.update_prompt_logprobs(
+                output.new_prompt_logprobs_tensors,
+                defer_prompt_logprobs=defer_prompt_logprobs,
+            )
         if output.prompt_token_id_logprobs is not None:
             self.prompt_token_id_logprobs = output.prompt_token_id_logprobs.numpy()
+
+    def update_from_output(
+        self,
+        output: EngineCoreOutput,
+        packed_logprobs: LogprobsLists | None = None,
+        output_idx: int = 0,
+        *,
+        defer_prompt_logprobs: bool = False,
+    ) -> None:
+        self.update_sample_from_output(output, packed_logprobs, output_idx)
+        self.update_prompt_from_output(
+            output, defer_prompt_logprobs=defer_prompt_logprobs
+        )
