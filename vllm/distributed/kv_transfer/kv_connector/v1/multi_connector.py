@@ -144,7 +144,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     The current logic is:
     - Load KV from the first connector that advertises available tokens from
-      get_num_new_matched_tokens(), based on the order in the config.
+      get_num_new_matched_tokens(), based on the order in the config. With
+      `load_from_longest_hit` set in `kv_connector_extra_config`, load from
+      the connector that advertises the most: a later connector replaces an
+      earlier one when it advertises at least `longest_hit_min_gain` (default
+      0) more tokens, and a tie goes to the earlier one. The chosen connector
+      loads its whole hit; hits are not combined.
     - Save to all connectors.
     """
 
@@ -208,6 +213,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # A mapping from request id to the index of the connector chosen to
         # load the request from (if any).
         self._requests_to_connector: dict[str, int] = {}
+        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        self._load_from_longest_hit = bool(
+            extra_config.get("load_from_longest_hit", False)
+        )
+        self._longest_hit_min_gain = int(extra_config.get("longest_hit_min_gain", 0))
 
         # Keeps track of *additional* remaining async saves (beyond 1) to be
         # finished per request. Not needed for async loads since we only allow
@@ -545,8 +555,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             if toks is None:
                 return (None, False)
             # The first connector that has new matched tokens will be assigned
-            # to this request.
-            if to_return[0] == 0 and toks > 0:
+            # to this request, or with load_from_longest_hit one that beats it
+            # by at least longest_hit_min_gain tokens; a tie keeps the earlier.
+            best = to_return[0]
+            if toks > best and (
+                best == 0
+                or (
+                    self._load_from_longest_hit
+                    and toks - best >= self._longest_hit_min_gain
+                )
+            ):
                 self._requests_to_connector[request.request_id] = i
                 to_return = (toks, load_async)
         return to_return

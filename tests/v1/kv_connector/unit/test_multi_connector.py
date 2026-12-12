@@ -293,6 +293,56 @@ def test_loaded_groups_follow_the_connector_serving_the_request(mc, chosen):
     mc._connectors[1 - chosen].get_loaded_kv_cache_group_ids.assert_not_called()
 
 
+_LONGEST = {"load_from_longest_hit": True}
+
+
+@pytest.mark.parametrize(
+    ("extra_config", "hits", "loader"),
+    [
+        ({}, (16, 64), 0),  # A shorter first hit shadows a longer one.
+        (_LONGEST, (16, 64), 1),
+        (_LONGEST, (64, 16), 0),
+        (_LONGEST, (32, 32), 0),  # A tie keeps config order.
+        (_LONGEST, (0, 48), 1),
+        (_LONGEST, (0, 0), None),
+        ({**_LONGEST, "longest_hit_min_gain": 64}, (16, 64), 0),
+        ({**_LONGEST, "longest_hit_min_gain": 64}, (16, 80), 1),
+        ({**_LONGEST, "longest_hit_min_gain": 64}, (0, 48), 1),
+    ],
+)
+def test_load_from_longest_hit(extra_config, hits, loader):
+    mc = _make_multi_connector(["MockConnector", "MockConnector"], **extra_config)
+    request = MagicMock(request_id="request")
+    children = cast(list[MagicMock], mc._connectors)
+    for i, (connector, toks) in enumerate(zip(children, hits)):
+        # Each child reports its own load mode, so the result names the loader.
+        connector.get_num_new_matched_tokens.return_value = (toks, i == 1)
+    expected = (0, False) if loader is None else (hits[loader], loader == 1)
+
+    assert mc.get_num_new_matched_tokens(request, 8) == expected
+    for connector in children:
+        connector.get_num_new_matched_tokens.assert_called_once_with(request, 8)
+    blocks = MagicMock()
+    mc.update_state_after_alloc(request, blocks, expected[0])
+    for i, connector in enumerate(children):
+        connector.update_state_after_alloc.assert_called_once_with(
+            request, blocks, expected[0] if i == loader else 0
+        )
+
+
+@pytest.mark.parametrize("pending", [0, 1])
+def test_longest_hit_waits_for_every_lookup(pending):
+    mc = _make_multi_connector(["MockConnector", "MockConnector"], **_LONGEST)
+    request = MagicMock(request_id="request")
+    for i, connector in enumerate(cast(list[MagicMock], mc._connectors)):
+        connector.get_num_new_matched_tokens.return_value = (
+            None if i == pending else 64,
+            False,
+        )
+
+    assert mc.get_num_new_matched_tokens(request, 0) == (None, False)
+
+
 def test_multi_connector_mem_pool_context_none(mc: MultiConnector):
     assert mc.get_mem_pool_context() is None
 
@@ -1437,8 +1487,11 @@ def test_handshake_metadata_of_subclass_reaches_every_connector():
         }
 
 
-def _make_multi_connector(connector_names: list[str]) -> MultiConnector:
-    """Build a MultiConnector wrapping the given registered connectors."""
+def _make_multi_connector(
+    connector_names: list[str], **extra_config: object
+) -> MultiConnector:
+    """Build a MultiConnector wrapping the given registered connectors, with
+    `extra_config` added to its kv_connector_extra_config."""
     connectors = [
         {
             "kv_connector": name,
@@ -1449,7 +1502,7 @@ def _make_multi_connector(connector_names: list[str]) -> MultiConnector:
     ]
     vllm_config = create_vllm_config(
         kv_connector="MultiConnector",
-        kv_connector_extra_config={"connectors": connectors},
+        kv_connector_extra_config={"connectors": connectors, **extra_config},
     )
     kv_cache_config = KVCacheConfig(
         num_blocks=0,
