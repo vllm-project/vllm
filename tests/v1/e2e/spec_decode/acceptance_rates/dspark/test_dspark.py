@@ -6,12 +6,51 @@ from dataclasses import dataclass
 import pytest
 
 from tests.evals.gsm8k.gsm8k_eval import evaluate_gsm8k_offline
+from vllm import SamplingParams
 from vllm.config import CompilationConfig
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash
 
 from ...utils import compute_acceptance_len, compute_acceptance_rate
 
 REGRESSION_TOLERANCE = 0.95
+
+
+def test_dspark_tracks_width_across_batches(vllm_runner, monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    params = SamplingParams(
+        temperature=0, max_tokens=12, min_tokens=12, ignore_eos=True
+    )
+    with vllm_runner(
+        QWEN3_DSPARK_DEEPSPEC.model,
+        max_model_len=256,
+        max_num_seqs=4,
+        max_num_batched_tokens=256,
+        enable_chunked_prefill=True,
+        enable_flashinfer_autotune=False,
+        enable_prefix_caching=False,
+        speculative_config={
+            "method": "dspark",
+            "model": QWEN3_DSPARK_DEEPSPEC.draft_model,
+            "num_speculative_tokens": 3,
+            "num_speculative_tokens_per_batch_size": [(1, 1, 3), (2, 4, 1)],
+        },
+    ) as runner:
+        observed = set()
+        dispatch = dflash.dispatch_cg_and_sync_dp
+
+        def observe(manager, num_reqs, num_tokens, **kwargs):
+            observed.add((num_reqs, kwargs["uniform_token_count"]))
+            return dispatch(manager, num_reqs, num_tokens, **kwargs)
+
+        monkeypatch.setattr(dflash, "dispatch_cg_and_sync_dp", observe)
+        for batch_size, expected_k in ((4, 1), (1, 3), (4, 1)):
+            observed.clear()
+            results = runner.llm.generate(["One plus one is"] * batch_size, params)
+            assert len(results) == batch_size
+            assert all(len(r.outputs[0].token_ids) == 12 for r in results)
+            # A final context-only step can have K=0 after the last output.
+            assert {k for n, k in observed if n == batch_size} == {expected_k}
 
 
 @dataclass(frozen=True, slots=True)

@@ -65,6 +65,7 @@ class XPressSpeculator(DFlashSpeculator):
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        query_len: int | None = None,
     ) -> None:
         # Backbone forward over all query blocks, then K Jacobi passes over each
         # request's block. Both stages are fixed-shape and loop-free per pass, so the

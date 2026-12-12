@@ -289,6 +289,7 @@ class MistralLarge4DSparkForCausalLM(nn.Module):
             start_layer_id=vllm_config.model_config.get_total_num_hidden_layers(),
             prefix=maybe_prefix(prefix, "model"),
         )
+        self.supports_scheduled_width = not self.model.position_specific
         self.has_recurrent_markov_head = self.model.joint_proj is not None
         # Shared with the target after loading.
         self.lm_head: nn.Module | None = None
