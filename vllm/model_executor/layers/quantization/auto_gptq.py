@@ -487,9 +487,7 @@ class AutoGPTQLinearMethod(LinearMethodBase):
 
         assert self.kernel is not None
         if not self.kernel.config.zero_points:
-            zp_name = self.kernel.w_zp_name
-            if zp_name is not None and hasattr(layer, zp_name):
-                delattr(layer, zp_name)
+            self.kernel._retire_unused_zp(layer)  # Keep checkpoint names for reload.
         self.kernel.process_weights_after_loading(layer)
 
     def apply(
