@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
-from utils import _extract_step_logprobs, skip_if_not_cuda_alike
+from utils import _extract_step_logprobs, skip_unsupported
 
 from vllm import LLM, SamplingParams
 from vllm._aiter_ops import is_aiter_found_and_supported
@@ -164,7 +164,7 @@ def test_vision_aiter_fa_mixed_image_batch_invariance():
     _run_mixed_image_batch_invariance("ROCM_AITER_FA")
 
 
-@skip_if_not_cuda_alike
+@skip_unsupported
 @pytest.mark.parametrize("input_type", ["image", "video"])
 @pytest.mark.parametrize(
     "mm_encoder_attn_backend",
@@ -187,7 +187,7 @@ def test_vlm_batch_invariance_bs1_vs_bsN(
     )
 
 
-@skip_if_not_cuda_alike
+@skip_unsupported
 def test_vlm_batch_invariance_default_execution(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
     _run_vlm_batch_invariance(

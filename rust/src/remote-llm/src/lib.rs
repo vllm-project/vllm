@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{Stream, StreamExt, TryStreamExt};
+use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use tokio::sync::watch;
 use tokio::time::sleep;
@@ -71,6 +72,7 @@ impl GrpcLlm {
             supports_lora: false,
             allow_missing_mm_embeddings: false,
             is_kv_consumer: false,
+            writes_aux_objects: false,
             vllm_version: "unknown".to_owned(),
             fingerprint: None,
         };
@@ -311,11 +313,18 @@ async fn generate_outputs_from_proto(
                 cache_creation_token_count: prompt_cache_creation_tokens.unwrap_or_default()
                     as usize,
             },
-            kv_transfer_params: None,
-            ec_transfer_params: None,
+            kv_transfer_params: transfer_params_from_json(
+                "kv_transfer_params_json",
+                terminal.and_then(|f| f.kv_transfer_params_json.as_deref()),
+            )?,
+            ec_transfer_params: transfer_params_from_json(
+                "ec_transfer_params_json",
+                terminal.and_then(|f| f.ec_transfer_params_json.as_deref()),
+            )?,
             sampling_mask: None,
             spec_decode_metrics: None,
             routed_experts: Default::default(),
+            aux_objects: None,
             timestamps: Default::default(),
         })
         .await;
@@ -324,6 +333,15 @@ async fn generate_outputs_from_proto(
         }
     }
     Err(remote_error("generation ended without finish info"))
+}
+
+fn transfer_params_from_json(field: &str, json: Option<&str>) -> Result<Option<Box<Value>>> {
+    json.map(|json| {
+        serde_json::from_str(json)
+            .map(|params| Box::new(Value::Object(params)))
+            .map_err(|error| remote_error(format!("invalid worker {field}: {}", error.as_report())))
+    })
+    .transpose()
 }
 
 fn finish_reason_from_proto(info: &pb::FinishInfo) -> Result<FinishReason> {

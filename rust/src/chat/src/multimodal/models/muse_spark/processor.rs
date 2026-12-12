@@ -185,21 +185,13 @@ fn least_distortion_fit(
     min_num_tokens: usize,
     max_num_tokens: usize,
 ) -> Option<(usize, usize)> {
-    let mut candidates: Vec<(i64, i64)> = Vec::with_capacity(4);
-    for nph in [i_nph.floor() as i64, i_nph.ceil() as i64] {
-        for npw in [i_npw.floor() as i64, i_npw.ceil() as i64] {
-            if !candidates.contains(&(nph, npw)) {
-                candidates.push((nph, npw));
-            }
-        }
-    }
-    candidates.sort_unstable();
-    // Deviation from the reference: on exact distortion ties the Python
-    // implementation picks the first element in CPython *set iteration order*,
-    // which is hash-dependent and not stable across interpreter versions.
-    // We deterministically pick the smallest (nph, npw) in sorted order; tied
-    // candidates distort the aspect ratio identically, so this only changes
-    // the token count within the budget (e.g. 3x3 vs 4x4 for a 100x100 image).
+    // Distortion ties go to the first candidate in the reference's
+    // `list(set(itertools.product(...)))` order.
+    let candidates = cpython_set_order(
+        [i_nph.floor() as i64, i_nph.ceil() as i64]
+            .into_iter()
+            .flat_map(|nph| [(nph, i_npw.floor() as i64), (nph, i_npw.ceil() as i64)]),
+    );
     candidates
         .into_iter()
         .filter(|&(nph, npw)| {
@@ -217,6 +209,47 @@ fn least_distortion_fit(
                 .partial_cmp(&distortion(nph_b, npw_b))
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
+}
+
+/// Iteration order of a CPython `set` built from `items` in order.
+///
+/// At most four distinct items fit the fresh 8-slot table without a resize,
+/// so only the hash and the open-addressing probe decide the order. CPython
+/// probes linearly only while `i + LINEAR_PROBES (9) <= mask`, which never
+/// holds in that table, so every collision takes the perturbed jump.
+fn cpython_set_order(items: impl IntoIterator<Item = (i64, i64)>) -> Vec<(i64, i64)> {
+    const MASK: usize = 7;
+    let mut table = [None; MASK + 1];
+    for item in items {
+        if table.contains(&Some(item)) {
+            continue;
+        }
+        let mut perturb = cpython_pair_hash(item);
+        let mut i = perturb as usize & MASK;
+        while table[i].is_some() {
+            perturb >>= 5;
+            i = (i * 5 + 1 + perturb as usize) & MASK;
+        }
+        table[i] = Some(item);
+    }
+    table.into_iter().flatten().collect()
+}
+
+/// CPython's `hash((a, b))` on 64-bit builds for small non-negative ints,
+/// whose own hash is their value.
+fn cpython_pair_hash((a, b): (i64, i64)) -> u64 {
+    const P1: u64 = 11400714785074694791;
+    const P2: u64 = 14029467366897019727;
+    const P5: u64 = 2870177450012600261;
+    let acc = [a, b].into_iter().fold(P5, |acc, lane| {
+        acc.wrapping_add((lane as u64).wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1)
+    });
+    match acc.wrapping_add(2 ^ (P5 ^ 3527539)) {
+        u64::MAX => 1546275796,
+        hash => hash,
+    }
 }
 
 /// Fallback: closest grid point between the min/max token hyperbolas.
@@ -784,9 +817,8 @@ mod tests {
     /// Golden grid-fit values produced by the vLLM reference
     /// (`models/muse_spark/common/processor.py::find_resize_target`) with
     /// 28px token patches, min 1 token, max 4096 (image) / 144 (video frame)
-    /// tokens. Exact distortion ties resolve in CPython hash order there; the
-    /// `100x100` case is such a tie and asserts this port's deterministic
-    /// (sorted-order) choice instead.
+    /// tokens. Exact distortion ties (squares between two patch counts,
+    /// 559x344, 391x736) resolve in CPython set iteration order there.
     #[test]
     fn grid_fit_matches_vllm_reference() {
         // (img_h, img_w), (target_h, target_w), (nph, npw)
@@ -796,9 +828,15 @@ mod tests {
             ((28, 28), (28, 28), (1, 1)),
             ((112, 56), (112, 56), (4, 2)),
             ((448, 448), (448, 448), (16, 16)),
-            // Tie between (3,3) and (4,4): reference picks (4,4) via CPython
-            // hash order; we deterministically pick (3,3).
-            ((100, 100), (84, 84), (3, 3)),
+            ((64, 64), (84, 84), (3, 3)),
+            ((100, 100), (112, 112), (4, 4)),
+            ((256, 256), (280, 280), (10, 10)),
+            ((512, 512), (532, 532), (19, 19)),
+            ((1024, 1024), (1036, 1036), (37, 37)),
+            ((43, 43), (28, 28), (1, 1)),
+            ((127, 127), (112, 112), (4, 4)),
+            ((547, 547), (532, 532), (19, 19)),
+            ((559, 344), (560, 336), (20, 12)),
             ((1000, 337), (1008, 336), (36, 12)),
             ((3333, 1111), (3080, 1036), (110, 37)),
             ((4096, 8192), (1260, 2520), (45, 90)),
@@ -817,8 +855,11 @@ mod tests {
 
         let video_cases: &[Case] = &[
             ((448, 448), (336, 336), (12, 12)),
-            // Tie between (3,3) and (4,4), see above.
-            ((100, 100), (84, 84), (3, 3)),
+            ((100, 100), (112, 112), (4, 4)),
+            ((256, 256), (280, 280), (10, 10)),
+            ((127, 127), (112, 112), (4, 4)),
+            ((232, 232), (224, 224), (8, 8)),
+            ((391, 736), (252, 448), (9, 16)),
             ((1000, 337), (560, 196), (20, 7)),
             ((3333, 1111), (560, 196), (20, 7)),
             ((4096, 8192), (224, 448), (8, 16)),

@@ -1652,7 +1652,7 @@ async fn responses_store_dependent_features_are_rejected() {
     let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
     let message = json["error"]["message"].as_str().expect("error message");
     assert!(
-        message.contains("tools[0]") && message.contains("web_search_preview"),
+        message.contains("tools.0.type") && message.contains("web_search_preview"),
         "{message}"
     );
 
