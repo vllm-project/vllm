@@ -50,7 +50,7 @@ group "default" {
 }
 
 group "all" {
-  targets = ["openai", "openai-ubuntu2404"]
+  targets = ["openai", "openai-ubuntu2404", "openai-ubuntu2604"]
 }
 
 # Base targets
@@ -125,6 +125,35 @@ target "openai-ubuntu2404" {
   args = {
     UBUNTU_VERSION          = "24.04"
     GDRCOPY_OS_VERSION      = "Ubuntu24_04"
+  }
+  output = ["type=docker"]
+}
+
+# Ubuntu 26.04 targets
+#
+# gdrcopy has no Ubuntu 26.04 package yet, so these targets build without it.
+# The base image and Python environment are otherwise identical.
+
+target "test-ubuntu2604" {
+  inherits = ["_common", "_labels"]
+  target   = "test"
+  tags     = ["vllm:test-ubuntu26.04"]
+  args = {
+    UBUNTU_VERSION          = "26.04"
+    GDRCOPY_OS_VERSION      = "Ubuntu24_04"
+    INSTALL_GDRCOPY         = "false"
+  }
+  output = ["type=docker"]
+}
+
+target "openai-ubuntu2604" {
+  inherits = ["_common", "_labels"]
+  target   = "vllm-openai"
+  tags     = ["vllm:openai-ubuntu26.04"]
+  args = {
+    UBUNTU_VERSION          = "26.04"
+    GDRCOPY_OS_VERSION      = "Ubuntu24_04"
+    INSTALL_GDRCOPY         = "false"
   }
   output = ["type=docker"]
 }
