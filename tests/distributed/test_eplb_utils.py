@@ -868,3 +868,57 @@ def test_initial_placement_prefers_the_given_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     np.savez(tmp_path / "plan.npz", phys2log=np.zeros((1, 2)), layer_ids=[0])
     assert initial_placement.resolve("plan.npz", (str(shipped),)) == "plan.npz"
+
+
+def test_rearrange_inplace_skips_unchanged_layers(monkeypatch):
+    from vllm.distributed.eplb import rebalance_execute
+
+    moved_layers: list[int] = []
+    monkeypatch.setattr(
+        rebalance_execute,
+        "move_to_buffer",
+        lambda **kwargs: moved_layers.append(kwargs["layer_idx"]) or object(),
+    )
+    monkeypatch.setattr(rebalance_execute, "move_from_buffer", lambda **kwargs: None)
+
+    old_map = torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3]])
+    new_map = torch.tensor([[0, 1, 2, 3], [1, 0, 2, 3], [0, 1, 2, 3]])
+    weights = [[torch.zeros((2, 2))] for _ in range(3)]
+    buf = [torch.zeros((2, 2))]
+    group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    comm = SimpleNamespace(needs_profile_buffer_reservation=False)
+
+    rebalance_execute.rearrange_expert_weights_inplace(
+        old_map, new_map, weights, buf, group, comm
+    )
+    assert moved_layers == [1]
+
+
+def test_move_to_workspace_skips_none_metadata_and_resets_rebalanced(monkeypatch):
+    from vllm.distributed.eplb.rebalance_execute import AsyncEplbLayerResult
+
+    move_called = MagicMock()
+    monkeypatch.setattr(eplb_state_module, "move_from_buffer", move_called)
+
+    model_state = _make_model_state(
+        phy2log=torch.zeros(2, 4, dtype=torch.long),
+        log2phy=torch.full((2, 4, 1), -1, dtype=torch.long),
+        logcnt=torch.ones(2, 4, dtype=torch.long),
+    )
+    model_state.model = _EplbTestModel(num_experts=4, num_redundant=0)
+    model_state.model.num_moe_layers = 2
+    model_state.rebalanced = True
+    evt = _EplbTestEvent()
+    model_state.pending_result = AsyncEplbLayerResult(
+        layer_idx=1,
+        new_physical_to_logical_map=torch.arange(4, dtype=torch.long),
+        transfer_metadata=None,
+        consumed_event=evt,
+    )
+
+    model_state._move_to_workspace(ep_rank=0)
+
+    assert not move_called.called
+    assert model_state.num_committed_layers == 2
+    assert model_state.rebalanced is False
+    assert model_state.pending_result is None
