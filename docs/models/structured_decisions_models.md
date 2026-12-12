@@ -64,7 +64,11 @@ throughput.
 
 Every read of a request starts with the state, so with
 `--enable-prefix-caching` the state is prefilled once and each further
-question prefills only its own text, then reads one token.
+question prefills only its own text, then reads one token. `usage` sums these
+reads: `input_tokens` counts each question's rendered prompt, and
+`input_tokens_details` counts the tokens its read hit in the prefix cache and
+the tokens it wrote to it. The last block of a prompt is always recomputed for
+the read token, so `cached_tokens` stays below `input_tokens`.
 
 #### Question types
 
@@ -139,7 +143,11 @@ Response, with probabilities that depend on the model:
       "confidence": 0.65
     }
   },
-  "usage": {"input_tokens": 142, "output_tokens": 3},
+  "usage": {
+    "input_tokens": 142,
+    "input_tokens_details": {"cached_tokens": 96, "cache_write_tokens": 32},
+    "output_tokens": 3
+  },
   "diagnostics": {
     "team": {"label_mass": 0.93, "argmax_is_label": true},
     "urgent": {"label_mass": 0.98, "argmax_is_label": true},

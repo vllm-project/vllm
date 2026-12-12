@@ -407,6 +407,47 @@ async def test_request_metadata_reaches_every_question(
         )
 
 
+@pytest.mark.asyncio
+async def test_usage_details_sum_cache_tokens_over_reads(serving_and_engine):
+    serving, engine = serving_and_engine
+    cache_tokens = iter([(0, 32), (96, 16)])
+
+    async def generate(prompt, params, request_id, **kwargs):
+        cached, cache_write = next(cache_tokens)
+        label_ids = params.logprob_token_ids or [0]
+        yield RequestOutput(
+            request_id=request_id,
+            prompt=None,
+            prompt_token_ids=prompt["prompt_token_ids"],
+            prompt_logprobs=None,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text="A",
+                    token_ids=[label_ids[0]],
+                    cumulative_logprob=None,
+                    logprobs=[{token_id: Logprob(-1.0) for token_id in label_ids}],
+                    finish_reason="length",
+                )
+            ],
+            finished=True,
+            num_cached_tokens=cached,
+            num_cache_creation_tokens=cache_write,
+        )
+
+    engine.generate.side_effect = generate
+    questions = two_choice_questions()
+    response = await serving.create_decision(
+        StructuredDecisionRequest(
+            state={"ticket": "My card was charged twice."},
+            questions=questions,
+        )
+    )
+    assert isinstance(response, StructuredDecisionResponse)
+    details = response.usage.input_tokens_details
+    assert (details.cached_tokens, details.cache_write_tokens) == (96, 48)
+
+
 def test_common_prefix_len():
     assert common_prefix_len([[1, 2, 3, 4], [1, 2, 3, 9, 9], [1, 2, 3]]) == 3
     assert common_prefix_len([[1, 2], [3, 4]]) == 0
