@@ -5,12 +5,14 @@ import contextlib
 import json
 import math
 import multiprocessing
+import subprocess
 import sys
 import threading
 import time
 import weakref
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from multiprocessing import connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue
@@ -404,6 +406,56 @@ def rust_frontend_args(
     return args_dict
 
 
+@dataclass(slots=True)
+class RustFrontendVerdict:
+    supported: bool
+    mm_device_do_normalize: bool = False
+    reason: str | None = None
+
+
+def probe_rust_frontend(
+    binary_path: str,
+    args: argparse.Namespace,
+    model_config: "ModelConfig | None" = None,
+) -> RustFrontendVerdict:
+    """Run `vllm-rs frontend --dry-run` to check support and capabilities."""
+    args_json = json.dumps(rust_frontend_args(args, model_config), sort_keys=True)
+    proc = subprocess.run(
+        [binary_path, "frontend", "--dry-run", "--args-json", args_json],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(
+            f"Rust frontend dry-run probe failed (exit {proc.returncode})"
+            + (f": {detail}" if detail else "")
+        )
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(
+            f"Rust frontend dry-run probe returned invalid JSON: {proc.stdout!r}"
+        ) from e
+    if not isinstance(payload, dict) or not isinstance(payload.get("supported"), bool):
+        raise RuntimeError(
+            f"Rust frontend dry-run probe returned unexpected payload: {payload!r}"
+        )
+    extra = payload.get("extra_support")
+    reason = payload.get("reason")
+    return RustFrontendVerdict(
+        supported=payload["supported"],
+        mm_device_do_normalize=(
+            bool(extra.get("mm_device_do_normalize", False))
+            if isinstance(extra, dict)
+            else False
+        ),
+        reason=reason if isinstance(reason, str) else None,
+    )
+
+
 class RustFrontendProcessManager:
     """Manages a single Rust frontend subprocess.
 
@@ -427,7 +479,6 @@ class RustFrontendProcessManager:
         model_config: "ModelConfig | None" = None,
     ):
         import os
-        import subprocess
 
         listen_fd = sock.fileno()
         input_fd = input_listener.socket.fileno()

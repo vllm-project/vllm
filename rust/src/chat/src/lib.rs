@@ -199,6 +199,7 @@ impl ChatRequestProcessor {
             .ok_or(Error::UnsupportedMultimodalRenderer)?;
         let multimodal::MultimodalInput { preprocessed, raw } = media;
         let mut features = info.prepare_preprocessed(preprocessed, token_ids.len())?;
+        info.validate_preprocessed_pixels(&features)?;
         if !raw.is_empty() {
             let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
             info.append_multimodal(
@@ -414,11 +415,26 @@ impl ChatLlm {
     /// Create a new chat facade from a text-generation facade plus a chat
     /// backend.
     pub fn new(text: TextLlm, backend: DynChatBackend) -> Self {
-        let info = text.llm().info();
+        let llm = text.llm();
+        let info = llm.info();
+        if let Some(mm_info) = backend.multimodal_model_info() {
+            mm_info.set_device_do_normalize(llm.mm_device_do_normalize());
+        }
         let processor =
             ChatRequestProcessor::new(backend, info.model_dtype, Some(info.max_model_len));
 
         Self { text, processor }
+    }
+
+    /// Verify that the backend's vision processors can serve the engine's
+    /// `mm_device_do_normalize` setting.
+    pub fn validate_mm_device_do_normalize(&self) -> Result<()> {
+        if self.text.llm().mm_device_do_normalize()
+            && let Some(info) = self.processor.backend.multimodal_model_info()
+        {
+            info.validate_mm_device_do_normalize()?;
+        }
+        Ok(())
     }
 
     /// Convenience constructor for one shared backend object that implements

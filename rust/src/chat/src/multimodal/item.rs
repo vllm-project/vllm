@@ -21,7 +21,12 @@ pub(super) fn build_batched_items(
     float_dtype: ModelDtype,
 ) -> Result<Vec<PreparedItem>> {
     let len = mm_hashes.len();
-    let tensors = tensor::collect_tensors(preprocessed, spec.primary_key(), float_dtype)?;
+    let tensors = tensor::collect_tensors(
+        preprocessed,
+        spec.primary_key(),
+        float_dtype,
+        spec.device_do_normalize(),
+    )?;
 
     let mut items = Vec::with_capacity(len);
     for (index, mm_hash) in mm_hashes.into_iter().enumerate() {

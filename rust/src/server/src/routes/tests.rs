@@ -7320,6 +7320,46 @@ async fn render_startup_mm_processor_kwargs_control_engine_features() {
     assert_ne!(features[0]["kwargs_data"], features[1]["kwargs_data"]);
 }
 
+/// With `--mm-device-do-normalize` render sends raw `uint8` pixels, which the
+/// engine normalizes on device, instead of normalized floats.
+#[tokio::test]
+async fn render_sends_raw_pixels_with_mm_device_do_normalize() {
+    use base64::Engine as _;
+
+    let mut dtypes = Vec::new();
+    for enabled in [false, true] {
+        let info = qwen_multimodal_model_info_with_options(
+            Default::default(),
+            Default::default(),
+            &Default::default(),
+        );
+        info.set_device_do_normalize(enabled);
+        let backend = Arc::new(FakeChatBackend::with_multimodal_model_info(info));
+        let mut app = build_render_router(Arc::new(RenderState {
+            text: TextRequestProcessor::new(backend.clone(), u32::MAX),
+            chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
+            ..test_render_state(None)
+        }));
+        let (status, result) = post_json(
+            &mut app,
+            "/v1/chat/completions/render",
+            render_image_request(TINY_PNG_DATA_URI),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let kwargs_data = result["features"]["kwargs_data"]["image"][0].as_str().unwrap();
+        let item = crate::mm_wire::decode_kwargs(
+            &base64::engine::general_purpose::STANDARD.decode(kwargs_data).unwrap(),
+        )
+        .unwrap();
+        let Some(MmKwargValue::Tensor(pixels)) = &item["pixel_values"].data else {
+            panic!("pixel_values should be a tensor");
+        };
+        dtypes.push(pixels.dtype);
+    }
+    assert_eq!(dtypes, [TensorDtype::Bf16, TensorDtype::U8]);
+}
+
 /// A chat render request for one image at `url`.
 fn render_image_request(url: &str) -> serde_json::Value {
     json!({
@@ -7822,6 +7862,40 @@ async fn render_chat_mm_payload_metadata_returns_metadata_without_tensors() {
     let item = decode_feature_item(&features["mm_metadata"]["image"][0]);
     assert_eq!(item.keys().collect::<Vec<_>>(), ["image_grid_thw"]);
     assert!(item["image_grid_thw"].field.keep_on_cpu());
+}
+
+/// `features` rendered without `--mm-device-do-normalize` carry normalized
+/// floats; an engine that normalizes on device would normalize them again,
+/// so generate rejects them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_float_pixels_for_device_normalizing_engine() {
+    let rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(None, Some("image-1")).await)
+            .expect("decode render response");
+    let mut ready = default_ready_response();
+    ready.mm_device_do_normalize = true;
+    let (chat, _engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-generate-device-normalize-float-pixels",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |_| {},
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "features");
+    expect_test::expect!["invalid features: invalid inline multimodal features: image pixels are bfloat16, but the engine expects raw uint8; the producer's mm_device_do_normalize must match the engine's"].assert_eq(json["error"]["message"].as_str().unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

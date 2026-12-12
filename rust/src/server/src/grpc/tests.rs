@@ -1514,9 +1514,9 @@ async fn generate_forwards_preprocessed_multimodal_features() {
             "pixel_values".to_string(),
             MmFieldElem {
                 data: Some(MmKwargValue::Tensor(WireTensor::from_raw(
-                    TensorDtype::U8,
+                    TensorDtype::F32,
                     vec![3],
-                    vec![1, 2, 3],
+                    [1.0_f32, 2.0, 3.0].iter().flat_map(|value| value.to_ne_bytes()).collect(),
                 ))),
                 field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
             },

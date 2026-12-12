@@ -827,6 +827,11 @@ class Glm5NextProfilingProcessor(BaseMultiModalProcessor[Glm5NextProcessingInfo]
         patch_size = vision_config.patch_size
         temporal_patch_size = vision_config.temporal_patch_size
         patch_dim = vision_config.in_channels * temporal_patch_size * patch_size**2
+        patch_dtype = (
+            torch.uint8
+            if info.ctx.model_config.get_multimodal_config().mm_device_do_normalize
+            else torch.float32
+        )
         data = {}
         placeholders = {}
         hashes = {}
@@ -860,7 +865,7 @@ class Glm5NextProfilingProcessor(BaseMultiModalProcessor[Glm5NextProcessingInfo]
                 [grid] * count, dtype=torch.long, device="cpu"
             )
             data[pixel_key] = torch.zeros(
-                (math.prod(grid) * count, patch_dim), dtype=torch.float32, device="cpu"
+                (math.prod(grid) * count, patch_dim), dtype=patch_dtype, device="cpu"
             )
             placeholders[modality] = [
                 PlaceholderRange(

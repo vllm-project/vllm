@@ -259,6 +259,10 @@ pub struct RenderArgs {
     /// differs.
     #[arg(long, value_enum, default_value_t)]
     dtype: DtypeArg,
+    /// Send image and video pixels as raw `uint8` for the engine to normalize
+    /// on device; set it when the engine runs with `--mm-device-do-normalize`.
+    #[arg(long)]
+    mm_device_do_normalize: bool,
     /// The maximum number of input items allowed per prompt for each
     /// modality, as a JSON object (e.g. `{"image": 16, "video": 2}`); set it
     /// to the engine's `--limit-mm-per-prompt`. Unspecified modalities
@@ -320,6 +324,7 @@ impl RenderArgs {
             lora_modules: self.lora_modules,
             language_model_only: self.language_model_only,
             dtype: self.dtype.model_dtype(),
+            mm_device_do_normalize: self.mm_device_do_normalize,
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),

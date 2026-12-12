@@ -45,6 +45,7 @@ use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 pub use render::{RenderConfig, serve_render};
 pub use routes::openai::utils::types::ReasoningEffort;
+use serde::Serialize;
 use thiserror_ext::AsReport as _;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
@@ -112,6 +113,12 @@ fn effective_served_model_names(model: &str, served_model_name: &[String]) -> Ve
     } else {
         served_model_name.to_vec()
     }
+}
+
+/// Extra optional features this frontend supports for the dry-run config.
+#[derive(Debug, Serialize)]
+pub struct DryRunExtraSupport {
+    pub mm_device_do_normalize: bool,
 }
 
 /// What a server prepares before it builds its [`Llm`].
@@ -236,6 +243,7 @@ async fn build_state(
         )
         .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
         .with_mm_processor_cache(mm_processor_cache);
+    chat.validate_mm_device_do_normalize()?;
 
     let decisions = match config.decisions_read_strategy {
         Some(DecisionsReadStrategy::NextToken) => (NextTokenReads::probe(&chat))
@@ -405,10 +413,18 @@ impl Server {
     }
 
     /// Run the startup checks of [`Self::serve`] that need neither a listener
-    /// nor the [`Llm`], then return without listening or connecting to
-    /// engine-core.
-    pub async fn dry_run(self) -> Result<()> {
-        prepare(&self.config, &self.registry, &self.llm).await.map(drop)
+    /// nor the [`Llm`], returning extra supported features without listening or
+    /// connecting to engine-core.
+    pub async fn dry_run(self) -> Result<DryRunExtraSupport> {
+        let prepared = prepare(&self.config, &self.registry, &self.llm).await?;
+        let mm_device_do_normalize = prepared
+            .backends
+            .chat_backend
+            .multimodal_model_info()
+            .is_some_and(|mm| mm.validate_mm_device_do_normalize().is_ok());
+        Ok(DryRunExtraSupport {
+            mm_device_do_normalize,
+        })
     }
 
     /// Run the server until the supplied shutdown token is cancelled.

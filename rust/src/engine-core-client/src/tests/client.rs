@@ -4557,6 +4557,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         rmp_serde::from_slice(&hex::decode(ready_response_hex).unwrap()).unwrap();
     let mut legacy_ready = serde_json::to_value(&ready_response).unwrap();
     legacy_ready.as_object_mut().unwrap().remove("effective_attention_block_size");
+    legacy_ready.as_object_mut().unwrap().remove("mm_device_do_normalize");
     legacy_ready.as_object_mut().unwrap().remove("supports_prompt_logprobs");
     legacy_ready.as_object_mut().unwrap().remove("allow_missing_mm_embeddings");
     legacy_ready.as_object_mut().unwrap().remove("is_kv_consumer");
@@ -4568,7 +4569,9 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let legacy_ready: EngineCoreReadyResponse =
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
+    assert!(!legacy_ready.mm_device_do_normalize);
     assert!(legacy_ready.supports_prompt_logprobs);
+    assert!(ready_response.mm_device_do_normalize);
     assert!(!legacy_ready.allow_missing_mm_embeddings);
     assert!(!legacy_ready.is_kv_consumer);
     assert!(!legacy_ready.writes_aux_objects);

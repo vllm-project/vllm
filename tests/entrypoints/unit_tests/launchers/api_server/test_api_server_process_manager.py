@@ -1028,3 +1028,42 @@ def test_rust_frontend_spawn_failure_cleans_up_listeners(tmp_path):
     for listener in (input_listener, output_listener):
         assert listener.socket.fileno() == -1
         assert not os.path.exists(listener.address.removeprefix("ipc://"))
+
+
+def test_probe_and_apply_rust_frontend_verdict(monkeypatch, caplog):
+    import subprocess
+
+    from vllm.entrypoints.cli.serve import _apply_rust_frontend_verdict
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+    from vllm.v1.utils import RustFrontendVerdict as Verdict
+    from vllm.v1.utils import probe_rust_frontend
+
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args(["--model", "org/m"])
+    key = "mm_device_do_normalize"
+
+    def probe(rc, out, err=""):
+        res = subprocess.CompletedProcess([], rc, out, err)
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: res)
+        return probe_rust_frontend("/bin/vllm-rs", args)
+
+    for flag in (True, False):
+        out = json.dumps({"supported": True, "extra_support": {key: flag}})
+        assert probe(0, out) == Verdict(True, flag)
+    assert probe(0, '{"supported":false,"reason":"no"}') == Verdict(False, reason="no")
+    with pytest.raises(RuntimeError, match="exit 1.*bad"):
+        probe(1, "", "bad")
+
+    for req, init, norm, exp, warns in (
+        (None, False, True, True, False),
+        (None, False, False, False, False),
+        (True, True, False, False, True),
+        (False, False, True, False, False),
+    ):
+        mm = SimpleNamespace(mm_device_do_normalize=init)
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            _apply_rust_frontend_verdict(mm, req, Verdict(True, norm))
+        assert (mm.mm_device_do_normalize, key in caplog.text) == (exp, warns)
+    with pytest.raises(RuntimeError, match="no"):
+        _apply_rust_frontend_verdict(mm, None, Verdict(False, reason="no"))
