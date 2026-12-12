@@ -1338,9 +1338,9 @@ class VllmConfig:
                 f"'{kv_offloading_backend}', connector '{config_connector}') "
                 f"with `kv_transfer_config` connector "
                 f"'{self.kv_transfer_config.kv_connector}'. "
-                f"Nest both connectors in `MultiConnector` inside "
-                f"`--kv-transfer-config` instead of setting "
-                f"`--kv-offloading-size`."
+                f"Either drop `--kv-offloading-size` and configure offloading "
+                f"in `--kv-transfer-config`, or use `MultiConnector` to "
+                f"combine it with another connector."
             )
 
         self.kv_transfer_config.kv_connector = config_connector
@@ -1351,8 +1351,8 @@ class VllmConfig:
         # Note: for `lmcache`, storage capacity is managed by the standalone
         # LMCache server process, so ``kv_offloading_size`` is not propagated.
 
-        if self.kv_transfer_config.kv_role is None:
-            self.kv_transfer_config.kv_role = "kv_both"
+        # This is the same for all backends
+        self.kv_transfer_config.kv_role = "kv_both"
 
     def _verify_aux_output_compatibility(self) -> None:
         """Reject configurations unsupported by enabled auxiliary outputs."""

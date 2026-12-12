@@ -288,12 +288,12 @@ def test_kv_offloading_size_rejects_conflicting_connector(kv_connector, kv_role)
 
 
 def test_kv_offloading_size_preserves_explicit_offloading_connector():
-    """Explicit OffloadingConnector keeps its role and extra config when sized."""
+    """Explicit OffloadingConnector keeps extra config and sets kv_both when sized."""
     vllm_config = VllmConfig(
         cache_config=CacheConfig(kv_offloading_size=4.0),
         kv_transfer_config=KVTransferConfig(
             kv_connector="OffloadingConnector",
-            kv_role="kv_producer",
+            kv_role="kv_both",
             kv_connector_extra_config={"spec_name": "TieringOffloadingSpec"},
         ),
     )
@@ -301,7 +301,7 @@ def test_kv_offloading_size_preserves_explicit_offloading_connector():
     kv_transfer_config = vllm_config.kv_transfer_config
     assert kv_transfer_config is not None
     assert kv_transfer_config.kv_connector == "OffloadingConnector"
-    assert kv_transfer_config.kv_role == "kv_producer"
+    assert kv_transfer_config.kv_role == "kv_both"
     assert kv_transfer_config.kv_connector_extra_config["spec_name"] == (
         "TieringOffloadingSpec"
     )
