@@ -16,12 +16,17 @@ from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
+    MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
 from vllm.multimodal.parse import (
@@ -48,7 +53,12 @@ from .interfaces import (
     SupportsMultiModal,
     SupportsPP,
 )
-from .pixtral import PixtralHFEncoderInfo, PixtralHFVisionModel
+from .pixtral import (
+    PixtralEncoderCudaGraphMixin,
+    PixtralHFEncoderInfo,
+    PixtralHFVisionModel,
+    _merge_patches_by_index,
+)
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -100,10 +110,11 @@ class Mistral3PatchMerger(nn.Module):
         self.vision_hidden_size = vision_hidden_size
         self.spatial_merge_size = spatial_merge_size
         self.patch_size = patch_size
-        self.merging_layer = nn.Linear(
+        self.merging_layer = ReplicatedLinear(
             vision_hidden_size * self.spatial_merge_size**2,
             vision_hidden_size,
             bias=False,
+            return_bias=False,
         )
 
     def forward(
@@ -135,6 +146,15 @@ class Mistral3PatchMerger(nn.Module):
         image_features = torch.cat(permuted_tensor, dim=0)
         image_features = self.merging_layer(image_features)
         return image_features
+
+    def forward_packed(
+        self, image_features: torch.Tensor, merge_indices: torch.Tensor | None
+    ) -> torch.Tensor:
+        """Same as `forward`, gathering blocks with `_make_merge_indices`
+        (None when spatial_merge_size is 1)."""
+        if merge_indices is not None:
+            image_features = _merge_patches_by_index(image_features, merge_indices)
+        return self.merging_layer(image_features)
 
 
 class Mistral3MultiModalProjector(nn.Module):
@@ -179,6 +199,16 @@ class Mistral3MultiModalProjector(nn.Module):
     ) -> torch.Tensor:
         image_features = self.norm(image_features)
         image_features = self.patch_merger(image_features, image_sizes)
+        return self._project(image_features)
+
+    def forward_packed(
+        self, image_features: torch.Tensor, merge_indices: torch.Tensor | None
+    ) -> torch.Tensor:
+        image_features = self.norm(image_features)
+        image_features = self.patch_merger.forward_packed(image_features, merge_indices)
+        return self._project(image_features)
+
+    def _project(self, image_features: torch.Tensor) -> torch.Tensor:
         hidden_states, _ = self.linear_1(image_features)
         hidden_states = self.act(hidden_states)
         hidden_states, _ = self.linear_2(hidden_states)
@@ -186,13 +216,6 @@ class Mistral3MultiModalProjector(nn.Module):
 
 
 class Mistral3HFEncoderInfo(PixtralHFEncoderInfo):
-    def __init__(self, hf_config: Mistral3Config, image_size: int) -> None:
-        super().__init__(hf_config)
-        self.image_size = image_size
-
-    def get_image_size(self) -> int:
-        return self.image_size
-
     def get_patch_grid_size(
         self,
         *,
@@ -422,8 +445,10 @@ class Mistral3ForConditionalGeneration(
     SupportsPP,
     SupportsEagle,
     SupportsEagle3,
+    PixtralEncoderCudaGraphMixin,
 ):
     supports_mm_device_do_normalize = True
+    supports_tower_connector_lora = True
 
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -468,7 +493,7 @@ class Mistral3ForConditionalGeneration(
         self.multimodal_config = multimodal_config
 
         # NOTE: This is a special case for Pixtral-12B in the HF-format
-        # https://huggingface.co/mistral-community/pixtral-12b/blob/main/config.json  # noqa
+        # https://huggingface.co/mistral-community/pixtral-12b/blob/main/config.json
         if (
             config.projector_hidden_act is None
             and config.vision_config.hidden_act == "gelu"
@@ -558,6 +583,23 @@ class Mistral3ForConditionalGeneration(
 
         return vision_embeddings
 
+    # -- SupportsEncoderCudaGraph --
+
+    encoder_cudagraph_pixel_key = "pixel_values"
+
+    @property
+    def encoder_cudagraph_vision_tower(self) -> PixtralHFVisionModel:
+        return self.vision_tower
+
+    @property
+    def encoder_cudagraph_spatial_merge_size(self) -> int:
+        return self.config.spatial_merge_size
+
+    def project_packed_image_features(
+        self, features: torch.Tensor, merge_indices: torch.Tensor | None
+    ) -> torch.Tensor:
+        return self.multi_modal_projector.forward_packed(features, merge_indices)
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -632,3 +674,12 @@ class Mistral3ForConditionalGeneration(
             connector="multi_modal_projector",
             tower_model="vision_tower",
         )
+
+    def get_mm_lora_token_counts(
+        self,
+        *,
+        modality: str,
+        mm_kwargs: MultiModalKwargsItem | None,
+        num_mm_embeds: int,
+    ) -> tuple[int, int]:
+        return num_mm_embeds * self.config.spatial_merge_size**2, num_mm_embeds

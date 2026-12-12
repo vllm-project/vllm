@@ -14,6 +14,7 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
+from vllm.platforms import current_platform
 
 from ..common.qsa_indexer import (
     QSACompressedKeyCache,
@@ -90,9 +91,9 @@ def _supports_fused_pre_indexer(
 class QSAIndexer(nn.Module):
     """QSA projection weights, indexer caches, and paged, weight-free selection.
 
-    ``prefix`` must be the checkpoint's indexer prefix, normally
-    ``model.layers.N.self_attn.indexer``.  Consequently the trainable names are
-    ``index_qk_proj``, ``q_layernorm`` and ``k_layernorm`` under that prefix.
+    `prefix` must be the checkpoint's indexer prefix, normally
+    `model.layers.N.self_attn.indexer`.  Consequently the trainable names are
+    `index_qk_proj`, `q_layernorm` and `k_layernorm` under that prefix.
     """
 
     def __init__(
@@ -117,6 +118,21 @@ class QSAIndexer(nn.Module):
         self.index_head_dim = int(config.indexer_head_dim)
         self.token_topk = int(config.indexer_budget)
         self.compress_ratio = int(config.indexer_compress_ratio)
+        from .ops.qsa_indexer import (
+            QSA_TOPK_BACKENDS,
+            init_gvr2,
+            use_gvr2_topk,
+        )
+
+        self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
+        if self.topk_backend not in QSA_TOPK_BACKENDS:
+            raise ValueError(
+                f"sparse_indexer_topk_backend={self.topk_backend!r} is not "
+                f"supported by Qwen4Exp QSA; use one of {QSA_TOPK_BACKENDS}"
+            )
+        # Width 64 is float4-aligned, so this only checks platform and k.
+        if use_gvr2_topk(self.topk_backend, self.token_topk // self.compress_ratio, 64):
+            init_gvr2(vllm_config.scheduler_config.max_num_batched_tokens)
         self.rotary_emb = rotary_emb
         self.use_fused_pre_indexer = _supports_fused_pre_indexer(
             rotary_emb,
@@ -153,6 +169,12 @@ class QSAIndexer(nn.Module):
             "bf16"
         )
         if self.indexer_kv_dtype == "fp8":
+            # The indexer's Triton kernels use e4m3 (fp8e4nv), which needs SM89+.
+            if not current_platform.supports_fp8():
+                raise ValueError(
+                    "indexer_kv_dtype='fp8' requires SM89+ for the Qwen4Exp QSA "
+                    "indexer; use indexer_kv_dtype='bf16' or 'auto'."
+                )
             indexer_dtype = torch.float8_e4m3fn
         elif self.indexer_kv_dtype == "bf16":
             indexer_dtype = torch.bfloat16
@@ -181,19 +203,14 @@ class QSAIndexer(nn.Module):
         )
 
     @property
-    def output_width(self) -> int:
-        """Selection (index) columns per row."""
-        return self.token_topk + self.compress_ratio - 1
+    def block_topk(self) -> int:
+        """Compressed blocks selected per row (the top-k buffer width)."""
+        return self.token_topk // self.compress_ratio
 
     @property
-    def packed_output_width(self) -> int:
-        """Packed selection-buffer width: output_width + 1.
-
-        The trailing column holds each row's valid-entry count (written by
-        the expand kernel) — never a token index; the sparse attention
-        kernel reads it as its tile-loop bound.
-        """
-        return self.output_width + 1
+    def output_width(self) -> int:
+        """Expanded token-selection columns per row (used by HiSparse)."""
+        return self.token_topk + self.compress_ratio - 1
 
     def _metadata(
         self,
@@ -218,19 +235,20 @@ class QSAIndexer(nn.Module):
         attn: "Qwen4ExpQSAAttention",
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
+        main_kv_cache: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
-        """Update indexer caches and select token indices from pre-projected Q/K.
+        """Update indexer caches and select compressed blocks from pre-projected Q/K.
 
-        Returns the packed buffer of shape [num_tokens, output_width + 1]:
-        the leading ``output_width`` columns are ``-1``-padded
-        request-relative token indices, and the trailing column is the row's
-        valid-entry count (the attention kernel's loop bound, never a token
-        index).
+        Returns the selection `[num_tokens, block_topk]`: each row's top-k
+        compressed block IDs (request-relative, valid entries first, -1
+        padded). Attention covers those blocks' tokens plus the open group's
+        causal tail, which follows from the row's query position.
 
-        With ``attn.use_fused_qsa_prepare``, the same launch also writes
-        ``attn``'s K/V into ``attn.kv_cache`` at ``slot_mapping`` and prepares
-        its Q and gate from ``qkv``, returned as the second element (None
-        otherwise). ``qkv`` and ``slot_mapping`` are only read in that mode.
+        With `attn.use_fused_qsa_prepare`, the same launch also writes
+        `attn`'s K/V into `main_kv_cache` at `slot_mapping` and prepares
+        its Q and gate from `qkv`, returned as the second element (None
+        otherwise). `qkv`, `slot_mapping` and `main_kv_cache` are only
+        read in that mode.
         """
         metadata = self._metadata()
         if metadata is None:
@@ -238,13 +256,11 @@ class QSAIndexer(nn.Module):
             if self.skip_topk and out is not None:
                 return out, None
             result = torch.full(
-                (projected_qk.shape[0], self.packed_output_width),
+                (projected_qk.shape[0], self.block_topk),
                 -1,
                 dtype=torch.int32,
                 device=projected_qk.device,
             )
-            # Inert rows carry a zero valid count (empty loop bound), not -1.
-            result[:, -1] = 0
             if out is not None:
                 out.copy_(result)
                 return out, None
@@ -252,7 +268,6 @@ class QSAIndexer(nn.Module):
 
         from .ops.qsa import qsa_compress_groups_with_ratio, qsa_store_cache_rows
         from .ops.qsa_indexer import (
-            expand_qsa_block_indices,
             qsa_select_paged_decode,
             qsa_select_paged_prefill,
         )
@@ -274,15 +289,17 @@ class QSAIndexer(nn.Module):
 
         main_outputs: tuple[torch.Tensor, torch.Tensor] | None = None
         if attn.use_fused_qsa_prepare:
-            if qkv is None or slot_mapping is None:
-                raise ValueError("fused QSA prepare requires qkv and slot_mapping")
+            if qkv is None or slot_mapping is None or main_kv_cache is None:
+                raise ValueError(
+                    "fused QSA prepare requires qkv, slot_mapping and main_kv_cache"
+                )
             q = projected_q.new_empty(
                 num_tokens,
                 self.index_n_heads,
                 self.index_head_dim,
                 dtype=self.indexer_dtype,
             )
-            main_kv_cache = attn.kv_cache.transpose(1, 2)
+            main_kv_cache = main_kv_cache.transpose(1, 2)
             if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
                 main_kv_cache = main_kv_cache.view(torch.float8_e4m3fn)
             main_outputs = qsa_prepare(
@@ -317,17 +334,12 @@ class QSAIndexer(nn.Module):
                 main_slot_mapping=slot_mapping[:num_tokens],
                 main_k_scale=attn._k_scale_float,
                 main_v_scale=attn._v_scale_float,
+                main_nvfp4=attn.kv_cache_dtype == "nvfp4",
             )
         else:
             # Unfused reference path
-            from flashinfer.norm import gemma_rmsnorm
-
             q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
-            q = gemma_rmsnorm(
-                q.reshape(-1, self.index_head_dim),
-                self.q_layernorm.weight,
-                self.q_layernorm.variance_epsilon,
-            ).reshape_as(q)
+            q = self.q_layernorm(q.reshape(-1, self.index_head_dim)).reshape_as(q)
             q = apply_qsa_rope(self.rotary_emb, positions, q)
             q = q.to(self.indexer_dtype)
 
@@ -353,10 +365,8 @@ class QSAIndexer(nn.Module):
                 self.compress_ratio,
                 rope_position_cache,
             )
-            compressed_keys = gemma_rmsnorm(
-                pooled.reshape(-1, self.index_head_dim),
-                self.k_layernorm.weight,
-                self.k_layernorm.variance_epsilon,
+            compressed_keys = self.k_layernorm(
+                pooled.reshape(-1, self.index_head_dim)
             ).reshape(-1, 1, self.index_head_dim)
             if getattr(self.rotary_emb, "mrope_section", None):
                 first_positions = first_positions.transpose(0, 1)
@@ -391,24 +401,15 @@ class QSAIndexer(nn.Module):
 
         if out is None:
             out = torch.empty(
-                num_tokens,
-                self.packed_output_width,
-                dtype=torch.int32,
-                device=q.device,
+                num_tokens, self.block_topk, dtype=torch.int32, device=q.device
             )
-        elif out.shape != (num_tokens, self.packed_output_width):
+        elif out.shape != (num_tokens, self.block_topk):
             raise ValueError("QSA selection output has an invalid shape")
 
         num_decode_tokens = compressed_metadata.num_decode_tokens
         decode_query_len = compressed_metadata.decode_query_len
         visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
-        block_indices = torch.empty(
-            num_tokens,
-            self.token_topk // self.compress_ratio,
-            dtype=torch.int32,
-            device=q.device,
-        )
-
+        block_indices = out
         # Decode requests occupy the leading rows and share one query length.
         if num_decode_tokens:
             num_decodes = compressed_metadata.num_decodes
@@ -424,6 +425,7 @@ class QSAIndexer(nn.Module):
                 self.compress_ratio,
                 decode_query_len,
                 block_indices[decode_slice],
+                self.topk_backend,
             )
 
         # Prefill requests follow the leading decode rows in the reordered batch.
@@ -441,15 +443,8 @@ class QSAIndexer(nn.Module):
                 compressed_metadata.max_query_len,
                 block_indices[prefill_slice],
                 compressed_metadata.max_seq_len,
+                self.topk_backend,
             )
-        expand_qsa_block_indices(
-            block_indices,
-            compressed_metadata.logical_positions[:num_tokens],
-            visible_blocks,
-            self.compress_ratio,
-            self.token_topk,
-            out,
-        )
         return out, main_outputs
 
 

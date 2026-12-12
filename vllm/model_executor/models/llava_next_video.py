@@ -13,6 +13,7 @@ from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.activation import get_act_fn
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.models.clip import CLIPVisionModel
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
@@ -147,13 +148,11 @@ class LlavaNextVideoProcessingInfo(BaseProcessingInfo):
     def get_num_frames_with_most_features(
         self,
         seq_len: int,
-        mm_counts: Mapping[str, int],
+        num_videos: int,
     ) -> int:
-        max_videos = mm_counts.get("video", 0)
-
         max_total_frames = self._get_max_video_frames(seq_len)
 
-        return max(max_total_frames // max(max_videos, 1), 1)
+        return max(max_total_frames // max(num_videos, 1), 1)
 
 
 class LlavaNextVideoDummyInputsBuilder(
@@ -175,7 +174,7 @@ class LlavaNextVideoDummyInputsBuilder(
     ) -> MultiModalDataDict:
         target_width, target_height = self.info.get_image_size_with_most_features()
         target_num_frames = self.info.get_num_frames_with_most_features(
-            seq_len, mm_counts
+            seq_len, mm_counts.get("video", 0)
         )
 
         return {
@@ -217,11 +216,14 @@ class LlavaNextVideoMultiModalProcessor(
                 num_video_tokens = videos.get_feature_size(item_idx)
             else:
                 assert isinstance(videos, VideoProcessorItems)
-                image_size = videos.get_frame_size(item_idx)
+                pixel_values = out_mm_kwargs["video"][item_idx][
+                    "pixel_values_videos"
+                ].data
+                assert isinstance(pixel_values, torch.Tensor)
                 num_video_tokens = self.info.get_num_video_tokens(
-                    image_width=image_size.width,
-                    image_height=image_size.height,
-                    num_frames=videos.get_num_frames(item_idx),
+                    image_width=pixel_values.shape[-1],
+                    image_height=pixel_values.shape[-2],
+                    num_frames=pixel_values.shape[0],
                 )
 
             return [video_token_id] * num_video_tokens
@@ -321,6 +323,7 @@ class LlavaNextVideoForConditionalGeneration(
     )
 
     supports_tower_connector_lora = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -344,8 +347,15 @@ class LlavaNextVideoForConditionalGeneration(
         self.pooled_grid_length = math.ceil(
             self.patch_grid_length / config.spatial_pool_stride
         )
+        image_size = vision_encoder_info.get_image_size()
+        self.tower_tokens_per_frame = vision_encoder_info.get_num_image_tokens(
+            image_width=image_size, image_height=image_size
+        )
 
         with self._mark_tower_model(vllm_config, "video"):
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             # Initialize the vision tower only up to the required feature layer
             self.vision_tower = init_vision_tower_for_llava(
                 config,
@@ -404,7 +414,7 @@ class LlavaNextVideoForConditionalGeneration(
         # NOTE: we skip the step to select the vision feature layer since
         # this is already done inside the vision tower
         image_features = vision_tower(
-            pixel_values,
+            self.input_norm(pixel_values, vision_tower.dtype),
             feature_select_strategy=self.config.vision_feature_select_strategy,
         )
         image_features = self.vision_resampler(image_features)
@@ -504,19 +514,18 @@ class LlavaNextVideoForConditionalGeneration(
 
         # Invert the spatial pooling done by `vision_resampler`: each frame
         # contributes `pooled_grid_length ** 2` tokens after the language
-        # model's placeholder count, but `patch_grid_length ** 2` tokens
-        # when it leaves the vision encoder.
+        # model's placeholder count, but `tower_tokens_per_frame` tokens
+        # inside the vision encoder (including CLIP's CLS token).
         pooled_tokens_per_frame = self.pooled_grid_length**2
-        patch_tokens_per_frame = self.patch_grid_length**2
         if (
             num_mm_embeds <= 0
             or pooled_tokens_per_frame <= 0
-            or patch_tokens_per_frame <= 0
+            or self.tower_tokens_per_frame <= 0
         ):
             return 0, 0
 
         num_frames = num_mm_embeds // pooled_tokens_per_frame
         return (
-            num_frames * patch_tokens_per_frame,
+            num_frames * self.tower_tokens_per_frame,
             num_frames * pooled_tokens_per_frame,
         )

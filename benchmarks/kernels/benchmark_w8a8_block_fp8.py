@@ -113,6 +113,9 @@ def w8a8_block_matmul(
         As.stride(-1),
         Bs.stride(1),
         Bs.stride(0),
+        A_LARGE=A.numel() > 2**31,
+        B_LARGE=B.numel() > 2**31,
+        C_LARGE=C.numel() > 2**31,
         **config,
     )
 
@@ -215,7 +218,7 @@ def benchmark_config(
     end_event = torch.Event(enable_timing=True)
 
     latencies: list[float] = []
-    for i in range(num_iters):
+    for _ in range(num_iters):
         torch.accelerator.synchronize()
         start_event.record()
         run()

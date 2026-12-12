@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unit test for the Triton ``swap_blocks_batch`` fast-path kernel."""
+"""Unit test for the Triton `swap_blocks_batch` fast-path kernel."""
 
 import pytest
 import torch
 
 from vllm.platforms import current_platform
-from vllm.v1.kv_offload.cpu.swap_blocks_triton import swap_blocks_batch
+from vllm.v1.kv_offload.cpu.platforms.cuda import swap_blocks_batch
 
 
 def _addrs(buffers: list[torch.Tensor]) -> torch.Tensor:

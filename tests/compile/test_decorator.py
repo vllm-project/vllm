@@ -15,7 +15,6 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
-from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 # This import automatically registers `torch.ops.silly.attention`
 from . import silly_attention  # noqa: F401
@@ -72,9 +71,6 @@ def test_ignore_torch_compile_decorator(use_inductor_graph_partition, monkeypatc
     # disable compile cache so that we can count the number of compilations
     # appropriately
     monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "1")
-
-    if use_inductor_graph_partition and not is_torch_equal_or_newer("2.9.0.dev"):
-        pytest.skip("inductor graph partition is only available in PyTorch 2.9+")
 
     # piecewise
     vllm_config = VllmConfig(
@@ -205,9 +201,6 @@ def test_conditional_compile_enable_if(use_inductor_graph_partition, monkeypatch
     # appropriately
     monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "1")
 
-    if use_inductor_graph_partition and not is_torch_equal_or_newer("2.9.0.dev"):
-        pytest.skip("inductor graph partition is only available in PyTorch 2.9+")
-
     vllm_config = VllmConfig(
         cache_config=CacheConfig(
             kv_sharing_fast_prefill=True,
@@ -284,3 +277,25 @@ def test_conditional_compile_enable_if(use_inductor_graph_partition, monkeypatch
         # num_cudagraph_sizes * num cudagraphable graphs to capture
     ):
         run_model(vllm_config, mod_A, cudagraph_runtime_mode)
+
+
+def test_instance_built_before_decoration_keeps_plain_call():
+    # e.g. a colocated trainer's model of a class the Transformers backend decorates
+    class Decoder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(MLP_SIZE, MLP_SIZE)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x)
+
+    trainer_model = Decoder()
+    calls = []
+    trainer_model.register_forward_pre_hook(lambda module, args: calls.append(1))
+    x = torch.randn(2, MLP_SIZE)
+    expected = trainer_model(x)
+
+    support_torch_compile(Decoder)
+
+    torch.testing.assert_close(trainer_model(x), expected)
+    assert len(calls) == 2

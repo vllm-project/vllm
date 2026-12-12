@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 import torch
 
 
-@dataclass
+@dataclass(slots=True)
 class LoRAKernelMeta:
     token_lora_mapping: torch.Tensor
     token_indices_sorted_by_lora_ids: torch.Tensor
@@ -118,16 +118,16 @@ class LoRAKernelMeta:
         no_lora = torch.all(token_lora_mapping == -1)
         self.no_lora_flag_cpu[0] = no_lora
 
-        if no_lora:
-            # Early exit. LoRA kernels will not be run.
-            return
-
         num_tokens = token_lora_mapping.size(0)
 
         # copy token lora mapping
         self.token_lora_mapping[:num_tokens].copy_(
             token_lora_mapping, non_blocking=True
         )
+
+        if no_lora:
+            # Early exit. LoRA kernels will not be run.
+            return
 
         # token_indices_sorted_by_lora_ids
         _, token_indices_sorted_by_lora_ids = torch.sort(
@@ -166,7 +166,7 @@ class LoRAKernelMeta:
 
     def meta_args(
         self,
-        token_nums: int,
+        token_nums: int | None,
         specialize_active_lora: bool,
     ) -> tuple[
         torch.Tensor,
@@ -183,8 +183,9 @@ class LoRAKernelMeta:
         unpacked directly during the lora_shrink/lora_expand function call.
 
         Args:
-            token_nums (int): Number of input tokens in the current forward
-                pass of the kernel.
+            token_nums (int | None): Number of input tokens in the current forward
+                pass. Use `None` to return the full token buffers for kernels
+                that check token bounds themselves.
             specialize_active_lora (bool): If True, report the actual active
                 LoRA count; otherwise report the padded default, which keeps
                 the kernel launch shape stable.

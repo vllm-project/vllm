@@ -9,13 +9,14 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     silu_mul_per_token_group_quant_fp8_colmajor,
     silu_mul_quant_fp8_packed_triton,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
 from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
 from vllm.utils.torch_utils import set_random_seed
 
 DEVICE = current_platform.device_type
-FLOAT8_DTYPE = torch.float8_e4m3fn
+FLOAT8_DTYPE = current_platform.fp8_dtype()
 GROUP_SIZE = 128
 
 
@@ -36,9 +37,7 @@ def reference_quant(x: torch.Tensor, use_ue8m0: bool):
     num_warps = min(max(BLOCK // 256, 1), 8)
     num_stages = 1
 
-    finfo = torch.finfo(FLOAT8_DTYPE)
-    fp8_min = finfo.min
-    fp8_max = finfo.max
+    fp8_min, fp8_max = get_fp8_min_max()
 
     _per_token_group_quant_fp8_colmajor[(M,)](
         x,
@@ -86,10 +85,6 @@ def reference_with_clamp(
 
 @pytest.mark.parametrize("T", [128, 256, 512])
 @pytest.mark.parametrize("N", [128 * 2, 256 * 2, 768 * 2, 2048 * 2, 7168 * 2])
-@pytest.mark.skipif(
-    current_platform.is_rocm(),
-    reason="ROCm does not support DeepGemm.",
-)
 def test_silu_mul_fp8_quant_deep_gemm(T: int, N: int):
     set_random_seed(42)
 
@@ -136,7 +131,9 @@ def test_silu_quant_skips_expert_padding_on_graph_replay(
     clean_x = x.clone()
     ends = torch.empty(len(counts), device=DEVICE, dtype=torch.int32)
     output_dtype = (
-        FLOAT8_DTYPE if scale_format == "packed" else current_platform.fp8_dtype()
+        torch.float8_e4m3fn
+        if scale_format == "packed"
+        else current_platform.fp8_dtype()
     )
     output = torch.empty((capacity, hidden_size), device=DEVICE, dtype=output_dtype)
 
@@ -204,10 +201,6 @@ def test_silu_quant_skips_expert_padding_on_graph_replay(
 @pytest.mark.parametrize("T", [128, 256, 512])
 @pytest.mark.parametrize("N", [128 * 2, 256 * 2, 768 * 2, 2048 * 2, 7168 * 2])
 @pytest.mark.parametrize("clamp_limit", [7.0, 10.0])
-@pytest.mark.skipif(
-    current_platform.is_rocm(),
-    reason="ROCm does not support DeepGemm.",
-)
 def test_silu_mul_fp8_quant_deep_gemm_clamp(T: int, N: int, clamp_limit: float):
     set_random_seed(42)
 
@@ -228,3 +221,40 @@ def test_silu_mul_fp8_quant_deep_gemm_clamp(T: int, N: int, clamp_limit: float):
 
     torch.testing.assert_close(output.to(torch.float32), ref_output.to(torch.float32))
     torch.testing.assert_close(output_scales, ref_output_scales)
+
+
+def _relu2_mxfp8_reference(x: torch.Tensor, group_size: int):
+    """bf16 relu(x)², then FP8 with a UE8M0 scale = amax / 448 rounded up to a
+    power of two, per `group_size` columns."""
+    y = torch.relu(x.float()).square().to(torch.bfloat16).float()
+    blocks = y.view(y.shape[0], -1, group_size)
+    amax = blocks.abs().amax(-1).clamp(min=1e-10)
+    bits = (amax * (1.0 / 448.0)).view(torch.int32)
+    exponent = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).int()
+    inv_scale = ((254 - exponent) << 23).view(torch.float32)
+    q = (blocks * inv_scale[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn)
+    return q.view(y.shape), exponent.to(torch.uint8)
+
+
+def _unpack_ue8m0(packed: torch.Tensor, rows: int, groups: int) -> torch.Tensor:
+    """[rows, groups] scale bytes from the int32 MN-major packed layout."""
+    out = packed[:rows].contiguous().view(torch.uint8).view(rows, -1)
+    return out[:, :groups]
+
+
+@pytest.mark.parametrize("group_size", [32, 128])
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
+def test_relu2_quant_matches_ue8m0_ceil(group_size: int):
+    """Non-gated ReLU²: bit-exact FP8 values and UE8M0 scales."""
+    set_random_seed(0)
+    M, N = 300, 4096
+    x = torch.randn(M, N, device=DEVICE, dtype=torch.bfloat16) * 3
+
+    q, s = silu_mul_quant_fp8_packed_triton(x, group_size=group_size, relu2=True)
+    ref_q, ref_s = _relu2_mxfp8_reference(x, group_size)
+
+    torch.testing.assert_close(
+        q.view(torch.uint8), ref_q.view(torch.uint8), atol=0, rtol=0
+    )
+    scales = _unpack_ue8m0(s, M, N // group_size)
+    torch.testing.assert_close(scales, ref_s, atol=0, rtol=0)

@@ -75,9 +75,9 @@ def apply_qsa_rmsnorm(
 class QSAIndexer(nn.Module):
     """Replicated Q/K projection plus paged, weight-free QSA selection.
 
-    ``prefix`` must be the checkpoint's indexer prefix, normally
-    ``model.layers.N.self_attn.indexer``.  Consequently the trainable names are
-    ``index_qk_proj``, ``q_layernorm`` and ``k_layernorm`` under that prefix.
+    `prefix` must be the checkpoint's indexer prefix, normally
+    `model.layers.N.self_attn.indexer`.  Consequently the trainable names are
+    `index_qk_proj`, `q_layernorm` and `k_layernorm` under that prefix.
     """
 
     def __init__(
@@ -93,8 +93,9 @@ class QSAIndexer(nn.Module):
         super().__init__()
         if vllm_config.cache_config is None:
             raise ValueError("QSA requires a paged KV cache")
-        if vllm_config.model_config.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+        model_dtype = vllm_config.model_config.dtype
+        if model_dtype not in (torch.bfloat16, torch.float16):
+            raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16")
 
         self.layer_id = int(layer_id)
         self.index_n_heads = int(config.indexer_n_heads)
@@ -138,7 +139,8 @@ class QSAIndexer(nn.Module):
         if self.indexer_kv_dtype == "fp8":
             indexer_dtype = current_platform.fp8_dtype()
         elif self.indexer_kv_dtype == "bf16":
-            indexer_dtype = torch.bfloat16
+            # The unquantized indexer cache holds keys in the model dtype.
+            indexer_dtype = model_dtype
         else:
             raise NotImplementedError(
                 f"indexer_kv_dtype={self.indexer_kv_dtype!r} is not supported "
@@ -147,7 +149,7 @@ class QSAIndexer(nn.Module):
         self.indexer_dtype = indexer_dtype
         self.raw_key_cache = QSARawKeyCache(
             head_size=self.index_head_dim,
-            dtype=torch.bfloat16,
+            dtype=model_dtype,
             cache_rope_positions=vllm_config.model_config.uses_mrope,
             prefix=f"{cache_prefix}raw_key_cache",
             cache_config=cache_config,
@@ -289,13 +291,13 @@ class QSAIndexer(nn.Module):
         slot_mapping: torch.Tensor,
         gate_out: torch.Tensor | None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-        """Prepare the indexer and ``attn``'s main attention in one launch.
+        """Prepare the indexer and `attn`'s main attention in one launch.
 
         Normalizes and rotates the index Q, compresses K and writes both side
-        caches, which replaces ``project_qk``'s norm/RoPE half and the whole of
-        ``_update_and_compress``. The same launch applies ``attn``'s QK-norm and
-        RoPE, copies its gate and writes its K/V into ``attn.kv_cache``,
-        replacing ``_project_qkv_gate`` and ``do_kv_cache_update``. Both halves
+        caches, which replaces `project_qk`'s norm/RoPE half and the whole of
+        `_update_and_compress`. The same launch applies `attn`'s QK-norm and
+        RoPE, copies its gate and writes its K/V into `attn.kv_cache`,
+        replacing `_project_qkv_gate` and `do_kv_cache_update`. Both halves
         must stay numerically interchangeable with what they replace.
         """
         num_tokens = raw_metadata.num_actual_tokens
@@ -367,6 +369,11 @@ class QSAIndexer(nn.Module):
             self.token_topk,
             self.compress_ratio,
             out,
+            single_row_decode=(
+                metadata.num_prefills == 0 and metadata.decode_query_len == 1
+            ),
+            max_seq_len=metadata.max_seq_len,
+            has_prefill=metadata.num_prefills > 0,
         )
 
     def forward(
@@ -380,13 +387,13 @@ class QSAIndexer(nn.Module):
         slot_mapping: torch.Tensor | None = None,
         gate_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
-        """Return fixed-width request-relative token indices padded with ``-1``.
+        """Return fixed-width request-relative token indices padded with `-1`.
 
-        With ``attn.use_fused_qsa_prepare``, the same launch also writes
-        ``attn``'s K/V into ``attn.kv_cache`` at ``slot_mapping`` and prepares
-        its Q and gate from ``qkv``, returned as the second element (None
-        otherwise). The gate is written into ``gate_out`` when given. ``qkv``,
-        ``slot_mapping`` and ``gate_out`` are only read in that mode.
+        With `attn.use_fused_qsa_prepare`, the same launch also writes
+        `attn`'s K/V into `attn.kv_cache` at `slot_mapping` and prepares
+        its Q and gate from `qkv`, returned as the second element (None
+        otherwise). The gate is written into `gate_out` when given. `qkv`,
+        `slot_mapping` and `gate_out` are only read in that mode.
         """
         metadata = self._metadata()
         if metadata is None:

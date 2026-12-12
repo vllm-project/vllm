@@ -31,6 +31,8 @@ def _run_prepare(
     cp_interleave: int = 1,
     draft_dcp_size: int | None = None,
     num_scheduled_tokens: int = 4,
+    attn_groups: list | None = None,
+    draft_temperature: float | None = None,
 ):
     device = torch.device(current_platform.device_type)
     max_num_reqs = 4
@@ -77,7 +79,9 @@ def _run_prepare(
     temperature = torch.zeros(max_num_reqs, dtype=torch.float32, device=device)
     seeds = torch.zeros(max_num_reqs, dtype=torch.int64, device=device)
     input_temperature = torch.tensor(
-        [0.0, 0.0, 1.0, 0.0], dtype=torch.float32, device=device
+        [0.0, 0.0, 1.0 if draft_temperature is None else draft_temperature, 0.0],
+        dtype=torch.float32,
+        device=device,
     )
     input_seeds = torch.tensor([0, 0, 17, 0], dtype=torch.int64, device=device)
     last_sampled = torch.tensor([0, 0, 99, 0], dtype=torch.int64, device=device)
@@ -106,6 +110,7 @@ def _run_prepare(
         draft_kv_cache_group_id=0,
         draft_kv_cache_group_ids=[0],
         _layer_group_idx=None,
+        attn_groups=[attn_groups or [SimpleNamespace(kernel_block_stride=0)]],
         block_tables=SimpleNamespace(
             slot_mappings=query_slot_mapping.unsqueeze(0),
             input_block_tables=[block_table],
@@ -122,6 +127,7 @@ def _run_prepare(
         max_num_tokens=max_num_tokens,
         max_model_len=128,
         sample_from_anchor=True,
+        context_kv_only=False,
     )
     with (
         patch(
@@ -154,8 +160,21 @@ def _run_prepare(
         sample_pos=sample_pos.cpu(),
         sample_idx_mapping=sample_idx_mapping.cpu(),
         temperature=temperature.cpu(),
+        input_temperature=input_temperature.cpu(),
         seeds=seeds.cpu(),
     )
+
+
+@pytest.mark.parametrize("draft_temperature", [0.0, 0.5])
+def test_prepare_dflash_inputs_copies_resolved_draft_temperature(draft_temperature):
+    out = _run_prepare(
+        target_positions=[10, 11, 12, 13],
+        block_table_values=[0, 0, 7, 8, 9, 10, 11, 12],
+        draft_temperature=draft_temperature,
+    )
+
+    assert out.temperature[2].item() == draft_temperature
+    assert out.input_temperature[2].item() == draft_temperature
 
 
 @pytest.mark.parametrize("cp_rank,cp_size", [(0, 1), (0, 2), (1, 2)])
@@ -205,6 +224,19 @@ def test_prepare_dflash_inputs_excludes_rejected_context_suffix_with_dcp():
     assert out.query_slot_mapping[:3].tolist() == [PAD_SLOT_ID, PAD_SLOT_ID, 30]
 
 
+def test_prepare_dflash_inputs_slots_step_by_block_stride():
+    # Blocks of 4 tokens that start 5 kernel blocks of 2 tokens apart.
+    group = SimpleNamespace(kernel_block_stride=5, kernel_block_size=2)
+    out = _run_prepare(
+        target_positions=[10, 11, 12, 13],
+        block_table_values=[0, 0, 7, 8, 9, 10, 11, 12],
+        attn_groups=[group],
+    )
+
+    assert out.context_slot_mapping[:2].tolist() == [72, 73]
+    assert out.query_slot_mapping[:3].tolist() == [80, 81, 82]
+
+
 def test_prepare_dflash_inputs_never_writes_the_null_block():
     # The valid context uses logical block 0 and the replacement query uses
     # logical block 1. Both map to the null block and must remain unwritable.
@@ -224,6 +256,18 @@ def test_prepare_dflash_inputs_never_writes_the_null_block():
         PAD_SLOT_ID,
         PAD_SLOT_ID,
     ]
+
+
+def test_prepare_dflash_inputs_never_writes_past_the_context_limit():
+    # The block table ends at the 128-token context limit. The last query row
+    # is at position 128; a clamped block lookup would give it slot 160, which
+    # holds the KV of position 124.
+    out = _run_prepare(
+        target_positions=[124, 125, 126, 127],
+        block_table_values=list(range(9, 41)),
+    )
+
+    assert out.query_slot_mapping[:3].tolist() == [162, 163, PAD_SLOT_ID]
 
 
 def test_prepare_dflash_inputs_compiles_once_for_all_query_lengths():

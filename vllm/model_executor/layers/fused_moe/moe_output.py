@@ -7,18 +7,18 @@ from dataclasses import dataclass
 import torch
 
 
-@dataclass
+@dataclass(slots=True)
 class UnfinalizedMoEOutput:
     """Unfinalized output of a MoE kernel.
 
-    Kernels that can stop after GEMM2 (the TRTLLM-Gen ``do_finalize=False`` path)
+    Kernels that can stop after GEMM2 (the TRTLLM-Gen `do_finalize=False` path)
     hand back their permuted, unweighted output plus the routing weights and the
     permute map, so that the top-k reduction can be fused with whatever follows
     -- the shared-expert add and the tensor-parallel all-reduce -- instead of
     running as its own kernel.
 
     The buffers are consumed as-is by the fused kernels, which index
-    ``gemm2_permuted`` by row: it must be densely packed at ``hidden_dim``, and
+    `gemm2_permuted` by row: it must be densely packed at `hidden_dim`, and
     its row count (an autotuner-dependent padded value) is never referenced.
     """
 
@@ -35,6 +35,9 @@ class UnfinalizedMoEOutput:
     # Row t * top_k + k holds route (t, k): the permute map is the identity apart
     # from its -1 slots, and the row count is num_tokens * top_k on every rank.
     route_major: bool = False
+    # [num_tokens, top_k] global expert ids, for consumers that treat routes
+    # per expert. Only set by experts that pass them on.
+    topk_ids: torch.Tensor | None = None
 
 
 def route_major_moe_output(
@@ -43,19 +46,49 @@ def route_major_moe_output(
     topk_ids: torch.Tensor,
     expert_map: torch.Tensor | None,
 ) -> UnfinalizedMoEOutput:
-    """Wrap one-row-per-route GEMM2 output; remote routes map to ``-1``."""
+    """Wrap one-row-per-route GEMM2 output; remote and padding routes
+    (`topk_ids < 0`) map to `-1`."""
     num_tokens, top_k = topk_ids.shape
     permuted_idx = torch.arange(
         num_tokens * top_k, dtype=torch.int32, device=routes.device
     ).view(num_tokens, top_k)
-    if expert_map is not None:
-        permuted_idx = permuted_idx.masked_fill(expert_map[topk_ids] < 0, -1)
     return UnfinalizedMoEOutput(
         gemm2_permuted=routes.view(num_tokens * top_k, routes.shape[-1]),
         expert_weights=topk_weights,
-        expanded_idx_to_permuted_idx=permuted_idx,
+        expanded_idx_to_permuted_idx=permuted_idx.masked_fill(
+            _skipped_routes(topk_ids, expert_map), -1
+        ),
         route_major=True,
+        topk_ids=topk_ids,
     )
+
+
+def permuted_moe_output(
+    rows: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    permuted_idx: torch.Tensor,
+) -> UnfinalizedMoEOutput:
+    """Wrap expert-sorted GEMM2 output, where `permuted_idx` holds the row of
+    each route; remote and padding routes map to `-1`."""
+    return UnfinalizedMoEOutput(
+        gemm2_permuted=rows,
+        expert_weights=topk_weights,
+        expanded_idx_to_permuted_idx=permuted_idx.view(topk_ids.shape).masked_fill(
+            _skipped_routes(topk_ids, expert_map), -1
+        ),
+        topk_ids=topk_ids,
+    )
+
+
+def _skipped_routes(
+    topk_ids: torch.Tensor, expert_map: torch.Tensor | None
+) -> torch.Tensor:
+    skipped = topk_ids < 0
+    if expert_map is not None:
+        skipped |= expert_map[topk_ids.clamp(min=0)] < 0
+    return skipped
 
 
 def convert_flashinfer_moe_output(
@@ -74,7 +107,7 @@ def convert_flashinfer_moe_output(
         do_finalize: Whether FlashInfer ran its top-k finalize step.
         num_tokens: Number of input tokens.
         top_k: Number of routed experts per token.
-        finalized_output: Optional destination passed to FlashInfer's ``output``
+        finalized_output: Optional destination passed to FlashInfer's `output`
             argument.
 
     Returns:
@@ -148,11 +181,11 @@ def convert_flashinfer_moe_output(
     )
 
 
-@dataclass
+@dataclass(slots=True)
 class MoEOutput:
     """A MoE layer's output with its final reduction still open.
 
-    Returned by layers whose MoE runs un-reduced (``reduce_results=False``) so
+    Returned by layers whose MoE runs un-reduced (`reduce_results=False`) so
     that the consumer -- typically the next layer's RMSNorm -- can fuse the
     tensor-parallel all-reduce into itself instead of paying for a standalone
     one. Keeping the shared-expert output and the routed scale separate leaves
@@ -162,7 +195,7 @@ class MoEOutput:
 
     Producers only leave the routed output unfinalized when a fused consumer can
     actually take that form -- the token ceiling and topology support are theirs
-    to check -- so an ``UnfinalizedMoEOutput`` here means the fused path applies,
+    to check -- so an `UnfinalizedMoEOutput` here means the fused path applies,
     and a consumer need not re-derive that.
     """
 

@@ -54,6 +54,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "cohere_command_tool_parser",
         "CohereCommand4ToolParser",
     ),
+    "ergo": (
+        "ergo_engine_tool_parser",
+        "ErgoEngineToolParser",
+    ),
     "ernie45": (
         "ernie45_tool_parser",
         "Ernie45ToolParser",
@@ -81,6 +85,10 @@ _TOOL_PARSERS_TO_REGISTER = {
     "granite4": (
         "granite4_tool_parser",
         "Granite4ToolParser",
+    ),
+    "granite_toolcall_parser": (
+        "granite_toolcall_parser",
+        "GraniteToolCallToolParser",
     ),
     "hermes": (
         "hermes_tool_parser",
@@ -113,10 +121,6 @@ _TOOL_PARSERS_TO_REGISTER = {
     "internlm": (
         "internlm2_tool_parser",
         "Internlm2ToolParser",
-    ),
-    "jamba": (
-        "jamba_tool_parser",
-        "JambaToolParser",
     ),
     "lfm2": (
         "lfm2_tool_parser",
@@ -179,17 +183,17 @@ _TOOL_PARSERS_TO_REGISTER = {
         "Plamo3EngineToolParser",
     ),
     "muse": (
-        "muse_tool_parser",
-        "MuseToolParser",
+        "muse_engine_tool_parser",
+        "MuseEngineToolParser",
     ),
     "muse_glimmer": (
         "muse_glimmer_tool_parser",
         "MuseGlimmerToolParser",
     ),
     # Alias of "muse".
-    "musespark1x": (
-        "muse_tool_parser",
-        "MuseToolParser",
+    "musespark": (
+        "muse_engine_tool_parser",
+        "MuseEngineToolParser",
     ),
     "openai": (
         "gptoss_tool_parser",
@@ -217,6 +221,14 @@ _TOOL_PARSERS_TO_REGISTER = {
     "qwen3_xml": (
         "qwen3_engine_tool_parser",
         "Qwen3EngineToolParser",
+    ),
+    "qwen4": (
+        "qwen4_engine_tool_parser",
+        "Qwen4EngineToolParser",
+    ),
+    "ripple": (
+        "ripple_engine_tool_parser",
+        "RippleEngineToolParser",
     ),
     "seed_oss": (
         "seed_oss_engine_tool_parser",
@@ -257,6 +269,15 @@ _TOOL_PARSERS_TO_REGISTER = {
     "apertus": (
         "apertus_tool_parser",
         "ApertusToolParser",
+    ),
+    "zaya": (
+        "zaya_engine_tool_parser",
+        "ZayaEngineToolParser",
+    ),
+    # Alias of "zaya", the name Zyphra's model cards use.
+    "zaya_xml": (
+        "zaya_engine_tool_parser",
+        "ZayaEngineToolParser",
     ),
 }
 
