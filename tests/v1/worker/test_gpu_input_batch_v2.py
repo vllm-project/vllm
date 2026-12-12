@@ -11,7 +11,7 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
-from vllm.v1.worker.gpu import cp_utils
+from vllm.v1.worker.gpu import cp_utils, input_batch
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import (
@@ -267,3 +267,33 @@ def test_single_token_sampled_counts_ignore_stale_buffer():
     seq_lens.copy_(torch.tensor([6, 5, 8, 9]))
     sampled, _ = get_num_sampled_and_rejected(buf[:4], *args)
     assert sampled.tolist() == [1, 1, 1, 1]
+
+
+def test_scalar_input_batch_kernels_launch_with_single_warp(monkeypatch):
+    """Pure-scalar in-place counter kernels must launch with num_warps=1."""
+    recorded: dict[str, tuple[tuple[int, ...], dict[str, object]]] = {}
+
+    class FakeKernel:
+        def __init__(self, key: str):
+            self.key = key
+
+        def __getitem__(self, grid):
+            return lambda *a, **kw: recorded.__setitem__(self.key, (grid, kw))
+
+    for name in (
+        "_get_num_sampled_and_rejected_kernel",
+        "_post_update_num_computed_tokens_kernel",
+    ):
+        monkeypatch.setattr(input_batch, name, FakeKernel(name))
+
+    t = torch.tensor([1, 2], dtype=torch.int32)
+    cu = torch.tensor([0, 1, 3], dtype=torch.int32)
+    input_batch.get_num_sampled_and_rejected(t, t, cu, t, t)
+    input_batch.post_update_num_computed_tokens(t, t, cu)
+
+    for name in (
+        "_get_num_sampled_and_rejected_kernel",
+        "_post_update_num_computed_tokens_kernel",
+    ):
+        assert recorded[name][0] == (2,)
+        assert recorded[name][1].get("num_warps") == 1

@@ -583,6 +583,8 @@ def get_num_sampled_and_rejected(
         idx_mapping,
         prefill_len,
         IS_SINGLE_TOKEN=single_token,
+        # Single warp avoids cross-warp reads after the in-place update.
+        num_warps=1,
     )
     return num_sampled, num_rejected
 
@@ -740,6 +742,8 @@ def post_update_num_computed_tokens(
         idx_mapping,
         num_computed_tokens,
         query_start_loc,
+        # Single warp avoids cross-warp reads after the in-place update.
+        num_warps=1,
     )
 
 
