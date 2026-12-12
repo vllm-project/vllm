@@ -168,12 +168,13 @@ Tuning:
 
 - **Tune the weight first.** Holds usually end on `cost` before `T`, so the weight alone trades TTFT against ITL.
 - **Lowering `T` far enough makes it the control instead**: once most releases are `deadline`, the weight has little effect, and TTFT falls at the cost of ITL and, at high load, throughput.
-- **Check whether `T` is binding** in the summary DP rank 0 logs every 30 s (`DP prefill hold: cost=... deadline=... wait=... | ...`): it is when `deadline` is a sizeable share of `cost + deadline`.
+- **Check whether `T` is binding** in the summary DP rank 0 logs every 30 s (`Prefill hold: cost=... deadline=... wait=... | ...`): it is when `deadline` is a sizeable share of `cost + deadline`.
 
 Notes and limitations:
 
-- Requires `--data-parallel-size > 1` on a MoE model and cannot be combined with `--prefill-schedule-interval > 1` or `--pipeline-parallel-size > 1`.
-- Performs a per-step DP CPU all-reduce (overriding `--dp-sync-interval`), which may add overhead on high-latency multi-node networks with very short decode steps.
+- Also works without data parallelism, and on the DP ranks of a dense model, which run independently: there each engine holds its own prefills, with no DP all-reduce, to run them in fewer mixed steps.
+- Cannot be combined with `--prefill-schedule-interval > 1` or `--pipeline-parallel-size > 1`.
+- With data parallelism on a MoE model, performs a per-step DP CPU all-reduce (overriding `--dp-sync-interval`), which may add overhead on high-latency multi-node networks with very short decode steps.
 - The step-cost model is calibrated for text prefills; multimodal vision encoder time is not modeled separately.
 - Every request weighs the same: with `--scheduling-policy priority`, a high-priority request is held as long as any other.
 - Has no effect on prefill-only or decode-only instances of disaggregated serving.

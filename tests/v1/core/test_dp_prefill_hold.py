@@ -7,7 +7,6 @@ import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler
 from tests.v1.kv_connector.unit.utils import MockKVConfig
-from vllm.config import ModelConfig
 from vllm.v1.core.sched import dp_prefill_hold as dph
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHoldPolicy, _RankRow
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -20,12 +19,7 @@ T_DEC = 0.025
 RANKS = 8
 # Extra ms of a mixed step: fixed F, slowest-rank a * M, total b * S.
 TRUTH = (15.0, 12.0, 3.0)
-
-
-@pytest.fixture(autouse=True)
-def _moe_model(monkeypatch):
-    """The hold needs DP on a MoE model; the dense test model stands in."""
-    monkeypatch.setattr(ModelConfig, "is_moe", property(lambda self: True))
+ALONE_TRUTH = (20.0, 15.0, 0.0)
 
 
 def _row(
@@ -79,6 +73,20 @@ def _policy(max_wait: float = T) -> PrefillHoldPolicy:
     return PrefillHoldPolicy(
         max_wait, ttft_weight=1.0, token_budget=8192, input_budget=8192
     )
+
+
+def _alone_step(tokens: int, scale: float = 1.0) -> list[_RankRow]:
+    """A measured mixed step of an engine that steps alone, where `M == S`."""
+    period = T_DEC + scale * _extra_ms([tokens], ALONE_TRUTH) / 1e3
+    return [_row(done=1, period=period, done_tokens=tokens, decodes=16)]
+
+
+def _warm_alone(hold: PrefillHoldPolicy, rng: random.Random) -> None:
+    """`_warm` for an engine that steps alone."""
+    for _ in range(4):
+        hold.update([_row(done=1, period=T_DEC, decodes=16)])
+    for _ in range(100):
+        hold.update(_alone_step(rng.randint(256, 8192), rng.uniform(0.99, 1.01)))
 
 
 def _one_rank_queued(
@@ -306,12 +314,80 @@ def _hold_scheduler(max_wait: float = T, **kwargs):
     return scheduler, hold
 
 
-@pytest.mark.parametrize(("dp_size", "is_moe"), [(1, True), (2, False)])
-def test_requires_dp_on_a_moe_model(monkeypatch, dp_size: int, is_moe: bool):
-    """Only the DP engine core of a MoE model feeds the hold."""
-    monkeypatch.setattr(ModelConfig, "is_moe", property(lambda self: is_moe))
-    with pytest.raises(ValueError, match="requires data parallelism"):
-        create_scheduler(enable_prefill_hold=True, data_parallel_size=dp_size)
+def test_scheduler_updates_the_hold_without_dp():
+    """Without DP no state sync feeds the hold, so the scheduler updates it
+    from its own row before each step and applies the decision in that step.
+    Once every request has left the hold resets, so the idle gap is not timed
+    as a step."""
+    scheduler = create_scheduler(enable_prefill_hold=True)
+    hold = scheduler.prefill_hold
+    assert hold is not None and scheduler.collect_dp_state() is None
+    _warm_alone(hold.policy, random.Random(0))
+
+    dec, new = create_requests(num_requests=2, num_tokens=8, req_ids=["d", "n"])
+    scheduler.add_request(dec)
+    _finish_step(scheduler, scheduler.schedule())
+    scheduler.add_request(new)
+    # A negligible TTFT weight holds the new prefill behind the decode.
+    hold.policy.ttft_weight = 1e-9
+    output = scheduler.schedule()
+    assert set(output.num_scheduled_tokens) == {"d"} and hold.hold
+    _finish_step(scheduler, output)
+    hold.policy.ttft_weight = 1e4
+    output = scheduler.schedule()
+    assert "n" in output.num_scheduled_tokens and not hold.hold
+    _finish_step(scheduler, output)
+    # With nothing queued, the same weight as before holds idle.
+    hold.policy.ttft_weight = 1e-9
+    _finish_step(scheduler, scheduler.schedule())
+    assert hold.hold
+
+    scheduler.finish_requests(["d", "n"], RequestStatus.FINISHED_ABORTED)
+    assert not hold.hold and hold.local_row().done == 0
+
+
+def test_single_rank_2d_fit_ski_rental_and_collinear_rescale():
+    """On a single engine (M == S), the cost model learns 2D (F + a * M),
+    Online Ski-Rental holds small prefills to amortize F while releasing full
+    batches immediately, and repeated identical full batches preserve (F, a)
+    ratios instead of dumping a * M into F."""
+    hold = _policy()
+    _warm_alone(hold, random.Random(0))
+    f_true, a_true, _ = ALONE_TRUTH
+    cost = hold._cost
+    assert cost.has_2d and not cost.has_3d
+    assert cost.f == pytest.approx(f_true, rel=0.1)
+    assert cost.a == pytest.approx(a_true, rel=0.1)
+    assert cost.b == 0.0
+
+    # Small prefill holds via Ski-Rental, then releases via "cost".
+    small = [_row(period=T_DEC, decodes=16, work=1, x=1024, queued=1)]
+    assert hold.update(small) == "wait"
+    reason = ""
+    for _ in range(200):
+        reason = hold.update(small)
+        if reason != "wait":
+            break
+    assert reason == "cost"
+
+    # Full budget has zero F waste and releases immediately.
+    budget = hold.prefill_budget(16)
+    full_queued = [_row(period=T_DEC, decodes=16, work=1, x=budget, queued=1)]
+    assert hold.update(full_queued) == "cost"
+
+    # Repeated identical full batches decay var(M) -> 0: preserve (F, a) ratios.
+    f0, a0 = cost.f, cost.a
+    for _ in range(2500):
+        hold.update(_alone_step(8192))
+    assert cost.f > 0 and cost.a > 0 and cost.b == 0.0
+    assert cost.a / cost.f == pytest.approx(a0 / f0, rel=0.15)
+    # A 2x step-time shift in collinear steady state rescales uniformly.
+    for _ in range(500):
+        hold.update(_alone_step(8192, 2.0))
+    assert cost.a / cost.f == pytest.approx(a0 / f0, rel=0.15)
+    assert cost.predict_ms(8.192, 8.192) == pytest.approx(
+        2.0 * (f_true + a_true * 8.192), rel=0.1
+    )
 
 
 def test_rejects_pipeline_parallelism():
