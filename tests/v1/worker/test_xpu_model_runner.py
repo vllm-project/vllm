@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
 
-from tests.utils import fork_new_process_for_each_test
+from tests.utils import fork_new_process_for_each_test, spawn_new_process_for_each_test
 from vllm.platforms import current_platform
 from vllm.v1.worker.xpu_model_runner import _torch_cuda_wrapper
 
@@ -46,7 +46,7 @@ def test_torch_cuda_wrapper_allows_dynamo_handler_registration() -> None:
     TorchInGraphFunctionVariable._get_handlers()
 
 
-@fork_new_process_for_each_test
+@spawn_new_process_for_each_test
 def test_torch_cuda_wrapper_event_is_a_class() -> None:
     """`torch.cuda.Event | None` annotations must evaluate under the shim."""
     with _torch_cuda_wrapper():
