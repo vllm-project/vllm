@@ -450,6 +450,91 @@ reset waits at most 60 seconds.
   one Store across PP sizes, as a PP size or per-range layer counts. See
   [Sharing one Store across PP sizes](#sharing-one-store-across-pp-sizes). Unset by default.
 
+#### Transfer robustness and load latency
+
+Every option below is off by default.
+
+- `store_op_failover` (bool): Bound every store get and put by
+  `store_op_timeout_s` (float, default `30.0`). A get or put that does not
+  return in time counts as a failed load (the request recomputes those
+  tokens) or a dropped put. The stuck call cannot be cancelled, so until it
+  returns, later calls of that transfer thread fail fast instead of queueing
+  behind it; a put that completes late has its keys removed.
+- `lookup_store_timeout_s` (float): With
+  `VLLM_MOONCAKE_STORE_SELECTIVE_LEASE`, bound a lookup's probe and leases
+  together; a lookup that runs out is a miss. Must be below
+  `lookup_timeout_s`. Unset: no extra bound. With the selective lease the
+  lookup server also checks at startup that the master answers
+  `batch_probe_key` (Mooncake 0.3.14 or newer).
+- `load_recv_threads` (int): Number of KV-load receive threads; overrides
+  `VLLM_MOONCAKE_LOAD_RECV_THREADS`.
+- `lookup_at_arrival` (bool): Start the store lookup when the request
+  arrives at the engine core, before the scheduler adds it, so the result is
+  ready at its first schedule. Not bounded by `lookup_prefetch_limit`.
+- `load_at_bind` (bool): Issue a step's async loads when the model runner
+  binds the step's metadata, right before it launches the forward, instead of
+  after the launch. Each load waits for the GPU work queued before it.
+- `early_load` (bool): On a KV consumer with one worker per engine, at most
+  two batches in flight and no pipeline parallelism, hand an async load to the
+  worker as soon as the scheduler allocates its blocks, while the previous
+  step is still running. The connector asks the scheduler for settled block
+  allocation, and a load whose blocks an in-flight step may still use goes
+  with the step's metadata instead.
+
+#### Hybrid-model (Mamba "align") store policies
+
+Every option below is off by default.
+
+- `lookup_from_local_hit` (bool): With fine-grained (sub-block) prefix hits,
+  probe the store only from the scheduler block that contains the local GPU
+  prefix-cache hit. Units below it are on the GPU and are never loaded from
+  the store, so a long prompt that mostly hits the GPU cache costs a few
+  hundred key probes instead of one per hash block, group and rank. If the
+  local hit shrinks (eviction) before the request is admitted, admission
+  probes the store again from the new local hit, blocking that scheduler step.
+- `lookup_rep_keys` (bool): Probe one representative key per hash unit and
+  class of KV cache groups (same lookup rule, Store chunk size, key-namespace
+  count and state kind) instead of every group and rank namespace. The keys
+  the resulting hit loads are then checked in every namespace (by the
+  selective lease, or by a second probe), and a hit that does not check out
+  redoes the lookup with every key probed, so hits are exact.
+- `prune_superseded_checkpoints` (bool): Once a request stores its first
+  boundary state beyond the prefix it resumed from, remove that resume point's
+  state keys and sub-chunk partial-tail keys from the store. Multi-turn
+  sessions otherwise leave one dead checkpoint per turn, which fills the pool.
+  Removal waits `prune_delay_s` (default `65`) so the read lease that the
+  lookup or load granted (the master's `--default_kv_lease_ttl`, 60 s by
+  default) has run out; keys still leased are retried every `prune_delay_s`,
+  up to `prune_max_attempts` (default `10`) attempts. A branch that later
+  resumes from a pruned point recomputes it.
+  - `prune_policy`: `"resume"` (default) prunes the state the request resumed
+    from; `"lag1"` prunes the state that state's producer resumed from, and the
+    resume point itself only after `prune_lag_ttl_s` (default `330`), so a
+    request diverging a little before the previous prompt's end still finds a
+    state. The producer's resume point is recorded in the store next to each
+    state (an `#origin` object), so it works across engines.
+- `store_state_tail_tokens` (int): Store only the boundary states at or after
+  the last scheduler block boundary at or below `prefill end - this many
+  tokens`. Later turns resume from the prompt-tail (or extra-tail) checkpoint,
+  almost never from interior boundaries, whose states only displace prefix KV
+  in the host tier. Default: `0` (store every retained boundary state).
+- `store_window_tails_at_states` (bool): Sliding-window groups also store the
+  window tail ending at every Mamba state a request stores (a shared-prefix
+  junction or the extra pre-tail checkpoint), so those states can be hit; by
+  default only the prompt's replay boundaries keep a window tail. Default:
+  `false`.
+- `store_tail_rows` (bool): Store a partial tail block of a full-attention
+  group (a prompt or checkpoint that ends inside a block, e.g. with a
+  `prefix_match_unit` below the block size) as an object holding only its
+  first rows, rounded up to whole token units of each layer view, instead of
+  the whole block. Loads size each object by the boundary it was stored at.
+  The object size changes, so these keys live in their own namespace
+  (`@store_tail:rows1`) and never mix with whole-block tails. Groups whose
+  views are not addressable by token units (Mamba state, TP-shared layouts,
+  sliding-window and sink groups) keep whole-block tails; rank-local layouts
+  size each layer range's object separately.
+  Default: `false`.
+
 #### Automatic cache prefix
 
 Set `"cache_prefix": "auto"` in `kv_connector_extra_config` to derive the prefix

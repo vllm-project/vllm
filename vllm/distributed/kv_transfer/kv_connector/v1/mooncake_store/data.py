@@ -52,6 +52,27 @@ class BlobBlockHashes(Sequence[BlockHash]):
         off = idx * self._hash_len
         return BlockHash(self._blob[off : off + self._hash_len])
 
+    def hex_and_bytes(self, start: int, stop: int) -> tuple[list[str], list[bytes]]:
+        """Hex strings and bytes of the hashes in `[start, stop)`.
+
+        Equal to `[self[i].hex() ...]` and `[bytes(self[i]) ...]`, but
+        converts the contiguous range with one `hex()` and one copy instead
+        of one view and two conversions per hash (a long prompt probes
+        thousands of hashes on the worker that also launches kernels).
+        """
+        start = max(0, start)
+        stop = min(self._n, stop)
+        if stop <= start:
+            return [], []
+        hl = self._hash_len
+        raw = bytes(self._blob[start * hl : stop * hl])
+        hx = raw.hex()
+        n = len(raw)
+        return (
+            [hx[2 * i : 2 * i + 2 * hl] for i in range(0, n, hl)],
+            [raw[i : i + hl] for i in range(0, n, hl)],
+        )
+
 
 class _CompactChunkHashList(BlockHashListWithBlockSize):
     """Key each chunk by its final chained hash, which identifies its full prefix.
@@ -196,11 +217,15 @@ class MooncakeLookupResult:
         tail_key_boundaries: Hash boundary used to store each cache group's
             tail block when `hit_length` does not identify its store key.
             There is one entry per group for every nonzero hit.
+        known_prefix_tokens: Local (GPU) hit the lookup trusted instead of
+            probing the store below it (`lookup_from_local_hit`; 0 = the whole
+            prefix was probed). Not on the wire; the client fills it in.
 
     """
 
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    known_prefix_tokens: int = 0
 
 
 @dataclass(slots=True)
@@ -269,6 +294,11 @@ class ReqMeta:
     can_save: bool | None = None
     load_spec: LoadSpec | None = None
     current_event: torch.cuda.Event | None = None
+    # Worker side, set when a load is issued at bind (`load_at_bind`): the
+    # load writes its blocks only after this event (recorded on the compute
+    # stream at bind) completes. `load_issue_time` is when it was issued.
+    load_ready_event: torch.cuda.Event | None = None
+    load_issue_time: float | None = None
 
     token_ids: list[int] | None = None
     # Absolute request offset represented by token_ids[0].
@@ -294,6 +324,21 @@ class ReqMeta:
     # Set on the save that first covers the whole prompt, so the scheduler
     # publishes the prompt's partial tail once rather than on every save.
     publish_partial_tail: bool = False
+    # Prefix length this request resumed from (its first-step cache hit). Set,
+    # with `prune_superseded_checkpoints`, on the job that stores the
+    # request's first boundary state beyond it: once that put succeeds, the
+    # superseded resume-point state and partial-tail keys are removed.
+    prune_resume_tokens: int = 0
+    # Other resume states to remove, as (prefix length, delay in seconds), for
+    # `prune_policy` "lag1".
+    prune_targets: tuple[tuple[int, float], ...] = ()
+    # lag1: resume states whose producer ran on another rank, as (prefix
+    # length, delay in seconds): the worker reads the producer's resume point
+    # from the state's origin object and removes that state after the delay.
+    prune_origin_lookups: tuple[tuple[int, float], ...] = ()
+    # lag1: the prefix length this request resumed from, stored as the origin
+    # object of every boundary state it stores (0 = none).
+    state_origin_tokens: int = 0
 
     @staticmethod
     def from_request_tracker(

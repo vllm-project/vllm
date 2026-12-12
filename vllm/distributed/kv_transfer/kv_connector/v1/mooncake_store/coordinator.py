@@ -109,6 +109,18 @@ class MooncakeStoreCoordinator:
         # Mirror vLLM core's KVCacheCoordinator.retention_interval.
         self.retention_interval = retention_interval
         self._verify_and_split_kv_cache_groups()
+        # Sliding-window groups: the contiguous blocks a hit at a boundary
+        # needs, ending on the block before it (see
+        # `SlidingWindowManager.find_longest_cache_hit`).
+        self.window_tail_blocks = {
+            group_id: cdiv(
+                _coverage_config(group.manager_config).params.sliding_window - 1,
+                group.block_size,
+            )
+            for group_id, group in enumerate(kv_cache_groups)
+            if group.prefix_cacheable
+            and issubclass(group.manager_cls, SlidingWindowManager)
+        }
 
     @classmethod
     def from_kv_cache_config(

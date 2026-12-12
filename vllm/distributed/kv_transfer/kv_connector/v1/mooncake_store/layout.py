@@ -18,11 +18,63 @@ from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import
     derive_mamba_conv_split,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, group_kernel_blocks
 from vllm.v1.kv_cache_layout import KVCacheLayout
+
+
+def _token_unit_geometry(
+    kernel_cache: torch.Tensor, num_blocks: int, block_size: int, row_unit: int
+) -> tuple[int, int, int] | None:
+    """(unit stride, unit bytes, tokens per unit) of the token runs of a layer
+    view inside one manager block, else None (tails of it stay whole blocks).
+
+    - Kernel-block view (`ratio` kernel blocks per manager block): a kernel
+      block holds a fixed run of consecutive tokens, so the first rows of a
+      block are its first kernel blocks whatever the layout inside one (e.g.
+      MXFP4 indexer values and scales).
+    - Manager-block view `[blocks, (1,) block_size, C]` with dense rows (a
+      packed block row): `row_unit` consecutive rows are one unit. Rows are
+      tokens in `row_unit`-token kernel pages, so the runs hold whole pages
+      whatever their inner layout as long as a page is at most `row_unit`
+      rows.
+    """
+    if kernel_cache.dim() < 2 or kernel_cache.shape[0] % num_blocks:
+        return None
+    ratio = kernel_cache.shape[0] // num_blocks
+    elem = kernel_cache.element_size()
+    if ratio > 1:
+        if block_size % ratio:
+            return None
+        unit = kernel_cache[0]
+        unit_stride = kernel_cache.stride(0) * elem
+        tokens = block_size // ratio
+    else:
+        block = kernel_cache[0]
+        dims = [d for d in range(block.dim()) if block.shape[d] != 1]
+        if (
+            row_unit <= 0
+            or block_size % row_unit
+            or not dims
+            or block.shape[dims[0]] != block_size
+        ):
+            return None
+        row = block.select(dims[0], 0)
+        row_bytes = row.numel() * elem
+        if not is_non_overlapping_and_dense(row) or (
+            block.stride(dims[0]) * elem != row_bytes
+        ):
+            return None
+        unit = block.narrow(dims[0], 0, row_unit)
+        unit_stride = row_unit * row_bytes
+        tokens = row_unit
+    unit_len = (sum((n - 1) * s for n, s in zip(unit.shape, unit.stride())) + 1) * elem
+    if not 0 < unit_len <= unit_stride:
+        return None
+    return unit_stride, unit_len, tokens
 
 
 def _schema_fingerprint(parts: tuple[object, ...]) -> str:
@@ -96,6 +148,14 @@ class PoolKey:
     @staticmethod
     def build_key_string(key_prefix: str, chunk_hash: str) -> str:
         return f"{key_prefix}@{chunk_hash}"
+
+    @staticmethod
+    def build_key_strings(
+        key_prefixes: Sequence[str], chunk_hashes: Sequence[str]
+    ) -> list[str]:
+        """`build_key_string` for every hash, each across all prefixes
+        (hash-major: the prefixes of one hash are adjacent)."""
+        return [f"{p}@{h}" for h in chunk_hashes for p in key_prefixes]
 
     def to_string(self) -> str:
         return self.build_key_string(
@@ -238,6 +298,14 @@ class RankLocalStoreLayout(StoreLayout):
         # Per range: block-0 addresses and block strides of its segments as
         # arrays, and their lengths.
         self._range_segments: list[tuple[np.ndarray, np.ndarray, list[int]]] = []
+        # Tail rows (`store_tail_rows`): per range, per segment, the token-unit
+        # runs of each layer view inside one block, as (offset from the
+        # segment's block start, unit stride, unit bytes, tokens per unit).
+        # None when some view is not addressable by token units (then tails
+        # stay whole blocks).
+        self._tail_geom: list[list[list[tuple[int, int, int, int]]]] | None = None
+        self._tail_slices: dict[int, list[list[list[tuple[int, int]]]]] = {}
+        self.tail_rows_on = False
 
     @property
     def local_shard_ids(self) -> tuple[StoreShardId, ...]:
@@ -268,13 +336,23 @@ class RankLocalStoreLayout(StoreLayout):
         spec in a block-outermost buffer, form one segment."""
         # Segments as [address, block stride, length, buffer address].
         ranges: list[list[list[int]]] = [[] for _ in self._key_prefixes]
+        tail_geom: list[list[list[tuple[int, int, int, int]]]] | None = [
+            [] for _ in self._key_prefixes
+        ]
         for cache_index, range_index in _object_order(
             self.range_objects, len(kv_caches), layer_names
         ):
             cache = kv_caches[cache_index]
             buffer = cache.untyped_storage().data_ptr()
             segments = ranges[range_index]
-            for addr, block_stride, length in _layer_block_segments(cache, num_blocks):
+            # `store_tail_rows` geometry, on the kernel-block view.
+            unit = _token_unit_geometry(
+                cache, num_blocks, self.block_size, self.hash_block_size
+            )
+            layer_segments = _layer_block_segments(cache, num_blocks)
+            block_compact = is_non_overlapping_and_dense(cache[0])
+            view_offset = 0
+            for addr, block_stride, length in layer_segments:
                 last = segments[-1] if segments else None
                 if (
                     last is not None
@@ -282,9 +360,22 @@ class RankLocalStoreLayout(StoreLayout):
                     and last[1] == block_stride
                     and last[0] + last[2] == addr
                 ):
+                    view_offset = addr - last[0]
                     last[2] += length
                 else:
+                    view_offset = 0
                     segments.append([addr, block_stride, length, buffer])
+            if tail_geom is not None and block_compact and unit is not None:
+                assert len(layer_segments) == 1
+                range_geom = tail_geom[range_index]
+                while len(range_geom) < len(segments):
+                    range_geom.append([])
+                range_geom[len(segments) - 1].append((view_offset, *unit))
+            else:
+                tail_geom = None
+        self._tail_geom = tail_geom
+        self._tail_slices = {}
+        self.tail_rows_on = False
         self._range_segments = []
         for segments in ranges:
             addrs, strides, lengths, _ = zip(*segments, strict=True)
@@ -331,6 +422,92 @@ class RankLocalStoreLayout(StoreLayout):
         if not all(addrs):
             raise ValueError("Store shard is not a layer range of this layout")
         return addrs, sizes, bids.tolist()
+
+    def enable_tail_rows(self) -> bool:
+        """Store a partial tail block as the runs of its first rows only
+        (`store_tail_rows`). Returns whether every view of the group is
+        addressable by token units; if not, tails stay whole blocks."""
+        geom = self._tail_geom
+        self.tail_rows_on = bool(
+            geom
+            and len(geom) == len(self._range_segments)
+            and all(
+                len(range_geom) == len(lengths) and all(range_geom)
+                for range_geom, (_, _, lengths) in zip(geom, self._range_segments)
+            )
+            and all(
+                off >= 0
+                and off + (self.block_size // tok - 1) * stride + length <= seg_len
+                for range_geom, (_, _, lengths) in zip(geom, self._range_segments)
+                for views, seg_len in zip(range_geom, lengths)
+                for off, stride, length, tok in views
+            )
+        )
+        return self.tail_rows_on
+
+    def tail_unit_tokens(self) -> int:
+        """Row granularity of a tail object (the largest token unit)."""
+        assert self._tail_geom is not None
+        return max(
+            tok
+            for range_geom in self._tail_geom
+            for views in range_geom
+            for _, _, _, tok in views
+        )
+
+    def whole_block_bytes(self) -> int:
+        """Bytes of one whole block across every range's segments."""
+        return sum(sum(lengths) for _, _, lengths in self._range_segments)
+
+    def tail_slices(self, rows: int) -> list[list[list[tuple[int, int]]]]:
+        """Per range, per segment, the merged (offset, length) runs from the
+        segment's block start that hold the first `rows` tokens of every layer
+        view."""
+        cached = self._tail_slices.get(rows)
+        if cached is not None:
+            return cached
+        assert self.tail_rows_on and 0 < rows < self.block_size
+        out: list[list[list[tuple[int, int]]]] = []
+        for range_geom in self._tail_geom or ():
+            range_out: list[list[tuple[int, int]]] = []
+            for views in range_geom:
+                runs = sorted(
+                    (off + j * stride, length)
+                    for off, stride, length, tok in views
+                    for j in range(cdiv(rows, tok))
+                )
+                merged: list[list[int]] = []
+                for start, length in runs:
+                    if merged and start <= merged[-1][0] + merged[-1][1]:
+                        end = max(merged[-1][0] + merged[-1][1], start + length)
+                        merged[-1][1] = end - merged[-1][0]
+                    else:
+                        merged.append([start, length])
+                range_out.append([(start, length) for start, length in merged])
+            out.append(range_out)
+        self._tail_slices[rows] = out
+        return out
+
+    def prepare_value_for_block_rows(
+        self, block_id: int, rows: int, shard_id: StoreShardId
+    ) -> tuple[list[int], list[int]]:
+        """Addresses and sizes of the first `rows` tokens of one block in the
+        object of range `shard_id` (a tail object under `store_tail_rows`)."""
+        assert self.tail_rows_on and 0 < rows < self.block_size
+        base, stride, _ = self._range_segments[shard_id]
+        addrs: list[int] = []
+        sizes: list[int] = []
+        for seg_addr, seg_stride, slices in zip(
+            base.tolist(),
+            stride.tolist(),
+            self.tail_slices(rows)[shard_id],
+            strict=True,
+        ):
+            block_addr = seg_addr + block_id * seg_stride
+            for start, size in slices:
+                addrs.append(block_addr + start)
+                sizes.append(size)
+        return addrs, sizes
 
 
 class TPShardedStoreLayout(StoreLayout):
