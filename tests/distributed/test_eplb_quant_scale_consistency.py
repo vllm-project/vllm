@@ -181,6 +181,87 @@ def _ensure_world1_distributed() -> None:
     ensure_model_parallel_initialized(1, 1)
 
 
+def test_humming_eplb_expert_rows_match_across_shards():
+    from vllm.utils.import_utils import has_humming
+
+    if not (current_platform.is_cuda() and current_platform.is_device_capability(90)):
+        pytest.skip("Requires the Hopper fused-E8M0 path")
+    if not has_humming():
+        pytest.skip("Requires Humming")
+
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.quantization.utils.humming.moe import (
+        convert_to_humming_moe_kernel_format,
+        stage_moe_weights_for_humming,
+    )
+    from vllm.utils.humming import HummingInputSchema, HummingWeightSchema, dtypes
+
+    e, h, i = NUM_EXPERTS, HIDDEN_SIZE, INTERMEDIATE_SIZE
+    with set_current_vllm_config(VllmConfig()):
+        _ensure_world1_distributed()
+        rows = []
+        for sibling_exponent in (109, 108):
+            cfg = _make_moe_config("auto")
+            manager = ExpertMapManager(
+                max_num_batched_tokens=32,
+                top_k=cfg.experts_per_token,
+                global_num_experts=e,
+                num_redundant_experts=0,
+                num_expert_group=None,
+                moe_parallel_config=cfg.moe_parallel_config,
+                placement_strategy="linear",
+                enable_eplb=True,
+            )
+            layer = RoutedExperts("experts", torch.bfloat16, cfg, None, manager)
+            scales = torch.full(
+                (e, 2 * i, h // 32), 120, dtype=torch.uint8, device="cuda"
+            )
+            # Only the sibling expert crosses Humming's 11-binade threshold.
+            scales[1, 0] = sibling_exponent
+            stage_moe_weights_for_humming(
+                layer,
+                torch.full(
+                    (e, 2 * i, h // 8), 0x1234567, dtype=torch.int32, device="cuda"
+                ),
+                torch.full((e, h, i // 8), 0x1234567, dtype=torch.int32, device="cuda"),
+                scales.view(torch.float8_e8m0fnu),
+                torch.full((e, h, i // 32), 120, dtype=torch.uint8, device="cuda").view(
+                    torch.float8_e8m0fnu
+                ),
+            )
+            configs = convert_to_humming_moe_kernel_format(
+                layer,
+                weight_schema=HummingWeightSchema(
+                    b_dtype=dtypes.float4e2m1,
+                    bs_dtype=dtypes.float8e8m0,
+                    weight_scale_group_size=32,
+                ),
+                input_schema=HummingInputSchema(
+                    a_dtype=dtypes.float8e4m3, input_scale_group_size=128
+                ),
+                allow_input_schema_fallback=False,
+            )
+            assert configs["w13"].use_fused_e8m0_scale
+            rows.append(
+                {
+                    name: param[0].detach().clone()
+                    for name, param in layer.named_parameters()
+                    if name.startswith("w13_")
+                }
+            )
+    assert rows[0].keys() == rows[1].keys()
+    for row in rows:
+        assert row["w13_weight_scale_2"].numel() == 2 * i, "expert scale row width"
+    for name, expected in rows[0].items():
+        actual = rows[1][name]
+        assert actual.dtype == expected.dtype, name
+        assert actual.shape == expected.shape, name
+        assert torch.equal(
+            actual.reshape(-1).view(torch.uint8), expected.reshape(-1).view(torch.uint8)
+        ), name
+
+
 @pytest.mark.parametrize("backend", EPLB_NVFP4_BACKENDS)
 def test_nvfp4_eplb_rearrangement_matches_reload(backend: str) -> None:
     if not (
