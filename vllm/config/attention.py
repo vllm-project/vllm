@@ -32,6 +32,18 @@ class HiSparseConfig:
     stay on the GPU until their page is written back. Prefill rows are always
     mirrored during the forward."""
 
+    eviction_policy: Literal["lru", "rplru"] = "lru"
+    """Hot-buffer eviction policy. `"lru"` evicts the least recently used
+    rows. `"rplru"` (reuse-prioritized LRU) ages every resident row by one
+    per decode step, resets a row's age on a hit, and starts a newly loaded
+    row at `rplru_initial_age`; eviction takes the largest ages first, so
+    one-off loads cannot displace rows that keep being reused."""
+
+    rplru_initial_age: int = Field(default=8, ge=0)
+    """Age a newly loaded hot-buffer row starts with under `"rplru"`.
+    Larger values protect reused rows more strongly but slow down adoption
+    of a new working set. `0` reproduces LRU eviction order."""
+
 
 @config
 class AttentionConfig:

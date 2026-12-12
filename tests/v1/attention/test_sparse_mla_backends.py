@@ -268,6 +268,8 @@ ROCM_GFX950_TESTS = {
     "test_hisparse_speculative_rows_resolve_host_misses_consistently",
     "test_hisparse_staged_prefill_cache_backs_min_attention_rows",
     "test_hisparse_resolve_residency_preserves_rows_across_eviction",
+    "test_hisparse_rplru_retains_reused_rows_through_one_off_flood",
+    "test_hisparse_rplru_zero_initial_age_matches_lru",
     "test_hisparse_union_table_scales_with_union_bound",
     "test_hisparse_uses_graph_stable_request_state_mapping",
 }
@@ -2893,12 +2895,16 @@ def _make_hisparse_runtime(
     index_group: hisparse_runtime.HiSparseIndexGroup | None = None,
     max_union_rows: int | None = None,
     kv_dtype: torch.dtype = torch.float32,
+    eviction_policy: str = "lru",
+    rplru_initial_age: int = 8,
 ) -> HiSparseRuntime:
     runtime = HiSparseRuntime(
         config=ResolvedHiSparseConfig(
             top_k=top_k,
             device_buffer_size=device_buffer_size,
             max_union_rows=max_union_rows or device_buffer_size,
+            eviction_policy=eviction_policy,
+            rplru_initial_age=rplru_initial_age,
         ),
         max_num_reqs=max_num_reqs,
         row_width=row_width,
@@ -3514,6 +3520,83 @@ def test_hisparse_resolve_residency_preserves_rows_across_eviction(row_width, kv
     assert hits >= valid_rows_per_step
     assert misses > 3 * valid_rows_per_step
     assert hits + misses == 5 * valid_rows_per_step
+
+
+def _run_rplru_scan_scenario(eviction_policy, rplru_initial_age):
+    """Load a hot set, hit it once, flood one-off rows, re-select the hot set.
+
+    Returns per-step (hits, misses) deltas and the final gathered rows.
+    """
+    device = torch.device(DEVICE_TYPE)
+    block_size, row_width, top_k = 64, 8, 8
+    kv_pool = (
+        torch.arange(3 * block_size * row_width, dtype=torch.float32)
+        .view(3, block_size, row_width)
+        .pin_memory()
+    )
+    runtime = _make_hisparse_runtime(
+        top_k=top_k,
+        device_buffer_size=2 * top_k,
+        max_num_reqs=1,
+        row_width=row_width,
+        block_size=block_size,
+        eviction_policy=eviction_policy,
+        rplru_initial_age=rplru_initial_age,
+    )
+    runtime.bind_host_cache(kv_pool)
+    cache = HiSparseCacheHandle(runtime)
+    cache.all_context_pages_on_device = False
+    req_ids = torch.zeros(1, dtype=torch.int32, device=device)
+    block_table = torch.tensor([[1, 2]], dtype=torch.int32, device=device)
+    hot = list(range(top_k))
+    steps = [
+        hot,
+        hot,
+        list(range(16, 24)),
+        list(range(24, 32)),
+        list(range(32, 40)),
+        hot,
+    ]
+    deltas = []
+    gathered = None
+    prev_hits = prev_misses = 0
+    for positions in steps:
+        cache.runtime.begin_forward()
+        topk = torch.tensor([positions], dtype=torch.int32, device=device)
+        hot_indices = cache.resolve_residency(
+            req_id_per_token=req_ids,
+            block_table=block_table,
+            logical_topk_indices=topk,
+            block_size=block_size,
+            num_valid_rows=_valid_rows(req_ids.numel()),
+        )
+        torch.accelerator.synchronize()
+        hits, misses = runtime.index_group.swap_stats.tolist()
+        deltas.append((hits - prev_hits, misses - prev_misses))
+        prev_hits, prev_misses = hits, misses
+        gathered = cache.runtime.hot.attention_cache.reshape(-1, row_width)[
+            hot_indices.to(torch.long)
+        ].cpu()
+    expected = kv_pool.reshape(-1, row_width)[torch.tensor(hot) + block_size]
+    torch.testing.assert_close(gathered, expected, rtol=0, atol=0)
+    return deltas
+
+
+@requires_hisparse_ops
+def test_hisparse_rplru_retains_reused_rows_through_one_off_flood():
+    """RPLRU keeps hit rows resident while one-off loads evict each other."""
+    rplru_deltas = _run_rplru_scan_scenario("rplru", 8)
+    # Final hot-set step: every row still resident, no swap-ins.
+    assert rplru_deltas[-1] == (8, 0)
+    lru_deltas = _run_rplru_scan_scenario("lru", 8)
+    # LRU loses the hot set to the flood and reloads all of it.
+    assert lru_deltas[-1] == (0, 8)
+
+
+@requires_hisparse_ops
+def test_hisparse_rplru_zero_initial_age_matches_lru():
+    """rplru_initial_age=0 reproduces LRU hit/miss behavior exactly."""
+    assert _run_rplru_scan_scenario("rplru", 0) == _run_rplru_scan_scenario("lru", 8)
 
 
 @requires_hisparse_ops
