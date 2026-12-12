@@ -1429,6 +1429,14 @@ class SupportsTranscription(Protocol):
     For example, Japanese (ja) and Chinese (zh) don't need a space between words.
     """
 
+    default_translation_language: ClassVar[str | None] = None
+    """
+    Language the model translates to when a translation request omits
+    `to_language`. `None` means the output stays in the source language.
+    Models whose translate task always targets one language (e.g. Whisper
+    always translates to English) set this to that language.
+    """
+
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         # language codes in supported_languages

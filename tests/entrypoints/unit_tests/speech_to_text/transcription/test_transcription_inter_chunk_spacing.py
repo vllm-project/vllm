@@ -25,6 +25,7 @@ from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.speech_to_text.base.serving import (
     SpeechToTextBaseServing,
     asr_inter_chunk_separator,
+    join_asr_chunk_texts,
 )
 from vllm.entrypoints.speech_to_text.transcription.protocol import (
     TranscriptionRequest,
@@ -33,11 +34,19 @@ from vllm.entrypoints.speech_to_text.transcription.protocol import (
 from vllm.entrypoints.speech_to_text.transcription.serving import (
     OpenAIServingTranscription,
 )
+from vllm.entrypoints.speech_to_text.translation.protocol import (
+    TranslationRequest,
+    TranslationResponse,
+)
+from vllm.entrypoints.speech_to_text.translation.serving import (
+    OpenAIServingTranslation,
+)
 from vllm.model_executor.models.interfaces import (
     StreamingTranscriptionPostProcessor,
     SupportsTranscription,
 )
 from vllm.model_executor.models.qwen3_asr import Qwen3ASRForConditionalGeneration
+from vllm.model_executor.models.whisper import WhisperForConditionalGeneration
 from vllm.outputs import CompletionOutput, RequestOutput
 
 # --- Unit: helper + protocol -------------------------------------------------
@@ -45,6 +54,11 @@ from vllm.outputs import CompletionOutput, RequestOutput
 
 def test_default_no_space_languages_includes_zh_and_ja():
     assert SupportsTranscription.no_space_languages == {"ja", "zh"}
+
+
+def test_whisper_default_translation_language_is_english():
+    assert WhisperForConditionalGeneration.default_translation_language == "en"
+    assert SupportsTranscription.default_translation_language is None
 
 
 @pytest.mark.parametrize(
@@ -130,6 +144,22 @@ def test_joined_chunks_chinese_has_no_space_between():
     assert sep.join(["你好", "世界"]) == "你好世界"
 
 
+@pytest.mark.parametrize(
+    ("parts", "separator", "expected"),
+    [
+        (["hello", "world"], " ", "hello world"),
+        (["hello", " world"], " ", "hello world"),
+        ([" Mr. Quilter", " and can discover"], " ", " Mr. Quilter and can discover"),
+        (["你好", "世界"], "", "你好世界"),
+        (["hello", "", "world"], " ", "hello  world"),
+        (["hello"], " ", "hello"),
+        ([], " ", ""),
+    ],
+)
+def test_join_asr_chunk_texts(parts, separator, expected):
+    assert join_asr_chunk_texts(parts, separator) == expected
+
+
 # --- Integration: serving (no model) -----------------------------------------
 
 
@@ -137,6 +167,7 @@ class _StubTranscriptionModel:
     """Minimal stand-in for a SupportsTranscription implementation (no torch)."""
 
     no_space_languages: set[str] = {"ja", "zh"}
+    default_translation_language: str | None = None
     supports_segment_timestamp = False
     supports_temperature_fallback = False
 
@@ -158,6 +189,12 @@ class _StubTranscriptionModel:
         cls,
     ) -> type[StreamingTranscriptionPostProcessor]:
         return StreamingTranscriptionPostProcessor
+
+
+class _WhisperLikeStubModel(_StubTranscriptionModel):
+    """Stand-in for a model whose translate task always targets English."""
+
+    default_translation_language: str | None = "en"
 
 
 def _request_output(text: str, finish_reason: str | None = "stop") -> RequestOutput:
@@ -396,3 +433,178 @@ async def test_create_transcription_non_streaming_joins_chunks_by_language():
         assert not isinstance(out_zh, ErrorResponse)
         assert isinstance(out_zh, TranscriptionResponse)
         assert out_zh.text == "你好世界"
+
+
+@pytest.mark.asyncio
+async def test_create_transcription_skips_separator_before_leading_space():
+    """Whisper chunk texts already start with a space; do not double it."""
+
+    async def gen_first() -> AsyncGenerator[RequestOutput, None]:
+        yield _request_output(" Mr. Quilter")
+
+    async def gen_second() -> AsyncGenerator[RequestOutput, None]:
+        yield _request_output(" and can discover")
+
+    engine_client = MagicMock()
+    engine_client.model_config = MagicMock()
+    engine_client.model_config.get_diff_sampling_param.return_value = {
+        "max_tokens": 256,
+        "temperature": 0.0,
+    }
+    engine_client.model_config.max_model_len = 8192
+    engine_client.errored = False
+    engine_client.generate.side_effect = [gen_first(), gen_second()]
+
+    models = MagicMock(spec=OpenAIServingModels)
+    models.lora_requests = {}
+    models.is_base_model.return_value = True
+
+    preprocess_mock = AsyncMock(
+        return_value=([MagicMock(), MagicMock()], 1.0, [0.0, 29.5])
+    )
+
+    with (
+        patch(
+            "vllm.model_executor.model_loader.get_model_cls",
+            return_value=_StubTranscriptionModel,
+        ),
+        patch.object(
+            SpeechToTextBaseServing, "_preprocess_speech_to_text", preprocess_mock
+        ),
+    ):
+        serving = OpenAIServingTranscription(engine_client, models, request_logger=None)
+
+        req = TranscriptionRequest.model_construct(
+            file=MagicMock(),
+            model="stub-model",
+            language="en",
+            stream=False,
+            response_format="json",
+        )
+        out = await serving.create_transcription(b"\x00\x00", req, raw_request=None)
+        assert not isinstance(out, ErrorResponse)
+        assert isinstance(out, TranscriptionResponse)
+        assert out.text == " Mr. Quilter and can discover"
+        assert "  " not in out.text
+
+
+@pytest.mark.asyncio
+async def test_create_translation_uses_output_language_for_separator():
+    """Translation joins chunk texts in the output language.
+
+    An explicit `to_language` wins. When it is omitted, the separator
+    follows the language the model actually outputs: English for a model
+    whose translate task always targets English (Whisper), the source
+    language otherwise.
+    """
+
+    async def gen_text(text: str) -> AsyncGenerator[RequestOutput, None]:
+        yield _request_output(text)
+
+    engine_client = MagicMock()
+    engine_client.model_config = MagicMock()
+    engine_client.model_config.get_diff_sampling_param.return_value = {
+        "max_tokens": 256,
+        "temperature": 0.0,
+    }
+    engine_client.model_config.max_model_len = 8192
+    engine_client.errored = False
+
+    models = MagicMock(spec=OpenAIServingModels)
+    models.lora_requests = {}
+    models.is_base_model.return_value = True
+
+    preprocess_mock = AsyncMock(
+        return_value=([MagicMock(), MagicMock()], 1.0, [0.0, 29.5])
+    )
+
+    async def translate(model_cls, language, to_language, first, second):
+        engine_client.generate.side_effect = [gen_text(first), gen_text(second)]
+        with (
+            patch(
+                "vllm.model_executor.model_loader.get_model_cls",
+                return_value=model_cls,
+            ),
+            patch.object(
+                SpeechToTextBaseServing,
+                "_preprocess_speech_to_text",
+                preprocess_mock,
+            ),
+        ):
+            serving = OpenAIServingTranslation(
+                engine_client, models, request_logger=None
+            )
+            req = TranslationRequest.model_construct(
+                file=MagicMock(),
+                model="stub-model",
+                language=language,
+                to_language=to_language,
+                stream=False,
+                response_format="json",
+            )
+            out = await serving.create_translation(b"\x00\x00", req, raw_request=None)
+        assert not isinstance(out, ErrorResponse)
+        assert isinstance(out, TranslationResponse)
+        return out.text
+
+    # Explicit target language: English chunks joined with a space.
+    assert (
+        await translate(_StubTranscriptionModel, "zh", "en", "Hello", "world")
+        == "Hello world"
+    )
+
+    # Whisper always translates to English, even when the target is omitted.
+    assert (
+        await translate(_WhisperLikeStubModel, "zh", None, "Hello", "world")
+        == "Hello world"
+    )
+
+    # Otherwise the output stays in the source language: Chinese chunks
+    # are joined with no separator.
+    assert (
+        await translate(_StubTranscriptionModel, "zh", None, "你好", "世界")
+        == "你好世界"
+    )
+
+
+@pytest.mark.asyncio
+async def test_transcription_stream_generator_skips_separator_before_leading_space():
+    """Streaming: a later chunk whose text starts with a space gets no extra one."""
+
+    async def gen_hello() -> AsyncGenerator[RequestOutput, None]:
+        yield _request_output("hello")
+
+    async def gen_world() -> AsyncGenerator[RequestOutput, None]:
+        yield _request_output(" world")
+
+    serving = OpenAIServingTranscription.__new__(OpenAIServingTranscription)
+    serving.enable_force_include_usage = False
+    serving.model_cls = _StubTranscriptionModel
+    serving.streaming_post_processor_cls = (
+        _StubTranscriptionModel.get_streaming_post_processor_cls()
+    )
+    serving.task_type = "transcribe"  # type: ignore[misc]  # Final, set in __init__
+    request = SimpleNamespace(
+        model="stub-model",
+        stream_include_usage=False,
+        stream_continuous_usage_stats=False,
+    )
+    sep = asr_inter_chunk_separator("en", _StubTranscriptionModel.no_space_languages)
+    assert sep == " "
+
+    out_lines: list[str] = []
+    agen = OpenAIServingTranscription.transcription_stream_generator(
+        serving,
+        request=request,
+        result_generator=[gen_hello(), gen_world()],
+        request_id="test-req",
+        request_metadata=RequestResponseMetadata(request_id="test-req"),
+        audio_duration_s=1.0,
+        separator=sep,
+    )
+    async for line in agen:
+        out_lines.append(line)
+    sse = "".join(out_lines)
+    combined = "".join(_sse_delta_contents(sse))
+    assert combined == "hello world"
+    assert "  " not in combined
