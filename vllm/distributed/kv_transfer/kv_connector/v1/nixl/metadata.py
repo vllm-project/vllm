@@ -331,6 +331,10 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): KV checksums of push_finished_blocks requests,
         # sent to D on the WRITE completion notif.
         self.push_finished_kv_checksums: dict[ReqId, bytes] = {}
+        # Push mode (P side): prompt blocks (and their transfer_id) whose last
+        # prefill chunk runs this step, pushed once that step's forward
+        # completes.
+        self.push_armed_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
 
     def _add_new_req(
         self,
