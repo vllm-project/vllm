@@ -12,6 +12,7 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
+from vllm.distributed.parallel_state import warn_unqueried_parallel_groups
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.reload import finalize_layerwise_processing
 from vllm.model_executor.model_loader.reload.direct import (
@@ -189,6 +190,7 @@ class BaseModelLoader(ABC):
 
         model = model.eval()
         bind_model_loader(model, self)
+        warn_unqueried_parallel_groups()
         return model
 
 
