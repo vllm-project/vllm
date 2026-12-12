@@ -658,11 +658,19 @@ class KernelConfig:
         if self.linear_backend_per_quant is None:
             ignored_factors.add("linear_backend_per_quant")
         if include_ir_impls:
-            return get_compile_factors(self, ignored_factors)
-        # Eager dispatch depends on provider priority, but has no compiled
-        # artifact to invalidate when the provider source changes.
-        factors = get_compile_factors(self, ignored_factors | {"ir_op_priority"})
-        factors["ir_op_priority"] = get_compile_factors(self.ir_op_priority, set())
+            factors = get_compile_factors(self, ignored_factors)
+        else:
+            # Eager dispatch depends on provider priority, but has no compiled
+            # artifact to invalidate when the provider source changes.
+            factors = get_compile_factors(self, ignored_factors | {"ir_op_priority"})
+            factors["ir_op_priority"] = get_compile_factors(self.ir_op_priority, set())
+
+        from vllm.platforms import current_platform
+
+        if current_platform.is_rocm():
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            factors["rocm_aiter_w4a16"] = rocm_aiter_ops.linear_w4a16_compile_factor()
         return factors
 
     def set_platform_defaults(self, vllm_config: "VllmConfig") -> None:
