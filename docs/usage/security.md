@@ -530,6 +530,24 @@ Operators running vLLM on FIPS-enabled hosts should select FIPS-approved algorit
 
 vLLM uses MD5 in a few places to derive non-security cache keys (for example, configuration hashes). These call sites pass `usedforsecurity=False` and additionally fall back to SHA-256 when the underlying OpenSSL provider refuses MD5 outright (see `safe_hash()` in `vllm/utils/hashing.py`). No user action is required; this behavior is documented so that auditors and security reviewers can identify the MD5 references and understand their purpose.
 
+### Rust frontend API key hashing
+
+Install the system OpenSSL development package and rebuild the Rust frontend
+from source to use the OS OpenSSL provider for API key digests.
+
+```bash
+OPENSSL_NO_VENDOR=1 VLLM_RUST_OPENSSL_API_KEY_HASH=1 ./tools/build_rust.sh
+```
+
+For a wheel built from a clean source checkout, pass the same environment
+variables and set `VLLM_REQUIRE_RUST_FRONTEND=1` so a Rust build failure stops
+the wheel build. For a direct Cargo build, enable the `openssl-api-key-hash`
+feature on `vllm-cmd`. The default build uses RustCrypto for API key digests.
+
+The OpenSSL build uses SHA-256 through EVP, which follows the linked OpenSSL
+library's provider configuration. Verify that the deployed binary uses the
+validated provider in approved mode. This option covers Rust API key hashing.
+
 ### Dependencies that provide non-FIPS hash implementations
 
 Some dependencies expose hash implementations that are not FIPS-approved. vLLM only invokes them when the corresponding algorithm is selected, but operators with strict cryptographic controls may want to ensure the code paths are not exercised — and, where policy requires, that the packages themselves are absent:
