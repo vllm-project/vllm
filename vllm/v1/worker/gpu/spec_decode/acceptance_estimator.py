@@ -503,6 +503,13 @@ class OnlineAcceptanceEstimator:
         self._steps_since_refit = 0
         self._refit()
 
+    def clear_slot(self, req_idx: int) -> None:
+        """Invalidate per-request staged features on slot reuse/preemption."""
+        if 0 <= req_idx < self.features.shape[0]:
+            self.features[req_idx].zero_()
+            self.predictions[req_idx].zero_()
+            self.valid[req_idx].zero_()
+
     def _refit(self) -> None:
         _refit_kernel[(1,)](
             self.slope,
