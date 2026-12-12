@@ -1,7 +1,7 @@
 # auto (from_token_zero)
 sequence
   sequence
-    tokens excluding [`</think>`]
+    tokens excluding [`</think>`, `<|tool_calls_section_begin|>`]
     token `</think>`
   triggered_tags [`<|tool_calls_section_begin|>`] excluding [`<think>`, `</think>`, `<|tool_call_begin|>`]
     tag `<|tool_calls_section_begin|>` .. `<|tool_calls_section_end|>`
@@ -20,7 +20,7 @@ sequence
 # required (from_token_zero)
 sequence
   sequence
-    tokens excluding [`</think>`]
+    tokens excluding [`</think>`, `<|tool_calls_section_begin|>`]
     token `</think>`
   sequence
     `<|tool_calls_section_begin|>`
@@ -40,7 +40,7 @@ sequence
 # named (from_token_zero)
 sequence
   sequence
-    tokens excluding [`</think>`]
+    tokens excluding [`</think>`, `<|tool_calls_section_begin|>`]
     token `</think>`
   sequence
     `<|tool_calls_section_begin|>`
@@ -54,7 +54,7 @@ sequence
 # auto_schema_calls (from_token_zero)
 sequence
   sequence
-    tokens excluding [`</think>`]
+    tokens excluding [`</think>`, `<|tool_calls_section_begin|>`]
     token `</think>`
   or
     sequence

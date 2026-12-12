@@ -1695,6 +1695,7 @@ class VllmConfig:
         if (
             cache_dtype == "float16"
             and model_dtype == "bfloat16"
+            and current_platform.is_cuda()
             and current_platform.is_device_capability_family(120)
             and getattr(self.model_config, "architecture", None)
             in (
@@ -3850,9 +3851,10 @@ class VllmConfig:
         )
         if limit is None:
             return
-        # Generation admits at most max_model_len - 1 input tokens.
+        # Generation (including draft models) admits at most max_model_len - 1
+        # input tokens.
         model = self.model_config
-        output_slots = 1 if model.runner_type == "generate" else 0
+        output_slots = 1 if model.runner_type in ("generate", "draft") else 0
         if limit >= model.max_model_len - output_slots:
             return
         if not no_kv_cache or limit <= 0:

@@ -733,7 +733,9 @@ class TestCrossEncoderRenderExtrasAndCacheFlags:
 class TestOfflineScoreContextForwarding:
     """`PoolingOfflineMixin.score` forwards new multimodal and cache options."""
 
-    def test_score_forwards_mm_and_cache_kwargs_to_context(self, monkeypatch):
+    def test_score_forwards_mm_and_cache_kwargs_to_context(
+        self, llm_reranker_processor, monkeypatch
+    ):
         from vllm.entrypoints.pooling.offline import PoolingOfflineMixin
 
         captured: list[OfflineScoringInputsContext] = []
@@ -755,6 +757,7 @@ class TestOfflineScoreContextForwarding:
                 return []
 
         llm = PoolingOfflineMixin.__new__(PoolingOfflineMixin)
+        llm.renderer = llm_reranker_processor.renderer
         llm.runner_type = "pooling"
         llm.pooling_task = "classify"
         llm.model_config = SimpleNamespace(hf_config=SimpleNamespace(num_labels=1))
