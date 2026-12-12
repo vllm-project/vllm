@@ -1659,6 +1659,8 @@ package_data = {
         "distributed/kv_transfer/kv_connector/v1/hf3fs/utils/*.cpp",
         # Inkling2 TRT-LLM-gen expert GEMM binding (FlashInfer JIT)
         "models/inkling2/nvidia/ops/*.cu",
+        # Ergo SM100 sparse GEMM2 (torch extension JIT)
+        "models/ergo/nvidia/ops/csrc/sparse_down_sm100/*",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         # numa_utils.py execs NUMA-bound workers through this wrapper (default

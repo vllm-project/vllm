@@ -67,6 +67,7 @@ from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
 from .moe import ErgoSharedExpert
+from .ops.sparse_down_sm100 import ErgoSparseDown, sparse_down_supported
 
 # Total tokens of a step up to which TRT-LLM beats MegaMoE: on B300 at TEP4 and
 # TEP8 with DSpark k=8, TRT-LLM wins at 32 requests (288 tokens) and MegaMoE at
@@ -275,6 +276,17 @@ class ErgoHybridMoEExperts(ErgoMegaMoEExperts):
     def __init__(self, vllm_config: VllmConfig, **kwargs) -> None:
         self.trtllm_max_tokens = trtllm_max_tokens(vllm_config)
         super().__init__(vllm_config, **kwargs)
+        config: ErgoConfig = vllm_config.model_config.hf_config
+        self.sparse_down_max_tokens = min(
+            config.gathered_down_max_tokens, self.trtllm_max_tokens
+        )
+        if self.sparse_down_max_tokens and not sparse_down_supported():
+            raise ValueError(
+                "Ergo gathered_down_max_tokens on the TRT-LLM path needs an "
+                "SM100 GPU and a FlashInfer built from source patched with "
+                "tools/ergo/flashinfer_gemm2_hook.py."
+            )
+        self.sparse_down: ErgoSparseDown | None = None
         self._kernel_kwargs["weight_layout"] = "trtllm"
         # Local slot of each expert, -1 for other ranks' experts.
         expert_map = torch.full((self.num_experts,), -1, dtype=torch.int32)
@@ -304,6 +316,19 @@ class ErgoHybridMoEExperts(ErgoMegaMoEExperts):
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
+        if self.sparse_down_max_tokens and not self.w2_weight.is_meta:
+            # From the checkpoint layout, before TRT-LLM's shuffle below.
+            assert self.post_expert_norm_eps is not None
+            self.sparse_down = ErgoSparseDown(
+                self.w2_weight.view(torch.uint8),
+                self.w2_weight_scale,
+                self.post_expert_norm_scale,
+                self.post_expert_norm_eps,
+                self._expert_map,
+                self.sparse_down_max_tokens,
+                self.top_k,
+                self.prefix,
+            )
         params = (
             self.w13_weight,
             self.w2_weight,
@@ -330,12 +355,47 @@ class ErgoHybridMoEExperts(ErgoMegaMoEExperts):
     ) -> torch.Tensor:
         """This rank's experts' share of the routed output of replicated
         tokens, unreduced."""
-        from flashinfer import trtllm_fp4_block_scale_routed_moe
-
         num_tokens = hidden_states.shape[0]
         topk_ids = topk_ids.to(torch.int32)
+        output = torch.empty_like(hidden_states)
+        sparse_down = self.sparse_down
+        if sparse_down is not None and sparse_down.applies(num_tokens):
+            # The sparse GEMM2 writes the finalized output itself.
+            with sparse_down.armed(output):
+                self._trtllm_moe(hidden_states, topk_weights, topk_ids)
+            return output
+        raw = self._trtllm_moe(hidden_states, topk_weights, topk_ids)
+        routed = convert_flashinfer_moe_output(
+            raw, do_finalize=False, num_tokens=num_tokens, top_k=self.top_k
+        )
+        assert isinstance(routed, UnfinalizedMoEOutput)
+        assert self.post_expert_norm_eps is not None
+        fused_post_expert_finalize(
+            routed.gemm2_permuted,
+            self.post_expert_norm_scale,
+            routed.expert_weights,
+            self.post_expert_norm_eps,
+            0.0,
+            False,
+            output,
+            topk_ids=topk_ids,
+            expert_map=self._expert_map,
+            permuted_idx=routed.expanded_idx_to_permuted_idx,
+            round_routes=True,
+        )
+        return output
+
+    def _trtllm_moe(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor | list[torch.Tensor]:
+        """TRT-LLM's routed MoE without its finalize."""
+        from flashinfer import trtllm_fp4_block_scale_routed_moe
+
         x, x_scale = mxfp8_e4m3_quantize(hidden_states, False, 256)
-        raw = trtllm_fp4_block_scale_routed_moe(
+        return trtllm_fp4_block_scale_routed_moe(
             topk_ids=(topk_ids, topk_weights),
             routing_bias=None,
             hidden_states=x,
@@ -366,26 +426,6 @@ class ErgoHybridMoEExperts(ErgoMegaMoEExperts):
             activation_type=activation_to_flashinfer_int(MoEActivation.RELU2_NO_MUL),
             tune_max_num_tokens=self.trtllm_max_tokens,
         )
-        routed = convert_flashinfer_moe_output(
-            raw, do_finalize=False, num_tokens=num_tokens, top_k=self.top_k
-        )
-        assert isinstance(routed, UnfinalizedMoEOutput)
-        assert self.post_expert_norm_eps is not None
-        output = torch.empty_like(hidden_states)
-        fused_post_expert_finalize(
-            routed.gemm2_permuted,
-            self.post_expert_norm_scale,
-            routed.expert_weights,
-            self.post_expert_norm_eps,
-            0.0,
-            False,
-            output,
-            topk_ids=topk_ids,
-            expert_map=self._expert_map,
-            permuted_idx=routed.expanded_idx_to_permuted_idx,
-            round_routes=True,
-        )
-        return output
 
 
 class ErgoMegaMoE(nn.Module):
