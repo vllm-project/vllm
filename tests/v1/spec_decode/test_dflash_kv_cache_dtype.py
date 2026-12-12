@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import torch
 
 from vllm.config import CacheConfig, LoadConfig, SpeculativeConfig
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
@@ -50,6 +51,7 @@ class _SpeculativeConfig:
     draft_model_config: object = field(
         default_factory=lambda: SimpleNamespace(
             use_mla=False,
+            dtype=torch.bfloat16,
             hf_config=SimpleNamespace(
                 num_hidden_layers=5,
                 is_causal=True,
@@ -65,12 +67,26 @@ class _SpeculativeConfig:
 
 
 @dataclass(slots=True)
+class _EPLBConfig:
+    initial_placement: str | None = None
+
+
+@dataclass(slots=True)
+class _ParallelConfig:
+    eplb_config: _EPLBConfig = field(default_factory=_EPLBConfig)
+
+
+@dataclass(slots=True)
 class _VllmConfig:
     attention_config: _AttentionConfig
     kernel_config: _KernelConfig
     cache_config: object
     speculative_config: _SpeculativeConfig
     load_config: LoadConfig = field(default_factory=LoadConfig)
+    parallel_config: _ParallelConfig = field(default_factory=_ParallelConfig)
+    model_config: SimpleNamespace = field(
+        default_factory=lambda: SimpleNamespace(dtype=torch.bfloat16)
+    )
 
 
 class _Captured(Exception):
@@ -84,18 +100,23 @@ def _make_config(
     *,
     method: str = "dflash",
     kv_cache_layout: str | None = None,
+    target_model_dtype: torch.dtype = torch.bfloat16,
+    draft_model_dtype: torch.dtype = torch.bfloat16,
 ) -> _VllmConfig:
     cache_config = CacheConfig(cache_dtype=target_dtype)
     if kv_cache_layout is not None:
         cache_config.kv_cache_layout = kv_cache_layout
+    spec_config = _SpeculativeConfig(
+        method=method,
+        kv_cache_dtype=draft_dtype,
+    )
+    spec_config.draft_model_config.dtype = draft_model_dtype
     return _VllmConfig(
         attention_config=_AttentionConfig(),
         kernel_config=_KernelConfig(),
         cache_config=cache_config,
-        speculative_config=_SpeculativeConfig(
-            method=method,
-            kv_cache_dtype=draft_dtype,
-        ),
+        speculative_config=spec_config,
+        model_config=SimpleNamespace(dtype=target_model_dtype),
     )
 
 
@@ -116,6 +137,7 @@ def _make_dflash_speculator(cfg: _VllmConfig) -> DFlashSpeculator:
     speculator.vllm_config = cfg
     speculator.speculative_config = cfg.speculative_config
     speculator.requires_non_causal = False
+    speculator.dtype = cfg.speculative_config.draft_model_config.dtype
     return speculator
 
 
@@ -247,3 +269,27 @@ def test_dflash_minimal_cache_config_without_cache_dtype():
     assert cfg.speculative_config.resolve_kv_cache_dtype(None) is None
     loaded = _capture_dflash_load_config(cfg)
     assert loaded.cache_config is cfg.cache_config
+
+
+def test_dflash_nvfp4_fallback_preserves_bf16_draft_dtype_with_fp16_target():
+    cfg = _make_config(
+        "nvfp4",
+        draft_dtype=None,
+        kv_cache_layout="HND",
+        target_model_dtype=torch.float16,
+        draft_model_dtype=torch.bfloat16,
+    )
+
+    loaded = _capture_dflash_load_config(cfg)
+    assert loaded.cache_config.cache_dtype == "auto"
+    assert loaded.cache_config.kv_cache_layout == "HND"
+    assert loaded.model_config.dtype == torch.bfloat16
+    assert cfg.cache_config.cache_dtype == "nvfp4"
+    assert cfg.model_config.dtype == torch.float16
+
+    attn_cfg = _make_dflash_speculator(cfg).attn_vllm_config
+    assert attn_cfg.cache_config.cache_dtype == "auto"
+    assert attn_cfg.cache_config.kv_cache_layout == "HND"
+    assert attn_cfg.model_config.dtype == torch.bfloat16
+    assert cfg.cache_config.cache_dtype == "nvfp4"
+    assert cfg.model_config.dtype == torch.float16
