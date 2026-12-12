@@ -287,6 +287,9 @@ class Scheduler(SchedulerInterface):
         # Counter for requests waiting for streaming input. Used to calculate
         # number of unfinished requests
         self.num_waiting_for_streaming_input: int = 0
+        # Non-running streaming sessions (both parked and resumed-waiting) that
+        # still hold a model-runner request slot until re-scheduled or finished.
+        self.held_streaming_slot_req_ids: set[str] = set()
         # Sessions whose streaming update was dropped for exceeding max_model_len.
         self.dropped_streaming_updates: list[Request] = []
 
@@ -1145,18 +1148,53 @@ class Scheduler(SchedulerInterface):
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
             while True:
-                # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
-                # in `running` but still hold a model-runner request slot.
-                num_running = len(self.running) + self.num_waiting_for_streaming_input
-                loads_only = (
-                    num_running >= self.max_num_active_reqs or token_budget <= 0
+                # Non-running streaming sessions (both parked and resumed-waiting)
+                # still hold a model-runner request slot until re-scheduled or
+                # finished (#69139).
+                num_running = len(self.running) + len(self.held_streaming_slot_req_ids)
+                slots_full = num_running >= self.max_num_active_reqs
+                has_resumed_kv_slot = (
+                    slots_full
+                    and token_budget > 0
+                    and bool(self.held_streaming_slot_req_ids)
+                    and any(
+                        r.request_id in self.held_streaming_slot_req_ids
+                        and r.status != RequestStatus.WAITING_FOR_STREAMING_REQ
+                        for r in self.kv_holding_waiting
+                    )
                 )
+                has_resumed_waiting_slot = (
+                    slots_full
+                    and not has_resumed_kv_slot
+                    and token_budget > 0
+                    and self._pause_state == PauseState.UNPAUSED
+                    and bool(self.held_streaming_slot_req_ids)
+                    and any(
+                        r.request_id in self.held_streaming_slot_req_ids
+                        and r.status != RequestStatus.WAITING_FOR_STREAMING_REQ
+                        for r in self.waiting
+                    )
+                )
+                can_resume_held_slot = has_resumed_kv_slot or has_resumed_waiting_slot
+                loads_only = (
+                    slots_full and not can_resume_held_slot
+                ) or token_budget <= 0
                 if not loads_only:
-                    # Requests holding KV blocks are always drained first, and are
-                    # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
-                    request_queue = self.kv_holding_waiting
-                    if not request_queue and self._pause_state == PauseState.UNPAUSED:
-                        request_queue = self._next_waiting_queue(take_async_kv)
+                    if slots_full:
+                        request_queue = (
+                            self.kv_holding_waiting
+                            if has_resumed_kv_slot
+                            else self.waiting
+                        )
+                    else:
+                        # Requests holding KV blocks are always drained first, and are
+                        # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
+                        request_queue = self.kv_holding_waiting
+                        if (
+                            not request_queue
+                            and self._pause_state == PauseState.UNPAUSED
+                        ):
+                            request_queue = self._next_waiting_queue(take_async_kv)
                 elif (
                     take_async_kv
                     and self.scheduler_config.max_num_inflight_kv_loads
@@ -1174,6 +1212,14 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+
+                if (
+                    slots_full
+                    and not loads_only
+                    and request_id not in self.held_streaming_slot_req_ids
+                ):
+                    skip_request(request_queue)
+                    continue
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
@@ -1694,6 +1740,7 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.pop_request()
                 self.deferred_waiting.discard(request)
+                self.held_streaming_slot_req_ids.discard(request.request_id)
                 self.running.append(request)
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
@@ -2004,6 +2051,7 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
+        self.held_streaming_slot_req_ids.discard(request.request_id)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
@@ -2832,7 +2880,10 @@ class Scheduler(SchedulerInterface):
                 # Capture finish_reason BEFORE _handle_stopped_request, which may
                 # reset the status to WAITING for streaming requests that continue.
                 finish_reason = request.get_finished_reason()
-                finished = self._handle_stopped_request(request)
+                finished = self._handle_stopped_request(
+                    request,
+                    holds_runner_slot=(status_before_stop == RequestStatus.RUNNING),
+                )
                 if finished:
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
                     aux_objects = request.aux_objects
@@ -3188,7 +3239,9 @@ class Scheduler(SchedulerInterface):
             < limit
         )
 
-    def _handle_stopped_request(self, request: Request) -> bool:
+    def _handle_stopped_request(
+        self, request: Request, *, holds_runner_slot: bool = True
+    ) -> bool:
         """Return True if finished (can be False for resumable requests)."""
         if not request.resumable:
             return True
@@ -3210,10 +3263,14 @@ class Scheduler(SchedulerInterface):
                 # Streaming request finished.
                 return True
             if self._update_request_as_session(request, update):
+                if holds_runner_slot:
+                    self.held_streaming_slot_req_ids.add(request.request_id)
                 return False
 
         request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         self.num_waiting_for_streaming_input += 1
+        if holds_runner_slot:
+            self.held_streaming_slot_req_ids.add(request.request_id)
         return False
 
     def _update_request_with_output(
@@ -3537,6 +3594,7 @@ class Scheduler(SchedulerInterface):
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._inflight_prefills.discard(request)
+        self.held_streaming_slot_req_ids.discard(request.request_id)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
