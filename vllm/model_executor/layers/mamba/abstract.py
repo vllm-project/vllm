@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import abstractmethod
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from math import lcm
+from typing import NamedTuple, Self
 
 import torch
 
@@ -13,6 +14,19 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.selector import get_mamba_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
+
+
+class ReplaySSMPlan(NamedTuple):
+    """The canonical prefix states a ReplaySSM step publishes, as the runner
+    plans them: `[layers, max_num_reqs]` source and destination slots, and
+    per request the ring start, the ring rows to fold (-1: none) and the
+    compacted indices of the requests that publish one."""
+
+    src_slots: torch.Tensor
+    dst_slots: torch.Tensor
+    ring_start: torch.Tensor
+    replay_prefix_len: torch.Tensor
+    active_request_indices: torch.Tensor
 
 
 class MambaBase(AttentionLayerBase):
@@ -27,6 +41,7 @@ class MambaBase(AttentionLayerBase):
     use_replayssm: bool = False
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
+    replayssm_buffer_len: int | None = None
     requires_grid_checkpoint_alignment: bool = False
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
@@ -49,6 +64,27 @@ class MambaBase(AttentionLayerBase):
     @property
     def _replayssm_prev_num_accepted(self) -> torch.Tensor:
         return self.kv_cache[-1][:, 1]
+
+    # Layers that support ReplaySSM trackers implement the two hooks below;
+    # the runner's tracker code stays independent of the layer type.
+    def make_replayssm_materializer(
+        self, layers: Sequence[Self], plan: ReplaySSMPlan
+    ) -> Callable[[int], None]:
+        """Check `layers` (this layer first, all with its state geometry) and
+        return the launch that publishes their canonical prefix states as
+        `plan` says. The launch takes the number of requests."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support ReplaySSM trackers"
+        )
+
+    def replayssm_prefilling_rows(
+        self, attn_metadata: object, num_reqs: int
+    ) -> torch.Tensor:
+        """CPU bool mask of the rows whose forward with this layer's
+        `attn_metadata` rewrote the canonical state instead of replaying."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support ReplaySSM trackers"
+        )
 
     @abstractmethod
     def get_state_shape(self) -> Iterable[tuple[int, ...]]:

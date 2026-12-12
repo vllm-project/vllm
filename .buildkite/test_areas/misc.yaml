@@ -102,7 +102,7 @@ steps:
     - tests/v1/kv_connector/unit
     - tests/v1/ec_connector/unit
     - tests/v1/metrics
-    - tests/entrypoints/openai/correctness/test_lmeval.py
+    - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -326,6 +326,8 @@ steps:
   working_dir: "/vllm-workspace/"
   depends_on:
   - image-build-amd
+  amd_run_all_exclude_patterns:
+  - csrc/
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/moriio/
   - vllm/distributed/kv_transfer/kv_connector/v1/base.py
@@ -334,6 +336,35 @@ steps:
   - examples/disaggregated/disaggregated_serving/moriio_toy_proxy_server.py
   - tests/v1/kv_connector/moriio_integration/
   - requirements/test/rocm.txt
+  - csrc/core/
+  - csrc/activation_kernels.cu
+  - csrc/async_util.cuh
+  - csrc/attention/merge_attn_states.cu
+  - csrc/cache_kernels.cu
+  - csrc/concat_mla_q.cuh
+  - csrc/cub_helpers.h
+  - csrc/cuda_vec_utils.cuh
+  - csrc/dispatch_utils.h
+  - csrc/fused_kimi_k3_mla_key_concat_kv_cache_kernel.cu
+  - csrc/layernorm_kernels.cu
+  - csrc/moe/moe_align_sum_kernels.cu
+  - csrc/moe/topk_softmax_kernels.cu
+  - csrc/pos_encoding_kernels.cu
+  - csrc/quantization/utils.cuh
+  - csrc/quantization/vectorization.cuh
+  - csrc/quantization/vectorization_utils.cuh
+  - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+  - csrc/quantization/w8a8/fp8/common.cuh
+  - csrc/rocm/attention_dispatch.cu
+  - csrc/rocm/attention_kernels.cuh
+  - csrc/rocm/generate_paged_attn.py
+  - csrc/rocm/skinny_gemms.cuh
+  - csrc/rocm/skinny_gemms_llmm1.cu
+  - csrc/rocm/skinny_gemms_wvsplitk.cu
+  - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+  - csrc/torch_utils.h
+  - csrc/type_convert.cuh
+  - csrc/cuda_view.cu
   commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -383,7 +414,7 @@ steps:
     - pytest -v -s -m 'not cpu_test' tests/v1/metrics
     # Integration test for streaming correctness (requires special branch).
     - pip install -U git+https://github.com/vllm-project/lm-evaluation-harness.git@streaming-api
-    - pytest -v -s tests/entrypoints/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
+    - pytest -v -s tests/entrypoints/e2e/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
   mirror:
     amd:
       automatic_shard: true
@@ -899,6 +930,8 @@ steps:
   - tests/tools/test_check_agent_files.py
   - tools/pre_commit/check_trust_remote_code.py
   - tests/tools/test_check_trust_remote_code.py
+  - tools/pre_commit/check_e2e_server_tests.py
+  - tests/tools/test_check_e2e_server_tests.py
   - tools/pre_commit/check_dead_code.py
   - tools/pre_commit/dead_code_allowlist.txt
   - tests/tools/test_check_dead_code.py
@@ -926,6 +959,7 @@ steps:
   - pytest -v -s tests/tools/test_check_test_tethering.py
   - pytest -v -s tests/tools/test_check_agent_files.py
   - pytest -v -s tests/tools/test_check_trust_remote_code.py
+  - pytest -v -s tests/tools/test_check_e2e_server_tests.py
   - pytest -v -s tests/tools/test_check_dead_code.py
   - pytest -v -s tests/tools/test_dependency_pins.py
 
