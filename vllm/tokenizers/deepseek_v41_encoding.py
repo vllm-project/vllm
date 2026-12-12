@@ -86,17 +86,17 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     merged: List[Dict[str, Any]] = []
 
-    for msg in messages:
-        msg = copy.deepcopy(msg)
-        role = msg.get("role")
+    for raw_msg in messages:
+        role = raw_msg.get("role")
 
         if role == "tool":
+            indices = raw_msg.get("_image_indices")
             # Convert tool message to a user message with tool_result block
             tool_block = {
                 "type": "tool_result",
-                "tool_use_id": msg.get("tool_call_id", ""),
-                "content": msg.get("content", ""),
-                "_image_indices": msg.get("_image_indices", []),
+                "tool_use_id": raw_msg.get("tool_call_id", ""),
+                "content": raw_msg.get("content", ""),
+                "_image_indices": list(indices) if indices is not None else [],
             }
             # Merge into previous message if it's already a user (merged tool)
             if (
@@ -113,15 +113,18 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     }
                 )
         elif role == "user":
-            content_blocks = msg.get("content_blocks")
-            if content_blocks is None:
+            existing_blocks = raw_msg.get("content_blocks")
+            if existing_blocks is None:
+                indices = raw_msg.get("_image_indices")
                 content_blocks = [
                     {
                         "type": "text",
-                        "text": msg.get("content", ""),
-                        "_image_indices": msg.get("_image_indices", []),
+                        "text": raw_msg.get("content", ""),
+                        "_image_indices": list(indices) if indices is not None else [],
                     }
                 ]
+            else:
+                content_blocks = [dict(block) for block in existing_blocks]
             if (
                 merged
                 and merged[-1].get("role") == "user"
@@ -131,11 +134,11 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 merged[-1]["content_blocks"].extend(content_blocks)
             else:
                 # Preserve structured content and all message-level metadata.
-                new_msg = msg
+                new_msg = dict(raw_msg)
                 new_msg["content_blocks"] = content_blocks
                 merged.append(new_msg)
         else:
-            merged.append(msg)
+            merged.append(dict(raw_msg))
 
     return merged
 

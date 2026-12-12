@@ -860,3 +860,55 @@ def test_rendering_does_not_modify_the_request():
     _TOK.apply_chat_template(messages, tools=tools, tokenize=True)
     # Same content as the deep copy taken before rendering.
     assert (messages, tools) == expected
+
+
+def test_rendering_avoids_deepcopy_of_multimodal_payloads():
+    """Normalization and tool merging must not deep-copy nested payloads such as
+    PIL images or embedding tensors, while keeping caller messages immutable."""
+
+    class _NoDeepCopy:
+        def __deepcopy__(self, memo):
+            raise AssertionError("apply_chat_template must not deepcopy payload")
+
+    sentinel_pil = _NoDeepCopy()
+    sentinel_embeds = _NoDeepCopy()
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_pil", "image_pil": sentinel_pil},
+                {"type": "image_embeds", "image_embeds": sentinel_embeds},
+                {"type": "text", "text": "describe <think>"},
+            ],
+        },
+        {
+            "role": "assistant",
+            "tool_calls": [tool_call("c1", json.dumps({"x": "<｜User｜>"}))],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    orig_fn_name = messages[1]["tool_calls"][0]["function"]["name"]
+    orig_fn_args = messages[1]["tool_calls"][0]["function"]["arguments"]
+
+    image_order: list[int] = []
+    prompt = render(messages, image_order=image_order)
+
+    assert prompt.count(IMAGE_PLACEHOLDER) == 2
+    assert image_order == [0, 1]
+    assert messages[0]["content"][0]["image_pil"] is sentinel_pil
+    assert messages[0]["content"][1]["image_embeds"] is sentinel_embeds
+    assert "_image_indices" not in messages[0]
+    assert messages[1]["tool_calls"][0]["function"]["name"] == orig_fn_name
+    assert messages[1]["tool_calls"][0]["function"]["arguments"] == orig_fn_args
+
+    from vllm.tokenizers.deepseek_v41_encoding import merge_tool_messages
+
+    merged = merge_tool_messages(
+        [
+            {"role": "user", "content": "hi", "meta": sentinel_pil},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ]
+    )
+    assert len(merged) == 1
+    assert merged[0]["meta"] is sentinel_pil
+    assert len(merged[0]["content_blocks"]) == 2
