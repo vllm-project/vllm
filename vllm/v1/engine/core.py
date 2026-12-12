@@ -2963,6 +2963,10 @@ class DPEngineCoreProc(EngineCoreProc):
                     self.process_input_queue_block = True
 
             executed = self._process_engine_step()
+            # Submit deferred sampling before a dummy forward can overwrite
+            # the worker's pending execution state.
+            while self.deferred_step is not None:
+                executed |= self._process_engine_step()
             self._maybe_publish_request_counts()
 
             local_unfinished_reqs = self.scheduler.has_unfinished_requests()
