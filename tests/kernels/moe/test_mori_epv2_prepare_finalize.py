@@ -14,6 +14,7 @@ import torch.multiprocessing as mp
 
 import vllm.model_executor.layers.fused_moe.prepare_finalize.mori_epv2 as mori_epv2
 import vllm.utils.import_utils as import_utils
+import vllm.v1.worker.ubatching as ubatching
 from vllm.config.parallel import resolve_mori_all2all
 from vllm.model_executor.layers.fused_moe.prepare_finalize.mori_epv2 import (
     MoriEPv2PrepareAndFinalize,
@@ -55,8 +56,10 @@ class FakeOp:
         return torch.zeros(1, 4, dtype=torch.bfloat16), None
 
 
-def _make_pf(op, num_local_experts=2, rank_expert_offset=0):
-    return MoriEPv2PrepareAndFinalize(op, 16, 4, num_local_experts, rank_expert_offset)
+def _make_pf(op, num_local_experts=2, rank_expert_offset=0, async_ll=False):
+    return MoriEPv2PrepareAndFinalize(
+        [op], 16, 4, num_local_experts, rank_expert_offset, async_ll=async_ll
+    )
 
 
 def _run(monkeypatch, op, num_tokens_across_dp, topk_ids, **pf_kwargs):
@@ -412,7 +415,7 @@ def _quark(qscheme):
         ({"data_parallel_size": 16, "lsa_spans_hosts": True}, {}, "aiter", {}, True),
         ({}, {}, "aiter", {"MORI_ENABLE_SDMA": "1"}, False),
         # gfx1250 keeps EPv2 under SDMA.
-        ({"sdma_picks_epv1": False}, {}, "aiter", {"MORI_ENABLE_SDMA": "1"}, True),
+        ({"sdma_moves_tokens": False}, {}, "aiter", {"MORI_ENABLE_SDMA": "1"}, True),
         ({}, {}, "aiter_mega_moe", {}, False),
         ({}, {"dtype": torch.float16}, "aiter", {}, False),
         # An explicit VLLM_MORI_EP_V2 wins over the deployment checks.
@@ -444,12 +447,13 @@ def test_mori_picks_epv2_where_supported(
         monkeypatch.setenv(name, value)
     parallel = dict(parallel)
     lsa_spans_hosts = parallel.pop("lsa_spans_hosts", False)
-    sdma_picks_epv1 = parallel.pop("sdma_picks_epv1", True)
+    sdma_moves_tokens = parallel.pop("sdma_moves_tokens", True)
     validated_arch = parallel.pop("validated_arch", True)
     mori_reason = parallel.pop("mori_reason", None)
     monkeypatch.setattr(
         import_utils, "mori_epv2_unavailable_reason", lambda: mori_reason
     )
+    monkeypatch.setattr(import_utils, "mori_epv2_has_async_ll", lambda: False)
     parallel_config = _parallel_config(**parallel)
     model_config = _model_config(**model)
     resolve_mori_all2all(
@@ -457,10 +461,36 @@ def test_mori_picks_epv2_where_supported(
         model_config,
         moe_backend,
         lsa_spans_hosts,
-        sdma_picks_epv1,
+        sdma_moves_tokens,
         validated_arch,
     )
     assert parallel_config.mori_ep_v2 is ep_v2
+
+
+@pytest.mark.parametrize(
+    "sdma,has_async_ll,sdma_moves_tokens,ep_v2,async_ll",
+    [
+        (True, True, True, True, True),
+        (False, True, True, True, False),
+        # MoRI without AsyncLL: SDMA selects EPv1.
+        (True, False, True, False, False),
+        # gfx1250 keeps native EPv2 under SDMA.
+        (True, True, False, True, False),
+    ],
+)
+def test_mori_epv2_runs_async_ll_under_sdma(
+    monkeypatch, sdma, has_async_ll, sdma_moves_tokens, ep_v2, async_ll
+):
+    monkeypatch.delenv("VLLM_MORI_EP_V2", raising=False)
+    monkeypatch.setenv("MORI_ENABLE_SDMA", "1" if sdma else "0")
+    monkeypatch.setattr(import_utils, "mori_epv2_unavailable_reason", lambda: None)
+    monkeypatch.setattr(import_utils, "mori_epv2_has_async_ll", lambda: has_async_ll)
+    parallel_config = _parallel_config()
+    resolve_mori_all2all(
+        parallel_config, _model_config(), "aiter", sdma_moves_tokens=sdma_moves_tokens
+    )
+    assert parallel_config.mori_ep_v2 is ep_v2
+    assert parallel_config.mori_epv2_async_ll is async_ll
 
 
 @pytest.mark.parametrize(
@@ -524,3 +554,292 @@ def test_mori_epv1_kernel_choice(monkeypatch, backend, internode, max_tokens, ke
         num_experts_per_token=8,
     )
     assert kwargs["kernel_type"] == kernel
+
+
+class _DBOProbe:
+    """Stands in for vLLM's ubatching: which microbatch runs, and the handoffs."""
+
+    def __init__(self, monkeypatch):
+        self.ubatch_id = 0
+        self.events: list[tuple] = []
+        monkeypatch.setattr(ubatching, "dbo_enabled", lambda: True)
+        monkeypatch.setattr(mori_epv2, "dbo_current_ubatch_id", lambda: self.ubatch_id)
+        monkeypatch.setattr(
+            ubatching,
+            "dbo_yield_and_switch_from_compute_to_comm",
+            lambda: self.events.append(("to_comm", self.ubatch_id)),
+        )
+        monkeypatch.setattr(
+            ubatching,
+            "dbo_switch_to_compute_sync",
+            lambda: self.events.append(("to_compute", self.ubatch_id)),
+        )
+        monkeypatch.setattr(mori_epv2, "is_forward_context_available", lambda: False)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+
+class _RecordingOp(FakeOp):
+    def __init__(self, name, events, **kwargs):
+        super().__init__(**kwargs)
+        self.name = name
+        self.events = events
+
+    def dispatch(self, *args, **kwargs):
+        self.events.append(("dispatch", self.name))
+        return super().dispatch(*args, **kwargs)
+
+    def combine(self, *args, **kwargs):
+        self.events.append(("combine", self.name))
+        return super().combine(*args, **kwargs)
+
+
+def _moe_inputs():
+    """prepare()'s positional arguments for a BF16 batch of 2 tokens."""
+    return (
+        torch.ones(2, 4, dtype=torch.bfloat16),
+        torch.ones(2, 2, dtype=torch.bfloat16),
+        torch.zeros(2, 2, dtype=torch.int64),
+        8,
+        None,
+        False,
+        SimpleNamespace(is_per_tensor=False, a1_scale=None),
+    )
+
+
+@pytest.mark.parametrize("num_ubatches", [2, 3])
+@pytest.mark.parametrize("num_spec_tokens", [0, 3])
+def test_later_microbatch_ops_hold_their_share(
+    monkeypatch, num_ubatches, num_spec_tokens
+):
+    import numpy as np
+
+    import vllm.model_executor.layers.fused_moe.all2all_utils as all2all_utils
+    from vllm.v1.worker.ubatch_utils import maybe_create_ubatch_slices
+
+    spec = SimpleNamespace(num_speculative_tokens=num_spec_tokens)
+    monkeypatch.setattr(
+        all2all_utils,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(speculative_config=spec if num_spec_tokens else None),
+    )
+    max_tokens = 64
+    bound = all2all_utils._mori_ubatch_max_tokens(max_tokens, num_ubatches)
+    assert bound < max_tokens
+
+    q = 1 + num_spec_tokens
+    for num_tokens in range(num_ubatches, max_tokens + 1):
+        # Split as gpu/ubatch_utils.create_ubatch_slices does.
+        split_point = None
+        if q > 1 and num_tokens // (q * num_ubatches) > 0:
+            split_point = q * (num_tokens // (q * num_ubatches))
+        _, slices = maybe_create_ubatch_slices(
+            True,
+            np.full(num_tokens, 1, dtype=np.int32),
+            num_tokens,
+            num_tokens,
+            num_ubatches,
+            split_point=split_point,
+        )
+        assert slices is not None
+        for s in slices[1:]:
+            assert s.token_slice.stop - s.token_slice.start <= bound
+
+
+def test_dbo_microbatches_interleave_on_their_own_ops(monkeypatch):
+    dbo = _DBOProbe(monkeypatch)
+    ops = [_RecordingOp(f"op{i}", dbo.events, recv=2) for i in range(2)]
+    ops[1].routing = object()
+    prepare_finalize = MoriEPv2PrepareAndFinalize(ops, 16, 4, 2, 0)
+    assert prepare_finalize.supports_dbo()
+
+    # The DBO order: both dispatches, then both combines.
+    prepared = []
+    for i in range(2):
+        dbo.ubatch_id = i
+        prepared.append(prepare_finalize.prepare(*_moe_inputs()))
+    for i in range(2):
+        dbo.ubatch_id = i
+        a1, _, _, ids, weights = prepared[i]
+        output = torch.empty(2, 4, dtype=torch.bfloat16)
+        prepare_finalize.finalize(output, a1, weights, ids, False, SimpleNamespace())
+
+    # Each collective runs on the comm stream, on its own microbatch's op.
+    expected = []
+    for phase in ("dispatch", "combine"):
+        for i in range(2):
+            expected += [("to_comm", i), (phase, f"op{i}"), ("to_compute", i)]
+    assert dbo.events == expected
+    for i, op in enumerate(ops):
+        assert prepared[i][0].data_ptr() == op.recv_a1.data_ptr()
+        assert op.combine_routing is op.routing
+    assert prepare_finalize._routings == [None, None]
+
+
+class _AsyncLLOp(_RecordingOp):
+    """AsyncLL op: each phase splits into a send and a receive."""
+
+    def dispatch_send(self, *args, **kwargs):
+        self.events.append(("dispatch_send", self.name))
+        return FakeOp.dispatch(self, *args, **kwargs)
+
+    def dispatch_recv(self):
+        self.events.append(("dispatch_recv", self.name))
+
+    def combine_send(self, *args, **kwargs):
+        self.events.append(("combine_send", self.name))
+        return FakeOp.combine(self, *args, **kwargs)
+
+    def combine_recv(self):
+        self.events.append(("combine_recv", self.name))
+
+
+def test_async_ll_microbatches_receive_in_the_peers_seam(monkeypatch):
+    dbo = _DBOProbe(monkeypatch)
+    monkeypatch.setattr(
+        mori_epv2,
+        "dbo_maybe_run_recv_hook",
+        lambda: dbo.events.append(("run_peer_hook", dbo.ubatch_id)),
+    )
+    ops = [_AsyncLLOp(f"op{i}", dbo.events, recv=2) for i in range(2)]
+    ops[1].routing = object()
+    prepare_finalize = MoriEPv2PrepareAndFinalize(ops, 16, 4, 2, 0, async_ll=True)
+    assert prepare_finalize.supports_async() and prepare_finalize.supports_dbo()
+
+    # The modular kernel's DBO order: a microbatch's receive hook runs on the
+    # peer, after the peer's compute is queued.
+    hooks, receivers = [], []
+    for i in range(2):
+        dbo.ubatch_id = i
+        hook, receiver = prepare_finalize.prepare_async(*_moe_inputs())
+        hooks.append(hook)
+        receivers.append(receiver)
+    prepared = []
+    for i in range(2):
+        hooks[i]()
+        dbo.ubatch_id = i
+        prepared.append(receivers[i]())
+    outputs = [torch.empty(2, 4, dtype=torch.bfloat16) for _ in range(2)]
+    hooks, receivers = [], []
+    for i in range(2):
+        dbo.ubatch_id = i
+        a1, _, _, ids, weights = prepared[i]
+        hook, receiver = prepare_finalize.finalize_async(
+            outputs[i], a1, weights, ids, False, SimpleNamespace()
+        )
+        hooks.append(hook)
+        receivers.append(receiver)
+    for i in range(2):
+        hooks[i]()
+        dbo.ubatch_id = i
+        receivers[i]()
+
+    for i, op in enumerate(ops):
+        # Each microbatch used its own op, in AsyncLL's call order.
+        names = [e[0] for e in dbo.events if e[1] == op.name]
+        assert names == [
+            "dispatch_send",
+            "dispatch_recv",
+            "combine_send",
+            "combine_recv",
+        ]
+        assert prepared[i][0].data_ptr() == op.recv_a1.data_ptr()
+        assert op.combine_routing is op.routing
+        assert (outputs[i] == 0).all()
+    # No comm-stream handoff: AsyncLL's transfers leave the compute stream.
+    assert not any(e[0] in ("to_comm", "to_compute") for e in dbo.events)
+    # finalize_async queues the peer's pending receive before its send.
+    assert dbo.events.index(("run_peer_hook", 0)) < dbo.events.index(
+        ("combine_send", "op0")
+    )
+    assert prepare_finalize._routings == [None, None]
+
+
+class _SegmentedOp(FakeOp):
+    """AsyncLL op built with MORI's segmented receive layout."""
+
+    def __init__(self, segmented=True, max_recv_per_rank=64, **kwargs):
+        super().__init__(**kwargs)
+        self.cfg = SimpleNamespace(
+            async_ll_segmented=segmented, effective_max_recv_per_rank=max_recv_per_rank
+        )
+        self.segment_stride: int | None = None
+
+    def dispatch_send(self, *args, segment_stride=None, **kwargs):
+        self.segment_stride = segment_stride
+        return FakeOp.dispatch(self, *args, **kwargs)
+
+    def dispatch_recv(self):
+        pass
+
+
+def _prepare_segmented(
+    monkeypatch, op, num_tokens_across_dp, num_tokens=4, aiter=True, capturing=False
+):
+    ctx = SimpleNamespace(
+        dp_metadata=SimpleNamespace(
+            num_tokens_across_dp_cpu=torch.tensor(num_tokens_across_dp)
+        )
+    )
+    monkeypatch.setattr(mori_epv2, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(mori_epv2, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(
+        mori_epv2, "get_dp_group", lambda: SimpleNamespace(rank_in_group=0)
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    prepare_finalize = _make_pf(op, async_ll=True)
+    prepare_finalize._experts_drop_remote_rows = aiter
+    return prepare_finalize.prepare(
+        torch.ones(num_tokens, 4, dtype=torch.bfloat16),
+        torch.ones(num_tokens, 2, dtype=torch.bfloat16),
+        torch.zeros(num_tokens, 2, dtype=torch.int64),
+        num_experts=8,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+        quant_config=SimpleNamespace(is_per_tensor=False, a1_scale=None),
+    )
+
+
+def test_segmented_receive_is_read_in_place(monkeypatch):
+    # 4 ranks of up to 31 tokens: stride 32, 4 * 32 = 128 rows for 120 sent.
+    op = _SegmentedOp(recv=128)
+    a1, _, meta, ids, weights = _prepare_segmented(monkeypatch, op, [30, 31, 29, 30])
+    assert op.segment_stride == 32
+    # The whole receive is the experts' input: no bound, no row clearing.
+    for t, buf in ((a1, op.recv_a1), (ids, op.recv_ids), (weights, op.recv_weights)):
+        assert t.data_ptr() == buf.data_ptr() and t.shape[0] == buf.shape[0]
+    assert torch.isnan(a1).all() and (ids == 5).all()
+    # The count would only repeat the row count: the experts get none.
+    assert meta is None
+
+
+@pytest.mark.parametrize(
+    "op_kwargs,num_tokens_across_dp,prepare_kwargs",
+    [
+        # Uneven DP batches: 4 * 32 rows for 35 sent pads past the bound.
+        ({}, [32, 1, 1, 1], {}),
+        # The stride must fit MORI's per-source receive.
+        ({"max_recv_per_rank": 16}, [30, 31, 29, 30], {}),
+        # Ops without the layout, captured graphs and experts that would
+        # compute the holes keep the compact receive.
+        ({"segmented": False}, [30, 31, 29, 30], {}),
+        ({}, [30, 31, 29, 30], {"capturing": True}),
+        ({}, [30, 31, 29, 30], {"aiter": False}),
+    ],
+)
+def test_compact_receive_where_segments_do_not_apply(
+    monkeypatch, op_kwargs, num_tokens_across_dp, prepare_kwargs
+):
+    op = _SegmentedOp(recv=7, **op_kwargs)
+    a1, _, _, ids, _ = _prepare_segmented(
+        monkeypatch, op, num_tokens_across_dp, **prepare_kwargs
+    )
+    assert op.segment_stride is None
+    # The compact receive: bounded rows, the ones past the count cleared.
+    assert a1.shape[0] < op.recv_a1.shape[0] and (ids[7:] == -1).all()
+
+
+def test_rank_beyond_the_stride_raises(monkeypatch):
+    # Stale DP counts on one rank must not make it fall back alone.
+    op = _SegmentedOp(recv=7)
+    with pytest.raises(RuntimeError, match="segment stride"):
+        _prepare_segmented(monkeypatch, op, [30, 31, 29, 30], num_tokens=40)
