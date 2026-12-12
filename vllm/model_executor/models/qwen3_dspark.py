@@ -193,6 +193,8 @@ class DSparkConfidenceHead(nn.Module):
 class Qwen3DSparkModel(DFlashQwen3Model):
     """DFlash Qwen3 backbone + DSpark Markov / confidence heads."""
 
+    markov_head_cls: type[DSparkMarkovHead] = DSparkMarkovHead
+
     def __init__(
         self,
         *,
@@ -207,7 +209,7 @@ class Qwen3DSparkModel(DFlashQwen3Model):
         draft_vocab_size = (
             getattr(config, "draft_vocab_size", None) or config.vocab_size
         )
-        self.markov_head = DSparkMarkovHead(
+        self.markov_head = self.markov_head_cls(
             config.vocab_size,
             draft_vocab_size,
             config.markov_rank,
