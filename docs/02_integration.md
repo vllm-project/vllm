@@ -59,7 +59,8 @@ pool = BlockPool(..., eviction_policy="2q",
 | LRU | O(1) | O(1) | O(1) |
 | 2Q | O(1) | O(1) | O(1) |
 | ARC | O(1) | O(1) | O(1)（ghost 有界） |
-| PrefixCostAware-2Q | O(1) | O(1) | O(log N)（lazy heap） |
+| PrefixCostAware-2Q | O(1) | O(1) | O(\|Am\|) 重算 + O(log N)（lazy heap） |
 
-PC2Q 的保护层 victim 选择使用 `heapq` + version 懒删除；`_compact_heap()`
-把失效条目控制在有界范围。没有在请求关键路径做全池扫描。
+PC2Q 的 protected victim 先按当前时钟重算存活条目的衰减分数，再用 `heapq` +
+version 懒删除选最小值；`_compact_heap()` 把失效条目控制在有界范围。
+hit / free / pin 路径不做任何扫描。

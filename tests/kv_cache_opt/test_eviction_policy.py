@@ -275,3 +275,71 @@ def test_on_free_rejects_pinned_block():
     p = LRUPolicy(capacity=2)
     with pytest.raises(AssertionError):
         p.on_free(pinned(3))
+
+
+# --------------------------------------------------------------------------
+# 9. Regressions: candidate hit -> pin -> free, decayed victims, ARC boundary
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("policy_cls", [TwoQPolicy, ARCPolicy,
+                                        PrefixCostAware2QPolicy])
+def test_candidate_hit_keeps_heat_across_pin_and_free(policy_cls):
+    """A hit on a free candidate must survive on_pin and the next on_free."""
+    p = policy_cls(capacity=4)
+    protected = "t2" if policy_cls is ARCPolicy else "am"
+    p.on_free(freed(1))
+    assert 1 not in getattr(p, protected)
+    p.on_hit(freed(1, request_id="r1"))
+    assert 1 in getattr(p, protected)
+    p.on_pin(freed(1))
+    assert 1 not in p.candidates()
+    p.on_free(freed(1))
+    assert 1 in getattr(p, protected), "pin/free must not discard hit heat"
+    if policy_cls is PrefixCostAware2QPolicy:
+        assert p.reuse[1] == 1
+    p.validate()
+
+
+def test_arc_ghost_hit_only_adapts_p_without_admitting():
+    p = ARCPolicy(capacity=4)
+    for bid in range(1, 5):
+        p.on_free(freed(bid))
+    p.evict(1)  # 1 -> B1
+    p.on_hit(freed(1))
+    assert 1 not in p.candidates(), "only on_free may admit a candidate"
+    assert 1 in p.pinned_hot
+    p.on_free(freed(1))
+    assert 1 in p.t2
+    p.validate()
+
+
+def test_arc_b2_reinsertion_uses_t1_at_p_boundary():
+    p = ARCPolicy(capacity=4)
+    for bid in range(1, 5):
+        p.on_free(freed(bid))
+    p.on_hit(freed(1, request_id="h1"))
+    p.evict(1)  # 2 -> B1
+    p.on_free(freed(2))  # p -> 1
+    p.evict(1)  # 3 -> B1
+    p.on_free(freed(3))  # p -> 2
+    assert p.evict(1) == [1]  # T2 LRU -> B2
+    assert p.p == 2
+    p.on_free(freed(1))  # B2 reinsertion: p -> 1, 1 -> T2
+    assert len(p.t1) == p.p == 1
+    assert p.evict(1) == [4], "B2 reinsertion must replace T1 at the p boundary"
+    assert 4 in p.b1
+    p.validate()
+
+
+def test_pc2q_decay_reorders_equal_score_blocks_by_age():
+    p = PrefixCostAware2QPolicy(capacity=4, alpha=0.0, decay=0.5)
+    p.on_free(freed(10, token_cost=1.0))
+    p.on_hit(freed(10, token_cost=1.0, request_id="older"))
+    p.on_free(freed(9, token_cost=1.0))
+    p.on_hit(freed(9, token_cost=1.0, request_id="newer"))
+    assert p.evict(1) == [10], "older equal-score block must decay first"
+
+    p2 = PrefixCostAware2QPolicy(capacity=4, alpha=0.0, decay=0.0)
+    for bid in (10, 9):
+        p2.on_free(freed(bid, token_cost=1.0))
+        p2.on_hit(freed(bid, token_cost=1.0, request_id=f"r{bid}"))
+    assert p2.evict(1) == [9], "decay=0 must fall back to plain score order"

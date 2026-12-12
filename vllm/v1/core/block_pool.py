@@ -835,6 +835,11 @@ class BlockPool:
             assert block.ref_cnt > 0 and not block.is_null
             block.ref_cnt -= 1
             self._reuse_watchers[block.block_id] = on_reuse
+            if (block.ref_cnt == 0 and self.eviction_policy is not None
+                    and block.block_hash is not None and self.enable_caching):
+                # A cached block released through this path also becomes an
+                # eviction candidate; keep the policy in sync with the queue.
+                self.eviction_policy.on_free(self._policy_access(block))
             if block.ref_cnt == 0:
                 released.append(block)
         self.free_block_queue.append_n(released)

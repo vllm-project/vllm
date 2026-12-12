@@ -10,7 +10,7 @@
 | LRU |哈希表 + OrderedDict | 所有空闲缓存块 | hit 移到 MRU | 队首最旧 | O(1) | 已实现，含 pinned-hit 记录 |
 | 2Q |A1in FIFO / Am LRU / A1out ghost | 新块进 probationary | 再次真实命中或 ghost 命中进 protected | 先 A1in，再 Am | O(1)，ghost 有界 | 已实现 |
 | ARC |T1 / T2 + B1 / B2 ghost + 参数 p | 新块进 T1 | ghost 命中调整 p，在 recency/frequency 间自适应 | 按 p 在 T1/T2 间选 | O(1)，ghost 有界 | 已实现 |
-| PrefixCostAware-2Q |2Q 分层 + cost score + lazy heap | 新块进 probationary（scan-resistant） | 真实跨请求命中进 protected，按 score 排序 | probationary 先出；protected 取最低 score | hit/free O(1)，victim O(log N) | 已实现，工作名 |
+| PrefixCostAware-2Q |2Q 分层 + cost score + lazy heap | 新块进 probationary（scan-resistant） | 真实跨请求命中进 protected，按 score 排序 | probationary 先出；protected 取最低 score | hit/free O(1)，protected victim O(|Am|)+O(log N) | 已实现，工作名 |
 
 ## 2. 为什么要有 pinned-hit 信号
 
@@ -48,9 +48,10 @@ chain_bonus = (chain_length − prefix_position) / chain_length
 ## 4. 复杂度声明的边界
 
 - LRU / 2Q / ARC 的 hit、free、pin、victim 均为 O(1)（ARC ghost 有界）。
-- PC2Q 的 protected victim 是 `heapq` 上的 O(log N)，配合 version 懒删除；
-  lazy heap 在 `_compact_heap()` 中保持有界。**不宣称 O(1) amortized。**
-- 所有策略都避免全池扫描；`_policy_access()` 只读取块已有字段与 O(1) 元数据字典。
+- PC2Q 的 protected victim 先对存活的 protected 条目做 O(|Am|) 衰减重算，
+  再用 `heapq`（O(log N)）+ version 懒删除取最小；lazy heap 在
+  `_compact_heap()` 中保持有界。**不宣称 O(1) amortized。**
+- hit / free / pin 路径不做扫描；`_policy_access()` 只读取块已有字段与 O(1) 元数据字典。
 
 ## 5. 与已有工作的差异（避免误称原创）
 

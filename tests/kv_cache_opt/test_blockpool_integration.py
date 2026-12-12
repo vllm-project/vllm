@@ -288,6 +288,34 @@ def test_pinned_shared_hit_reaches_policy(block_pool_module, policy):
     pool.eviction_policy.validate()
 
 
+@pytest.mark.parametrize("policy", ["2q", "arc", "prefix_cost_2q"])
+def test_cached_candidate_hit_pin_free_preserves_heat(block_pool_module, policy):
+    pool = _new_pool(block_pool_module, policy=policy)
+    _cache_prefix(pool, "r0", [b"hot"])
+    assert 1 in pool.eviction_policy.candidates()
+    _hit(pool, b"hot", "r1")  # 0 -> 1: hit promotes, pin removes candidate
+    assert pool.blocks[1].ref_cnt == 1
+    assert 1 not in pool.eviction_policy.candidates()
+    pool.free_blocks([pool.blocks[1]])  # 1 -> 0: candidate returns
+    assert pool.blocks[1].ref_cnt == 0
+    assert _state_consistent(pool)
+    tier = pool.eviction_policy.t2 if policy == "arc" else pool.eviction_policy.am
+    assert 1 in tier, "hit heat must survive the 0 -> 1 -> 0 lifecycle"
+    pool.eviction_policy.validate()
+
+
+def test_unpinned_cached_block_reenters_policy_candidates(block_pool_module):
+    pool = _new_pool(block_pool_module, policy="2q")
+    _cache_prefix(pool, "r0", [b"hot"])
+    first = _hit(pool, b"hot", "r1")
+    assert 1 not in pool.eviction_policy.candidates()
+    pool.unpin_blocks(first, on_reuse=lambda _: None)
+    assert pool.blocks[1].ref_cnt == 0
+    assert 1 in pool.eviction_policy.candidates()
+    assert _state_consistent(pool)
+    pool.eviction_policy.validate()
+
+
 def test_request_id_dedup_prevents_decode_step_overcount(block_pool_module):
     pool = _new_pool(block_pool_module, policy="prefix_cost_2q")
     _cache_prefix(pool, "r0", [b"hot"])

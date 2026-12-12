@@ -273,9 +273,10 @@ class LRUPolicy(EvictionPolicy):
 class TwoQPolicy(EvictionPolicy):
     """2Q: probationary FIFO (A1in) + protected LRU (Am) + bounded ghost A1out.
 
-    ``pinned_hot`` records hits that happened while the block was pinned
-    (ref_cnt > 0). Such a block is promoted to Am on the next ``on_free``,
-    which is the semantic fix targeted by this project.
+    ``pinned_hot`` records hits whose promotion must survive ``on_pin``:
+    either a hit while pinned (ref_cnt > 0) or a hit on a candidate that is
+    about to leave the evictable set. Such a block is promoted to Am on the
+    next ``on_free``, which is the semantic fix targeted by this project.
     """
 
     def __init__(self, capacity: int, ghost_multiplier: int = 2, **kwargs: Any) -> None:
@@ -322,9 +323,11 @@ class TwoQPolicy(EvictionPolicy):
         self.hits += 1
         if a.block_id in self.a1in:
             self._promote(a, self.am)
+            self.pinned_hot.add(a.block_id)
         elif a.block_id in self.am:
             self.am.move_to_end(a.block_id)
             self.am[a.block_id] = a.snapshot()
+            self.pinned_hot.add(a.block_id)
         else:
             # Pinned or already evicted: the hit still counts.
             self.pinned_hot.add(a.block_id)
@@ -339,6 +342,7 @@ class TwoQPolicy(EvictionPolicy):
         bid = as_access(obj).block_id
         self.a1in.pop(bid, None)
         self.am.pop(bid, None)
+        self.pinned_hot.discard(bid)
         self._last_request.pop(bid, None)
 
     def evict(self, n: int = 1) -> list[int]:
@@ -390,6 +394,9 @@ class ARCPolicy(EvictionPolicy):
         self.b2: OrderedDict[int, None] = OrderedDict()
         self.p = 0
         self.pinned_hot: set[int] = set()
+        # Last block re-admitted from B2; carries ARC's "c in B2" boundary
+        # signal to evict(), which runs separately from the admission.
+        self._last_b2_admit: int | None = None
 
     def _ghost_push(self, ghost: OrderedDict[int, None], bid: int) -> None:
         ghost.pop(bid, None)
@@ -423,11 +430,14 @@ class ARCPolicy(EvictionPolicy):
         elif a.block_id in self.b1:
             self._adjust_p(in_b1=True)
             self._insert(a, self.t2)
+            self._last_b2_admit = None
         elif a.block_id in self.b2:
             self._adjust_p(in_b1=False)
             self._insert(a, self.t2)
+            self._last_b2_admit = a.block_id
         else:
             self._insert(a, self.t1)
+            self._last_b2_admit = None
 
     def on_hit(self, obj: Any) -> None:
         a = as_access(obj)
@@ -438,24 +448,22 @@ class ARCPolicy(EvictionPolicy):
         self.hits += 1
         bid = a.block_id
         if bid in self.t1:
-            rec = self.t1.pop(bid)
+            self.t1.pop(bid)
             self.t2[bid] = a.snapshot()
             self.promotions += 1
+            self.pinned_hot.add(bid)
         elif bid in self.t2:
             self.t2.move_to_end(bid)
             self.t2[bid] = a.snapshot()
+            self.pinned_hot.add(bid)
         elif bid in self.b1 or bid in self.b2:
             in_b1 = bid in self.b1
             self._adjust_p(in_b1=in_b1)
             self.b1.pop(bid, None)
             self.b2.pop(bid, None)
-            if a.ref_cnt == 0:
-                self._insert(a, self.t2)
-                self.promotions += 1
-            else:
-                # Ghost hit on a pinned block: adapt p, but do NOT make it a
-                # candidate until ref_cnt reaches 0 (on_free).
-                self.pinned_hot.add(bid)
+            # Ghost hits adapt p only; on_free is the sole admission point.
+            self.pinned_hot.add(bid)
+            self._last_b2_admit = None if in_b1 else bid
         else:
             # Pinned hit: frequency signal preserved for the next free.
             self.pinned_hot.add(bid)
@@ -464,21 +472,26 @@ class ARCPolicy(EvictionPolicy):
         bid = as_access(obj).block_id
         self.t1.pop(bid, None)
         self.t2.pop(bid, None)
+        if bid == self._last_b2_admit:
+            self._last_b2_admit = None
 
     def on_evict(self, obj: Any) -> None:
         bid = as_access(obj).block_id
         self.t1.pop(bid, None)
         self.t2.pop(bid, None)
+        self.pinned_hot.discard(bid)
+        if bid == self._last_b2_admit:
+            self._last_b2_admit = None
         self._last_request.pop(bid, None)
 
     def evict(self, n: int = 1) -> list[int]:
         victims: list[int] = []
         for _ in range(max(0, n)):
-            # Classic ARC victim rule; T1 is chosen when it exceeds p, or
-            # when a T1 block also appears in B2 at the p boundary.
-            t1_boundary_hit = any(bid in self.b2 for bid in self.t1)
-            if self.t1 and (len(self.t1) > self.p or
-                            (t1_boundary_hit and len(self.t1) >= self.p)):
+            # Classic ARC rule: replace from T1 when it exceeds p, or at the
+            # boundary when the B2-reinserted block is resident in T2.
+            boundary = (self._last_b2_admit in self.t2
+                        and len(self.t1) == self.p)
+            if self.t1 and (len(self.t1) > self.p or boundary):
                 bid, a = self.t1.popitem(last=False)
                 self._ghost_push(self.b1, bid)
             elif self.t2:
@@ -504,12 +517,15 @@ class ARCPolicy(EvictionPolicy):
         self.b2.clear()
         self.pinned_hot.clear()
         self.p = 0
+        self._last_b2_admit = None
 
     def validate(self) -> None:
         super().validate()
         assert not (set(self.t1) & set(self.t2)), "ARC T1/T2 overlap"
         assert not (set(self.b1) & set(self.b2)), "ARC ghosts overlap"
         assert not (self.candidates() & (set(self.b1) | set(self.b2)))
+        assert (self._last_b2_admit is None
+                or self._last_b2_admit in self.t2), "stale ARC B2 boundary"
         assert len(self.b1) <= self.capacity and len(self.b2) <= self.capacity
         assert 0 <= self.p <= self.capacity
 
@@ -529,8 +545,8 @@ class PrefixCostAware2QPolicy(EvictionPolicy):
 
     Complexity (measured structurally, not a benchmark claim):
     * admissions / hits / pins: amortized O(1)
-    * protected-tier victim selection: O(log N) with a lazy-deletion heap
-    * no full-pool scan on any event
+    * protected-tier victim selection: O(|Am|) re-score at the current clock
+      plus O(log N) heap operations; no scan on the hit/free/pin path
 
     This is an *algorithm design*, not a claim of end-to-end speedup.
     """
@@ -567,8 +583,9 @@ class PrefixCostAware2QPolicy(EvictionPolicy):
         reuse = self.reuse.get(a.block_id, 0)
         return max(0.0, a.token_cost) * (1.0 + self.alpha * chain_bonus) * (1 + reuse)
 
-    def _decayed(self, bid: int, score: float) -> float:
-        age = max(0, self._clock - self.last_access.get(bid, self._clock))
+    def _decayed(self, bid: int, score: float, now: int | None = None) -> float:
+        now = self._clock if now is None else now
+        age = max(0, now - self.last_access.get(bid, now))
         return score * ((1.0 - self.decay) ** age)
 
     def _heap_push(self, a: Access) -> None:
@@ -607,15 +624,21 @@ class PrefixCostAware2QPolicy(EvictionPolicy):
         heapq.heapify(self._heap)
 
     def _am_victim(self) -> int | None:
-        self._compact_heap()
+        if not self.am:
+            return None
+        # Heap keys are written when a block is admitted or hit, when its age
+        # is zero. Decay keeps lowering the score afterwards, so re-score all
+        # live protected blocks at the current clock before picking a victim.
+        self._heap = [
+            (self._decayed(bid, self._base_score(a)), bid, self.version.get(bid, 0))
+            for bid, a in self.am.items()
+        ]
+        heapq.heapify(self._heap)
         while self._heap:
             _, bid, ver = heapq.heappop(self._heap)
             if bid in self.am and ver == self.version.get(bid):
                 return bid
-        # Defensive fallback; should only happen if heap was compacted away.
-        if self.am:
-            return next(iter(self.am))
-        return None
+        return next(iter(self.am))
 
     # -- lifecycle ---------------------------------------------------------
     def on_free(self, obj: Any) -> None:
@@ -650,9 +673,11 @@ class PrefixCostAware2QPolicy(EvictionPolicy):
         self.last_access[bid] = self._clock
         if bid in self.a1in:
             self._insert_am(a)
+            self.pinned_hot.add(bid)
         elif bid in self.am:
             self.am[bid] = a.snapshot()
             self._heap_push(a)
+            self.pinned_hot.add(bid)
         else:
             # Pinned or evicted. Record the signal; promotion happens on free.
             self.pinned_hot.add(bid)
@@ -671,6 +696,7 @@ class PrefixCostAware2QPolicy(EvictionPolicy):
         self.version[bid] = self.version.get(bid, 0) + 1
         self.reuse.pop(bid, None)
         self.last_access.pop(bid, None)
+        self.pinned_hot.discard(bid)
         self._last_request.pop(bid, None)
 
     def evict(self, n: int = 1) -> list[int]:
