@@ -255,7 +255,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install -r /vllm-workspace/requirements/xpu.txt && \
     uv pip install --no-build-isolation -r /vllm-workspace/requirements/test/xpu.txt && \
     uv pip install --no-build-isolation --require-hashes --no-deps \
-        -r /vllm-workspace/requirements/test/kv_connectors_xpu.txt
+        -r /vllm-workspace/requirements/test/kv_connectors_xpu.txt && \
+    python3 -c "import lmcache.xpu_ops"
 
 # Keep source-dependent layers near the end so frequent code-only changes
 # don't invalidate heavy dependency and UCX/NIXL layers.
