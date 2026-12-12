@@ -15,9 +15,14 @@ from PIL.BlpImagePlugin import BLPFormatError
 
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal import image as image_utils
+from vllm.multimodal.gpu_ipc_memory import (
+    MultiModalGPUMemoryPool,
+    set_mm_gpu_ipc_pool,
+)
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.image import ALLOWED_IMAGE_FORMATS, open_image
 from vllm.multimodal.media import ImageMediaIO, MediaConnector, MediaDecodedBudget
+from vllm.multimodal.media import image as media_image
 from vllm.multimodal.media.video import VideoMediaIO
 from vllm.utils.import_utils import has_torchcodec_image_decoding
 from vllm.utils.mem_constants import MiB_bytes
@@ -746,3 +751,264 @@ def test_torchcodec_backend_jpeg_frame_list_video():
     actual = load(ImageMediaIO(image_backend="torchcodec"))
     assert actual.shape == (2, 32, 48, 3)
     np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.fixture
+def gpu_image_decoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the GPU decode path selectable on any host."""
+    monkeypatch.setattr(
+        "vllm.multimodal.media.image.has_torchcodec_image_decoding", lambda: True
+    )
+    monkeypatch.setattr(
+        "vllm.multimodal.media.image.gpu_image_decoding_available", lambda: True
+    )
+
+
+@pytest.fixture
+def nvjpeg_calls(monkeypatch: pytest.MonkeyPatch, gpu_image_decoding) -> list:
+    """Stand in for nvJPEG, which needs a GPU, and record each call."""
+    calls = []
+
+    def decode_jpeg(data: bytes, mode: str, device: str) -> torch.Tensor:
+        calls.append((mode, device))
+        return torch.zeros(3, 32, 48, dtype=torch.uint8)
+
+    monkeypatch.setattr(image_utils, "torchcodec_decode_jpeg", decode_jpeg)
+    return calls
+
+
+def _jpeg_with_another_frame_header(data: bytes, width: int, height: int) -> bytes:
+    """Put a second frame header in front of the one of `data`. Pillow reports
+    the size of the last one and nvJPEG allocates for the first one."""
+    sof = data.index(b"\xff\xc0")
+    body = (
+        struct.pack(">BHHB", 8, height, width, 3)
+        + b"\x01\x22\x00\x02\x11\x00\x03\x11\x00"
+    )
+    header = b"\xff\xc0" + struct.pack(">H", len(body) + 2) + body
+    return data[:sof] + header + data[sof:]
+
+
+def _assert_decoded_like_pillow(image_io: ImageMediaIO, data: bytes) -> None:
+    """The image comes out as it does with Pillow, or fails as it does."""
+    try:
+        expected = ImageMediaIO().load_bytes(data).media
+    except ValueError:
+        with pytest.raises(ValueError):
+            image_io.load_bytes(data)
+        return
+    np.testing.assert_array_equal(
+        _to_hwc(image_io.load_bytes(data).media), _to_hwc(expected)
+    )
+
+
+def test_gpu_image_decoding_sends_only_jpegs_to_nvjpeg(nvjpeg_calls):
+    image_io = ImageMediaIO(image_backend="torchcodec", device="cuda:1")
+
+    image_io.load_bytes(_encode(_noisy_rgb_image(), "JPEG"))
+    assert nvjpeg_calls == [("RGB", "cuda:1")]
+
+    image_io.load_bytes(_encode(_noisy_rgb_image(), "PNG"))
+    assert nvjpeg_calls == [("RGB", "cuda:1")]
+
+
+def test_gpu_image_decoding_rejects_truncated_jpeg_like_pillow(nvjpeg_calls):
+    """A truncated image must still fail the request as it does with the other
+    backends, instead of being decoded without its missing part."""
+    data = _encode(_noisy_rgb_image(), "JPEG")
+
+    with pytest.raises(ValueError, match="Failed to load image"):
+        ImageMediaIO(image_backend="torchcodec", device="cuda").load_bytes(
+            data[: len(data) // 2]
+        )
+    assert nvjpeg_calls == []
+
+
+def test_gpu_image_decoding_needs_one_frame_header(nvjpeg_calls):
+    """Pillow reads the size from the last frame header of a JPEG and nvJPEG
+    allocates its output from the first, so a file with two is left to the
+    host: its pixel limit was checked against a smaller image."""
+    data = _jpeg_with_another_frame_header(
+        _encode(_noisy_rgb_image(), "JPEG"), 4000, 3000
+    )
+    image_io = ImageMediaIO(image_backend="torchcodec", device="cuda")
+
+    _assert_decoded_like_pillow(image_io, data)
+
+    assert nvjpeg_calls == []
+
+
+def test_gpu_image_decoding_falls_back_to_pil_when_nvjpeg_fails(
+    monkeypatch, gpu_image_decoding
+):
+    def fail(*args, **kwargs):
+        raise RuntimeError("nvJPEG cannot decode this image")
+
+    monkeypatch.setattr(image_utils, "torchcodec_decode_jpeg", fail)
+    data = _encode(_noisy_rgb_image(), "JPEG")
+
+    result = ImageMediaIO(image_backend="torchcodec", device="cuda").load_bytes(data)
+
+    assert isinstance(result.media, Image.Image)
+    np.testing.assert_array_equal(
+        np.asarray(result.media), _to_hwc(ImageMediaIO().load_bytes(data).media)
+    )
+
+
+def test_gpu_image_decoding_is_admitted_against_the_gpu_budget(
+    monkeypatch, gpu_image_decoding
+):
+    """A decode holds budget for the image and for nvJPEG's working memory
+    while it runs, and returns it afterwards."""
+    budget_seen = []
+
+    def decode_jpeg(data, mode, device):
+        budget_seen.append(pool.available_bytes)
+        return torch.zeros(3, 32, 48, dtype=torch.uint8)
+
+    monkeypatch.setattr(image_utils, "torchcodec_decode_jpeg", decode_jpeg)
+    pool = MultiModalGPUMemoryPool(total_bytes=1 << 20)
+    set_mm_gpu_ipc_pool(pool)
+    try:
+        ImageMediaIO(image_backend="torchcodec", device="cuda").load_bytes(
+            _encode(_noisy_rgb_image(), "JPEG")
+        )
+    finally:
+        set_mm_gpu_ipc_pool(None)
+
+    assert budget_seen == [(1 << 20) - 3 * 32 * 48 * 3]
+    assert pool.available_bytes == 1 << 20
+
+
+def test_gpu_image_decoding_leaves_to_the_host_what_the_budget_cannot_hold(
+    nvjpeg_calls,
+):
+    """An image whose lease exceeds the whole budget is decoded on the host
+    instead of failing the request."""
+    pool = MultiModalGPUMemoryPool(total_bytes=1000)
+    set_mm_gpu_ipc_pool(pool)
+    try:
+        _assert_decoded_like_pillow(
+            ImageMediaIO(image_backend="torchcodec", device="cuda"),
+            _encode(_noisy_rgb_image(), "JPEG"),
+        )
+    finally:
+        set_mm_gpu_ipc_pool(None)
+
+    assert nvjpeg_calls == []
+    assert pool.available_bytes == 1000
+
+
+def test_gpu_image_decoding_leaves_to_the_host_what_the_reserved_memory_cannot_hold(
+    monkeypatch, nvjpeg_calls
+):
+    """Each loading thread may keep several times the size of the largest image
+    it decodes, so an image that does not fit the memory reserved for that is
+    decoded on the host."""
+    monkeypatch.setattr(
+        media_image,
+        "NVJPEG_GPU_MEMORY_PER_API_SERVER_BYTES",
+        image_utils.NVJPEG_CUDA_CONTEXT_BYTES,
+    )
+
+    _assert_decoded_like_pillow(
+        ImageMediaIO(image_backend="torchcodec", device="cuda"),
+        _encode(_noisy_rgb_image(), "JPEG"),
+    )
+
+    assert nvjpeg_calls == []
+
+
+def test_image_device_is_dropped_when_images_cannot_be_decoded_on_the_gpu(
+    monkeypatch, gpu_image_decoding
+):
+    """No GPU memory is used for image decoding where it cannot run, and the
+    images are decoded on the host."""
+    monkeypatch.setattr(
+        "vllm.multimodal.media.image.gpu_image_decoding_available", lambda: False
+    )
+    image_io = ImageMediaIO(image_backend="torchcodec", device="cuda")
+
+    assert image_io.device is None
+    _assert_decoded_like_pillow(image_io, _encode(_noisy_rgb_image(), "JPEG"))
+
+
+def test_image_device_is_dropped_without_torchcodec(monkeypatch):
+    monkeypatch.setattr(
+        "vllm.multimodal.media.image.has_torchcodec_image_decoding", lambda: False
+    )
+
+    image_io = ImageMediaIO(image_backend="torchcodec", device="cuda")
+
+    assert image_io.image_backend == "pil"
+    assert image_io.device is None
+
+
+def test_gpu_image_decoding_needs_the_nvjpeg_software_decoder(monkeypatch):
+    """The hardware decoder of nvJPEG leaves the part of a truncated image it
+    cannot decode unwritten, so it must not be used for images of requests."""
+    monkeypatch.setattr(image_utils, "has_torchcodec_image_decoding", lambda: True)
+    monkeypatch.setattr("vllm.platforms.current_platform.is_cuda", lambda: True)
+    monkeypatch.setattr(image_utils, "nvjpeg_hardware_decoder_available", lambda: False)
+    image_utils.gpu_image_decoding_available.cache_clear()
+    try:
+        assert image_utils.gpu_image_decoding_available()
+        image_utils.gpu_image_decoding_available.cache_clear()
+        monkeypatch.setattr(
+            image_utils, "nvjpeg_hardware_decoder_available", lambda: True
+        )
+        assert not image_utils.gpu_image_decoding_available()
+    finally:
+        image_utils.gpu_image_decoding_available.cache_clear()
+
+
+def test_nvjpeg_hardware_decoder_needs_the_video_driver_library(monkeypatch):
+    def cannot_load(name):
+        raise OSError(f"{name} cannot be loaded")
+
+    monkeypatch.setattr(image_utils.ctypes, "CDLL", lambda name: None)
+    image_utils.nvjpeg_hardware_decoder_available.cache_clear()
+    try:
+        assert image_utils.nvjpeg_hardware_decoder_available()
+        image_utils.nvjpeg_hardware_decoder_available.cache_clear()
+        monkeypatch.setattr(image_utils.ctypes, "CDLL", cannot_load)
+        assert not image_utils.nvjpeg_hardware_decoder_available()
+    finally:
+        image_utils.nvjpeg_hardware_decoder_available.cache_clear()
+
+
+def test_image_device_requires_the_torchcodec_backend():
+    with pytest.raises(ValueError, match="only the 'torchcodec' image backend"):
+        ImageMediaIO(device="cuda")
+
+
+@pytest.mark.parametrize("device", ["xpu", "gpu", "cuda:abc", []])
+def test_image_device_rejects_unsupported_device(device):
+    """A mistake in the configuration fails every image request, so it must say
+    what is wrong rather than raise an internal error."""
+    with pytest.raises(ValueError, match="device"):
+        ImageMediaIO(image_backend="torchcodec", device=device)
+
+
+def test_request_level_image_device_is_ignored(gpu_image_decoding):
+    """GPU memory for decoding is reserved at startup, so a request cannot
+    switch it on."""
+    merged = ImageMediaIO.merge_kwargs(
+        {"image_backend": "torchcodec"},
+        {"device": "cuda", "rgba_background_color": [0, 0, 0]},
+    )
+
+    assert merged == {"image_backend": "torchcodec", "rgba_background_color": [0, 0, 0]}
+    assert ImageMediaIO(**merged).device is None
+
+
+def test_request_level_backend_override_drops_the_startup_device(gpu_image_decoding):
+    """A request that selects another backend gets it: the startup device only
+    applies to torchcodec."""
+    merged = ImageMediaIO.merge_kwargs(
+        {"image_backend": "torchcodec", "device": "cuda"},
+        {"image_backend": "pil"},
+    )
+
+    assert merged == {"image_backend": "pil"}
+    assert ImageMediaIO(**merged).image_backend == "pil"
