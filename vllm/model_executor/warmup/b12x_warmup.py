@@ -76,14 +76,31 @@ def b12x_warmup(worker: "Worker", cudagraph_capture_sizes: list[int]) -> None:
         max_tokens=max_tokens,
         cudagraph_capture_sizes=serving_sizes,
     )
-    units = _collect_warmup_units(
-        worker.get_model(),
-        token_counts,
-        output_dtype,
-    )
-    for name, count in _compile_warmup_units(units).items():
-        logger.info_once(
-            "Warmed up %d b12x %s kernel signature(s).",
-            count,
-            name,
+    # The drafter is outside the target's module tree; a drafter on its own
+    # workspace lane warms up there.
+    from vllm.v1.worker.workspace import use_workspace_lane
+
+    models = [(worker.get_model(), 0, output_dtype)]
+    get_draft_model = getattr(worker, "get_draft_model", None)
+    draft = get_draft_model() if get_draft_model is not None else None
+    if draft is not None:
+        spec = getattr(worker.vllm_config, "speculative_config", None)
+        runner = getattr(worker, "model_runner", None)
+        lane = getattr(
+            runner,
+            "_draft_workspace_lane",
+            int(spec is not None and spec.uses_separate_workspace_lane),
         )
+        draft_cfg = getattr(spec, "draft_model_config", None)
+        draft_dtype = getattr(draft_cfg, "dtype", output_dtype) or output_dtype
+        models.append((draft, lane, draft_dtype))
+    for model, lane, model_dtype in models:
+        units = _collect_warmup_units(model, token_counts, model_dtype)
+        with use_workspace_lane(lane):
+            warmed = _compile_warmup_units(units)
+        for name, count in warmed.items():
+            logger.info_once(
+                "Warmed up %d b12x %s kernel signature(s).",
+                count,
+                name,
+            )

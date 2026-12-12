@@ -43,6 +43,18 @@ following `quantization.quant_algo` values:
   the checkpoint prefix, as Nemotron-H does. Such an embedding cannot be tied to
   the LM head, so checkpoints that tie it are rejected.
 
+- `PRQ1`, `PRQ2`, `PRQ3` (in `MIXED_PRECISION` layer entries): random-seed
+  weight formats at ~1, 2, and 3 bits per weight using `uint8` little-endian
+  seed bytes and signed E4M3 `weight_scale` per `group_size` (128, 32, or 16),
+  plus optional `prefill_global` (W2-s), static `input_scale`, and
+  `weight_scale_2`. Runs on SM120/SM121 (GB10) via FlashInfer B12X
+  (`flashinfer-python>=0.7.9`, or a source build with `flashinfer#10683`): BF16
+  activations for decode and NVFP4 for pure prefill
+  on dense layers, shared experts, and routed ReLU2 MoE (PRQ1 uses the `dual32`
+  codebook). Supports TP only, `FULL_AND_PIECEWISE` / `FULL_DECODE_ONLY` CUDA
+  graphs, and direct scales; padded widths (`K % group_size != 0`), weight
+  reload, sleep mode, weight transfer, and offloading are not supported.
+
 For per-tensor `FP8`, vLLM converts E4M3FN weights and scales to E4M3FNUZ
 when required by the GPU, for example on AMD MI300.
 
