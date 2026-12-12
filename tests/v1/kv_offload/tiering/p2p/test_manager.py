@@ -2794,6 +2794,51 @@ class TestConnectionDeathMidTransfer:
         assert (900, True) not in finishes
         assert "req-store" in mgr_a._unbound_stores
 
+    def test_unbound_replay_on_faulting_tick_surfaces_failed_store(self):
+        """Unbound store bound on a peer-fault tick must still report failure."""
+        from vllm.v1.kv_offload.tiering.p2p.data.base import PollResult
+        from vllm.v1.kv_offload.tiering.p2p.session.protocol import FetchMsg
+
+        mgr_a, mgr_b = _build_paired_managers()
+        params_b = _remote_prefiller_kv_params("A", 1, kv_request_id="req-fault")
+        mgr_b.on_new_request(_req_context(params_b, req_id="req-fault"))
+        list(mgr_b.get_finished_jobs())
+        list(mgr_a.get_finished_jobs())
+        list(mgr_b.get_finished_jobs())
+
+        # Park an unbound store on producer mgr_a before FetchMsg arrives.
+        mgr_a.submit_store(
+            _job_metadata(
+                job_id=77,
+                keys=[OffloadKey(b"k1")],
+                chunk_ids=[0],
+                kv_params=_remote_decoder_kv_params("req-fault"),
+            )
+        )
+        # Deliver a FetchMsg directly into A's inbound connection alongside a
+        # data-plane peer fault on the same poll tick so A disconnects, binds
+        # and finalizes job 77 into _pending_store_results, and reaps B:2.
+        conn_to_b = mgr_a._sessions["B:2"]._conn
+        assert conn_to_b is not None
+        conn_to_b._inbox.append(
+            {
+                TYPE_KEY: FetchMsg.TYPE,
+                FetchMsg.ROUND_SEQ: 0,
+                FetchMsg.KV_REQUEST_ID: "req-fault",
+                FetchMsg.KEYS: [b"k1"],
+                FetchMsg.BLOCK_INDEXES: [0],
+            }
+        )
+        orig_poll = mgr_a._data.poll
+        mgr_a._data.poll = lambda peer_id=None: PollResult(
+            done=orig_poll(peer_id).done,
+            failed=[],
+            peer_fault="NIXL_ERR_REMOTE_DISCONNECT" if peer_id == "B:2" else None,
+        )
+
+        results = list(mgr_a.get_finished_jobs())
+        assert results.count(JobResult(job_id=77, success=False)) == 1
+
 
 # ---------------------------------------------------------------------------
 # Tests for host/port resolution in __init__ (env-var defaults)

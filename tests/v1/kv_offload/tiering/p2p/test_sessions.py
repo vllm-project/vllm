@@ -3796,6 +3796,50 @@ class TestDisconnect:
         assert result.retained == {}
         assert result.failed_stores == [1]
 
+    def test_close_flushes_pending_store_results(self):
+        """close() must return uncollected entries in `_pending_store_results`."""
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        transport._peer_faults["peer:8000"] = "NIXL_ERR_REMOTE_DISCONNECT"
+        _fetch(conn, "req-1", [b"k1"], [5])
+        session.poll()
+        # peer_fault already faulted the session; replaying a store finalizes
+        # it into _pending_store_results instead of keeping it in _store_jobs.
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=7)
+
+        result = session.close()
+
+        assert result.failed_stores == [7]
+
+    def test_drain_pending_aborts_returns_pending_store_results(self):
+        """drain_pending_aborts() must return StoreResults finalized during drain."""
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
+        _fetch(conn, "req-1", [b"k1"], [5])
+        session.poll()
+        (tid,) = transport._transfers
+        transport._cancel_still_inflight.add(tid)
+
+        conn.enqueue(
+            {
+                TYPE_KEY: AbortFetchMsg.TYPE,
+                AbortFetchMsg.ROUND_SEQ: 0,
+                AbortFetchMsg.KV_REQUEST_ID: "req-1",
+            }
+        )
+        session.poll()
+
+        transport._cancel_still_inflight.discard(tid)
+        rnd = _srv_outbound(session, "req-1")
+        assert rnd is not None
+        rnd.last_cancel_at = None
+
+        stores = session._server.drain_pending_aborts()
+
+        assert stores == [StoreResult(job_id=1, success=False)]
+        assert session._server.drain_pending_aborts() == []
+
     def test_send_failure_marks_connection_dead(self):
         """A raising send must mark the connection dead, not silently drop
         the message — otherwise the session lingers alive, is never reaped,

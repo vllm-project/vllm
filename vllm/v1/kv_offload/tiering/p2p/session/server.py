@@ -807,9 +807,7 @@ class ServerRole:
                     rnd.demand_received or not rnd.lookup_supplied
                 ):
                     self._finalize_cancelled(kv_request_id, round_key)
-        results = self._pending_store_results
-        self._pending_store_results = []
-        return StoreDrainResult(results, reaped_pd_ids)
+        return StoreDrainResult(self._take_pending_store_results(), reaped_pd_ids)
 
     def collect_results(self) -> list[StoreResult]:
         """Drain timeouts, deferred results, and transport completions.
@@ -901,10 +899,16 @@ class ServerRole:
             self._check_stalled_transfers()
 
         # Finalizing transfers can queue results for supplied but unfetched blocks.
-        if self._pending_store_results:
-            results.extend(self._pending_store_results)
-            self._pending_store_results.clear()
+        results.extend(self._take_pending_store_results())
 
+        return results
+
+    def _take_pending_store_results(self) -> list[StoreResult]:
+        """Return and clear all queued deferred store results."""
+        if not self._pending_store_results:
+            return []
+        results = self._pending_store_results
+        self._pending_store_results = []
         return results
 
     def collect_idle_timeouts(self) -> list[StoreResult]:
@@ -916,10 +920,13 @@ class ServerRole:
         """
         return self._timeout_pending_store_jobs()
 
-    def drain_pending_aborts(self) -> None:
-        """Re-attempt every parked abort once per poll tick."""
+    def drain_pending_aborts(self) -> list[StoreResult]:
+        """Re-attempt every parked abort once per poll tick and drain any
+        pending store results.
+        """
         for kv_request_id, round_seq in list(self._pending_aborts):
             self._drain_abort(kv_request_id, round_seq)
+        return self._take_pending_store_results()
 
     def close(
         self,
@@ -941,7 +948,16 @@ class ServerRole:
             still = self._transport.cancel(list(self._inflight.keys()), mode="wait")
             retained = {tid: frozenset(self._inflight[tid].job_ids) for tid in still}
         held = set().union(*retained.values())
-        failed_stores = [jid for jid in self._store_jobs if jid not in held]
+        # Results never collected still owe their job an outcome. Every site
+        # that queues into `_pending_store_results` pops the job from
+        # `_store_jobs` first, so these two collections are disjoint.
+        assert all(
+            r.job_id not in self._store_jobs for r in self._pending_store_results
+        ), "pending store result still tracked in _store_jobs"
+        failed_stores = [
+            r.job_id for r in self._pending_store_results if r.job_id not in held
+        ]
+        failed_stores.extend(jid for jid in self._store_jobs if jid not in held)
         self._store_jobs.clear()
         self._inflight.clear()
         self._pending_store_results.clear()
