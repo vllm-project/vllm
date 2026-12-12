@@ -7,6 +7,7 @@ from transformers import TokenizersBackend
 
 from vllm.entrypoints.pooling.scoring.types import ScoreInput
 from vllm.entrypoints.pooling.scoring.utils import (
+    truncate_score_content,
     truncate_text_to_tokens,
     validate_score_input,
 )
@@ -83,6 +84,33 @@ def test_truncate_text_to_tokens_handles_shared_character_offsets():
 
     assert truncated == "a"
     assert len(tokenizer(truncated, add_special_tokens=False)["input_ids"]) == 1
+
+
+@pytest.mark.parametrize(
+    "texts,limit,expected",
+    [(["", "ab"], 1, "a"), (["a", "bc"], 2, "a\n")],
+    ids=["skips_empty_part", "keeps_separator_at_cut"],
+)
+def test_truncate_score_content_preserves_joined_text_prefix(texts, limit, expected):
+    """Preserve separators at the cut without counting skipped empty parts."""
+    vocab = {
+        token: i for i, token in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))
+    }
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer = TokenizersBackend(tokenizer_object=backend)
+
+    parts = [{"type": "text", "text": text} for text in texts]
+    truncated = truncate_score_content(parts, tokenizer, limit, separator="\n")
+    kept_texts = []
+    for part in truncated:
+        assert isinstance(part, dict)
+        text = part.get("text")
+        assert isinstance(text, str)
+        if text:
+            kept_texts.append(text)
+    assert "\n".join(kept_texts) == expected
+    assert parts == [{"type": "text", "text": text} for text in texts]
 
 
 @pytest.mark.parametrize(

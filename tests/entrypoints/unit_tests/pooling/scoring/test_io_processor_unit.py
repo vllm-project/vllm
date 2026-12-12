@@ -3,6 +3,7 @@
 """Unit tests for ScoringIOProcessor helpers."""
 
 import asyncio
+import copy
 import json
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -77,7 +78,16 @@ class _DummyTokenizer:
 
 
 @pytest.fixture
-def scoring_tokenizer():
+def scoring_tokenizer(request):
+    if getattr(request, "param", None) == "bytelevel":
+        vocab = {
+            token: i
+            for i, token in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))
+        }
+        backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+        backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        return TokenizersBackend(tokenizer_object=backend)
+
     vocab = {
         "[UNK]": 0,
         "[CLS]": 1,
@@ -456,6 +466,17 @@ def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
     config_cls(architectures=[architecture], use_sep_token=False).save_pretrained(
         tmp_path
     )
+    if model_type == "qwen3_vl":
+        # Like the real Qwen-VL tokenizers, keep each placeholder one token.
+        scoring_tokenizer.add_special_tokens(
+            {
+                "additional_special_tokens": [
+                    "<|vision_start|>",
+                    "<|image_pad|>",
+                    "<|vision_end|>",
+                ]
+            }
+        )
     scoring_tokenizer.chat_template = _BLOCK_TEMPLATE
     scoring_tokenizer.save_pretrained(tmp_path)
     for filename, data in {
@@ -556,11 +577,23 @@ def test_scoring_text_limit_is_independent_of_adjacent_block_boundaries(
     for document in (
         "abc",
         [{"type": "text", "text": "a"}, {"type": "text", "text": "bc"}],
+        [
+            {"type": "text", "text": "a"},
+            {"type": "text", "text": None},
+            {"type": "text", "text": "bc"},
+        ],
+        [
+            {"type": "text", "text": "a"},
+            {"type": "text"},
+            {"type": "text", "text": "bc"},
+        ],
     ):
+        original = copy.deepcopy(document)
         prompt, _ = processor.get_score_prompt(
             "a", document, {}, chat_template=_BLOCK_TEMPLATE, max_tokens_per_doc=2
         )
         assert prompt == "query:adocument:ab"
+        assert document == original
 
     max_chars = 2 * processor.model_config.max_model_len
     max_chars *= processor.tokenizer.max_chars_per_token
@@ -595,6 +628,123 @@ def test_string_scoring_templates_keep_model_placeholders(
         chat_template_content_format="string",
     )
     assert prompt == "a<|vision_start|><|image_pad|><|vision_end|>"
+
+
+_IMAGE_URL = {"url": encode_image_url(Image.new("RGB", (2, 2)))}
+
+
+@pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
+@pytest.mark.parametrize(
+    "chat_template",
+    [None, "{{ messages[0].content + messages[1].content }}"],
+    ids=["no_template", "string_template"],
+)
+@pytest.mark.parametrize(
+    "document",
+    [
+        [
+            {"type": "image_url", "image_url": _IMAGE_URL},
+            {"type": "text", "text": "a bc a"},
+        ],
+        [{"type": "image_url", "image_url": _IMAGE_URL}, "a bc a"],
+        [{"image_url": _IMAGE_URL}, {"type": "text", "text": "a bc a"}],
+        [
+            {"type": "image_url", "image_url": _IMAGE_URL},
+            {"type": "input_text", "text": "a bc a"},
+        ],
+    ],
+    ids=["typed", "plain_str_text", "untyped_image", "input_text"],
+)
+@pytest.mark.parametrize(
+    ("limit", "kept_text"),
+    [(1, "a"), (2, "a bc")],
+    ids=["limit_1", "limit_2"],
+)
+def test_string_scoring_truncation_preserves_image_placeholders(
+    multimodal_reranker_processor,
+    chat_template,
+    document,
+    limit,
+    kept_text,
+):
+    """Token limits apply to the text only, never to the image placeholders
+    that string-format parsing adds, for each supported scoring content shape."""
+    processor = multimodal_reranker_processor
+    if chat_template is None:
+        processor.saved_chat_template = None
+    original = copy.deepcopy(document)
+    prompt, inputs = processor.get_score_prompt(
+        "a bc a",
+        document,
+        {},
+        chat_template=chat_template,
+        chat_template_content_format="string",
+        max_tokens_per_query=limit,
+        max_tokens_per_doc=limit,
+    )
+    assert (
+        prompt == f"{kept_text}<|vision_start|><|image_pad|><|vision_end|>{kept_text}"
+    )
+    assert len(inputs["multi_modal_data"]["image"]) == 1
+    assert document == original
+
+
+@pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
+@pytest.mark.parametrize("with_image", [False, True], ids=["text_only", "with_image"])
+@pytest.mark.parametrize(
+    "scoring_tokenizer,expected_text",
+    [("wordpiece", "a\nbc"), ("bytelevel", "a\n")],
+    indirect=["scoring_tokenizer"],
+)
+def test_string_scoring_truncation_counts_text_blocks_as_rendered(
+    multimodal_reranker_processor,
+    with_image,
+    expected_text,
+):
+    """String format joins text blocks with newlines; limits count that text."""
+    processor = multimodal_reranker_processor
+    processor.saved_chat_template = None
+    image = [{"type": "image_url", "image_url": _IMAGE_URL}] if with_image else []
+    document = [
+        *image,
+        {"type": "text", "text": "a"},
+        {"type": "text", "text": "bc"},
+        {"type": "text", "text": "a"},
+    ]
+    prompt, _ = processor.get_score_prompt("a", document, {}, max_tokens_per_doc=2)
+    placeholders = "<|vision_start|><|image_pad|><|vision_end|>" if with_image else ""
+    assert prompt == f"a{placeholders}{expected_text}"
+
+
+@pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
+def test_string_scoring_truncation_with_sep_token_preserves_image_placeholders(
+    multimodal_reranker_processor,
+):
+    """When use_sep_token=True, post-flatten pair encoding must not reapply the
+    text-only document budget to multimodal placeholders."""
+    processor = multimodal_reranker_processor
+    processor.saved_chat_template = None
+    processor.use_sep_token = True
+    document = [
+        {"type": "image_url", "image_url": _IMAGE_URL},
+        {"type": "text", "text": "a bc"},
+    ]
+    prompt, inputs = processor.get_score_prompt(
+        "a bc",
+        document,
+        {},
+        chat_template=None,
+        max_tokens_per_query=1,
+        max_tokens_per_doc=1,
+    )
+    decoded = processor.tokenizer.decode(
+        inputs["prompt_token_ids"], skip_special_tokens=False
+    )
+    for marker in ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>"):
+        assert marker in prompt
+        assert marker in decoded
+    assert "bc" not in prompt
+    assert len(inputs["multi_modal_data"]["image"]) == 1
 
 
 def test_scoring_detects_structured_content_with_saved_template(

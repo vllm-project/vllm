@@ -843,19 +843,30 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 else given_format
             )
 
-        conversation, mm_data, mm_uuids = parse_score_messages(
-            data_1, data_2, model_config, content_format, media_io_kwargs
-        )
-
-        # Limit text before composing the pair, preserving image blocks.
-        for message, limit in zip(
-            conversation, (max_tokens_per_query, max_tokens_per_doc)
-        ):
-            if limit > 0:
-                assert message["content"] is not None
-                message["content"] = truncate_score_content(
-                    message["content"], tokenizer, limit
+        def truncate_pair(
+            content_format: ChatTemplateContentFormat,
+        ) -> tuple[ScoreData, ScoreData]:
+            # Limit text before parsing into messages so flattened multimodal
+            # placeholder tokens are neither counted nor sliced. String-format
+            # parsing joins the text parts of a message with "\n".
+            separator = "\n" if content_format == "string" else None
+            query, document = data_1, data_2
+            if max_tokens_per_query > 0:
+                query = truncate_score_content(
+                    query, tokenizer, max_tokens_per_query, separator
                 )
+            if max_tokens_per_doc > 0:
+                document = truncate_score_content(
+                    document, tokenizer, max_tokens_per_doc, separator
+                )
+            return query, document
+
+        conversation, mm_data, mm_uuids = parse_score_messages(
+            *truncate_pair(content_format),
+            model_config,
+            content_format,
+            media_io_kwargs,
+        )
 
         prompt_1, prompt_2 = (message["content"] for message in conversation)
 
@@ -875,7 +886,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 self._validate_text_length(len(prompt_1) + len(prompt_2), "prompt")
                 if self.use_sep_token:
                     # cross_encoder models defaults to using separating token.
-                    if max_tokens_per_doc > 0 and isinstance(prompt_2, str):
+                    if (
+                        max_tokens_per_doc > 0
+                        and isinstance(prompt_2, str)
+                        and mm_data is None
+                    ):
                         query_tokens = tokenizer.encode(
                             prompt_1, add_special_tokens=False
                         )
@@ -942,18 +957,12 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 prompt_inputs = tokenizer(full_prompt, **encode_kwargs)
             except ChatTemplateResolutionError:
                 conversation, mm_data, mm_uuids = parse_score_messages(
-                    data_1, data_2, model_config, media_io_kwargs=media_io_kwargs
+                    *truncate_pair("string"),
+                    model_config,
+                    media_io_kwargs=media_io_kwargs,
                 )
                 prompt_1, prompt_2 = (message["content"] for message in conversation)
                 assert isinstance(prompt_1, str) and isinstance(prompt_2, str)
-                if max_tokens_per_query > 0:
-                    prompt_1 = truncate_text_to_tokens(
-                        prompt_1, tokenizer, max_tokens_per_query
-                    )
-                if max_tokens_per_doc > 0:
-                    prompt_2 = truncate_text_to_tokens(
-                        prompt_2, tokenizer, max_tokens_per_doc
-                    )
                 full_prompt, prompt_inputs = default_tokenizer_encode()
 
         engine_prompt = TokensPrompt(prompt_token_ids=prompt_inputs["input_ids"])
