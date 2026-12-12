@@ -335,6 +335,14 @@ class ExampleConnector(KVConnectorBase_V1):
             self._num_hash_lookahead_tokens,
             is_store=False,
         )
+        if num_tokens_to_check <= num_computed_tokens:
+            # The prefix this connector could serve is already computed
+            # locally: a prefix-cache hit can cover more tokens than the
+            # block-aligned external prefix. Report no external tokens
+            # instead of a negative count, which would corrupt the
+            # scheduler's accounting and the connector prefix-cache-hit
+            # metric (prometheus counters reject negative increments).
+            return 0, False
         return num_tokens_to_check - num_computed_tokens, False
 
     def update_state_after_alloc(
