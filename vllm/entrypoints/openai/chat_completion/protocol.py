@@ -662,9 +662,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
         Call after `adjust_request`, which may set `_grammar_from_parser`.
         `True` constrains from the first generated token; `None` lets the
         engine check the prompt with its own reasoning parser.
+        `include_reasoning` only filters the response, so it is not used here.
         """
-        if not self.include_reasoning:
-            return True
         if self._grammar_from_parser:
             # The Mistral grammar already includes an optional `think?`
             # rule that handles both reasoning and non-reasoning outputs.
