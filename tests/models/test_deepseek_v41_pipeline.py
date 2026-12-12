@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from importlib import import_module
 from types import SimpleNamespace
 
@@ -141,3 +142,40 @@ def test_stage_entry_injects_engram_before_mhc_pre(monkeypatch):
     mhc_residual, mhc_pre_mix = mhc_pre_calls[0]
     torch.testing.assert_close(mhc_residual, hidden + 10)
     assert mhc_pre_mix is pre_mix
+
+
+@pytest.mark.distributed(num_gpus=8)
+@pytest.mark.skipif(
+    current_platform.device_count() < 8, reason="Requires eight CUDA GPUs"
+)
+def test_stage_starting_at_last_kv_source_serves_with_swa_replay():
+    """SWA bounded replay must not break a pipeline stage that starts at the
+    last KV source layer."""
+    from tests.utils import RemoteOpenAIServer
+
+    model = os.getenv("MODEL_NAME", "deepseek-ai/DeepSeek-V4.1-Flash")
+    args = [
+        "--language-model-only",
+        "--tokenizer-mode=deepseek_v41",
+        "--tensor-parallel-size=4",
+        "--pipeline-parallel-size=2",
+        '--engram-config={"cpu_offload":true}',
+        "--max-model-len=4096",
+        "--swa-bounded-replay",
+        "--enforce-eager",
+    ]
+    # Layer 20 is the last KV source layer of DeepSeek-V4.1-Flash.
+    env = {"VLLM_PP_LAYER_PARTITION": "20,20"}
+    with (
+        RemoteOpenAIServer(model, args, env_dict=env, max_wait_seconds=1200) as server,
+        server.get_client(timeout=300) as client,
+    ):
+        response = client.completions.create(
+            model=model,
+            prompt="A lighthouse guides ships through the night. " * 129,
+            temperature=0,
+            max_tokens=8,
+            extra_body={"ignore_eos": True},
+        )
+    assert response.usage is not None
+    assert response.usage.completion_tokens == 8
