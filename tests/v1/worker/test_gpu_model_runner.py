@@ -559,6 +559,126 @@ def test_reload_weights_path_replaces_object_storage_source(monkeypatch):
     assert (cfg.model, cfg.model_weights, cfg.revision) == ("org/new-model", "", None)
 
 
+def test_reload_weights_reloads_in_checkpoint_draft_first(monkeypatch):
+    """Disk reload reloads an in-checkpoint draft (e.g. MTP) before the target,
+    inside draft_context() and with draft config overrides active."""
+    from contextlib import contextmanager
+
+    from vllm.v1.worker.gpu import model_runner as mrv2
+
+    events: list[tuple] = []
+    target_model = nn.Module()
+    draft_model = nn.Module()
+    draft_load_cfg = SimpleNamespace(tag="draft_load")
+    override_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(model="org/model"),
+        load_config=SimpleNamespace(tag="target_load"),
+        speculative_config=None,
+        overridden=True,
+    )
+    target_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(model="org/model"),
+        load_config=SimpleNamespace(tag="target_load"),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(model="org/model"),
+            prefill_context_kv_only=False,
+            apply_draft_overrides=lambda cfg: override_cfg,
+        ),
+    )
+
+    @contextmanager
+    def fake_draft_ctx():
+        events.append(("enter_draft_ctx",))
+        yield
+        events.append(("exit_draft_ctx",))
+
+    @contextmanager
+    def fake_set_cfg(cfg):
+        events.append(("enter_cfg", cfg))
+        yield
+        events.append(("exit_cfg",))
+
+    def fake_reload(vllm_config, model, weights_iterator, weights_path, is_ckpt):
+        events.append(("reload", model, vllm_config, weights_path, is_ckpt))
+
+    monkeypatch.setattr(mrv2, "reload_weights", fake_reload)
+    monkeypatch.setattr(mrv2, "get_draft_load_config", lambda cfg: draft_load_cfg)
+    monkeypatch.setattr(mrv2, "set_current_vllm_config", fake_set_cfg)
+    monkeypatch.setattr(
+        mrv2,
+        "replace",
+        lambda cfg, **kw: SimpleNamespace(**{**vars(cfg), **kw}),
+    )
+
+    runner = object.__new__(mrv2.GPUModelRunner)
+    runner.vllm_config = target_cfg
+    runner.get_model = lambda: target_model
+    runner.get_draft_model = lambda: draft_model
+    runner.draft_context = fake_draft_ctx
+    runner.on_target_weights_replaced = lambda: events.append(("on_replaced",))
+    runner.reset_encoder_cache = lambda: None
+    runner.reset_mm_cache = lambda: None
+
+    mrv2.GPUModelRunner.reload_weights(
+        runner, weights_path="/new/ckpt", is_checkpoint_format=True
+    )
+
+    assert events[0] == ("enter_draft_ctx",)
+    assert events[1][0] == "enter_cfg"
+    draft_cfg_used = events[1][1]
+    assert draft_cfg_used.overridden is True
+    assert (
+        draft_cfg_used.model_config is target_cfg.speculative_config.draft_model_config
+    )
+    assert draft_cfg_used.load_config is draft_load_cfg
+    assert events[2] == ("reload", draft_model, draft_cfg_used, "/new/ckpt", True)
+    assert events[3] == ("exit_cfg",)
+    assert events[4] == ("exit_draft_ctx",)
+    assert events[5] == ("reload", target_model, target_cfg, "/new/ckpt", True)
+    assert events[6] == ("on_replaced",)
+
+
+@pytest.mark.parametrize(
+    "weights_iterator,draft_model_name,prefill_context_kv_only",
+    [
+        (iter(()), "org/model", False),
+        (None, "org/separate-draft", False),
+        (None, "org/model", True),
+    ],
+)
+def test_reload_weights_skips_draft_when_not_in_checkpoint(
+    monkeypatch, weights_iterator, draft_model_name, prefill_context_kv_only
+):
+    from vllm.v1.worker.gpu import model_runner as mrv2
+
+    reloaded: list[nn.Module] = []
+    target_model = nn.Module()
+    draft_model = nn.Module()
+
+    monkeypatch.setattr(
+        mrv2,
+        "reload_weights",
+        lambda cfg, model, *args: reloaded.append(model),
+    )
+
+    runner = object.__new__(mrv2.GPUModelRunner)
+    runner.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(model="org/model"),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(model=draft_model_name),
+            prefill_context_kv_only=prefill_context_kv_only,
+        ),
+    )
+    runner.get_model = lambda: target_model
+    runner.get_draft_model = lambda: draft_model
+    runner.on_target_weights_replaced = lambda: None
+    runner.reset_encoder_cache = lambda: None
+    runner.reset_mm_cache = lambda: None
+
+    mrv2.GPUModelRunner.reload_weights(runner, weights_iterator=weights_iterator)
+    assert reloaded == [target_model]
+
+
 def test_reload_weights_uses_fresh_generic_loader(monkeypatch):
     """A loader without its own `reload_model` keeps per-load state (e.g. EP
     expert filters) that must not leak into a reload."""

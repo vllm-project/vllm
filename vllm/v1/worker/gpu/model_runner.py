@@ -21,7 +21,7 @@ import gc
 import time
 from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
-from copy import copy, deepcopy
+from copy import deepcopy
 from dataclasses import replace
 from typing import Any, NamedTuple
 
@@ -652,24 +652,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """Reload weights in place."""
         vllm_config = self.vllm_config
         model = self.get_model()
-        draft_model = self.get_draft_model()
         spec = vllm_config.speculative_config
         draft_config = spec.draft_model_config if spec is not None else None
-        # A draft stored in the target's checkpoint (e.g. MTP) reloads with it,
-        # first, so the target's load wins on shared tensors as at cold start.
+        # Reload an in-checkpoint draft (e.g. MTP) before the target so the
+        # target wins on shared tensors, matching cold start.
         if (
-            spec is not None
+            weights_iterator is None
+            and (draft_model := self.get_draft_model()) is not None
+            and spec is not None
+            and not spec.prefill_context_kv_only
             and draft_config is not None
-            and weights_iterator is None
-            and draft_model is not None
             and draft_config is not vllm_config.model_config
             and draft_config.model == vllm_config.model_config.model
-            and not spec.prefill_context_kv_only
         ):
-            draft_vllm_config = copy(vllm_config)
-            draft_vllm_config.model_config = draft_config
-            draft_vllm_config.load_config = get_draft_load_config(vllm_config)
-            with self.draft_context():
+            draft_vllm_config = spec.apply_draft_overrides(vllm_config)
+            draft_vllm_config = replace(
+                draft_vllm_config,
+                model_config=draft_config,
+                load_config=get_draft_load_config(draft_vllm_config),
+            )
+            with self.draft_context(), set_current_vllm_config(draft_vllm_config):
                 reload_weights(
                     draft_vllm_config,
                     draft_model,
