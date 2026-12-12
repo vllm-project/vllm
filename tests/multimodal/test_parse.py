@@ -151,6 +151,7 @@ def test_parse_image_preserves_positive_stride_numpy_array():
 @pytest.mark.parametrize(
     "array",
     [
+        np.zeros((H, W), dtype=np.uint8),
         np.zeros((H, W, 1), dtype=np.uint8),
         np.zeros((H, W, 2), dtype=np.uint8),
         np.zeros((H, W, 4), dtype=np.uint8),
@@ -167,6 +168,7 @@ def test_parse_image_normalizes_array_to_rgb(array):
 @pytest.mark.parametrize(
     "tensor",
     [
+        torch.zeros((H, W), dtype=torch.uint8),
         torch.zeros((H, W, 1), dtype=torch.uint8),
         torch.zeros((H, W, 2), dtype=torch.uint8),
         torch.zeros((H, W, 4), dtype=torch.uint8),

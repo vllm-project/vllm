@@ -583,7 +583,7 @@ def _normalize_torch_image(image: torch.Tensor) -> torch.Tensor:
     """
     if image.device.type != "cpu" or image.dtype != torch.uint8:
         return image
-    if image.ndim != 3 or image.shape[2] not in (1, 2, 4):
+    if image.ndim != 2 and (image.ndim != 3 or image.shape[2] not in (1, 2, 4)):
         return image
     return torch.from_numpy(_normalize_image_array(image.detach().numpy()))
 
@@ -846,7 +846,7 @@ class MultiModalDataParser:
             return ImageEmbeddingItems(data, self.expected_hidden_size)
 
         if isinstance(data, (PILImage.Image, MediaWithBytes)) or (
-            isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim == 3
+            isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim in (2, 3)
         ):
             data_items = [data]
         elif isinstance(data, (np.ndarray, torch.Tensor)):
