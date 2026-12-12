@@ -286,6 +286,34 @@ def test_online_linear_methods_resolve_activation_quant_key(
     assert resolved is not None and resolved[3].activation == activation_quant_key
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Marlin FP8 linear is CUDA-only."
+)
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_fp8_ptpc_error_names_pinned_linear_backend(default_vllm_config) -> None:
+    """PTPC under a pinned weight-only backend blames the flag, not the GPU.
+    Without FP8 hardware no W8A8 kernel exists, so the GPU is to blame."""
+    default_vllm_config.model_config = ModelConfig(dtype="bfloat16")
+    default_vllm_config.kernel_config.linear_backend = "marlin"
+    method = Fp8PtpcOnlineLinearMethod()
+    expected = (
+        "--linear-backend=marlin selected it"
+        if current_platform.supports_fp8()
+        else r"Requires SM89\+ for Cutlass FP8"
+    )
+    with pytest.raises(ValueError, match=expected):
+        method.create_weights(
+            _TestLinear(),
+            input_size_per_partition=128,
+            output_partition_sizes=[64],
+            input_size=128,
+            output_size=64,
+            params_dtype=torch.bfloat16,
+            weight_loader=default_weight_loader,
+        )
+
+
 @pytest.mark.parametrize("targets", [False, True])
 @pytest.mark.parametrize(
     "spec",

@@ -16,6 +16,8 @@ import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.kernels.linear import (
+    _LINEAR_BACKEND_KERNEL_MAP,
+    _get_linear_backend,
     fp8_scaled_mm_is_batch_invariant,
     init_fp8_linear_kernel,
     init_wfp8_a16_linear_kernel,
@@ -497,12 +499,29 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
                 self.fp8_linear,
                 (MarlinFp8LinearKernel, HummingFp8LinearKernel),
             ):
+                kernel = type(self.fp8_linear).__name__
+                backend = _get_linear_backend(quantization="fp8_w8a8")
+                pinned_kernels = _LINEAR_BACKEND_KERNEL_MAP.get(backend, set())
+                if (
+                    current_platform.supports_fp8()
+                    and type(self.fp8_linear) in pinned_kernels
+                ):
+                    # The pinned backend, not the GPU, ruled out W8A8 kernels.
+                    reason = (
+                        f"--linear-backend={backend} selected it. Leave "
+                        "--linear-backend on auto, or request weight-only "
+                        'FP8 with {"weight": "fp8_per_channel_static", '
+                        '"activation": null}.'
+                    )
+                else:
+                    reason = (
+                        "Requires SM89+ for Cutlass FP8 or ROCm MI3xx "
+                        "for rowwise scaled_mm."
+                    )
                 raise ValueError(
                     "FP8 PTPC online quant requires a kernel that honors "
-                    "per-token activation quantization; "
-                    f"{type(self.fp8_linear).__name__} is W8A16 weight-only. "
-                    "Requires SM89+ for Cutlass FP8 or ROCm MI3xx "
-                    "for rowwise scaled_mm."
+                    f"per-token activation quantization; {kernel} is W8A16 "
+                    f"weight-only. {reason}"
                 )
         else:
             # Weight-only (`activation: null`): the kernel table only holds
