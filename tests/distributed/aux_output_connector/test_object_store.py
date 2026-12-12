@@ -13,6 +13,7 @@ from urllib.parse import quote
 import numpy as np
 import pytest
 import regex as re
+import torch
 from safetensors.numpy import save
 
 from tests.distributed.aux_output_connector.utils import (
@@ -25,7 +26,9 @@ from vllm.distributed.aux_output_connector import object_store
 from vllm.distributed.aux_output_connector.object_store import (
     DEFAULT_AUX_SALT_DIR,
     EMPTY_AUX_SALT_DIR,
+    AuxObjectCorrupted,
     AuxObjectWriter,
+    AuxRowsMisaligned,
     AuxSampleReleaser,
     MooncakeAuxObjectStore,
     aux_object_cache_salt,
@@ -35,6 +38,8 @@ from vllm.distributed.aux_output_connector.object_store import (
     client_cache_salt,
     create_aux_object_store,
     read_aux_rows,
+    read_aux_spans,
+    verify_aux_rows,
 )
 from vllm.distributed.aux_output_connector.store import BlockObjectStoreError
 
@@ -55,7 +60,7 @@ def _stored(blocks):
 
 
 def _objects(*keys):
-    return [(key, {"routed_experts": np.zeros((1, 1), np.uint8)}) for key in keys]
+    return [(key, {"routed_experts": np.zeros((1, 1), np.uint8)}, {}) for key in keys]
 
 
 def _writer(put, timeout_s=10.0):
@@ -271,6 +276,7 @@ _KEYS = [
             [
                 ("add", 0, [_A, _B, _S0]),
                 ("add", 1, [_A, _B, _S1]),
+                ("add", 2, [_A, _B, _S2]),
                 ("release", 0, None),
             ],
             ["p/g/s0"],
@@ -308,6 +314,7 @@ _KEYS = [
             [
                 ("add", 0, [_A, _S0]),
                 ("add", 1, [_A, _S0]),
+                ("add", 2, [_A, _S2]),
                 ("release", 0, None),
                 ("release", 1, None),
             ],
@@ -324,6 +331,7 @@ _KEYS = [
                 ("release", 0, None),
                 ("kept", None, "p/g/s2"),
                 ("add", 1, [_S2]),
+                ("add", 2, [_A]),
                 ("release", 1, None),
             ],
             ["p/g/s0", "p/g/s1", "p/g/s2"],
@@ -334,6 +342,8 @@ _KEYS = [
                 ("add", 0, None),
                 ("add", 0, [_A, _S0, ("p/g/gone", 48, 64)]),
                 ("release", 0, None),
+                ("add", 1, [_A]),
+                ("add", 2, [_A]),
             ],
             ["p/g/s0"],
         ),
@@ -394,6 +404,8 @@ def test_sample_releaser_encodes_the_salt_and_retries_a_failed_removal(
         store, "p", "g/1", num_samples=num_samples, num_shared_tokens=0
     )
     releaser.add(0, [(keys[0], 0, 16)])
+    if num_samples > 1:
+        releaser.add(1, [(keys[1], 16, 32)])
     remove = getattr(store, method)
     setattr(store, method, Mock(side_effect=RuntimeError("down")))
     with pytest.raises(RuntimeError):
@@ -401,6 +413,83 @@ def test_sample_releaser_encodes_the_salt_and_retries_a_failed_removal(
     setattr(store, method, remove)
     releaser.release(0)
     assert sorted(client.objects) == keys[num_removed:]
+
+
+def test_sample_releaser_producer_set_closure_and_rejects_none_salt():
+    store = DictObjectStore()
+    with pytest.raises(ValueError, match="non-None cache_salt"):
+        AuxSampleReleaser(store, "p", None, num_samples=2, num_shared_tokens=16)
+
+    # Producer-set closure: sample 0 releasing before sample 1 registers must
+    # NOT delete a content-addressed response block that sample 1 may also hit
+    # (e.g. shared `<think>\n` prefix), while private `tail-*` keys ARE removed
+    # early and deferred blocks are flushed as soon as all producers register.
+    shared_resp = ("p/g/resp0", 16, 32)
+    tail0 = ("p/g/tail-0000", 32, 40)
+    other_resp = ("p/g/resp1", 16, 32)
+    store.put_batch([shared_resp[0], tail0[0], other_resp[0]], [b"r", b"t", b"o"])
+
+    releaser = AuxSampleReleaser(store, "p", "g", num_samples=2, num_shared_tokens=16)
+    releaser.add(0, [shared_resp, tail0])
+    releaser.release(0)
+    assert tail0[0] not in store.objects
+    assert shared_resp[0] in store.objects
+
+    # Late producer 1 registers WITHOUT shared_resp -> deferred flush deletes it.
+    releaser.add(1, [other_resp])
+    assert shared_resp[0] not in store.objects
+    assert other_resp[0] in store.objects
+    releaser.release(1)
+    assert not store.objects
+
+    # Late producer 1 DOES list shared_resp -> rescued from deferred set.
+    store.put_batch([shared_resp[0]], [b"r"])
+    releaser2 = AuxSampleReleaser(store, "p", "g", num_samples=2, num_shared_tokens=16)
+    releaser2.add(0, [shared_resp])
+    releaser2.release(0)
+    assert shared_resp[0] in store.objects
+    releaser2.add(1, [shared_resp])
+    assert shared_resp[0] in store.objects
+    releaser2.release(1)
+    assert not store.objects
+
+
+def test_read_aux_spans_uses_vectorized_get_batch_and_clear_markers_uses_remove():
+    batch_calls = []
+
+    class _BatchStore(DictObjectStore):
+        def get_batch(self, keys):
+            batch_calls.append(list(keys))
+            return [self.objects.get(k) for k in keys]
+
+    store = _BatchStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    t0 = np.arange(4, dtype=np.int32)
+    t1 = np.arange(4, 8, dtype=np.int32)
+    writer.put(
+        [
+            (
+                "job/g/0",
+                {"routed_experts": _rows(0, 4), "token_ids": t0},
+                {"start": "0"},
+            ),
+            (
+                "job/g/1",
+                {"routed_experts": _rows(4, 4), "token_ids": t1},
+                {"start": "4"},
+            ),
+        ]
+    )
+    wait_for_writer(writer)
+    writer.close()
+
+    rows, row_tokens, row_pos = read_aux_spans(
+        store, [("job/g/0", 0, 4), ("job/g/1", 4, 8)]
+    )
+    assert batch_calls == [["job/g/0", "job/g/1"]]
+    np.testing.assert_array_equal(rows, _rows(0, 8))
+    assert row_tokens.tolist() == list(range(8))
+    assert row_pos.tolist() == list(range(8))
 
 
 def test_object_cache_salt_separates_scopes():
@@ -574,3 +663,1146 @@ def test_writer_deferred_markers_and_rewrite_clears_marker(deferred):
     assert "g/0" in client.objects and "g/0.dropped" not in client.objects
     if deferred:
         assert "g/1.dropped" in client.objects
+
+
+_SPAN = 4
+# Two samples of a group: a shared 6-token prompt, then their own outputs.
+_TRAJECTORIES = [
+    [7, 3, 9, 1, 4, 4, *range(10, 20)],
+    [7, 3, 9, 1, 4, 4, *range(20, 30)],
+]
+
+
+def _written(trajectories=_TRAJECTORIES):
+    """Objects of `_SPAN` positions over each trajectory, as an engine writes
+    them, and the listing of each."""
+    store = DictObjectStore()
+    writer = AuxObjectWriter(store, timeout_s=5)
+    listings = []
+    for sample, tokens in enumerate(trajectories):
+        objects, listing = [], []
+        for start in range(0, len(tokens) - 1, _SPAN):
+            end = min(start + _SPAN, len(tokens) - 1)
+            key = f"job/g/{sample}-{start}"
+            rows = _rows(100 * sample + start, end - start)
+            token_ids = np.array(tokens[start:end], np.int32)
+            fields = {"routed_experts": rows, "token_ids": token_ids}
+            objects.append((key, fields, {"start": str(start)}))
+            listing.append((key, start, end))
+        writer.put(objects)
+        listings.append(listing)
+    wait_for_writer(writer)
+    writer.close()
+    return store, listings
+
+
+def _packed(store, listings, trajectories=_TRAJECTORIES):
+    """A trainer's packed batch: input ids, positions, the binding of each
+    row (one placeholder for each last token, which has no row), the replay
+    mask, and sequence starts."""
+    inputs, positions, row_tokens, row_positions, mask = [], [], [], [], []
+    for tokens, listing in zip(trajectories, listings, strict=True):
+        _, row_token, row_position = read_aux_spans(store, listing)
+        inputs.append(np.array(tokens))
+        positions.append(np.arange(len(tokens)))
+        row_tokens.append(np.append(row_token, 0))
+        row_positions.append(np.append(row_position, 0))
+        mask.append(np.arange(len(tokens)) < len(tokens) - 1)
+    lengths = [len(tokens) for tokens in trajectories]
+    return (
+        np.concatenate(inputs),
+        np.concatenate(positions),
+        np.concatenate(row_tokens),
+        np.concatenate(row_positions),
+        np.concatenate(mask),
+        np.cumsum([0, *lengths]),
+    )
+
+
+def _zigzag(array, cu_seqlens, rank, cp):
+    """Rank `rank`'s part of each sequence under zigzag context parallelism:
+    chunks `rank` and `2 * cp - 1 - rank` of `2 * cp`."""
+    parts = []
+    for start, end in zip(cu_seqlens[:-1], cu_seqlens[1:]):
+        chunks = np.array_split(array[start:end], 2 * cp)
+        parts += [chunks[rank], chunks[2 * cp - 1 - rank]]
+    return np.concatenate(parts)
+
+
+def _contiguous(array, cu_seqlens, rank, cp):
+    """The bug: a contiguous split where the inputs use zigzag."""
+    parts = []
+    for start, end in zip(cu_seqlens[:-1], cu_seqlens[1:]):
+        chunks = np.array_split(array[start:end], 2 * cp)
+        parts += [chunks[2 * rank], chunks[2 * rank + 1]]
+    return np.concatenate(parts)
+
+
+def _shift_one(binding, cu_seqlens):
+    """The bug: each sample's rows placed one position early."""
+    shifted = binding.copy()
+    for start, end in zip(cu_seqlens[:-1], cu_seqlens[1:]):
+        shifted[start : end - 1] = binding[start + 1 : end]
+    return shifted
+
+
+def _swap_samples(binding, cu_seqlens):
+    """The bug: the rows of two samples of equal length swapped."""
+    (a, b, c) = cu_seqlens
+    return np.concatenate([binding[b:c], binding[a:b]])
+
+
+def _swap_repeated_tokens(binding, cu_seqlens):
+    """The bug: the rows of positions 4 and 5, both token 4, swapped; only
+    positions tell them apart."""
+    swapped = binding.copy()
+    for start in cu_seqlens[:-1]:
+        swapped[[start + 4, start + 5]] = binding[[start + 5, start + 4]]
+    return swapped
+
+
+class TestVerifyAuxRows:
+    def test_aligned_rows_pass_packing_and_context_parallelism(self):
+        inputs, positions, row_tokens, row_positions, mask, cu = _packed(*_written())
+        verify_aux_rows(inputs, positions, row_tokens, row_positions, mask=mask)
+        for rank in range(2):
+            local = [_zigzag(a, cu, rank, 2) for a in (inputs, positions)]
+            binding = [_zigzag(a, cu, rank, 2) for a in (row_tokens, row_positions)]
+            verify_aux_rows(*local, *binding, mask=_zigzag(mask, cu, rank, 2))
+
+    @pytest.mark.parametrize(
+        "misplace,index,position,offset",
+        [
+            (_shift_one, 0, 0, 1),
+            (_swap_samples, 6, 6, 0),
+            (_swap_repeated_tokens, 4, 4, 1),
+        ],
+        ids=["shifted-one-position", "swapped-samples", "swapped-repeated-tokens"],
+    )
+    def test_misplaced_rows_are_reported(self, misplace, index, position, offset):
+        inputs, positions, row_tokens, row_positions, mask, cu = _packed(*_written())
+        with pytest.raises(AuxRowsMisaligned) as error:
+            verify_aux_rows(
+                inputs,
+                positions,
+                misplace(row_tokens, cu),
+                misplace(row_positions, cu),
+                mask=mask,
+            )
+        found = (error.value.index, error.value.position, error.value.offset)
+        assert found == (index, position, offset)
+
+    def test_rows_sharded_unlike_the_inputs_are_reported_on_their_rank(self):
+        # Inputs are sharded zigzag, the rows contiguously: rank 0's second
+        # chunk holds positions 4-7 where its tokens are positions 12-15.
+        inputs, positions, row_tokens, row_positions, mask, cu = _packed(*_written())
+        local = [_zigzag(a, cu, 0, 2) for a in (inputs, positions, mask)]
+        binding = [_contiguous(a, cu, 0, 2) for a in (row_tokens, row_positions)]
+        with pytest.raises(AuxRowsMisaligned) as error:
+            verify_aux_rows(local[0], local[1], *binding, mask=local[2])
+        assert (error.value.position, error.value.offset) == (12, -8)
+
+    def test_rows_missing_from_a_replayed_position_are_reported(self):
+        # The trainer fills a span it did not read with zeros, as it pads.
+        inputs, positions, row_tokens, row_positions, mask, cu = _packed(*_written())
+        row_tokens[4:8] = row_positions[4:8] = 0
+        with pytest.raises(AuxRowsMisaligned) as error:
+            verify_aux_rows(inputs, positions, row_tokens, row_positions, mask=mask)
+        assert (error.value.position, error.value.offset) == (4, -4)
+
+    def test_rows_of_other_tokens_at_their_position_are_reported(self):
+        # A trajectory retokenized after the engine returned it.
+        store, listings = _written()
+        _, row_tokens, row_positions = read_aux_spans(store, listings[0])
+        tokens = np.array(_TRAJECTORIES[0][:-1])
+        tokens[9] += 1
+        match = r"computed for token 13 at position 9 \(offset 0\), not token 14"
+        with pytest.raises(AuxRowsMisaligned, match=match):
+            verify_aux_rows(tokens, row_positions, row_tokens, row_positions)
+
+    def test_torch_inputs_mix_with_numpy_bindings(self):
+        inputs, positions, row_tokens, row_positions, mask, cu = _packed(*_written())
+        # The trainer's inputs as tensors of a [samples, tokens] batch.
+        batch = [torch.as_tensor(a).reshape(2, -1) for a in (inputs, positions)]
+        verify_aux_rows(*batch, row_tokens, row_positions, mask=torch.tensor(mask))
+        with pytest.raises(AuxRowsMisaligned) as error:
+            verify_aux_rows(
+                *batch,
+                torch.as_tensor(_shift_one(row_tokens, cu)),
+                _shift_one(row_positions, cu),
+                mask=mask,
+            )
+        assert (error.value.index, error.value.offset) == (0, 1)
+
+    def test_the_error_crosses_processes(self):
+        orig = AuxRowsMisaligned("rows", 3, 7, -1)
+        cls, args = orig.__reduce__()
+        error = cls(*args)
+        assert (str(error), error.index, error.position, error.offset) == (
+            "rows",
+            3,
+            7,
+            -1,
+        )
+
+    def test_a_mask_not_one_per_row_is_refused(self):
+        # Broadcast, one False would skip every row.
+        with pytest.raises(ValueError, match="a mask of 1"):
+            verify_aux_rows([1, 2], [0, 1], [9, 9], [8, 8], mask=[False])
+
+
+def test_strided_and_big_endian_fields_read_back_as_written():
+    rows = np.arange(48, dtype=np.uint8).reshape(4, 2, 6)[:, :, ::2]
+    store = DictObjectStore()
+    writer = AuxObjectWriter(store, timeout_s=5)
+    token_ids = np.arange(4, dtype=">i4")
+    fields = {"routed_experts": rows, "token_ids": token_ids}
+    writer.put([("job/g/0", fields, {"start": "0"})])
+    wait_for_writer(writer)
+    writer.close()
+    np.testing.assert_array_equal(
+        read_aux_rows(store, ["job/g/0"], "routed_experts"), rows
+    )
+    _, row_tokens, _ = read_aux_spans(store, [("job/g/0", 0, 4)])
+    assert row_tokens.tolist() == [0, 1, 2, 3]
+
+
+def test_read_aux_spans_reads_a_spliced_listing_from_object_starts():
+    # Turn 2 holds positions [0, 6) from turn 1 and takes [6, 8) from the
+    # object that starts at 4.
+    store, (listing, _) = _written()
+    spliced = [listing[0], ("job/g/0-4", 4, 6), ("job/g/0-4", 6, 8), listing[2]]
+    rows, row_tokens, row_positions = read_aux_spans(store, spliced)
+    np.testing.assert_array_equal(rows, _rows(0, 12))
+    assert row_tokens.tolist() == _TRAJECTORIES[0][:12]
+    assert row_positions.tolist() == list(range(12))
+
+
+@pytest.mark.parametrize(
+    "spans,match",
+    [
+        ([("job/g/0-4", 3, 6)], r"\[3, 6\) are not in .*holds \[4, 8\)"),
+        ([("job/g/0-4", 6, 9)], r"\[6, 9\) are not in .*holds \[4, 8\)"),
+        ([("job/g/0-0", 0, 4), ("job/g/0-8", 8, 12)], "starts at 8, not at .* 4"),
+    ],
+    ids=["before-object", "past-object", "gap"],
+)
+def test_read_aux_spans_refuses_positions_its_objects_do_not_hold(spans, match):
+    store, _ = _written()
+    with pytest.raises(ValueError, match=match):
+        read_aux_spans(store, spans)
+
+
+def _corrupt(data: bytes, how: str) -> bytes:
+    if how == "payload":
+        return data[:-1] + bytes([data[-1] ^ 1])
+    # Same length, so the header still parses: rows reshaped, or every
+    # position shifted.
+    old, new = {"shape": (b"[4,2,3]", b"[2,4,3]"), "start": (b'"4"', b'"5"')}[how]
+    assert data.count(old) == 1
+    return data.replace(old, new)
+
+
+@pytest.mark.parametrize("how", ["payload", "shape", "start"])
+def test_corrupted_objects_are_refused_on_read(how):
+    store, (listing, _) = _written()
+    store.objects["job/g/0-4"] = _corrupt(store.objects["job/g/0-4"], how)
+    with pytest.raises(AuxObjectCorrupted, match="'job/g/0-4' does not match"):
+        read_aux_rows(store, [key for key, _, _ in listing], "routed_experts")
+    with pytest.raises(AuxObjectCorrupted, match="'job/g/0-4' does not match"):
+        read_aux_spans(store, listing)
+    store.objects["job/g/0-4"] = b"\xff" * 16
+    with pytest.raises(AuxObjectCorrupted, match="'job/g/0-4' does not parse"):
+        read_aux_rows(store, ["job/g/0-4"], "routed_experts")
+
+
+@pytest.mark.parametrize(
+    "fields,match",
+    [
+        ({"routed_experts": _rows(0, 4)}, "has no token ids or checksum"),
+        (
+            {"routed_experts": _rows(0, 2), "token_ids": np.arange(4, dtype=np.int32)},
+            "holds 2 rows of 'routed_experts' for 4 token ids",
+        ),
+    ],
+    ids=["no-token-ids", "fewer-rows-than-token-ids"],
+)
+def test_read_aux_spans_refuses_rows_not_bound_one_per_token(fields, match):
+    store = DictObjectStore()
+    writer = AuxObjectWriter(store, timeout_s=5)
+    writer.put([("job/g/0", fields, {"start": "0"})])
+    wait_for_writer(writer)
+    writer.close()
+    with pytest.raises(AuxObjectCorrupted, match=match):
+        read_aux_spans(store, [("job/g/0", 0, 2)])
+
+
+def test_objects_without_a_checksum_read_as_rows_only():
+    store, keys = _stored([_rows(0, 4)])
+    np.testing.assert_array_equal(
+        read_aux_rows(store, keys, "routed_experts"), _rows(0, 4)
+    )
+    with pytest.raises(AuxObjectCorrupted, match="has no token ids or checksum"):
+        read_aux_spans(store, [(keys[0], 0, 4)])
+
+
+# One object of 6 positions per kind of auxiliary output: the binding and the
+# checksum do not depend on the arrays an object holds.
+_ARTIFACTS = {
+    "routed-experts": {"routed_experts": ((6, 3, 2), np.uint8)},
+    "indexer-top-k": {"indexer_topk": ((6, 2, 8), np.int16)},
+    # bfloat16 rows travel as their uint16 bits.
+    "hidden-states": {"hidden_states": ((6, 16), np.uint16)},
+    "top-k-logprobs": {
+        "topk_logprobs": ((6, 4), np.float32),
+        "topk_token_ids": ((6, 4), np.int32),
+    },
+    "multimodal-embedding": {"mm_embedding": ((6, 16), np.float16)},
+}
+
+
+@pytest.mark.parametrize("artifact", list(_ARTIFACTS), ids=list(_ARTIFACTS))
+def test_every_artifact_is_bound_and_checksummed(artifact):
+    rng = np.random.default_rng(0)
+    fields = {
+        name: rng.integers(0, 100, shape).astype(dtype)
+        for name, (shape, dtype) in _ARTIFACTS[artifact].items()
+    }
+    tokens = np.array([5, 9, 9, 2, 7, 3, 8], np.int32)
+    store = DictObjectStore()
+    writer = AuxObjectWriter(store, timeout_s=5)
+    writer.put([("job/g/0", {**fields, "token_ids": tokens[:6]}, {"start": "0"})])
+    wait_for_writer(writer)
+    writer.close()
+    for name, array in fields.items():
+        spans = [("job/g/0", 0, 6)]
+        rows, row_tokens, row_positions = read_aux_spans(store, spans, name)
+        np.testing.assert_array_equal(rows, array)
+        verify_aux_rows(tokens[:6], np.arange(6), row_tokens, row_positions)
+        with pytest.raises(AuxRowsMisaligned):
+            verify_aux_rows(tokens[1:], np.arange(6), row_tokens, row_positions)
+    store.objects["job/g/0"] = _corrupt(store.objects["job/g/0"], "payload")
+    with pytest.raises(AuxObjectCorrupted, match="does not match"):
+        read_aux_spans(store, [("job/g/0", 0, 6)], next(iter(fields)))
+
+
+def test_parallel_writer_and_reader_roundtrip_and_corruption():
+    # Exceeds parallel write/read thresholds (>= 4 objects, >= 4 MiB total).
+    rng = np.random.default_rng(7)
+    store = DictObjectStore()
+    writer = AuxObjectWriter(store, timeout_s=10)
+    num_objs = 6
+    rows_per_obj = 128
+    hidden_dim = 4096
+    expected_rows = []
+    expected_tids = []
+    batch = []
+    spans = []
+    for i in range(num_objs):
+        start = i * rows_per_obj
+        tids = np.arange(start, start + rows_per_obj, dtype=np.int32)
+        hs = rng.integers(-30000, 30000, (rows_per_obj, hidden_dim), dtype=np.int16)
+        key = f"job/g/p-{i}"
+        batch.append(
+            (
+                key,
+                {"token_ids": tids, "hidden_states": hs},
+                {"start": str(start), "hidden_states_dtype": "bfloat16"},
+            )
+        )
+        spans.append((key, start, start + rows_per_obj))
+        expected_rows.append(hs)
+        expected_tids.append(tids)
+    writer.put(batch)
+    wait_for_writer(writer)
+    writer.close()
+
+    rows, tids, pos = read_aux_spans(store, spans, field="hidden_states")
+    np.testing.assert_array_equal(rows, np.concatenate(expected_rows))
+    np.testing.assert_array_equal(tids, np.concatenate(expected_tids))
+    np.testing.assert_array_equal(
+        pos, np.arange(num_objs * rows_per_obj, dtype=np.int64)
+    )
+
+    store.objects["job/g/p-3"] = _corrupt(store.objects["job/g/p-3"], "payload")
+    with pytest.raises(AuxObjectCorrupted, match="'job/g/p-3' does not match"):
+        read_aux_spans(store, spans, field="hidden_states")
+
+
+def test_verify_aux_rows_readonly_numpy_emits_no_warning():
+    import warnings
+
+    import torch
+
+    tids_ro = np.arange(16, dtype=np.int32)
+    tids_ro.setflags(write=False)
+    pos_ro = np.arange(16, dtype=np.int64)
+    pos_ro.setflags(write=False)
+    mask_ro = np.ones(16, dtype=bool)
+    mask_ro.setflags(write=False)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        # Pure-NumPy path
+        verify_aux_rows(tids_ro, pos_ro, tids_ro, pos_ro, mask=mask_ro)
+        # Mixed torch.Tensor + read-only NumPy path (as used by trainers)
+        verify_aux_rows(
+            torch.arange(16, dtype=torch.int32),
+            torch.arange(16, dtype=torch.int64),
+            tids_ro,
+            pos_ro,
+            mask=mask_ro,
+        )
+    assert not [w for w in caught if "not writable" in str(w.message)]
+
+    bad_tids = np.arange(16, dtype=np.int32)
+    bad_tids[5] = 999
+    bad_tids.setflags(write=False)
+    with pytest.raises(AuxRowsMisaligned) as exc:
+        verify_aux_rows(tids_ro, pos_ro, bad_tids, pos_ro)
+    assert (exc.value.index, exc.value.position, exc.value.offset) == (5, 5, 0)
+
+
+def test_fast_safetensors_codec_cross_compatible_with_reference_safetensors():
+    from safetensors.numpy import load as ref_load
+    from safetensors.numpy import save as ref_save
+
+    from vllm.distributed.aux_output_connector._codec import (
+        _checksum,
+        _fast_safetensors_load,
+        _serialize_object,
+    )
+
+    rng = np.random.default_rng(99)
+    fields = {
+        "token_ids": np.arange(32, dtype=np.int32),
+        "hidden_states": rng.integers(-30000, 30000, (32, 64), dtype=np.int16),
+        "routed_experts": rng.integers(0, 255, (32, 4, 2), dtype=np.uint8),
+        "scores": rng.standard_normal((32, 4)).astype(np.float32),
+    }
+    base_meta = {"start": "128", "hidden_states_dtype": "bfloat16"}
+    meta = {**base_meta, "crc32": _checksum(fields, base_meta)}
+
+    # Fast serialize -> reference safetensors.numpy.load
+    fast_bytes = _serialize_object(fields, base_meta)
+    ref_loaded = ref_load(fast_bytes)
+    assert set(ref_loaded) == set(fields)
+    for k, arr in fields.items():
+        np.testing.assert_array_equal(ref_loaded[k], arr)
+
+    # Reference safetensors.numpy.save -> fast load
+    ref_bytes = ref_save(fields, metadata=meta)
+    fast_loaded, fast_meta = _fast_safetensors_load(ref_bytes)
+    assert fast_meta == meta
+    assert set(fast_loaded) == set(fields)
+    for k, arr in fields.items():
+        np.testing.assert_array_equal(fast_loaded[k], arr)
+
+
+def test_buffer_view_store_uses_scratch_pool_and_fires_on_done():
+    class _BufferViewStore(DictObjectStore):
+        _accepts_buffer_view = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.saw_memoryview = False
+
+        def put_batch(self, keys, values):
+            for v in values:
+                if isinstance(v, memoryview):
+                    self.saw_memoryview = True
+            super().put_batch(keys, [bytes(v) for v in values])
+
+    store = _BufferViewStore()
+    writer = AuxObjectWriter(store, timeout_s=5, serialize_workers=4)
+    done_count = 0
+
+    def _mark_done() -> None:
+        nonlocal done_count
+        done_count += 1
+
+    rng = np.random.default_rng(11)
+    for step in range(2):
+        batch = []
+        for i in range(4):
+            tids = np.arange(i * 8, (i + 1) * 8, dtype=np.int32)
+            hs = rng.integers(-1000, 1000, (8, 32), dtype=np.int16)
+            batch.append(
+                (
+                    f"job/g/s{step}-{i}",
+                    {"token_ids": tids, "hidden_states": hs},
+                    {"start": str(i * 8), "hidden_states_dtype": "bfloat16"},
+                )
+            )
+        writer.put(batch, on_done=_mark_done)
+    wait_for_writer(writer)
+    writer.close()
+
+    assert store.saw_memoryview is True
+    assert done_count == 2
+    rows, tids, pos = read_aux_spans(
+        store,
+        [(f"job/g/s1-{i}", i * 8, (i + 1) * 8) for i in range(4)],
+        "hidden_states",
+    )
+    assert rows.shape == (32, 32)
+    np.testing.assert_array_equal(tids, np.arange(32, dtype=np.int32))
+    np.testing.assert_array_equal(pos, np.arange(32, dtype=np.int64))
+
+
+class _FakeBufferHandle:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self.size = len(data)
+
+    def __buffer__(self, flags: int) -> memoryview:
+        return memoryview(self._data)
+
+
+class _FakeMooncakeNative:
+    """Reusable fake native Mooncake client covering MR put and get_into."""
+
+    def __init__(
+        self,
+        *,
+        fail_register: bool = False,
+        events: list[str] | None = None,
+    ) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.registered: dict[int, int] = {}
+        self.unregistered: list[int] = []
+        self.fail_register = fail_register
+        self.events = events
+        self.mr_put_calls = self.put_batch_calls = 0
+        self.buf_get_calls = self.get_into_calls = 0
+        self.closed = False
+
+    def register_buffer(self, ptr: int, size: int) -> int:
+        if self.fail_register:
+            return -1
+        self.registered[ptr] = size
+        return 0
+
+    def unregister_buffer(self, ptr: int) -> int:
+        self.unregistered.append(ptr)
+        self.registered.pop(ptr, None)
+        return 0
+
+    def batch_put_from(
+        self, keys: list[str], ptrs: list[int], sizes: list[int], _cfg
+    ) -> list[int]:
+        import ctypes
+
+        if self.fail_register:
+            raise AssertionError("batch_put_from must not run when register fails")
+        self.mr_put_calls += 1
+        if self.events is not None:
+            self.events.append("mr_put")
+        for k, p, sz in zip(keys, ptrs, sizes, strict=True):
+            self.objects[k] = ctypes.string_at(p, sz)
+        return [0] * len(keys)
+
+    def put_batch(self, keys: list[str], values: list[bytes], _cfg) -> int:
+        self.put_batch_calls += 1
+        for k, v in zip(keys, values, strict=True):
+            self.objects[k] = bytes(v)
+        return 0
+
+    def get_size(self, key: str) -> int:
+        val = self.objects.get(key)
+        return len(val) if val is not None else -1
+
+    def batch_get_into(
+        self, keys: list[str], ptrs: list[int], sizes: list[int]
+    ) -> list[int]:
+        import ctypes
+
+        from vllm.distributed.aux_output_connector._mooncake import (
+            _MC_BUFFER_TOO_SMALL,
+            _MC_KEY_NOT_FOUND,
+        )
+
+        self.get_into_calls += 1
+        rcs: list[int] = []
+        for k, p, cap in zip(keys, ptrs, sizes, strict=True):
+            val = self.objects.get(k)
+            if val is None:
+                rcs.append(_MC_KEY_NOT_FOUND)
+            elif len(val) > cap:
+                rcs.append(_MC_BUFFER_TOO_SMALL)
+            else:
+                ctypes.memmove(p, val, len(val))
+                rcs.append(len(val))
+        return rcs
+
+    def batch_get_buffer(self, keys: list[str]) -> list[_FakeBufferHandle | None]:
+        self.buf_get_calls += 1
+        return [
+            _FakeBufferHandle(self.objects[k]) if k in self.objects else None
+            for k in keys
+        ]
+
+    def get_batch(self, keys: list[str]) -> list[bytes]:
+        return [self.objects.get(k, b"") for k in keys]
+
+    def get(self, key: str) -> bytes:
+        return self.objects.get(key, b"")
+
+    def remove(self, key: str, _sync: bool = True) -> int:
+        self.objects.pop(key, None)
+        return 0
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _make_fake_mr_store(
+    *,
+    mr_put: bool = True,
+    mr_get: bool = False,
+    fail_register: bool = False,
+    events: list[str] | None = None,
+    checksum_algo: str | None = None,
+) -> tuple[_FakeMooncakeNative, MooncakeAuxObjectStore]:
+    native = _FakeMooncakeNative(fail_register=fail_register, events=events)
+    store = MooncakeAuxObjectStore(
+        native, replicate_config=object(), checksum_algo=checksum_algo
+    )
+    store._accepts_buffer_view = True
+    store._supports_mr_put = mr_put
+    store._supports_mr_get = mr_get
+    return native, store
+
+
+def test_mr_pipeline_double_buffered_put_and_zero_copy_buffer_read():
+    native, store = _make_fake_mr_store(mr_put=True)
+    writer = AuxObjectWriter(store, timeout_s=5.0, serialize_workers=4)
+    done_count = 0
+
+    def _done() -> None:
+        nonlocal done_count
+        done_count += 1
+
+    rng = np.random.default_rng(77)
+    expected: dict[int, np.ndarray] = {}
+    for step in range(4):
+        batch = []
+        for i in range(4):
+            idx = step * 4 + i
+            hs = rng.integers(-500, 500, (8, 32), dtype=np.int16)
+            expected[idx] = hs
+            tids = np.arange(idx * 8, (idx + 1) * 8, dtype=np.int32)
+            batch.append(
+                (
+                    f"job/g/mr-{idx}",
+                    {"token_ids": tids, "hidden_states": hs},
+                    {"start": str(idx * 8), "hidden_states_dtype": "bfloat16"},
+                )
+            )
+        writer.put(batch, on_done=_done)
+    wait_for_writer(writer)
+    assert done_count == 4
+    # Queued bursts may be coalesced into fewer MR batch_put_from calls (1..4).
+    assert 1 <= native.mr_put_calls <= 4
+
+    spans = [(f"job/g/mr-{i}", i * 8, (i + 1) * 8) for i in range(16)]
+    rows, tids, pos = read_aux_spans(store, spans, "hidden_states")
+    assert native.buf_get_calls >= 1
+    assert rows.shape == (128, 32)
+    np.testing.assert_array_equal(
+        rows, np.concatenate([expected[i] for i in range(16)])
+    )
+    np.testing.assert_array_equal(tids, np.arange(128, dtype=np.int32))
+    np.testing.assert_array_equal(pos, np.arange(128, dtype=np.int64))
+
+    writer.close()
+    assert native.closed
+    assert not native.registered
+    assert len(native.unregistered) >= 1
+
+
+def test_mr_pipeline_falls_back_when_register_buffer_fails():
+    native, store = _make_fake_mr_store(mr_put=True, fail_register=True)
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    tids = np.arange(8, dtype=np.int32)
+    hs = np.ones((8, 16), dtype=np.int16) * 7
+    writer.put(
+        [("job/g/fb-0", {"token_ids": tids, "hidden_states": hs}, {"start": "0"})]
+    )
+    wait_for_writer(writer)
+    assert native.put_batch_calls == 1
+    assert store._supports_mr_put is False
+    rows, out_tids, _ = read_aux_spans(store, [("job/g/fb-0", 0, 8)], "hidden_states")
+    np.testing.assert_array_equal(rows, hs)
+    np.testing.assert_array_equal(out_tids, tids)
+    writer.close()
+
+
+@pytest.mark.parametrize("algo", ["crc32", "crc32c", "xxh3_64", "none"])
+def test_checksum_algorithms_roundtrip_and_corruption_detection(algo):
+    from vllm.distributed.aux_output_connector._codec import (
+        _google_crc32c,
+        _load,
+        _serialize_object,
+        _xxhash,
+    )
+
+    if algo == "xxh3_64" and _xxhash is None:
+        pytest.skip("xxhash not installed")
+    if algo == "crc32c" and _google_crc32c is None:
+        pytest.skip("google_crc32c not installed")
+
+    tids = np.arange(16, dtype=np.int32)
+    hs = np.arange(16 * 32, dtype=np.int16).reshape(16, 32)
+    raw = _serialize_object(
+        {"token_ids": tids, "hidden_states": hs},
+        {"start": "0"},
+        checksum_algo=algo,
+    )
+    fields, meta = _load("job/g/chk", raw)
+    if algo == "none":
+        assert meta.get("checksum") == "none"
+    else:
+        assert algo in meta
+    np.testing.assert_array_equal(fields["hidden_states"], hs)
+    np.testing.assert_array_equal(fields["token_ids"], tids)
+
+    # Flip one byte in the tensor payload -> must raise AuxObjectCorrupted when hashed.
+    if algo != "none":
+        corrupted = bytearray(raw)
+        corrupted[-1] ^= 0xFF
+        with pytest.raises(AuxObjectCorrupted, match="does not match its checksum"):
+            _load("job/g/chk", bytes(corrupted))
+
+
+def test_read_aux_spans_batch_pipelined_mr_get_into_and_oversized_fallback():
+    from vllm.distributed.aux_output_connector.object_store import (
+        read_aux_spans_batch,
+    )
+
+    native, store = _make_fake_mr_store(mr_put=True, mr_get=True)
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    rng = np.random.default_rng(7)
+    n_seqs, blocks_per_seq, rows_per_block, width = 4, 5, 4, 16
+    expected = rng.integers(
+        -500,
+        500,
+        size=(n_seqs, blocks_per_seq * rows_per_block, width),
+        dtype=np.int16,
+    )
+    tids = np.arange(blocks_per_seq * rows_per_block, dtype=np.int32)
+    spans_list: list[list[tuple[str, int, int]]] = []
+    for s in range(n_seqs):
+        batch = []
+        spans = []
+        for b in range(blocks_per_seq):
+            st, en = b * rows_per_block, (b + 1) * rows_per_block
+            k = f"job/g/s{s}/b{b}"
+            batch.append(
+                (
+                    k,
+                    {"routed_experts": expected[s, st:en], "token_ids": tids[st:en]},
+                    {"start": str(st)},
+                )
+            )
+            spans.append((k, st, en))
+        writer.put(batch)
+        spans_list.append(spans)
+    wait_for_writer(writer)
+
+    # Trigger -600 oversized fallback on first read by setting a tiny slot cap
+    store._read_slot_cap = 32
+    prealloc = np.empty_like(expected)
+    res = read_aux_spans_batch(
+        store, spans_list, field="routed_experts", timeout_s=5.0, out=prealloc
+    )
+    assert native.get_into_calls >= 1
+    assert len(res) == n_seqs
+    for s, (rows, r_tids, r_pos, _) in enumerate(res):
+        np.testing.assert_array_equal(rows, expected[s])
+        np.testing.assert_array_equal(r_tids, tids)
+        np.testing.assert_array_equal(r_pos, np.arange(len(tids), dtype=np.int64))
+    assert store._read_slot_cap > 32
+    writer.close()
+    assert not native.registered
+
+
+def test_cp_token_ranges_and_slice_aux_spans():
+    from vllm.distributed.aux_output_connector.object_store import (
+        cp_token_ranges,
+        slice_aux_spans,
+    )
+
+    assert cp_token_ranges(32, 0, 1, zigzag=True) == [(0, 32)]
+    assert cp_token_ranges(32, 0, 4, zigzag=True) == [(0, 4), (28, 32)]
+    assert cp_token_ranges(32, 1, 4, zigzag=True) == [(4, 8), (24, 28)]
+    assert cp_token_ranges(32, 3, 4, zigzag=True) == [(12, 16), (16, 20)]
+    assert cp_token_ranges(32, 2, 4, zigzag=False) == [(16, 24)]
+
+    with pytest.raises(ValueError, match="Invalid CP"):
+        cp_token_ranges(32, 4, 4)
+    with pytest.raises(ValueError, match="divisible"):
+        cp_token_ranges(30, 0, 4, zigzag=True)
+
+    spans = [(f"k{i}", i * 8, (i + 1) * 8) for i in range(4)]
+    # Zigzag CP=4 rank 0: [0, 4) and [28, 32) -> only k0 and k3 fetched!
+    sliced = slice_aux_spans(spans, [(0, 4), (28, 32)])
+    assert sliced == [("k0", 0, 4), ("k3", 28, 32)]
+    # Boundary-straddling range [6, 18) -> k0[6,8), k1[8,16), k2[16,18)
+    assert slice_aux_spans(spans, [(6, 18)]) == [
+        ("k0", 6, 8),
+        ("k1", 8, 16),
+        ("k2", 16, 18),
+    ]
+    with pytest.raises(ValueError, match="non-overlapping"):
+        slice_aux_spans(spans, [(0, 10), (8, 16)])
+
+
+def test_read_aux_spans_cp_on_demand_fetches_only_needed_keys():
+    from vllm.distributed.aux_output_connector.object_store import (
+        cp_token_ranges,
+        read_aux_spans,
+        read_aux_spans_batch,
+    )
+
+    class _TrackingStore(DictObjectStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fetched_keys: list[str] = []
+
+        def get(self, key: str) -> bytes | None:
+            self.fetched_keys.append(key)
+            return super().get(key)
+
+        def get_batch(self, keys):
+            self.fetched_keys.extend(keys)
+            return [super(self.__class__, self).get(k) for k in keys]
+
+    store = _TrackingStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    seq_len, obs, width = 32, 4, 8
+    rng = np.random.default_rng(123)
+    data = rng.integers(-1000, 1000, size=(seq_len, width), dtype=np.int16)
+    tids = np.arange(seq_len, dtype=np.int32)
+    spans = []
+    batch = []
+    for i in range(seq_len // obs):
+        st, en = i * obs, (i + 1) * obs
+        k = f"job/g/b{i}"
+        batch.append(
+            (
+                k,
+                {"routed_experts": data[st:en], "token_ids": tids[st:en]},
+                {"start": str(st)},
+            )
+        )
+        spans.append((k, st, en))
+    writer.put(batch)
+    wait_for_writer(writer)
+    writer.close()
+
+    # CP=4 Zigzag rank 0 needs [0, 4) and [28, 32) -> strictly 2/8 objects fetched!
+    ranges = cp_token_ranges(seq_len, 0, 4, zigzag=True)
+    got_rows, got_tids, got_pos = read_aux_spans(
+        store, spans, field="routed_experts", token_ranges=ranges
+    )
+    assert set(store.fetched_keys) == {"job/g/b0", "job/g/b7"}
+    exp_rows = np.concatenate([data[0:4], data[28:32]], axis=0)
+    exp_tids = np.concatenate([tids[0:4], tids[28:32]])
+    exp_pos = np.array([0, 1, 2, 3, 28, 29, 30, 31], dtype=np.int64)
+    np.testing.assert_array_equal(got_rows, exp_rows)
+    np.testing.assert_array_equal(got_tids, exp_tids)
+    np.testing.assert_array_equal(got_pos, exp_pos)
+    verify_aux_rows(exp_tids, exp_pos, got_tids, got_pos)
+
+    # Batch API with token_ranges_list
+    store.fetched_keys.clear()
+    batch_res = read_aux_spans_batch(
+        store, [spans], field="routed_experts", token_ranges_list=[ranges]
+    )
+    assert set(store.fetched_keys) == {"job/g/b0", "job/g/b7"}
+    np.testing.assert_array_equal(batch_res[0][0], exp_rows)
+
+    # Original span gap validation is still enforced even when token_ranges is passed
+    with pytest.raises(ValueError, match="starts at 8, not at"):
+        read_aux_spans(
+            store, [spans[0], spans[2]], field="routed_experts", token_ranges=[(0, 4)]
+        )
+
+
+def test_writer_dedup_existing_skips_content_keys_and_keeps_tail_keys():
+    class _ExistAwareStore(DictObjectStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.exist_calls: list[list[str]] = []
+            self.put_keys: list[str] = []
+            self.inject_error_code = False
+
+        def batch_is_exist(self, keys):
+            self.exist_calls.append(list(keys))
+            if self.inject_error_code:
+                # Negative error code must NOT be misread as True!
+                return [False for _ in keys]
+            return [k in self.objects for k in keys]
+
+        def put_batch(self, keys, values):
+            self.put_keys.extend(keys)
+            super().put_batch(keys, values)
+
+    store = _ExistAwareStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0, dedup_existing=True)
+    arr = np.arange(8, dtype=np.int32)
+    # First write: k1 and tail-1 are fresh -> both written, tail-1 not queried in exist
+    writer.put(
+        [
+            ("job/g/blk-1", {"token_ids": arr}, {"start": "0"}),
+            ("job/g/tail-abc", {"token_ids": arr}, {"start": "8"}),
+        ]
+    )
+    wait_for_writer(writer)
+    assert store.exist_calls == [["job/g/blk-1"]]
+    assert store.put_keys == ["job/g/blk-1", "job/g/tail-abc"]
+
+    # Second write: blk-1 & mm-1 (if pre-existing) skipped; blk-2 written
+    store.objects["job/g/mm-hash1"] = store.objects["job/g/blk-1"]
+    store.put_keys.clear()
+    writer.put(
+        [
+            ("job/g/blk-1", {"token_ids": arr}, {"start": "0"}),
+            ("job/g/mm-hash1", {"token_ids": arr}, {"start": "0"}),
+            ("job/g/blk-2", {"token_ids": arr}, {"start": "8"}),
+        ]
+    )
+    wait_for_writer(writer)
+    assert store.put_keys == ["job/g/blk-2"]
+
+    # All-existing batch: 0 put_batch calls, on_done still fires
+    store.put_keys.clear()
+    done_flag = []
+    writer.put(
+        [("job/g/blk-1", {"token_ids": arr}, {"start": "0"})],
+        on_done=lambda: done_flag.append(True),
+    )
+    wait_for_writer(writer)
+    assert store.put_keys == []
+    assert done_flag == [True]
+    writer.close()
+
+    # MooncakeAuxObjectStore.batch_is_exist treats negative error codes as False
+    class _RawNegativeExist:
+        def batch_is_exist(self, keys):
+            return [1, 0, -1, -200]
+
+    mc_store = MooncakeAuxObjectStore(_RawNegativeExist(), replicate_config=object())
+    assert mc_store.batch_is_exist(["a", "b", "c", "d"]) == [True, False, False, False]
+
+
+def test_audit_regressions_two_tuple_drop_memoryview_mr_abort_and_out_validation():
+    from vllm.distributed.aux_output_connector._codec import _serialize_object
+    from vllm.distributed.aux_output_connector.object_store import (
+        _iter_mr_chunks,
+        _pool_map_wait,
+        _split_mr_chunks,
+        read_aux_spans_batch,
+    )
+
+    # 1. AuxObjectWriter.put() accepts 2-tuple (key, fields) without crashing.
+    store = DictObjectStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    writer.put([("job/g/two-tuple", {"routed_experts": _rows(0, 4)})])
+    wait_for_writer(writer)
+    writer.close()
+    np.testing.assert_array_equal(
+        read_aux_rows(store, ["job/g/two-tuple"], "routed_experts"), _rows(0, 4)
+    )
+
+    # 2. _get_batch decodes memoryview drop markers cleanly.
+    native, mr_store = _make_fake_mr_store(mr_put=True, mr_get=True)
+    native.objects["job/g/gone.dropped"] = b"store full"
+    with pytest.raises(BlockObjectStoreError, match="dropped it: store full"):
+        read_aux_spans(mr_store, [("job/g/gone", 0, 4)], timeout_s=1.0)
+
+    # 3. _iter_mr_chunks: no deadlock on fetcher error or stall on consumer abort.
+    native.objects.clear()
+    for i in range(6):
+        native.objects[f"job/g/ok-{i}"] = _serialize_object(
+            {
+                "routed_experts": _rows(i * 4, 4),
+                "token_ids": np.arange(i * 4, (i + 1) * 4, dtype=np.int32),
+            },
+            {"start": str(i * 4)},
+        )
+    native.objects["job/g/miss.dropped"] = b"dropped"
+    with pytest.raises(BlockObjectStoreError, match="dropped it: dropped"):
+        list(
+            _iter_mr_chunks(
+                mr_store,
+                [f"job/g/ok-{i}" for i in range(4)] + ["job/g/miss"],
+                time.monotonic() + 2.0,
+                2.0,
+            )
+        )
+    # Consumer break on chunk 0 unwinds fetcher waiting on a missing key fast.
+    mr_store.read_pipe_chunk_size = lambda _keys: 1  # type: ignore[method-assign]
+    t0 = time.monotonic()
+    gen = _iter_mr_chunks(
+        mr_store, ["job/g/ok-0", "job/g/never-written"], time.monotonic() + 30.0, 30.0
+    )
+    chunk_keys, _ = next(gen)
+    assert chunk_keys == ["job/g/ok-0"]
+    gen.close()
+    assert time.monotonic() - t0 < 2.0
+    assert mr_store._read_mr_slots.qsize() == 2
+
+    # 4. read_aux_spans_batch validates out and slices oversized out to exact rows;
+    # missing requested field raises AuxObjectCorrupted (not KeyError).
+    spans = [("job/g/ok-0", 0, 4)]
+    big_out = [np.empty((10, 2, 3), dtype=np.uint8)]
+    got_rows, _, _, _ = read_aux_spans_batch(
+        mr_store, [spans], field="routed_experts", out=big_out
+    )[0]
+    assert got_rows.shape == (4, 2, 3)
+    with pytest.raises(ValueError, match="out length"):
+        read_aux_spans_batch(mr_store, [spans], field="routed_experts", out=[])
+    with pytest.raises(ValueError, match="out\\[0\\] has shape"):
+        read_aux_spans_batch(
+            mr_store,
+            [spans],
+            field="routed_experts",
+            out=[np.empty((2, 2, 3), dtype=np.uint8)],
+        )
+    with pytest.raises(AuxObjectCorrupted, match="has no field 'missing_field'"):
+        read_aux_spans_batch(mr_store, [spans], field="missing_field")
+
+    # 5. _split_mr_chunks bounds chunk payload size.
+    objs = [(f"k{i}", {"a": np.zeros(1024, dtype=np.uint8)}, {}) for i in range(5)]
+    chunks = _split_mr_chunks(objs, max_bytes=2048)
+    assert [len(c) for c in chunks] == [2, 2, 1]
+
+    # 6. _pool_map_wait drains running sibling tasks before re-raising on error.
+    from concurrent.futures import ThreadPoolExecutor
+
+    started = threading.Event()
+    finished = threading.Event()
+
+    def _task(idx: int) -> int:
+        if idx == 0:
+            assert started.wait(2.0)
+            raise RuntimeError("boom")
+        started.set()
+        time.sleep(0.05)
+        finished.set()
+        return idx
+
+    with (
+        ThreadPoolExecutor(max_workers=2) as pool,
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        _pool_map_wait(pool, _task, [0, 1])
+    assert finished.is_set()
+    mr_store.close()
+
+
+def test_aux_output_metrics_counters():
+    from vllm.distributed.aux_output_connector.object_store import (
+        cp_token_ranges,
+        get_aux_output_metrics,
+        read_aux_spans,
+        reset_aux_output_metrics,
+    )
+
+    reset_aux_output_metrics()
+    init = get_aux_output_metrics()
+    assert init == {
+        "aux_write_bytes": 0,
+        "aux_dedup_hit_ratio": 0.0,
+        "aux_mr_slab_bytes": 0,
+        "aux_cp_read_amp": 1.0,
+        "aux_dropped_count": 0,
+    }
+
+    class _DedupAndDropStore(DictObjectStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_writes = False
+
+        def batch_is_exist(self, keys):
+            return [k in self.objects for k in keys]
+
+        def put_batch(self, keys, values):
+            if self.fail_writes and not all(k.endswith(".dropped") for k in keys):
+                raise RuntimeError("disk full")
+            super().put_batch(keys, values)
+
+    store = _DedupAndDropStore()
+    writer = AuxObjectWriter(store, timeout_s=2.0, dedup_existing=True)
+    data = np.arange(16 * 4, dtype=np.int16).reshape(16, 4)
+    tids = np.arange(16, dtype=np.int32)
+    objs = [
+        (
+            f"job/g/b{i}",
+            {
+                "routed_experts": data[i * 4 : (i + 1) * 4],
+                "token_ids": tids[i * 4 : (i + 1) * 4],
+            },
+            {"start": str(i * 4)},
+        )
+        for i in range(4)
+    ]
+    writer.put(objs)
+    wait_for_writer(writer)
+    m1 = get_aux_output_metrics()
+    assert m1["aux_write_bytes"] > 0
+    assert m1["aux_dedup_hit_ratio"] == 0.0
+
+    # Re-putting 2 existing + 2 new keys -> dedup checked=8, hits=2 -> ratio=0.25
+    objs2 = objs[:2] + [
+        (
+            f"job/g/b{i}",
+            {"routed_experts": data[:4], "token_ids": tids[:4]},
+            {"start": "0"},
+        )
+        for i in (4, 5)
+    ]
+    writer.put(objs2)
+    wait_for_writer(writer)
+    m2 = get_aux_output_metrics()
+    assert m2["aux_dedup_hit_ratio"] == pytest.approx(0.25)
+
+    # Trigger drop counter
+    store.fail_writes = True
+    writer.put(
+        [
+            (
+                "job/g/drop0",
+                {"routed_experts": data[:4], "token_ids": tids[:4]},
+                {"start": "0"},
+            )
+        ]
+    )
+    wait_for_writer(writer)
+    assert get_aux_output_metrics()["aux_dropped_count"] == 1
+
+    # CP read amp: aligned CP=2 slice fetches 8 tokens for 8 requested (1.0),
+    # while unaligned slice [2, 6) fetches 8 tokens for 4 requested (2.0).
+    spans = [(f"job/g/b{i}", i * 4, (i + 1) * 4) for i in range(4)]
+    read_aux_spans(
+        store,
+        spans,
+        field="routed_experts",
+        token_ranges=cp_token_ranges(16, 0, 2, zigzag=True),
+    )
+    assert get_aux_output_metrics()["aux_cp_read_amp"] == pytest.approx(1.0)
+    reset_aux_output_metrics()
+    read_aux_spans(store, spans, field="routed_experts", token_ranges=[(2, 6)])
+    assert get_aux_output_metrics()["aux_cp_read_amp"] == pytest.approx(2.0)
+
+    # MR slab bytes tracks live allocation and returns to 0 on close().
+    reset_aux_output_metrics()
+    _, mr_store = _make_fake_mr_store(mr_put=True)
+    slab = mr_store.acquire_mr_slab(0, 1024 * 1024, is_read=False)
+    assert slab is not None
+    assert get_aux_output_metrics()["aux_mr_slab_bytes"] >= 64 * 1024 * 1024
+    mr_store.close()
+    assert get_aux_output_metrics()["aux_mr_slab_bytes"] == 0
+    writer.close()
