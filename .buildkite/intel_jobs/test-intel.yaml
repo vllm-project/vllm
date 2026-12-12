@@ -31,6 +31,8 @@ steps:
     source_file_dependencies:
       - vllm/
       - .buildkite/intel_jobs/test-intel.yaml
+    # TODO: Remove the explicit --enable-extensible-kv-cache cases once
+    # extensible KV cache is enabled by default on XPU.
     commands:
       - >-
         bash .buildkite/scripts/hardware_ci/run-intel-test.sh
@@ -46,7 +48,9 @@ steps:
         python3 examples/basic/offline_inference/generate.py --model ibm-research/PowerMoE-3b --block-size 64 --enforce-eager -tp 2 &&
         python3 examples/basic/offline_inference/generate.py --model ibm-research/PowerMoE-3b --block-size 64 --enforce-eager -tp 2 --enable-expert-parallel &&
         python3 examples/basic/offline_inference/generate.py --model vllm/Qwen3-4B-Instruct-2507-GPTQ-Int4 --max-model-len 8192 &&
-        python3 examples/basic/offline_inference/generate.py --model INCModel/Qwen3-30B-A3B-Instruct-2507-MXFP4-LLMC -tp 2 --max-model-len 8192
+        python3 examples/basic/offline_inference/generate.py --model INCModel/Qwen3-30B-A3B-Instruct-2507-MXFP4-LLMC -tp 2 --max-model-len 8192 &&
+        python3 examples/basic/offline_inference/generate.py --model Qwen/Qwen3-0.6B --enable-extensible-kv-cache &&
+        python3 examples/basic/offline_inference/generate.py --model Qwen/Qwen3-0.6B -tp 2 --enable-extensible-kv-cache
         '
   - label: ":intel: (BMG) W8A8 FP8 Linear Examples"
     key: xpu-w8a8-fp8-linear-examples

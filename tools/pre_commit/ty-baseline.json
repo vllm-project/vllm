@@ -1189,14 +1189,6 @@
         "lineCount": 1
       }
     ],
-    "tests/models/inkling2/test_moe.py": [
-      {
-        "rule": "too-many-positional-arguments",
-        "startColumn": 12,
-        "endColumn": 18,
-        "lineCount": 1
-      }
-    ],
     "tests/models/kimi_k3/amd_specialized_decode/test_numerics.py": [
       {
         "rule": "missing-attribute",
@@ -12856,6 +12848,18 @@
       }
     ],
     "vllm/v1/attention/backends/flash_attn.py": [
+      {
+        "rule": "missing-module-member",
+        "startColumn": 65,
+        "endColumn": 83,
+        "lineCount": 1
+      },
+      {
+        "rule": "unknown-argument",
+        "startColumn": 24,
+        "endColumn": 42,
+        "lineCount": 1
+      },
       {
         "rule": "invalid-argument-type",
         "startColumn": 16,

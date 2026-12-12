@@ -718,6 +718,18 @@ class TestBuildBaseChatCompletion:
         result = _convert(req)
         assert result.priority == 0
 
+    @pytest.mark.parametrize(
+        ("thinking", "expected"),
+        [
+            ({"type": "enabled", "token_budget": 16}, 16),
+            ({"type": "disabled", "token_budget": 16}, None),
+            ({"type": "enabled"}, None),
+        ],
+    )
+    def test_thinking_token_budget_reaches_sampling_params(self, thinking, expected):
+        params = _convert(_make_request(thinking=thinking)).to_sampling_params(16, {})
+        assert params.thinking_token_budget == expected
+
 
 # ======================================================================
 # Streaming options
