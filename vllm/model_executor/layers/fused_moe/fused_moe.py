@@ -1551,30 +1551,35 @@ def get_default_config(
             config = {"BLOCK_SIZE_M": 64, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
     else:
         # General defaults for bf16/fp16 and fp8 per-tensor.
-        # Tile sizes scale with batch: small batches are memory-bound
-        # (favor tall-K tiles), large batches are compute-bound (favor
-        # large M/N tiles with more warps).
-        if M <= 32:
+        # Each expert processes roughly tokens_per_expert tokens, so M/K tiles
+        # and L2 grouping scale with per-expert load rather than raw batch M.
+        # Thresholds leave headroom for routing variance so experts do not
+        # spill into a second M-block and re-read weights.
+        tokens_per_expert = (M * topk) / max(E, 1)
+        if tokens_per_expert <= 10:
             block_m = 16
-        elif M <= 96:
+        elif tokens_per_expert <= 24:
             block_m = 32
-        elif M <= 512:
+        elif tokens_per_expert <= 96:
             block_m = 64
         else:
             block_m = 128
 
         block_n = 64 if M <= 64 else 128
 
-        # Small batches benefit from longer reduction (larger K tile),
-        # while large batches prefer more output parallelism.
-        # FP8 elements are half-width so larger K tiles are always cheap.
-        block_k = 128 if dtype == "fp8_w8a8" or M <= 64 else 64
+        # Memory-bound per-expert tiles benefit from longer K reductions;
+        # FP8 elements are half-width so K=128 stays cheap across all batches.
+        block_k = 128 if dtype == "fp8_w8a8" or block_m <= 32 else 64
 
-        # Grouping adjacent M-blocks lets them share weight tiles in L2.
-        # Only helps when there are enough M-blocks per expert to group;
-        # with many experts each one sees few tokens so grouping is useless.
-        tokens_per_expert = M // max(E, 1)
-        group_m = 16 if tokens_per_expert > 128 else 1
+        # Group adjacent M-blocks for L2 weight reuse once experts span
+        # multiple M-blocks.
+        m_blocks_per_expert = tokens_per_expert / block_m
+        if m_blocks_per_expert >= 4:
+            group_m = 16
+        elif m_blocks_per_expert >= 2:
+            group_m = 8
+        else:
+            group_m = 1
 
         # Large batches have enough blocks to saturate the GPU, so we
         # use more warps per block to increase arithmetic intensity.
