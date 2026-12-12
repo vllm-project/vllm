@@ -5,6 +5,11 @@
 # a new SDK then fails this step instead of silently emptying the ROCm kernel table.
 set -euo pipefail
 
+if grep -qE '^ROCM_SDK_VERSION: .*a[0-9]{8}$' /app/versions.txt 2>/dev/null; then
+  echo "ROCm nightly SDK (tip-of-tree build, recording off); skipping the recorder build check."
+  exit 0
+fi
+
 BASE="https://raw.githubusercontent.com/vllm-project/ci-infra/${VLLM_CI_BRANCH:-main}/buildkite/ci_selector/recorders/kernrec"
 DIR=$(mktemp -d)
 trap 'rm -rf "$DIR"' EXIT
