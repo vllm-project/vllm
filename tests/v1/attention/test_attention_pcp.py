@@ -38,8 +38,8 @@ from vllm.v1.attention.ops.attention_pcp import (
     can_use_sequence_parallel,
     remap_parallelism,
     sequence_parallel_split,
-    zigzag_split,
 )
+from vllm.v1.attention.ops.pcp import zigzag_layout
 
 
 @pytest.mark.parametrize("num_tokens", [1, 7, 8, 9, 1025, 8192])
@@ -78,14 +78,7 @@ def test_sp_requires_matching_projection_layout(
     expected,
 ):
     """Graph capture and DP padding must preserve the local query layout."""
-    metadata = create_common_attn_metadata(
-        BatchSpec(seq_lens=[num_tokens], query_lens=[num_tokens]),
-        block_size=16,
-        device=torch.device("cpu"),
-    )
-    metadata.slot_mapping = torch.nn.functional.pad(
-        metadata.slot_mapping, (0, input_tokens - num_tokens), value=-1
-    )
+    metadata = _single_request(num_tokens, input_tokens, torch.device("cpu"))
     compilation = CompilationConfig(
         cudagraph_mode=mode,
         max_prefill_cudagraph_capture_tokens=prefill_limit,
@@ -94,13 +87,13 @@ def test_sp_requires_matching_projection_layout(
     assert can_use_sequence_parallel(metadata, compilation, 2) == expected
 
 
-def _single_request(tokens: int, input_tokens: int):
+def _single_request(tokens: int, input_tokens: int, device: torch.device):
     """A step of one request past the top-k, its slot mapping padded to
     `input_tokens` rows as DP padding leaves it."""
     common = create_common_attn_metadata(
         BatchSpec(seq_lens=[tokens + 128], query_lens=[tokens]),
         block_size=16,
-        device=torch.device("cuda"),
+        device=device,
     )
     common.slot_mapping = torch.nn.functional.pad(
         common.slot_mapping, (0, input_tokens - tokens), value=-1
@@ -109,11 +102,11 @@ def _single_request(tokens: int, input_tokens: int):
 
 
 def _sp_projection_round_trip(rank, world, port, model_path):
-    from vllm import _custom_ops as ops
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 
     torch.accelerator.set_device_index(rank)
+    device = torch.device("cuda", rank)
     config = VllmConfig(model_config=ModelConfig(model=model_path))
     config.attention_config.sparse_mla_attention_pcp_min_tokens = 1
     # Captured projections keep the full-token layout.
@@ -151,7 +144,9 @@ def _sp_projection_round_trip(rank, world, port, model_path):
                     sp_all_gather(local)[:tokens], hidden, rtol=0, atol=0
                 )
                 batch = build_attention_pcp_batch(
-                    _single_request(tokens, tokens), config, sequence_parallel=True
+                    _single_request(tokens, tokens, device),
+                    config,
+                    sequence_parallel=True,
                 )
                 assert batch is not None and batch.sequence_parallel
                 assert batch.query_rows is None
@@ -161,51 +156,15 @@ def _sp_projection_round_trip(rank, world, port, model_path):
                 expected = head_proj(hidden)[0].view(tokens, 8 // world, 4)
                 torch.testing.assert_close(restored, expected, rtol=0, atol=0)
 
-                # Cache writes consume all rows on every rank, including the
-                # uneven last shard. Keep packed slice strides and nontrivial
-                # slots to catch accidental local-only writes or row swaps.
-                cache_inputs = torch.arange(tokens * 704, device="cuda")
+                # Every rank needs all packed MLA and indexer inputs in token
+                # order, including the uneven last shard.
+                cache_inputs = torch.arange(tokens * 704, device=device)
                 cache_inputs = (
-                    cache_inputs.reshape(tokens, 704).remainder(127).bfloat16() / 128
+                    cache_inputs.reshape(tokens, 704).remainder(127).bfloat16()
                 )
                 gathered = sp_all_gather(sp_shard(cache_inputs))[:tokens]
-                slots = torch.arange(tokens, device="cuda", dtype=torch.int64).flip(0)
-                blocks = -(-tokens // 64)
-                scale = torch.ones(1, device="cuda", dtype=torch.float32)
-                for dtype, width in (("auto", 576), ("fp8_ds_mla", 656)):
-                    storage_dtype = torch.bfloat16 if dtype == "auto" else torch.uint8
-                    actual_cache = torch.zeros(
-                        blocks, 64, width, device="cuda", dtype=storage_dtype
-                    )
-                    expected_cache = torch.zeros_like(actual_cache)
-                    for inputs, cache in (
-                        (gathered, actual_cache),
-                        (cache_inputs, expected_cache),
-                    ):
-                        ops.concat_and_cache_mla(
-                            inputs[:, :512],
-                            inputs[:, 512:576],
-                            cache,
-                            slots,
-                            dtype,
-                            scale,
-                        )
-                    torch.testing.assert_close(
-                        actual_cache, expected_cache, rtol=0, atol=0
-                    )
-                actual_index_cache = torch.zeros(
-                    blocks, 64, 132, device="cuda", dtype=torch.uint8
-                )
-                expected_index_cache = torch.zeros_like(actual_index_cache)
-                for inputs, cache in (
-                    (gathered, actual_index_cache),
-                    (cache_inputs, expected_index_cache),
-                ):
-                    ops.indexer_k_quant_and_cache(
-                        inputs[:, 576:].contiguous(), cache, slots, 128, "ue8m0"
-                    )
                 torch.testing.assert_close(
-                    actual_index_cache, expected_index_cache, rtol=0, atol=0
+                    gathered, cache_inputs, rtol=0, atol=0, check_stride=True
                 )
 
             # DP ranks with 5000/6000 tokens split into 3000-row microbatches.
@@ -213,7 +172,7 @@ def _sp_projection_round_trip(rank, world, port, model_path):
             # Also retain SP when extra padding leaves TP boundaries unchanged.
             for tokens, padded_tokens in ((2000, 3000), (3000, 3000), (2001, 2002)):
                 batch = build_attention_pcp_batch(
-                    _single_request(tokens, padded_tokens),
+                    _single_request(tokens, padded_tokens, device),
                     config,
                     sequence_parallel=True,
                 )
@@ -263,10 +222,10 @@ def test_sp_replicated_query_projection_returns_original_head_shards(tmp_path):
 
 @pytest.mark.parametrize("world", [2, 4, 8])
 @pytest.mark.parametrize("lens", [[4096], [65, 300, 7000], [1000, 64, 64, 129]])
-def test_zigzag_split_partitions_tokens(world, lens):
+def test_zigzag_layout_partitions_tokens(world, lens):
     qsl = np.r_[0, np.cumsum(lens)]
-    token_ids, num_tokens_per_rank = zigzag_split(np.array(lens), world)
-    per_rank = np.split(token_ids, np.cumsum(num_tokens_per_rank)[:-1])
+    layout = zigzag_layout(np.array(lens), world)
+    per_rank = np.split(layout.token_ids(qsl), np.cumsum(layout.token_counts)[:-1])
     merged = np.sort(np.concatenate(per_rank))
     np.testing.assert_array_equal(merged, np.arange(qsl[-1]))
     for idx in per_rank:
@@ -428,32 +387,48 @@ _STEP = BatchSpec(seq_lens=[50, 60, 108, 20], query_lens=[1, 1, 8, 4])
 
 
 @pytest.mark.parametrize(
-    "sequence_parallel,rows,query_start_loc,seq_lens,query_rows",
+    "rank,sequence_parallel,rows,query_start_loc,seq_lens,query_rows",
     [
         # Zigzag over 2 ranks: rank 0 owns the first and last quarter of each
         # request, a row per contiguous run.
         (
+            0,
             False,
             [0, 1, 2, 2, 3, 3],
             [0, 1, 2, 4, 6, 7, 8],
             [50, 60, 102, 108, 17, 20],
             [0, 1, 2, 3, 8, 9, 10, 13],
         ),
+        # Rank 1's two middle quarters form one row per request.
+        (
+            1,
+            False,
+            [0, 1, 2, 3],
+            [0, 1, 2, 6, 8],
+            [50, 60, 106, 19],
+            [0, 1, 4, 5, 6, 7, 11, 12],
+        ),
         # Sequence parallel: rank 0 owns the step's first half, decodes
         # included, and the query arrives split.
-        (True, [0, 1, 2], [0, 1, 2, 7], [50, 60, 105], None),
+        (0, True, [0, 1, 2], [0, 1, 2, 7], [50, 60, 105], None),
     ],
 )
 def test_attention_pcp_batch_rank_local_rows(
-    monkeypatch, sequence_parallel, rows, query_start_loc, seq_lens, query_rows
+    monkeypatch, rank, sequence_parallel, rows, query_start_loc, seq_lens, query_rows
 ):
     """The rank-local batch keeps the decode rows, then a row per run of this
     rank's tokens of a request, each attending its request's context up to its
     last token, while the KV writes keep the step's slot mapping."""
-    vllm_config = _pcp_config(monkeypatch, 2, 0, 1, 64)
+    vllm_config = _pcp_config(monkeypatch, 2, rank, 1, 64)
     step = create_common_attn_metadata(_STEP, 16, torch.device("cpu"))
     batch = build_attention_pcp_batch(step, vllm_config, sequence_parallel)
     assert batch is not None and batch.sequence_parallel == sequence_parallel
+    index = build_attention_pcp_batch(
+        step, vllm_config, sequence_parallel, exchange_tokens=False
+    )
+    assert index is not None and index.token_ids is None
+    torch.testing.assert_close(index.query_rows, batch.query_rows)
+    np.testing.assert_array_equal(index.row_requests, batch.row_requests)
     num_decodes = 0 if sequence_parallel else 2
     assert (batch.num_decodes, batch.num_decode_tokens) == (num_decodes,) * 2
     assert batch.num_tokens_per_rank == ([7, 7] if sequence_parallel else [6, 6])
@@ -478,6 +453,7 @@ def test_attention_pcp_batch_rank_local_rows(
         assert batch.query_rows is not None
         assert batch.query_rows.tolist() == query_rows
         # The decode tokens stay in place, then this rank's.
+        assert batch.local_token_ids is not None
         assert (batch.local_token_ids + num_decodes).tolist() == query_rows[2:]
 
 
@@ -587,8 +563,7 @@ def test_indexer_build_survives_next_build(monkeypatch):
     config.attention_config.sparse_mla_attention_pcp_min_tokens = 1024
     config.attention_config.sparse_mla_attention_pcp_min_avg_context = None
     config.compilation_config.static_forward_context = {
-        "indexer": SimpleNamespace(parallel_group=ParallelGroup.INDEXER),
-        "attn": SimpleNamespace(parallel_group=ParallelGroup.ATTENTION),
+        "indexer": SimpleNamespace(use_attention_pcp=True),
     }
     config.parallel_config.prefill_context_parallel_group_sizes = {
         ParallelGroup.ATTENTION: 2

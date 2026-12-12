@@ -830,7 +830,7 @@ def test_prefill_attention_pcp_matches_replicated(monkeypatch, world, gather):
     select what the replicated run selects for them, and the exchange puts
     every row back in token order. Rows compare as sets: the top-k order
     within a row depends on the batch shape."""
-    from vllm.v1.attention.ops.attention_pcp import zigzag_split
+    from vllm.v1.attention.ops.pcp import zigzag_layout
 
     set_random_seed(0)
     # The first request is too short to reach every rank.
@@ -846,7 +846,9 @@ def test_prefill_attention_pcp_matches_replicated(monkeypatch, world, gather):
     query_start_loc = [0, *itertools.accumulate(new_tokens)]
     q, q_scale, weights, _ = _queries(num_rows)
     hidden = torch.empty(num_rows, 1, device=DEVICE)
-    token_ids, counts = zigzag_split(np.array(new_tokens), world)
+    layout = zigzag_layout(np.array(new_tokens), world)
+    token_ids = layout.token_ids(np.asarray(query_start_loc))
+    counts = layout.token_counts
 
     def layers(tokens, pool):
         """The three layers over `tokens` (all rows when None)."""

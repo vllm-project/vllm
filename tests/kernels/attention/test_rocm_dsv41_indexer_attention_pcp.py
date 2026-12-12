@@ -28,7 +28,9 @@ PREFIX = "indexer"
 # (cached context, new rows) per request, in two chunks of 2 + 1 requests.
 REQUESTS = [(0, 1500), (400, 300), (0, 2600)]
 CHUNKS = [(0, 2), (2, 3)]
-ROWS = sum(new for _, new in REQUESTS)
+QUERY_LENS = np.array([new for _, new in REQUESTS])
+STARTS = np.r_[0, np.cumsum(QUERY_LENS)]
+ROWS = int(STARTS[-1])
 
 
 @pytest.fixture(autouse=True)
@@ -82,14 +84,13 @@ def _chunks(cache, tokens: np.ndarray):
     )
 
     ratio, _, _, _, tables, keys = cache
-    starts = np.cumsum([0] + [new for _, new in REQUESTS])
-    req = np.searchsorted(starts, tokens, side="right") - 1
+    req = np.searchsorted(STARTS, tokens, side="right") - 1
     chunks, row = [], 0
     for lo, hi in CHUNKS:
         mine = (req >= lo) & (req < hi)
         cu = torch.tensor([0, *keys[lo:hi]], device="cuda").cumsum(0).int()
         r = req[mine]
-        pos = torch.from_numpy(tokens[mine] - starts[r] + np.array(REQUESTS)[r, 0])
+        pos = torch.from_numpy(tokens[mine] - STARTS[r] + np.array(REQUESTS)[r, 0])
         ks = cu[torch.from_numpy(r - lo).cuda()]
         ke = ks + (pos.cuda() + 1) // ratio
         chunks.append(
@@ -169,7 +170,7 @@ def _run(monkeypatch, cache, batch=None, tokens=None, cand=None, write=False):
 @pytest.mark.parametrize("world", [2, 4])
 def test_attention_pcp_split_matches_replicated(monkeypatch, world):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
-    from vllm.v1.attention.ops.attention_pcp import zigzag_split
+    from vllm.v1.attention.ops.pcp import zigzag_layout
 
     def sets(t):
         return t.sort(dim=-1).values
@@ -182,7 +183,8 @@ def test_attention_pcp_split_matches_replicated(monkeypatch, world):
         _run(monkeypatch, one, cand=ref_cand, write=True),
         _run(monkeypatch, one, cand=ref_cand),
     )
-    token_ids, counts = zigzag_split(np.array([new for _, new in REQUESTS]), world)
+    layout = zigzag_layout(QUERY_LENS, world)
+    token_ids, counts = layout.token_ids(STARTS), layout.token_counts
     for rank in range(world):
         start = counts[:rank].sum()
         tokens = token_ids[start : start + counts[rank]]
