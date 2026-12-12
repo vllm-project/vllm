@@ -955,3 +955,43 @@ def test_sparse_plan_in_tensors_past_the_int32_range(shape, box, indices, expect
     )
     plan.apply(torch.nn.Module(), [patch])
     assert dst.flatten().nonzero().flatten().tolist() == expected
+
+
+@pytest.mark.parametrize(
+    ("case", "refusal"),
+    [
+        ("layout_changed", "changed the layout"),
+        ("moe_oot", "repacks weights"),
+        ("moe_tpu", None),
+        ("quantized", "quant method"),
+    ],
+)
+def test_check_sparse_plannable(case, refusal):
+    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
+        UnquantizedMoeBackend,
+    )
+    from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+        UnquantizedFusedMoEMethod,
+    )
+    from vllm.model_executor.model_loader.reload import check_sparse_plannable
+    from vllm.model_executor.model_loader.reload.direct import (
+        record_checkpoint_layout,
+    )
+
+    model = torch.nn.Module()
+    model.w = torch.nn.Parameter(torch.zeros(2, 3), requires_grad=False)
+    record_checkpoint_layout(model)
+    if case == "layout_changed":
+        model.w.data = model.w.data.t()
+    elif case.startswith("moe_"):
+        method = object.__new__(UnquantizedFusedMoEMethod)
+        torch.nn.Module.__init__(method)
+        method.unquantized_backend = UnquantizedMoeBackend[case[4:].upper()]
+        model.quant_method = method
+    else:
+        model.quant_method = _PwalMethod(lambda layer: None)
+    if refusal is None:
+        check_sparse_plannable(model)
+    else:
+        with pytest.raises(RuntimeError, match=refusal):
+            check_sparse_plannable(model)

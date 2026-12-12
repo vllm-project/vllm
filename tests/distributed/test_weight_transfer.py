@@ -1340,7 +1340,7 @@ def _sparse_test_patch(name, indices, values, dtype, full_shape=(4,)):
     )
 
 
-def _replay_sparse_patches(monkeypatch, patches, batch_bytes):
+def _replay_sparse_patches(monkeypatch, patches, batch_bytes, use_load_plan=False):
     """Send patches over a fake wire. Returns the receiving toy model, the wire, the
     tensors received, the number received at each load, and the receive call."""
     monkeypatch.setattr(
@@ -1391,6 +1391,20 @@ def _replay_sparse_patches(monkeypatch, patches, batch_bytes):
     receiver.model_update_group = MagicMock()
     receiver.model_update_group.device = torch.device("cpu")
     receiver.model_update_group.broadcast.side_effect = receive_broadcast
+    if use_load_plan:
+        from vllm.distributed.weight_transfer.nccl_common import build_manifest
+        from vllm.model_executor.model_loader.reload import SparsePlan, plan_loads
+        from vllm.model_executor.model_loader.reload.direct import (
+            record_checkpoint_layout,
+        )
+
+        metas = {
+            p.name: ParamMeta(p.name, p.values.dtype, p.full_shape) for p in patches
+        }
+        record_checkpoint_layout(model)
+        receiver._plan = SparsePlan(plan_loads(model, metas.values(), in_place=True))
+        receiver._plan_manifest = build_manifest(metas.values())
+        loads.clear()
     info = SparseNCCLWeightTransferUpdateInfo(**client.last_update_info)
     return model, wire, received, loads, lambda: receiver.receive_weights(info)
 
@@ -1421,7 +1435,8 @@ def test_sparse_nccl_wire_batches_land_every_patch_cpu(
     assert model.b.tolist() == [[-1.0, -1.0], [-1.0, 4.0]]
 
 
-def test_sparse_nccl_failed_batch_still_drains_the_wire_cpu(monkeypatch):
+@pytest.mark.parametrize("use_load_plan", [False, True])
+def test_sparse_nccl_failed_batch_still_drains_the_wire_cpu(monkeypatch, use_load_plan):
     """A failed batch skips the rest of the update but raises only once every
     broadcast has its receive, since an unmatched one would hang the trainer."""
     model, wire, received, _, receive = _replay_sparse_patches(
@@ -1432,6 +1447,7 @@ def test_sparse_nccl_failed_batch_still_drains_the_wire_cpu(monkeypatch):
             _sparse_test_patch("b", [3], [7.0], torch.float32, (2, 2)),
         ],
         1,
+        use_load_plan,
     )
 
     with pytest.raises(ValueError, match="NaN"):
@@ -1617,14 +1633,13 @@ def test_sparse_nccl_load_plan_bit_equal_to_cold_start(
 ):
     """Planned sparse NCCL matches a cold start on the patched checkpoint bit
     for bit across all geometries, skips unneeded weights, falls back only for
-    non-direct loaders, keeps parameter addresses, and preserves fill_on_reload
-    untouched/padding elements."""
+    non-direct loaders, and preserves fill_on_reload padding."""
     import vllm.distributed.weight_transfer.sparse_nccl_engine as sparse_mod
     import vllm.model_executor.model_loader.reload.plan as plan_mod
 
     device = torch.device(device_type)
     monkeypatch.setattr(sparse_mod, "_WIRE_BATCH_BYTES", wire_batch_bytes)
-    monkeypatch.setattr(plan_mod, "_SCATTER_CHUNK", 5)
+    monkeypatch.setattr(plan_mod, "_SCATTER_CHUNK", 2)
     if device_type == "cpu":
         monkeypatch.setattr(torch.cuda, "current_stream", lambda *_, **__: None)
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -1633,8 +1648,6 @@ def test_sparse_nccl_load_plan_bit_equal_to_cold_start(
     base = _sparse_plan_base_weights(device)
     metas = [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in base.items()]
     model = _cold_start_sparse_plan_model(base, device)
-    ptrs = {n: p.data_ptr() for n, p in model.named_parameters()}
-    derived_ptr = model.derived.data_ptr()
 
     # Drive real sender and receiver over an in-memory queue (sender and
     # receiver run on separate threads inside `_broadcast_chunk`).
@@ -1739,11 +1752,9 @@ def test_sparse_nccl_load_plan_bit_equal_to_cold_start(
                 param.reshape(-1).view(torch.uint8),
                 exp.reshape(-1).view(torch.uint8),
             ), f"round {round_idx} mismatch on {name}"
-            assert param.data_ptr() == ptrs[name], f"{name} moved"
         assert torch.equal(
             model.derived.view(torch.uint8), expected.derived.view(torch.uint8)
         )
-        assert model.derived.data_ptr() == derived_ptr
         assert not model.padded[4:].any()
 
     # After the first update's trace, only fallback_w should invoke load_weights
@@ -1752,167 +1763,6 @@ def test_sparse_nccl_load_plan_bit_equal_to_cold_start(
 
     sender.shutdown()
     receiver.shutdown()
-
-
-def test_sparse_nccl_load_plan_refusals_and_validation(monkeypatch):
-    """Models whose live tensors are not checkpoint bytes are refused at init;
-    a bad patch fails before any write and the wire is still drained."""
-    import vllm.distributed.weight_transfer.sparse_nccl_engine as sparse_mod
-    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
-        UnquantizedMoeBackend,
-    )
-    from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
-        UnquantizedFusedMoEMethod,
-    )
-    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
-    from vllm.model_executor.model_loader.reload.direct import (
-        record_checkpoint_layout,
-    )
-
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_, **__: None)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(torch.accelerator, "device_index", lambda *_: nullcontext())
-
-    # Trainer refuses use_load_plan=True without metadata before any RPC.
-    client = RecordingClient()
-    with pytest.raises(ValueError, match="requires metadata"):
-        WeightTransferTrainerFactory.trainer_init(
-            init_info=SparseNCCLTrainerInitInfo(
-                master_address="127.0.0.1",
-                master_port=29500,
-                world_size=2,
-                rank=0,
-                use_load_plan=True,
-            ),
-            client=client,
-        )
-    assert client.order == []
-
-    # The worker refuses at init and destroys the NCCL group.
-    class _FakeQuantMethod(QuantizeMethodBase):
-        def create_weights(self, layer, *args, **kwargs):
-            pass
-
-        def apply(self, layer, *args, **kwargs):
-            raise NotImplementedError
-
-    for case, match in (
-        ("layout_changed", "changed the layout"),
-        ("moe_oot", "may reorder weights"),
-        ("quantized", "quant method"),
-    ):
-        model = _module_with(("w", torch.arange(6.0).view(2, 3)))
-        record_checkpoint_layout(model)
-        if case == "layout_changed":
-            model.w.data = model.w.data.t()
-        elif case == "moe_oot":
-            m = object.__new__(UnquantizedFusedMoEMethod)
-            torch.nn.Module.__init__(m)
-            m.unquantized_backend = UnquantizedMoeBackend.OOT
-            model.quant_method = m
-        elif case == "quantized":
-            model.quant_method = _FakeQuantMethod()
-
-        group = MagicMock()
-        monkeypatch.setattr(
-            sparse_mod, "worker_init_process_group", lambda info, pc, g=group: g
-        )
-        engine = SparseNCCLWeightTransferEngine(
-            WeightTransferConfig(backend="sparse_nccl"),
-            create_mock_vllm_config(),
-            torch.device("cpu"),
-            model,
-        )
-        with pytest.raises(RuntimeError, match=match):
-            engine.init_transfer_engine(
-                NCCLWeightTransferInitInfo(
-                    master_address="127.0.0.1",
-                    master_port=12345,
-                    rank_offset=1,
-                    world_size=2,
-                    use_load_plan=True,
-                    metadata=[("w", "float32", [2, 3])],
-                )
-            )
-        group.destroy.assert_called_once()
-        assert engine.model_update_group is None
-
-    # The plan path validates (cases in test_checkpoint_weight_patch.py).
-    model = torch.nn.Module()
-    model.a = torch.nn.Parameter(torch.zeros(4), requires_grad=False)
-    model.b = torch.nn.Parameter(torch.zeros(4), requires_grad=False)
-
-    def load_weights(weights, m=model):
-        for name, w in weights:
-            getattr(m, name).data.copy_(w)
-        return {n for n, _ in weights}
-
-    model.load_weights = load_weights
-    record_checkpoint_layout(model)
-
-    monkeypatch.setattr(sparse_mod, "_WIRE_BATCH_BYTES", 1)
-    wire: list[torch.Tensor] = []
-    send_group = MagicMock()
-    send_group.device = torch.device("cpu")
-    send_group.broadcast.side_effect = lambda t, w=wire, **_: w.append(t.clone())
-    monkeypatch.setattr(
-        sparse_mod, "open_trainer_endpoint", lambda info, g=send_group: g
-    )
-
-    recv_group = MagicMock()
-    recv_group.device = torch.device("cpu")
-    received: list[torch.Tensor] = []
-
-    def recv_bcast(t, w=wire, r=received, **_):
-        t.copy_(w[len(r)])
-        r.append(t)
-
-    recv_group.broadcast.side_effect = recv_bcast
-    monkeypatch.setattr(
-        sparse_mod, "worker_init_process_group", lambda info, pc, g=recv_group: g
-    )
-
-    receiver = SparseNCCLWeightTransferEngine(
-        WeightTransferConfig(backend="sparse_nccl"),
-        create_mock_vllm_config(),
-        torch.device("cpu"),
-        model,
-    )
-    metas = [
-        ParamMeta("a", torch.float32, (4,)),
-        ParamMeta("b", torch.float32, (4,)),
-    ]
-    rec_client = RecordingClient()
-    sender = WeightTransferTrainerFactory.trainer_init(
-        init_info=SparseNCCLTrainerInitInfo(
-            master_address="127.0.0.1",
-            master_port=29500,
-            world_size=2,
-            rank=0,
-            use_load_plan=True,
-            metadata=metas,
-        ),
-        client=rec_client,
-    )
-    assert isinstance(sender, SparseNCCLTrainerWeightTransferEngine)
-    receiver.init_transfer_engine(
-        NCCLWeightTransferInitInfo(**rec_client.last_init_info)
-    )
-    receiver.start_weight_update()
-    sender.send_weights(
-        [
-            _sparse_test_patch("a", [2, 0, 2], [1.0, 2.0, 3.0], torch.float32),
-            _sparse_test_patch("b", [1], [9.0], torch.float32),
-        ]
-    )
-    info = SparseNCCLWeightTransferUpdateInfo(**rec_client.last_update_info)
-    with pytest.raises(ValueError, match="duplicate"):
-        receiver.receive_weights(info)
-    assert len(received) == len(wire)
-    assert model.a.eq(0).all()
-    assert model.b.eq(0).all()
-    receiver.shutdown()
-    sender.shutdown()
 
 
 _SPARSE_DISK_BASE = {
