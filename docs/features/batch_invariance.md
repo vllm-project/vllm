@@ -144,6 +144,7 @@ Batch invariance has been tested and verified on the following models:
 - **Granite MoE SWA**: `ibm-granite/granite-swash-3b-a600m` (MoE + sliding-window attention; FLASH_ATTN and TRITON_ATTN backends; FLEX_ATTENTION and decode-vs-prefill test excluded due to per-layer SWA KV window differences)
 - **Granite SWA**: `ibm-granite/granite-swash-2b` (sliding-window attention; FLASH_ATTN and TRITON_ATTN backends)
 - **LFM2 (MoE)**: `LiquidAI/LFM2-8B-A1B`
+- **OPT** `facebook/opt-1.3b` (FP16, 2,048-token context limit, validated with FLASH_ATTN, TRITON_ATTN, and FLEX_ATTENTION)
 
 Other models may also work, but these have been explicitly validated. If you encounter issues with a specific model, please report them on the [GitHub issue tracker](https://github.com/vllm-project/vllm/issues/new/choose).
 
