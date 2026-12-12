@@ -1066,9 +1066,9 @@ def test_hisparse_rejects_unsupported_platform(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "kv_transfer_config,kv_offloading_size",
+    "kv_transfer_config,kv_offloading_size,match",
     [
-        (None, None),
+        (None, None, "requires a KV transfer config"),
         (
             KVTransferConfig(
                 kv_connector="MultiConnector",
@@ -1080,6 +1080,7 @@ def test_hisparse_rejects_unsupported_platform(monkeypatch):
                 },
             ),
             None,
+            "requires a KV transfer config",
         ),
         (
             KVTransferConfig(
@@ -1088,23 +1089,24 @@ def test_hisparse_rejects_unsupported_platform(monkeypatch):
                 kv_connector_extra_config={"host_pool_gib": 128},
             ),
             1,
+            "Cannot combine `kv_offloading_size`",
         ),
     ],
     ids=[
         "no-connector",
         "multi-connector-without-hisparse",
-        "offloading-size-replaces-hisparse",
+        "offloading-size-conflicts-with-hisparse",
     ],
 )
 def test_hisparse_requires_hisparse_connector(
-    monkeypatch, kv_transfer_config, kv_offloading_size
+    monkeypatch, kv_transfer_config, kv_offloading_size, match
 ):
     monkeypatch.setattr(
         current_platform,
         "get_hisparse_backend_cls",
         lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
     )
-    with pytest.raises(ValueError, match="requires a KV transfer config"):
+    with pytest.raises(ValueError, match=match):
         VllmConfig(
             attention_config=AttentionConfig(hisparse_config=HiSparseConfig()),
             cache_config=CacheConfig(kv_offloading_size=kv_offloading_size),

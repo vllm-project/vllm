@@ -269,6 +269,48 @@ def test_kv_offloading_size_only_uses_native_default():
 
 
 @pytest.mark.parametrize(
+    "kv_connector,kv_role",
+    [
+        ("NixlConnector", "kv_producer"),
+        ("MultiConnector", "kv_both"),
+        ("LMCacheConnectorV1", "kv_both"),
+    ],
+)
+def test_kv_offloading_size_rejects_conflicting_connector(kv_connector, kv_role):
+    """Combining kv_offloading_size with another connector must fail loudly."""
+    with pytest.raises(ValueError, match="MultiConnector"):
+        VllmConfig(
+            cache_config=CacheConfig(kv_offloading_size=4.0),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector=kv_connector, kv_role=kv_role
+            ),
+        )
+
+
+def test_kv_offloading_size_preserves_explicit_offloading_connector():
+    """Explicit OffloadingConnector keeps extra config and sets kv_both when sized."""
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(kv_offloading_size=4.0),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"spec_name": "TieringOffloadingSpec"},
+        ),
+    )
+
+    kv_transfer_config = vllm_config.kv_transfer_config
+    assert kv_transfer_config is not None
+    assert kv_transfer_config.kv_connector == "OffloadingConnector"
+    assert kv_transfer_config.kv_role == "kv_both"
+    assert kv_transfer_config.kv_connector_extra_config["spec_name"] == (
+        "TieringOffloadingSpec"
+    )
+    assert kv_transfer_config.kv_connector_extra_config["cpu_bytes_to_use"] == (
+        4.0 * (1 << 30)
+    )
+
+
+@pytest.mark.parametrize(
     "mode,expected",
     [(None, "NixlPullConnector"), ("push", "NixlPushConnector"), ("Push", None)],
 )

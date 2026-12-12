@@ -1313,27 +1313,43 @@ class VllmConfig:
             return
 
         kv_offloading_backend = self.cache_config.kv_offloading_backend
+        if kv_offloading_backend == "native":
+            config_connector = (
+                "SimpleCPUOffloadConnector"
+                if envs.VLLM_USE_SIMPLE_KV_OFFLOAD
+                else "OffloadingConnector"
+            )
+        elif kv_offloading_backend == "lmcache":
+            config_connector = "LMCacheMPConnector"
+        else:
+            raise ValueError(
+                f"Unsupported kv_offloading_backend: {kv_offloading_backend}"
+            )
 
         # If no KVTransferConfig is provided, create a default one.
         if self.kv_transfer_config is None:
             self.kv_transfer_config = KVTransferConfig()
+        elif (
+            self.kv_transfer_config.kv_connector is not None
+            and self.kv_transfer_config.kv_connector != config_connector
+        ):
+            raise ValueError(
+                f"Cannot combine `kv_offloading_size` (backend "
+                f"'{kv_offloading_backend}', connector '{config_connector}') "
+                f"with `kv_transfer_config` connector "
+                f"'{self.kv_transfer_config.kv_connector}'. "
+                f"Either drop `--kv-offloading-size` and configure offloading "
+                f"in `--kv-transfer-config`, or use `MultiConnector` to "
+                f"combine it with another connector."
+            )
 
+        self.kv_transfer_config.kv_connector = config_connector
         if kv_offloading_backend == "native":
-            if envs.VLLM_USE_SIMPLE_KV_OFFLOAD:
-                config_connector = "SimpleCPUOffloadConnector"
-            else:
-                config_connector = "OffloadingConnector"
-            self.kv_transfer_config.kv_connector = config_connector
             self.kv_transfer_config.kv_connector_extra_config.update(
                 {"cpu_bytes_to_use": kv_offloading_size * (1 << 30)}
             )
-        elif kv_offloading_backend == "lmcache":
-            # Default to LMCache multi-process (MP) mode. The actual KV
-            # storage capacity is managed by the standalone LMCache server
-            # process, so ``kv_offloading_size`` is not propagated here.
-            # ``LMCacheMPConnector`` falls back to ``tcp://localhost:5555``
-            # when host/port are not provided via extra_config.
-            self.kv_transfer_config.kv_connector = "LMCacheMPConnector"
+        # Note: for `lmcache`, storage capacity is managed by the standalone
+        # LMCache server process, so ``kv_offloading_size`` is not propagated.
 
         # This is the same for all backends
         self.kv_transfer_config.kv_role = "kv_both"
