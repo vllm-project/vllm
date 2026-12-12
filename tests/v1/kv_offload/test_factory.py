@@ -83,6 +83,10 @@ class SingleArgExternalOffloadingSpec(OffloadingSpec):
         raise NotImplementedError
 
 
+class ExternalCPUOffloadingSpec(CPUOffloadingSpec):
+    pass
+
+
 def test_pre_registered_specs_can_be_imported():
     for name in OffloadingSpecFactory._registry:
         cls = OffloadingSpecFactory._registry[name]()
@@ -115,6 +119,41 @@ def test_create_cpu_offloading_spec():
     spec = _create_spec()
     assert isinstance(spec, CPUOffloadingSpec)
     assert spec.num_chunks > 0
+
+
+@pytest.mark.parametrize("spec_name", ["CPUOffloadingSpec", "TieringOffloadingSpec"])
+def test_builtin_spec_rejects_unknown_extra_config(spec_name):
+    with pytest.raises(ValueError, match=f"{spec_name}: unknown_option"):
+        _create_spec(spec_name=spec_name, extra_config={"unknown_option": True})
+
+
+@pytest.mark.parametrize("spec_name", ["CPUOffloadingSpec", "TieringOffloadingSpec"])
+def test_builtin_spec_accepts_shared_extra_config(spec_name):
+    spec = _create_spec(
+        spec_name=spec_name,
+        extra_config={
+            "access_mode": "read",
+            "blocks_per_chunk": 1,
+            "canonical_layout": False,
+            "offload_prompt_only": False,
+            "self_describing_kv_events": True,
+            "sync_load_budget_bytes": 1024,
+        },
+    )
+    assert spec.access_mode.can_read and not spec.access_mode.can_write
+    assert not spec.offload_prompt_only
+
+
+def test_custom_cpu_spec_accepts_its_own_extra_config():
+    spec = _create_spec(
+        spec_name="ExternalCPUOffloadingSpec",
+        extra_config={
+            "spec_module_path": "tests.v1.kv_offload.test_factory",
+            "custom_option": True,
+        },
+    )
+    assert isinstance(spec, ExternalCPUOffloadingSpec)
+    assert spec.extra_config["custom_option"] is True
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Any
+from typing import Any, ClassVar
 
 from typing_extensions import override
 
@@ -52,6 +52,26 @@ def _all_workers_barrier() -> None:
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
+    _allowed_extra_config_keys: ClassVar[frozenset[str]] = frozenset(
+        {
+            "access_mode",
+            "async_init",
+            "async_init_pin_pace",
+            "block_size",
+            "blocks_per_chunk",
+            "cache_policy_module_path",
+            "canonical_layout",
+            "cpu_bytes_to_use",
+            "eviction_policy",
+            "max_tracker_size",
+            "offload_prompt_only",
+            "self_describing_kv_events",
+            "spec_module_path",
+            "spec_name",
+            "store_threshold",
+            "sync_load_budget_bytes",
+        }
+    )
 
     @classmethod
     def build_metric_definitions(
@@ -155,6 +175,16 @@ class CPUOffloadingSpec(OffloadingSpec):
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
+        # Custom subclasses only validate keys when they declare their own set.
+        allowed_keys = type(self).__dict__.get("_allowed_extra_config_keys")
+        if allowed_keys is not None:
+            unexpected_keys = self.extra_config.keys() - allowed_keys
+            if unexpected_keys:
+                raise ValueError(
+                    f"Unexpected kv_connector_extra_config keys for "
+                    f"{type(self).__name__}: {', '.join(sorted(unexpected_keys))}"
+                )
+
         self._runtime = get_device_runtime()
 
         # Pre-fault and pin the region in the background; the engine serves

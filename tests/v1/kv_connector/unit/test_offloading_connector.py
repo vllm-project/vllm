@@ -576,6 +576,29 @@ def test_cpu_offloading_metrics(caplog_vllm) -> None:
         del llm
 
 
+def test_cpu_offloading_rejects_unknown_extra_config(monkeypatch, vllm_runner) -> None:
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with (
+        pytest.raises(ValueError, match="CPUOffloadingSpec: unknown_option"),
+        vllm_runner(
+            "facebook/opt-125m",
+            max_model_len=128,
+            gpu_memory_utilization=0.2,
+            enforce_eager=True,
+            enable_prefix_caching=True,
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "cpu_bytes_to_use": 16 << 20,
+                    "unknown_option": True,
+                },
+            ),
+        ),
+    ):
+        pass
+
+
 def test_fs_offloading_rejects_canonical_layout(
     monkeypatch, vllm_runner, tmp_path
 ) -> None:
