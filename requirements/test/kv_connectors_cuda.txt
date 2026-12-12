@@ -1867,20 +1867,20 @@ networkx==3.2.1 \
     # via
     #   -c requirements/test/cuda.txt
     #   torch
-nixl==1.5.2 \
-    --hash=sha256:e4ef5e16f60be11622030e23333387bd73101102fc9f62efa1c99021d51550a6
+nixl==1.7.0rc0.dev89772546 \
+    --hash=sha256:a5906ef6cfa9668857b0d4065b2d4cf364ad85b0940a96bb75b41c681a8caad2
     # via -r requirements/test/kv_connectors_cuda.in
-nixl-cu13==1.5.2 \
-    --hash=sha256:24a21afec3f3f85f011ed0bc4a80776fbab0bebfc18b79eea28fd74373a649b9 \
-    --hash=sha256:2a81b811c90dd2d462e49401f88ff3f4f8efff2e210fd2bcaba94b58302cd7a2 \
-    --hash=sha256:591eda3f14b72769590cd71b6b46fc5e483ef1b5a90a29a8ff464310c9cf6af2 \
-    --hash=sha256:6e40a927682b36692e1fe3954f05d57439a9ddf37c32230cee016cf2778683f4 \
-    --hash=sha256:88f36ac1047f4f10371c590fa2cf6d0bc01ae815a8f08fb4ae1fa4a9e86e628e \
-    --hash=sha256:ac83c16b59aa0027c0604ad636bd5b8a172512db09af73038be8fefdb3eca16c \
-    --hash=sha256:c7b3f604f6ace597e0a806926699de12cbc464c50610af75f696136a6fbad273 \
-    --hash=sha256:e4dc3cf35b429ab0117f1842b1cd943aacf06ff887df9ee20b97da85ef951078 \
-    --hash=sha256:f0d6abd7ebb7a48650617fa65fd02cb44bf82c5e407a731764adb754fc0d16cf \
-    --hash=sha256:f1137c583df7f98997e411f386286c045b7e5c251c08198ce4f55e3f2b464fc5
+nixl-cu13==1.7.0rc0.dev89772546 \
+    --hash=sha256:001cffd006252739e3ea23baf916c773770dfc229b6a87c0632a987a8dc1478a \
+    --hash=sha256:2bfdb9486e498073bae788811c7ff00e7ac07c09bdce597b74c1ffcc86ef22f4 \
+    --hash=sha256:44ecc296c4e9cb8268dc7d0376008400f5825658b1fea6c79963f7cdcf3cee32 \
+    --hash=sha256:568cbe5c0e3ea645dcb5068cea885a947ea489ae1ab2065e9bfabbed056d2c28 \
+    --hash=sha256:77c83ae11abbd377a7e3b50cd2d066b4c9ca92db3ffdd4cbaed6ae84d4b3257e \
+    --hash=sha256:8285b4e3541e3e0788b4c4c3fdf04cade000774126023c20d804ea0e1a0931ed \
+    --hash=sha256:ae83f1fa27ada4b44c0b9bbc2242dd0a445d437e0ea16e5de03b012f3d937cd8 \
+    --hash=sha256:bdf78c58793fa48400c003fa623094fd48f55105ffe8ee8f1eab837ab9aa7801 \
+    --hash=sha256:d41daf15dad90ce94cac6e5c2cfd7d59c7d38a81779d980099c78ef1a6f8dee8 \
+    --hash=sha256:eac50104e3c2446fe4587aa33ba7bfe67d03f155057c4af1d9472f2c4f37ec42
     # via
     #   -r requirements/test/kv_connectors_cuda.in
     #   nixl
