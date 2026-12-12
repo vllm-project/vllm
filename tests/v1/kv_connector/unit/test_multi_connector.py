@@ -12,6 +12,8 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.utils import (
+    create_model_runner_output,
+    create_request,
     create_scheduler,
     create_vllm_config,
     maybe_update_block_size,
@@ -24,6 +26,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorHandshakeMetadata,
+    KVConnectorMetadata,
+    KVConnectorTransferResults,
     SupportsHMA,
     supports_hma,
 )
@@ -36,6 +40,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
+    MultiKVConnectorMetadata,
     MultiKVConnectorPromMetrics,
     MultiKVConnectorStats,
     MultiKVConnectorWorkerMetadata,
@@ -48,6 +53,7 @@ from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, KVConnectorWorkerMetadata
+from vllm.v1.request import RequestStatus
 
 MODEL_NAME = "meta-llama/Llama-3.2-1B-Instruct"
 
@@ -71,6 +77,7 @@ class MockConnector(KVConnectorBase_V1):
     """Mock connector for testing."""
 
     _supports_divergent_local_hybrid_hits = False
+    _supports_stacked_tail = True
 
     def __new__(cls, *args, **kwargs):
         # mock all KVConnectorBase_V1 functions
@@ -79,6 +86,7 @@ class MockConnector(KVConnectorBase_V1):
             cls._supports_divergent_local_hybrid_hits
         )
         mock.supports_transfer_polling = False
+        mock.supports_stacked_tail = cls._supports_stacked_tail
         # Override just build_kv_connector_stats
         mock.build_kv_connector_stats = cls.build_kv_connector_stats
         mock.get_kv_connector_stats.return_value = None
@@ -111,6 +119,10 @@ class MockConnector(KVConnectorBase_V1):
 
     def update_state_after_alloc(self, request, blocks, num_tokens) -> None:
         pass
+
+
+class MockNoStackedTailConnector(MockConnector):
+    _supports_stacked_tail = False
 
 
 class MockHMAConnector(KVConnectorBase_V1, SupportsHMA):
@@ -1642,3 +1654,346 @@ def test_multi_connector_mixed_hma_disables_hybrid_kv_cache(monkeypatch):
             assert mc._all_support_hma is False
         finally:
             llm.llm_engine.engine_core.shutdown()
+
+
+# Stacked loads (``stack_prefix_connector``): one connector loads a prefix, the
+# next with a match loads the rest of the prompt.
+
+
+def _stacking_mc(
+    connectors: tuple[str, ...] = ("MockConnector", "MockConnector"),
+    stack_prefix_connector: int = 0,
+    num_kv_cache_groups: int = 1,
+) -> MultiConnector:
+    vllm_config = create_vllm_config(
+        kv_connector="MultiConnector",
+        block_size=16,
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": name,
+                    "kv_role": "kv_both",
+                    "kv_connector_module_path": __name__,
+                }
+                for name in connectors
+            ],
+            "stack_prefix_connector": stack_prefix_connector,
+        },
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=0,
+        kv_cache_tensors=[],
+        kv_cache_groups=[MagicMock() for _ in range(num_kv_cache_groups)],
+    )
+    mc = MultiConnector(
+        vllm_config=vllm_config,
+        role=KVConnectorRole.SCHEDULER,
+        kv_cache_config=kv_cache_config,
+    )
+    for c in _mocks(mc):
+        c.request_finished.return_value = (False, None)
+    return mc
+
+
+def _mocks(mc: MultiConnector) -> list[MagicMock]:
+    return cast(list[MagicMock], mc._connectors)
+
+
+def _match(connector: Any, matches: dict[int, tuple[int | None, bool]]) -> None:
+    """Make `connector` match `matches[num_computed_tokens]`."""
+    connector.get_num_new_matched_tokens.side_effect = (
+        lambda request, num_computed_tokens: matches.get(
+            num_computed_tokens, (0, False)
+        )
+    )
+
+
+def _pd_request() -> MagicMock:
+    return MagicMock(request_id="r", kv_transfer_params={"do_remote_prefill": True})
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "kwargs, error",
+    [
+        ({"connectors": ("MockConnector",)}, "at least two connectors"),
+        ({"stack_prefix_connector": 2}, "not a connector index"),
+        ({"num_kv_cache_groups": 2}, "one KV cache group"),
+        (
+            {"connectors": ("MockConnector", "MockNoStackedTailConnector")},
+            "cannot load only the tail",
+        ),
+    ],
+)
+def test_stack_prefix_connector_rejects_bad_config(kwargs, error):
+    with pytest.raises(ValueError, match=error):
+        _stacking_mc(**kwargs)
+
+
+@pytest.mark.cpu_test
+def test_stack_prefix_connector_needs_no_tail_support_itself():
+    mc = _stacking_mc(connectors=("MockNoStackedTailConnector", "MockConnector"))
+    assert mc._stack_prefix == 0
+    assert not mc.supports_stacked_tail
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("local_hit", [0, 16])
+def test_stacked_load_splits_the_prompt_between_two_connectors(local_hit):
+    mc = _stacking_mc()
+    prefix, tail = _mocks(mc)
+    _match(prefix, {local_hit: (32, True)})
+    _match(tail, {local_hit: (80, True), local_hit + 32: (48, True)})
+    prefix.get_loaded_kv_cache_group_ids.return_value = (0,)
+    tail.get_loaded_kv_cache_group_ids.return_value = (0,)
+    request = _pd_request()
+
+    assert mc.get_num_new_matched_tokens(request, local_hit) == (80, True)
+    # The prefix connector is asked once; the tail connector after the prefix.
+    prefix.get_num_new_matched_tokens.assert_called_once_with(request, local_hit)
+    tail.get_num_new_matched_tokens.assert_called_once_with(request, local_hit + 32)
+    assert mc.get_loaded_kv_cache_group_ids(request) == (0,)
+
+    blocks = MagicMock()
+    mc.update_state_after_alloc(request, blocks, 80)
+    prefix.update_state_after_alloc.assert_called_once_with(request, blocks, 32)
+    tail.update_state_after_alloc.assert_called_once_with(request, blocks, 48)
+    # Two 16-token blocks for the tail connector to skip.
+    assert request.kv_transfer_params["stack_prefix_blocks"] == 2
+
+    prefix.get_external_cache_hit_sources.return_value = {CacheHitSource.DISK: 32}
+    tail.get_external_cache_hit_sources.return_value = {
+        CacheHitSource.P2P: 40,
+        CacheHitSource.DISK: 8,
+    }
+    assert mc.get_external_cache_hit_sources(request, 80) == {
+        CacheHitSource.DISK: 40,
+        CacheHitSource.P2P: 40,
+    }
+    prefix.get_external_cache_hit_sources.assert_called_once_with(request, 32)
+    tail.get_external_cache_hit_sources.assert_called_once_with(request, 48)
+
+    assert mc.build_connector_meta(MagicMock()).stacked_loads == {"r": (0, 1)}
+    assert mc.build_connector_meta(MagicMock()).stacked_loads is None
+
+    mc.request_finished(request, [])
+    assert not mc._stack_admitted
+    assert not mc._stack_match
+    assert "r" not in mc._requests_to_connector
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "prefix_match, tail_matches, params, expected, chosen",
+    [
+        # A synchronous prefix load is not stacked.
+        ((32, False), {0: (80, True), 32: (48, True)}, {}, (80, True), 1),
+        # Nor one that ends inside a block.
+        ((40, True), {0: (80, True), 40: (40, True)}, {}, (80, True), 1),
+        # Nor one followed by a synchronous tail.
+        ((32, True), {0: (80, False), 32: (48, False)}, {}, (80, False), 1),
+        # Nor a request without kv_transfer_params to carry the prefix length.
+        ((32, True), {0: (80, True), 32: (48, True)}, None, (80, True), 1),
+        # Nothing after the prefix: the prefix connector loads alone.
+        ((32, True), {}, {}, (32, True), 0),
+        ((0, False), {}, {}, (0, False), None),
+    ],
+)
+def test_stacked_lookup_falls_back_to_one_connector(
+    prefix_match, tail_matches, params, expected, chosen
+):
+    mc = _stacking_mc()
+    prefix, tail = _mocks(mc)
+    prefix.get_num_new_matched_tokens.return_value = prefix_match
+    _match(tail, tail_matches)
+    request = _pd_request()
+    request.kv_transfer_params = None if params is None else dict(params)
+
+    assert mc.get_num_new_matched_tokens(request, 0) == expected
+    assert mc._requests_to_connector.get("r") == chosen
+    prefix.get_num_new_matched_tokens.assert_called_once()
+
+    blocks = MagicMock()
+    mc.update_state_after_alloc(request, blocks, expected[0])
+    for i, c in enumerate(_mocks(mc)):
+        c.update_state_after_alloc.assert_called_once_with(
+            request, blocks, expected[0] if i == chosen else 0
+        )
+    assert "stack_prefix_blocks" not in (request.kv_transfer_params or {})
+    assert mc.build_connector_meta(MagicMock()).stacked_loads is None
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "prefix_match, tail_match",
+    [((None, False), (48, True)), ((32, True), (None, False))],
+)
+def test_stacked_lookup_waits_for_pending_lookups(prefix_match, tail_match):
+    mc = _stacking_mc()
+    prefix, tail = _mocks(mc)
+    prefix.get_num_new_matched_tokens.return_value = prefix_match
+    tail.get_num_new_matched_tokens.return_value = tail_match
+    request = _pd_request()
+
+    assert mc.get_num_new_matched_tokens(request, 0) == (None, False)
+    assert not mc._stack_match
+
+
+@pytest.mark.cpu_test
+def test_stacked_hit_cut_back_into_the_prefix_loads_from_the_prefix_connector():
+    mc = _stacking_mc()
+    prefix, tail = _mocks(mc)
+    _match(prefix, {0: (32, True)})
+    _match(tail, {32: (48, True)})
+    request = _pd_request()
+    assert mc.get_num_new_matched_tokens(request, 0) == (80, True)
+
+    # The scheduler may load fewer tokens than matched.
+    blocks = MagicMock()
+    mc.update_state_after_alloc(request, blocks, 32)
+    prefix.update_state_after_alloc.assert_called_once_with(request, blocks, 32)
+    tail.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    assert "stack_prefix_blocks" not in request.kv_transfer_params
+    assert mc._requests_to_connector["r"] == 0
+    assert mc.build_connector_meta(MagicMock()).stacked_loads is None
+
+
+def _transfers(finished=(), failed=()) -> KVConnectorTransferResults:
+    return KVConnectorTransferResults(
+        finished_recving=set(finished), failed_recving=set(failed)
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("failed_part", [None, 0, 1])
+@pytest.mark.parametrize("first", [0, 1])
+def test_stacked_load_finishes_when_both_parts_land(failed_part, first):
+    mc = _stacking_mc()
+    mc.bind_connector_metadata(
+        MultiKVConnectorMetadata(metadata=(None, None), stacked_loads={"r": (0, 1)})
+    )
+    second = 1 - first
+
+    # One part lands, with an unrelated load.
+    _mocks(mc)[first].get_transfer_results.return_value = _transfers(
+        {"r", "other"}, {"r"} if failed_part == first else ()
+    )
+    _mocks(mc)[second].get_transfer_results.return_value = _transfers()
+    results = mc.get_transfer_results(set())
+    assert results.finished_recving == {"other"}
+    assert results.failed_recving == set()
+
+    # The other part lands.
+    _mocks(mc)[first].get_transfer_results.return_value = _transfers()
+    _mocks(mc)[second].get_transfer_results.return_value = _transfers(
+        {"r"}, {"r"} if failed_part == second else ()
+    )
+    results = mc.get_transfer_results(set())
+    assert results.finished_recving == {"r"}
+    assert results.failed_recving == (set() if failed_part is None else {"r"})
+    assert not mc._stack_pending
+    assert not mc._stack_failed
+
+
+@pytest.mark.cpu_test
+def test_stacked_load_parts_landing_in_one_step_finish_once():
+    mc = _stacking_mc()
+    mc.bind_connector_metadata(
+        MultiKVConnectorMetadata(metadata=(None, None), stacked_loads={"r": (0, 1)})
+    )
+    for c in _mocks(mc):
+        c.get_transfer_results.return_value = _transfers({"r"})
+
+    results = mc.get_transfer_results(set())
+    assert results.finished_recving == {"r"}
+    assert results.failed_recving == set()
+    assert not mc._stack_pending
+
+
+class StackTestConnector(KVConnectorBase_V1):
+    """Matches `matches[num_computed_tokens]` tokens, loads them
+    asynchronously, and records each allocation with the prefix blocks it was
+    told to skip."""
+
+    def __init__(self, vllm_config, role, kv_cache_config):
+        super().__init__(vllm_config, role, kv_cache_config)
+        extra = self._kv_transfer_config.kv_connector_extra_config
+        self.matches = {int(k): v for k, v in extra["matches"].items()}
+        self.tail = extra.get("tail", False)
+        self.allocs: list[tuple[str, int, int | None]] = []
+
+    @property
+    def supports_stacked_tail(self) -> bool:
+        return self.tail
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        toks = self.matches.get(num_computed_tokens, 0)
+        return toks, toks > 0
+
+    def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        skip = None
+        if self.tail and request.kv_transfer_params:
+            skip = request.kv_transfer_params.pop("stack_prefix_blocks", 0)
+        self.allocs.append((request.request_id, num_external_tokens, skip))
+
+    def build_connector_meta(self, scheduler_output):
+        return KVConnectorMetadata()
+
+    def start_load_kv(self, forward_context, **kwargs):
+        pass
+
+    def wait_for_layer_load(self, layer_name):
+        pass
+
+    def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
+        pass
+
+    def wait_for_save(self):
+        pass
+
+
+@pytest.mark.cpu_test
+def test_scheduler_runs_a_stacked_load_through_both_connectors():
+    def child(matches: dict[int, int], tail: bool = False) -> dict[str, Any]:
+        return {
+            "kv_connector": "StackTestConnector",
+            "kv_role": "kv_both",
+            "kv_connector_module_path": __name__,
+            "kv_connector_extra_config": {"matches": matches, "tail": tail},
+        }
+
+    vllm_config = create_vllm_config(
+        block_size=16,
+        max_num_batched_tokens=1024,
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            # The prefix connector holds two blocks; the tail connector has
+            # the three after them.
+            "connectors": [child({0: 32}), child({32: 48}, tail=True)],
+            "stack_prefix_connector": 0,
+        },
+    )
+    scheduler = create_scheduler(vllm_config, num_blocks=100)
+    mc = scheduler.connector
+    assert isinstance(mc, MultiConnector)
+    prefix, tail = cast(list[StackTestConnector], mc._connectors)
+    request = create_request(num_tokens=96, block_size=16, do_remote_prefill=True)
+    req_id = request.request_id
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert prefix.allocs == [(req_id, 32, None)]
+    assert tail.allocs == [(req_id, 48, 2)]
+    meta = output.kv_connector_metadata
+    assert isinstance(meta, MultiKVConnectorMetadata)
+    assert meta.stacked_loads == {req_id: (0, 1)}
+
+    # The worker reports the load once both parts have landed.
+    scheduler.update_from_output(
+        output, create_model_runner_output([], finished_recving={req_id})
+    )
+    output = scheduler.schedule()
+    assert request.status == RequestStatus.RUNNING
+    # Only the 16 tokens past both loads are computed.
+    assert output.num_scheduled_tokens == {req_id: 16}

@@ -38,6 +38,21 @@ Now supports 9 types of connectors:
   Each child connector inherits the parent `engine_id` unless its configuration
   explicitly sets `engine_id`.
 
+  By default each request loads from one connector, the first in order with a
+  match. On a decode instance that also runs a KV store, set
+  `stack_prefix_connector` to the store's index to load a request from two
+  connectors: the store loads the prefix it holds, and the first other connector
+  with a match loads the rest of the prompt. With `MoRIIOConnector` in WRITE mode
+  as that connector, the prefill instance skips the prefix blocks and transfers
+  only the tail. Both loads must be asynchronous, the prefix must end on a block
+  boundary, and the model must have one KV cache group; otherwise the request
+  loads from one connector as before. Every connector other than the store must
+  support loading only the tail (`supports_stacked_tail`).
+
+  ```bash
+  --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_connector_extra_config":{"connectors":[{"kv_connector":"MoRIIOConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"proxy_ip":"127.0.0.1","proxy_ping_port":"36367","http_port":"8200"}},{"kv_connector":"UMBPStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"mode":"standalone","endpoint":"/run/umbp/node.grpc.sock"}}],"stack_prefix_connector":1}}'
+  ```
+
 - **OffloadingConnector**: enable offloading of KV data to CPU memory, customizing the CPU block size (in tokens) and total CPU memory bytes to allocate:
 
   ```bash

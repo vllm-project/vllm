@@ -202,6 +202,19 @@ class KVConnectorBase_V1(ABC):
         return False
 
     @property
+    def supports_stacked_tail(self) -> bool:
+        """Whether this connector can load only the tail of a prompt while
+        another connector loads the blocks before it (MultiConnector
+        `stack_prefix_connector`).
+
+        Such a connector skips the `stack_prefix_blocks` blocks named in the
+        request's `kv_transfer_params` (popped in `update_state_after_alloc`)
+        after the local prefix-cache hit, so it never writes the blocks the
+        prefix load fills. Defaults to False.
+        """
+        return False
+
+    @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         """Whether external hits can complete divergent local hybrid hits.
 
