@@ -2681,6 +2681,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
             assert num_accepted_tokens is not None
+            assert mixed_qkv_spec is not None
             num_spec_decodes = attn_metadata.num_spec_decodes
             core_attn_out_spec, _ = gdn_decode_mtp_update_triton(
                 mixed_qkv=mixed_qkv_spec,

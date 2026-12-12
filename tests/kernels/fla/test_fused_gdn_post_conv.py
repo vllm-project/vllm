@@ -709,7 +709,7 @@ def test_fused_gdn_decode_post_conv_mtp_deferred_state_cross_kernel(
             num_accepted_tokens=num_accepted_tokens,
             scale=scale,
             use_qk_l2norm_in_kernel=True,
-            defer_spec_state=defer,
+            defer_spec_state=defer,  # ty: ignore[unknown-argument]
         )
         return rmsnorm_fn(
             raw.squeeze(0),
