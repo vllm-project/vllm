@@ -2699,6 +2699,68 @@ def test_prefill_sparse_attention_correctness(
     assert error.max().item() < 1.7e-2
 
 
+@pytest.mark.parametrize("kv_layout", ["NHD"], indirect=True)
+def test_prefill_sparse_attention_ignores_invalid_topk(kv_layout: KVCacheLayout):
+    """Sentinel and future top-k entries must not be dereferenced as block-table
+    indices nor contribute to the output."""
+    torch.manual_seed(0)
+    q_len, prefix_len = 4, 3 * BLOCK_SIZE
+    num_pages = prefix_len // BLOCK_SIZE + 1
+    q_lens = torch.tensor([q_len], device="cuda", dtype=torch.int32)
+    prefix_lens = torch.tensor([prefix_len], device="cuda", dtype=torch.int32)
+    seq_lens = prefix_lens + q_lens
+    cu_seqlens = torch.tensor([0, q_len], device="cuda", dtype=torch.int32)
+    q = torch.randn(q_len, NUM_Q_HEADS, HEAD_DIM, device="cuda", dtype=DTYPE)
+    kv_cache = _allocate_main_kv_via_contract(num_pages, kv_layout)
+
+    # The request reads row 1 of a contiguous table, so an unguarded load of
+    # block -1 hits the poisoned last element of row 0 and faults.
+    table_storage = torch.zeros(2, num_pages, device="cuda", dtype=torch.int32)
+    table_storage[1] = torch.randperm(num_pages, device="cuda", dtype=torch.int32)
+    table_storage[0, -1] = 1_000_000
+    block_table = table_storage[1:]
+
+    # Invalid entries precede the valid ones inside the causal top-k range.
+    valid = [num_pages - 1, 0]
+    topk_idx = torch.full(
+        (NUM_KV_HEADS, q_len, TOPK), -1, device="cuda", dtype=torch.int32
+    )
+    topk_idx[..., :4] = torch.tensor([-1, num_pages, *valid], device="cuda")
+    valid_topk = torch.tensor(valid, device="cuda", dtype=torch.int32)
+    valid_topk = valid_topk.expand(NUM_KV_HEADS, q_len, -1).contiguous()
+
+    def run(topk: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(q)
+        minimax_m3_sparse_attn(
+            q,
+            kv_cache,
+            topk,
+            block_table,
+            cu_seqlens,
+            seq_lens,
+            prefix_lens,
+            q_len,
+            NUM_KV_HEADS,
+            SM_SCALE,
+            out,
+        )
+        return out
+
+    # An unfixed kernel can fault here and leave the CUDA context unusable.
+    actual = run(topk_idx)
+    expected = run(valid_topk)
+    torch.accelerator.synchronize()
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    reference = _reference_sparse_attn(
+        q, kv_cache, topk_idx, block_table, q_lens, seq_lens, prefix_lens
+    )
+    error = (actual.float() - reference.float()).abs()
+    assert error.mean().item() < 2.5e-4
+    assert error.max().item() < 1.7e-2
+
+
 def _has_flashinfer_msa_packed_kv_platform() -> bool:
     if not _has_flashinfer_msa_platform():
         return False
@@ -3883,6 +3945,11 @@ def test_decode_sparse_attention_correctness(
     error = (actual[:active_tokens].float() - expected.float()).abs()
     assert error.mean().item() < 2.5e-4
     assert error.max().item() < 1.7e-2
+    if num_padded_reqs:
+        # Full-CG padded rows have no keys and must merge to zeros, not NaN.
+        padded = actual[active_tokens:]
+        assert torch.isfinite(padded).all()
+        assert torch.count_nonzero(padded) == 0
 
 
 @pytest.mark.parametrize("kv_layout", ["NHD", "HND"], indirect=True)
