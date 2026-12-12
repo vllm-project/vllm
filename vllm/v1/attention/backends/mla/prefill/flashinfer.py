@@ -27,10 +27,13 @@ if TYPE_CHECKING:
     )
     from vllm.platforms.interface import DeviceCapability
 
-try:
+if TYPE_CHECKING:
     from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
-except ImportError:
-    BatchPrefillWithRaggedKVCacheWrapper = object  # type: ignore[misc,assignment]
+else:
+    try:
+        from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
+    except ImportError:
+        BatchPrefillWithRaggedKVCacheWrapper = object
 
 _DEFAULT_NUM_CHUNKS = 32
 
