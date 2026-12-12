@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 import logging
+from pathlib import Path
 from typing import Any
 
 import regex as re
@@ -33,6 +35,24 @@ def quant_spec(**kwargs: Any) -> QuantSpec:
 def quant_config_args(**kwargs: Any) -> QuantizationConfigArgs:
     """Build `QuantizationConfigArgs` from user-facing shorthand values."""
     return TypeAdapter(QuantizationConfigArgs).validate_python(kwargs)
+
+
+def _write_minimal_llama_config(
+    model_path: Path, quantization_config: dict[str, Any] | None = None
+) -> None:
+    config: dict[str, Any] = {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_attention_heads": 4,
+        "num_hidden_layers": 1,
+        "vocab_size": 32,
+        "max_position_embeddings": 32,
+    }
+    if quantization_config is not None:
+        config["quantization_config"] = quantization_config
+    (model_path / "config.json").write_text(json.dumps(config))
 
 
 def _limit_num_hidden_layers(

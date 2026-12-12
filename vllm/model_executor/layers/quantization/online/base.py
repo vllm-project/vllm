@@ -244,6 +244,15 @@ class OnlineQuantizationConfig(QuantizationConfig):
         self.matched_target_patterns: set[str] = set()
         self.online_quantization_time = 0.0
 
+    def is_ignored_layer(self, prefix: str) -> bool:
+        """Whether `quantization_config.ignore` leaves `prefix` unquantized."""
+        return should_ignore_layer(
+            prefix,
+            ignore=self.ignored_layers,
+            fused_mapping=self.packed_modules_mapping,
+            use_fnmatch=True,
+        )
+
     @property
     def unmatched_target_patterns(self) -> list[str]:
         """`quantization_config.targets` patterns that selected no layer, in
@@ -395,12 +404,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
             else:
                 return None
 
-            if should_ignore_layer(
-                prefix,
-                ignore=self.ignored_layers,
-                fused_mapping=self.packed_modules_mapping,
-                use_fnmatch=True,
-            ):
+            if self.is_ignored_layer(prefix):
                 return None
             quant_key_str = str(quant_spec)
             target_pattern = None
@@ -422,14 +426,21 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 "`int8_per_channel_static` or `int8_per_group_32`."
             )
         explicit = "activation" in quant_spec.fields_set
+        activation = (
+            quant_spec.activation
+            if explicit
+            else getattr(quant_method_cls, "activation_quant_key", None)
+        )
+        if not issubclass(quant_method_cls, OnlineMoEMethodBase):
+            # Linear methods opt in to activation overrides; an MoE method
+            # leaves the request to its oracle, which applies and validates
+            # `quantization_config.moe.activation` itself.
+            activation = quant_method_cls.resolve_activation_quant_key(
+                activation, explicit=explicit
+            )
         quant_spec = QuantSpec(
             weight=quant_spec.weight,
-            activation=quant_method_cls.resolve_activation_quant_key(
-                quant_spec.activation
-                if explicit
-                else getattr(quant_method_cls, "activation_quant_key", None),
-                explicit=explicit,
-            ),
+            activation=activation,
             # Carried so `get_quant_method` can wrap the method in
             # `InputHadamardLinearMethod`.
             hadamard_size=quant_spec.hadamard_size,
@@ -455,12 +466,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
 
         """
         assert self.args.targets is not None
-        ignored = should_ignore_layer(
-            prefix,
-            ignore=self.ignored_layers,
-            fused_mapping=self.packed_modules_mapping,
-            use_fnmatch=True,
-        )
+        ignored = self.is_ignored_layer(prefix)
         matches = _find_matching_targets(
             prefix, self.args.targets, fused_mapping=self.packed_modules_mapping
         )
@@ -561,18 +567,23 @@ class OnlineQuantizationConfig(QuantizationConfig):
                     )
                 return method
             kwargs: dict[str, Any] = {}
-            if quant_method_cls.accepts_activation_override:
-                kwargs["activation_quant_key"] = quant_spec.activation
             if isinstance(layer, RoutedExperts):
                 assert issubclass(quant_method_cls, OnlineMoEMethodBase)
-                if quant_method_cls is Mxfp4OnlineMoEMethod:
-                    # The normalized spec also marks an inferred default explicit.
-                    override = self.get_activation_override(type(layer), prefix)
-                    with layer_target_spec_scope(override):
-                        return quant_method_cls(moe=layer.moe_config, **kwargs)
-                return quant_method_cls(moe=layer.moe_config, **kwargs)
+                # `quant_spec.activation` is the key resolved for this layer
+                # (its method default, or `quantization_config.moe.activation`),
+                # which the MoE oracle uses to select a backend.
+                kwargs["activation_quant_key"] = quant_spec.activation
+                # The oracle tells a user request, which it must honour, from a
+                # default it may fall back from, by reading the override. Expose
+                # this layer's `targets` spec to it: the normalized `quant_spec`
+                # marks an inferred default explicit too.
+                override = self.get_activation_override(type(layer), prefix)
+                with layer_target_spec_scope(override):
+                    return quant_method_cls(moe=layer.moe_config, **kwargs)
 
             assert issubclass(quant_method_cls, OnlineLinearBase)
+            if quant_method_cls.accepts_activation_override:
+                kwargs["activation_quant_key"] = quant_spec.activation
             if quant_spec.hadamard_size is not None:
                 return InputHadamardLinearMethod(
                     quant_method_cls(**kwargs),
@@ -584,5 +595,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
         if isinstance(layer, LinearBase):
             return UnquantizedLinearMethod()
         if isinstance(layer, RoutedExperts):
-            return UnquantizedFusedMoEMethod(layer.moe_config)
+            # Only a request aimed at this layer applies (`moe` unless ignored, or
+            # its `targets` entry), which the unquantized oracle then rejects.
+            request = None
+            if not self.is_ignored_layer(prefix):
+                request = self.get_activation_override(type(layer), prefix)
+            with layer_target_spec_scope(request or QuantSpec()):
+                return UnquantizedFusedMoEMethod(layer.moe_config)
         return None

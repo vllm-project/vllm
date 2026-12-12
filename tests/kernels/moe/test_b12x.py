@@ -411,7 +411,6 @@ def test_explicit_b12x_mxfp4_selection(
     expected_backend: Mxfp4MoeBackend,
 ) -> None:
     monkeypatch.setattr(B12xExperts, "_supports_current_device", lambda: True)
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
     monkeypatch.setattr(
         mxfp4_oracle.envs,
         "VLLM_B12X_MOE_FP4_FORCE_A16",
@@ -433,7 +432,6 @@ def test_explicit_b12x_mxfp4_force_a16_uses_a16_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(B12xExperts, "_supports_current_device", lambda: True)
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
     monkeypatch.setattr(
         mxfp4_oracle.envs,
         "VLLM_B12X_MOE_FP4_FORCE_A16",
@@ -457,7 +455,6 @@ def test_explicit_b12x_mxfp4_force_a16_is_rejected_under_strict(
     """Forcing A16 drops a requested activation quantization, which
     VLLM_STRICT_QUANT_SCHEME forbids like any other BF16 fallback."""
     monkeypatch.setattr(B12xExperts, "_supports_current_device", lambda: True)
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
     monkeypatch.setattr(mxfp4_oracle.envs, "VLLM_B12X_MOE_FP4_FORCE_A16", True)
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
     config = make_dummy_moe_config(hidden_dim=128, intermediate_size=64)
@@ -552,8 +549,15 @@ def test_compressed_tensors_mxfp4_preserves_checkpoint_packing(backend) -> None:
         ("default", False, False, list(mxfp4_oracle.B12X_BACKENDS)),
         ("default", False, True, [Mxfp4MoeBackend.B12X_MXFP4_BF16]),
         (None, False, False, [Mxfp4MoeBackend.B12X_MXFP4_BF16]),
-        ("mxfp8", True, False, [Mxfp4MoeBackend.B12X_MXFP4_MXFP8]),
-        ("mxfp4", True, False, []),
+        # Under strict mode the 16-bit variant stays in the candidate list and
+        # `try_backend` rejects it, the single place validating the request.
+        (
+            "mxfp8",
+            True,
+            False,
+            [Mxfp4MoeBackend.B12X_MXFP4_MXFP8, Mxfp4MoeBackend.B12X_MXFP4_BF16],
+        ),
+        ("mxfp4", True, False, [Mxfp4MoeBackend.B12X_MXFP4_BF16]),
     ],
 )
 def test_b12x_packed_mxfp4_precision_policy(
@@ -566,6 +570,9 @@ def test_b12x_packed_mxfp4_precision_policy(
 ):
     """b12x keeps its default precision while honoring explicit overrides."""
     from vllm.config.quantization import QuantSpec, layer_target_spec_scope
+    from vllm.model_executor.layers.fused_moe.oracle.base import (
+        resolve_moe_activation_key,
+    )
 
     monkeypatch.setitem(vars(mxfp4_oracle.envs), "VLLM_STRICT_QUANT_SCHEME", strict)
     monkeypatch.setitem(
@@ -573,15 +580,17 @@ def test_b12x_packed_mxfp4_precision_policy(
     )
     spec = None if activation == "default" else QuantSpec(activation=activation)
     with layer_target_spec_scope(spec):
-        key = mxfp4_oracle._resolve_activation_key(mxfp4_oracle.kMxfp4Dynamic)
-        assert mxfp4_oracle._get_requested_backends("b12x", key) == expected
+        key = resolve_moe_activation_key(mxfp4_oracle.kMxfp4Dynamic)
+        oracle = mxfp4_oracle.Mxfp4MoEKernelOracle(
+            make_dummy_moe_config(), mxfp4_oracle.kMxfp4Static, key
+        )
+        assert mxfp4_oracle._get_requested_backends(oracle, "b12x", key) == expected
 
 
 def test_b12x_mxfp4_falls_back_to_a16(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(B12xExperts, "_supports_current_device", lambda: True)
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
     monkeypatch.setattr(
         mxfp4_oracle.envs,
         "VLLM_B12X_MOE_FP4_FORCE_A16",

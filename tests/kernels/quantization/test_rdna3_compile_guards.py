@@ -610,9 +610,10 @@ class TestWNA16OracleWiring:
     def test_int4_int8_backend_leads_only_for_int8_activations(self):
         """The int8-activation backend comes first in the priority list, but
         auto selection only offers it for a kInt8Dynamic32Sym request."""
+        from tests.kernels.moe.utils import make_dummy_moe_config
         from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
             WNA16MoEBackend,
-            _filter_by_activation,
+            WNA16MoEKernelOracle,
             _get_priority_backends,
         )
         from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -620,12 +621,13 @@ class TestWNA16OracleWiring:
             kInt8Dynamic32Sym,
         )
 
+        oracle = WNA16MoEKernelOracle(make_dummy_moe_config())
         backends = _get_priority_backends()
         assert backends[0] == WNA16MoEBackend.RDNA3_INT4_INT8
-        assert _filter_by_activation(backends, kInt8Dynamic32Sym)[0] == (
+        assert oracle.filter_by_activation(backends, kInt8Dynamic32Sym)[0] == (
             WNA16MoEBackend.RDNA3_INT4_INT8
         )
         for key in (None, kFp8DynamicTokenSym):
-            assert WNA16MoEBackend.RDNA3_INT4_INT8 not in _filter_by_activation(
+            assert WNA16MoEBackend.RDNA3_INT4_INT8 not in oracle.filter_by_activation(
                 backends, key
             )

@@ -125,6 +125,11 @@ def test_nvfp4_clamp_allows_shared_activation_backends(
 ):
     class SupportedExperts:
         @staticmethod
+        def executed_activation_key(weight_key, activation_key):
+            # Supports exactly the activation it is probed with.
+            return activation_key
+
+        @staticmethod
         def is_supported_config(*args, **kwargs):
             return True, None
 
@@ -495,7 +500,6 @@ def test_cutlass_mxfp4_oracle_matches_direct_kernel(monkeypatch, workspace_init)
     scales into the layout the kernel expects."""
     if not CutlassExpertsMxfp4._supports_current_device():
         pytest.skip("CUTLASS mxfp4 MoE is not supported on this GPU")
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
 
     set_random_seed(7)
     e, m, n, k, topk = 8, 33, 256, 512, 2

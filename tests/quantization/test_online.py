@@ -4,8 +4,6 @@
 
 import importlib
 import inspect
-import json
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
@@ -17,6 +15,7 @@ from torch.distributed import ProcessGroup
 import vllm.model_executor.layers.quantization.online.nvfp4 as online_nvfp4
 from tests.quantization.utils import (
     _test_online_quant_peak_mem_impl,
+    _write_minimal_llama_config,
     is_quant_method_supported,
     load_model_without_vllm_runner,
     quant_config_args,
@@ -322,10 +321,12 @@ def test_activation_override_config_distinguishes_omitted_and_bf16(targets, spec
         ("linear", _TestLinear, kMxfp8Static, (), "activation override"),
         ("linear", _TestLinear, kMxfp4Static, None, None),
         ("linear", _TestLinear, kNvfp4Static, (), "activation override"),
-        ("moe", _TestRoutedExperts, kFp8StaticTensorSym, (), "activation override"),
-        ("moe", _TestRoutedExperts, kFp8Static128BlockSym, (), "activation override"),
-        ("moe", _TestRoutedExperts, kFp8StaticChannelSym, (), "activation override"),
-        ("moe", _TestRoutedExperts, kMxfp8Static, (kMxfp8Dynamic,), "supports only"),
+        # MoE methods leave the request to their oracle, which rejects one no
+        # backend can compute at layer construction.
+        ("moe", _TestRoutedExperts, kFp8StaticTensorSym, None, None),
+        ("moe", _TestRoutedExperts, kFp8Static128BlockSym, None, None),
+        ("moe", _TestRoutedExperts, kFp8StaticChannelSym, None, None),
+        ("moe", _TestRoutedExperts, kMxfp8Static, None, None),
         ("moe", _TestRoutedExperts, kMxfp4Static, None, None),
     ],
 )
@@ -336,7 +337,8 @@ def test_online_activation_override(
     layer_kind, layer_cls, weight_key, accepted, error, activation_quant_key
 ) -> None:
     """MXFP4 online methods honor any activation override, `null` included;
-    the MXFP8 MoE method honors only MXFP8 activations; others reject one."""
+    linear methods opt in individually. MoE methods hand the request to their
+    oracle, which rejects a key no backend computes."""
     args = QuantizationConfigArgs(
         **{layer_kind: QuantSpec(weight=weight_key, activation=activation_quant_key)}
     )
@@ -375,8 +377,9 @@ def test_online_mxfp4_activation_key_is_honoured_or_rejected(
     kwargs = {"moe": _TestRoutedExperts().moe_config} if layer_kind == "moe" else {}
 
     if activation_quant_key is not None and activation_quant_key.scale.static:
-        # Online quantization has no calibrated activation scales.
-        with pytest.raises(NotImplementedError, match="static activation scales"):
+        # Online quantization calibrates no activation scales (linear methods
+        # opt in separately); an MoE method rejects a static key as well.
+        with pytest.raises((NotImplementedError, ValueError)):
             method_cls(activation_quant_key=activation_quant_key, **kwargs)
         return
     try:
@@ -395,7 +398,10 @@ def test_online_mxfp4_activation_key_is_honoured_or_rejected(
             if method.mxfp4_backend == Mxfp4MoeBackend.EMULATION
             else _backend_activation_key(method.mxfp4_backend)
         )
-        assert computed_key == activation_quant_key
+        # A programmatic key no backend computes falls back to BF16 with a
+        # warning; a `quantization_config.moe.activation` request is rejected
+        # instead (see the MXFP4 oracle tests).
+        assert computed_key in (activation_quant_key, kMxfp4Dynamic, None)
 
 
 def test_online_nvfp4_weight_only_shorthand_is_linear_only() -> None:
@@ -992,24 +998,6 @@ def _moe_only_compressed_tensors_config() -> CompressedTensorsConfig:
         ignore=[],
         quant_format="pack-quantized",
     )
-
-
-def _write_minimal_llama_config(
-    model_path: Path, quantization_config: dict[str, Any] | None = None
-) -> None:
-    config: dict[str, Any] = {
-        "architectures": ["LlamaForCausalLM"],
-        "model_type": "llama",
-        "hidden_size": 32,
-        "intermediate_size": 64,
-        "num_attention_heads": 4,
-        "num_hidden_layers": 1,
-        "vocab_size": 32,
-        "max_position_embeddings": 32,
-    }
-    if quantization_config is not None:
-        config["quantization_config"] = quantization_config
-    (model_path / "config.json").write_text(json.dumps(config))
 
 
 @pytest.mark.parametrize(
@@ -2012,8 +2000,8 @@ def test_activation_only_override_applies_to_checkpoint_method(
     )
 
     default_vllm_config.model_config = model_config
-    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
-        _resolve_activation_key,
+    from vllm.model_executor.layers.fused_moe.oracle.base import (
+        resolve_moe_activation_key,
     )
     from vllm.model_executor.layers.quantization import resolve_quant_method
 
@@ -2023,7 +2011,7 @@ def test_activation_only_override_applies_to_checkpoint_method(
     monkeypatch.setattr(
         result,
         "get_quant_method",
-        lambda *_: keys.append(_resolve_activation_key(None)),
+        lambda *_: keys.append(resolve_moe_activation_key(None)),
     )
     for prefix in ("model.layers.0.mlp.experts", "model.layers.1.mlp.experts"):
         resolve_quant_method(result, _TestRoutedExperts(), prefix)
@@ -3238,6 +3226,79 @@ def test_online_ptpc_activation_override(default_vllm_config) -> None:
     )
     with pytest.raises(NotImplementedError, match="activation override"):
         OnlineQuantizationConfig(args).resolve_quant_method_cls(_TestLinear, "linear")
+
+
+@pytest.mark.parametrize("targets", [False, True], ids=["moe", "targets"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
+@pytest.mark.parametrize(
+    ("weight_key", "activation_key", "method_cls"),
+    [
+        (kFp8StaticTensorSym, kFp8DynamicTensorSym, Fp8PerTensorOnlineMoEMethod),
+        (kFp8Static128BlockSym, kFp8Dynamic128Sym, Fp8PerBlockOnlineMoEMethod),
+        (kMxfp8Static, kMxfp8Dynamic, Mxfp8OnlineMoEMethod),
+    ],
+)
+def test_online_moe_activation_request_is_never_traded(
+    default_vllm_config,
+    monkeypatch,
+    targets,
+    explicit,
+    weight_key,
+    activation_key,
+    method_cls,
+) -> None:
+    """An online MoE layer's explicit activation is a user request whether it
+    comes from `quantization_config.moe` or from a `targets` entry: no backend may
+    run it with BF16 activations. A method's default key may still fall back."""
+    from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
+        MarlinExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle import fp8 as fp8_oracle
+    from vllm.model_executor.layers.fused_moe.oracle import mxfp8 as mxfp8_oracle
+
+    # Only weight-only Marlin, which runs BF16 activations, is available. The
+    # FP8 oracle drops the vLLM CUTLASS backends itself.
+    monkeypatch.setattr(
+        fp8_oracle,
+        "_get_priority_backends",
+        lambda *_: [
+            Fp8MoeBackend.VLLM_CUTLASS,
+            Fp8MoeBackend.BATCHED_VLLM_CUTLASS,
+            Fp8MoeBackend.MARLIN,
+        ],
+    )
+    monkeypatch.setattr(mxfp8_oracle, "_SUPPORTED_BACKENDS", (Fp8MoeBackend.MARLIN,))
+    for module in (fp8_oracle, mxfp8_oracle):
+        monkeypatch.setattr(
+            module, "backend_to_kernel_cls", lambda backend: [MarlinExperts]
+        )
+    monkeypatch.setattr(
+        MarlinExperts, "is_supported_config", staticmethod(lambda *_: (True, None))
+    )
+
+    prefix = "model.layers.0.mlp.experts"
+    spec = (
+        QuantSpec(weight=weight_key, activation=activation_key)
+        if explicit
+        else QuantSpec(weight=weight_key)
+    )
+    args = (
+        QuantizationConfigArgs(targets={prefix: spec})
+        if targets
+        else QuantizationConfigArgs(moe=spec)
+    )
+    config = OnlineQuantizationConfig(args)
+
+    if explicit:
+        with pytest.raises(
+            (NotImplementedError, ValueError),
+            match="cannot honour the requested|No MXFP8 MoE backends available",
+        ):
+            config.get_quant_method(_TestRoutedExperts(), prefix)
+        return
+    method = config.get_quant_method(_TestRoutedExperts(), prefix)
+    assert isinstance(method, method_cls)
+    assert method.fp8_backend is Fp8MoeBackend.MARLIN
 
 
 def test_online_quantization_targets_reject_unsupported_layer() -> None:

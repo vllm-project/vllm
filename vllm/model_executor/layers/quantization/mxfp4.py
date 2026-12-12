@@ -23,14 +23,16 @@ from vllm.model_executor.layers.fused_moe.config import (
     mxfp4_w4a16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    moe_activation_override,
+    resolve_moe_activation_key,
+)
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     FLASHINFER_MOE_EP_MXFP4_BACKENDS,
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
     _log_bf16_fallback,
-    _resolve_activation_key,
     _resolve_humming_activation_key,
-    _user_moe_activation_override_is_set,
     backend_to_kernel_cls,
     convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
     convert_weight_to_mxfp4_moe_kernel_format,
@@ -171,7 +173,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
     def __init__(self, moe: FusedMoEConfig):
         super().__init__(moe)
         self.weight_dtype = "gpt_oss_mxfp4"
-        self.activation_key = _resolve_activation_key(None)
+        self.activation_key = resolve_moe_activation_key(None)
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(moe)
 
         self.max_capture_size = moe.max_capture_size
@@ -531,22 +533,22 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe)
         self.weight_dtype = "mxfp4"
-        self.activation_key = _resolve_activation_key(activation_key)
+        self.activation_key = resolve_moe_activation_key(activation_key)
         self.is_k3_situ_aiter = False
         self.mxfp4_backend, self.experts_cls = self._select_backend()
         if self.mxfp4_backend == Mxfp4MoeBackend.HUMMING:
             # Experts trained against quantized activations run on them when
             # the checkpoint declares none.
             self.activation_key = _resolve_humming_activation_key(
-                _resolve_activation_key(activation_key or moe.qat_activation_key),
-                activation_override_is_set=_user_moe_activation_override_is_set(),
+                resolve_moe_activation_key(activation_key or moe.qat_activation_key),
+                activation_override_is_set=moe_activation_override()[1],
             )
         elif (
             self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
             and self.activation_key is not None
             and self.activation_key != kMxfp4Dynamic
         ):
-            if envs.VLLM_STRICT_QUANT_SCHEME or _user_moe_activation_override_is_set():
+            if envs.VLLM_STRICT_QUANT_SCHEME or moe_activation_override()[1]:
                 raise ValueError(
                     "moe_backend='emulation' does not support "
                     f"activation={self.activation_key}. Use a backend that "

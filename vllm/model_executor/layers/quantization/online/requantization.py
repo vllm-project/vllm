@@ -41,8 +41,8 @@ def is_requantization_source() -> bool:
 class OnlineRequantizationMixin:
     """Shared lifecycle for converting serialized weights before quantization."""
 
-    # Only the MXFP4, FP8 per-channel (PTPC) linear and MXFP8 MoE online methods
-    # honor an activation override for now.
+    # Linear methods opt in individually. MoE methods never consult this: their
+    # oracles apply and validate `quantization_config.moe.activation`.
     accepts_activation_override: bool = False
 
     @classmethod
@@ -50,20 +50,18 @@ class OnlineRequantizationMixin:
         cls, activation_quant_key: QuantKey | None, explicit: bool
     ) -> QuantKey | None:
         """Final activation key for a requested (or default) key."""
-        # TODO: this should be removed and handled by oracles once oracles are
-        # refactored.
+        # TODO: linear methods should leave this to the linear oracle too.
         if explicit and not cls.accepts_activation_override:
             raise NotImplementedError(
                 f"activation override is not supported for online {cls.__name__}"
             )
         if activation_quant_key is not None and activation_quant_key.scale.static:
-            # Online quantization has no calibrated static activation scales.
+            # No calibrated activation scales are produced online.
             raise NotImplementedError(
                 f"online {cls.__name__} cannot honour "
                 f"activation={activation_quant_key}: static activation scales are "
                 "not supported. Use a dynamic activation key, or 'activation: null'."
             )
-
         return activation_quant_key
 
     def __init__(self, *args, **kwargs) -> None:

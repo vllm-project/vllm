@@ -3,13 +3,17 @@
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
-from vllm.model_executor.layers.fused_moe.oracle.base import MoEKernelOracle
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    MoEKernelOracle,
+    resolve_moe_activation_key,
+)
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     Fp8MoeBackend,
     backend_to_kernel_cls,
 )
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
     kMxfp8Dynamic,
     kMxfp8Static,
 )
@@ -106,20 +110,25 @@ class Mxfp8MoEKernelOracle(MoEKernelOracle[Fp8MoeBackend]):
 
 
 def _select_kernel_cls(
+    oracle: Mxfp8MoEKernelOracle,
     backend: Fp8MoeBackend,
-    config: FusedMoEConfig,
 ) -> type[mk.FusedMoEExperts]:
     """Select the first supported expert class for the MXFP8 config."""
-    _, experts_cls = Mxfp8MoEKernelOracle(
-        config, kMxfp8Static, kMxfp8Dynamic
-    ).return_or_raise(backend)
+    _, experts_cls = oracle.return_or_raise(backend)
     return experts_cls
 
 
 def select_mxfp8_moe_backend(
     config: FusedMoEConfig,
+    activation_key: QuantKey | None = kMxfp8Dynamic,
 ) -> tuple[Fp8MoeBackend, type[mk.FusedMoEExperts]]:
     """Select the MXFP8 MoE backend and the best expert class.
+
+    Args:
+        config: the shared `FusedMoEConfig` for this layer.
+        activation_key: the activation quantization the layer asks for, i.e. the
+            checkpoint's or the method's default. The oracle applies
+            `quantization_config.moe.activation` on top of it.
 
     Returns:
         A tuple of (fp8_backend, experts_cls); `NONE` and a placeholder experts
@@ -131,6 +140,9 @@ def select_mxfp8_moe_backend(
     if source is not None:
         return source
 
+    activation_key = resolve_moe_activation_key(activation_key)
+    oracle = Mxfp8MoEKernelOracle(config, kMxfp8Static, activation_key)
+
     runner_backend = config.moe_backend
     if runner_backend != "auto":
         backend = _BACKEND_NAME_MAP.get(runner_backend)
@@ -140,15 +152,21 @@ def select_mxfp8_moe_backend(
                 f"MXFP8 MoE. Expected one of "
                 f"{list(_BACKEND_NAME_MAP.keys())}."
             )
-        return backend, _select_kernel_cls(backend, config)
+        return backend, _select_kernel_cls(oracle, backend)
 
     # Auto-select: pick the first supported backend.
-    backends = prioritize_humming(list(_SUPPORTED_BACKENDS))
+    backends = oracle.filter_by_activation(
+        prioritize_humming(list(_SUPPORTED_BACKENDS)), activation_key
+    )
     for backend in backends:
         try:
-            experts_cls = _select_kernel_cls(backend, config)
+            experts_cls = _select_kernel_cls(oracle, backend)
         except ValueError:
             continue
         return backend, experts_cls
 
-    raise ValueError("No MXFP8 MoE backends available.")
+    raise ValueError(
+        "No MXFP8 MoE backends available for "
+        f"activation_key={activation_key}. Candidate backends were: "
+        f"{[b.value for b in backends]}."
+    )
