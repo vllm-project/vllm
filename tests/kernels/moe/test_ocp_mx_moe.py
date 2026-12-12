@@ -2900,6 +2900,64 @@ def test_mxfp4_emulation_rounds_up_to_block_size(
     assert rounded_intermediate % OCP_MX_BLOCK_SIZE == 0
 
 
+@pytest.mark.skipif(
+    not (ROCM_GFX942 and ROCM_TRITON_KERNELS_AVAILABLE),
+    reason="Requires gfx942 and triton_kernels",
+)
+@torch.inference_mode()
+def test_triton_unfused_mxfp4_silu_mx_block_intermediate_on_gfx942(
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+):
+    """Keep MX-block-aligned TRITON_UNFUSED SiLU intermediates unpadded on
+    gfx942 and match the dequantized reference across decode and batch tiles."""
+    from triton_kernels.matmul_details import opt_flags
+
+    from tests.kernels.utils import torch_experts
+    from tests.quantization.reference_mxfp4 import dq_mxfp4_torch
+    from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+
+    torch.manual_seed(0)
+    default_vllm_config.kernel_config.moe_backend = "triton_unfused"
+    with torch.device("cuda"):
+        layer = FusedMoEFactory(
+            num_experts=2,
+            top_k=1,
+            hidden_size=256,
+            intermediate_size=160,
+            params_dtype=torch.bfloat16,
+            quant_config=Mxfp4Config(),
+            prefix="experts",
+        ).routed_experts
+    assert layer.quant_method.mxfp4_backend is Mxfp4MoeBackend.TRITON_UNFUSED
+    assert layer.w13_weight.shape == (2, 320, 128)
+    assert layer.w2_weight.shape == (2, 256, 80)
+
+    for param in (layer.w13_weight, layer.w2_weight):
+        param.data.random_(0, 256)
+    for scale in (layer.w13_weight_scale, layer.w2_weight_scale):
+        scale.data.random_(121, 125)
+    w13 = dq_mxfp4_torch(layer.w13_weight, layer.w13_weight_scale, torch.bfloat16)
+    w2 = dq_mxfp4_torch(layer.w2_weight, layer.w2_weight_scale, torch.bfloat16)
+
+    layer.quant_method.process_weights_after_loading(layer)
+    try:
+        for num_tokens in (4, 600):  # decode and batch gfx942 tile regimes
+            x = torch.randn(num_tokens, 256, dtype=torch.bfloat16, device="cuda") / 10
+            ids = (
+                torch.arange(num_tokens, dtype=torch.int32, device="cuda") % 2
+            ).unsqueeze(1)
+            weights = torch.ones(num_tokens, 1, dtype=torch.float32, device="cuda")
+            actual = layer.forward_modular(x, weights, ids)
+            torch.testing.assert_close(
+                actual, torch_experts(x, w13, w2, weights, ids), atol=0.02, rtol=0.02
+            )
+    finally:
+        opt_flags.reset_opt_flags_constraints()
+
+
 def test_select_mxfp4_moe_backend_raises_with_unsupported_reasons(
     monkeypatch: pytest.MonkeyPatch,
 ):
