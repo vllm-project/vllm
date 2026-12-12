@@ -26,7 +26,7 @@ pub(crate) const KIMI_K31_MODEL_TYPE: &str = "kimi_k31";
 pub enum KimiK3Variant {
     /// Kimi K3.
     K3,
-    /// Kimi K3.1, whose encoder also accepts `thinking_effort="medium"`.
+    /// Kimi K3.1.
     K31,
 }
 
@@ -43,8 +43,7 @@ impl KimiK3Variant {
     /// `thinking_effort` values accepted by this variant's `encoding_k3.py`.
     fn thinking_efforts(self) -> &'static [&'static str] {
         match self {
-            Self::K3 => &["low", "high", "max"],
-            Self::K31 => &["low", "medium", "high", "max"],
+            Self::K3 | Self::K31 => &["low", "high", "max"],
         }
     }
 }

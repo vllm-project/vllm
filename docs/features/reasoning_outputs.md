@@ -244,7 +244,7 @@ vllm serve ibm-granite/granite-3.2-2b-instruct \
 
 ### Mapping Reasoning Efforts
 
-Chat templates differ in which `reasoning_effort` values they recognize, and some silently fall back to another effort (e.g. maximum reasoning) for values they do not know. Use `--reasoning-effort-map` to rewrite the efforts clients send into ones the template supports. For a template that only recognizes `low`, `high` and `max`:
+Chat templates differ in which `reasoning_effort` values they recognize, and some silently fall back to another effort (e.g. maximum reasoning) for values they do not know. Use `--reasoning-effort-map` to rewrite the efforts clients send into ones the template supports. For example, Kimi K3.1 Pro accepts `low`, `high` and `max`. A Chat Completions request with `medium` returns HTTP 400 by default. To map `medium` to `low`:
 
 ```bash
 vllm serve <model> \

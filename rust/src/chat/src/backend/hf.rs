@@ -389,21 +389,21 @@ mod tests {
     }
 
     #[test]
-    fn auto_uses_kimi_k3_renderer_with_k31_efforts_for_kimi_k31_model_type() {
+    fn auto_uses_kimi_k3_renderer_for_kimi_k31_model_type() {
         let backend = backend_for_selection(
             RendererSelection::Auto,
             r#"{"model_type":"kimi_k31"}"#,
             r#"{}"#,
         );
         let mut request = request_with_user_text("hello");
-        request.chat_options.reasoning_effort = Some(EffortValue::from("medium"));
+        request.chat_options.reasoning_effort = Some(EffortValue::from("high"));
 
         let rendered = backend.chat_renderer().render(&request).unwrap();
 
         assert!(matches!(rendered.prompt, Prompt::TokenIds(_)));
         assert_eq!(
             rendered.effective_template_kwargs["thinking_effort"],
-            "medium"
+            "high"
         );
     }
 

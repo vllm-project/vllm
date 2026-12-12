@@ -571,22 +571,27 @@ fn rejects_unsupported_standard_reasoning_effort() {
 }
 
 #[test]
-fn k31_accepts_medium_reasoning_effort() {
-    let mut request = crate::request::ChatRequest::for_test();
-    request.chat_options.reasoning_effort = Some(EffortValue::from("medium"));
+fn k31_accepts_supported_reasoning_efforts() {
     let tokenizer: DynTokenizer = Arc::new(test_tokenizer());
+    let renderer =
+        KimiK3ChatRenderer::new(tokenizer.clone(), Default::default(), KimiK3Variant::K31);
+    let mut request = crate::request::ChatRequest::for_test();
 
-    let rendered =
-        KimiK3ChatRenderer::new(tokenizer.clone(), Default::default(), KimiK3Variant::K31)
-            .render(&request)
-            .unwrap();
-
-    assert_eq!(
-        rendered.effective_template_kwargs["thinking_effort"],
-        "medium"
-    );
-    let Prompt::TokenIds(token_ids) = rendered.prompt else {
-        panic!("Kimi K3 renders token IDs");
-    };
-    assert!(tokenizer.decode(&token_ids, false).unwrap().contains("thinking_effort=medium"));
+    for effort in ["low", "high", "max"] {
+        request.chat_options.reasoning_effort = Some(EffortValue::from(effort));
+        let rendered = renderer.render(&request).unwrap();
+        assert_eq!(
+            rendered.effective_template_kwargs["thinking_effort"],
+            effort
+        );
+        let Prompt::TokenIds(token_ids) = rendered.prompt else {
+            panic!("Kimi K3 renders token IDs");
+        };
+        assert!(
+            tokenizer
+                .decode(&token_ids, false)
+                .unwrap()
+                .contains(&format!("thinking_effort={effort}"))
+        );
+    }
 }
