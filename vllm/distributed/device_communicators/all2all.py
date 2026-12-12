@@ -492,7 +492,7 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         timeout_s = parallel_config.all2all_timeout_seconds
         buffer = Buffer(
             rank=self.rank,
-            tcp_store_group=self.tcp_store_group.store,
+            tcp_store_group=self._get_tcp_store_group().store,
             **({} if timeout_s is None else {"timeout_ms": timeout_s * 1000}),
         )
         buffer.update_memory_buffers(
@@ -515,7 +515,7 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         if ep_size <= state.connected_ep_size:
             return
 
-        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
+        state.buffer.set_tcp_store_group(self._get_tcp_store_group().store)
         ranks_to_connect = list(range(state.connected_ep_size, ep_size))
         state.buffer.connect_ranks(ranks_to_connect, activate=make_active)
         state.connected_ep_size = ep_size
@@ -528,7 +528,7 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         if ep_size >= state.connected_ep_size:
             return
 
-        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
+        state.buffer.set_tcp_store_group(self._get_tcp_store_group().store)
         ranks_to_disconnect = list(range(ep_size, state.connected_ep_size))
         state.buffer.disconnect_ranks(ranks_to_disconnect)
         state.connected_ep_size = ep_size
@@ -537,7 +537,7 @@ class NixlEPAll2AllManager(All2AllManagerBase):
     def _unmask_connected_ranks(self, target_ep_size: int) -> None:
         assert NixlEPAll2AllManager._buffer is not None
         state = NixlEPAll2AllManager._buffer
-        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
+        state.buffer.set_tcp_store_group(self._get_tcp_store_group().store)
         if target_ep_size <= state.active_ep_size:
             return
         assert state.connected_ep_size >= target_ep_size

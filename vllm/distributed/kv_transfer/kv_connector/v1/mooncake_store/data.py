@@ -50,7 +50,8 @@ class BlobBlockHashes(Sequence[BlockHash]):
         if not 0 <= idx < self._n:
             raise IndexError(idx)
         off = idx * self._hash_len
-        return BlockHash(self._blob[off : off + self._hash_len])
+        # Hand out a view into the blob instead of copying the hash to bytes.
+        return BlockHash(self._blob[off : off + self._hash_len])  # ty: ignore[invalid-argument-type]
 
 
 class _CompactChunkHashList(BlockHashListWithBlockSize):

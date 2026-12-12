@@ -170,6 +170,8 @@ class MoRIIODataTransport(DataTransport):
         return self._mem_descriptor_bytes
 
     def add_remote_peer(self, metadata: bytes, mem_descriptor: bytes) -> str:
+        # __init__ already raised if MoRI-IO is not installed
+        assert mori_io is not None
         meta = msgspec.msgpack.decode(metadata, type=_PeerMetadata)
         engine_desc = mori_io.EngineDesc.unpack(meta.engine_desc)
         remote_mem = mori_io.MemoryDesc.unpack(meta.mem_desc)

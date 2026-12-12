@@ -139,6 +139,7 @@ class FlashInferPcieIpcAllReduce:
         self.hidden_dim = int(hidden_dim)
         self.dtype = dtype
         max_numel = batches[-1] * self.hidden_dim
+        assert flashinfer_comm is not None
         workspace = flashinfer_comm.PcieIpcAllReduceWorkspace(
             group=self.group,
             max_numel=max_numel,
