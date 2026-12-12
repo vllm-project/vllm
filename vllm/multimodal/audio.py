@@ -453,7 +453,8 @@ def split_audio(
         List of 1D audio chunks.
 
     Raises:
-        AssertionError: If `audio_data` is not 1D.
+        ValueError: If `audio_data` is not 1D, or if the chunk size derived
+            from `sample_rate * max_clip_duration_s` is not positive.
 
     Example:
         >>> audio = np.random.randn(1040000)  # 65 seconds at 16kHz
