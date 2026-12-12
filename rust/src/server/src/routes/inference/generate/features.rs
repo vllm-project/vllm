@@ -119,9 +119,10 @@ impl MultiModalFeatures {
     ///
     /// Every item must carry kwargs or metadata: the Rust frontend has no
     /// multimodal processor cache to resolve a missing item from. As in
-    /// Python, an item's metadata fields override its kwargs fields, and an
-    /// item with metadata only is marked `is_metadata_only`: its embedding has
-    /// to come through the EC connector or remote prefill KV.
+    /// Python, an item's metadata fields override its kwargs fields. An item
+    /// without an encoder input is marked `is_metadata_only` whether it came
+    /// in `kwargs_data` or `mm_metadata`: its embedding has to come through
+    /// the EC connector or remote prefill KV.
     pub(crate) fn into_prepared(self) -> Result<MmFeatures, ApiError> {
         let Self {
             mm_hashes,
@@ -187,7 +188,6 @@ impl MultiModalFeatures {
                         "features.kwargs_data or mm_metadata items must be set; cache-only multimodal features are not supported."
                     );
                 }
-                let is_metadata_only = kwargs.is_none();
                 let mut data = kwargs
                     .map(|item| decode_kwargs(&item, "kwargs_data"))
                     .transpose()?
@@ -205,7 +205,7 @@ impl MultiModalFeatures {
                             Some("features"),
                         )
                     })?;
-                features.push(MmFeatureSpec {
+                let mut feature = MmFeatureSpec {
                     data: Some(data),
                     modality,
                     // Like Python, the hash also identifies the item.
@@ -216,8 +216,10 @@ impl MultiModalFeatures {
                         length: placeholder.length,
                         is_embed,
                     },
-                    is_metadata_only,
-                });
+                    is_metadata_only: false,
+                };
+                feature.is_metadata_only = !feature.has_encoder_input();
+                features.push(feature);
             }
         }
         features.sort_by_key(|feature| feature.mm_position.offset);

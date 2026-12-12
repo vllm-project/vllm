@@ -185,7 +185,9 @@ RUN --mount=type=cache,id=vllm-rocm-ccache,target=/root/.cache/ccache \
     mkdir -p /app/install; \
     SETUPTOOLS_SCM_PRETEND_VERSION="${LMCACHE_VERSION}" \
     PYTORCH_ROCM_ARCH="${LMCACHE_ROCM_ARCH}" \
-    HIPCC_COMPILE_FLAGS_APPEND="${offload_flags}" \
+    # rocThrust in newer ROCm needs libhipcxx from include/hipccl, which LMCache's
+    # CppExtension does not add (TODO: drop once LMCache does).
+    HIPCC_COMPILE_FLAGS_APPEND="${offload_flags} -isystem ${ROCM_PATH}/include/hipccl" \
     BUILD_WITH_HIP=1 CXX=hipcc \
         python3 setup.py bdist_wheel --dist-dir=/app/install; \
     test "$(find /app/install -maxdepth 1 -name '*.whl' | wc -l)" -eq 1
@@ -354,9 +356,6 @@ ENV KINETO_CONFIG="/app/libkineto.conf"
 # See: https://github.com/pytorch/pytorch/issues/169857
 ENV MIOPEN_DEBUG_CONV_DIRECT=0
 ENV MIOPEN_DEBUG_CONV_GEMM=0
-# Use legacy IPC mode for HSA to avoid GPU memory pinning issues with UCX rocm_ipc.
-# See: https://github.com/ROCm/rocm-libraries/issues/6266
-ENV HSA_ENABLE_IPC_MODE_LEGACY=1
 ENV UCX_ROCM_COPY_SIGPOOL_MAX_ELEMS=inf
 ENV UCX_ROCM_IPC_SIGPOOL_MAX_ELEMS=inf
 ENV TOKENIZERS_PARALLELISM=false
@@ -401,6 +400,10 @@ RUN --mount=type=bind,from=build_mamba,src=/app/mamba_install,target=/mamba \
     --mount=type=cache,id=vllm-rocm-uv,target=/root/.cache/uv \
     uv pip install --system --no-deps /mamba/*.whl
 ENV HF_XET_HIGH_PERFORMANCE=1
+# Use legacy IPC mode for HSA to avoid GPU memory pinning issues with UCX rocm_ipc.
+# Test images only: it needs the amdgpu-dkms driver (#61055).
+# See: https://github.com/ROCm/rocm-libraries/issues/6266
+ENV HSA_ENABLE_IPC_MODE_LEGACY=1
 
 # ==== per-commit stages: nothing below is part of the runtime key ====
 
@@ -601,15 +604,19 @@ RUN --mount=type=bind,from=wheel,src=/dist,target=/dist \
     && unzip -Z1 /csrc/*.whl 'vllm/*.so' | sed "s|^|/out$sp/|" | xargs rm \
     && python3 -m compileall -q -j 0 -s /out -p / /out
 
+# Pure Python, shared by the serving and test images so CI runs the routes it serves.
+FROM runtime AS amd-kernels
+ARG AMD_KERNELS_REPO="https://github.com/Inferact/amd-kernels.git"
+ARG AMD_KERNELS_TAG="v20261207.03+84f1871"
+RUN pip install --no-cache-dir --no-deps --root /out \
+    "amd-kernels @ git+${AMD_KERNELS_REPO}@${AMD_KERNELS_TAG}"
+
 FROM runtime AS vllm-openai
 COPY --link --from=native /out /
 COPY --link --from=install /out /
+COPY --link --from=amd-kernels /out /
 COPY --link benchmarks /app/vllm/benchmarks
 COPY --link examples /app/vllm/examples
-ARG AMD_KERNELS_REPO="https://github.com/Inferact/amd-kernels.git"
-ARG AMD_KERNELS_TAG="v20261207.03+84f1871"
-RUN pip install --no-cache-dir --no-deps \
-    "amd-kernels @ git+${AMD_KERNELS_REPO}@${AMD_KERNELS_TAG}"
 ARG CI_ARCH
 LABEL ai.vllm.rocm.ci-arch=${CI_ARCH}
 ARG VLLM_VERSION
@@ -664,6 +671,7 @@ RUN --mount=type=bind,source=.buildkite/scripts/hardware_ci/amd_ci_fault_trap.c,
 COPY --link --from=build_torchao /opt/quantization-deps /opt/quantization-deps
 COPY --link --from=native /out /
 COPY --link --from=install /out /
+COPY --link --from=amd-kernels /out /
 COPY --link --exclude=vllm --exclude=.git . /vllm-workspace/
 # Source under src/ so it does not shadow the installed package in tests.
 COPY --link vllm /vllm-workspace/src/vllm

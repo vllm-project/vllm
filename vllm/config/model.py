@@ -83,6 +83,21 @@ else:
 
 logger = init_logger(__name__)
 
+
+def _quantizes_weights(args: QuantizationConfigArgs | None) -> bool:
+    """Whether `args` quantizes any weights (not only activations)."""
+    return args is not None and (
+        any(
+            spec is not None and spec.weight is not None
+            for spec in (args.linear, args.moe)
+        )
+        or any(
+            isinstance(target, str) or target.weight is not None
+            for target in (args.targets or {}).values()
+        )
+    )
+
+
 # Default size of the renderer thread pool when --renderer-num-workers is not set.
 DEFAULT_RENDERER_NUM_WORKERS = 4
 
@@ -961,15 +976,11 @@ class ModelConfig:
 
             pruning_spec = self.multimodal_config.get_video_pruning_spec()
             supported_pruning = self._model_info.supported_video_pruning_methods
-            if (
-                pruning_spec is not None
-                and supported_pruning
-                and pruning_spec[0] not in supported_pruning
-            ):
+            if pruning_spec is not None and pruning_spec[0] not in supported_pruning:
                 raise ValueError(
                     f"Video pruning method '{pruning_spec[0]}' is not "
                     f"supported by {self._model_info.architecture} "
-                    f"(supported methods: {supported_pruning})."
+                    f"(supported methods: {supported_pruning or 'none'})."
                 )
 
             if (
@@ -989,6 +1000,11 @@ class ModelConfig:
             # Rebuild after multimodal_config exists so text-only mm_prefix
             # clearing is applied (and cached for later with_hf_config calls).
             self.model_arch_config = self.get_model_arch_config()
+        elif video_pruning_rate:
+            raise ValueError(
+                "Video pruning is not supported by text-only model "
+                f"{self._model_info.architecture}."
+            )
 
         if self.disable_sliding_window:
             # Set after get_and_verify_max_len to ensure that max_model_len
@@ -1580,6 +1596,25 @@ class ModelConfig:
                 )
             self.quantization_config = online_args
 
+        if (
+            self.quantization is None
+            and quant_cfg is None
+            and self.quantization_config is not None
+        ):
+            # An unquantized checkpoint has no quant method to compose with, so
+            # quantization_config only takes effect as online quantization.
+            online_args = resolve_quantization_config(
+                "online", self.quantization_config
+            )
+            if not _quantizes_weights(online_args):
+                raise ValueError(
+                    "quantization_config quantizes no weights and the checkpoint "
+                    "is not quantized, so it would have no effect. Give a weight "
+                    "spec in `linear`, `moe` or `targets`, or set `quantization`."
+                )
+            self.quantization = "online"
+            self.quantization_config = online_args
+
         if self.quantization is not None:
             if self.quantization not in supported_quantization:
                 raise ValueError(
@@ -1590,16 +1625,7 @@ class ModelConfig:
                 self.quantization, self.quantization_config
             )
             # Activation-only overrides do not replace checkpoint weights.
-            has_online_weights = online_args is not None and (
-                any(
-                    spec is not None and spec.weight is not None
-                    for spec in (online_args.linear, online_args.moe)
-                )
-                or any(
-                    isinstance(target, str) or target.weight is not None
-                    for target in (online_args.targets or {}).values()
-                )
-            )
+            has_online_weights = _quantizes_weights(online_args)
             quant_cls = me_quant.get_quantization_config(self.quantization)
             # Without checkpoint metadata, mxfp4/mxfp8 may still be online
             # shorthands; keep their existing model-level validation.

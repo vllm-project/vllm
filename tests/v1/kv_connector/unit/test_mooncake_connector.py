@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import errno
 import os
+import resource
 import signal
 import socket
 import subprocess
@@ -233,7 +234,7 @@ def _make_packed_mla_kv_cache_config(
     num_blocks: int, *, num_groups: int = 1
 ) -> KVCacheConfig:
     spec = MLAAttentionSpec(
-        block_size=16,
+        block_size=maybe_update_block_size(16),
         num_kv_heads=1,
         head_size=64,
         dtype=torch.uint8,
@@ -1212,6 +1213,45 @@ def test_scheduler_request_finished():
     assert "id-1" in scheduler_connector._reqs_not_processed
 
 
+def test_scheduler_ships_kv_checksums_with_finished_blocks():
+    """The KV checksums of requests finished since the last step ride the
+    metadata that hands their finished blocks to the workers."""
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeConnector", kv_role="kv_producer"
+    )
+    scheduler = create_scheduler(vllm_config)
+    connector = scheduler.get_kv_connector()
+    assert isinstance(connector, MooncakeConnector)
+    request = create_request(request_id=1, do_remote_decode=True)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["transfer_id"] = request.request_id
+    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    connector.request_finished_all_groups(request, ([10, 11],))
+
+    meta = connector.build_connector_meta(
+        MagicMock(kv_checksums_to_send={"id-1": b"checksums"})
+    )
+    assert isinstance(meta, MooncakeConnectorMetadata)
+    assert meta.kv_checksums == {"id-1": b"checksums"}
+
+
+@pytest.mark.asyncio
+async def test_record_send_reqs_attaches_kv_checksums():
+    """The producer worker keeps a finished request's KV checksums with the
+    blocks it sends."""
+    worker = SimpleNamespace(reqs_need_send={}, _kv_lease_duration=None)
+    meta = MooncakeConnectorMetadata()
+    meta.reqs_to_send = {"p-req": ("xfer", [])}
+    await MooncakeConnectorWorker.record_send_reqs(worker, meta)
+    meta.reqs_to_send = {"p-req": ("xfer", [[10, 11]])}
+    meta.kv_checksums = {"p-req": b"checksums"}
+    await MooncakeConnectorWorker.record_send_reqs(worker, meta)
+
+    send_meta = worker.reqs_need_send["xfer"]
+    assert send_meta.ready.is_set()
+    assert send_meta.kv_checksums == b"checksums"
+
+
 def _live_peer_monitor() -> MagicMock:
     """A ZMQ socket monitor that never reports a lost peer."""
 
@@ -1234,8 +1274,8 @@ def patch_worker_dependencies():
             "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector.current_platform.set_device"
         ),
         patch(
-            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector.TransferEngine",
-            FakeMooncakeWrapper,
+            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector._load_transfer_engine",
+            return_value=FakeMooncakeWrapper,
         ),
         patch(
             "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector.get_ip",
@@ -1673,8 +1713,8 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers():
 
 @pytest.mark.asyncio
 @patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector.TransferEngine",
-    FakeMooncakeWrapper,
+    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector._load_transfer_engine",
+    return_value=FakeMooncakeWrapper,
 )
 async def test_kv_producer(monkeypatch):
     """Simulates a Producer Worker (Prefiller) receiving a transfer request
@@ -1711,6 +1751,7 @@ async def test_kv_producer(monkeypatch):
             transfer_id=transfer_id,
             local_block_ids=[[10, 11]],
             ready=asyncio.Event(),
+            kv_checksums=b"checksums",
         )
         prefill_worker.reqs_need_send[transfer_id] = send_meta
         send_meta.ready.set()
@@ -1763,6 +1804,8 @@ async def test_kv_producer(monkeypatch):
             response = prefill_worker._xfer_resp_decoder.decode(sent_payload)
             assert response.status == MooncakeXferResponseStatus.FINISH
             assert response.ok_reqs == ["d-req-1"]
+            # The KV checksums travel with the response reporting the KV sent.
+            assert response.kv_checksums == {"d-req-1": b"checksums"}
 
             # Verify internal state cleanup
             assert transfer_id not in prefill_worker.reqs_need_send
@@ -2069,7 +2112,9 @@ async def test_kv_consumuer(monkeypatch):
 
         # Mock the response from the producer.
         mock_response = MooncakeXferResponse(
-            status=MooncakeXferResponseStatus.FINISH, ok_reqs=["d-req-1"]
+            status=MooncakeXferResponseStatus.FINISH,
+            ok_reqs=["d-req-1"],
+            kv_checksums={"d-req-1": b"checksums"},
         )
         encoded_response = decode_worker._encoder.encode(mock_response)
         mocks["mock_socket_object"].recv.return_value = encoded_response
@@ -2101,6 +2146,10 @@ async def test_kv_consumuer(monkeypatch):
 
         # Verify internal state is updated correctly.
         assert "d-req-1" in decode_worker.finished_recving_reqs
+        # The finished load is reported with the producer's KV checksums.
+        results = decode_worker.get_transfer_results()
+        assert results.finished_recving == {"d-req-1"}
+        assert results.kv_checksums == {"d-req-1": b"checksums"}
 
         # Clean up
         decode_worker.shutdown()
@@ -2589,6 +2638,72 @@ async def test_pull_fails_fast_when_prefill_worker_is_lost(loss):
         # Later requests for P query its bootstrap server again.
         assert list(worker._remote_agents) == ["other-engine"]
         worker.shutdown()
+
+
+# Far above the 341 pulls that fit in libzmq's default 1023 sockets per
+# context: each pull holds a DEALER socket and a lost-peer monitor pair.
+_NUM_CONCURRENT_PULLS = 600
+
+
+@pytest.mark.asyncio
+async def test_many_concurrent_pulls_do_not_exhaust_zmq_sockets():
+    """D must not fail pulls just because many of them wait on P at once."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    needed = 8 * _NUM_CONCURRENT_PULLS
+    if hard != resource.RLIM_INFINITY and hard < needed:
+        pytest.skip(f"RLIMIT_NOFILE hard limit {hard} < {needed}")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, needed), hard))
+    # P takes every pull and answers none, as while its prefills are queued.
+    prefill_ctx = zmq.asyncio.Context()
+    router = prefill_ctx.socket(zmq.ROUTER)
+    addr = f"tcp://127.0.0.1:{router.bind_to_random_port('tcp://127.0.0.1')}"
+    vllm_config = _make_worker_vllm_config("kv_consumer")
+    pulls: list[asyncio.Task] = []
+    try:
+        with (
+            set_current_vllm_config(vllm_config),
+            patch_worker_dependencies(),
+            patch.object(mooncake_connector, "make_zmq_socket", make_zmq_socket),
+        ):
+            worker = MooncakeConnector(
+                vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+            ).connector_worker
+            assert worker is not None
+            for i in range(_NUM_CONCURRENT_PULLS):
+                metas = {
+                    f"d-req-{i}": PullReqMeta(
+                        d_req_id=f"d-req-{i}",
+                        transfer_id=f"xfer-{i}",
+                        local_block_ids=[[i + 1]],
+                        remote_engine_id="p-engine",
+                        remote_bootstrap_addr="http://bootstrap:33333",
+                        pull_tasks_count=1,
+                    )
+                }
+                pulls.append(
+                    asyncio.create_task(
+                        worker.receive_kv_from_single_worker(addr, metas)
+                    )
+                )
+
+            async def recv_all_pulls():
+                for _ in range(_NUM_CONCURRENT_PULLS):
+                    await router.recv_multipart()
+
+            # A pull that failed to open its socket never reaches P.
+            await asyncio.wait_for(recv_all_pulls(), timeout=60)
+            assert not any(pull.done() for pull in pulls)
+            assert worker.get_block_ids_with_load_errors() == set()
+            for pull in pulls:
+                pull.cancel()
+            await asyncio.gather(*pulls, return_exceptions=True)
+            worker.shutdown()
+    finally:
+        for pull in pulls:
+            pull.cancel()
+        router.close(linger=0)
+        prefill_ctx.term()
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 def test_worker_publishes_and_clears_shared_engine():
@@ -3818,8 +3933,8 @@ async def test_packed_matching_layers_coalesce_to_one_copy():
 @pytest.mark.asyncio
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.mooncake."
-    "mooncake_connector.TransferEngine",
-    FakeMooncakeWrapper,
+    "mooncake_connector._load_transfer_engine",
+    return_value=FakeMooncakeWrapper,
 )
 @pytest.mark.parametrize("d_tp_size", [1, 4], ids=["p_tp2_d_tp1", "p_tp2_d_tp4"])
 async def test_kv_producer_heterogeneous_tp(monkeypatch, d_tp_size):
@@ -3997,3 +4112,65 @@ def test_sleep_unregisters_and_restores_kv_caches():
         worker.restore_kv_caches()
         worker.restore_kv_caches()
         reg.assert_called_once_with([raw.data_ptr()], [raw.nbytes])
+
+
+@pytest.mark.asyncio
+async def test_send_kv_to_decode_releases_sending_on_transfer_error():
+    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    worker.tp_rank = 0
+    worker.tp_size = 1
+    worker.pp_size = 1
+    worker.use_mla = True
+    worker.opaque_packed_storages = set()
+    worker._expired_transfer_ids = {}
+    worker.finished_sending_reqs = set()
+    worker.transfer_topo = MagicMock()
+    worker.transfer_topo.handshake_target_ranks.return_value = [0]
+    worker._producer_cache_is_replicated = lambda: False
+    worker._prepare_transfer_regions = lambda _meta: ([], [], None)
+    worker._build_transfer_params = AsyncMock(
+        return_value=(
+            np.asarray([0x1000], dtype=np.uint64),
+            np.asarray([0x2000], dtype=np.uint64),
+            np.asarray([64], dtype=np.uint64),
+            [],
+            None,
+        )
+    )
+    worker.sender_loop = asyncio.get_running_loop()
+    worker._sender_executor = None
+    worker._send_blocks = MagicMock(side_effect=RuntimeError("engine error"))
+
+    ready_meta = SendBlockMeta(
+        p_req_id="p-ready",
+        transfer_id="t-ready",
+        local_block_ids=[[1]],
+        ready=asyncio.Event(),
+    )
+    ready_meta.ready.set()
+    pending_meta = SendBlockMeta(
+        p_req_id="p-pending",
+        transfer_id="t-pending",
+        local_block_ids=[[2]],
+        ready=asyncio.Event(),
+    )
+    worker.reqs_need_send = {"t-ready": ready_meta, "t-pending": pending_meta}
+
+    meta = _xfer_meta(
+        [_region(0x2000, row_offset=-1, layer_name="layer.0", layer_index=0)],
+        {"d-ready": ("t-ready", [[1]]), "d-pending": ("t-pending", [[2]])},
+        remote_hostname="consumer",
+        remote_port=1234,
+        remote_tp_size=1,
+        remote_pp_size=1,
+    )
+    sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+
+    with pytest.raises(RuntimeError, match="engine error"):
+        await worker.send_kv_to_decode(b"consumer", sock, meta)
+
+    assert ready_meta.sending == 0
+    assert pending_meta.sending == 0
+    await asyncio.sleep(0)
+    other_tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    assert other_tasks == []

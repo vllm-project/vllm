@@ -14,14 +14,17 @@ easy-ext.workspace = true
 educe.workspace = true
 futures.workspace = true
 http-body.workspace = true
+http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 indexmap.workspace = true
 itertools.workspace = true
 libc.workspace = true
 llm-multimodal.workspace = true
+mime.workspace = true
 openssl.workspace = true
 paste.workspace = true
+pin-project-lite.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 rmp-serde.workspace = true
@@ -45,8 +48,8 @@ tonic-health.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
-tracing-futures.workspace = true
 tracing-subscriber.workspace = true
+trait-set.workspace = true
 url.workspace = true
 uuid.workspace = true
 vllm-build-info.workspace = true
@@ -61,6 +64,7 @@ vllm-tracing.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+async-compression.workspace = true
 async-openai = { workspace = true, features = ["full"] }
 async-trait.workspace = true
 bytes.workspace = true

@@ -507,7 +507,7 @@ def _random_weights_fp8(model: torch.nn.Module) -> int:
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.distributed import get_tensor_model_parallel_rank
     from vllm.model_executor.kernels.linear import (
-        AiterPerTokenFp8ScaledMMLinearKernel,
+        AiterPerTokenFp8LinearKernel,
     )
     from vllm.model_executor.layers.fusion.quant_activation import (
         expose_input_quant_key,
@@ -538,7 +538,7 @@ def _random_weights_fp8(model: torch.nn.Module) -> int:
             ),
             set_current_vllm_config(VllmConfig()),
         ):
-            method.fp8_linear = AiterPerTokenFp8ScaledMMLinearKernel(
+            method.fp8_linear = AiterPerTokenFp8LinearKernel(
                 method.fp8_linear.config, method.fp8_linear.layer_param_names
             )
         method.fp8_linear.process_weights_after_loading(module)
