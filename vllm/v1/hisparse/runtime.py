@@ -34,6 +34,7 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+    from vllm.v1.hisparse.whole_layer import LayerHotCache
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 HiSparseTopKResult: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
@@ -728,6 +729,11 @@ class HiSparseRuntime:
         self._layer_ready_event: torch.Event | None = None
         self._swap_staged = False
         self._swap_step = 0
+        self.layer_hot_cache: LayerHotCache | None = None
+        self._layer_pool_plan: tuple[torch.Tensor, ...] | None = None
+        self._layer_owners: torch.Tensor | None = None
+        self._layer_workspace = None
+        self._layer_used_shared_slots = False
         for name in (
             "hot",
             "hot_backing",
@@ -850,6 +856,9 @@ class HiSparseRuntime:
         group.device_global_indices.fill_(-1)
         group.lru_slots.copy_(group.lru_init.expand_as(group.lru_slots))
         group.swap_stats.zero_()
+        self._layer_owners = None
+        self._layer_pool_plan = None
+        self._layer_used_shared_slots = False
         group.copy_stream.wait_stream(compute_stream)
 
     def invalidate_sorted_slots(
@@ -927,6 +936,23 @@ class HiSparseRuntime:
         swap_device_physical_rows = shared.swap_device_physical_rows[shared_rows]
         swap_counts = shared.swap_counts[shared_rows]
 
+        if self.layer_hot_cache is not None:
+            from vllm.v1.hisparse.whole_layer import resolve
+
+            if resolve(
+                self,
+                device_handle,
+                req_id_per_token[:num_tokens].contiguous(),
+                num_valid_rows,
+                block_table,
+                topk_indices,
+                device_topk_rows,
+                physical_topk_indices,
+                valid_topk_counts,
+                shared_rows,
+            ):
+                return
+
         # Rows past num_valid_rows and rows without request state come out as
         # -1 so the attention kernel masks them.
         self.cache_ops.hisparse_resolve_residency(
@@ -958,6 +984,11 @@ class HiSparseRuntime:
         )
 
     def _swap_rows(self, shared_rows: slice) -> None:
+        if self._layer_pool_plan is not None:
+            self.cache_ops.hisparse_gather_compact(
+                self.host_cache, self.hot.cache, *self._layer_pool_plan
+            )
+            return
         hot = self.hot
         shared = self.index_group.shared_topk
         self.cache_ops.hisparse_gather_compact(

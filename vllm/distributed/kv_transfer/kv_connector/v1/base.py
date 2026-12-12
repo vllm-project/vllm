@@ -408,6 +408,10 @@ class KVConnectorBase_V1(ABC):
         return
 
     # TODO(NickLucche): group model-runner lifecycle hooks in the interface.
+    def get_step_error(self) -> torch.Tensor | None:
+        """Return a GPU status for the current step, if the connector tracks one."""
+        return None
+
     def finish_forward(self) -> None:
         """Notify the connector that the model no longer reads this step's KV."""
         return

@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
         HiSparseConnectorMetadata,
     )
+    from vllm.v1.hisparse.whole_layer import LayerHotCache
     from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 
@@ -196,6 +197,7 @@ class HiSparseConnectorWorker:
 
     _in_step = False
     kv_sharing_handles: tuple[HiSparseCacheHandle, ...] = ()
+    layer_hot_cache: LayerHotCache | None = None
 
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> None:
         self.backend = get_hisparse_backend()
@@ -333,6 +335,13 @@ class HiSparseConnectorWorker:
         self._next_host_write_event = 0
         self.cache_handles = cache_handles
         self.leader_runtimes = [cache.runtime for _, cache in self._group_leaders]
+        from vllm.v1.hisparse.whole_layer import LayerHotCache, layer_lru_enabled
+
+        self.layer_hot_cache = None
+        if device.type == "cuda" and layer_lru_enabled(self.vllm_config):
+            self.layer_hot_cache = LayerHotCache(host_num_blocks, max_num_reqs, device)
+            for runtime in self.leader_runtimes:
+                runtime.layer_hot_cache = self.layer_hot_cache
         request_state_indices = {
             indices.data_ptr(): indices
             for cache in cache_handles
@@ -422,6 +431,8 @@ class HiSparseConnectorWorker:
         request_ids: list[str] | None = None,
         num_tokens: int = 0,
     ) -> None:
+        if self.layer_hot_cache is not None:
+            self.layer_hot_cache.start_step(metadata, request_ids)
         self._stage_row_mirror_mapping(num_tokens)
         self._finish_previous_step()
         previous_host_write_event = self.host_write_event

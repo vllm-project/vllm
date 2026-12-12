@@ -414,6 +414,19 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             c.start_load_kv(forward_context, **kwargs)
 
+    def get_step_error(self) -> torch.Tensor | None:
+        errors = [
+            error
+            for connector in self._connectors
+            if (error := connector.get_step_error()) is not None
+        ]
+        if not errors:
+            return None
+        combined = errors[0]
+        for error in errors[1:]:
+            combined = torch.bitwise_or(combined, error)
+        return combined
+
     def finish_forward(self) -> None:
         for c in self._connectors:
             c.finish_forward()

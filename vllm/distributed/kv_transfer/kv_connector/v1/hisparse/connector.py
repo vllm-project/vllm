@@ -61,6 +61,7 @@ class HiSparseConnectorMetadata(KVConnectorMetadata):
     row_mirrors: dict[str, tuple[HiSparseRowMirror, ...]]
     all_context_pages_on_device: bool
     residency_updates: dict[str, HiSparseResidencyUpdate]
+    layer_hot_leases: tuple[str, ...] = ()
 
 
 @dataclass
@@ -99,11 +100,13 @@ class HiSparseConnectorScheduler:
         async_speculative: bool,
         draft_kv_lookahead: int = 0,
         import_step_tokens: int = 0,
+        layer_lru: bool = False,
     ) -> None:
         self.coordinator: HiSparseCoordinator | None = None
         self.async_speculative = async_speculative
         self.draft_kv_lookahead = draft_kv_lookahead
         self.import_step_tokens = import_step_tokens
+        self.layer_lru = layer_lru
         self.requests: dict[str, Request] = {}
 
     def bind_coordinator(self, coordinator: HiSparseCoordinator) -> None:
@@ -190,6 +193,16 @@ class HiSparseConnectorScheduler:
                     ),
                 ),
             )
+        managers = self.coordinator.hot_managers
+        leases = (
+            tuple(
+                req
+                for req, _, _ in scheduled_requests
+                if all(manager.has_hot_buffer(req) for manager in managers)
+            )
+            if self.layer_lru and managers
+            else ()
+        )
         return HiSparseConnectorMetadata(
             command,
             host_cow_copies,
@@ -199,6 +212,7 @@ class HiSparseConnectorScheduler:
             self.coordinator.take_residency_updates(
                 scheduler_output.num_scheduled_tokens
             ),
+            layer_hot_leases=leases,
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
@@ -241,6 +255,8 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler: HiSparseConnectorScheduler | None = None
         self.connector_worker: HiSparseConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
+            from vllm.v1.hisparse.whole_layer import layer_lru_enabled
+
             speculative_config = vllm_config.speculative_config
             self.connector_scheduler = HiSparseConnectorScheduler(
                 async_speculative=bool(
@@ -248,6 +264,7 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
                     and speculative_config is not None
                 ),
                 draft_kv_lookahead=vllm_config.num_lookahead_tokens,
+                layer_lru=layer_lru_enabled(vllm_config),
                 import_step_tokens=(
                     1
                     + vllm_config.num_speculative_tokens
@@ -296,6 +313,12 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         assert self.connector_scheduler.coordinator is not None
         return self.connector_scheduler.coordinator.has_pending_block_frees()
+
+    def get_step_error(self) -> torch.Tensor | None:
+        worker = self.connector_worker
+        if worker is None or worker.layer_hot_cache is None:
+            return None
+        return worker.layer_hot_cache.step_error
 
     def finish_forward(self) -> None:
         assert self.connector_worker is not None
