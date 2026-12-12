@@ -26,7 +26,10 @@ from vllm.models.deepseek_v41.sparse_mla import (
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import AttentionCGSupport, max_decode_query_len
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
+from vllm.v1.attention.backends.mla.sparse_swa import (
+    DeepseekSparseSWABackend,
+    max_prefill_kv_workspace_rows,
+)
 from vllm.v1.attention.ops.flashmla import (
     flash_mla_sparse_fwd,
     flash_mla_with_kvcache,
@@ -129,6 +132,9 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 // self.compress_ratio
             )
             M = N + self.window_size + self.max_num_batched_tokens
+            reserved_rows = max_prefill_kv_workspace_rows(
+                M, self.PREFILL_CHUNK_SIZE, head_dim=q.shape[-1]
+            )
             if swa_only:
                 top_k = 0
             else:
@@ -136,7 +142,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 top_k = self.topk_indices_buffer.shape[-1]
             combined_topk = round_up(top_k + self.window_size, 128)
             current_workspace_manager().get_simultaneous(
-                ((self.PREFILL_CHUNK_SIZE, M, q.shape[-1]), torch.bfloat16),
+                ((reserved_rows, q.shape[-1]), torch.bfloat16),
                 ((self.max_num_batched_tokens, combined_topk), torch.int32),
                 ((self.max_num_batched_tokens,), torch.int32),
             )
@@ -319,6 +325,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # v4.1: every cr>0 layer (including cr==1) gathers a full-length
             # compressed region; only cr==0 layers are SWA-only.
             has_compressed=not swa_only,
+            head_dim=q.shape[-1],
         )
         assert chunk_plan, "prefill chunk plan must be non-empty when num_prefills > 0"
         workspace_manager = current_workspace_manager()

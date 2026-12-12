@@ -17,7 +17,7 @@ def _token_request(query_start_loc, token, num_reqs):
         right = (lo < hi) & (end <= token)
         lo = tl.where(right, mid + 1, lo)
         hi = tl.where((lo < hi) & ~right, mid, hi)
-    return tl.minimum(lo, num_reqs - 1)
+    return tl.maximum(tl.minimum(lo, num_reqs - 1), 0)
 
 
 @triton.jit(do_not_specialize=["num_reqs", "num_mapped", "num_tokens"])
@@ -82,11 +82,13 @@ def _indexer_decode_metadata_kernel(
     if token < num_tokens:
         req = _token_request(query_start_loc, tl.full((1,), token, tl.int32), num_reqs)
         req = tl.sum(req, 0)
-        valid = token < actual_tokens
-        start = tl.load(query_start_loc + req)
-        end = tl.load(query_start_loc + req + 1)
-        seq = tl.load(seq_lens + req)
-        length = tl.where(valid, seq - (end - start) + token - start + 1, 0)
+        valid = (token < actual_tokens) & (num_reqs > 0)
+        start = tl.load(query_start_loc + req, mask=valid, other=0)
+        end = tl.load(query_start_loc + req + 1, mask=valid, other=0)
+        seq = tl.load(seq_lens + req, mask=valid, other=0)
+        length = tl.where(
+            valid, tl.maximum(seq - (end - start) + token - start + 1, 0), 0
+        )
         tl.store(output_seq_lens + token, length)
         tl.store(decode_lens + token, 1)
         tl.store(
