@@ -30,6 +30,17 @@ def get_local_sizes() -> list[int] | None:
     return dp_metadata.get_chunk_sizes_across_dp_rank()
 
 
+def _fast_transport_max_tokens(communication: object) -> int:
+    """Return the token limit of FlashInfer's zero-fence (sentinel / Lamport)
+    transport, or 0 when every step uses the fence transport."""
+    sentinel_max = getattr(communication, "sentinel_max_tokens", 0)
+    if sentinel_max:
+        return int(sentinel_max)
+    if getattr(communication, "lamport_enabled", False):
+        return int(getattr(communication, "lamport_max_tokens", 0))
+    return 0
+
+
 class FlashInferNVLinkOneSidedPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     """FlashInfer implementation using the MoE EP communication wrapper."""
 
@@ -140,10 +151,21 @@ class FlashInferNVLinkOneSidedPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeMo
             )
 
         communication = self.all2all_manager.get_communication()
+        # FlashInfer's sentinel/Lamport transport requires 4-byte topk_weights
+        # (float32); narrower weights (e.g. bfloat16/float16) silently fall
+        # back to the fence transport + moe_a2a_sanitize_expert_ids kernel.
+        dispatch_topk_weights = topk_weights
+        fast_max_tokens = _fast_transport_max_tokens(communication)
+        if (
+            fast_max_tokens > 0
+            and self.runtime_max_tokens_per_rank <= fast_max_tokens
+            and dispatch_topk_weights.element_size() != 4
+        ):
+            dispatch_topk_weights = dispatch_topk_weights.to(torch.float32)
         received = communication.dispatch(
             dispatch_x,
             topk_ids,
-            topk_weights,
+            dispatch_topk_weights,
             hidden_states_scale=dispatch_x_sf,
             runtime_max_tokens_per_rank=self.runtime_max_tokens_per_rank,
         )
