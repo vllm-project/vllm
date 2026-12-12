@@ -6,6 +6,7 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import divide
@@ -169,7 +170,11 @@ def _resolve_kda_prefill_backend(
     CuTe DSL kernel (opt-in; updates the state pool in place) or the Triton
     `chunk_kda_with_fused_gate` path. `backend` comes from
     `additional_config.kda_prefill_backend` (auto / triton / flashkda /
-    flashinfer)."""
+    flashinfer).
+
+    On ROCm, `flashkda` runs AITER's FlashKDA kernels and resolves to
+    `aiter_flashkda`, which reserves no prefix-cache checkpoint blocks;
+    `auto` keeps Triton there."""
     if backend not in ("auto", "triton", "flashkda", "flashinfer"):
         raise ValueError(f"Unsupported KDA prefill backend: {backend}")
     if backend == "flashinfer":
@@ -183,6 +188,29 @@ def _resolve_kda_prefill_backend(
             )
         logger.info_once("Using FlashInfer KDA prefill.")
         return "flashinfer"
+    if backend == "flashkda" and current_platform.is_rocm():
+        reasons = []
+        if not rocm_aiter_ops.is_kda_flashkda_prefill_available():
+            reasons.append(
+                "AITER FlashKDA with paged state is unavailable (needs "
+                "VLLM_ROCM_USE_AITER=1, gfx950 and AITER >= v0.1.23)"
+            )
+        if head_dim != 128:
+            reasons.append(f"head_dim is {head_dim}, not 128")
+        if dtype != torch.bfloat16:
+            reasons.append(f"model dtype is {dtype}, not bfloat16")
+        if lower_bound is None or not -5 <= lower_bound < 0:
+            reasons.append(f"KDA lower_bound {lower_bound} is outside [-5, 0)")
+        if state_dtype != torch.float32:
+            reasons.append(
+                f"recurrent state dtype is {state_dtype}, not float32 "
+                "(see --mamba-ssm-cache-dtype)"
+            )
+        if reasons:
+            raise RuntimeError(
+                "KDA prefill backend 'flashkda' on ROCm: " + "; ".join(reasons)
+            )
+        return "aiter_flashkda"
     capability = current_platform.get_device_capability()
     supported = (
         current_platform.is_cuda()
@@ -198,6 +226,16 @@ def _resolve_kda_prefill_backend(
             "and a bounded KDA gate."
         )
     return "flashkda" if supported and backend != "triton" else "triton"
+
+
+def _aiter_flashkda_runs_prefill(backend: str, metadata: GDNAttentionMetadata) -> bool:
+    """Whether AITER FlashKDA runs this step's chunked prefill. Steps that
+    carry speculative-decode tokens keep the Triton chunk path, as do all
+    steps of the other backends."""
+    has_spec = (
+        metadata.spec_sequence_masks is not None and metadata.num_spec_decodes > 0
+    )
+    return backend == "aiter_flashkda" and metadata.num_prefills > 0 and not has_spec
 
 
 def _resolve_kda_prefill_conv(
@@ -1302,9 +1340,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         # --- core attention: non-spec path (prefill or plain decode) ---
         core_attn_out_non_spec = None
-        # Only the plain-decode recurrent kernel can write straight into the
-        # layer output buffer; the chunked prefill kernel cannot, so this
-        # stays None there and the merge copy below runs as before.
+        # The plain-decode recurrent kernel and the FlashKDA prefill kernels (steps
+        # without spec tokens) write straight into the layer output buffer; the
+        # Triton chunk path cannot, so this stays None there and the merge copy
+        # below runs as before.
         ns_out = None
         if attn_metadata_narrowed.num_prefills > 0:
             assert q_ns is not None and k_ns is not None and v_ns is not None
@@ -1322,7 +1361,29 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 # layer output (dense token order, no merge copy); a step with
                 # spec-decode tokens gets its own buffer, scattered below.
                 ns_out = core_attn_out[:, num_fused_decodes:num_actual_tokens]
-            if self.kda_prefill_backend == "flashinfer":
+            if _aiter_flashkda_runs_prefill(
+                self.kda_prefill_backend, attn_metadata_narrowed
+            ):
+                # AITER reads and updates the paged recurrent state in place, so
+                # there is no gather or scatter, and writes straight into the
+                # layer output (ns_out above). A step with spec tokens keeps the
+                # Triton chunk path below.
+                core_attn_out_non_spec = rocm_aiter_ops.kda_flashkda_prefill(
+                    q=q_p,
+                    k=k_p,
+                    v=v_p,
+                    g=g1_ns,
+                    beta=beta_ns,
+                    A_log=self.A_log.view(-1),
+                    dt_bias=self.dt_bias,
+                    lower_bound=lower_bound,
+                    cu_seqlens=prefill_query_start_loc,
+                    state_cache=recurrent_state,
+                    state_indices=prefill_state_indices,
+                    has_initial_state=prefill_has_initial_state,
+                    out=ns_out,
+                )
+            elif self.kda_prefill_backend == "flashinfer":
                 # In place on the state pool: no gather / scatter.
                 core_attn_out_non_spec = self._flashinfer_prefill(
                     q=q_p,
