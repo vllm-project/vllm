@@ -584,9 +584,12 @@ class EmbedIOProcessor(PoolingIOProcessor):
     ) -> Sequence[AnyRenderParam]:
         """Batch-render multiple conversations through the chat template."""
         request = ctx.request
+        assert isinstance(request, CohereEmbedRequest)
         proxy = EmbeddingBatchChatRequest(
             model=request.model,
             messages=all_messages,
+            add_generation_prompt=request.add_generation_prompt,
+            continue_final_message=request.continue_final_message,
             dimensions=request.output_dimension,
             encoding_format="float",
             truncate_prompt_tokens=truncate_prompt_tokens,

@@ -672,8 +672,8 @@ class LLM(
         priority: int | Sequence[int] | None = None,
         chat_template: str | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption = "auto",
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
+        add_generation_prompt: bool | None = None,
+        continue_final_message: bool | None = None,
         tools: list[dict[str, Any]] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
@@ -719,11 +719,11 @@ class LLM(
                   similar to OpenAI schema.
                   Example: `[{"type": "text", "text": "Who are you?"}]`
 
-            add_generation_prompt: If True, adds a generation template
-                to each message.
-            continue_final_message: If True, continues the final message in
-                the conversation instead of starting a new one. Cannot be
-                `True` if `add_generation_prompt` is also `True`.
+            add_generation_prompt: If True, adds a generation prompt. If None,
+                uses the value from template kwargs, falling back to True.
+            continue_final_message: If True, continues the final message instead
+                of starting a new one. If None, uses the value from template
+                kwargs, falling back to False. Both flags cannot resolve to True.
             chat_template_kwargs: Additional kwargs to pass to the chat
                 template.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
@@ -774,8 +774,8 @@ class LLM(
         priority: int | Sequence[int] | None = None,
         chat_template: str | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption = "auto",
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
+        add_generation_prompt: bool | None = None,
+        continue_final_message: bool | None = None,
         tools: list[dict[str, Any]] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
@@ -804,10 +804,11 @@ class LLM(
                 prompts and it is paired one by one with the prompt.
             chat_template: The template to use for structuring the chat.
             chat_template_content_format: The format to render message content.
-            add_generation_prompt: If True, adds a generation template
-                to each message.
-            continue_final_message: If True, continues the final message in
-                the conversation instead of starting a new one.
+            add_generation_prompt: If True, adds a generation prompt. If None,
+                uses the value from template kwargs, falling back to True.
+            continue_final_message: If True, continues the final message instead
+                of starting a new one. If None, uses the value from template
+                kwargs, falling back to False. Both flags cannot resolve to True.
             tools: Tools to make available to the model, if any.
             chat_template_kwargs: Additional kwargs to pass to the chat
                 template.

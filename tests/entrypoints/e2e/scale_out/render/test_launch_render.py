@@ -20,6 +20,7 @@ pytestmark = pytest.mark.skip_rust_frontend(
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 THINK_START_ID = 4
 THINK_END_ID = 5
+CONTINUED_ID = 6
 
 
 @pytest.fixture
@@ -31,6 +32,7 @@ def local_chat_model(tmp_path):
         "rendered": 3,
         "<think>": THINK_START_ID,
         "</think>": THINK_END_ID,
+        "continued": CONTINUED_ID,
     }
     LlamaConfig(
         max_position_embeddings=1024,
@@ -47,6 +49,83 @@ def local_chat_model(tmp_path):
     )
     tokenizer.save_pretrained(tmp_path)
     return str(tmp_path)
+
+
+def test_render_entrypoints_resolve_generation_flags(local_chat_model):
+    args = [
+        "--chat-template",
+        "{{ 'rendered' if add_generation_prompt else messages[-1].content }}",
+        "--default-chat-template-kwargs",
+        '{"add_generation_prompt": false}',
+    ]
+    messages = [{"role": "user", "content": "continued"}]
+    with RemoteLaunchRenderServer(local_chat_model, args) as server:
+        for endpoint, response_key, request in (
+            ("v1/chat/completions/render", "token_ids", {"messages": messages}),
+            ("tokenize", "tokens", {"messages": messages}),
+            (
+                "v1/messages/render",
+                "token_ids",
+                {"messages": messages, "max_tokens": 1},
+            ),
+        ):
+            for flags, expected_id in (
+                ({}, CONTINUED_ID),
+                (
+                    {"chat_template_kwargs": {"add_generation_prompt": None}},
+                    CONTINUED_ID,
+                ),
+                ({"chat_template_kwargs": {"add_generation_prompt": True}}, 3),
+            ):
+                response = httpx.post(
+                    server.url_for(endpoint), json=request | flags, timeout=10
+                )
+                assert response.status_code == 200, response.text
+                assert response.json()[response_key] == [expected_id]
+
+
+def test_responses_render_derives_generation_flags_from_input_status(local_chat_model):
+    template = (
+        "{{ 'rendered' if add_generation_prompt "
+        "else messages[-1].content ~ ' rendered' }}"
+    )
+    with RemoteLaunchRenderServer(
+        local_chat_model,
+        [
+            "--chat-template",
+            template,
+            "--default-chat-template-kwargs",
+            '{"add_generation_prompt": false}',
+        ],
+    ) as server:
+        for status, expected_id in (("completed", 3), ("incomplete", CONTINUED_ID)):
+            response = httpx.post(
+                server.url_for("v1/responses/render"),
+                json={
+                    "input": [
+                        {
+                            "type": "message",
+                            "id": "msg_1",
+                            "role": "assistant",
+                            "status": status,
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": "continued",
+                                    "annotations": [],
+                                }
+                            ],
+                        }
+                    ],
+                    "chat_template_kwargs": {
+                        "add_generation_prompt": status == "incomplete",
+                        "continue_final_message": status == "completed",
+                    },
+                },
+                timeout=10,
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["token_ids"] == [expected_id]
 
 
 def test_chat_render_reserves_deepseek_tokenizer_options(local_chat_model):

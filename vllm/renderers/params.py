@@ -155,6 +155,28 @@ class ChatParams:
     reasoning_effort: str | None = None
     """Raw request-level reasoning effort, resolved before rendering."""
 
+    # Entrypoint grouping:
+    # - Generation: OpenAI Chat Completions, chat render, chat tokenize,
+    #   Anthropic Messages
+    # - Pooling: embedding, scoring, pooling APIs...
+    # - Responses: OpenAI Responses
+    #
+    # Flag rules:
+    # - Precedence (`request` > `template` > `fallback`) applies where configurable.
+    # - `add_generation_prompt` defaults to `True` for generation and `False`
+    #   for pooling.
+    # - `continue_final_message` defaults to `False` for generation and pooling;
+    #   OpenAI Responses sets `continue_final_message` via
+    #   `should_continue_final_message` and sets `add_generation_prompt` to its inverse.
+    add_generation_prompt: bool | None = None
+    """Append a generation prompt. None inherits the template setting."""
+
+    continue_final_message: bool | None = None
+    """Continue the final message. None inherits the template setting."""
+
+    default_add_generation_prompt: bool = True
+    """Defaults to True for generation and False for pooling."""
+
     def with_defaults(
         self,
         default_chat_template_kwargs: dict[str, Any] | None = None,
@@ -186,11 +208,39 @@ class ChatParams:
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
         """The arguments to pass to `tokenizer.apply_chat_template`."""
         kwargs = merge_kwargs(
-            self.chat_template_kwargs,
+            self.get_chat_template_kwargs(),
             {"chat_template": self.chat_template},
             unset_values=(None,),
         )
         kwargs["return_dict"] = False
+        return kwargs
+
+    def get_chat_template_kwargs(self) -> dict[str, Any]:
+        """Return the template arguments with generation flags resolved."""
+        kwargs = merge_kwargs(
+            self.chat_template_kwargs,
+            {
+                "add_generation_prompt": self.add_generation_prompt,
+                "continue_final_message": self.continue_final_message,
+            },
+            unset_values=(None,),
+        )
+        for name, default in (
+            ("add_generation_prompt", self.default_add_generation_prompt),
+            ("continue_final_message", False),
+        ):
+            value = kwargs.get(name)
+            if value is None:
+                kwargs[name] = default
+            elif not isinstance(value, bool):
+                raise VLLMValidationError(
+                    f"{name} must be a boolean or null.", parameter=name
+                )
+        if kwargs["add_generation_prompt"] and kwargs["continue_final_message"]:
+            raise VLLMValidationError(
+                "Cannot set both `continue_final_message` and "
+                "`add_generation_prompt` to True.",
+            )
         return kwargs
 
 

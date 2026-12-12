@@ -48,7 +48,6 @@ from vllm.logprobs import Logprob
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser import HarmonyParser
-from vllm.renderers import BaseRenderer
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
@@ -214,6 +213,11 @@ def _build_minimal_metrics_serving_chat(
     serving.request_logger = None
     serving.system_fingerprint = None
     serving.enable_per_request_metrics = enable_per_request_metrics
+    config = MockVllmConfig(MockModelConfig(), MockParallelConfig())
+    serving.renderer = HfRenderer(config, tokenizer=None)
+    serving.online_renderer = OnlineRenderer(
+        config.model_config, serving.renderer, request_logger=None
+    )
     return serving
 
 
@@ -538,11 +542,6 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
     serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
     serving.parser_cls = RecordingParser
     serving.model_config = None
-    serving.online_renderer = MagicMock()
-    serving.renderer = MagicMock(chat_template_config=None)
-    serving.renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
-        serving.renderer
-    )
     request_output = _make_metrics_request_output()
     request_output.prompt_token_ids = [7, 8]
     request_output.outputs.append(

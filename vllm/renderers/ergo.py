@@ -223,7 +223,7 @@ class ErgoRenderer(BaseRenderer[ErgoTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> list[int]:
-        kwargs = params.chat_template_kwargs or {}
+        kwargs = params.get_chat_template_kwargs()
         try:
             return encode_ergo_messages(
                 messages,

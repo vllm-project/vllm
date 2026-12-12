@@ -359,22 +359,22 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "if they belong to the same role."
         ),
     )
-    add_generation_prompt: bool = Field(
-        default=True,
+    add_generation_prompt: bool | None = Field(
+        default=None,
         description=(
             "If true, the generation prompt will be added to the chat template. "
-            "This is a parameter used by chat template in tokenizer config of the "
-            "model."
+            "If null, use the template setting or fall back to true."
         ),
     )
-    continue_final_message: bool = Field(
-        default=False,
+    continue_final_message: bool | None = Field(
+        default=None,
         description=(
             "If this is set, the chat will be formatted so that the final "
             "message in the chat is open-ended, without any EOS tokens. The "
             "model will continue this message rather than starting a new one. "
             'This allows you to "prefill" part of the model\'s response for it. '
-            "Cannot be used at the same time as `add_generation_prompt`."
+            "If null, use the template setting or fall back to false. "
+            "Both flags cannot resolve to true."
         ),
     )
     add_special_tokens: bool = Field(
@@ -674,18 +674,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
         return None
 
     def build_chat_params(self) -> ChatParams:
-        extra_kwargs: dict[str, Any] = dict(
-            add_generation_prompt=self.add_generation_prompt,
-            continue_final_message=self.continue_final_message,
-            documents=self.documents,
-        )
-
         return ChatParams(
             chat_template=self.chat_template,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
-                extra_kwargs,
+                {"documents": self.documents},
             ),
+            add_generation_prompt=self.add_generation_prompt,
+            continue_final_message=self.continue_final_message,
             media_io_kwargs=self.media_io_kwargs,
             reasoning_effort=self.reasoning_effort,
             # No-tools requests default to tool_choice="none" at the API
@@ -1195,8 +1191,8 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     early_stopping: bool = False
     structured_outputs: StructuredOutputsParams | None = None
     request_id: str | None = None
-    add_generation_prompt: bool = True
-    continue_final_message: bool = False
+    add_generation_prompt: bool | None = None
+    continue_final_message: bool | None = None
     chat_template: str | None = None
     chat_template_kwargs: dict[str, Any] | None = None
     media_io_kwargs: dict[str, dict[str, Any]] | None = None

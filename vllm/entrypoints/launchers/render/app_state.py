@@ -94,8 +94,7 @@ async def init_render_app_state(
     state.online_renderer.warmup()
 
     state.online_derenderer = OnlineDerenderer(
-        model_config=vllm_config.model_config,
-        renderer=renderer,
+        online_renderer=state.online_renderer,
         request_logger=request_logger,
         response_role=args.response_role,
         enable_auto_tools=args.enable_auto_tool_choice,

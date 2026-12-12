@@ -17,6 +17,7 @@ from vllm.outputs import (
     ScoringRequestOutput,
 )
 from vllm.pooling_params import PoolingParams
+from vllm.renderers import merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatTemplateConfig,
     ChatTemplateContentFormatOption,
@@ -345,6 +346,8 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         tokenization_kwargs: dict[str, Any] | None = None,
         chat_template: str | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption = "auto",
+        add_generation_prompt: bool | None = None,
+        continue_final_message: bool | None = None,
         cache_salt: str | None = None,
         media_io_kwargs: dict[str, dict[str, Any]] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
@@ -386,6 +389,11 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 to the scoring template: "string" for plain text, "openai" for
                 structured content blocks, or "auto" to use the configured
                 format and fall back to template detection. Defaults to "auto".
+            add_generation_prompt: If True, adds a generation prompt to the
+                scoring template. If None, inherits the template setting or
+                falls back to False.
+            continue_final_message: If True, continues the final message. If
+                None, inherits the template setting or falls back to False.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
             cache_salt: If set, the prefix cache is salted with this string to
                 prevent prompt guessing in multi-user environments.
@@ -433,6 +441,19 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         pooling_task = io_processor.pooling_task
         # Clone to avoid modifying the caller's pooling parameters.
         pooling_params = pooling_params.clone()
+        if add_generation_prompt is not None or continue_final_message is not None:
+            extra_kwargs = pooling_params.extra_kwargs or {}
+            chat_template_kwargs = merge_kwargs(
+                extra_kwargs.get("chat_template_kwargs"),
+                {
+                    "add_generation_prompt": add_generation_prompt,
+                    "continue_final_message": continue_final_message,
+                },
+                unset_values=(None,),
+            )
+            pooling_params.extra_kwargs = extra_kwargs | {
+                "chat_template_kwargs": chat_template_kwargs
+            }
         if pooling_params.task is None:
             pooling_params.task = pooling_task
         elif pooling_params.task != pooling_task:

@@ -267,6 +267,9 @@ class InklingParser(ParserEngine):
         tools: list[Tool] | None = None,
         **kwargs,
     ) -> None:
+        self._continue_final_message = (kwargs.get("chat_template_kwargs") or {}).get(
+            "continue_final_message"
+        )
         kwargs.setdefault("parser_engine_config", inkling_config())
         super().__init__(tokenizer, tools, **kwargs)
         # Inkling2 spells <|content_xml|> natively and has no audio tokens.
@@ -302,10 +305,12 @@ class InklingParser(ParserEngine):
             for token in (MESSAGE_MODEL, CONTENT_TEXT, CONTENT_THINKING, END_MESSAGE)
         )
         prefix = None
-        if isinstance(request, ChatCompletionRequest) and (
-            request.continue_final_message and request.messages
-        ):
-            prefix = continuation_prefix(request.messages[-1])
+        if isinstance(request, ChatCompletionRequest) and request.messages:
+            continue_final_message = self._continue_final_message
+            if continue_final_message is None:
+                continue_final_message = request.continue_final_message
+            if continue_final_message:
+                prefix = continuation_prefix(request.messages[-1])
         if prefix:
             raise ValueError(
                 "Inkling JSON response formats cannot continue a nonempty "

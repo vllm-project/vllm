@@ -374,8 +374,9 @@ class AnthropicServingMessages(OpenAIServingChat):
             for role, marker in zip(("system", "user") * 2, markers)
         ]
         renderer = online_renderer.renderer
+        # Always probe a new assistant turn, regardless of template defaults.
         params = renderer.resolve_chat_params(
-            ChatParams(chat_template_kwargs={"add_generation_prompt": True}),
+            ChatParams(add_generation_prompt=True, continue_final_message=False),
         )
 
         def render(msgs: list[Any]) -> str:

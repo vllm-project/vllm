@@ -55,6 +55,7 @@ from vllm.renderers.online_derenderer import (
     _decode_params,
     _seed_stream_state,
 )
+from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
 from vllm.tokenizers.mistral import MistralTokenizer
@@ -264,6 +265,9 @@ def derenderer(tokenizer, request):
     """Construct a minimal OnlineDerenderer backed by a stub renderer."""
     renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
+    renderer.continues_chat_message = BaseRenderer.continues_chat_message.__get__(
+        renderer
+    )
     renderer.get_tokenizer.return_value = tokenizer
 
     executor = ThreadPoolExecutor(max_workers=1)
@@ -275,8 +279,7 @@ def derenderer(tokenizer, request):
     model_config.model = MODEL_NAME
 
     return OnlineDerenderer(
-        model_config=model_config,
-        renderer=renderer,
+        OnlineRenderer(model_config, renderer, request_logger=None),
         request_logger=None,
         enable_auto_tools=False,
         tool_parser=None,
@@ -295,6 +298,9 @@ def parsed_derenderer(tokenizer):
     """
     renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
+    renderer.continues_chat_message = BaseRenderer.continues_chat_message.__get__(
+        renderer
+    )
     renderer.get_tokenizer.return_value = tokenizer
     renderer._executor = ThreadPoolExecutor(max_workers=2)
 
@@ -303,8 +309,7 @@ def parsed_derenderer(tokenizer):
     model_config.model = MODEL_NAME
 
     dr = OnlineDerenderer(
-        model_config=model_config,
-        renderer=renderer,
+        OnlineRenderer(model_config, renderer, request_logger=None),
         request_logger=None,
         enable_auto_tools=True,
     )
@@ -387,6 +392,9 @@ async def test_parsed_derender_leaves_out_stop_token_like_engine(
         renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
             renderer
         )
+        renderer.continues_chat_message = BaseRenderer.continues_chat_message.__get__(
+            renderer
+        )
         renderer.get_tokenizer.return_value = tokenizer
         renderer.get_eos_token_id.return_value = eos
         renderer._executor = executor
@@ -395,8 +403,7 @@ async def test_parsed_derender_leaves_out_stop_token_like_engine(
         model_config.model = MODEL_NAME
         model_config.try_get_generation_config.return_value = {}
         derenderer = OnlineDerenderer(
-            model_config=model_config,
-            renderer=renderer,
+            OnlineRenderer(model_config, renderer, request_logger=None),
             request_logger=None,
         )
         derenderer.parser = MagicMock(return_value=parser)
@@ -1892,14 +1899,12 @@ def harmony_derenderer(harmony_tokenizer):
     model_config.hf_overrides = None
 
     dr = OnlineDerenderer(
-        model_config=model_config,
-        renderer=renderer,
+        OnlineRenderer(model_config, renderer, request_logger=None),
         request_logger=None,
         enable_auto_tools=True,
         tool_parser="openai",
         reasoning_parser="openai_gptoss",
     )
-    assert dr.use_harmony
     assert dr.parser is HarmonyParser
     return dr
 

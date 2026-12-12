@@ -94,3 +94,45 @@ def test_tokenize_matches_chat_documents(server: RemoteOpenAIServer):
         server, {k: v for k, v in body.items() if k != "documents"}
     )
     assert len(ids) > len(without_documents)
+
+
+@pytest.mark.skip_rust_frontend("chat flags do not inherit template kwargs")
+@pytest.mark.parametrize("explicit", [{}, {"add_generation_prompt": None}])
+def test_generation_prompt_inherits_template_kwargs(
+    server: RemoteOpenAIServer, explicit: dict
+):
+    body = {"model": MODEL_NAME, "messages": MESSAGES}
+    without_prompt = _tokenize(server, body | {"add_generation_prompt": False})
+    with_prompt = _tokenize(server, body | {"add_generation_prompt": True})
+    assert without_prompt != with_prompt
+
+    inherited = (
+        body
+        | {
+            "chat_template_kwargs": {"add_generation_prompt": False},
+            "continue_final_message": None,
+        }
+        | explicit
+    )
+    assert _tokenize(server, inherited) == without_prompt
+    assert _chat_prompt_ids(server, inherited) == without_prompt
+
+    overridden = inherited | {"add_generation_prompt": True}
+    assert _tokenize(server, overridden) == with_prompt
+    assert _chat_prompt_ids(server, overridden) == with_prompt
+
+
+@pytest.mark.skip_rust_frontend("chat flags do not inherit template kwargs")
+def test_continue_final_message_inherits_template_kwargs(server: RemoteOpenAIServer):
+    body = {
+        "model": MODEL_NAME,
+        "messages": MESSAGES + [{"role": "assistant", "content": "The answer is"}],
+        "add_generation_prompt": False,
+        "continue_final_message": None,
+        "chat_template_kwargs": {"continue_final_message": True},
+    }
+    continued = _tokenize(server, body | {"continue_final_message": True})
+    closed = _tokenize(server, body | {"continue_final_message": False})
+    assert continued != closed
+    assert _tokenize(server, body) == continued
+    assert _chat_prompt_ids(server, body) == continued

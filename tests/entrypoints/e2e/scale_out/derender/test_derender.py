@@ -1693,9 +1693,10 @@ def _harmony_extract_assistant_ids(
 
 @pytest.mark.asyncio
 async def test_e2e_harmony_plain_roundtrip(harmony_client, harmony_tokenizer):
-    """GPT-OSS content-only roundtrip."""
+    """Harmony keeps the assistant role even if the template flag is false."""
     messages = [{"role": "user", "content": "What is 2+2?"}]
-    gen_req = await _e2e_render_chat(harmony_client, HARMONY_MODEL, messages)
+    flags = {"add_generation_prompt": False, "echo": True}
+    gen_req = await _e2e_render_chat(harmony_client, HARMONY_MODEL, messages, **flags)
 
     assistant_msg = {"role": "assistant", "content": "Four."}
     output_ids = _harmony_extract_assistant_ids(harmony_tokenizer, assistant_msg)
@@ -1709,13 +1710,15 @@ async def test_e2e_harmony_plain_roundtrip(harmony_client, harmony_tokenizer):
             "chat_request": {
                 "model": HARMONY_MODEL,
                 "messages": messages,
+                **flags,
             },
         },
     )
     assert resp.status_code == 200, resp.text
-    content = resp.json()["choices"][0]["message"]["content"]
-    assert content is not None and len(content) > 0
-    assert "Four" in content
+    message = resp.json()["choices"][0]["message"]
+    assert message["role"] == "assistant"
+    assert "Four" in message["content"]
+    assert not message["content"].startswith(messages[-1]["content"])
 
 
 @pytest.mark.asyncio

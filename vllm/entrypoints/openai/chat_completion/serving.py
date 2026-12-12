@@ -190,9 +190,7 @@ class OpenAIServingChat(GenerateBaseServing):
     def _effective_chat_template_kwargs(
         self, request: ChatCompletionRequest
     ) -> dict[str, Any]:
-        return self.renderer.resolve_chat_params(
-            request.build_chat_params()
-        ).chat_template_kwargs
+        return self.online_renderer.effective_chat_template_kwargs(request)
 
     def _make_parser(
         self,
@@ -442,7 +440,11 @@ class OpenAIServingChat(GenerateBaseServing):
         )
 
     def get_chat_request_role(self, request: ChatCompletionRequest) -> str:
-        return get_chat_response_role(request, self.response_role)
+        return get_chat_response_role(
+            request,
+            self.response_role,
+            continues_message=self.online_renderer.continues_chat_message(request),
+        )
 
     def _create_chat_message(self, *args: Any, **kwargs: Any) -> ChatMessage:
         """Construct the response `ChatMessage` for the non-streaming path.

@@ -254,12 +254,23 @@ class OnlineRenderer:
     def effective_chat_template_kwargs(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> dict[str, Any]:
+        if self.use_harmony:
+            return {}
         resolve = (
             self.renderer.resolve_responses_chat_params
             if isinstance(request, ResponsesRequest)
             else self.renderer.resolve_chat_params
         )
-        return resolve(request.build_chat_params()).chat_template_kwargs
+        return resolve(request.build_chat_params()).get_chat_template_kwargs()
+
+    def continues_chat_message(self, request: ChatCompletionRequest) -> bool:
+        if not request.messages:
+            return False
+        kwargs = self.effective_chat_template_kwargs(request)
+        # Harmony starts a new turn and has no template kwargs.
+        return bool(kwargs) and self.renderer.continues_chat_message(
+            request.messages, kwargs
+        )
 
     async def render_chat(
         self,
@@ -943,7 +954,7 @@ class OnlineRenderer:
                     tokenizer,
                     request.tools,
                     model_config=self.model_config,
-                    chat_template_kwargs=chat_params.chat_template_kwargs,
+                    chat_template_kwargs=chat_params.get_chat_template_kwargs(),
                 )
                 prompt_token_ids = extract_prompt_components(
                     self.model_config, engine_input

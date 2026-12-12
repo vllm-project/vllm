@@ -169,7 +169,9 @@ def test_apply_chat_template_rejects_unsupported_options(key):
         "chat_template": "{{ messages }}",
         "continue_final_message": True,
     }
-    params = ChatParams(chat_template_kwargs={key: values[key]})
+    params = ChatParams(
+        chat_template_kwargs={key: values[key]}, add_generation_prompt=False
+    )
     with pytest.raises(VLLMValidationError, match="Qwen4"):
         renderer._apply_chat_template([{"role": "user", "content": "hi"}], params)
 
