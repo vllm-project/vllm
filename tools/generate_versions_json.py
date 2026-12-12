@@ -73,7 +73,7 @@ def parse_dockerfile_args(dockerfile_path: Path) -> dict[str, str]:
     for name, value in args.items():
         if "${" in value:
             # Substitute ${VAR} references with their values
-            for ref_name, ref_value in args.items():
+            for ref_name, ref_value in resolved.items():
                 value = value.replace(f"${{{ref_name}}}", ref_value)
         # Skip if still has unresolved references (no default available)
         if "${" not in value:
