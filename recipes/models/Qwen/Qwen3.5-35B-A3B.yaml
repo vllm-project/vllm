@@ -4,7 +4,7 @@ meta:
   provider: "Qwen"
   description: "Compact Qwen3.5 multimodal MoE (35B total / 3B active) with gated delta networks, 256 experts, and 262K context"
   date_added: 2026-04-22
-  date_updated: 2026-11-24
+  date_updated: 2026-12-08
   tasks:
     - multimodal
     - text
@@ -16,6 +16,9 @@ meta:
     xeon6: verified
     arc_pro_b60: verified
     arc_pro_b70: verified
+    # tpu-recipes validated the text-only TP=8 + EP deployment (the Trillium
+    # preset); the default selection hasn't been run on TPU.
+    trillium: supported
 
 model:
   model_id: "Qwen/Qwen3.5-35B-A3B"
@@ -74,7 +77,7 @@ variants:
   default:
     precision: bf16
     vram_minimum_gb: 84
-    description: "Full precision BF16 — fits on 1x H200, 2x H100, 2x Xeon 6 NUMA nodes, or 4x Intel Arc Pro B60 / B70"
+    description: "Full precision BF16 — fits on 1x H200, 2x H100, 2x Xeon 6 NUMA nodes, 4x Intel Arc Pro B60 / B70, or a Trillium v6e-8"
     hardware_overrides:
       arc_pro_b60:
         extra_args:
@@ -166,6 +169,60 @@ troubleshooting:
     body: |
       Prefix caching for the Mamba cache runs in the experimental "align" mode.
 
+presets:
+  trillium_torchtpu:
+    label: "tpu-recipes (text-only)"
+    hardware: trillium
+    strategy: single_node_tep
+    variants: [default]
+    workload: "InferenceX random 1k/1k and 8k/1k at concurrency 64"
+    description: "The tpu-recipes vLLM-TorchTPU deployment on a v6e-8: BF16 weights with TP=8 + EP, text-only, FP8 KV cache, 16,384-token context, 64 sequences, thinking off by default."
+    source:
+      label: "tpu-recipes: Qwen3.5-35B-A3B on Trillium (vLLM-TorchTPU)"
+      href: "https://github.com/AI-Hypercomputer/tpu-recipes/tree/b0585f4212f67ad7e6a2a09c267671a21b50ee7a/inference/trillium/vLLM/vLLM-TorchTPU/Qwen3.5-35B-A3B/single-host"
+      revision: b0585f4
+    select:
+      features: { text_only: true, encoder_parallel: false, tool_calling: true, reasoning: true, spec_decoding: false, long_context: false }
+    args:
+      - "--enable-ep-weight-filter"
+      - "--limit-mm-per-prompt"
+      - '{"image": 0, "video": 0}'
+      - "--default-chat-template-kwargs"
+      - '{"enable_thinking": false}'
+      - "--attention-backend"
+      - "CUSTOM"
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--gpu-memory-utilization"
+      - "0.90"
+      - "--block-size"
+      - "256"
+      - "--max-model-len"
+      - "16384"
+      - "--max-num-seqs"
+      - "64"
+      - "--max-num-batched-tokens"
+      - "8192"
+      - "--async-scheduling"
+      - "--no-enable-prefix-caching"
+    env:
+      TPU_EVICT_WEIGHTS_PAGE_CACHE: "1"
+      TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS: "false"
+      TORCHINDUCTOR_AUTOGRAD_CACHE: "0"
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+    runbook: |
+      Validated with `vllm/vllm-torchtpu:v0.29.0` on a GKE `ct6e-standard-8t`
+      node (2x4 topology), with the HF cache, `VLLM_XLA_CACHE_PATH` and
+      `VLLM_TORCH_COMPILE_CACHE_DIR` on a mounted volume so warm restarts skip
+      compilation. The first start compiles the TPU graphs for every batch
+      shape, hence the hour-long engine-ready timeout.
+
+      The deployment serves text only and turns thinking off unless a request
+      sets `chat_template_kwargs.enable_thinking`. The recipe benchmarks two
+      random-dataset workloads with the InferenceX serving client, 1K input /
+      1K output and 8K / 1K, each with 320 prompts at a maximum concurrency
+      of 64.
+
 guide: |
   ## Overview
 
@@ -180,6 +237,18 @@ guide: |
   - **Hardware (BF16):** 1x H200, 2x H100, 2x Xeon 6 NUMA nodes, 4x Intel Arc Pro B60 / B70
   - **Hardware (FP8):** single H100/H200
   - **Hardware (Int4):** single 24 GB GPU
+  - **Cloud TPU (BF16):** Trillium v6e-8, through [vLLM TorchTPU](https://github.com/vllm-project/vllm-torchtpu)
+
+  ### Cloud TPU v6e (Trillium, v6e-8)
+
+  The [tpu-recipes vLLM-TorchTPU deployment](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/vLLM-TorchTPU/Qwen3.5-35B-A3B/single-host)
+  serves the BF16 weights on a `ct6e-standard-8t` node (2x4 topology) with TP=8
+  and expert parallelism, text-only, with an FP8 KV cache. To run it, select
+  Trillium and the **tpu-recipes (text-only)** preset; the builder renders its
+  full command, including the Docker form. The default Trillium selection (TP=8
+  without expert parallelism, multimodal) hasn't been run on TPU. TPUs run the
+  Python frontend, and the first start compiles the TPU graphs, which takes
+  several minutes.
 
   ## Client Usage
 
@@ -208,3 +277,5 @@ guide: |
   - [FP8 checkpoint](https://huggingface.co/Qwen/Qwen3.5-35B-A3B-FP8)
   - [GPTQ-Int4 checkpoint](https://huggingface.co/Qwen/Qwen3.5-35B-A3B-GPTQ-Int4)
   - [Qwen3.5-397B-A17B recipe](../Qwen3.5-397B-A17B)
+  - [Qwen3.5-35B-A3B on Trillium (v6e), vLLM-TorchTPU](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/vLLM-TorchTPU/Qwen3.5-35B-A3B/single-host)
+  - [vLLM TorchTPU documentation](https://vllm-torchtpu.readthedocs.io/en/latest/)

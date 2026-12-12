@@ -4,7 +4,7 @@ meta:
   provider: "Meta"
   description: "Meta's Llama 3.1 8B dense instruction-tuned language model with 128K context"
   date_added: 2025-10-15
-  date_updated: 2026-09-12
+  date_updated: 2026-12-08
   tasks:
     - text
   related_recipes:
@@ -157,7 +157,7 @@ guide: |
   variant is lightweight and ideal for single-GPU deployment, with 128K context support.
   A 70B variant is also available (see related recipes).
 
-  TPU support is provided through [vLLM TPU](https://github.com/vllm-project/tpu-inference) with a recipe for [Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Llama3.x).
+  On Cloud TPU, the model is served by [vLLM TorchTPU](https://github.com/vllm-project/vllm-torchtpu), with the layout of the tpu-recipes [Trillium recipe](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Llama3.x), which was validated with the earlier vLLM JAX image (`vllm/vllm-tpu`).
 
   ## Prerequisites
 
@@ -207,18 +207,22 @@ guide: |
   docker pull vllm/vllm-openai-xpu:latest
   ```
   ### Docker (Cloud TPU — Trillium)
-  TPU uses the separate `vllm/vllm-tpu` image (no pip wheel). Pull the tag specified by the upstream [Trillium recipe](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Llama3.x), then run:
+  TPU serves through the vLLM-TorchTPU image; `uv pip install vllm-torchtpu --torch-backend cpu` (Python 3.12) is the pip equivalent. The image's default command is a shell, so pass `vllm serve` explicitly. With the [Trillium recipe](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Llama3.x)'s settings:
   ```bash
   docker run -itd --name llama31-tpu \
-    --privileged --network host --shm-size 16G \
-    -v /dev/shm:/dev/shm -e HF_TOKEN=$HF_TOKEN \
-    vllm/vllm-tpu:latest \
+    --privileged --network host --ipc=host \
+    -v /dev/shm:/dev/shm \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    -e HF_TOKEN=$HF_TOKEN \
+    vllm/vllm-torchtpu:latest \
     vllm serve meta-llama/Llama-3.1-8B-Instruct \
       --tensor-parallel-size 1 \
       --max-model-len 2048 \
+      --max-num-batched-tokens 1024 \
+      --max-num-seqs 128 \
       --host 0.0.0.0 --port 8000
   ```
-  The 8B fits on a single chip (`v6e-1`, TP=1) — unlike the 70B, which needs a v6e-8 slice.
+  The 8B fits on a single chip (`v6e-1`, TP=1), unlike the 70B, which needs a v6e-8. `--max-model-len 2048` covers the recipe's 1,800-input / 128-output benchmark; raise it for longer prompts.
 
   ### Intel Xeon 6 Deployment via Docker
 
@@ -301,3 +305,4 @@ guide: |
   - [EAGLE3 draft head](https://huggingface.co/RedHatAI/Llama-3.1-8B-Instruct-speculator.eagle3)
   - [Llama 3.1 70B model card](https://huggingface.co/meta-llama/Llama-3.1-70B-Instruct)
   - [TPU recipes: Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Llama3.x)
+  - [vLLM TorchTPU documentation](https://vllm-torchtpu.readthedocs.io/en/latest/)

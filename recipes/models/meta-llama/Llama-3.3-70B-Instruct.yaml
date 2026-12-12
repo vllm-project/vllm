@@ -4,7 +4,7 @@ meta:
   provider: "Meta"
   description: "Llama 3.3 70B dense model with NVIDIA FP8/FP4 quantized variants for Hopper and Blackwell GPUs and an AMD FP8 variant for Instinct GPUs"
   date_added: 2025-08-06
-  date_updated: 2026-11-30
+  date_updated: 2026-12-08
   tasks:
     - text
   performance_headline: ""
@@ -211,7 +211,7 @@ guide: |
   and Blackwell (B200/GB200) GPUs. FP4 is Blackwell-only and provides the best
   VRAM efficiency.
 
-  TPU support is provided through [vLLM TPU](https://github.com/vllm-project/tpu-inference) with a recipe for [Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Llama3.x).
+  On Cloud TPU, the model is served by [vLLM TorchTPU](https://github.com/vllm-project/vllm-torchtpu), with the layout of the tpu-recipes [Trillium recipe](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Llama3.x), which was validated with the earlier vLLM JAX image (`vllm/vllm-tpu`).
 
   ## Prerequisites
 
@@ -269,18 +269,24 @@ guide: |
   ```
 
   ### Docker (Cloud TPU — Trillium)
-  TPU uses the separate `vllm/vllm-tpu` image (no pip wheel). Pull the tag specified by the upstream [Trillium recipe](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Llama3.x), then run:
+  TPU serves through the vLLM-TorchTPU image; `uv pip install vllm-torchtpu --torch-backend cpu` (Python 3.12) is the pip equivalent. The image's default command is a shell, so pass `vllm serve` explicitly. With the [Trillium recipe](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Llama3.x)'s settings:
   ```bash
   docker run -itd --name llama33-tpu \
-    --privileged --network host --shm-size 16G \
-    -v /dev/shm:/dev/shm -e HF_TOKEN=$HF_TOKEN \
-    vllm/vllm-tpu:latest \
-      --model meta-llama/Llama-3.3-70B-Instruct \
+    --privileged --network host --ipc=host \
+    -v /dev/shm:/dev/shm \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    -e HF_TOKEN=$HF_TOKEN \
+    vllm/vllm-torchtpu:latest \
+    vllm serve meta-llama/Llama-3.3-70B-Instruct \
       --tensor-parallel-size 8 \
-      --max-model-len 16384 \
+      --max-model-len 2048 \
+      --max-num-batched-tokens 512 \
+      --max-num-seqs 256 \
+      --async-scheduling \
+      --no-enable-prefix-caching \
       --host 0.0.0.0 --port 8000
   ```
-  Trillium requires a 4-chip slice minimum.
+  The BF16 weights (~141 GB) need the full v6e-8 (TP=8, 256 GB); a 4-chip slice holds only 128 GB. These are the recipe's decode-heavy settings (1,000 input / 1,000 output); for prefill-heavy traffic (1,800 / 128) it uses `--max-num-batched-tokens 2048`. Raise `--max-model-len` for longer prompts.
 
   ### Intel Xeon 6 Deployment via Docker
 
@@ -366,3 +372,4 @@ guide: |
   - [NVIDIA FP4 variant](https://huggingface.co/nvidia/Llama-3.3-70B-Instruct-FP4)
   - [AMD FP8 variant](https://huggingface.co/amd/Llama-3.3-70B-Instruct-FP8-KV)
   - [TPU recipes: Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Llama3.x)
+  - [vLLM TorchTPU documentation](https://vllm-torchtpu.readthedocs.io/en/latest/)

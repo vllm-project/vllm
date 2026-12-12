@@ -4,7 +4,7 @@ meta:
   provider: "Qwen"
   description: "Qwen3 32B dense model with hybrid thinking/non-thinking modes — verified on TPU v6e (Trillium)."
   date_added: 2025-10-15
-  date_updated: 2026-09-10
+  date_updated: 2026-12-08
   tasks:
     - text
   performance_headline: "Verified on TPU v6e (Trillium) and v7 (Ironwood) with BF16"
@@ -60,7 +60,7 @@ variants:
   default:
     precision: bf16
     vram_minimum_gb: 77
-    description: "Full precision BF16 — TPU v6e 2x2 (4 chips, TP=4) or a single 80GB+ GPU"
+    description: "Full precision BF16 — a single 80GB+ GPU, a Trillium v6e-8 (TP=8) or one Ironwood chip (TP=2)"
     hardware_overrides:
       arc_pro_b60:
         extra_args:
@@ -136,7 +136,63 @@ hardware_overrides:
       - "--gpu-memory-utilization"
       - "0.90"
 
-strategy_overrides: {}
+strategy_overrides:
+  single_node_tp:
+    # Cloud TPU layouts from tpu-recipes: the vLLM-TorchTPU Trillium recipe
+    # shards the BF16 weights TP=8 over a v6e-8 (2x4) for KV headroom, and
+    # the Ironwood recipe serves TP=2 on one chip (two TensorCores). Other
+    # hardware keeps the automatic fit.
+    tp: { trillium: 8, ironwood: 2 }
+
+presets:
+  trillium_torchtpu:
+    label: "tpu-recipes"
+    hardware: trillium
+    strategy: single_node_tp
+    variants: [default]
+    workload: "InferenceX random 1k/1k, 1k/8k and 8k/1k at concurrency 64"
+    description: "The tpu-recipes vLLM-TorchTPU deployment on a v6e-8: TP=8, BF16 weights with an FP8 KV cache, 16,384-token context, 64 sequences, async scheduling and prefix caching."
+    source:
+      label: "tpu-recipes: Qwen3-32B on Trillium (vLLM-TorchTPU)"
+      href: "https://github.com/AI-Hypercomputer/tpu-recipes/tree/b0585f4212f67ad7e6a2a09c267671a21b50ee7a/inference/trillium/vLLM/vLLM-TorchTPU/Qwen3-32B/single-host"
+      revision: b0585f4
+    tp: 8
+    select:
+      features: { tool_calling: true, reasoning: true, spec_decoding: false, long_context: false }
+    args:
+      - "--attention-backend"
+      - "CUSTOM"
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--gpu-memory-utilization"
+      - "0.90"
+      - "--block-size"
+      - "256"
+      - "--max-model-len"
+      - "16384"
+      - "--max-num-seqs"
+      - "64"
+      - "--max-num-batched-tokens"
+      - "8192"
+      - "--async-scheduling"
+      - "--enable-prefix-caching"
+    env:
+      TPU_EVICT_WEIGHTS_PAGE_CACHE: "1"
+      TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS: "false"
+      TORCHINDUCTOR_AUTOGRAD_CACHE: "0"
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+    runbook: |
+      Validated with `vllm/vllm-torchtpu:v0.29.0` on a GKE `ct6e-standard-8t`
+      node (2x4 topology), with the HF cache, `VLLM_XLA_CACHE_PATH` and
+      `VLLM_TORCH_COMPILE_CACHE_DIR` on a mounted volume so warm restarts skip
+      compilation. The first start compiles the TPU graphs for every batch
+      shape, hence the hour-long engine-ready timeout.
+
+      The recipe benchmarks three random-dataset workloads with the InferenceX
+      serving client, all at a maximum concurrency of 64: 1K input / 1K output
+      (320 prompts), 1K / 8K (180 prompts) and 8K / 1K (180 prompts). The BF16
+      weights (~65 GB) also fit a 4-chip v6e-4 (2x2) at TP=4; the recipe uses
+      TP=8 for more KV cache and lower latency.
 
 guide: |
   ## Overview
@@ -154,11 +210,14 @@ guide: |
   uv pip install -U vllm --torch-backend auto
   ```
 
-  ### TPU (Trillium / v6e)
-  Use the official vLLM TPU image. The 32B model is served on a `v6e-4` slice (`--topology 2x2`, 4 chips, TP=4).
+  ### Cloud TPU (Trillium / Ironwood)
+  Cloud TPUs serve through [vLLM TorchTPU](https://github.com/vllm-project/vllm-torchtpu), from PyPI (Python 3.12) or the `vllm/vllm-torchtpu` image:
   ```bash
-  export HF_HOME=/dev/shm
-  export HF_TOKEN=<your HF token>
+  uv venv --python 3.12
+  source .venv/bin/activate
+  uv pip install vllm-torchtpu --torch-backend cpu
+  # or
+  docker pull vllm/vllm-torchtpu:latest
   ```
 
   ### Intel XPU (B60 / B70)
@@ -169,45 +228,29 @@ guide: |
 
   ## Deployment Configurations
 
-  ### TPU v6e (Trillium, 2x2 slice, TP=4)
-  Verified end-to-end on a 4-chip v6e slice.
+  ### Cloud TPU v6e (Trillium, v6e-8, TP=8)
+  The [tpu-recipes vLLM-TorchTPU deployment](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/vLLM-TorchTPU/Qwen3-32B/single-host) runs on a `ct6e-standard-8t` node (2x4 topology). Its full flag set is the Trillium **tpu-recipes** preset. A v6e-4 (2x2) also holds the BF16 weights at `--tensor-parallel-size 4`, with less room for KV cache.
   ```bash
-  export HF_HOME=/dev/shm
-  export HF_TOKEN=<your HF token>
-  export TP=4
-  export MAX_MODEL_LEN=4096
-  vllm serve Qwen/Qwen3-32B \
-    --seed 42 \
-    --gpu-memory-utilization 0.98 \
-    --max-num-batched-tokens 2048 \
-    --max-num-seqs 256 \
-    --tensor-parallel-size $TP \
-    --max-model-len $MAX_MODEL_LEN
+  docker run -itd --name qwen3-32b-tpu \
+    --privileged --network host --ipc=host \
+    -v /dev/shm:/dev/shm \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    -e HF_TOKEN=$HF_TOKEN \
+    vllm/vllm-torchtpu:latest \
+    vllm serve Qwen/Qwen3-32B \
+      --tensor-parallel-size 8 \
+      --attention-backend CUSTOM \
+      --kv-cache-dtype fp8 \
+      --max-model-len 16384 \
+      --max-num-seqs 64 \
+      --max-num-batched-tokens 8192 \
+      --async-scheduling \
+      --enable-prefix-caching
   ```
+  The image's default command is a shell, so `vllm serve` is passed explicitly. The first start compiles the TPU graphs and takes several minutes.
 
-  ### TPU v7 (Ironwood, single host, TP=2)
-  Verified end-to-end on a single Ironwood host (`tpu7x-standard-1t`, topology `1x1x1`). Served via the OpenAI API server entrypoint.
-  ```bash
-  export HF_HOME=/data
-  export HUGGING_FACE_HUB_TOKEN=<your HF token>
-  export LAYOUT_Q_PROJ_AS_NDH=1
-  export USE_BATCHED_RPA_KERNEL=1
-  vllm serve Qwen/Qwen3-32B \
-    --host 0.0.0.0 \
-    --port 8000 \
-    --seed 42 \
-    --tensor-parallel-size 2 \
-    --data-parallel-size 1 \
-    --max-model-len 9216 \
-    --max-num-batched-tokens 4096 \
-    --max-num-seqs 135 \
-    --gpu-memory-utilization 0.98 \
-    --block-size 256 \
-    --kv-cache-dtype fp8 \
-    --no-enable-prefix-caching \
-    --async-scheduling
-  ```
-  > Ironwood support ships in the nightly TPU image (e.g. `vllm/vllm-tpu:nightly-20260330-2f76400-8c0b626`).
+  ### Cloud TPU v7 (Ironwood, TP=2)
+  The [tpu-recipes Ironwood deployment](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/ironwood/vLLM/Qwen3-32B) serves TP=2 on one chip (two TensorCores, topology `1x1x1`), with an FP8 KV cache, a 9,216-token context and 256-token blocks. It was validated with the earlier vLLM JAX image (`vllm/vllm-tpu`); the builder renders the same layout for vLLM TorchTPU.
 
   ### Single node (BF16, TP=2)
   ```bash
@@ -236,8 +279,8 @@ guide: |
 
   ## Configuration Tips
 
-  - `--max-model-len 4096` keeps memory in check on a 4-chip v6e slice; native context is 40K — raise it if you have headroom.
-  - vLLM uses 90% of device memory by default; the TPU recipe pushes `--gpu-memory-utilization 0.98` to maximize KV cache.
+  - Native context is 40K; on TPU, `--max-model-len` also sets the largest compiled shape, so keep it to what you serve (the Trillium recipe uses 16,384).
+  - `--kv-cache-dtype fp8` roughly doubles the KV cache on TPU, as in both tpu-recipes deployments.
   - `--max-num-batched-tokens` and `--max-num-seqs` tune batch throughput vs latency.
   - For thinking mode Qwen recommends `temperature=0.6, top_p=0.95, top_k=20`; for non-thinking, `temperature=0.7, top_p=0.8`.
 
@@ -259,5 +302,6 @@ guide: |
   ## References
 
   - [Model card](https://huggingface.co/Qwen/Qwen3-32B)
-  - [Qwen3 on Trillium (v6e)](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Qwen3)
+  - [Qwen3-32B on Trillium (v6e), vLLM-TorchTPU](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/vLLM-TorchTPU/Qwen3-32B/single-host)
   - [Qwen3-32B on Ironwood (v7)](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/ironwood/vLLM/Qwen3-32B)
+  - [vLLM TorchTPU documentation](https://vllm-torchtpu.readthedocs.io/en/latest/)

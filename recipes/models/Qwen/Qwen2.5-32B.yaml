@@ -4,7 +4,7 @@ meta:
   provider: "Qwen"
   description: "Qwen2.5 32B dense base (pretrained) language model for text completion — verified on TPU v6e (Trillium)."
   date_added: 2026-06-05
-  date_updated: 2026-06-04
+  date_updated: 2026-12-08
   tasks:
     - text
   performance_headline: "Verified on TPU v6e (Trillium) with BF16, TP=4 on a 2x2 slice"
@@ -51,7 +51,11 @@ kv_offload_support:
 
 hardware_overrides: {}
 
-strategy_overrides: {}
+strategy_overrides:
+  single_node_tp:
+    # The tpu-recipes Trillium deployment shards the BF16 weights TP=4 on a
+    # v6e-4 (2x2); on the 8-chip profile that uses half the chips.
+    tp: { trillium: 4 }
 
 guide: |
   ## Overview
@@ -67,30 +71,36 @@ guide: |
   uv pip install -U vllm --torch-backend auto
   ```
 
-  ### TPU (Trillium / v6e)
-  Use the official vLLM TPU image. The 32B model is served on a `v6e-4` slice (`--topology 2x2`, 4 chips, TP=4).
+  ### Cloud TPU (Trillium / v6e)
+  Cloud TPUs serve through [vLLM TorchTPU](https://github.com/vllm-project/vllm-torchtpu), from PyPI (Python 3.12) or the `vllm/vllm-torchtpu` image. The 32B model is served on a `v6e-4` slice (topology `2x2`, 4 chips, TP=4).
   ```bash
-  export HF_HOME=/dev/shm
-  export HF_TOKEN=<your HF token>
+  uv venv --python 3.12
+  source .venv/bin/activate
+  uv pip install vllm-torchtpu --torch-backend cpu
+  # or
+  docker pull vllm/vllm-torchtpu:latest
   ```
 
   ## Deployment Configurations
 
-  ### TPU v6e (Trillium, 2x2 slice, TP=4)
-  Verified end-to-end on a 4-chip v6e slice.
+  ### Cloud TPU v6e (Trillium, 2x2 slice, TP=4)
+  The [tpu-recipes Trillium deployment](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Qwen2.5-32B) serves the model on a 4-chip v6e slice. It was validated with the earlier vLLM JAX image (`vllm/vllm-tpu`); with vLLM TorchTPU the same flags read:
   ```bash
-  export HF_HOME=/dev/shm
-  export HF_TOKEN=<your HF token>
-  export TP=4
-  export MAX_MODEL_LEN=4096
-  vllm serve Qwen/Qwen2.5-32B \
-    --seed 42 \
-    --gpu-memory-utilization 0.98 \
-    --max-num-batched-tokens 2048 \
-    --max-num-seqs 128 \
-    --tensor-parallel-size $TP \
-    --max-model-len $MAX_MODEL_LEN
+  docker run -itd --name qwen2.5-32b-tpu \
+    --privileged --network host --ipc=host \
+    -v /dev/shm:/dev/shm \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    -e HF_TOKEN=$HF_TOKEN \
+    vllm/vllm-torchtpu:latest \
+    vllm serve Qwen/Qwen2.5-32B \
+      --tensor-parallel-size 4 \
+      --max-model-len 4096 \
+      --max-num-batched-tokens 2048 \
+      --max-num-seqs 128 \
+      --gpu-memory-utilization 0.98 \
+      --seed 42
   ```
+  The image's default command is a shell, so `vllm serve` is passed explicitly. The first start compiles the TPU graphs and takes a few minutes.
 
   ### Single GPU / node (BF16)
   ```bash
@@ -126,3 +136,4 @@ guide: |
 
   - [Model card](https://huggingface.co/Qwen/Qwen2.5-32B)
   - [Qwen2.5-32B on Trillium (v6e)](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Qwen2.5-32B)
+  - [vLLM TorchTPU documentation](https://vllm-torchtpu.readthedocs.io/en/latest/)

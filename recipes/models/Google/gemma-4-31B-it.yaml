@@ -4,7 +4,7 @@ meta:
   provider: "Google"
   description: "Google's unified multimodal Gemma 4 dense model (31B) with native text, image, and audio, plus thinking mode and tool-use protocol."
   date_added: 2026-04-02
-  date_updated: 2026-09-09
+  date_updated: 2026-12-08
   tasks:
     - multimodal
     - text
@@ -44,6 +44,15 @@ features:
       - "gemma4"
       - "--chat-template"
       - "examples/tool_chat_template_gemma4.jinja"
+    # vLLM-TorchTPU installs vLLM as a package, so the source tree's
+    # examples/ template isn't there; tpu-recipes serves Gemma 4 tool
+    # calling with the parser alone.
+    hardware_overrides:
+      tpu:
+        args:
+          - "--enable-auto-tool-choice"
+          - "--tool-call-parser"
+          - "gemma4"
   reasoning:
     description: "Enable structured thinking/reasoning output"
     args:
@@ -160,7 +169,10 @@ hardware_overrides:
 
 strategy_overrides:
   single_node_tp:
-    tp: 1
+    # One GPU holds the BF16 weights. The tpu-recipes deployments shard them
+    # TP=8 over a Trillium v6e-8 and TP=2 per replica on an Ironwood
+    # tpu7x-standard-4t (two TensorCores, 192 GB).
+    tp: { default: 1, trillium: 8, ironwood: 2 }
 
 guide: |
   ## Overview
@@ -185,7 +197,7 @@ guide: |
   MoE:
   - `google/gemma-4-26B-A4B-it` (26B total / 4B active)
 
-  TPU support is provided through [vLLM TPU](https://github.com/vllm-project/tpu-inference) with recipes for [Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4) and [Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/).
+  On Cloud TPU, Gemma 4 is served by [vLLM TorchTPU](https://github.com/vllm-project/vllm-torchtpu). The builder uses the layouts of the tpu-recipes deployments for [Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4) (TP=8) and [Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/) (TP=2 per replica), which were validated with the earlier vLLM JAX image (`vllm/vllm-tpu`).
 
   ## Prerequisites
 
@@ -214,8 +226,9 @@ guide: |
   docker pull vllm/vllm-openai:gemma4-0505-cu130  # NVIDIA Blackwell (B200/B300, CUDA 13.0)
   docker pull vllm/vllm-openai-rocm:latest   # AMD
   docker pull vllm/vllm-openai-xpu:latest # Intel XPU (B60 / B70)
+  docker pull vllm/vllm-torchtpu:latest # Cloud TPU (Trillium / Ironwood)
   ```
-  TPU images are published separately by [vllm-project/tpu-inference](https://github.com/vllm-project/tpu-inference); see the Trillium / Ironwood tpu-recipes below for the pinned tag.
+  On Cloud TPU, `uv pip install vllm-torchtpu --torch-backend cpu` (Python 3.12) is the pip equivalent.
 
   ## Deployment Configurations
 
@@ -310,18 +323,20 @@ guide: |
   ```
 
   ### Docker (Cloud TPU — Trillium / Ironwood)
-  TPU uses the separate `vllm/vllm-tpu` image (no pip wheel). Pull the tag specified by the upstream [Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4) or [Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/) recipe, then run:
+  TPU serves through the vLLM-TorchTPU image. Its default command is a shell, so pass `vllm serve` explicitly:
   ```bash
   docker run -itd --name gemma4-tpu \
-    --privileged --network host --shm-size 16G \
-    -v /dev/shm:/dev/shm -e HF_TOKEN=$HF_TOKEN \
-    vllm/vllm-tpu:latest \
-      --model google/gemma-4-31B-it \
+    --privileged --network host --ipc=host \
+    -v /dev/shm:/dev/shm \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    -e HF_TOKEN=$HF_TOKEN \
+    vllm/vllm-torchtpu:latest \
+    vllm serve google/gemma-4-31B-it \
       --tensor-parallel-size 8 \
       --max-model-len 16384 \
-      --disable_chunked_mm_input \
       --host 0.0.0.0 --port 8000
   ```
+  `--tensor-parallel-size 8` fills a Trillium v6e-8; on an Ironwood tpu7x-standard-4t, use `2` per replica. The first start compiles the TPU graphs and takes several minutes.
 
   ## Client Usage
 
@@ -419,3 +434,4 @@ guide: |
   - [vLLM Gemma 4 tool-call template](https://github.com/vllm-project/vllm/blob/main/examples/tool_chat_template_gemma4.jinja)
   - [TPU recipes: Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4)
   - [TPU recipes: Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/)
+  - [vLLM TorchTPU documentation](https://vllm-torchtpu.readthedocs.io/en/latest/)

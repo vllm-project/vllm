@@ -4,7 +4,7 @@ meta:
   provider: "Google"
   description: "Google's encoder-free unified Gemma 4 dense model (12B) with native text, image, and audio, plus thinking mode and tool-use protocol."
   date_added: 2026-06-03
-  date_updated: 2026-09-09
+  date_updated: 2026-12-08
   tasks:
     - multimodal
     - text
@@ -138,7 +138,7 @@ guide: |
 
   > **Context length**: this recipe pins `context_length` to the value in `config.json` (`max_position_embeddings = 131072`, i.e. 128K). The Gemma 4 model card markets the 12B at up to 256K — raise `--max-model-len` only if your vLLM build accepts it.
 
-  TPU support is provided through [vLLM TPU](https://github.com/vllm-project/tpu-inference) with recipes for [Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4) and [Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/).
+  On Cloud TPU, Gemma 4 is served by [vLLM TorchTPU](https://github.com/vllm-project/vllm-torchtpu), but the tpu-recipes deployments for [Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4) and [Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/) cover only the 31B and 26B-A4B models; the 12B is not yet verified on TPU.
 
   > **Nightly required**: support for the encoder-free 12B Unified model landed in [vllm-project/vllm#44429](https://github.com/vllm-project/vllm/pull/44429) and has not yet shipped in a stable release. Use the pinned Docker image (recommended) or a nightly pip wheel.
 
@@ -149,7 +149,6 @@ guide: |
   docker pull vllm/vllm-openai:gemma4-unified            # NVIDIA (CUDA 13; append -cu129 for CUDA 12.9 hosts)
   docker pull vllm/vllm-openai-xpu:latest                # Intel XPU (B60 / B70)
   ```
-  TPU images are published separately by [vllm-project/tpu-inference](https://github.com/vllm-project/tpu-inference); see the Trillium / Ironwood tpu-recipes below for the pinned tag.
 
   ### pip (nightly, NVIDIA CUDA)
   ```bash
@@ -226,19 +225,6 @@ guide: |
     --tensor-parallel-size 2
   ```
 
-  ### Docker (Cloud TPU — Trillium / Ironwood)
-  TPU uses the separate `vllm/vllm-tpu` image (no pip wheel). Pull the tag specified by the upstream [Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4) or [Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/) recipe, then run:
-  ```bash
-  docker run -itd --name gemma4-tpu \
-    --privileged --network host --shm-size 16G \
-    -v /dev/shm:/dev/shm -e HF_TOKEN=$HF_TOKEN \
-    vllm/vllm-tpu:latest \
-      --model google/gemma-4-12B-it \
-      --max-model-len 16384 \
-      --disable_chunked_mm_input \
-      --host 0.0.0.0 --port 8000
-  ```
-
   ## Client Usage
 
   ### Text Generation
@@ -309,5 +295,3 @@ guide: |
   - [Assistant (MTP draft) model](https://huggingface.co/google/gemma-4-12B-it-assistant)
   - [Gemma docs](https://ai.google.dev/gemma/docs)
   - [vLLM Gemma 4 tool-call template](https://github.com/vllm-project/vllm/blob/main/examples/tool_chat_template_gemma4.jinja)
-  - [TPU recipes: Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4)
-  - [TPU recipes: Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/)

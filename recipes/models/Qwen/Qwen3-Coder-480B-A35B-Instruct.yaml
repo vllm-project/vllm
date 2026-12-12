@@ -4,7 +4,7 @@ meta:
   provider: "Qwen"
   description: "Large coder MoE with 480B total / 35B active parameters, strong tool-use and code generation capabilities."
   date_added: 2025-07-23
-  date_updated: 2026-04-17
+  date_updated: 2026-12-08
   tasks:
     - text
   performance_headline: "HumanEval 0.939, MBPP 0.918 (FP8). Recommended FP8 on 8x H200/H20 via DP=8"
@@ -15,6 +15,10 @@ meta:
     mi325x: verified
     mi355x: verified
     ironwood: verified
+  # The TPU deployments (tpu-recipes and vLLM-TorchTPU CI) serve the FP8
+  # checkpoint on one Ironwood host; BF16 needs two.
+  default_variant:
+    ironwood: fp8
 
 model:
   model_id: "Qwen/Qwen3-Coder-480B-A35B-Instruct"
@@ -94,14 +98,68 @@ hardware_overrides:
     extra_env:
       VLLM_ROCM_USE_AITER: "1"
 
+# Pure TP on one Ironwood host can't hold the weights: BF16 (~960 GB) exceeds
+# the host's 768 GiB of HBM, and the FP8 checkpoint's TP=4 cap (block_n above)
+# leaves 4 x 96 GiB for its ~480 GB. tpu-recipes and the vLLM-TorchTPU CI
+# serve FP8 with TP=8 + EP, which the Tensor + Expert Parallel strategy renders.
+strategy_hardware:
+  single_node_tp:
+    ironwood: unsupported
+
 strategy_overrides: {}
+
+presets:
+  ironwood_torchtpu:
+    label: "vLLM-TorchTPU CI"
+    hardware: ironwood
+    strategy: single_node_tep
+    variants: [fp8]
+    workload: "Random 1k/1k, 1k/8k and 8k/1k at concurrency 64"
+    description: "The vLLM-TorchTPU nightly benchmark on one v7x-8 host: FP8 weights and KV cache, TP=8 + EP, the batched RPA attention kernel, a 10,240-token context and async scheduling without prefix caching."
+    source:
+      label: "vLLM-TorchTPU: qwen3-coder-480b-fp8-tp8-ep.sh"
+      href: "https://github.com/vllm-project/vllm-torchtpu/blob/61fafa7d90/scripts/vllm/benchmarking/configs/qwen3-coder-480b-fp8-tp8-ep.sh"
+      revision: 61fafa7d90
+    args:
+      - "--quantization"
+      - "fp8"
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--attention-backend"
+      - "CUSTOM"
+      - "--max-model-len"
+      - "10240"
+      - "--max-num-batched-tokens"
+      - "8192"
+      - "--max-num-seqs"
+      - "128"
+      - "--gpu-memory-utilization"
+      - "0.95"
+      - "--async-scheduling"
+      - "--no-enable-prefix-caching"
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+    runbook: |
+      vLLM-TorchTPU runs this configuration in its nightly performance and
+      accuracy pipeline on a `v7x-8` host (2x2x1, four chips, eight
+      TensorCores). It benchmarks 1K/1K, 1K/8K and 8K/1K random workloads
+      (input and output lengths sampled from 80–100% of nominal) with 320
+      prompts at a concurrency of 64 and greedy sampling, and checks accuracy
+      with MMLU-Pro. `--max-num-seqs 128` covers the evaluation's 128
+      concurrent requests. The first start compiles the TPU graphs, hence
+      the two-hour engine-ready timeout.
+
+      The [tpu-recipes Ironwood deployment](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/ironwood/vLLM/Qwen3-Coder-480B-A35B)
+      uses the same layout on GKE. It was validated with the earlier vLLM JAX
+      image (`vllm/vllm-tpu`), whose `LIBTPU_INIT_ARGS` XLA flags don't apply
+      to vLLM TorchTPU.
 
 guide: |
   ## Overview
 
   [Qwen3-Coder](https://github.com/QwenLM/Qwen3-Coder) is an advanced large language model created by the Qwen team. `Qwen3-Coder-480B-A35B-Instruct` is the flagship coder MoE with 480B total / 35B active parameters. vLLM supports it including tool calling; the guide below covers BF16 and FP8 serving on NVIDIA and AMD GPUs.
 
-  TPU support is provided through [vLLM TPU](https://github.com/vllm-project/tpu-inference) with a recipe for [Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/ironwood/vLLM/Qwen3-Coder-480B-A35B). The Ironwood docker command rendered by the hardware picker uses the `vllm/vllm-tpu` image; pin to the tag specified by the upstream recipe.
+  On Cloud TPU, the model is served by [vLLM TorchTPU](https://github.com/vllm-project/vllm-torchtpu) (`vllm/vllm-torchtpu` image, or `uv pip install vllm-torchtpu --torch-backend cpu` on Python 3.12). Both the tpu-recipes [Ironwood deployment](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/ironwood/vLLM/Qwen3-Coder-480B-A35B) and the vLLM-TorchTPU nightly CI serve the FP8 checkpoint on one Ironwood host (four chips, eight TensorCores) with TP=8 + expert parallelism, which is what the builder renders for Ironwood. The CI's full flag set is the Ironwood **vLLM-TorchTPU CI** preset.
 
   ## Prerequisites
 
@@ -204,3 +262,4 @@ guide: |
   - [Qwen3-Coder GitHub](https://github.com/QwenLM/Qwen3-Coder)
   - [EvalPlus](https://github.com/evalplus/evalplus)
   - [TPU recipes: Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/ironwood/vLLM/Qwen3-Coder-480B-A35B)
+  - [vLLM TorchTPU v7x serving recipes](https://vllm-torchtpu.readthedocs.io/en/latest/deployment/v7x_recipes/)

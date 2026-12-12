@@ -4,7 +4,7 @@ meta:
   provider: "Qwen"
   description: "Qwen3 4B dense model with hybrid thinking/non-thinking modes — fits on a single TPU v6e chip, one GPU or one Xeon 6 NUMA node."
   date_added: 2025-10-15
-  date_updated: 2026-09-12
+  date_updated: 2026-12-08
   tasks:
     - text
   performance_headline: "Verified on TPU v6e (Trillium) with BF16 on a single chip"
@@ -102,30 +102,36 @@ guide: |
   ### pip (Intel Xeon 6 CPUs)
   For Intel and AMD x86 CPUs, follow the [CPU pre-built wheels](https://docs.vllm.ai/en/latest/getting_started/installation/cpu/#pre-built-wheels) installation instructions.
 
-  ### TPU (Trillium / v6e)
-  Use the official vLLM TPU image. The 4B model fits on a single v6e chip (`v6e-1`, `--topology 1x1`).
+  ### Cloud TPU (Trillium / v6e)
+  Cloud TPUs serve through [vLLM TorchTPU](https://github.com/vllm-project/vllm-torchtpu), from PyPI (Python 3.12) or the `vllm/vllm-torchtpu` image. The 4B model fits on a single v6e chip (`v6e-1`, topology `1x1`).
   ```bash
-  export HF_HOME=/dev/shm
-  export HF_TOKEN=<your HF token>
+  uv venv --python 3.12
+  source .venv/bin/activate
+  uv pip install vllm-torchtpu --torch-backend cpu
+  # or
+  docker pull vllm/vllm-torchtpu:latest
   ```
 
   ## Deployment Configurations
 
-  ### TPU v6e (Trillium, single chip, TP=1)
-  Verified end-to-end on a single v6e chip.
+  ### Cloud TPU v6e (Trillium, single chip, TP=1)
+  The [tpu-recipes Trillium deployment](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Qwen3) serves the model on one v6e chip. It was validated with the earlier vLLM JAX image (`vllm/vllm-tpu`); with vLLM TorchTPU the same flags read:
   ```bash
-  export HF_HOME=/dev/shm
-  export HF_TOKEN=<your HF token>
-  export TP=1
-  export MAX_MODEL_LEN=4096
-  vllm serve Qwen/Qwen3-4B \
-    --seed 42 \
-    --gpu-memory-utilization 0.98 \
-    --max-num-batched-tokens 1024 \
-    --max-num-seqs 128 \
-    --tensor-parallel-size $TP \
-    --max-model-len $MAX_MODEL_LEN
+  docker run -itd --name qwen3-4b-tpu \
+    --privileged --network host --ipc=host \
+    -v /dev/shm:/dev/shm \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    -e HF_TOKEN=$HF_TOKEN \
+    vllm/vllm-torchtpu:latest \
+    vllm serve Qwen/Qwen3-4B \
+      --tensor-parallel-size 1 \
+      --max-model-len 4096 \
+      --max-num-batched-tokens 1024 \
+      --max-num-seqs 128 \
+      --gpu-memory-utilization 0.98 \
+      --seed 42
   ```
+  The image's default command is a shell, so `vllm serve` is passed explicitly. The first start compiles the TPU graphs and takes a few minutes.
 
   ### Single GPU (BF16)
   ```bash
@@ -174,3 +180,4 @@ guide: |
 
   - [Model card](https://huggingface.co/Qwen/Qwen3-4B)
   - [Qwen3 on Trillium (v6e)](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Qwen3)
+  - [vLLM TorchTPU documentation](https://vllm-torchtpu.readthedocs.io/en/latest/)
