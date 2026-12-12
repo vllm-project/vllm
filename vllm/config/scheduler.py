@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
-SchedulerPolicy = Literal["fcfs", "priority"]
+SchedulerPolicy = Literal["fcfs", "priority", "peek-lpm", "peek"]
 
 
 @config
@@ -204,7 +204,37 @@ class SchedulerConfig:
     - "fcfs" means first come first served, i.e. requests are handled in order 
       of arrival.
     - "priority" means requests are handled based on given priority (lower
-      value means earlier handling) and time of arrival deciding any ties)."""
+      value means earlier handling) and time of arrival deciding any ties).
+    - "peek-lpm" means longest-prefix-match: on each step that can admit a
+      request, the waiting queue is reordered so requests with the deepest
+      cached prefix are admitted first (ties by arrival). There is no bound
+      on waiting: under sustained load, requests without a cached prefix wait
+      while cached ones keep arriving. Unlike `cache_aware_admission_window`,
+      it ignores `cache_aware_admission_threshold`. Requests that hold KV
+      blocks, or that may load KV asynchronously while async KV load limits
+      are set, are queued separately and not reordered. The waiting queue is
+      kept as a radix tree of block hashes, so with a single full-attention
+      KV cache group one walk of it gives every request's cached prefix,
+      checking each shared block once. With a KV connector that publishes KV
+      cache events for its CPU tier (LMCache's multi-process connector as
+      the `lmcache` package provides it, or vLLM's CPU offloading with
+      `self_describing_kv_events`), a prefix there
+      counts past the GPU hit, in whole chunks the connector loads; at equal
+      depth the deeper GPU hit goes first. Disk or remote data counts once it
+      is back on CPU. Needs prefix caching (without it, runs as fcfs) and the
+      optional `peek-kv` package (`pip install vllm[peek]`).
+    - "peek" is PEEK's cluster order, on the same steps and from the same
+      tree as "peek-lpm": requests with a cached prefix go ahead of cold
+      ones, and within each, requests that share a prefix of at least 32
+      tokens with other waiting requests are kept together in the cluster
+      lane, larger and deeper clusters first. An oldest-first fairness lane
+      (warm ahead of cold) is interleaved into the order at a share peek-kv
+      adapts each step (0.15 to 0.6): more when many requests are outside any
+      cluster or the oldest of them has waited long. The lane takes warm
+      requests first, so under sustained warm load a cold request still waits
+      behind warm ones, as under "peek-lpm". It counts the same
+      CPU tier as "peek-lpm": a prefix there makes its request, or its
+      cluster, warm."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to

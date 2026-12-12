@@ -103,6 +103,12 @@ class PrefixLMScheduler(Scheduler):
         request.block_hashes.clear()
         request.update_block_hashes()
 
+    def _peek_hit_cap(self, request: Request) -> int:
+        # As `_get_local_prefix_cache_hit`: hits stop at the prefix end.
+        cap = super()._peek_hit_cap(request)
+        prefix_len = _request_prefix_lm_len(request)
+        return cap if prefix_len is None else min(cap, prefix_len)
+
     def _get_local_prefix_cache_hit(
         self, request: Request, max_cache_hit_length: int | None = None
     ) -> tuple[KVCacheBlocks, int, int, bool]:
