@@ -992,12 +992,34 @@ class PaddleOCRVLForConditionalGeneration(
 
         raise ValueError("Only image modality is supported")
 
+    @staticmethod
+    def _get_text_config(config: PreTrainedConfig) -> PreTrainedConfig:
+        """Return the language-model config, flattening a nested text config.
+
+        The in-tree `PaddleOCRVLConfig` nests the language-model fields under
+        `text_config`, while the upstream remote-code config keeps them flat on
+        the top-level object (its `sub_configs` only declares `vision_config`).
+        `get_text_config()` returns the object itself for the flat layout, so
+        derive a `PaddleOCRTextConfig` from it, keeping the top-level
+        `tie_word_embeddings` (the text config defaults to `True`).
+        """
+        text_config = config.get_text_config()
+        if isinstance(text_config, PaddleOCRTextConfig):
+            return text_config
+
+        flat = text_config.to_dict()
+        for key in ("model_type", "architectures", "vision_config"):
+            flat.pop(key, None)
+        flat["tie_word_embeddings"] = getattr(config, "tie_word_embeddings", False)
+        return PaddleOCRTextConfig(**flat)
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
 
         self.config = config
+        text_config = self._get_text_config(config)
 
         with self._mark_tower_model(vllm_config, "image"):
             self.visual = SiglipVisionModel(
@@ -1006,7 +1028,7 @@ class PaddleOCRVLForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "visual"),
             )
             self.mlp_AR = Projector(
-                config.text_config,
+                text_config,
                 config.vision_config,
                 prefix=maybe_prefix(prefix, "mlp_AR"),
             )
@@ -1021,7 +1043,7 @@ class PaddleOCRVLForConditionalGeneration(
             )
             self.language_model = init_vllm_registered_model(
                 vllm_config=vllm_config,
-                hf_config=config.text_config,
+                hf_config=text_config,
                 architectures=["TransformersForCausalLM"],
                 prefix=maybe_prefix(prefix, "language_model"),
             )
