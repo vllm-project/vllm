@@ -16,6 +16,7 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 
 import json
 import os
+import threading
 from collections.abc import Iterable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, ClassVar
@@ -47,6 +48,7 @@ from vllm.v1.kv_offload.tiering.fs.io import (
     batch_load_block,
     batch_store_block,
     probe_o_direct,
+    probe_o_direct_read,
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
 
@@ -177,19 +179,21 @@ class FileSystemTierManager(SecondaryTierManager):
                         self.file_mapper.get_run_config(), f, indent=2, sort_keys=True
                     )
 
+        self._root_dir = root_dir
+        self._o_direct_lock = threading.Lock()
+        self._use_o_direct: bool | None = None
+
         # Prefer O_DIRECT to bypass the page cache, but fall back to buffered
         # I/O on filesystems that reject it (e.g. overlayfs, some NFS mounts)
-        # rather than failing every block.
-        # This can result in a write as part of the probe even if we are in
-        # read only mode.
-        self._use_o_direct = probe_o_direct(os.path.dirname(config_path))
-        if not self._use_o_direct:
-            logger.warning(
-                "O_DIRECT is not supported at '%s'; falling back to buffered "
-                "I/O for the '%s' KV offload tier.",
-                root_dir,
-                tier_type,
-            )
+        # rather than failing every block. Read-only tiers probe via O_RDONLY
+        # so they never write to the cache or lose O_DIRECT on read-only mounts;
+        # if config_path does not exist yet, probing is deferred to first load.
+        if self.access_mode.can_write:
+            self._record_o_direct_result(probe_o_direct(os.path.dirname(config_path)))
+        else:
+            probed = probe_o_direct_read(config_path)
+            if probed is not None:
+                self._record_o_direct_result(probed)
 
         self._pool = DualQueueThreadPool(
             n_read_threads,
@@ -200,6 +204,29 @@ class FileSystemTierManager(SecondaryTierManager):
         self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
         # Set while drain_jobs() / shutdown waits on the pool
         self._draining = False
+
+    def _record_o_direct_result(self, supported: bool) -> bool:
+        self._use_o_direct = supported
+        if not supported:
+            logger.warning(
+                "O_DIRECT is not supported at '%s'; falling back to buffered "
+                "I/O for the '%s' KV offload tier.",
+                self._root_dir,
+                self.tier_type,
+            )
+        return supported
+
+    def _resolve_read_o_direct(self, sample_path: str) -> bool:
+        use_o_direct = self._use_o_direct
+        if use_o_direct is not None:
+            return use_o_direct
+        with self._o_direct_lock:
+            if self._use_o_direct is not None:
+                return self._use_o_direct
+            probed = probe_o_direct_read(sample_path)
+            if probed is None:
+                return False
+            return self._record_o_direct_result(probed)
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
@@ -217,6 +244,7 @@ class FileSystemTierManager(SecondaryTierManager):
         offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
 
         def store_task() -> None:
+            assert self._use_o_direct is not None
             self._job_block_counts[job_id] = batch_store_block(
                 paths,
                 self._primary_kv_view,
@@ -254,6 +282,7 @@ class FileSystemTierManager(SecondaryTierManager):
             paths = [self.file_mapper.get_file_name(k) for k in keys]
             offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
             assert len(paths) == len(offsets)
+            use_o_direct = self._resolve_read_o_direct(paths[0]) if paths else False
 
             try:
                 batch_load_block(
@@ -261,7 +290,7 @@ class FileSystemTierManager(SecondaryTierManager):
                     self._primary_kv_view,
                     offsets,
                     self._block_size,
-                    self._use_o_direct,
+                    use_o_direct,
                 )
             except OSError as exc:
                 # Runs on the pool worker thread. Record how many blocks loaded
