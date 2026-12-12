@@ -68,6 +68,8 @@ class NoSignalServer(uvicorn.Server):
         self.peer_loads = peer_loads
         self._accept_tasks: set[asyncio.Task] = set()
         self._connecting = 0
+        self.shutdown_requested = False
+        self.fatal_engine_error: BaseException | None = None
         self.startup_complete = asyncio.Event()
         self.cancel_startup: Callable[[], None] = lambda: None
         self._exit_after_startup = False
@@ -196,6 +198,11 @@ async def _readable(loop: asyncio.AbstractEventLoop, sock: socket.socket) -> Non
         loop.remove_reader(sock)
 
 
+def _fatal_engine_error(server: NoSignalServer) -> BaseException | None:
+    """Return the error that caused EngineCore to terminate the HTTP server."""
+    return server.fatal_engine_error
+
+
 async def serve_http(
     app: FastAPI,
     sock: socket.socket | None,
@@ -265,6 +272,8 @@ async def serve_http(
         if shutdown_event.is_set():
             return
         logger.info_once("[shutdown] API server: shutdown triggered")
+        # Record intentional shutdown before the engine starts stopping.
+        server.shutdown_requested = True
         shutdown_event.set()
 
     app.state.request_shutdown = request_shutdown
@@ -290,6 +299,13 @@ async def serve_http(
 
     async def dummy_shutdown() -> None:
         pass
+
+    async def failed_shutdown(
+        error: BaseException, *, shutdown_server: bool = False
+    ) -> None:
+        if shutdown_server:
+            await server.shutdown()
+        raise error
 
     async def handle_shutdown() -> None:
         await shutdown_event.wait()
@@ -327,6 +343,12 @@ async def serve_http(
         shutdown_task = loop.create_task(handle_shutdown())
 
         await server_task
+        fatal_error = _fatal_engine_error(server)
+        if fatal_error is not None:
+            logger.error(
+                "[shutdown] API server: EngineCore died unexpectedly; exiting non-zero"
+            )
+            return failed_shutdown(fatal_error)
         return dummy_shutdown()
     except asyncio.CancelledError:
         port = uvicorn_kwargs["port"]
@@ -339,6 +361,12 @@ async def serve_http(
                 " ".join(process.cmdline()),
             )
         logger.info_once("[shutdown] API server: shutting down FastAPI HTTP server")
+        fatal_error = _fatal_engine_error(server)
+        if fatal_error is not None:
+            logger.error(
+                "[shutdown] API server: EngineCore died unexpectedly; exiting non-zero"
+            )
+            return failed_shutdown(fatal_error, shutdown_server=True)
         return server.shutdown()
     finally:
         if shutdown_task is not None:
@@ -349,7 +377,7 @@ async def serve_http(
             ssl_cert_refresher.stop()
 
 
-async def watchdog_loop(server: uvicorn.Server, engine: EngineClient):
+async def watchdog_loop(server: NoSignalServer, engine: EngineClient):
     """# Watchdog task that runs in the background, checking
     # for error state in the engine. Needed to trigger shutdown
     # if an exception arises is StreamingResponse() generator.
@@ -360,22 +388,34 @@ async def watchdog_loop(server: uvicorn.Server, engine: EngineClient):
         terminate_if_errored(server, engine)
 
 
-def terminate_if_errored(server: uvicorn.Server, engine: EngineClient):
+def terminate_if_errored(
+    server: uvicorn.Server, engine: EngineClient, *, error: BaseException | None = None
+):
     """See discussions here on shutting down a uvicorn server
     https://github.com/encode/uvicorn/discussions/1103
     In this case we cannot await the server shutdown here
     because handler must first return to close the connection
     for this request.
     """
-    engine_errored = engine.errored and not engine.is_running
     keep_alive = (
         envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH or engine.should_keep_api_server_alive
     )
-    if not keep_alive and engine_errored:
-        if isinstance(server, NoSignalServer):
-            server.request_exit()
-        else:
-            server.should_exit = True
+    if keep_alive or (isinstance(server, NoSignalServer) and server.shutdown_requested):
+        return
+    if error is None and not (engine.errored and not engine.is_running):
+        return
+
+    if isinstance(server, NoSignalServer):
+        # Leave exit status during startup to Uvicorn and its lifespan handler.
+        if server.started and server.fatal_engine_error is None:
+            server.fatal_engine_error = (
+                error
+                or engine.dead_error
+                or RuntimeError("EngineCore died unexpectedly without a recorded error")
+            )
+        server.request_exit()
+    else:
+        server.should_exit = True
 
 
 def create_server_socket(
