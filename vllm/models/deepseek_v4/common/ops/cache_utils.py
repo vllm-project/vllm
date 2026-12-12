@@ -28,7 +28,6 @@ from vllm.model_executor.warmup.jit_warmup import (
 )
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
-    TritonPointerInputVariant,
     TritonWarmupTensor,
     VllmTritonJitKernel,
     triton_scalar_specialization_rep,
@@ -818,13 +817,23 @@ class CombineTopkSwaIndicesKernel(
         WINDOW_SIZE: int
         IMAGE_WIDTH: int
         PADDED_TOP_K: int
-        input_variant: TritonPointerInputVariant
 
+    # Every access is a scalar load/store (rows start at ptr + token * stride
+    # with an unspecialized stride), so pointer alignment changes no codegen
+    # while chunked prefill slices these at arbitrary offsets.
     @staticmethod
     @triton.jit(
         do_not_specialize=[
+            "combined_indices_ptr",
             "combined_indices_stride",
+            "combined_lens_ptr",
+            "topk_indices_ptr",
             "topk_indices_stride",
+            "query_start_loc_ptr",
+            "seq_lens_ptr",
+            "gather_lens_ptr",
+            "left_visible_ptr",
+            "right_visible_ptr",
             "M",
             "N",
         ]
@@ -920,10 +929,6 @@ class CombineTopkSwaIndicesKernel(
         self,
         *,
         topk_width: int,
-        topk_indices: bool,
-        query_start_loc: bool,
-        seq_lens: bool,
-        gather_lens: bool,
         compress_ratio: int,
         index_topk: int,
         active_topk_width: int,
@@ -933,19 +938,12 @@ class CombineTopkSwaIndicesKernel(
         topk_width = active_topk_width if compress_ratio == 128 else index_topk
         topk = 0 if compress_ratio == 1 else topk_width
         padded_topk = next_power_of_2(topk_width)
-        input_variant = TritonPointerInputVariant.from_alignment(
-            topk_indices=topk_indices,
-            query_start_loc=query_start_loc,
-            seq_lens=seq_lens,
-            gather_lens=gather_lens,
-        )
         return self.CompileKey(
             TOP_K=topk,
             COMPRESS_RATIO=compress_ratio,
             WINDOW_SIZE=WINDOW_SIZE,
             IMAGE_WIDTH=image_width,
             PADDED_TOP_K=padded_topk,
-            input_variant=input_variant,
         )
 
     def get_warmup_keys(self, vllm_config: Any) -> list[CompileKey]:
@@ -976,26 +974,6 @@ class CombineTopkSwaIndicesKernel(
         # and the in-image bidirectional variant.
         image_widths = [0, image_width] if image_width > 0 else [0]
         return self._trace_dispatch(self.dispatch)(
-            zip_inputs(
-                dict(
-                    topk_indices=True,
-                    query_start_loc=True,
-                    seq_lens=True,
-                    gather_lens=True,
-                ),
-                dict(
-                    topk_indices=True,
-                    query_start_loc=False,
-                    seq_lens=False,
-                    gather_lens=True,
-                ),
-                dict(
-                    topk_indices=False,
-                    query_start_loc=False,
-                    seq_lens=False,
-                    gather_lens=False,
-                ),
-            ),
             compress_ratio=compress_ratios,
             index_topk=index_topk,
             active_topk_width=active_topk_widths,
@@ -1005,17 +983,16 @@ class CombineTopkSwaIndicesKernel(
 
     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
         int32_ptr = TritonWarmupTensor(torch.int32)
-        variant = compile_key.input_variant
         has_image = compile_key.IMAGE_WIDTH > 0
         return dict(
             combined_indices=int32_ptr,
             combined_lens=int32_ptr,
-            topk_indices=variant.pointer(
-                "topk_indices", torch.int32, shape=(1, compile_key.PADDED_TOP_K)
+            topk_indices=TritonWarmupTensor(
+                torch.int32, shape=(1, compile_key.PADDED_TOP_K)
             ),
-            query_start_loc=variant.pointer("query_start_loc", torch.int32),
-            seq_lens=variant.pointer("seq_lens", torch.int32),
-            gather_lens=variant.pointer("gather_lens", torch.int32),
+            query_start_loc=int32_ptr,
+            seq_lens=int32_ptr,
+            gather_lens=int32_ptr,
             M=1,
             N=1,
             TOP_K=compile_key.TOP_K,
