@@ -936,6 +936,32 @@ class TestAudioChunking:
                 min_energy_window_size=1600,
             )
 
+    @pytest.mark.parametrize(
+        "sample_rate, max_clip_duration_s",
+        [
+            (16000, 0.0),      # zero duration -> chunk_size 0
+            (16000, -1.0),     # negative duration -> chunk_size < 0
+            (1, 0.5),          # product < 1 truncates to 0
+        ],
+    )
+    def test_split_audio_rejects_nonpositive_chunk_size(
+        self, sample_rate, max_clip_duration_s
+    ):
+        """A non-positive chunk size makes the split loop index never advance,
+        looping forever and growing chunks until OOM (#73521). It must raise
+        instead.
+        """
+        audio = np.ones(16000 * 65, dtype=np.float32)
+
+        with pytest.raises(ValueError, match="positive chunk size"):
+            split_audio(
+                audio_data=audio,
+                sample_rate=sample_rate,
+                max_clip_duration_s=max_clip_duration_s,
+                overlap_duration_s=1.0,
+                min_energy_window_size=1600,
+            )
+
     def test_split_audio_preserves_boundaries(self):
         """Verify first and last samples are preserved when chunking."""
         audio = np.arange(1120000, dtype=np.float32)  # 70s at 16kHz
