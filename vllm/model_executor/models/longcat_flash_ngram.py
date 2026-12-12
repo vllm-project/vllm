@@ -72,7 +72,6 @@ class NgramEmbedding(nn.Module):
     def _init_ngram_embeddings(self) -> None:
         self.num_embedders = self.k * (self.n - 1)
         oe_dim = self.config.hidden_size // self.num_embedders
-        self.oe_dim = oe_dim
 
         # Exclusive prefix sums of per-embedder table sizes; each embedder's
         # local id is offset into the single concatenated table.
@@ -81,7 +80,6 @@ class NgramEmbedding(nn.Module):
         for s in sizes:
             offsets.append(offsets[-1] + s)
         self._offsets = offsets  # len num_embedders + 1
-        self._sizes = sizes
 
         self.oe_embedder = VocabParallelEmbedding(
             offsets[-1], oe_dim, params_dtype=self._dtype

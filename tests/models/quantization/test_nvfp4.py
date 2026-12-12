@@ -68,7 +68,6 @@ def test_models(example_prompts, model_name) -> None:
     llm = LLM(
         model=model_name,
         max_model_len=MAX_MODEL_LEN,
-        trust_remote_code=True,
         enforce_eager=True,
         quantization="modelopt_fp4",
     )
@@ -109,7 +108,10 @@ SM_100_NVFP4_BACKENDS = [
     "flashinfer_trtllm",
     "flashinfer_cutlass",
     "torch",
+    "cutlass",
 ]
+
+SM_10X_ONLY_NVFP4_BACKENDS = ["flashinfer_cutedsl", "flashinfer_trtllm", "torch"]
 
 
 @pytest.mark.parametrize("model", ["nvidia/Llama-3.1-8B-Instruct-NVFP4"])
@@ -123,13 +125,14 @@ SM_100_NVFP4_BACKENDS = [
         "flashinfer_trtllm",  # the small seq_len ensures trtllm_8x4_layout backend is used
         "flashinfer_cutlass",
         "torch",
+        "cutlass",
     ],
 )
 def test_nvfp4(vllm_runner, model, eager, backend):
-    if backend == "flashinfer_cutedsl" and not (
+    if backend in SM_10X_ONLY_NVFP4_BACKENDS and not (
         current_platform.is_device_capability_family(100)
     ):
-        pytest.skip("The flashinfer_cutedsl backend is only supported on SM10x")
+        pytest.skip(f"The {backend} backend is only supported on SM10x")
 
     if (
         not current_platform.has_device_capability(100)
@@ -140,6 +143,18 @@ def test_nvfp4(vllm_runner, model, eager, backend):
         )
 
     with vllm_runner(model, enforce_eager=eager, linear_backend=backend) as llm:
+        output = llm.generate_greedy(["1 2 3 4 5"], max_tokens=2)
+    assert output[0][1] == "1 2 3 4 5 6"
+
+
+@pytest.mark.skipif(
+    not is_quant_method_supported("modelopt_fp4"),
+    reason="modelopt_fp4 is not supported on this GPU type.",
+)
+def test_nvfp4_confidential_compute(vllm_runner, monkeypatch):
+    """NVFP4 weight processing calls `.cuda()`, which CC mode patches."""
+    monkeypatch.setenv("VLLM_CONFIDENTIAL_COMPUTE", "1")
+    with vllm_runner("nvidia/Llama-3.1-8B-Instruct-NVFP4", enforce_eager=True) as llm:
         output = llm.generate_greedy(["1 2 3 4 5"], max_tokens=2)
     assert output[0][1] == "1 2 3 4 5 6"
 

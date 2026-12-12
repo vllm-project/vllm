@@ -220,10 +220,6 @@ VLM_TEST_SETTINGS = {
         marks=[
             pytest.mark.core_model,
             pytest.mark.cpu_model,
-            # TODO: Remove skip once model has been upstreamed to Transformers
-            pytest.mark.skip(
-                reason="Custom model code is not compatible with Transformers v5"
-            ),
         ],
     ),
     #### Transformers fallback to test
@@ -309,8 +305,6 @@ VLM_TEST_SETTINGS = {
         max_model_len=4096,
         max_num_seqs=2,
         auto_cls=AutoModelForImageTextToText,
-        # The checkpoint's stale `auto_map` points at remote code that no longer exists
-        vllm_runner_kwargs={"trust_remote_code": False},
         hf_processor=AutoProcessor.from_pretrained,
         single_image_prompts=IMAGE_ASSETS.prompts(
             {
@@ -361,7 +355,7 @@ VLM_TEST_SETTINGS = {
         ],
     ),
     "deepseek_vl_v2": VLMTestInfo(
-        models=["vllm-project/deepseek-vl2-tiny"],  # model repo using dynamic module
+        models=["vllm/deepseek-vl2-tiny"],  # model repo using dynamic module
         test_type=(VLMTestType.IMAGE, VLMTestType.MULTI_IMAGE),
         prompt_formatter=lambda img_prompt: (
             f"<|User|>: {img_prompt}\n\n<|Assistant|>: "
@@ -394,7 +388,7 @@ VLM_TEST_SETTINGS = {
         # TP=2 regression test for the vision tower QKV split in dots_ocr.
         # The HF reference side cannot run: dots.ocr's remote code targets
         # transformers 4.51 and breaks in generate() under the pinned vLLM
-        # environment (transformers >= 5.16.1).
+        # environment (Transformers v5).
         tensor_parallel_size=2,
         marks=[
             pytest.mark.skip(
@@ -828,6 +822,7 @@ VLM_TEST_SETTINGS = {
         max_model_len=4096,
         max_num_seqs=2,
         dtype="bfloat16",
+        hf_runner_kwargs={"trust_remote_code": True},
         hf_processor=model_utils.moondream3_processor,
         patch_hf_runner=model_utils.moondream3_patch_hf_runner,
         # Single size factor to avoid GPU OOM when running multiple test
@@ -837,7 +832,7 @@ VLM_TEST_SETTINGS = {
         marks=[large_gpu_mark(min_gb=48)],
     ),
     "ovis1_6-gemma2": VLMTestInfo(
-        models=["AIDC-AI/Ovis1.6-Gemma2-9B"],
+        models=["ATH-MaaS/Ovis1.6-Gemma2-9B"],
         test_type=(VLMTestType.IMAGE, VLMTestType.MULTI_IMAGE),
         prompt_formatter=lambda img_prompt: (
             f"<bos><start_of_turn>user\n{img_prompt}<end_of_turn>\n<start_of_turn>model\n"
@@ -852,7 +847,7 @@ VLM_TEST_SETTINGS = {
         marks=[large_gpu_mark(min_gb=32)],
     ),
     "ovis2": VLMTestInfo(
-        models=["AIDC-AI/Ovis2-1B"],
+        models=["ATH-MaaS/Ovis2-1B"],
         test_type=(VLMTestType.IMAGE, VLMTestType.MULTI_IMAGE),
         prompt_formatter=lambda img_prompt: (
             f"<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n{img_prompt}<|im_end|>\n<|im_start|>assistant\n"  # noqa: E501
@@ -866,7 +861,7 @@ VLM_TEST_SETTINGS = {
         patch_hf_runner=model_utils.ovis_patch_hf_runner,
     ),
     "ovis2_5": VLMTestInfo(
-        models=["AIDC-AI/Ovis2.5-2B"],
+        models=["ATH-MaaS/Ovis2.5-2B"],
         test_type=(VLMTestType.IMAGE, VLMTestType.MULTI_IMAGE, VLMTestType.VIDEO),
         prompt_formatter=lambda img_prompt: (
             f"<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n{img_prompt}<|im_end|>\n<|im_start|>assistant\n"  # noqa: E501
@@ -893,15 +888,9 @@ VLM_TEST_SETTINGS = {
         ),
         max_model_len=8192,
         max_num_seqs=2,
-        auto_cls=AutoModelForCausalLM,
+        auto_cls=AutoModelForImageTextToText,
         patch_hf_runner=model_utils.paddleocr_vl_patch_hf_runner,
         image_size_factors=[(0.25,)],
-        marks=[
-            pytest.mark.skip(
-                reason="Model's custom code uses ROPE_INIT_FUNCTIONS"
-                "['default'] which was removed in transformers v5",
-            ),
-        ],
     ),
     "phi3v": VLMTestInfo(
         models=["microsoft/Phi-3.5-vision-instruct"],

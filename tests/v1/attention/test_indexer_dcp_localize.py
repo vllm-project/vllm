@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -9,12 +11,20 @@ import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
+from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.mla.indexer import build_prefill_chunk_metadata
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_filter_and_convert_dcp_index,
 )
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.attention.ops.dcp import CPTritonContext, correct_attn_out
+
+DEVICE_TYPE = current_platform.device_type
+
+requires_accelerator = pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="This test requires CUDA, ROCm or XPU",
+)
 
 
 def _local_count(length: int, rank: int, world: int, interleave: int) -> int:
@@ -258,6 +268,27 @@ def _merge_local_topks_global_with_fake_dcp(
         sparse_indexer.get_dcp_group = original_get_dcp_group
 
 
+@pytest.mark.parametrize("world", [1, 2, 4, 8])
+@pytest.mark.parametrize("interleave", [1, 16, 64])
+@pytest.mark.parametrize("max_model_len", [1, 127, 100_003])
+def test_decode_logits_width_covers_local_contexts(
+    world: int, interleave: int, max_model_len: int
+):
+    """The allocation covers every KV shard, including partial interleaves."""
+    width = sparse_indexer.dcp_decode_logits_width(max_model_len, world, interleave)
+    seq_lens = torch.arange(max_model_len + 1, dtype=torch.int32)
+    local_max = max(
+        int(get_dcp_local_seq_lens(seq_lens, world, rank, interleave).max())
+        for rank in range(world)
+    )
+    assert local_max <= width
+    assert width - local_max < interleave
+    if world == 1:
+        assert width == max_model_len
+    elif max_model_len >= world * interleave:
+        assert width < max_model_len
+
+
 @pytest.mark.parametrize("world", [1, 2, 4])
 @pytest.mark.parametrize("interleave", [1, 2, 4])
 def test_get_dcp_local_seq_lens_matches_naive(world: int, interleave: int):
@@ -439,7 +470,7 @@ def test_local_topk_union_is_not_equivalent_to_global_topk_attention():
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
 def test_sparse_decode_dcp_persistent_topk_matches_non_dcp():
     torch.manual_seed(3)
-    device = torch.device("cuda")
+    device = torch.device(DEVICE_TYPE)
     world = 2
     interleave = 1
     topk = 512
@@ -527,7 +558,7 @@ def test_cutedsl_dcp_candidate_pack_and_select_matches_reference(
     )
 
     torch.manual_seed(13)
-    device = torch.device("cuda")
+    device = torch.device(DEVICE_TYPE)
     rows = 4
     valid_width = 1024
     width = valid_width + (8 if use_row_starts else 0)
@@ -657,11 +688,139 @@ def test_cutedsl_gathered_select_compact_keys_match_reference(
         assert sorted(compact[row].tolist()) == want
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
-)
-def test_sparse_prefill_dcp_metadata_localizes_causal_bounds():
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.parametrize("world", [2, 8])
+@pytest.mark.parametrize("interleave", [1, 64])
+def test_sparse_prefill_dcp_metadata_host_extents_without_sync(
+    world: int, interleave: int
+):
+    """The DCP chunk extents come from the CPU lengths, without a device sync,
+    and equal the device-side per-rank KV lengths."""
     device = torch.device("cuda")
+    # (context, query) per request: no prefix, long prefix hits, page tails.
+    lens = [(0, 37), (200_000, 1), (4097, 599), (63, 64), (0, 1), (129_001, 300)]
+    for trial, (start, end) in enumerate([(0, 6), (1, 4), (5, 6)]):
+        context = torch.tensor([c for c, _ in lens])
+        query_lens = torch.tensor([q for _, q in lens])
+        seq_lens_cpu = (context + query_lens).to(torch.int32)
+        query_start_loc_cpu = torch.zeros(len(lens) + 1, dtype=torch.int32)
+        query_start_loc_cpu[1:] = torch.cumsum(query_lens, 0)
+        query_start_loc = query_start_loc_cpu.to(device)
+        seq_lens = seq_lens_cpu.to(device)
+        block_table = torch.zeros((len(lens), 1), dtype=torch.int32, device=device)
+        kwargs = dict(
+            start_idx=start,
+            end_idx=end,
+            query_start_loc=query_start_loc,
+            query_start_loc_cpu=query_start_loc_cpu,
+            uncompressed_seq_lens=seq_lens,
+            compressed_seq_lens=seq_lens,
+            compressed_seq_lens_cpu=seq_lens_cpu,
+            block_table=block_table,
+            compress_ratio=1,
+            dcp_world_size=world,
+            cp_kv_cache_interleave_size=interleave,
+        )
+
+        if trial == 0:
+            # JIT-compiles the metadata kernel outside the sync check.
+            build_prefill_chunk_metadata(dcp_rank=0, **kwargs)
+        for rank in range(world):
+            torch.accelerator.synchronize()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                chunk = build_prefill_chunk_metadata(dcp_rank=rank, **kwargs)
+            finally:
+                torch.cuda.set_sync_debug_mode(0)
+            assert chunk is not None
+            local = get_dcp_local_seq_lens(seq_lens[start:end], world, None, interleave)
+            assert chunk.local_total_seq_lens == int(local[:, rank].sum()), trial
+            assert chunk.max_local_total_seq_lens == int(local.sum(0).max()), trial
+            assert chunk.local_cu_seq_lens is not None
+            assert int(chunk.local_cu_seq_lens[-1]) == chunk.local_total_seq_lens
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_cutedsl(),
+    reason="This test requires CUDA and CuteDSL",
+)
+@pytest.mark.parametrize("epoch", [1, 2])
+# 14 id bits fit the spare score bits; 20 leave 4 for the token-id passes.
+@pytest.mark.parametrize("score_bits,id_bits", [(32, 32), (16, 14), (16, 20)])
+def test_cutedsl_pingpong_select_matches_gathered_select(
+    epoch: int, score_bits: int, id_bits: int
+):
+    """The direct-exchange selector (32-bit score keys, token-id pass only for
+    boundary ties, no radix when the valid candidates fit) selects the same set
+    as the all-gather selector, reading the inbox slot of the published epoch.
+    Upcast BF16 scores rank on their high 16 bits and the ids on the bits they
+    need, in both selectors."""
+    from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (
+        stable_topk_from_gathered_candidates_cutedsl,
+    )
+    from vllm.model_executor.kernels.attention.dsa.dcp_topk_pingpong_cutedsl import (  # noqa: E501
+        stable_topk_from_pingpong_candidates_cutedsl,
+    )
+
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    world, topk, max_rows = 8, 2048, 8
+    num_candidates = world * topk
+    gathered = torch.empty((max_rows, num_candidates, 2), device=device)
+    gathered[..., 0] = torch.randn((max_rows, num_candidates), device=device)
+    gathered[..., 1] = torch.randperm(num_candidates, device=device).float()
+    # Row 1: coarse scores, so ties straddle the top-k boundary.
+    gathered[1, :, 0] = torch.randint(0, 64, (num_candidates,), device=device).float()
+    # Row 2: fewer valid candidates than topk.
+    gathered[2, 1000:, 1] = -1
+    # Row 3: no valid candidate.
+    gathered[3, :, 1] = -1
+    # Row 4: negative scores and padding mixed in.
+    gathered[4, :, 0] = -gathered[4, :, 0].abs()
+    gathered[4, ::3, 1] = -1
+    if score_bits == 16:
+        gathered[..., 0] = gathered[..., 0].bfloat16().float()
+
+    inboxes = torch.full((2, max_rows, num_candidates, 2), float("nan"), device=device)
+    inboxes[(epoch - 1) & 1] = gathered
+    write_seq = torch.tensor([epoch], device=device, dtype=torch.int64)
+
+    rows = 6
+    # The all-gather selector reads the rank-major [world, rows, topk, 2]
+    # layout; the ping-pong inbox is row-major.
+    rank_major = gathered[:rows].view(rows, world, topk, 2).transpose(0, 1).contiguous()
+    expected = torch.empty((rows, topk), device=device, dtype=torch.int32)
+    stable_topk_from_gathered_candidates_cutedsl(rank_major, topk, out=expected)
+    compact = torch.empty_like(expected)
+    stable_topk_from_gathered_candidates_cutedsl(
+        rank_major,
+        topk,
+        out=compact,
+        score_bits=score_bits,
+        id_bits=id_bits,
+    )
+    for row in range(rows):
+        assert sorted(compact[row].tolist()) == sorted(expected[row].tolist())
+    for use_pdl in (False, True):
+        actual = torch.full((rows, topk), -7, device=device, dtype=torch.int32)
+        stable_topk_from_pingpong_candidates_cutedsl(
+            inboxes,
+            write_seq,
+            topk,
+            out=actual,
+            use_pdl=use_pdl,
+            score_bits=score_bits,
+            id_bits=id_bits,
+        )
+        for row in range(rows):
+            got = actual[row].cpu().tolist()
+            want = expected[row].cpu().tolist()
+            assert sorted(got) == sorted(want), f"row {row}"
+
+
+@requires_accelerator
+def test_sparse_prefill_dcp_metadata_localizes_causal_bounds():
+    device = torch.device(DEVICE_TYPE)
     seq_len = 8
 
     query_start_loc = torch.tensor([0, seq_len], dtype=torch.int32, device=device)
@@ -734,9 +893,7 @@ def test_sparse_prefill_dcp_metadata_localizes_causal_bounds():
     )
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
-)
+@requires_accelerator
 @pytest.mark.parametrize("block_stride_rows", [None, 12])
 def test_dcp_filter_compacts_valid_slots_for_sparse_kernel(
     block_stride_rows: int | None,
@@ -744,10 +901,10 @@ def test_dcp_filter_compacts_valid_slots_for_sparse_kernel(
     block_size = 4
     num_topk = 128
     dcp_size = 2
-    req_id = torch.zeros(1, dtype=torch.int32, device="cuda")
-    token_indices = torch.full((1, num_topk), -1, dtype=torch.int32, device="cuda")
-    token_indices[0, :8] = torch.arange(8, dtype=torch.int32, device="cuda")
-    block_table = torch.tensor([[10]], dtype=torch.int32, device="cuda")
+    req_id = torch.zeros(1, dtype=torch.int32, device=DEVICE_TYPE)
+    token_indices = torch.full((1, num_topk), -1, dtype=torch.int32, device=DEVICE_TYPE)
+    token_indices[0, :8] = torch.arange(8, dtype=torch.int32, device=DEVICE_TYPE)
+    block_table = torch.tensor([[10]], dtype=torch.int32, device=DEVICE_TYPE)
 
     out, valid_counts = triton_filter_and_convert_dcp_index(
         req_id,
@@ -774,9 +931,7 @@ def test_dcp_filter_compacts_valid_slots_for_sparse_kernel(
     )
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
-)
+@requires_accelerator
 @pytest.mark.parametrize("interleave", [1, 2])
 @pytest.mark.parametrize("dcp_rank", [0, 1])
 # Include padded single-tile compaction and the multi-tile atomic fallback.
@@ -788,7 +943,7 @@ def test_dcp_filter_compaction_matches_reference(
     physical slots packed into [0, valid_count) with -1 in the tail -- the same
     SET a reference filter + sort/gather produces. Uses wide rows (> BLOCK_N
     valid slots), with interior -1 gaps."""
-    device = torch.device("cuda")
+    device = torch.device(DEVICE_TYPE)
     torch.manual_seed(7)
     dcp_size = 2
     block_size = 8
@@ -841,13 +996,11 @@ def test_dcp_filter_compaction_matches_reference(
         assert set(out[r, :n].cpu().tolist()) == set(expected.cpu().tolist())
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
-)
+@requires_accelerator
 @pytest.mark.parametrize("interleave", [1, 2, 4])
 def test_dcp_global_topk_physical_attention_matches_non_dcp(interleave: int):
     torch.manual_seed(2)
-    device = torch.device("cuda")
+    device = torch.device(DEVICE_TYPE)
     dcp_size = 2
     block_size = 4
     num_topk = 128
@@ -916,16 +1069,14 @@ def test_dcp_global_topk_physical_attention_matches_non_dcp(interleave: int):
     torch.testing.assert_close(dcp_lse, ref_lse, atol=1e-5, rtol=1e-5)
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
-)
+@requires_accelerator
 @pytest.mark.parametrize("is_lse_base_on_e", [True, False])
 def test_correct_attn_out_zeroes_empty_nan_partial(is_lse_base_on_e: bool):
-    out = torch.full((1, 1, 4), float("nan"), device="cuda")
+    out = torch.full((1, 1, 4), float("nan"), device=DEVICE_TYPE)
     lses = torch.tensor(
         [[[0.0]], [[float("-inf")]]],
         dtype=torch.float32,
-        device="cuda",
+        device=DEVICE_TYPE,
     )
 
     corrected, final_lse = correct_attn_out(
@@ -941,9 +1092,7 @@ def test_correct_attn_out_zeroes_empty_nan_partial(is_lse_base_on_e: bool):
     torch.testing.assert_close(final_lse, torch.zeros_like(final_lse))
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
-)
+@requires_accelerator
 def test_decode_topk_pads_surplus_with_negative_one():
     """When a row's valid length < topk the top-k kernel must pad the surplus
     slots with -1: the DCP merge (`topk_indices >= 0`) and
@@ -953,7 +1102,7 @@ def test_decode_topk_pads_surplus_with_negative_one():
     Checked on the *set* of valid indices (the kernel may order them by score,
     not position)."""
     torch.manual_seed(0)
-    device = torch.device("cuda")
+    device = torch.device(DEVICE_TYPE)
     topk = 8
     next_n = 1
     seq_lens_list = [0, 3, 5, 8]
@@ -975,7 +1124,7 @@ def test_decode_topk_pads_surplus_with_negative_one():
 def test_persistent_topk_pads_surplus_with_negative_one():
     """Same surplus=-1 invariant for the persistent_topk kernel (k>=512)."""
     torch.manual_seed(0)
-    device = torch.device("cuda")
+    device = torch.device(DEVICE_TYPE)
     topk = 512  # persistent_topk requires k in {512, 1024, 2048}
     seq_lens_list = [100, 300, 512]
     num_rows = len(seq_lens_list)
@@ -999,7 +1148,7 @@ def test_sparse_decode_dcp_short_context_matches_non_dcp():
     -> global top-k -> physical localize -> LSE merge chain for the common
     short-context decode case, vs the non-DCP reference."""
     torch.manual_seed(4)
-    device = torch.device("cuda")
+    device = torch.device(DEVICE_TYPE)
     world = 2
     interleave = 1
     topk = 512
@@ -1119,3 +1268,412 @@ def test_pcp_plan_deinterleave_restores_global_order(
             restored[row_start[row] : row_start[row] + g, 0],
             torch.arange(starts[i], starts[i] + g, dtype=torch.float32),
         )
+
+
+def _stable_topk_ids(scores: torch.Tensor, topk: int) -> torch.Tensor:
+    """Highest score first; a tie keeps the lower position."""
+    n = scores.shape[0]
+    key = -scores.double() * (2 * n) + torch.arange(
+        n, device=scores.device, dtype=torch.float64
+    )
+    return key.argsort()[: min(topk, n)]
+
+
+def _merge_rocm_dcp_topk(
+    monkeypatch, local_logits, local_topks, row_starts, world, il, topk
+):
+    """Run every rank's ROCm `_merge_dcp_topk_global` against one all-gather.
+    A first pass records what each rank sends."""
+    import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
+
+    sent: list[torch.Tensor] = []
+    gathered: list[torch.Tensor] = []
+
+    class _Group:
+        def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+            assert dim == 1
+            if gathered:
+                return gathered[0].clone()
+            sent.append(input_.clone())
+            return input_.repeat(1, world)
+
+    def run() -> list[torch.Tensor]:
+        monkeypatch.setattr(sparse_indexer, "get_dcp_group", _Group)
+        merged = []
+        for rank in range(world):
+            indices = local_topks[rank].clone()
+            sparse_indexer._merge_dcp_topk_global(
+                local_logits[rank], indices, topk, rank, world, il, row_starts[rank]
+            )
+            merged.append(indices)
+        return merged
+
+    run()
+    gathered.append(torch.cat(sent, dim=1))
+    return run()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm indexer merge")
+@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.parametrize("interleave", [1, 16])
+@pytest.mark.parametrize("use_row_starts", [False, True])
+def test_rocm_dcp_topk_merge_matches_global_topk(
+    monkeypatch, world, interleave, use_row_starts
+):
+    """Every rank's merged top-k must be the global top-k, including ranks that
+    own none of a request's tokens."""
+    set_random_seed(0)
+    topk = 128
+    seq_lens = [3, 100, 3000]
+    num_rows = len(seq_lens)
+    # Integer scores make ties common, so the tie rule is tested too.
+    logits = torch.randint(-20, 20, (num_rows, max(seq_lens)), device="cuda").float()
+    shift = 5 if use_row_starts else 0
+
+    local_logits, local_topks, row_starts = [], [], []
+    for rank in range(world):
+        owned = [
+            [t for t in range(n) if (t // interleave) % world == rank] for n in seq_lens
+        ]
+        width = max(len(o) for o in owned)
+        # Row `r` reads its logits from column `r * shift`, like a prefill chunk.
+        rank_logits = torch.full(
+            (num_rows, width + shift * num_rows), 99.0, device="cuda"
+        )
+        rank_topk = torch.full((num_rows, topk), -1, dtype=torch.int32, device="cuda")
+        for row, tokens in enumerate(owned):
+            if tokens:
+                scores = logits[row, tokens]
+                rank_logits[row, row * shift : row * shift + len(tokens)] = scores
+                sel = _stable_topk_ids(scores, topk)
+                rank_topk[row, : sel.numel()] = sel.to(torch.int32)
+        local_logits.append(rank_logits)
+        local_topks.append(rank_topk)
+        row_starts.append(
+            torch.arange(num_rows, dtype=torch.int32, device="cuda") * shift
+            if use_row_starts
+            else None
+        )
+
+    merged = _merge_rocm_dcp_topk(
+        monkeypatch, local_logits, local_topks, row_starts, world, interleave, topk
+    )
+    for row, n in enumerate(seq_lens):
+        expected = set(_stable_topk_ids(logits[row, :n], topk).tolist())
+        for rank_merged in merged:
+            got = rank_merged[row]
+            assert set(got[got >= 0].tolist()) == expected
+            assert int((got >= 0).sum()) == len(expected)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA")
+@pytest.mark.parametrize(
+    "kv_dtype,num_heads",
+    [("bf16", 16), ("bf16", 64), ("bf16", 128), ("fp8", 128)],
+)
+@pytest.mark.parametrize(("world", "interleave"), [(2, 16), (4, 1)])
+@torch.inference_mode()
+def test_rocm_sparse_mla_dcp_shards_merge_to_full_attention(
+    kv_dtype, num_heads, world, interleave
+):
+    """Each DCP rank attends its owned slots of the global top-k; the LSE merge
+    must equal attention over the whole selection. The 3-token request leaves
+    ranks with no keys."""
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseImpl,
+    )
+
+    set_random_seed(0)
+    nope, d = 512, 576
+    scale = d**-0.5
+    topk, block_size = 512, 64
+    seq_lens = [3, 67, 268, 1500]
+    n = len(seq_lens)
+    fp8 = kv_dtype == "fp8"
+    dtype = current_platform.fp8_dtype() if fp8 else torch.bfloat16
+
+    kv = [(torch.randn(s, d, device="cuda") * 0.5).to(dtype) for s in seq_lens]
+    q = (torch.randn(n, num_heads, d, device="cuda") * 0.5).to(dtype)
+    topk_buf = torch.full((n, topk), -1, dtype=torch.int32, device="cuda")
+    selected = []
+    for row, s in enumerate(seq_lens):
+        sel = torch.randperm(s, device="cuda")[: min(s, topk)]
+        topk_buf[row, : sel.numel()] = sel.to(torch.int32)
+        selected.append(sel)
+
+    max_blocks = -(-max(seq_lens) // block_size)
+    block_table = (
+        torch.randperm(n * max_blocks, device="cuda")
+        .to(torch.int32)
+        .view(n, max_blocks)
+    )
+    metadata = SimpleNamespace(
+        attn_out_dtype=torch.bfloat16,
+        num_prefills=0,
+        num_decodes=n,
+        num_decode_tokens=n,
+        max_query_len=1,
+        max_seq_len=max(seq_lens),
+        block_size=block_size,
+        topk_tokens=topk,
+        req_id_per_token=torch.arange(n, dtype=torch.int32, device="cuda"),
+        block_table=block_table,
+        cp_kv_cache_interleave_size=interleave,
+        qo_indptr=torch.arange(n + 1, dtype=torch.int32, device="cuda"),
+        paged_kv_last_page_len=torch.ones(n, dtype=torch.int32, device="cuda"),
+        pcp_dcp_prefill_chunks=None,
+    )
+    one = torch.ones((), device="cuda")
+    layer = SimpleNamespace(_q_scale=one, _k_scale=one)
+
+    impl = object.__new__(ROCMAiterMLASparseImpl)
+    impl.num_heads = num_heads // world
+    impl.kv_lora_rank = nope
+    impl.kv_cache_dtype = "fp8" if fp8 else "auto"
+    impl.scale = scale
+    impl.sinks = None
+    impl.topk_indices_buffer = topk_buf
+    impl.dcp_world_size = world
+    impl.pcp_dcp_kv_gather = False
+
+    outs, lses = [], []
+    for rank in range(world):
+        # FP8 values are exact in BF16.
+        cache = torch.zeros(
+            n * max_blocks, block_size, d, device="cuda", dtype=torch.bfloat16
+        )
+        for row, s in enumerate(seq_lens):
+            tokens = torch.arange(s, device="cuda")
+            tokens = tokens[(tokens // interleave) % world == rank]
+            local = (tokens // (world * interleave)) * interleave + tokens % interleave
+            blocks = block_table[row, local // block_size].long()
+            cache[blocks, local % block_size] = kv[row][tokens].to(cache.dtype)
+        impl.dcp_rank = rank
+        out, lse = impl.forward_mqa(q, cache.to(dtype), metadata, layer)
+        outs.append(out.float())
+        lses.append(lse)
+    merged_out, merged_lse = _dcp_lse_merge(outs, lses)
+
+    # The FP8 kernels round the probabilities to FP8.
+    tol = 5e-2 if fp8 else 2e-2
+    for row in range(n):
+        keys = kv[row][selected[row]].float()
+        scores = q[row].float() @ keys.T * scale
+        torch.testing.assert_close(
+            merged_lse[row], scores.logsumexp(-1), atol=2e-2, rtol=0
+        )
+        torch.testing.assert_close(
+            merged_out[row], scores.softmax(-1) @ keys[:, :nope], atol=tol, rtol=tol
+        )
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA")
+@pytest.mark.parametrize(
+    "gfx942,num_heads,need_lse,dispatched_heads",
+    [
+        (True, 32, False, 32),
+        (True, 64, False, 128),
+        (True, 64, True, 128),
+        (False, 32, False, 32),
+        (False, 64, False, 64),
+        (False, 64, True, 64),
+    ],
+)
+@torch.inference_mode()
+def test_rocm_sparse_mla_dcp_bf16_head_bucket(
+    monkeypatch, gfx942, num_heads, need_lse, dispatched_heads
+):
+    """gfx942 has no BF16 64-head split-KV MLA kernel, so DCP pads 64 heads to
+    128 there; 32 heads and gfx950 run unpadded."""
+    from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as backend
+
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx942", lambda: gfx942)
+    monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: True)
+    seen_heads = []
+
+    def mla_decode_fwd(q, kv, out, *args, **kwargs):
+        seen_heads.append(q.shape[1])
+
+    def mla_decode_fwd_lse(q, kv, out, *args, **kwargs):
+        seen_heads.append(q.shape[1])
+        return q.new_zeros(q.shape[:2], dtype=torch.float32)
+
+    monkeypatch.setattr(backend.rocm_aiter_ops, "mla_decode_fwd", mla_decode_fwd)
+    monkeypatch.setattr(
+        backend.rocm_aiter_ops, "mla_decode_fwd_lse", mla_decode_fwd_lse
+    )
+
+    n, d = 2, 576
+    impl = object.__new__(backend.ROCMAiterMLASparseImpl)
+    impl.num_heads = num_heads
+    impl.kv_lora_rank = 512
+    impl.kv_cache_dtype = "auto"
+    impl.scale = d**-0.5
+    impl.sinks = None
+    metadata = SimpleNamespace(
+        attn_out_dtype=torch.bfloat16,
+        num_prefills=0,
+        num_decodes=n,
+        num_decode_tokens=n,
+        max_query_len=1,
+        qo_indptr=torch.arange(n + 1, dtype=torch.int32, device="cuda"),
+        paged_kv_last_page_len=torch.ones(n, dtype=torch.int32, device="cuda"),
+        work_meta_data=None,
+    )
+    q = torch.zeros(n, num_heads, d, dtype=torch.bfloat16, device="cuda")
+    kv = torch.zeros(4, 1, d, dtype=torch.bfloat16, device="cuda")
+    out, _ = impl._forward_mla(
+        SimpleNamespace(_q_scale=None, _k_scale=None),
+        q,
+        kv,
+        metadata,
+        kv_indptr=torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda"),
+        kv_indices=torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
+        num_heads=num_heads,
+        need_lse=need_lse,
+    )
+    assert seen_heads == [dispatched_heads]
+    assert out.shape == (n, num_heads, impl.kv_lora_rank)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA")
+@pytest.mark.parametrize(("world", "interleave"), [(2, 16), (4, 1)])
+@torch.inference_mode()
+def test_rocm_sparse_mla_pcp_dcp_mixed_batch_matches_full_attention(
+    monkeypatch, world, interleave
+):
+    """PCP+DCP mixed batch: decode rows merge the ranks' partials by LSE, and
+    prefill rows attend the all-gather of every rank's KV shard."""
+    from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as backend
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseImpl,
+        ROCMAiterMLASparsePCPDCPPrefillChunk,
+    )
+
+    set_random_seed(0)
+    nope, d, num_heads = 512, 576, 32
+    scale = d**-0.5
+    topk, block_size = 512, 64
+    fp8 = current_platform.fp8_dtype()
+    # Two decode requests, then two prefill requests with 3 and 2 query rows.
+    seq_lens = [5, 900, 300, 1300]
+    req_of_row = [0, 1, 2, 2, 2, 3, 3]
+    pos_of_row = [4, 899, 297, 298, 299, 1298, 1299]
+    num_decodes, n = 2, len(req_of_row)
+
+    kv = [(torch.randn(s, d, device="cuda") * 0.5).to(fp8) for s in seq_lens]
+    q = (torch.randn(n, num_heads, d, device="cuda") * 0.5).to(fp8)
+    topk_buf = torch.full((n, topk), -1, dtype=torch.int32, device="cuda")
+    selected = []
+    for row, pos in enumerate(pos_of_row):
+        sel = torch.randperm(pos + 1, device="cuda")[: min(pos + 1, topk)]
+        topk_buf[row, : sel.numel()] = sel.to(torch.int32)
+        selected.append(sel)
+
+    max_blocks = -(-max(seq_lens) // block_size)
+    block_table = (
+        torch.randperm(len(seq_lens) * max_blocks, device="cuda")
+        .to(torch.int32)
+        .view(len(seq_lens), max_blocks)
+    )
+    shard_rows = [-(-s // (world * interleave)) * interleave for s in seq_lens[2:]]
+    chunk = ROCMAiterMLASparsePCPDCPPrefillChunk(
+        tokens=slice(num_decodes, n),
+        block_table=block_table[2:],
+        cu_shard_rows=torch.tensor(
+            [0, shard_rows[0], sum(shard_rows)], dtype=torch.int32, device="cuda"
+        ),
+        entry_ids=torch.tensor([0, 0, 0, 1, 1], dtype=torch.int32, device="cuda"),
+        shard_rows=sum(shard_rows),
+    )
+    metadata = SimpleNamespace(
+        attn_out_dtype=torch.bfloat16,
+        num_prefills=2,
+        num_decodes=num_decodes,
+        num_decode_tokens=num_decodes,
+        max_query_len=3,
+        max_seq_len=max(seq_lens),
+        block_size=block_size,
+        topk_tokens=topk,
+        req_id_per_token=torch.tensor(req_of_row, dtype=torch.int32, device="cuda"),
+        block_table=block_table,
+        cp_kv_cache_interleave_size=interleave,
+        qo_indptr=torch.arange(n + 1, dtype=torch.int32, device="cuda"),
+        paged_kv_last_page_len=torch.ones(n, dtype=torch.int32, device="cuda"),
+        work_meta_data=None,
+        pcp_dcp_prefill_chunks=[chunk],
+    )
+    one = torch.ones((), device="cuda")
+    layer = SimpleNamespace(_q_scale=one, _k_scale=one)
+
+    impl = object.__new__(ROCMAiterMLASparseImpl)
+    impl.num_heads = num_heads
+    impl.kv_lora_rank = nope
+    impl.kv_cache_dtype = "fp8"
+    impl.scale = scale
+    impl.sinks = None
+    impl.topk_indices_buffer = topk_buf
+    impl.dcp_world_size = world
+    impl.pcp_dcp_kv_gather = True
+    impl.pcp_dcp_workspace_specs = (
+        ((chunk.shard_rows, d), torch.uint8),
+        ((world * chunk.shard_rows, d), torch.uint8),
+    )
+
+    caches = []
+    for rank in range(world):
+        cache = torch.zeros(
+            block_table.numel(), block_size, d, device="cuda", dtype=torch.bfloat16
+        )
+        for req, s in enumerate(seq_lens):
+            tokens = torch.arange(s, device="cuda")
+            tokens = tokens[(tokens // interleave) % world == rank]
+            local = (tokens // (world * interleave)) * interleave + tokens % interleave
+            blocks = block_table[req, local // block_size].long()
+            cache[blocks, local % block_size] = kv[req][tokens].to(cache.dtype)
+        caches.append(cache.to(fp8))
+
+    # One process plays every rank: the first pass records each rank's KV
+    # shard, the second all-gathers them.
+    shards: list[torch.Tensor] = []
+
+    def all_gather_into_tensor(out, shard, group=None):
+        if len(shards) < world:
+            shards.append(shard.clone())
+        else:
+            out.copy_(torch.cat(shards))
+
+    monkeypatch.setattr(backend.dist, "all_gather_into_tensor", all_gather_into_tensor)
+    monkeypatch.setattr(
+        backend, "get_dcp_group", lambda: SimpleNamespace(device_group=None)
+    )
+    monkeypatch.setattr(
+        backend,
+        "current_workspace_manager",
+        lambda: SimpleNamespace(
+            get_simultaneous=lambda *specs: [
+                torch.empty(shape, dtype=dt, device="cuda") for shape, dt in specs
+            ]
+        ),
+    )
+    for rank in range(world):
+        impl.dcp_rank = rank
+        impl.forward_mqa(q, caches[rank], metadata, layer)
+
+    outs, lses = [], []
+    for rank in range(world):
+        impl.dcp_rank = rank
+        out, lse = impl.forward_mqa(q, caches[rank], metadata, layer)
+        # Only the decode rows carry an LSE for the merge.
+        assert lse is not None and lse.shape[0] == num_decodes
+        outs.append(out.float())
+        lses.append(lse)
+    decode_out, _ = _dcp_lse_merge([o[:num_decodes] for o in outs], lses)
+
+    for row in range(n):
+        keys = kv[req_of_row[row]][selected[row]].float()
+        expected = (q[row].float() @ keys.T * scale).softmax(-1) @ keys[:, :nope]
+        actual = [decode_out[row]] if row < num_decodes else [o[row] for o in outs]
+        for got in actual:
+            # The FP8 kernels round the probabilities to FP8.
+            torch.testing.assert_close(got, expected, atol=5e-2, rtol=5e-2)

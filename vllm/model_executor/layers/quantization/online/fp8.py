@@ -18,16 +18,20 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.kernels.linear import (
     fp8_scaled_mm_is_batch_invariant,
     init_fp8_linear_kernel,
+    init_wfp8_a16_linear_kernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm import (
-    CutlassFP8ScaledMMLinearKernel,
-    MarlinFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8 import (
+    CutlassFp8LinearKernel,
+    MarlinFp8LinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
-    CutlassFp8BlockScaledMMKernel,
+from vllm.model_executor.kernels.linear.fp8.cutlass import (
+    CutlassFp8BlockLinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.humming import (
-    HummingFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8.humming import (
+    HummingFp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.pytorch import (
+    TorchW8A16Fp8LinearKernel,
 )
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
@@ -139,6 +143,12 @@ class OnlineLinearBase(OnlineRequantizationMixin, LinearMethodBase):
         self.out_dtype = torch.get_default_dtype()
         self.input_dtype = get_current_vllm_config().model_config.dtype
 
+    def tie_weights(self, layer: torch.nn.Module, embed_tokens: torch.nn.Module):
+        raise ValueError(
+            "Online quantization of a tied lm_head is not supported; remove "
+            "the lm_head from quantization_config.targets."
+        )
+
     def get_weight_for_quantization(self, layer: torch.nn.Module) -> torch.Tensor:
         if self.requantization_source is None:
             return layer.weight
@@ -213,7 +223,7 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
         return self.requantization_source is None and isinstance(
-            getattr(self, "fp8_linear", None), CutlassFP8ScaledMMLinearKernel
+            getattr(self, "fp8_linear", None), CutlassFp8LinearKernel
         )
 
     def create_weights(
@@ -246,7 +256,7 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
             out_dtype=self.out_dtype,
             module_name=self.__class__.__name__,
         )
-        self.use_marlin = isinstance(self.fp8_linear, MarlinFP8ScaledMMLinearKernel)
+        self.use_marlin = isinstance(self.fp8_linear, MarlinFp8LinearKernel)
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if is_weights_pre_processed():
@@ -328,7 +338,7 @@ class Fp8PerBlockOnlineLinearMethod(OnlineLinearBase):
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
         return self.requantization_source is None and isinstance(
-            getattr(self, "fp8_linear", None), CutlassFp8BlockScaledMMKernel
+            getattr(self, "fp8_linear", None), CutlassFp8BlockLinearKernel
         )
 
     def create_weights(
@@ -418,15 +428,38 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
     Per-output-channel weight scale + dynamic per-token activation scale. The
     layout matches the llmcompressor's FP8_DYNAMIC recipe, so accuracy
     is comparable but no pre-quantized checkpoint is required.
+
+    `activation: null` requests weight-only (W8A16) instead: the weights are
+    the same and the activations keep the model dtype.
     """
 
     weight_quant_key = kFp8StaticChannelSym
-    activation_quant_key = kFp8DynamicTokenSym
+    activation_quant_key: QuantKey | None = kFp8DynamicTokenSym
+    accepts_activation_override = True
+    supports_lm_head = True
+
+    def __init__(self, activation_quant_key: QuantKey | None = kFp8DynamicTokenSym):
+        super().__init__()
+        self.activation_quant_key = self.resolve_activation_quant_key(
+            activation_quant_key, explicit=True
+        )
+
+    @classmethod
+    def resolve_activation_quant_key(
+        cls, activation_quant_key: QuantKey | None, explicit: bool
+    ) -> QuantKey | None:
+        key = super().resolve_activation_quant_key(activation_quant_key, explicit)
+        if key not in (None, kFp8DynamicTokenSym):
+            raise NotImplementedError(
+                f"activation override for online {cls.__name__} supports only "
+                f"{kFp8DynamicTokenSym} or null, got {key}"
+            )
+        return key
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
         return self.requantization_source is None and isinstance(
-            getattr(self, "fp8_linear", None), CutlassFP8ScaledMMLinearKernel
+            getattr(self, "fp8_linear", None), CutlassFp8LinearKernel
         )
 
     def create_weights(
@@ -449,27 +482,45 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
             **extra_weight_attrs,
         )
 
-        self.fp8_linear = init_fp8_linear_kernel(
-            activation_quant_key=self.activation_quant_key,
-            weight_quant_key=self.weight_quant_key,
-            weight_shape=layer.weight.shape,
-            input_dtype=self.input_dtype,
-            out_dtype=self.out_dtype,
-            module_name=self.__class__.__name__,
-        )
-        # PTPC requires per-token activation FP8; Marlin and Humming FP8 are
-        # W8A16 and would silently produce a weight-only fp8 model.
-        if isinstance(
-            self.fp8_linear,
-            (MarlinFP8ScaledMMLinearKernel, HummingFP8ScaledMMLinearKernel),
-        ):
-            raise ValueError(
-                "FP8 PTPC online quant requires a kernel that honors "
-                "per-token activation quantization; "
-                f"{type(self.fp8_linear).__name__} is W8A16 weight-only. "
-                "Requires SM89+ for Cutlass FP8 or ROCm MI3xx "
-                "for rowwise scaled_mm."
+        if self.activation_quant_key is not None:
+            self.fp8_linear = init_fp8_linear_kernel(
+                activation_quant_key=self.activation_quant_key,
+                weight_quant_key=self.weight_quant_key,
+                weight_shape=layer.weight.shape,
+                input_dtype=self.input_dtype,
+                out_dtype=self.out_dtype,
+                module_name=self.__class__.__name__,
             )
+            # PTPC requires per-token activation FP8; Marlin and Humming FP8
+            # are W8A16 and would silently produce a weight-only fp8 model.
+            if isinstance(
+                self.fp8_linear,
+                (MarlinFp8LinearKernel, HummingFp8LinearKernel),
+            ):
+                raise ValueError(
+                    "FP8 PTPC online quant requires a kernel that honors "
+                    "per-token activation quantization; "
+                    f"{type(self.fp8_linear).__name__} is W8A16 weight-only. "
+                    "Requires SM89+ for Cutlass FP8 or ROCm MI3xx "
+                    "for rowwise scaled_mm."
+                )
+        else:
+            # Weight-only (`activation: null`): the kernel table only holds
+            # W8A16 kernels, so the activation key is a placeholder.
+            self.fp8_linear = init_wfp8_a16_linear_kernel(
+                weight_quant_key=self.weight_quant_key,
+                activation_quant_key=kFp8DynamicTensorSym,
+                weight_shape=layer.weight.shape,
+                input_dtype=self.input_dtype,
+                out_dtype=self.out_dtype,
+                module_name=self.__class__.__name__,
+            )
+            # It would dequantize the fresh FP8 weight back to 16 bits.
+            if isinstance(self.fp8_linear, TorchW8A16Fp8LinearKernel):
+                raise ValueError(
+                    "FP8 PTPC online weight-only quant is not supported on this "
+                    "platform; use fp8_per_channel with FP8 activations (W8A8)."
+                )
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if is_weights_pre_processed():
@@ -591,7 +642,7 @@ class _Fp8OnlineMoEBase(OnlineMoEMethodBase):
 
         # Shuffle weights to runtime format.
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.fp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=w13,
             w2=w2,
@@ -618,6 +669,7 @@ class _Fp8OnlineMoEBase(OnlineMoEMethodBase):
                 experts_cls=self.experts_cls,
                 routing_tables=layer._expert_routing_tables(),
             )
+            self.moe_kernel.fused_experts.process_weights_after_loading(layer)
             self.moe_kernel.fused_experts.keep_constants(layer)
 
     def get_fused_moe_quant_config(

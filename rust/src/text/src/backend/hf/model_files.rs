@@ -4,11 +4,14 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use hf_hub::api::tokio::{Api, ApiBuilder, ApiRepo};
+use hf_hub::api::tokio::{Api, ApiBuilder, ApiError, ApiRepo, Progress};
 use hf_hub::{Cache, Repo, RepoType};
 use serde::Serialize;
 use thiserror_ext::AsReport as _;
+use tokio::sync::{Notify, OnceCell};
+use tracing::warn;
 
 use super::HfOverrides;
 use super::config::{HfTokenizerConfig, load_tokenizer_config};
@@ -23,12 +26,8 @@ pub enum TokenizerSource {
     HuggingFace(PathBuf),
     /// Path to `tiktoken.model` or `*.tiktoken` file for tiktoken-based models.
     Tiktoken(PathBuf),
-    /// Path to `tekken.json` when present (Mistral native tokenizer format).
-    ///
-    /// When set, the Tekken tokenizer should be preferred over the Hugging Face
-    /// tokenizer because the HuggingFace `tokenizer.json` for Mistral
-    /// models has a known regex bug that produces incorrect token IDs for
-    /// some inputs.
+    /// Path to `tekken.json` (Mistral native tokenizer format), used only when the
+    /// model has no `tokenizer.json`.
     Tekken(PathBuf),
 }
 
@@ -49,6 +48,16 @@ pub struct ModelSource {
     pub revision: Option<String>,
 }
 
+/// A Hugging Face Hub access token (`--hf-token`). `Debug` redacts it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HfToken(pub String);
+
+impl std::fmt::Debug for HfToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HfToken(<redacted>)")
+    }
+}
+
 /// Where each group of model files is read from, matching Python's
 /// `ModelConfig`: the tokenizer files and the chat template follow
 /// `--tokenizer`, `config.json` and `generation_config.json` follow
@@ -64,6 +73,9 @@ pub struct ModelFileSources {
     /// Resolve no tokenizer-side files (tokenizer, tokenizer config, chat
     /// template), like Python's `skip_tokenizer_init`. `tokenizer` is ignored.
     pub skip_tokenizer_init: bool,
+    /// Token sent on Hub requests in place of `HF_TOKEN` and the stored login
+    /// token, or `None` for those.
+    pub hf_token: Option<HfToken>,
 }
 
 /// Concrete tokenizer/config file locations resolved for one HF model id.
@@ -114,6 +126,7 @@ impl ResolvedModelFiles {
             tokenizer: None,
             hf_config: None,
             skip_tokenizer_init: false,
+            hf_token: None,
         })
         .await
     }
@@ -125,25 +138,31 @@ impl ResolvedModelFiles {
             tokenizer,
             hf_config,
             skip_tokenizer_init,
+            hf_token,
         } = sources;
-        // A cached model snapshot must contain the files that only the model provides.
+        let hf_token = hf_token.as_ref();
+        // Under `HF_HUB_OFFLINE`, a cached model snapshot must contain the files that
+        // only the model provides.
         let model_required = match (tokenizer, hf_config) {
             (None, _) if !*skip_tokenizer_init => RequiredFile::Tokenizer,
             (_, None) => RequiredFile::Config,
             (_, Some(_)) => RequiredFile::Nothing,
         };
-        let model_files = SourceFiles::open(model, model_required).await?;
+        let model_files = SourceFiles::open(model, model_required, hf_token).await?;
         // Under `skip_tokenizer_init` no tokenizer-side file is read: not the
         // tokenizer, its config, or the chat template.
         let (tokenizer, tokenizer_config_path, chat_template_path) = if *skip_tokenizer_init {
             (None, None, None)
         } else {
             let tokenizer_files = match tokenizer {
-                Some(source) => Some(SourceFiles::open(source, RequiredFile::Tokenizer).await?),
+                Some(source) => {
+                    Some(SourceFiles::open(source, RequiredFile::Tokenizer, hf_token).await?)
+                }
                 None => None,
             };
             let tokenizer_files = tokenizer_files.as_ref().unwrap_or(&model_files);
-            let tokenizer_config_path = tokenizer_files.get("tokenizer_config.json").await?;
+            let tokenizer_config_path =
+                tokenizer_files.get_optional("tokenizer_config.json").await?;
             let tokenizer_config = load_tokenizer_config(tokenizer_config_path.as_deref())?;
             (
                 Some(tokenizer_files.tokenizer(&tokenizer_config).await?),
@@ -152,31 +171,34 @@ impl ResolvedModelFiles {
             )
         };
         let config_files = match hf_config {
-            Some(source) => Some(SourceFiles::open(source, RequiredFile::Config).await?),
+            Some(source) => Some(SourceFiles::open(source, RequiredFile::Config, hf_token).await?),
             None => None,
         };
         let config_files = config_files.as_ref().unwrap_or(&model_files);
 
-        let config_path = config_files.get("config.json").await?;
+        let config_path = config_files.get_required("config.json").await?;
         if config_path.is_none()
             && let Some(source) = hf_config
         {
             return Err(Error::Tokenizer(format!(
-                "config source '{}' at revision '{}' does not contain config.json",
+                "config source '{}' at revision '{}' does not contain config.json{}",
                 source.id,
                 source.revision.as_deref().unwrap_or("main"),
+                config_files.listing_failure().map_or_else(String::new, |error| format!(
+                    " in its cached snapshot, and listing it on the Hub failed: {error}"
+                )),
             )));
         }
 
         Ok(Self {
             tokenizer,
             tokenizer_config_path,
-            generation_config_path: config_files.get("generation_config.json").await?,
-            preprocessor_config_path: model_files.get("preprocessor_config.json").await?,
+            generation_config_path: config_files.get_optional("generation_config.json").await?,
+            preprocessor_config_path: model_files.get_optional("preprocessor_config.json").await?,
             video_preprocessor_config_path: model_files
-                .get("video_preprocessor_config.json")
+                .get_optional("video_preprocessor_config.json")
                 .await?,
-            processor_config_path: model_files.get("processor_config.json").await?,
+            processor_config_path: model_files.get_optional("processor_config.json").await?,
             chat_template_path,
             config_path,
             config_temp_path: None,
@@ -202,7 +224,8 @@ fn materialize_config(
     Ok(file.into_temp_path())
 }
 
-/// The file a cached snapshot must contain to be used for a source.
+/// The file a cached snapshot must contain to be used for a source under
+/// `HF_HUB_OFFLINE`.
 #[derive(Debug, Clone, Copy)]
 enum RequiredFile {
     Tokenizer,
@@ -220,22 +243,61 @@ impl std::fmt::Display for RequiredFile {
     }
 }
 
+/// Whether a load can do without a file the Hub lists but fails to serve while a
+/// snapshot is cached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// The load reads the file, so the failure fails the load.
+    Required,
+    /// The file is treated as absent, as transformers treats optional files on
+    /// connection errors.
+    Optional,
+}
+
 /// Model files of one source, read from disk or downloaded from the Hub on demand.
 enum SourceFiles {
-    /// A local model directory or a cached Hub snapshot.
+    /// A local model directory.
     Dir(PathBuf),
-    /// A Hub repo with its listed files.
-    Remote {
-        model_id: String,
-        repo: ApiRepo,
-        siblings: BTreeSet<String>,
-    },
+    /// A Hub repo, read from its cached snapshot first.
+    Hub(Box<HubFiles>),
+}
+
+/// A Hub repo resolved per file, like `huggingface_hub`: a file in the cached
+/// snapshot is used as is, a `.no_exist` marker means the commit lacks it, and
+/// any other file is looked up in the repo listing and downloaded. Caches are
+/// often partial, e.g. Python's `AutoTokenizer` caches no `generation_config.json`.
+struct HubFiles {
+    model_id: String,
+    cache: Cache,
+    /// The repo at the cached commit when `snapshot` is set, so files fetched
+    /// later come from the same commit; otherwise at the requested revision.
+    repo: Repo,
+    /// The cached snapshot directory of `repo`.
+    snapshot: Option<PathBuf>,
+    /// `HF_HUB_OFFLINE`: files missing from the snapshot are absent.
+    offline: bool,
+    hf_token: Option<HfToken>,
+    /// Fetched at most once, on the first file the cache cannot answer. The failure,
+    /// as a report, when listing failed and the cached snapshot stands in for it.
+    listing: OnceCell<std::result::Result<RepoListing, String>>,
+}
+
+/// The files of a Hub repo at one commit.
+struct RepoListing {
+    repo: ApiRepo,
+    commit: String,
+    siblings: BTreeSet<String>,
 }
 
 impl SourceFiles {
-    /// Open a local model directory when `source` points to one, otherwise a
-    /// cached snapshot that contains `required`, and finally the Hub.
-    async fn open(source: &ModelSource, required: RequiredFile) -> Result<Self> {
+    /// Open a local model directory when `source` points to one, otherwise the
+    /// Hub repo, read from its cached snapshot first. Under `HF_HUB_OFFLINE`,
+    /// the cached snapshot must contain `required`.
+    async fn open(
+        source: &ModelSource,
+        required: RequiredFile,
+        hf_token: Option<&HfToken>,
+    ) -> Result<Self> {
         let model_id = source.id.as_str();
         if Path::new(model_id).is_dir() {
             return Ok(Self::Dir(PathBuf::from(model_id)));
@@ -249,12 +311,22 @@ impl SourceFiles {
         let cache = std::env::var_os("HF_HUB_CACHE")
             .map(|path| Cache::new(path.into()))
             .unwrap_or_else(Cache::from_env);
-        if let Some(snapshot) = cached_snapshot_dir(&cache, &repo).map(Self::Dir)
-            && snapshot.contains(required).await?
-        {
-            return Ok(snapshot);
-        }
-        if is_hf_hub_offline() {
+        let commit = cached_commit(&cache, &repo);
+        let cached = commit.is_some();
+        let offline = is_hf_hub_offline();
+        let files = Self::Hub(Box::new(HubFiles {
+            model_id: model_id.to_string(),
+            snapshot: commit.as_ref().map(|commit| cache.repo(repo.clone()).pointer_path(commit)),
+            repo: match commit {
+                Some(commit) => Repo::with_revision(model_id.to_string(), RepoType::Model, commit),
+                None => repo.clone(),
+            },
+            cache: cache.clone(),
+            offline,
+            hf_token: hf_token.cloned(),
+            listing: OnceCell::new(),
+        }));
+        if offline && (!cached || !files.contains(required).await?) {
             return Err(Error::Tokenizer(format!(
                 "model '{model_id}' at revision '{}' has no {required} in cache '{}' \
                  and HF_HUB_OFFLINE is enabled",
@@ -262,35 +334,43 @@ impl SourceFiles {
                 cache.path().display(),
             )));
         }
-
-        let api = build_api(&cache).map_err(|error| Error::Tokenizer(error.to_report_string()))?;
-        let repo = api.repo(repo);
-        let info = repo.info().await.map_err(|error| {
-            Error::Tokenizer(format!(
-                "failed to fetch model '{model_id}': {}",
-                error.as_report()
-            ))
-        })?;
-        let siblings = info.siblings.into_iter().map(|sibling| sibling.rfilename).collect();
-        Ok(Self::Remote {
-            model_id: model_id.to_string(),
-            repo,
-            siblings,
-        })
+        Ok(files)
     }
 
-    /// Return the path of `filename`, downloading it if the source lists it.
-    async fn get(&self, filename: &str) -> Result<Option<PathBuf>> {
+    /// Return the path of `filename`, or `None` when the source lacks it. A failed
+    /// download fails the load.
+    async fn get_required(&self, filename: &str) -> Result<Option<PathBuf>> {
+        self.get(filename, Need::Required).await
+    }
+
+    /// Like [`Self::get_required`], but a file the Hub fails to serve while a snapshot
+    /// is cached counts as absent.
+    async fn get_optional(&self, filename: &str) -> Result<Option<PathBuf>> {
+        self.get(filename, Need::Optional).await
+    }
+
+    async fn get(&self, filename: &str, need: Need) -> Result<Option<PathBuf>> {
         match self {
             Self::Dir(dir) => Ok(local_file_if_exists(dir, filename)),
-            Self::Remote {
-                model_id,
-                repo,
-                siblings,
-            } => match siblings.contains(filename) {
-                true => download_known_file(repo, model_id, filename).await.map(Some),
-                false => Ok(None),
-            },
+            Self::Hub(hub) => hub.get(filename, need).await,
+        }
+    }
+
+    /// Find a file without a fixed name: the first at the source root whose name
+    /// matches `predicate`.
+    async fn find(&self, predicate: impl Fn(&str) -> bool, need: Need) -> Result<Option<PathBuf>> {
+        match self {
+            Self::Dir(dir) => Ok(find_in_dir(dir, predicate)),
+            Self::Hub(hub) => hub.find(predicate, need).await,
+        }
+    }
+
+    /// Why listing the Hub failed when the cached snapshot stood in for it, so files
+    /// the snapshot lacks were treated as absent.
+    fn listing_failure(&self) -> Option<&str> {
+        match self {
+            Self::Dir(_) => None,
+            Self::Hub(hub) => hub.listing_error(),
         }
     }
 
@@ -298,32 +378,44 @@ impl SourceFiles {
     async fn contains(&self, required: RequiredFile) -> Result<bool> {
         Ok(match required {
             RequiredFile::Tokenizer => self.tokenizer_file().await?.is_some(),
-            RequiredFile::Config => self.get("config.json").await?.is_some(),
+            RequiredFile::Config => self.get_required("config.json").await?.is_some(),
             RequiredFile::Nothing => true,
         })
     }
 
-    /// Find the tokenizer file: `tekken.json`, `tokenizer.json`, or a tiktoken file.
+    /// Find the tokenizer file: `tokenizer.json`, `tekken.json`, or a tiktoken file.
+    ///
+    /// `tokenizer.json` comes first: current Mistral releases ship one that encodes like
+    /// `tekken.json` and carries the control tokens the chat template renders, while newer
+    /// `tekken.json` files can outgrow the `tekken` crate. The `tokenizer.json` of some older
+    /// Mistral models (Small 3/3.1) has a known pre-tokenizer regex bug that produces slightly
+    /// different token IDs; that is accepted.
     async fn tokenizer_file(&self) -> Result<Option<PathBuf>> {
-        for filename in ["tekken.json", "tokenizer.json"] {
-            if let Some(path) = self.get(filename).await? {
+        for filename in ["tokenizer.json", "tekken.json"] {
+            if let Some(path) = self.get_required(filename).await? {
                 return Ok(Some(path));
             }
         }
-        match self {
-            Self::Dir(dir) => Ok(discover_tiktoken_in_dir(dir)),
-            Self::Remote {
-                model_id,
-                repo,
-                siblings,
-            } => match find_tiktoken_sibling(siblings) {
-                Some(filename) => download_known_file(repo, model_id, filename).await.map(Some),
-                None => Ok(None),
-            },
+        self.tiktoken_file().await
+    }
+
+    /// Find a tiktoken model file at the source root: `tiktoken.model`, or else a
+    /// `*.tiktoken` file. The tiktoken tokenizer reads the configs beside it.
+    async fn tiktoken_file(&self) -> Result<Option<PathBuf>> {
+        if let Some(path) = self.get_required("tiktoken.model").await? {
+            return Ok(Some(path));
         }
+        self.find(|name| name.ends_with(".tiktoken"), Need::Required).await
     }
 
     /// Select the tokenizer source from the files found by [`Self::tokenizer_file`].
+    ///
+    /// Selection order for a `tokenizer.json` or tiktoken file:
+    /// 1. File extension — `.tiktoken` / `tiktoken.model` files use tiktoken from BPE data.
+    /// 2. `tokenizer_class` in `tokenizer_config.json` — classes containing "Tiktoken" (case-
+    ///    insensitive) trigger tiktoken loading from a BPE file at the root, beside
+    ///    `tokenizer.json` and the configs the tiktoken tokenizer reads next to it.
+    /// 3. Default — `tokenizer.json` in HuggingFace format.
     async fn tokenizer(&self, tokenizer_config: &HfTokenizerConfig) -> Result<TokenizerSource> {
         let Some(tokenizer_path) = self.tokenizer_file().await? else {
             return Err(Error::Tokenizer(match self {
@@ -332,42 +424,257 @@ impl SourceFiles {
                      (tokenizer.json, tiktoken.model, or *.tiktoken)",
                     dir.display()
                 ),
-                Self::Remote { model_id, .. } => format!(
-                    "model '{model_id}' does not expose a supported tokenizer file \
-                     (tokenizer.json, tiktoken.model, or *.tiktoken) on Hugging Face"
+                Self::Hub(hub) => format!(
+                    "model '{}' does not expose a supported tokenizer file \
+                     (tokenizer.json, tiktoken.model, or *.tiktoken) {}",
+                    hub.model_id,
+                    hub.listing_error().map_or_else(
+                        || "on Hugging Face".to_string(),
+                        |error| format!(
+                            "in its cached snapshot, and listing it on the Hub failed: {error}"
+                        ),
+                    ),
                 ),
             }));
         };
         if tokenizer_path.ends_with("tekken.json") {
             return Ok(TokenizerSource::Tekken(tokenizer_path));
         }
-
-        Ok(resolve_tokenizer_source(
-            tokenizer_path,
-            tokenizer_config.tokenizer_class.as_deref(),
-            None,
-        ))
+        if is_tiktoken_file(&tokenizer_path) {
+            return Ok(TokenizerSource::Tiktoken(tokenizer_path));
+        }
+        if tokenizer_config
+            .tokenizer_class
+            .as_deref()
+            .is_some_and(|cls| cls.to_ascii_lowercase().contains("tiktoken"))
+            && let Some(tiktoken_path) = self.tiktoken_file().await?
+        {
+            return Ok(TokenizerSource::Tiktoken(tiktoken_path));
+        }
+        Ok(TokenizerSource::HuggingFace(tokenizer_path))
     }
 
     /// Find the dedicated chat template file, if any.
     async fn chat_template(&self) -> Result<Option<PathBuf>> {
-        match self {
-            Self::Dir(dir) => Ok(discover_chat_template_in_dir(dir)),
-            Self::Remote {
-                model_id,
-                repo,
-                siblings,
-            } => match remote_chat_template_name(siblings) {
-                Some(filename) => download_known_file(repo, model_id, filename).await.map(Some),
-                None => Ok(None),
-            },
+        for filename in ["chat_template.json", "chat_template.jinja"] {
+            if let Some(path) = self.get_optional(filename).await? {
+                return Ok(Some(path));
+            }
         }
+        // Chat templates are sometimes stored as dedicated .jinja files rather than as
+        // a fixed-name config entry. `find` only selects a root-level template, keeping
+        // auxiliary tokenizer templates in subdirectories separate.
+        self.find(|name| name.ends_with(".jinja"), Need::Optional).await
     }
 }
 
-/// Locate the cached snapshot directory of `repo` at its revision.
-fn cached_snapshot_dir(cache: &Cache, repo: &Repo) -> Option<PathBuf> {
-    let cache_repo = cache.repo(repo.clone());
+impl HubFiles {
+    async fn get(&self, filename: &str, need: Need) -> Result<Option<PathBuf>> {
+        if let Some(snapshot) = &self.snapshot {
+            if let Some(path) = local_file_if_exists(snapshot, filename) {
+                return Ok(Some(path));
+            }
+            if self.offline || self.no_exist_dir(self.repo.revision()).join(filename).is_file() {
+                return Ok(None);
+            }
+        }
+        let Some(listing) = self.listing().await? else {
+            return Ok(None);
+        };
+        if listing.siblings.contains(filename) {
+            let error = match self.download(listing, filename).await {
+                Ok(path) => return Ok(Some(path)),
+                Err(error) => Error::Tokenizer(format!(
+                    "failed to download '{filename}' for model '{}': {}",
+                    self.model_id,
+                    error.as_report()
+                )),
+            };
+            // As when listing fails, the cached snapshot stands in for the Hub for a file
+            // the load can do without. Nothing proved the file absent, so no marker is
+            // written.
+            if self.snapshot.is_some() && need == Need::Optional {
+                warn!("{}, so the file is treated as absent", error.as_report());
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        // Like `huggingface_hub`, cache the absence so later loads skip the listing.
+        let dir = self.no_exist_dir(&listing.commit);
+        if let Err(error) =
+            std::fs::create_dir_all(&dir).and_then(|()| std::fs::File::create(dir.join(filename)))
+        {
+            warn!(
+                "failed to record that model '{}' has no '{filename}' in the HF cache, \
+                 so later loads will query the Hub again: {}",
+                self.model_id,
+                error.as_report()
+            );
+        }
+        Ok(None)
+    }
+
+    async fn find(&self, predicate: impl Fn(&str) -> bool, need: Need) -> Result<Option<PathBuf>> {
+        // A snapshot scan misses files never downloaded. Use the listing once this load
+        // needed it anyway; otherwise trust the scan rather than query the Hub on every
+        // load for a file most repos lack.
+        let listing = match &self.snapshot {
+            Some(_) => self.listing.get().and_then(|listing| listing.as_ref().ok()),
+            None => self.listing().await?,
+        };
+        let filename = match listing {
+            Some(listing) => listing
+                .siblings
+                .iter()
+                .find(|name| !name.contains('/') && predicate(name))
+                .cloned(),
+            None => self.snapshot.as_deref().and_then(|snapshot| {
+                snapshot_root_files(snapshot).into_iter().find(|name| predicate(name))
+            }),
+        };
+        match filename {
+            Some(filename) => self.get(&filename, need).await,
+            None => Ok(None),
+        }
+    }
+
+    /// The repo listing, or `None` when listing fails but a snapshot is cached. Files
+    /// missing from the snapshot are then absent, as transformers treats optional files
+    /// on connection errors, and the load works without the Hub as a full snapshot does.
+    async fn listing(&self) -> Result<Option<&RepoListing>> {
+        self.listing
+            .get_or_try_init(|| async {
+                let api = build_api(&self.cache, self.hf_token.as_ref())
+                    .map_err(|error| Error::Tokenizer(error.to_report_string()))?;
+                let repo = api.repo(self.repo.clone());
+                let info = if self.snapshot.is_some() {
+                    // The hf-hub client sets no response timeout. Bound the request so a
+                    // Hub that accepts but never answers cannot hang a load the cache serves.
+                    let timeout = metadata_timeout();
+                    tokio::time::timeout(timeout, repo.info())
+                        .await
+                        .map_err(|_| anyhow::anyhow!("no response within {timeout:?}"))
+                        .and_then(|info| info.map_err(anyhow::Error::from))
+                } else {
+                    repo.info().await.map_err(anyhow::Error::from)
+                };
+                let info = match info {
+                    Ok(info) => info,
+                    Err(error) if self.snapshot.is_some() => {
+                        warn!(
+                            "failed to list model '{}' on the Hub, so files missing from its \
+                             cached snapshot are treated as absent: {}",
+                            self.model_id,
+                            error.as_report()
+                        );
+                        return Ok(Err(error.to_report_string()));
+                    }
+                    Err(error) => {
+                        return Err(Error::Tokenizer(format!(
+                            "failed to fetch model '{}': {}",
+                            self.model_id,
+                            error.as_report()
+                        )));
+                    }
+                };
+                Ok(Ok(RepoListing {
+                    repo,
+                    commit: info.sha,
+                    siblings: info.siblings.into_iter().map(|sibling| sibling.rfilename).collect(),
+                }))
+            })
+            .await
+            .map(|listing| listing.as_ref().ok())
+    }
+
+    /// Why the repo listing failed, when the cached snapshot stood in for it.
+    fn listing_error(&self) -> Option<&str> {
+        self.listing.get()?.as_ref().err().map(String::as_str)
+    }
+
+    /// Download `filename`, which `listing` holds, at the listed commit.
+    ///
+    /// While another process downloads the same file, hf-hub gives up on its lock after
+    /// 5 s. Like `huggingface_hub`, keep waiting instead: the lock is released once that
+    /// process finishes or dies.
+    async fn download(&self, listing: &RepoListing, filename: &str) -> anyhow::Result<PathBuf> {
+        loop {
+            match self.download_once(listing, filename).await {
+                Err(error)
+                    if matches!(error.downcast_ref(), Some(ApiError::LockAcquisition(_))) =>
+                {
+                    warn!(
+                        "another process is downloading '{filename}' for model '{}', waiting \
+                         for it: {}",
+                        self.model_id,
+                        error.as_report()
+                    );
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn download_once(
+        &self,
+        listing: &RepoListing,
+        filename: &str,
+    ) -> anyhow::Result<PathBuf> {
+        if self.snapshot.is_none() {
+            return Ok(listing.repo.get(filename).await?);
+        }
+        // As for the listing, bound the file's metadata request so a stalled Hub fails
+        // here. hf-hub reports the transfer's start after that request and before it
+        // spawns chunk tasks, which dropping the download would orphan, so the deadline
+        // ends there and the body transfer stays unbounded, as on a load without a cache.
+        let started = Arc::new(Notify::new());
+        let download =
+            listing.repo.download_with_progress(filename, TransferStarted(started.clone()));
+        tokio::pin!(download);
+        let timeout = metadata_timeout();
+        tokio::select! {
+            result = &mut download => return Ok(result?),
+            () = started.notified() => {}
+            () = tokio::time::sleep(timeout) => anyhow::bail!("no response within {timeout:?}"),
+        }
+        Ok(download.await?)
+    }
+
+    /// The directory of markers `huggingface_hub` reads as "`commit` has no `<file>`".
+    fn no_exist_dir(&self, commit: &str) -> PathBuf {
+        self.cache.path().join(self.repo.folder_name()).join(".no_exist").join(commit)
+    }
+}
+
+/// Signals when hf-hub starts a download's body transfer.
+#[derive(Clone)]
+struct TransferStarted(Arc<Notify>);
+
+impl Progress for TransferStarted {
+    async fn init(&mut self, _size: usize, _filename: &str) {
+        self.0.notify_one();
+    }
+
+    async fn update(&mut self, _size: usize) {}
+
+    async fn finish(&mut self) {}
+}
+
+/// How long a cached load waits for a Hub metadata request (the listing, or a file's
+/// request before its transfer starts), like `huggingface_hub`: `HF_HUB_ETAG_TIMEOUT` seconds, 10 when
+/// unset or 0.
+fn metadata_timeout() -> Duration {
+    Duration::from_secs(
+        std::env::var("HF_HUB_ETAG_TIMEOUT")
+            .ok()
+            .and_then(|secs| secs.parse().ok())
+            .filter(|&secs| secs != 0)
+            .unwrap_or(10),
+    )
+}
+
+/// Resolve the commit of `repo`'s revision whose snapshot is cached.
+fn cached_commit(cache: &Cache, repo: &Repo) -> Option<String> {
     // hf-hub 0.5 looks up refs even for commit SHAs; Python caches have no such ref.
     let commit = if repo.revision().len() == 40
         && repo.revision().bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -377,48 +684,7 @@ fn cached_snapshot_dir(cache: &Cache, repo: &Repo) -> Option<PathBuf> {
         let ref_path = cache.path().join(repo.folder_name()).join("refs").join(repo.revision());
         std::fs::read_to_string(ref_path).ok()?
     };
-    Some(cache_repo.pointer_path(&commit)).filter(|dir| dir.is_dir())
-}
-
-/// Choose the tokenizer.
-///
-/// Selection order:
-/// 1. `tekken.json` — Mistral native tokenizer (preferred over HF `tokenizer.json` because the HF
-///    version has a known regex bug for Mistral models).
-/// 2. File extension — `.tiktoken` / `tiktoken.model` files use tiktoken from BPE data.
-/// 3. `tokenizer_class` in `tokenizer_config.json` — classes containing "Tiktoken" (case-
-///    insensitive) trigger tiktoken loading from a sibling BPE file.
-/// 4. Default — `tokenizer.json` in HuggingFace format.
-fn resolve_tokenizer_source(
-    tokenizer_path: PathBuf,
-    tokenizer_class: Option<&str>,
-    tekken_path: Option<PathBuf>,
-) -> TokenizerSource {
-    if let Some(tekken_path) = tekken_path {
-        return TokenizerSource::Tekken(tekken_path);
-    }
-
-    if is_tiktoken_file(&tokenizer_path) {
-        return TokenizerSource::Tiktoken(tokenizer_path);
-    }
-
-    if tokenizer_class.is_some_and(|cls| cls.to_ascii_lowercase().contains("tiktoken"))
-        && let Some(dir) = tokenizer_path.parent()
-        && let Some(tiktoken_path) = discover_tiktoken_in_dir(dir)
-    {
-        return TokenizerSource::Tiktoken(tiktoken_path);
-    }
-
-    TokenizerSource::HuggingFace(tokenizer_path)
-}
-
-async fn download_known_file(repo: &ApiRepo, model_id: &str, filename: &str) -> Result<PathBuf> {
-    repo.get(filename).await.map_err(|error| {
-        Error::Tokenizer(format!(
-            "failed to download '{filename}' for model '{model_id}': {}",
-            error.as_report()
-        ))
-    })
+    cache.repo(repo.clone()).pointer_path(&commit).is_dir().then_some(commit)
 }
 
 fn is_hf_hub_offline() -> bool {
@@ -430,12 +696,16 @@ fn is_hf_hub_offline() -> bool {
     })
 }
 
-fn build_api(cache: &Cache) -> anyhow::Result<Api> {
+/// Like `huggingface_hub`, an explicit token wins over `HF_TOKEN`, which wins
+/// over the stored login token that `ApiBuilder::from_env` reads.
+fn build_api(cache: &Cache, hf_token: Option<&HfToken>) -> anyhow::Result<Api> {
     let mut builder =
         ApiBuilder::from_env().with_cache_dir(cache.path().clone()).with_progress(true);
-    if let Ok(token) = std::env::var(HF_TOKEN_ENV)
-        && !token.is_empty()
-    {
+    let token = match hf_token {
+        Some(HfToken(token)) => Some(token.clone()),
+        None => std::env::var(HF_TOKEN_ENV).ok().filter(|token| !token.is_empty()),
+    };
+    if let Some(token) = token {
         builder = builder.with_token(Some(token));
     }
     Ok(builder.build()?)
@@ -446,32 +716,24 @@ fn local_file_if_exists(dir: &Path, filename: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Find a tiktoken file name among repo siblings, preferring `tiktoken.model`.
-fn find_tiktoken_sibling(siblings: &BTreeSet<String>) -> Option<&str> {
-    if siblings.contains("tiktoken.model") {
-        return Some("tiktoken.model");
-    }
-    siblings.iter().map(String::as_str).find(|name| name.ends_with(".tiktoken"))
+/// Find a file directly in `dir` whose name matches `predicate`.
+fn find_in_dir(dir: &Path, predicate: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(&predicate))
 }
 
-/// Discover a tiktoken model file in a local directory.
-pub(super) fn discover_tiktoken_in_dir(dir: &std::path::Path) -> Option<PathBuf> {
-    let tiktoken_model = dir.join("tiktoken.model");
-    if tiktoken_model.exists() {
-        return Some(tiktoken_model);
-    }
-    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
-        let path = entry.path();
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".tiktoken"))
-        {
-            Some(path)
-        } else {
-            None
-        }
-    })
+/// The file names at the root of a snapshot directory, in the order of the repo listing.
+fn snapshot_root_files(snapshot: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(snapshot)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|file_type| !file_type.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
 }
 
 /// Returns `true` if `path` points to a tiktoken-format file (by name).
@@ -481,414 +743,5 @@ pub(super) fn is_tiktoken_file(path: &std::path::Path) -> bool {
         .is_some_and(|name| name == "tiktoken.model" || name.ends_with(".tiktoken"))
 }
 
-/// Select a root-level template, keeping auxiliary tokenizer templates separate.
-fn remote_chat_template_name(siblings: &BTreeSet<String>) -> Option<&str> {
-    siblings
-        .contains("chat_template.json")
-        .then_some("chat_template.json")
-        .or_else(|| siblings.contains("chat_template.jinja").then_some("chat_template.jinja"))
-        .or_else(|| {
-            siblings
-                .iter()
-                .map(String::as_str)
-                .find(|name| !name.contains('/') && name.ends_with(".jinja"))
-        })
-}
-
-/// Chat templates are sometimes stored as dedicated .jinja files rather than as
-/// a fixed-name config entry, so we scan the cached model dir.
-fn discover_chat_template_in_dir(dir: &std::path::Path) -> Option<PathBuf> {
-    let json_template_path = dir.join("chat_template.json");
-    if json_template_path.exists() {
-        return Some(json_template_path);
-    }
-
-    let jinja_path = dir.join("chat_template.jinja");
-    if jinja_path.exists() {
-        return Some(jinja_path);
-    }
-
-    std::fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path()).find(|path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(".jinja"))
-    })
-}
-
 #[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::path::PathBuf;
-
-    use tempfile::tempdir;
-    use vllm_tokenizer::{TiktokenTokenizer, Tokenizer};
-
-    use super::{ModelFileSources, ModelSource, ResolvedModelFiles, TokenizerSource};
-
-    fn source(id: impl AsRef<std::ffi::OsStr>, revision: Option<&str>) -> ModelSource {
-        ModelSource {
-            id: id.as_ref().to_str().unwrap().to_string(),
-            revision: revision.map(str::to_string),
-        }
-    }
-
-    #[test]
-    fn remote_chat_template_selection_stays_with_main_tokenizer() {
-        let mut siblings = std::collections::BTreeSet::from(
-            [
-                "audio_tokenizer/chat_template.jinja",
-                "tokenizer_config.json",
-            ]
-            .map(String::from),
-        );
-        assert_eq!(super::remote_chat_template_name(&siblings), None);
-        for name in [
-            "template.jinja",
-            "chat_template.jinja",
-            "chat_template.json",
-        ] {
-            siblings.insert(name.to_string());
-            assert_eq!(super::remote_chat_template_name(&siblings), Some(name));
-        }
-    }
-
-    #[tokio::test]
-    async fn overrides_keep_configs_alive_across_clones_and_isolate_instances() {
-        let source = tempdir().unwrap();
-        let original = r#"{"vocab_size":10}"#;
-        fs::write(source.path().join("config.json"), original).unwrap();
-        fs::write(source.path().join("tokenizer.json"), "{}").unwrap();
-        let mut first =
-            ResolvedModelFiles::new(source.path().to_str().unwrap(), None).await.unwrap();
-        let patch = serde_json::from_value(serde_json::json!({"vocab_size":20})).unwrap();
-        first.apply_overrides(&patch).unwrap();
-        let first_path = first.config_path.clone().unwrap();
-
-        let mut second = first.clone();
-        second.apply_overrides(&patch).unwrap();
-        let second_path = second.config_path.clone().unwrap();
-        assert_ne!(first_path, second_path);
-
-        let retained = first.clone();
-        drop(first);
-        assert!(first_path.exists());
-        drop(second);
-        assert!(!second_path.exists());
-        assert!(first_path.exists());
-        drop(retained);
-        assert!(!first_path.exists());
-        assert_eq!(
-            fs::read_to_string(source.path().join("config.json")).unwrap(),
-            original
-        );
-    }
-
-    #[tokio::test]
-    async fn resolved_model_files_prefers_absolute_local_model_dir() {
-        let dir = tempdir().expect("create temp dir");
-        fs::write(dir.path().join("tokenizer.json"), "{}").expect("write tokenizer");
-        fs::write(
-            dir.path().join("tokenizer_config.json"),
-            r#"{"tokenizer_class":"TokenizersBackend"}"#,
-        )
-        .expect("write tokenizer config");
-        fs::write(dir.path().join("config.json"), "{}").expect("write config");
-
-        let files = ResolvedModelFiles::new(dir.path().to_str().expect("utf8 path"), None)
-            .await
-            .expect("resolve local model files");
-
-        match files.tokenizer.expect("tokenizer resolved") {
-            TokenizerSource::HuggingFace(path) => {
-                assert_eq!(path, dir.path().join("tokenizer.json"));
-            }
-            other => panic!("expected HuggingFace tokenizer, got {other:?}"),
-        }
-        assert_eq!(files.config_path, Some(dir.path().join("config.json")));
-        assert_eq!(
-            files.tokenizer_config_path,
-            Some(dir.path().join("tokenizer_config.json"))
-        );
-    }
-
-    #[tokio::test]
-    async fn resolved_model_files_read_each_group_from_its_source() {
-        let dirs = ["model", "tokenizer", "config"].map(|_| tempdir().unwrap());
-        for dir in &dirs {
-            for file in [
-                "tokenizer.json",
-                "tokenizer_config.json",
-                "chat_template.jinja",
-                "config.json",
-                "generation_config.json",
-                "preprocessor_config.json",
-                "video_preprocessor_config.json",
-                "processor_config.json",
-            ] {
-                fs::write(dir.path().join(file), "{}").unwrap();
-            }
-        }
-        let [model, tokenizer, config] = &dirs;
-
-        let files = ResolvedModelFiles::from_sources(&ModelFileSources {
-            model: source(model.path(), None),
-            tokenizer: Some(source(tokenizer.path(), None)),
-            hf_config: Some(source(config.path(), None)),
-            skip_tokenizer_init: false,
-        })
-        .await
-        .unwrap();
-
-        let origin = |path: Option<&std::path::Path>| {
-            let dir = path.unwrap().parent().unwrap();
-            ["model", "tokenizer", "config"][dirs.iter().position(|d| d.path() == dir).unwrap()]
-        };
-        let origins = [
-            (
-                "tokenizer",
-                files.tokenizer.as_ref().map(TokenizerSource::path),
-            ),
-            ("tokenizer_config", files.tokenizer_config_path.as_deref()),
-            ("chat_template", files.chat_template_path.as_deref()),
-            ("config", files.config_path.as_deref()),
-            ("generation_config", files.generation_config_path.as_deref()),
-            (
-                "preprocessor_config",
-                files.preprocessor_config_path.as_deref(),
-            ),
-            (
-                "video_preprocessor_config",
-                files.video_preprocessor_config_path.as_deref(),
-            ),
-            ("processor_config", files.processor_config_path.as_deref()),
-        ]
-        .map(|(name, path)| format!("{name}: {}\n", origin(path)))
-        .concat();
-        expect_test::expect![[r#"
-            tokenizer: tokenizer
-            tokenizer_config: tokenizer
-            chat_template: tokenizer
-            config: config
-            generation_config: config
-            preprocessor_config: model
-            video_preprocessor_config: model
-            processor_config: model
-        "#]]
-        .assert_eq(&origins);
-    }
-
-    #[tokio::test]
-    async fn model_without_tokenizer_resolves_with_tokenizer_and_config_sources() {
-        let model = tempdir().unwrap();
-        fs::write(model.path().join("model.gguf"), "").unwrap();
-        let tokenizer = tempdir().unwrap();
-        fs::write(tokenizer.path().join("tokenizer.json"), "{}").unwrap();
-        fs::write(tokenizer.path().join("config.json"), "{}").unwrap();
-
-        let error =
-            ResolvedModelFiles::new(model.path().to_str().unwrap(), None).await.unwrap_err();
-        let message = thiserror_ext::AsReport::as_report(&error).to_string();
-        assert!(
-            message.contains("does not contain a supported tokenizer file"),
-            "{message}"
-        );
-
-        let files = ResolvedModelFiles::from_sources(&ModelFileSources {
-            model: source(model.path(), None),
-            tokenizer: Some(source(tokenizer.path(), None)),
-            hf_config: Some(source(tokenizer.path(), None)),
-            skip_tokenizer_init: false,
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            files.tokenizer.unwrap().path(),
-            tokenizer.path().join("tokenizer.json")
-        );
-        assert_eq!(
-            files.config_path,
-            Some(tokenizer.path().join("config.json"))
-        );
-    }
-
-    #[tokio::test]
-    async fn only_explicit_config_source_requires_config_json() {
-        let model = tempdir().unwrap();
-        fs::write(model.path().join("tokenizer.json"), "{}").unwrap();
-        let files = ResolvedModelFiles::new(model.path().to_str().unwrap(), None).await.unwrap();
-        assert_eq!(files.config_path, None);
-
-        let error = ResolvedModelFiles::from_sources(&ModelFileSources {
-            model: source(model.path(), None),
-            tokenizer: None,
-            hf_config: Some(source(model.path(), Some("release"))),
-            skip_tokenizer_init: false,
-        })
-        .await
-        .unwrap_err();
-        let message = thiserror_ext::AsReport::as_report(&error).to_string();
-        assert!(
-            message.contains("at revision 'release' does not contain config.json"),
-            "{message}"
-        );
-    }
-
-    #[test]
-    fn cached_snapshot_dir_respects_branch_tag_and_commit_revisions() {
-        let dir = tempdir().unwrap();
-        let cache = hf_hub::Cache::new(dir.path().to_path_buf());
-        let model = "test/model";
-        let main_sha = "a".repeat(40);
-        let pinned_sha = "b".repeat(40);
-        for (revision, sha) in [("main", &main_sha), ("release/v1", &pinned_sha)] {
-            let repo =
-                hf_hub::Repo::with_revision(model.into(), hf_hub::RepoType::Model, revision.into());
-            cache.repo(repo.clone()).create_ref(sha).unwrap();
-            let snapshot = dir.path().join(repo.folder_name()).join("snapshots").join(sha);
-            fs::create_dir_all(&snapshot).unwrap();
-        }
-        for (revision, expected_sha) in [
-            ("main", Some(&main_sha)),
-            ("release/v1", Some(&pinned_sha)),
-            (pinned_sha.as_str(), Some(&pinned_sha)),
-            ("missing", None),
-        ] {
-            let repo =
-                hf_hub::Repo::with_revision(model.into(), hf_hub::RepoType::Model, revision.into());
-            let expected = expected_sha
-                .map(|sha| dir.path().join(repo.folder_name()).join("snapshots").join(sha));
-            assert_eq!(super::cached_snapshot_dir(&cache, &repo), expected);
-        }
-    }
-
-    #[tokio::test]
-    async fn offline_resolution_uses_hub_cache_and_reports_cache_misses() {
-        const CHILD: &str = "VLLM_TEST_HF_OFFLINE_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            let files = ResolvedModelFiles::new("test/model", Some("release")).await.unwrap();
-            let cache = PathBuf::from(std::env::var_os("HF_HUB_CACHE").unwrap());
-            assert_eq!(
-                files.tokenizer.as_ref().unwrap().path(),
-                cache.join("models--test--model/snapshots/commit/tokenizer.json")
-            );
-            let error = ResolvedModelFiles::new("test/model", Some("missing")).await.unwrap_err();
-            let message = thiserror_ext::AsReport::as_report(&error).to_string();
-            assert!(message.contains("HF_HUB_OFFLINE is enabled"), "{message}");
-            assert!(message.contains("revision 'missing'"), "{message}");
-
-            // A weights-only snapshot serves the model once tokenizer and config come from elsewhere.
-            let sources = ModelFileSources {
-                model: source("test/weights", Some("release")),
-                tokenizer: Some(source("test/model", Some("release"))),
-                hf_config: Some(source("test/config", Some("release"))),
-                skip_tokenizer_init: false,
-            };
-            let files = ResolvedModelFiles::from_sources(&sources).await.unwrap();
-            assert_eq!(
-                files.tokenizer.as_ref().unwrap().path(),
-                cache.join("models--test--model/snapshots/commit/tokenizer.json")
-            );
-            assert_eq!(
-                files.config_path,
-                Some(cache.join("models--test--config/snapshots/commit/config.json"))
-            );
-            let error = ResolvedModelFiles::from_sources(&ModelFileSources {
-                hf_config: Some(source("test/model", Some("release"))),
-                ..sources
-            })
-            .await
-            .unwrap_err();
-            let message = thiserror_ext::AsReport::as_report(&error).to_string();
-            assert!(message.contains("has no config.json in cache"), "{message}");
-            return;
-        }
-
-        // Isolate environment variables from other tests and Tokio worker threads.
-        let dir = tempdir().unwrap();
-        let cache = dir.path().join("hub-cache");
-        for (repo, file) in [
-            ("models--test--model", "tokenizer.json"),
-            ("models--test--weights", "model.gguf"),
-            ("models--test--config", "config.json"),
-        ] {
-            let repo = cache.join(repo);
-            fs::create_dir_all(repo.join("refs")).unwrap();
-            fs::create_dir_all(repo.join("snapshots/commit")).unwrap();
-            fs::write(repo.join("refs/release"), "commit").unwrap();
-            fs::write(repo.join("snapshots/commit").join(file), "{}").unwrap();
-        }
-        for value in ["1", "ON", "yes", "True"] {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "backend::hf::model_files::tests::offline_resolution_uses_hub_cache_and_reports_cache_misses", "--nocapture"])
-                .env(CHILD, "1")
-                .env("HF_HOME", dir.path().join("hf-home"))
-                .env("HF_HUB_CACHE", &cache)
-                .env("HF_HUB_OFFLINE", value)
-                .env("HF_ENDPOINT", "http://127.0.0.1:1")
-                .output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "too slow for CI and requires network access to Hugging Face"]
-    async fn tiktoken_real_kimi_k25_tokenizer_files_load_and_handle_special_tokens() {
-        let files = ResolvedModelFiles::new("moonshotai/Kimi-K2.5", None)
-            .await
-            .expect("resolve real Kimi K2.5 model files");
-
-        let tokenizer_path = match &files.tokenizer {
-            Some(TokenizerSource::Tiktoken(path)) => path.clone(),
-            other => panic!("expected tiktoken tokenizer source, got {other:?}"),
-        };
-
-        for backend in [
-            TiktokenTokenizer::new_riptoken(&tokenizer_path).expect("load riptoken backend"),
-            TiktokenTokenizer::new_tiktoken_rs(&tokenizer_path).expect("load tiktoken-rs backend"),
-        ] {
-            let think_id = backend.token_to_id("<think>").expect("resolve <think>");
-            let end_think_id = backend.token_to_id("</think>").expect("resolve </think>");
-            let tool_section_id = backend
-                .token_to_id("<|tool_calls_section_begin|>")
-                .expect("resolve tool call section marker");
-            let contraction_heavy_text =
-                "I'm sure it's fine, but I can't say I'd trust that it's what we'd ship.";
-            let contraction_heavy_ids = backend.encode(contraction_heavy_text, false).unwrap();
-
-            assert_eq!(
-                (think_id, end_think_id, tool_section_id),
-                (163606, 163607, 163595)
-            );
-            assert_eq!(backend.decode(&[think_id], true).unwrap(), "<think>");
-            assert_eq!(backend.decode(&[end_think_id], true).unwrap(), "</think>");
-            assert_eq!(
-                backend.decode(&[tool_section_id], true).unwrap(),
-                "<|tool_calls_section_begin|>"
-            );
-
-            // This demonstrates that we're using Kimi's custom BPE pattern.
-            // With CL100K this will be 23 tokens instead.
-            assert_eq!(
-                contraction_heavy_ids,
-                vec![
-                    17172, 3287, 4643, 8201, 11, 996, 374, 8971, 3637, 20020, 8173, 473, 4643,
-                    1573, 56229, 13922, 13,
-                ]
-            );
-            assert_eq!(contraction_heavy_ids.len(), 17);
-            assert_eq!(
-                backend.decode(&contraction_heavy_ids, false).unwrap(),
-                contraction_heavy_text
-            );
-
-            // Special-looking text that is not actually registered should fail gracefully.
-            assert_eq!(backend.token_to_id("◁think▷"), None);
-            assert_eq!(backend.token_to_id("<|definitely_not_registered|>"), None);
-        }
-    }
-}
+mod tests;

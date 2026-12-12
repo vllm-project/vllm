@@ -10,6 +10,7 @@ import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PCPBatchMetadata:
     """Per-step metadata of a PCP rank-local batch."""
 
@@ -39,7 +40,7 @@ class PCPBatchMetadata:
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RankSegment:
     global_batch_req_idx: int
     global_batch_slice: slice
@@ -170,8 +171,23 @@ class PCPManager:
             raise NotImplementedError(
                 "MRV2 PCP does not support encoder-decoder models yet."
             )
-        if supports_mm_inputs:
-            raise NotImplementedError("MRV2 PCP does not support MM inputs yet.")
+        if supports_mm_inputs and model_config.is_mm_prefix_lm:
+            raise NotImplementedError(
+                "MRV2 PCP does not support bidirectional multimodal PrefixLM."
+            )
+        if supports_mm_inputs and not (
+            current_platform.is_cuda()
+            and model_config.architecture
+            in (
+                "DeepseekV41ForCausalLM",
+                "KimiVLForConditionalGeneration",
+                "KimiK25ForConditionalGeneration",
+            )
+        ):
+            raise NotImplementedError(
+                "MRV2 PCP supports MM inputs on CUDA for DeepSeek-V4.1, "
+                "Kimi-VL, and Kimi-K2.5/K2.6."
+            )
         if vllm_config.lora_config is not None:
             raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
         speculative_config = vllm_config.speculative_config
@@ -187,17 +203,6 @@ class PCPManager:
             # Dense MLA prefill sizes its DCP KV gather from each rank's own
             # chunk rows, so the ranks' collectives diverge (#53573).
             raise NotImplementedError("MRV2 PCP + DCP supports sparse MLA models only.")
-        if (
-            is_sparse_mla
-            and parallel_config.decode_context_parallel_size == 1
-            and cudagraph_mode != CUDAGraphMode.NONE
-            and getattr(model_config.hf_text_config, "model_type", None)
-            not in ("deepseek_v32", "glm_moe_dsa")
-        ):
-            raise NotImplementedError(
-                "MRV2 sparse MLA PCP supports CUDA graphs only for DeepSeek-V3.2 "
-                "and GLM-5.2/5.3. Set -cc.cudagraph_mode=NONE."
-            )
         if (
             cudagraph_mode.has_full_cudagraphs()
             and not cudagraph_mode.separate_routine()

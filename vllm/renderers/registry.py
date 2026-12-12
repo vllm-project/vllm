@@ -25,18 +25,21 @@ _VLLM_RENDERERS = {
     "deepseek_v32": ("deepseek_v32", "DeepseekV32Renderer"),
     "deepseek_v4": ("deepseek_v4", "DeepseekV4Renderer"),
     "deepseek_v41": ("deepseek_v4", "DeepseekV41Renderer"),
+    "ergo": ("ergo", "ErgoRenderer"),
     "glm5_next": ("hf", "HfRenderer"),
     "hf": ("hf", "HfRenderer"),
     "inkling": ("inkling", "InklingRenderer"),
+    "hy_v4": ("hy_v4", "HYV4Renderer"),
     "kimi_audio": ("hf", "HfRenderer"),
     "kimi_k3": ("kimi_k3", "KimiK3Renderer"),
     "mistral": ("mistral", "MistralRenderer"),
+    "qwen4": ("qwen4", "Qwen4Renderer"),
     "terratorch": ("terratorch", "TerratorchRenderer"),
     "unlimited_ocr2": ("unlimited_ocr2", "UnlimitedOCR2Renderer"),
 }
 
 
-@dataclass
+@dataclass(slots=True)
 class RendererRegistry:
     # Renderer mode ->  (renderer module, renderer class)
     renderers: dict[str, tuple[str, str]] = field(default_factory=dict)

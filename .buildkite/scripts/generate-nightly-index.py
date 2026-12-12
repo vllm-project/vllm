@@ -7,9 +7,11 @@
 
 import argparse
 import json
+import shlex
 import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
@@ -25,6 +27,25 @@ def normalize_package_name(name: str) -> str:
     and lowercase the result.
     """
     return re.sub(r"[-_.]+", "-", name).lower()
+
+
+@cache
+def xpu_packages() -> set[str]:
+    publisher = Path(".buildkite/scripts/xpu/publish-wheels.sh")
+    _, start, rest = publisher.read_text().partition("\nreadonly -a WHEELS=(\n")
+    block, end, _ = rest.partition("\n)\n")
+    entries = shlex.split(block, comments=True) if start and end else []
+    if not entries:
+        raise ValueError(f"Missing or empty WHEELS array in {publisher}")
+
+    return {package for package, _, _ in (entry.split() for entry in entries)}
+
+
+def is_xpu_dependency(filename: str) -> bool:
+    package = normalize_package_name(filename.split("-", 1)[0])
+    if package == "triton":
+        return filename.startswith("triton-") and "+xpu-" in filename
+    return package in xpu_packages()
 
 
 if not sys.version_info >= (3, 12):
@@ -99,6 +120,9 @@ def parse_from_filename(file: str) -> WheelFileInfo:
                 variant = suffix
                 version = version_part
             # Otherwise keep the full version string (variant stays None)
+
+    if is_xpu_dependency(file):
+        variant = "xpu"
 
     return WheelFileInfo(
         package_name=package_name,
@@ -470,10 +494,7 @@ if __name__ == "__main__":
         # upload-wheels.sh ensures no "dev" is in args.version
         wheel_files = list(
             filter(
-                lambda x: (
-                    (version in x and "dev" not in x)
-                    or (x.startswith("triton-") and "+xpu-" in x)
-                ),
+                lambda x: (version in x and "dev" not in x) or is_xpu_dependency(x),
                 wheel_files,
             )
         )

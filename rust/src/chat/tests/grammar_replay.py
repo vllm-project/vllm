@@ -9,7 +9,7 @@
 #   "torch",
 #   "transformers>=5.10.4",
 #   # Keep in sync with requirements/common.txt.
-#   "xgrammar==0.2.7",
+#   "xgrammar==0.2.9",
 # ]
 #
 # [[tool.uv.index]]
@@ -19,6 +19,10 @@
 #
 # [tool.uv.sources]
 # torch = { index = "pytorch-cpu" }
+#
+# [tool.uv]
+# # xgrammar needs triton only for its GPU bitmask kernel, which the replay never uses.
+# exclude-dependencies = ["triton"]
 # ///
 """Replay the grammar cases exported by the roundtrip tests through XGrammar.
 

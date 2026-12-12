@@ -26,7 +26,6 @@ from transformers.models.llava_next.modeling_llava_next import (
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed.parallel_state import get_pp_group
-from vllm.logger import init_logger
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -58,9 +57,6 @@ from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.sequence import IntermediateTensors
 
 from .blip2 import Blip2QFormerModel
-
-logger = init_logger(__name__)
-
 
 # ---------------------------------------------------------------------------
 # Downsampler modules (translated from HF downsampling.py)

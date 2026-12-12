@@ -43,7 +43,7 @@ EXTRA_ENGINE_KWARGS: dict = (
 # FIXME(zhuohan): The test can not pass if we:
 #   1. Increase max_tokens to 256.
 #   2. Increase beam_width to 8.
-#   3. Use the model "vllm-project/llama-7b".
+#   3. Use the model "vllm/llama-7b".
 MAX_TOKENS = [64]
 BEAM_WIDTHS = [4]
 MM_BEAM_WIDTHS = [2]
@@ -303,7 +303,9 @@ def test_beam_search_passes_multimodal_data(
             audios=audios,
         )
 
-    with vllm_runner(model, dtype=dtype, **EXTRA_ENGINE_KWARGS) as vllm_model:
+    with vllm_runner(
+        model, dtype=dtype, max_model_len=2048, **EXTRA_ENGINE_KWARGS
+    ) as vllm_model:
         vllm_outputs = vllm_model.generate_beam_search(
             prompts,
             beam_width=beam_width,

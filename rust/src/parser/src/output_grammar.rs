@@ -6,6 +6,7 @@
 use std::{fmt, str::FromStr};
 
 use serde::Serialize;
+use serde_json::{Map, json};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use thiserror::Error;
 use xgrammar_structural_tag::builders::{StructuralTagBuilder, StructuralTagOptions};
@@ -151,6 +152,9 @@ pub enum OutputGrammarError {
         /// Builder whose output did not match the parser's known shape.
         builder: &'static str,
     },
+    /// The request asks for a grammar the model's protocol cannot express.
+    #[error("{0}")]
+    UnsupportedRequest(&'static str),
 }
 
 /// Build the visible (post-reasoning) language from a crate structural-tag
@@ -160,9 +164,13 @@ pub enum OutputGrammarError {
 /// `reasoning = false`, so the result describes only what follows the reasoning
 /// phase. It backs the default `ToolParser::build_visible_format` and the
 /// native unified parsers that have not yet grown their own builder.
+///
+/// `token_markers` binds the builder's declared marker strings to their
+/// dedicated tokens, for parsers that recognize those markers by token ID.
 pub(crate) fn visible_format_from_builder(
     builder: Option<&dyn StructuralTagBuilder>,
     ctx: &OutputGrammarContext<'_>,
+    token_markers: bool,
 ) -> Result<Option<Format>> {
     let Some(builder) = builder else {
         return Ok(None);
@@ -171,7 +179,9 @@ pub(crate) fn visible_format_from_builder(
     format_from_builder(
         builder,
         ctx,
-        StructuralTagOptions::default().with_reasoning(false),
+        StructuralTagOptions::default()
+            .with_reasoning(false)
+            .with_token_markers(token_markers),
     )
 }
 
@@ -215,7 +225,15 @@ pub(crate) fn tool_params(tools: &[Tool], strict_level: ToolStrictLevel) -> Vec<
             ToolParam::Function(FunctionToolParam::new(FunctionDefinition {
                 name: tool.name.clone(),
                 description: tool.description.clone(),
-                parameters: Some(tool.parameters.clone()),
+                // A missing (`Null`) or empty schema still constrains the arguments
+                // to a JSON object, like Python's forced-tool path
+                // (`_params_or_empty_object`): such a function takes `{}`.
+                parameters: Some(match &tool.parameters {
+                    schema if schema.is_null() || schema.as_object().is_some_and(Map::is_empty) => {
+                        json!({"type": "object", "properties": {}})
+                    }
+                    schema => schema.clone(),
+                }),
                 strict: Some(
                     strict_level >= ToolStrictLevel::Parameter || tool.strict == Some(true),
                 ),
@@ -240,6 +258,25 @@ pub(crate) fn normalize_tool_choice(
     Ok(Some(normalized))
 }
 
+/// Refuse a request whose answer constraint must be composed with tool calls,
+/// for a parser that builds no tool grammar: the answer alone would make every
+/// call impossible.
+pub(crate) fn refuse_answer_without_tool_grammar(ctx: &OutputGrammarContext<'_>) -> Result<()> {
+    // An `allowed_tools` choice that lists no tool allows no call.
+    let allows_calls = match ctx.tool_choice {
+        ToolChoice::AllowedTools(choice) => !choice.allowed_tools.tools.is_empty(),
+        _ => true,
+    };
+    if ctx.answer.is_some() && allows_calls && tool_grammar_applies(ctx) {
+        return Err(OutputGrammarError::UnsupportedRequest(
+            "the tool parser builds no tool-call grammar, so `response_format` or \
+             `structured_outputs` cannot be combined with tool calls; set `tool_choice` \
+             to \"none\" or drop the constraint",
+        ));
+    }
+    Ok(())
+}
+
 /// Whether the request asks for a tool grammar at all.
 pub(crate) fn tool_grammar_applies(ctx: &OutputGrammarContext<'_>) -> bool {
     if ctx.tools.is_empty() {
@@ -254,6 +291,9 @@ pub(crate) fn tool_grammar_applies(ctx: &OutputGrammarContext<'_>) -> bool {
             ctx.tool_strict_level >= ToolStrictLevel::Function
                 || ctx.tools.iter().any(|tool| tool.strict == Some(true))
                 || ctx.answer.is_some()
+                // `parallel_tool_calls = false` caps the model at one call,
+                // which needs the call envelope in the grammar, like Python.
+                || !ctx.parallel_tool_calls
         }
         ToolChoice::Value(ToolChoiceValue::Required)
         | ToolChoice::NamedFunction(_)
@@ -265,7 +305,7 @@ pub(crate) fn tool_grammar_applies(ctx: &OutputGrammarContext<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
     use xgrammar_structural_tag::builders::Qwen3Builder;
 
     use super::*;
@@ -294,6 +334,7 @@ mod tests {
                 parallel_tool_calls: true,
                 answer: None,
             },
+            false,
         )
         .unwrap()
     }
@@ -321,6 +362,7 @@ mod tests {
                 parallel_tool_calls: true,
                 answer: None,
             },
+            false,
         )
         .unwrap()
         .unwrap()
@@ -328,6 +370,36 @@ mod tests {
 
     fn tag_string(format: &Format) -> String {
         serde_json::to_string(format).unwrap()
+    }
+
+    #[test]
+    fn parallel_tool_calls_false_constrains_auto_to_one_call() {
+        // Limiting the call count needs the call envelope in the grammar, so a
+        // single-call request constrains `auto` even without strict tools.
+        let tools = [tool("search", None)];
+        let build = |parallel_tool_calls| {
+            visible_format_from_builder(
+                Some(&Qwen3Builder),
+                &OutputGrammarContext {
+                    tools: &tools,
+                    tool_choice: &ToolChoice::auto(),
+                    tool_strict_level: ToolStrictLevel::Auto,
+                    parallel_tool_calls,
+                    answer: None,
+                },
+                false,
+            )
+            .unwrap()
+        };
+
+        assert!(build(true).is_none());
+        let single = build(false).expect("auto grammar limited to one call");
+        let unlimited = build_at_level(
+            ToolChoice::auto(),
+            tools.to_vec(),
+            ToolStrictLevel::Function,
+        );
+        assert_ne!(tag_string(&single), tag_string(&unlimited));
     }
 
     #[test]
@@ -399,6 +471,41 @@ mod tests {
 
         assert_eq!(tag_string(&pinned), tag_string(&strict));
         assert_ne!(tag_string(&pinned), tag_string(&envelope_only));
+    }
+
+    #[test]
+    fn strict_tool_without_parameters_takes_an_empty_object() {
+        let with_parameters = |parameters, strict| Tool {
+            parameters,
+            ..tool("get_time", strict)
+        };
+        let empty_object = build_at_level(
+            ToolChoice::required(),
+            vec![with_parameters(
+                json!({"type": "object", "properties": {}}),
+                Some(true),
+            )],
+            ToolStrictLevel::Auto,
+        );
+
+        // An omitted `parameters` deserializes to `Null`, which is not a schema.
+        for parameters in [Value::Null, json!({})] {
+            for (strict, level) in [
+                (Some(true), ToolStrictLevel::Auto),
+                (None, ToolStrictLevel::Parameter),
+            ] {
+                let pinned = build_at_level(
+                    ToolChoice::required(),
+                    vec![with_parameters(parameters.clone(), strict)],
+                    level,
+                );
+                assert_eq!(
+                    tag_string(&pinned),
+                    tag_string(&empty_object),
+                    "parameters: {parameters}, strict: {strict:?}, level: {level:?}"
+                );
+            }
+        }
     }
 
     #[test]

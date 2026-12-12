@@ -9,7 +9,13 @@ with dummy values for decode performance benchmarking.
 import pytest
 import torch
 
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    circular_buffer_layer,
+    make_kv_cache_group,
+    sliding_window_layer,
+)
 from vllm import SamplingParams
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 
 # ruff: noqa: E501
@@ -30,15 +36,13 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    HiSparseHotSpec,
+    AttentionSpec,
+    HiSparsePageSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVQuantMode,
     MambaSpec,
-    SlidingWindowSpec,
 )
 from vllm.v1.request import Request
 
@@ -59,27 +63,30 @@ class DecodeBenchTestRunner:
         block_size: int,
         num_gpu_blocks: int,
         kv_connector_extra_config: dict | None = None,
+        *,
+        kv_connector: str = "DecodeBenchConnector",
+        enable_prefix_caching: bool = True,
     ):
         self.block_size = block_size
         self.num_gpu_blocks = num_gpu_blocks
 
         self.req_id = -1
 
-        # Create vllm config with DecodeBenchConnector
         vllm_config = create_vllm_config(
             block_size=block_size,
             max_num_batched_tokens=1000,
-            kv_connector="DecodeBenchConnector",
+            kv_connector=kv_connector,
             kv_connector_extra_config=kv_connector_extra_config,
         )
 
+        vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
         self.vllm_config = vllm_config
         self.scheduler: Scheduler = create_scheduler(
             vllm_config, num_blocks=num_gpu_blocks
         )
 
         # Create worker-side connector
-        self.worker_connector = DecodeBenchConnector(
+        self.worker_connector = KVConnectorFactory.create_connector(
             vllm_config,
             KVConnectorRole.WORKER,
             self.scheduler.kv_cache_config,
@@ -102,8 +109,7 @@ class DecodeBenchTestRunner:
         # Extract scheduler-side connector
         scheduler_connector = self.scheduler.connector
         assert scheduler_connector is not None
-        assert isinstance(scheduler_connector, DecodeBenchConnector)
-        self.scheduler_connector: DecodeBenchConnector = scheduler_connector
+        self.scheduler_connector = scheduler_connector
 
         init_none_hash(sha256)
         self._block_hasher = get_request_block_hasher(block_size, sha256)
@@ -203,6 +209,85 @@ def test_decode_bench_connector_basic():
             assert torch.allclose(block_data, torch.tensor(0.015))
 
 
+@pytest.mark.parametrize(
+    ("prompt_tokens", "cached_tokens", "startup_fill"),
+    [(48, 32, False), (48, 32, True), (49, 33, False), (16, 0, False), (8, 0, False)],
+)
+def test_prefill_bench_connector_schedules_uncached_prompt_suffix(
+    prompt_tokens, cached_tokens, startup_fill
+):
+    block_size = 16
+    runner = DecodeBenchTestRunner(
+        block_size=block_size,
+        num_gpu_blocks=8,
+        kv_connector="PrefillBenchConnector",
+        kv_connector_extra_config={
+            "uncached_prompt_tokens": 16,
+            "startup_fill": startup_fill,
+        },
+        enable_prefix_caching=False,
+    )
+    req = runner.new_request(list(range(prompt_tokens)))
+    output, metadata = runner.run_single_step()
+
+    (scheduled_req,) = output.scheduled_new_reqs
+    assert scheduled_req.num_computed_tokens == cached_tokens
+    assert output.num_scheduled_tokens == {
+        req.request_id: prompt_tokens - cached_tokens
+    }
+    expected_fills = {}
+    if cached_tokens and not startup_fill:
+        num_prefix_blocks = (cached_tokens + block_size - 1) // block_size
+        prefix_blocks = scheduled_req.block_ids[0][:num_prefix_blocks]
+        expected_fills[req.request_id] = ((prefix_blocks,), cached_tokens)
+        for kv_cache in runner.kv_caches.values():
+            torch.testing.assert_close(
+                kv_cache[prefix_blocks], torch.full_like(kv_cache[prefix_blocks], 0.015)
+            )
+    assert metadata.reqs_to_fill == expected_fills
+
+
+@pytest.mark.parametrize(
+    ("extra_config", "enable_prefix_caching", "error"),
+    [
+        ({}, False, "positive integer"),
+        ({"uncached_prompt_tokens": 0}, False, "positive integer"),
+        ({"uncached_prompt_tokens": True}, False, "positive integer"),
+        ({"uncached_prompt_tokens": 0.95}, False, "positive integer"),
+        ({"uncached_prompt_tokens": 16}, True, "--no-enable-prefix-caching"),
+    ],
+)
+def test_prefill_bench_connector_rejects_invalid_config(
+    extra_config, enable_prefix_caching, error
+):
+    with pytest.raises(ValueError, match=error):
+        DecodeBenchTestRunner(
+            block_size=16,
+            num_gpu_blocks=8,
+            kv_connector="PrefillBenchConnector",
+            kv_connector_extra_config=extra_config,
+            enable_prefix_caching=enable_prefix_caching,
+        )
+
+
+def test_prefill_bench_connector_refills_preempted_request():
+    runner = DecodeBenchTestRunner(
+        block_size=16,
+        num_gpu_blocks=8,
+        kv_connector="PrefillBenchConnector",
+        kv_connector_extra_config={"uncached_prompt_tokens": 16},
+        enable_prefix_caching=False,
+    )
+    req = runner.new_request(list(range(48)))
+    runner.run_single_step()
+    assert runner.scheduler.reset_prefix_cache(reset_running_requests=True)
+
+    output, metadata = runner.run_single_step()
+    # The resumed request also recomputes the token sampled in the first step.
+    assert output.num_scheduled_tokens == {req.request_id: 17}
+    assert metadata.reqs_to_fill[req.request_id][1] == 32
+
+
 def test_decode_bench_connector_prefix_hit_fills_only_suffix_blocks():
     """A local prefix-cache hit shifts the fill to the suffix blocks."""
     block_size = 16
@@ -249,7 +334,7 @@ def test_decode_bench_connector_fills_each_hma_group():
         max_num_batched_tokens=1000,
         kv_connector="DecodeBenchConnector",
     )
-    kv_cache_spec = FullAttentionSpec(
+    kv_cache_spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=1,
@@ -259,8 +344,8 @@ def test_decode_bench_connector_fills_each_hma_group():
         num_blocks=num_gpu_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["group_0_layer"], kv_cache_spec),
-            KVCacheGroupSpec(["group_1_layer"], kv_cache_spec),
+            make_kv_cache_group(["group_0_layer"], kv_cache_spec),
+            make_kv_cache_group(["group_1_layer"], kv_cache_spec),
         ],
     )
     connector = DecodeBenchConnector(
@@ -302,9 +387,9 @@ def test_decode_bench_connector_zero_fills_circular_buffer_groups():
         num_blocks=num_gpu_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_kv_cache_group(
                 ["circular_layer"],
-                CircularBufferSpec(
+                circular_buffer_layer(
                     block_size=2,
                     num_kv_heads=1,
                     head_size=16,
@@ -342,18 +427,18 @@ def test_decode_bench_connector_selects_external_blocks_per_group():
         kv_connector="DecodeBenchConnector",
     )
     kv_cache_groups = [
-        KVCacheGroupSpec(
+        make_kv_cache_group(
             ["full_attention"],
-            FullAttentionSpec(
+            AttentionSpec(
                 block_size=16,
                 num_kv_heads=1,
                 head_size=1,
                 dtype=torch.float32,
             ),
         ),
-        KVCacheGroupSpec(
+        make_kv_cache_group(
             ["compressor_ring"],
-            CircularBufferSpec(
+            circular_buffer_layer(
                 block_size=32,
                 num_kv_heads=1,
                 head_size=1,
@@ -422,15 +507,18 @@ def test_decode_bench_connector_skips_non_transfer_groups():
         num_blocks=8,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_kv_cache_group(
                 ["attention"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
                 ),
             ),
-            KVCacheGroupSpec(
+            make_kv_cache_group(
                 ["hot"],
-                HiSparseHotSpec(block_size=16, page_size=1024, blocks_per_request=2),
+                HiSparseHotManager.layer_config(
+                    HiSparsePageSpec(block_size=16, page_size=1024),
+                    blocks_per_request=2,
+                ),
                 enable_kv_transfer=False,
             ),
         ],
@@ -468,7 +556,7 @@ def test_decode_bench_connector_selects_unaligned_external_block():
         max_num_batched_tokens=1000,
         kv_connector="DecodeBenchConnector",
     )
-    kv_cache_spec = FullAttentionSpec(
+    kv_cache_spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=1,
@@ -480,7 +568,7 @@ def test_decode_bench_connector_selects_unaligned_external_block():
         KVCacheConfig(
             num_blocks=4,
             kv_cache_tensors=[],
-            kv_cache_groups=[KVCacheGroupSpec(["layer"], kv_cache_spec)],
+            kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_spec)],
         ),
     )
     num_local_tokens = 23
@@ -510,7 +598,7 @@ def test_decode_bench_connector_skips_null_padding():
         max_num_batched_tokens=1000,
         kv_connector="DecodeBenchConnector",
     )
-    kv_cache_spec = SlidingWindowSpec(
+    kv_cache_layer = sliding_window_layer(
         block_size=block_size,
         num_kv_heads=1,
         head_size=1,
@@ -523,7 +611,7 @@ def test_decode_bench_connector_skips_null_padding():
         KVCacheConfig(
             num_blocks=8,
             kv_cache_tensors=[],
-            kv_cache_groups=[KVCacheGroupSpec(["layer"], kv_cache_spec)],
+            kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_layer)],
         ),
     )
     num_external_tokens = 4 * block_size
@@ -564,13 +652,13 @@ def test_decode_bench_connector_uses_per_group_dcp_block_sizes():
         kv_connector="DecodeBenchConnector",
     )
     vllm_config.parallel_config.decode_context_parallel_size = dcp_world_size
-    full_attention = FullAttentionSpec(
+    full_attention = AttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=1,
         dtype=torch.float32,
     )
-    sliding_window = SlidingWindowSpec(
+    sliding_window = sliding_window_layer(
         dcp_sharded=False,
         block_size=block_size,
         num_kv_heads=1,
@@ -585,8 +673,8 @@ def test_decode_bench_connector_uses_per_group_dcp_block_sizes():
             num_blocks=8,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(["full_attention"], full_attention),
-                KVCacheGroupSpec(["sliding_window"], sliding_window),
+                make_kv_cache_group(["full_attention"], full_attention),
+                make_kv_cache_group(["sliding_window"], sliding_window),
             ],
         ),
     )
@@ -854,7 +942,7 @@ def _fill_single_block(cache_dtype, spec_dtype, kv_quant_mode, cache, fill_std=0
         kv_connector_extra_config={"fill_std": fill_std},
         cache_dtype=cache_dtype,
     )
-    kv_cache_spec = FullAttentionSpec(
+    kv_cache_spec = AttentionSpec(
         block_size=16,
         num_kv_heads=1,
         head_size=8,
@@ -867,7 +955,7 @@ def _fill_single_block(cache_dtype, spec_dtype, kv_quant_mode, cache, fill_std=0
         KVCacheConfig(
             num_blocks=cache.shape[0],
             kv_cache_tensors=[],
-            kv_cache_groups=[KVCacheGroupSpec(["layer"], kv_cache_spec)],
+            kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_spec)],
         ),
     )
     connector.register_kv_caches({"layer": cache})
@@ -932,9 +1020,9 @@ def test_decode_bench_connector_startup_fill_fills_registered_caches(fill_std):
         num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_kv_cache_group(
                 ["attention", "transposed"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
                 ),
             ),
@@ -964,7 +1052,7 @@ def test_decode_bench_connector_startup_fill_encodes_fp8_caches(fill_std):
         kv_connector_extra_config={"startup_fill": True, "fill_std": fill_std},
         cache_dtype="fp8",
     )
-    kv_cache_spec = FullAttentionSpec(
+    kv_cache_spec = AttentionSpec(
         block_size=16,
         num_kv_heads=1,
         head_size=8,
@@ -977,7 +1065,7 @@ def test_decode_bench_connector_startup_fill_encodes_fp8_caches(fill_std):
         KVCacheConfig(
             num_blocks=4,
             kv_cache_tensors=[],
-            kv_cache_groups=[KVCacheGroupSpec(["layer"], kv_cache_spec)],
+            kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_spec)],
         ),
     )
     cache = torch.zeros(4, 16, 8, dtype=torch.uint8)
@@ -1005,13 +1093,13 @@ def test_decode_bench_connector_startup_fill_keeps_zeroed_groups_per_request():
         num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_kv_cache_group(
                 ["attention"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
                 ),
             ),
-            KVCacheGroupSpec(
+            make_kv_cache_group(
                 ["mamba"],
                 MambaSpec(
                     block_size=16,
@@ -1107,15 +1195,15 @@ def test_decode_bench_connector_startup_fill_keeps_circular_buffer_zero_fill():
         num_blocks=8,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_kv_cache_group(
                 ["full_attention"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
                 ),
             ),
-            KVCacheGroupSpec(
+            make_kv_cache_group(
                 ["compressor_ring"],
-                CircularBufferSpec(
+                circular_buffer_layer(
                     block_size=32, num_kv_heads=1, head_size=1, dtype=torch.float32
                 ),
             ),
@@ -1159,6 +1247,36 @@ def test_decode_bench_connector_startup_fill_keeps_circular_buffer_zero_fill():
     expected_ring = torch.ones_like(ring_cache)
     expected_ring[4] = 0
     assert torch.equal(ring_cache, expected_ring)
+
+
+def test_decode_bench_connector_hybrid_model_near_full_pool():
+    """Same-step fills on a hybrid Mamba model must fit the reserved blocks."""
+    from vllm import LLM
+    from vllm.config import KVTransferConfig
+
+    llm = LLM(
+        model="Qwen/Qwen3.5-0.8B",
+        max_model_len=2400,
+        max_num_batched_tokens=4096,
+        num_gpu_blocks_override=20,
+        gpu_memory_utilization=0.2,
+        enable_prefix_caching=True,
+        enforce_eager=True,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="DecodeBenchConnector", kv_role="kv_both"
+        ),
+    )
+    # The first two prompts nearly fill the pool. The last one fills
+    # 2304 = 4 * 576 tokens (a Mamba block boundary) and computes one more.
+    prompt_lens = [1000, 1500, 2305]
+    prompts = [
+        {"prompt_token_ids": [1000 + (i * 7 + j) % 5000 for j in range(n)]}
+        for i, n in enumerate(prompt_lens)
+    ]
+    outputs = llm.generate(
+        prompts, SamplingParams(max_tokens=4, temperature=0, ignore_eos=True)
+    )
+    assert [len(o.outputs[0].token_ids) for o in outputs] == [4, 4, 4]
 
 
 if __name__ == "__main__":

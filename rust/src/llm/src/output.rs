@@ -12,7 +12,7 @@ use futures::{Stream, StreamExt as _, pin_mut};
 use serde::{Deserialize, Serialize};
 use vllm_engine_core_client::protocol::logprobs::Logprobs;
 use vllm_engine_core_client::protocol::output::{
-    EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics, StopReason,
+    AuxObject, EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics, StopReason,
 };
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
@@ -25,14 +25,7 @@ use crate::aux_output::AuxOutputRows;
 use crate::error::Result;
 use crate::inflight::RequestGuard;
 use crate::request_metrics::{RequestMetricsTracker, current_unix_timestamp_secs};
-
-/// Output tokens `[start, end)` were sampled by weights labelled `version`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct WeightVersionSpan {
-    pub version: Arc<str>,
-    pub start: usize,
-    pub end: usize,
-}
+use crate::weight_versions::{WeightVersionSpan, WeightVersions};
 
 /// Token usage metadata for one request.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -90,6 +83,9 @@ pub struct CollectedGenerateOutput {
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
     /// Routed-expert rows for the whole request.
     pub routed_experts: Option<WireNdArray>,
+    /// Listing of the request's auxiliary outputs in the object store, from
+    /// the terminal output.
+    pub aux_objects: Option<Vec<AuxObject>>,
 }
 
 /// Prompt-scoped metadata emitted only once on the first [`GenerateOutput`] for
@@ -120,7 +116,7 @@ pub enum FinishReason {
     Length,
     /// The request was aborted by the client.
     Abort,
-    /// A request-level internal error occurred, with the engine's details
+    /// A request-level error occurred, with the engine's details
     /// when it sent any (e.g. a retryable rejection by a paused engine).
     Error(Option<Box<RequestError>>),
     /// A repetitive token pattern was detected.
@@ -209,17 +205,18 @@ pub struct GenerateOutput {
     pub sampling_mask: Option<SamplingMask>,
     /// Per-request speculative-decoding metrics, present on terminal outputs.
     pub spec_decode_metrics: Option<Box<RequestSpecDecodeMetrics>>,
-    /// Weight-version spans over all output tokens so far; `None` if tokens
-    /// arrived but no label was reported. Set on every output, not only
-    /// terminal ones, because text decoding may finish the request locally
-    /// after matching a stop string and then cuts the spans at the truncated
-    /// token count.
-    pub weight_versions: Option<Vec<WeightVersionSpan>>,
+    /// Weight-version labels of `token_ids`. Consumers append the labels of
+    /// every output they keep and build the spans when the request finishes,
+    /// so text decoding can drop the labels of tokens cut off by a stop string.
+    pub weight_versions: WeightVersions,
     /// Routed-expert rows the engine sent with this output. Consumers append
     /// the rows of every output they keep and concatenate them when the
     /// request finishes, so text decoding can drop the rows of tokens cut off
     /// by a stop string.
     pub routed_experts: AuxOutputRows,
+    /// Listing of the request's auxiliary outputs in the object store, when
+    /// the engine writes them there. Set on the terminal output only.
+    pub aux_objects: Option<Vec<AuxObject>>,
     /// Snapshot of engine lifecycle timestamps after this output.
     ///
     /// Every output carries a snapshot because text decoding may finish the
@@ -279,8 +276,9 @@ impl GenerateOutput {
         self.kv_transfer_params = next.kv_transfer_params;
         self.ec_transfer_params = next.ec_transfer_params;
         self.spec_decode_metrics = next.spec_decode_metrics;
-        self.weight_versions = next.weight_versions;
+        self.weight_versions.append(next.weight_versions);
         self.routed_experts.append(next.routed_experts);
+        self.aux_objects = next.aux_objects;
         self.timestamps = next.timestamps;
     }
 }
@@ -293,6 +291,7 @@ impl GenerateOutput {
         token_ids: Vec<u32>,
         finish_reason: Option<FinishReason>,
     ) -> Self {
+        let weight_versions = WeightVersions::new(None, token_ids.len());
         Self {
             request_id: String::new(),
             prompt_info: prompt_token_ids.map(|ids| {
@@ -310,8 +309,9 @@ impl GenerateOutput {
             ec_transfer_params: None,
             sampling_mask: None,
             spec_decode_metrics: None,
-            weight_versions: None,
+            weight_versions,
             routed_experts: AuxOutputRows::default(),
+            aux_objects: None,
             timestamps: RequestTimestamps::default(),
         }
     }
@@ -328,9 +328,6 @@ pub struct GenerateOutputStream {
     remote_prefill_cached_tokens: Option<usize>,
     raw_stream: EngineCoreOutputStream,
     request_metrics: RequestMetricsTracker,
-    /// (weight version, first output-token index) for each span.
-    weight_version_starts: Vec<(Arc<str>, usize)>,
-    num_output_tokens: usize,
     /// Removes this request's external→internal tracking edge on drop. Held for
     /// its `Drop` side effect only; never read directly.
     _request_guard: RequestGuard,
@@ -355,8 +352,6 @@ impl GenerateOutputStream {
             })),
             raw_stream,
             request_metrics,
-            weight_version_starts: Vec::new(),
-            num_output_tokens: 0,
             _request_guard: request_guard,
         }
     }
@@ -388,16 +383,8 @@ impl GenerateOutputStream {
     fn convert_output(&mut self, raw: EngineCoreStreamOutput) -> Result<GenerateOutput> {
         let received_at = current_unix_timestamp_secs();
         self.request_metrics.observe_output(raw.timestamp, received_at, &raw.output);
-        let num_new_tokens = raw.output.new_token_ids.len();
-        // Start a span when tokens arrive under a new label.
-        if num_new_tokens > 0
-            && let Some(version) = raw.weight_version
-            && self.weight_version_starts.last().is_none_or(|(last, _)| *last != version)
-        {
-            self.weight_version_starts.push((version, self.num_output_tokens));
-        }
-        self.num_output_tokens += num_new_tokens;
-
+        let weight_versions =
+            WeightVersions::new(raw.weight_version, raw.output.new_token_ids.len());
         let raw = raw.output;
 
         // Populate the one-time prompt info on the first output.
@@ -446,8 +433,6 @@ impl GenerateOutputStream {
         {
             self.request_metrics.record_finished(received_at, finish_reason.clone());
         }
-        let weight_versions = self.weight_version_spans();
-
         let output = GenerateOutput {
             request_id: raw.request_id,
             prompt_info: self.pending_prompt_info.take(),
@@ -461,30 +446,11 @@ impl GenerateOutputStream {
             spec_decode_metrics: raw.spec_decode_metrics,
             weight_versions,
             routed_experts: AuxOutputRows::from_engine(raw.routed_experts),
+            aux_objects: raw.aux_objects,
             timestamps: self.request_metrics.timestamps(),
         };
 
         Ok(output)
-    }
-
-    /// Spans over the output so far; `[]` for no tokens, `None` if no label was reported.
-    fn weight_version_spans(&self) -> Option<Vec<WeightVersionSpan>> {
-        let starts = &self.weight_version_starts;
-        if starts.is_empty() && self.num_output_tokens > 0 {
-            return None;
-        }
-        let ends = starts.iter().skip(1).map(|(_, start)| *start).chain([self.num_output_tokens]);
-        Some(
-            starts
-                .iter()
-                .zip(ends)
-                .map(|((version, start), end)| WeightVersionSpan {
-                    version: version.clone(),
-                    start: *start,
-                    end,
-                })
-                .collect(),
-        )
     }
 }
 
@@ -543,10 +509,12 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
             let mut prompt_token_id_logprobs = None;
             let mut prompt_cache_usage = PromptCacheUsage::default();
             let mut collected: Option<CollectedGenerateOutput> = None;
+            let mut weight_versions = WeightVersions::default();
             let mut routed_experts = AuxOutputRows::default();
 
             while let Some(output) = stream.next().await.transpose()? {
                 prompt_cache_usage.merge(output.prompt_cache_usage);
+                weight_versions.append(output.weight_versions);
                 routed_experts.append(output.routed_experts);
                 let sampling_mask = output.sampling_mask;
                 if let Some(info) = output.prompt_info {
@@ -593,6 +561,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                         spec_decode_metrics: None,
                         weight_versions: None,
                         routed_experts: None,
+                        aux_objects: None,
                     });
                 }
 
@@ -607,8 +576,9 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                     collected.kv_transfer_params = output.kv_transfer_params.map(|value| *value);
                     collected.ec_transfer_params = output.ec_transfer_params.map(|value| *value);
                     collected.spec_decode_metrics = output.spec_decode_metrics.map(|value| *value);
-                    collected.weight_versions = output.weight_versions;
+                    collected.weight_versions = weight_versions.spans();
                     collected.routed_experts = routed_experts.concat()?;
+                    collected.aux_objects = output.aux_objects;
                     if let Some(mask) = collected.sampling_mask.as_ref()
                         && mask.rows.len() != collected.token_ids.len()
                     {

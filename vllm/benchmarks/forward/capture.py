@@ -257,13 +257,15 @@ class ForwardBench:
         if world.world_size > 1:
             # Initialize the communicator outside capture.
             torch.distributed.all_reduce(flag, group=world.device_group)
+        eager = _first_tensor(self._run_model()).clone()
+        restore()
+        reference = _first_tensor(self._run_model()).clone()
+        draft_reference = self.drafter.tokens.clone() if self.drafter else None
         with graph_capture(self.device) as capture_context:
             stream = capture_context.stream
-            # Some kernels set up per-stream state on first use, outside capture.
-            eager = _first_tensor(self._run_model()).clone()
             restore()
-            reference = _first_tensor(self._run_model()).clone()
-            draft_reference = self.drafter.tokens.clone() if self.drafter else None
+            # Some kernels set up per-stream state on first use, outside capture.
+            self._run_model()
             stream.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=stream):

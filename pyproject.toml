@@ -63,6 +63,14 @@ include = ["vllm*"]
 "vllm/_version.py" = ["ALL"]
 # test args are mostly pytest fixtures, which don't benefit from descriptions
 "tests/**" = ["D417"]
+# Platform implementations and CUDA-specific weight transfer use torch.cuda directly.
+"vllm/platforms/**" = ["TID251"]
+"vllm/device_allocator/**" = ["TID251"]
+"vllm/distributed/weight_transfer/ipc_engine.py" = ["TID251"]
+"vllm/distributed/weight_transfer/sharded_rdt_engine.py" = ["TID251"]
+"tests/distributed/test_packed_tensor.py" = ["TID251"]
+# Wraps the torch.cuda synchronization APIs.
+"vllm/v1/conf_compute_utils.py" = ["TID251"]
 
 [tool.ruff.lint]
 select = [
@@ -86,6 +94,8 @@ select = [
     "G",
     # flake8-no-pep420
     "INP",
+    # flake8-tidy-imports banned-api
+    "TID251",
 ]
 ignore = [
     # don't enforce that everything has a docstring
@@ -103,10 +113,51 @@ ignore = [
 [tool.ruff.lint.pydocstyle]
 ignore-var-parameters = true
 
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"torch.cuda.current_device".msg = "Use torch.accelerator.current_device_index()."
+"torch.cuda.device".msg = "Use torch.accelerator.device_index()."
+"torch.cuda.device_count".msg = "Use torch.accelerator.device_count()."
+"torch.cuda.empty_cache".msg = "Use torch.accelerator.empty_cache()."
+"torch.cuda.manual_seed".msg = "Use set_random_seed()."
+"torch.cuda.manual_seed_all".msg = "Use set_random_seed()."
+"torch.cuda.max_memory_allocated".msg = "Use torch.accelerator.max_memory_allocated()."
+"torch.cuda.max_memory_reserved".msg = "Use torch.accelerator.max_memory_reserved()."
+"torch.cuda.mem_get_info".msg = "Use torch.accelerator.get_memory_info()."
+"torch.cuda.memory_allocated".msg = "Use torch.accelerator.memory_allocated()."
+"torch.cuda.memory_reserved".msg = "Use torch.accelerator.memory_reserved()."
+"torch.cuda.memory_stats".msg = "Use torch.accelerator.memory_stats()."
+"torch.cuda.reset_peak_memory_stats".msg = "Use torch.accelerator.reset_peak_memory_stats()."
+"torch.cuda.set_device".msg = "Use torch.accelerator.set_device_index()."
+"torch.cuda.synchronize".msg = "Use torch.accelerator.synchronize()."
+
 [tool.ruff.format]
 docstring-code-format = true
 
+[tool.ty]
+baseline = "tools/pre_commit/ty-baseline.json"
+
+[tool.ty.src]
+include = ["vllm", "tests"]
+exclude = ["**/third_party/**"]
+
+[tool.ty.rules]
+# Minimize noise from optional/extra dependencies not installed in pre-commit environment
+import-not-found = "ignore"
+
+[[tool.ty.overrides]]
+# Tests deliberately pass mocks and stand-ins where real types are expected,
+# and a None where an attribute is expected fails the test anyway
+include = ["tests/**", "**/test_*.py"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+invalid-assignment = "ignore"
+missing-union-attribute = "ignore"
+
+# Not run in CI, mirrors the ty config above for mypy users
 [tool.mypy]
+files = ["vllm", "tests"]
+exclude = ["/third_party/"]
 plugins = ['pydantic.mypy']
 ignore_missing_imports = true
 check_untyped_defs = true
@@ -114,8 +165,7 @@ follow_imports = "silent"
 
 [[tool.mypy.overrides]]
 module = "tests.*"
-disable_error_code = ["arg-type", "assignment"]
-enable_error_code = ["method-assign"]
+disable_error_code = ["arg-type", "assignment", "union-attr"]
 
 [tool.pytest.ini_options]
 markers = [
@@ -178,26 +228,22 @@ directory = "htmlcov"
 [tool.coverage.xml]
 output = "coverage.xml"
 
-[tool.ty.src]
-respect-ignore-files = true
-
-[tool.ty.environment]
-python = "./.venv"
-
 [tool.typos.files]
 # these files may be written in non english words
 extend-exclude = ["tests/models/fixtures/*", "tests/prompts/*", "tests/tokenizers_/*",
     "tests/lora/data/*", "build/*",
     "examples/pooling/token_embed/*", "tests/models/language/pooling/*",
     "vllm/third_party/*", "vllm/entrypoints/serve/instrumentator/static/*",
-    "tests/entrypoints/speech_to_text/transcription/test_transcription_validation.py",
+    "tests/entrypoints/unit_tests/speech_to_text/transcription/test_transcription_validation.py",
+    "tests/entrypoints/e2e/speech_to_text/transcription/test_transcription_validation.py",
     "docs/governance/process.md", "docs/community/reviewers.md", "docs/assets/contributing/vllm_bench_serve_timeline.html", 
     "tests/v1/engine/test_fast_incdec_prefix_err.py", ".git/*", "csrc/cpu/sgl-kernels/*",
-    "tests/entrypoints/scale_out/token_in_token_out/test_protocol.py",
+    "tests/entrypoints/unit_tests/scale_out/token_in_token_out/test_protocol.py",
     "rust/src/chat/src/renderer/deepseek_v32/fixtures/*", "rust/src/parser/**",
     "rust/src/text/src/output/decoded.rs",
     "rust/src/tokenizer/src/incremental.rs",
-    "recipes/models/*"]
+    "recipes/models/*",
+    "csrc/cpu/sve/cpu_erf_data.hpp"]
 ignore-hidden = false
 
 [tool.typos.default]

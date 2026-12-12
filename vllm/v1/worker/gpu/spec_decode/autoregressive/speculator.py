@@ -118,7 +118,9 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
     def capture(self) -> None:
         logger.info("Capturing autoregressive speculator...")
         self.last_token_indices.zero_()
-        self.idx_mapping.zero_()
+        # As in dummy runs, -1 keeps draft steps from writing KV through a
+        # request-state row's stale block ids.
+        self.idx_mapping.fill_(-1)
         self.current_draft_step.zero_()
 
         assert self.prefill_cudagraph_manager is not None
@@ -139,7 +141,8 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         )
         self.on_prefill_end(self.max_num_reqs)
 
-        if self.num_speculative_steps == 1:
+        # Skip decode capture if verification is off or prefill produces the only draft.
+        if self.vllm_config.num_spec_tokens_for_verification <= 1:
             return
 
         assert self.decode_cudagraph_manager is not None
