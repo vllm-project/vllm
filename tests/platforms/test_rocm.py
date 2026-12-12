@@ -3,6 +3,7 @@
 """amdsmi lists every GPU of the host and ignores the device visibility env
 vars, so its answers have to be taken for the GPU this process uses."""
 
+import multiprocessing
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -45,21 +46,22 @@ def rocm():
 def host(rocm, monkeypatch):
     """Fake host: `amdsmi` is what amdsmi lists, `visible` is what torch.cuda
     enumerates for this process, each in its own order."""
-    host = SimpleNamespace(amdsmi=[], visible=[], cuda_queries=0)
+    host = SimpleNamespace(amdsmi=[], visible=[], cuda_queries=[])
 
-    def get_device_properties(device):
-        host.cuda_queries += 1
+    def cuda_get_device_properties(device, names, init_cuda=False):
+        host.cuda_queries.append(SimpleNamespace(device=device, init_cuda=init_cuda))
         index = 0 if device == "cuda" else device
         if index >= len(host.visible):
             raise RuntimeError("No HIP GPUs are available")
         gpu = host.visible[index]
         domain, bus, dev = (int(x, 16) for x in gpu.bdf.split(".")[0].split(":"))
-        return SimpleNamespace(
-            gcnArchName=gpu.gcn_arch,
-            pci_domain_id=domain,
-            pci_bus_id=bus,
-            pci_device_id=dev,
-        )
+        props = {
+            "gcnArchName": gpu.gcn_arch,
+            "pci_domain_id": domain,
+            "pci_bus_id": bus,
+            "pci_device_id": dev,
+        }
+        return tuple(props[name] for name in names)
 
     monkeypatch.setattr(rocm, "amdsmi_init", lambda: None)
     monkeypatch.setattr(rocm, "amdsmi_shut_down", lambda: None)
@@ -75,19 +77,19 @@ def host(rocm, monkeypatch):
     )
     monkeypatch.setattr(rocm, "amdsmi_get_gpu_memory_total", lambda gpu, _: gpu.vram)
     monkeypatch.setattr(rocm, "amdsmi_get_gpu_device_bdf", lambda gpu: gpu.bdf)
-    monkeypatch.setattr(rocm.torch.cuda, "get_device_properties", get_device_properties)
+    monkeypatch.setattr(rocm, "cuda_get_device_properties", cuda_get_device_properties)
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     rocm.RocmPlatform.get_device_name.cache_clear()
     yield host
     rocm.RocmPlatform.get_device_name.cache_clear()
 
 
-def test_uniform_host_does_not_initialize_cuda(rocm, host):
+def test_uniform_host_does_not_query_cuda(rocm, host):
     host.amdsmi = host.visible = MI300X_HOST
     assert rocm._get_gcn_arch() == "gfx942"
     assert rocm.RocmPlatform.get_device_name(3) == "AMD_Instinct_MI300X"
     assert rocm.RocmPlatform.get_device_total_memory(3) == 192 << 30
-    assert host.cuda_queries == 0
+    assert host.cuda_queries == []
 
 
 def test_mixed_host_uses_visible_device(rocm, host):
@@ -98,6 +100,8 @@ def test_mixed_host_uses_visible_device(rocm, host):
     assert rocm.RocmPlatform.get_device_total_memory(0) == 1 << 30
     assert rocm.RocmPlatform.get_device_name(1) == "AMD_Radeon_RX9070XT"
     assert rocm.RocmPlatform.get_device_total_memory(1) == 16 << 30
+    # The queries run in a subprocess, CUDA stays uninitialized here.
+    assert not any(query.init_cuda for query in host.cuda_queries)
 
 
 def test_mixed_host_uses_device_selected_by_env(rocm, host, monkeypatch):
@@ -112,3 +116,13 @@ def test_mixed_host_uses_device_selected_by_env(rocm, host, monkeypatch):
 def test_mixed_host_without_visible_device(rocm, host):
     host.amdsmi = [RX_9070, RADEON_8060S]
     assert rocm._get_gcn_arch() == "gfx1201"
+
+
+def test_daemonic_process_queries_cuda_directly(rocm, host, monkeypatch):
+    """A daemonic process cannot start the subprocess of the query."""
+    monkeypatch.setitem(multiprocessing.current_process()._config, "daemon", True)
+    host.amdsmi = [RX_9070, RADEON_8060S]
+    host.visible = [RADEON_8060S, RX_9070]
+    assert rocm._get_gcn_arch() == "gfx1151"
+    assert rocm.RocmPlatform.get_device_name(0) == "AMD_Radeon_8060S"
+    assert all(query.init_cuda for query in host.cuda_queries)

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import importlib.metadata
+import multiprocessing
 import os
 import platform
 import threading
@@ -16,6 +17,7 @@ from torch.distributed.distributed_c10d import is_nccl_available
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.utils.platform_utils import cuda_get_device_properties
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from . import rocm_device_memory
@@ -206,35 +208,56 @@ def _query_all_gpus_from_amdsmi(query) -> list:
     return [query(handle) for handle in amdsmi_get_processor_handles()]
 
 
-def _query_visible_gpu_from_amdsmi(query, visible_device_id: int):
-    """Run an amdsmi query for a device this process can see.
+def _get_visible_gpu_properties(visible_device_id: int | str, names: tuple[str, ...]):
+    """Get torch.cuda device properties without initializing CUDA in this
+    process, where that is possible."""
+    # A daemonic process (e.g. a vLLM worker) cannot start the subprocess the
+    # query would run in. It cannot fork workers either, so it is free to
+    # initialize CUDA.
+    return cuda_get_device_properties(
+        visible_device_id,
+        names,
+        init_cuda=multiprocessing.current_process().daemon,
+    )
+
+
+def _visible_gpu_to_amdsmi_index(visible_device_id: int) -> int:
+    """Find a device this process can see in the amdsmi list.
 
     amdsmi lists every GPU of the host in its own order and ignores
     `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES`,
-    so a visible device ordinal is not an amdsmi index. When every GPU gives
-    the same answer it is returned without initializing CUDA. Otherwise the
-    GPU is found by the PCI address torch.cuda reports for the visible device,
-    which initializes CUDA.
+    so a visible device ordinal is not an amdsmi index. The GPU is found by
+    the PCI address torch.cuda reports for it.
+    """
+    # torch.cuda does not report the PCI function.
+    domain, bus, device = _get_visible_gpu_properties(
+        visible_device_id, ("pci_domain_id", "pci_bus_id", "pci_device_id")
+    )
+    pci_address = f"{domain:04x}:{bus:02x}:{device:02x}"
+    bdfs = _query_all_gpus_from_amdsmi(amdsmi_get_gpu_device_bdf)
+    for amdsmi_index, bdf in enumerate(bdfs):
+        if bdf.lower().rsplit(".", 1)[0] == pci_address:
+            return amdsmi_index
+    raise RuntimeError(f"amdsmi lists no GPU at PCI address {pci_address}")
+
+
+def _query_visible_gpu_from_amdsmi(query, visible_device_id: int):
+    """Run an amdsmi query for a device this process can see.
+
+    When every GPU of the host gives the same answer it is returned without
+    asking torch.cuda which of them the device is.
     """
     answers = _query_all_gpus_from_amdsmi(query)
     if not answers:
         raise RuntimeError("amdsmi did not return any GPU")
     if len(set(answers)) == 1:
         return answers[0]
-    props = torch.cuda.get_device_properties(visible_device_id)
-    # torch.cuda does not report the PCI function.
-    pci_address = (
-        f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}"
-    )
-    bdfs = _query_all_gpus_from_amdsmi(amdsmi_get_gpu_device_bdf)
-    for answer, bdf in zip(answers, bdfs):
-        if bdf.lower().rsplit(".", 1)[0] == pci_address:
-            return answer
-    raise RuntimeError(f"amdsmi lists no GPU at PCI address {pci_address}")
+    return answers[_visible_gpu_to_amdsmi_index(visible_device_id)]
 
 
 def _get_gcn_arch() -> str:
-    """Get GCN arch via amdsmi (no CUDA init), fallback to torch.cuda.
+    """Get GCN arch via amdsmi (no CUDA init), fallback to torch.cuda (queried
+    in a subprocess, see `_get_visible_gpu_properties`).
     Called once at module level; result stored in _GCN_ARCH.
 
     amdsmi is only trusted when all GPUs of the host share one arch, since it
@@ -248,9 +271,8 @@ def _get_gcn_arch() -> str:
     if len(set(gcn_archs)) == 1 and gcn_archs[0]:
         return gcn_archs[0]
     # Different archs or no amdsmi: ask torch.cuda about the visible device
-    # (will initialize CUDA)
     try:
-        return torch.cuda.get_device_properties("cuda").gcnArchName
+        return _get_visible_gpu_properties("cuda", ("gcnArchName",))[0]
     except Exception:
         if not gcn_archs or not gcn_archs[0]:
             raise
@@ -1155,8 +1177,7 @@ class RocmPlatform(Platform):
         # HIP context, which makes vLLM fall back from `fork` to `spawn` for
         # worker processes. Keeping this query context-free preserves `fork`
         # where it is otherwise valid (e.g. out-of-tree models registered in
-        # the parent process). This only holds when all GPUs of the host have
-        # the same amount of VRAM.
+        # the parent process).
         try:
             visible_device_id = cls.logical_device_id_to_visible_device_id(device_id)
             return _query_visible_gpu_from_amdsmi(
