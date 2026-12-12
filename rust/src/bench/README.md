@@ -590,7 +590,7 @@ Merged into the request body. Only effective with generation backends (`vllm`, `
 | `--save-detailed` | `false` | Include per-request data in JSON (input/output lens, ITLs, texts) |
 | `--append-result` | `false` | Append to existing JSON file (JSONL format) |
 | `--result-dir` | — | Directory for result files |
-| `--result-filename` | Auto | Custom result filename |
+| `--result-filename` | Auto | Relative to `--result-dir` (the current directory by default). An absolute path selects the output location directly. |
 | `--percentile-metrics` | `ttft,tpot,itl,e2el` | Metrics for percentile reporting (pooling defaults to `e2el` only) |
 | `--metric-percentiles` | `99` | Percentile values to compute |
 | `--sweep-summary-percentiles` | — | Extra percentiles for sweep summary tables (auto-added to computed set) |
