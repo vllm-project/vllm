@@ -27,12 +27,13 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     apply_candidate_mask,
 )
-from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup import VllmJitKernel, kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
     TritonWarmupTensor,
     VllmTritonJitKernel,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.metadata import _token_request
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
@@ -482,6 +483,58 @@ def _topk(
         torch.ops._C.top_k_per_row_decode(
             logits, 1, lengths, out, rows, logits.stride(0), logits.stride(1), k
         )
+
+
+class RocmMxfp4TopKKernel(VllmJitKernel["RocmMxfp4TopKKernel.CompileKey"]):
+    """Warm aiter's top-k on the shapes a prefill chunk hands `_topk`.
+
+    aiter builds a kernel per class of row width and row count on first use.
+    Decode runs at the layer's full width, which the dummy runs and graph
+    capture reach, but a prefill chunk's width follows its context. Rows and
+    widths double from the smallest the aiter path takes up to the largest a
+    chunk can have, so every point where aiter's choice changes lies between
+    two warmed shapes.
+    """
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        k: int
+        rows: int
+        width: int
+
+    def get_warmup_keys(  # type: ignore[override]
+        self, *, k: int, max_width: int, max_rows: int
+    ) -> list[CompileKey]:
+        budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+
+        def doubling(lo: int, hi: int) -> list[int]:
+            if hi < lo:
+                return []
+            values = []
+            while lo < hi:
+                values.append(lo)
+                lo *= 2
+            return [*values, hi]
+
+        return [
+            self.CompileKey(k, rows, width)
+            for rows in doubling(1, max_rows)
+            if not _vllm_topk(rows, k)
+            for width in doubling(k, max_width)
+            if 4 * rows * width <= budget
+        ]
+
+    def compile(self, compile_key: CompileKey) -> None:
+        k, rows, width = compile_key.k, compile_key.rows, compile_key.width
+        device = torch.device(current_platform.device_type)
+        logits = torch.zeros((rows, width), dtype=torch.float32, device=device)
+        lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
+        out = torch.empty((rows, k), dtype=torch.int32, device=device)
+        _topk(logits, lengths, out, k)
+        self._compiled_cache[compile_key] = True
+
+
+_ROCM_MXFP4_TOPK_KERNEL = RocmMxfp4TopKKernel()
 
 
 @triton.jit
