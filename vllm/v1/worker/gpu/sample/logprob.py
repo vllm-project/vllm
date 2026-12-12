@@ -59,6 +59,7 @@ def _topk_log_softmax_kernel(
         tl.store(output_ptr + req_idx * topk + k_offset, o, mask=k_mask)
 
 
+@triton.heuristics({"BLOCK_SIZE": lambda args: 8192})
 @triton.jit
 def _ranks_kernel(
     output_ptr,
@@ -178,7 +179,6 @@ def compute_topk_scores(
         logits.stride(0),
         sampled_token_ids,
         vocab_size,
-        BLOCK_SIZE=8192,
     )
     is_tensor = isinstance(cu_num_logits, torch.Tensor)
     return LogprobsTensors(
