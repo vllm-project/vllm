@@ -110,6 +110,13 @@ NKM_FACTORS_WVSPLITK = [
     (5, 1000, 2048),
     # Speculative-decode batch
     (5, 2048, 2560),
+    # n = 6: the 6-row decode step, the largest row count the dispatch window
+    # admits (0 < n <= 6). Speculative-decode and 2-6 request batches land
+    # here, on the same single weight pass as the rows above.
+    (6, 2048, 2560),
+    (6, 4096, 10240),
+    (6, 5120, 34816),  # the Qwen3.8-27B gate_up shape
+    (6, 5120, 51200),  # the Qwen3-32B gate_up shape
     # N = 5 past the YTILE 2 range: the YTILE 3 and 4 rows on wave64, and the
     # YTILE 2 fallback when M is not a multiple of the tile
     (5, 4096, 10240),  # M % 3 != 0: YTILE 2 fallback

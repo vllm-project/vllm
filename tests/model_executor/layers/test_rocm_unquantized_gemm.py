@@ -54,7 +54,7 @@ def test_rocm_unquantized_gemm_gfx1x_wvsplitk_path(monkeypatch, m):
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only kernel test")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("n", range(1, 6))
+@pytest.mark.parametrize("n", range(1, 7))
 def test_rocm_unquantized_gemm_single_output_real_kernel(dtype, n):
     torch.manual_seed(0)
     x = torch.randn(n, 2048, device="cuda", dtype=dtype)
@@ -321,10 +321,11 @@ def _check_rocm_unquantized_gemm_falls_back(monkeypatch, is_rdna4, n, m):
 
 
 @pytest.mark.parametrize("m", [1, 128])
-def test_rocm_unquantized_gemm_gfx1x_n_gt_5_falls_back(monkeypatch, m):
-    # wvSplitK skinny GEMM handles n in [1, 5] (see PR #40687); n > 5 must
-    # fall back to torch.nn.functional.linear.
-    _check_rocm_unquantized_gemm_falls_back(monkeypatch, is_rdna4=False, n=6, m=m)
+def test_rocm_unquantized_gemm_gfx1x_n_gt_6_falls_back(monkeypatch, m):
+    # wvSplitK skinny GEMM handles n in [1, 6] (see PR #40687 and the n=6 row
+    # this PR instantiates); n > 6 must fall back to
+    # torch.nn.functional.linear.
+    _check_rocm_unquantized_gemm_falls_back(monkeypatch, is_rdna4=False, n=7, m=m)
 
 
 @pytest.mark.parametrize("m", [1, 128])
