@@ -175,6 +175,8 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        # Blocks that must not be handed out until ``release_hold`` drops them.
+        self._reuse_holds: dict[int, Callable[[KVCacheBlock], bool]] = {}
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -714,7 +716,7 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        ret: list[KVCacheBlock] = self._pop_free_blocks(num_blocks)
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -742,6 +744,61 @@ class BlockPool:
                     self.metrics_collector.on_block_allocated(block)
         return ret
 
+    def _pop_free_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        """Pop free blocks, deferring held ones, and drop the holds they carry."""
+        holds = self._reuse_holds
+        if holds:
+            self._defer_held(num_blocks)
+        blocks = self.free_block_queue.popleft_n(num_blocks)
+        if holds:
+            for block in blocks:
+                holds.pop(block.block_id, None)
+        return blocks
+
+    def _is_held(self, block: KVCacheBlock) -> bool:
+        """A raising predicate counts as held: reuse would lose the caller's data."""
+        hold = self._reuse_holds.get(block.block_id)
+        if hold is None:
+            return False
+        try:
+            return bool(hold(block))
+        except Exception:
+            logger.warning(
+                "hold predicate raised for block %d; treating it as held",
+                block.block_id,
+                exc_info=True,
+            )
+            return True
+
+    def _defer_held(self, num_blocks: int) -> None:
+        """Rotate held blocks out of the head window, in a bounded number of passes."""
+        queue = self.free_block_queue
+        previous: frozenset[int] | None = None
+        for _ in range(len(self._reuse_holds) + 2):
+            head: list[KVCacheBlock] = []
+            for block in queue.iter_blocks_after(None):
+                head.append(block)
+                if len(head) == num_blocks:
+                    break
+            held = [block for block in head if self._is_held(block)]
+            if not held:
+                return
+            ids = frozenset(block.block_id for block in held)
+            if ids == previous:
+                break
+            previous = ids
+            for block in held:
+                queue.remove(block)
+            queue.append_n(held)
+        raise ValueError(
+            f"Cannot get {num_blocks} free blocks from the pool: "
+            f"{len(self._reuse_holds)} are held until their contents are copied"
+        )
+
+    def release_hold(self, block_id: int) -> None:
+        """Drop the hold on `block_id`."""
+        self._reuse_holds.pop(block_id, None)
+
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
         for block in blocks:
             watcher = self._reuse_watchers.pop(block.block_id, None)
@@ -752,6 +809,7 @@ class BlockPool:
         self,
         blocks: Iterable[KVCacheBlock],
         on_reuse: Callable[[KVCacheBlock], None],
+        hold: Callable[[KVCacheBlock], bool] | None = None,
     ) -> None:
         """Release references to blocks that stay readable until reused.
 
@@ -759,12 +817,22 @@ class BlockPool:
         caching: they join the tail of the free queue and count as free.
         `on_reuse` fires when `get_new_blocks` hands a block out (or the
         cache is reset), so the caller can stop reading it.
+
+        `hold` keeps a block out of a hand-out while it returns True, until
+        the caller drops it with `release_hold`. `hold=None` is a no-op.
         """
         released: list[KVCacheBlock] = []
         for block in blocks:
             assert block.ref_cnt > 0 and not block.is_null
             block.ref_cnt -= 1
-            self._reuse_watchers[block.block_id] = on_reuse
+            if block.block_id in self._reuse_holds:
+                # A live hold owns its watcher: replacing it here would strand
+                # the hold, since the watcher is what drops it.
+                self._reuse_watchers.setdefault(block.block_id, on_reuse)
+            else:
+                self._reuse_watchers[block.block_id] = on_reuse
+            if hold is not None:
+                self._reuse_holds[block.block_id] = hold
             if block.ref_cnt == 0:
                 released.append(block)
         self.free_block_queue.append_n(released)
@@ -921,6 +989,7 @@ class BlockPool:
             self._notify_reuse(
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]
             )
+        self._reuse_holds.clear()
 
         # Remove all hashes from all blocks.
         for block in self.blocks:
@@ -944,7 +1013,16 @@ class BlockPool:
             The number of free blocks.
 
         """
-        return self.free_block_queue.num_free_blocks
+        # A held block is queued but cannot be handed out, so it is not
+        # advertised free. Only holds that are live right now count: the
+        # allocator skips a block only while its predicate returns true.
+        held = sum(
+            1
+            for block_id in self._reuse_holds
+            if self.blocks[block_id].ref_cnt == 0
+            and self._is_held(self.blocks[block_id])
+        )
+        return self.free_block_queue.num_free_blocks - held
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that
