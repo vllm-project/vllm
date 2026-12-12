@@ -2550,3 +2550,107 @@ def test_clef_omni_backend_samples_reference_frames(tmp_path):
     assert metadata["do_sample_frames"] is False
     for frame, idx in zip(frames, [0, 15, 30, 45]):
         assert abs(round(float(np.asarray(frame).mean())) - idx) <= 1
+
+
+@pytest.mark.parametrize("backend", ["opencv", "torchcodec"])
+def test_molmo2_backend_honors_configured_decoder(tmp_path, backend):
+    """Molmo2VideoBackend must dispatch to the configured video decoder rather
+    than hardcoding OpenCV, while keeping identical frame sampling."""
+    if backend == "torchcodec":
+        pytest.importorskip("torchcodec")
+
+    path = _write_gray_video(tmp_path, total_frames=20, fps=10)
+    video_bytes = path.read_bytes()
+
+    frames, metadata = Molmo2VideoBackend.load_bytes(
+        video_bytes,
+        num_frames=4,
+        backend=backend,
+        frame_sample_mode="uniform_last_frame",
+        max_fps=4,
+        sampling_fps=1,
+    )
+
+    assert metadata["video_backend"] == backend
+    assert len(frames) == len(metadata["frames_indices"]) == 4
+    expected_type = torch.Tensor if backend == "torchcodec" else np.ndarray
+    assert isinstance(frames, expected_type)
+    for frame, idx in zip(frames, metadata["frames_indices"]):
+        assert abs(round(float(np.asarray(frame).mean())) - idx) <= 1
+
+    if backend == "opencv":
+        compat_frames, compat_meta = Molmo2VideoBackend.load_bytes_opencv(
+            video_bytes,
+            frame_sample_mode="uniform_last_frame",
+            num_frames=4,
+            max_fps=4,
+            sampling_fps=1,
+        )
+        assert compat_meta["video_backend"] == "opencv"
+        assert compat_meta["frames_indices"] == metadata["frames_indices"]
+        assert np.array_equal(compat_frames, frames)
+
+
+def test_molmo2_load_bytes_rejects_invalid_backend_and_options(tmp_path):
+    path = _write_gray_video(tmp_path, total_frames=6, fps=10)
+    video_bytes = path.read_bytes()
+
+    with pytest.raises(ValueError, match="Unknown video codec backend"):
+        Molmo2VideoBackend.load_bytes(video_bytes, backend="unknown")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="hw_decoders is not supported"):
+        Molmo2VideoBackend.load_bytes(video_bytes, backend="opencv", hw_decoders=4)
+
+
+@pytest.mark.parametrize("backend", ["opencv", "torchcodec"])
+@pytest.mark.parametrize("max_frames", [3, 4])
+def test_glmga_load_bytes_preserves_frame_type_on_padding(
+    tmp_path, backend, max_frames
+):
+    """GLMGAVideoBackend even-frame padding must preserve torch.Tensor outputs
+    (CPU and CUDA) instead of converting them through np.concatenate."""
+    if backend == "torchcodec":
+        pytest.importorskip("torchcodec")
+
+    path = _write_gray_video(tmp_path, total_frames=20, fps=10)
+    frames, metadata = GLMGAVideoBackend.load_bytes(
+        path.read_bytes(), backend=backend, max_frames=max_frames
+    )
+
+    expected_type = torch.Tensor if backend == "torchcodec" else np.ndarray
+    assert isinstance(frames, expected_type)
+    assert metadata["video_backend"] == backend
+    assert frames.shape[0] == max_frames + (max_frames % 2)
+    if max_frames % 2:
+        if isinstance(frames, torch.Tensor):
+            assert torch.equal(frames[-1], frames[-2])
+        else:
+            assert np.array_equal(frames[-1], frames[-2])
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_molmo2_and_glmga_torchcodec_cuda_decodes_on_gpu(dummy_video_path):
+    """Both Molmo2 and GLMGA (including odd-frame padding) must keep frames on
+    CUDA when decoding via torchcodec with device='cuda'."""
+    pytest.importorskip("torchcodec")
+    with open(dummy_video_path, "rb") as f:
+        video_data = f.read()
+
+    molmo_frames, molmo_meta = Molmo2VideoBackend.load_bytes(
+        video_data,
+        num_frames=4,
+        backend="torchcodec",
+        device="cuda",
+        frame_sample_mode="uniform_last_frame",
+    )
+    assert isinstance(molmo_frames, torch.Tensor)
+    assert molmo_frames.device.type == "cuda"
+    assert molmo_meta["video_backend"] == "torchcodec"
+
+    glmga_frames, glmga_meta = GLMGAVideoBackend.load_bytes(
+        video_data, backend="torchcodec", device="cuda", max_frames=3
+    )
+    assert isinstance(glmga_frames, torch.Tensor)
+    assert glmga_frames.device.type == "cuda"
+    assert glmga_frames.shape[0] == 4
+    assert torch.equal(glmga_frames[-1], glmga_frames[-2])
+    assert glmga_meta["video_backend"] == "torchcodec"
