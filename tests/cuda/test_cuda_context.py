@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import ctypes
+import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-
 from vllm.platforms import current_platform
 
 from ..utils import create_new_process_for_each_test
@@ -238,6 +241,119 @@ def test_sparse_mqa_lookup_configures_pdl_after_cuda_init():
 
         assert deep_gemm.has_deep_gemm_sparse_mqa()
         mock_deep_gemm.set_pdl.assert_called_once_with(True)
+
+
+class _FakeNVMLError(Exception):
+    pass
+
+
+def _stub_nvml_init_failure(monkeypatch) -> None:
+    import vllm.utils.import_utils as import_utils
+
+    def fail_init():
+        raise _FakeNVMLError("Driver/library version mismatch")
+
+    monkeypatch.setattr(
+        import_utils,
+        "import_pynvml",
+        lambda: SimpleNamespace(nvmlInit=fail_init),
+    )
+
+
+def test_cuda_platform_plugin_falls_back_to_driver_api_when_nvml_fails(monkeypatch):
+    import vllm.platforms as platforms
+
+    _stub_nvml_init_failure(monkeypatch)
+    monkeypatch.setattr(os.path, "isfile", lambda _p: False)
+    monkeypatch.setattr(os.path, "exists", lambda _p: False)
+    monkeypatch.setattr(platforms, "vllm_version_matches_substr", lambda _s: False)
+    monkeypatch.setattr(platforms, "_cuda_driver_api_usable", lambda: True)
+
+    assert platforms.cuda_platform_plugin() == "vllm.platforms.cuda.CudaPlatform"
+
+
+def test_cuda_platform_plugin_skips_driver_api_for_cpu_build(monkeypatch):
+    import vllm.platforms as platforms
+
+    _stub_nvml_init_failure(monkeypatch)
+    monkeypatch.setattr(os.path, "isfile", lambda _p: False)
+    monkeypatch.setattr(os.path, "exists", lambda _p: False)
+    monkeypatch.setattr(platforms, "vllm_version_matches_substr", lambda _s: True)
+    driver_calls: list[bool] = []
+    monkeypatch.setattr(
+        platforms,
+        "_cuda_driver_api_usable",
+        lambda: driver_calls.append(True) or True,
+    )
+
+    assert platforms.cuda_platform_plugin() is None
+    assert driver_calls == []
+
+
+def test_cuda_platform_plugin_returns_none_when_driver_api_unusable(monkeypatch):
+    import vllm.platforms as platforms
+
+    _stub_nvml_init_failure(monkeypatch)
+    monkeypatch.setattr(os.path, "isfile", lambda _p: False)
+    monkeypatch.setattr(os.path, "exists", lambda _p: False)
+    monkeypatch.setattr(platforms, "vllm_version_matches_substr", lambda _s: False)
+    monkeypatch.setattr(platforms, "_cuda_driver_api_usable", lambda: False)
+
+    assert platforms.cuda_platform_plugin() is None
+
+
+def test_cuda_platform_plugin_jetson_short_circuits_driver_api(monkeypatch):
+    import vllm.platforms as platforms
+
+    _stub_nvml_init_failure(monkeypatch)
+    monkeypatch.setattr(os.path, "isfile", lambda p: p == "/etc/nv_tegra_release")
+    monkeypatch.setattr(os.path, "exists", lambda _p: False)
+    driver_calls: list[bool] = []
+    monkeypatch.setattr(
+        platforms,
+        "_cuda_driver_api_usable",
+        lambda: driver_calls.append(True) or False,
+    )
+
+    assert platforms.cuda_platform_plugin() == "vllm.platforms.cuda.CudaPlatform"
+    assert driver_calls == []
+
+
+def test_cuda_driver_api_usable_subprocess_handling(monkeypatch):
+    from vllm.platforms import _cuda_driver_api_usable
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    seen: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run_ok(cmd, capture_output, env, timeout):
+        seen.append((cmd, env))
+        assert capture_output is True
+        assert timeout > 0
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run_ok)
+    assert _cuda_driver_api_usable() is True
+    assert len(seen) == 1
+    cmd, env = seen[0]
+    assert cmd[:3] == [sys.executable, "-S", "-c"]
+    assert "CUDA_VISIBLE_DEVICES" not in env
+
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1)
+    )
+    assert _cuda_driver_api_usable() is False
+
+    def raise_timeout(*a, **kw):
+        raise subprocess.TimeoutExpired(cmd="probe", timeout=30)
+
+    monkeypatch.setattr(subprocess, "run", raise_timeout)
+    assert _cuda_driver_api_usable() is False
+
+    def raise_oserror(*a, **kw):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(subprocess, "run", raise_oserror)
+    assert _cuda_driver_api_usable() is False
 
 
 if __name__ == "__main__":
