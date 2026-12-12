@@ -3,8 +3,9 @@
 
 import math
 from collections.abc import Mapping, Sequence
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
+import numpy as np
 import numpy.typing as npt
 import torch
 from transformers import BatchFeature, MiniMaxM3VLConfig
@@ -39,6 +40,8 @@ from vllm.multimodal.video import (
     VideoTargetMetadata,
 )
 from vllm.transformers_utils.processors.minimax_m3 import (
+    VIDEO_DETAIL_MAX_LONG_SIDE_PIXEL,
+    VIDEO_MAX_TOTAL_PIXELS,
     MiniMaxM3VLImageProcessor,
     MiniMaxM3VLVideoProcessor,
     MiniMaxVLProcessor,
@@ -478,6 +481,13 @@ class MiniMaxM3VLMultiModalProcessor(
     video_processor="MiniMaxM3VLVideoProcessor",
 )
 class MiniMaxM3VideoBackend(VideoBackend):
+    # Upper bound on sampled frames: the default-detail frame count that fits
+    # the processor's volumetric limit. ``max_frames`` in media_io_kwargs can
+    # lower it.
+    _MAX_FRAMES: ClassVar[int] = VIDEO_MAX_TOTAL_PIXELS // (
+        VIDEO_DETAIL_MAX_LONG_SIDE_PIXEL["auto"] ** 2
+    )
+
     @classmethod
     def load_bytes(
         cls,
@@ -512,6 +522,12 @@ class MiniMaxM3VideoBackend(VideoBackend):
         target: VideoTargetMetadata,
         **kwargs,
     ) -> list[int]:
+        max_frames = kwargs.get("max_frames", cls._MAX_FRAMES)
+        is_int = isinstance(max_frames, int) and not isinstance(max_frames, bool)
+        if not is_int or max_frames <= 0:
+            raise ValueError(f"max_frames must be a positive integer, got {max_frames}")
+        max_frames = min(max_frames, cls._MAX_FRAMES)
+
         total_frames = source.total_frames_num
         video_fps = source.original_fps
         fps = target.fps
@@ -545,4 +561,10 @@ class MiniMaxM3VideoBackend(VideoBackend):
 
         if not indices:
             indices = [0]
+
+        if len(indices) > max_frames:
+            # Keep frames evenly spread over the fps-sampled ones, so the
+            # timestamps still span the whole video.
+            keep = np.linspace(0, len(indices) - 1, max_frames).round().astype(int)
+            indices = [indices[i] for i in keep]
         return indices
