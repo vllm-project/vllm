@@ -85,11 +85,11 @@ class KVConnector:
     def record_mrope_position_delta(self, req_id: str, delta: int) -> None:
         pass
 
-    def finish_output(
+    def wrap_output(
         self, output: ModelRunnerOutput | AsyncModelRunnerOutput
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        """`output`, of the step of the last `post_forward`, with its KV
-        connector output finished when it is collected."""
+        """`output`, of the step of the last `post_forward`, wrapped if its KV
+        connector output is to be completed when it is collected."""
         return output
 
     def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:
@@ -118,20 +118,20 @@ class KVConnector:
 
 
 class AsyncKVConnectorOutput(AsyncModelRunnerOutput):
-    """An output whose KV connector output is finished when it is collected:
-    `finish` adds what the connector found meanwhile and returns the copies of
-    its loads' KV checksums, waited for along with the step's own."""
+    """An output whose KV connector output is completed when it is collected:
+    `on_collect` adds what the connector found meanwhile and returns the copies
+    of its loads' KV checksums, waited for along with the step's own."""
 
     def __init__(
         self,
         output: ModelRunnerOutput | AsyncModelRunnerOutput,
         kv_checksums: KVChecksumCopy | None,
-        finish: Callable[[KVConnectorOutput | None], list[KVChecksumCopy]]
+        on_collect: Callable[[KVConnectorOutput | None], list[KVChecksumCopy]]
         | None = None,
     ):
         self.output = output
         self.kv_checksums = kv_checksums
-        self.finish = finish
+        self.on_collect = on_collect
 
     def get_output(self) -> ModelRunnerOutput:
         try:
@@ -140,7 +140,11 @@ class AsyncKVConnectorOutput(AsyncModelRunnerOutput):
             return self.output
         finally:
             # Also on failure, as the KV output is then salvaged.
-            copies = self.finish(self.get_kv_connector_output()) if self.finish else []
+            copies = (
+                self.on_collect(self.get_kv_connector_output())
+                if self.on_collect
+                else []
+            )
             # Copies are ordered on one stream; the step's own and the last
             # found later cover the others.
             for kv_copy in (self.kv_checksums, *copies[-1:]):
@@ -352,15 +356,17 @@ class ActiveKVConnector(KVConnector):
         # Copied on their own event, so other outputs do not wait for them.
         return KVChecksumCopy(pending, current_stream(), self._output_copy_stream)
 
-    def finish_output(
+    def wrap_output(
         self, output: ModelRunnerOutput | AsyncModelRunnerOutput
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         kv_checksums, self._kv_checksums = self._kv_checksums, None
         polls = self._polls and self._channel is not None and not self._disabled
         if kv_checksums is None and not polls:
             return output
-        finish = partial(self._finish_kv_output, self._num_steps) if polls else None
-        return AsyncKVConnectorOutput(output, kv_checksums, finish)
+        on_collect = (
+            partial(self._on_output_collected, self._num_steps) if polls else None
+        )
+        return AsyncKVConnectorOutput(output, kv_checksums, on_collect)
 
     def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:
         if self._disabled:
@@ -419,7 +425,7 @@ class ActiveKVConnector(KVConnector):
             with self._checksums_lock:
                 self._polled_checksums.append((self._num_steps, kv_checksums))
 
-    def _finish_kv_output(
+    def _on_output_collected(
         self, step: int, kv_output: KVConnectorOutput | None
     ) -> list[KVChecksumCopy]:
         # With the uniproc executor or sync scheduling the model thread waited

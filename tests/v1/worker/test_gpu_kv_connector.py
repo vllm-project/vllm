@@ -275,7 +275,7 @@ def test_failed_output_keeps_kv_checksums(monkeypatch: pytest.MonkeyPatch):
     failed_output = Mock(spec=AsyncModelRunnerOutput)
     failed_output.get_output.side_effect = RuntimeError("bad step")
     failed_output.get_kv_connector_output.return_value = kv_output
-    output = connector.finish_output(failed_output)
+    output = connector.wrap_output(failed_output)
     with pytest.raises(RuntimeError, match="bad step"):
         _collect(output)
     kv_copy.copy_event.synchronize.assert_called_once_with()
@@ -324,7 +324,7 @@ def test_polled_checksums_ride_the_output_of_the_step_they_follow(
         assert connector.next_poll_time() is None
         output = _empty_output()
         output.kv_connector_output = connector.post_forward(set())
-        outputs.append(connector.finish_output(output))
+        outputs.append(connector.wrap_output(output))
         assert connector.next_poll_time() is not None
         connector.poll()
 
@@ -350,7 +350,7 @@ def test_failed_output_keeps_polled_checksums(monkeypatch: pytest.MonkeyPatch):
     failed_output.model_runner_output.kv_connector_output = connector.post_forward(
         set()
     )
-    output = connector.finish_output(failed_output)
+    output = connector.wrap_output(failed_output)
     connector.poll()
 
     with pytest.raises(RuntimeError, match="bad step"):
@@ -381,7 +381,7 @@ def test_no_forward_leaves_checksum_wait_to_output_reader(
         _scheduler_output(False, has_pending_kv_transfers=True)
     )
     copies[0].copy_event.synchronize.assert_not_called()
-    async_output = connector.finish_output(output)
+    async_output = connector.wrap_output(output)
     assert isinstance(async_output, kv_connector_module.AsyncKVConnectorOutput)
     kv_output = _collect(async_output)
     copies[0].copy_event.synchronize.assert_called_once()
@@ -592,12 +592,12 @@ def test_output_polls_only_on_model_thread(
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     output = _empty_output()
     output.kv_connector_output = connector.post_forward(set())
-    finishing = connector.finish_output(output)
+    wrapped = connector.wrap_output(output)
 
     if on_model_thread:
-        _collect(finishing)
+        _collect(wrapped)
     else:
-        thread = threading.Thread(target=_collect, args=(finishing,))
+        thread = threading.Thread(target=_collect, args=(wrapped,))
         thread.start()
         thread.join()
     assert output.kv_connector_output is not None
@@ -621,10 +621,10 @@ def test_output_poll_waits_for_a_later_steps_report(monkeypatch: pytest.MonkeyPa
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     output = _empty_output()
     output.kv_connector_output = connector.post_forward(set())
-    finishing = connector.finish_output(output)
+    wrapped = connector.wrap_output(output)
     next_kv_output = _sync_load_step(connector, 7)
 
-    _collect(finishing)
+    _collect(wrapped)
     assert output.kv_connector_output is not None
     assert output.kv_connector_output.kv_report_fence is None
     assert next_kv_output.kv_report_fence == {0: 1}
@@ -633,11 +633,11 @@ def test_output_poll_waits_for_a_later_steps_report(monkeypatch: pytest.MonkeyPa
     assert reports[1].finished_recving == {"a"}
 
 
-def test_nothing_to_finish_when_disabled_or_not_polling(
+def test_outputs_not_wrapped_when_disabled_or_not_polling(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Warmup outputs are never collected, and without polling or KV checksums
-    an output has nothing to finish."""
+    an output has nothing to complete."""
     # set_disabled() changes the global connector.
     monkeypatch.setattr(
         kv_connector_module.kv_transfer_state, "_KV_CONNECTOR_AGENT", None
@@ -645,12 +645,12 @@ def test_nothing_to_finish_when_disabled_or_not_polling(
     output = _empty_output()
     connector, _ = _worker_end(monkeypatch)
     connector.set_disabled(True)
-    assert connector.finish_output(output) is output
+    assert connector.wrap_output(output) is output
     connector.set_disabled(False)
-    assert connector.finish_output(output) is not output
+    assert connector.wrap_output(output) is not output
 
     connector, _ = _worker_end(monkeypatch, polls=False)
-    assert connector.finish_output(output) is output
+    assert connector.wrap_output(output) is output
 
 
 def test_connector_reads_old_kv_before_block_reuse(
