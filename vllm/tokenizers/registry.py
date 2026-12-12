@@ -251,16 +251,27 @@ def get_tokenizer(
     # repository, auto detection intentionally prefers params.json, but passing
     # that generic config to AutoTokenizer can select the wrong tokenizer class.
     config_format = "hf" if tokenizer_cls_ is CachedHfTokenizer else "auto"
+    # The "hf" parse does not check for config.json first and retries a failure,
+    # sleeping and logging each attempt as an error. Skip it for a local directory
+    # without config.json; Hub snapshots keep it, since a concurrent cache refresh
+    # can briefly hide that file.
+    local_path = Path(requested_name)
+    skip_probe = (
+        config_format == "hf"
+        and local_path.is_dir()
+        and not (local_path / "config.json").is_file()
+    )
     config = None
-    with contextlib.suppress(ValueError, OSError):
-        config = get_config(
-            tokenizer_name,
-            trust_remote_code=trust_remote_code,
-            revision=revision,
-            code_revision=kwargs.get("code_revision"),
-            config_format=config_format,
-            token=kwargs.get("token"),
-        )
+    if not skip_probe:
+        with contextlib.suppress(ValueError, OSError):
+            config = get_config(
+                tokenizer_name,
+                trust_remote_code=trust_remote_code,
+                revision=revision,
+                code_revision=kwargs.get("code_revision"),
+                config_format=config_format,
+                token=kwargs.get("token"),
+            )
 
     # Some models have an incorrect tokenizer_class on the hub.
     # For these model types, bypass AutoTokenizer and use TokenizersBackend directly.
