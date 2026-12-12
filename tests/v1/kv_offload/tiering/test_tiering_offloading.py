@@ -34,6 +34,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     _parse_tier_filter,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+from vllm.v1.kv_identity import UNKNOWN_KV_IDENTITY_PREFIX
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     Locality,
@@ -1794,6 +1795,28 @@ class TestTieringOffloadingManager:
         # submit_store was never called on either secondary tier
         tier1_submit_store.assert_not_called()
         tier2_submit_store.assert_not_called()
+
+    def test_unknown_kv_identity_shares_no_secondary_tier(self, manager_setup):
+        """Secondary tiers may be shared with other engines, so while the KV
+        identity is unknown nothing is read from or stored to them."""
+        shared = to_keys(range(2))
+        for key in shared:
+            self.secondary_tier1.chunks[key] = True
+
+        self.manager.set_kv_identity(UNKNOWN_KV_IDENTITY_PREFIX + "0")
+        assert [self.manager.lookup(key, _CTX) for key in shared] == [
+            LookupResult.MISS
+        ] * 2
+        computed = to_keys(range(2, 4))
+        self._start_request()
+        self.manager.prepare_store(computed, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.complete_store(
+            computed, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        assert self.secondary_tier2.get_num_chunks() == 0
+
+        self.manager.set_kv_identity("known")
+        assert self.manager.lookup(shared[0], _CTX) is LookupResult.HIT_PENDING
 
     def test_held_promotions_keep_primary_hits(self, manager_setup):
         chunks = to_keys(range(2))
@@ -4017,7 +4040,9 @@ class TestTieringOffloadingManagerWithFsTier:
             enable_kv_cache_events=False,
             extra_config={},
             engine_id="test-engine",
-            model=OffloadingModelConfig(name="test-model", dtype="float32"),
+            model=OffloadingModelConfig(
+                name="test-model", dtype="float32", kv_identity="test"
+            ),
             cache=OffloadingCacheConfig(tokens_per_hash=16, blocks_per_chunk=1),
             parallel=OffloadingParallelConfig(
                 rank=0,

@@ -39,6 +39,7 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
         model=OffloadingModelConfig(
             name=kwargs.get("model_name", "test-model"),
             dtype=kwargs.get("dtype", "float16"),
+            kv_identity=kwargs.get("kv_identity", "test"),
         ),
         cache=OffloadingCacheConfig(
             tokens_per_hash=kwargs.get("tokens_per_hash", 16),
@@ -93,7 +94,7 @@ def test_get_file_name_full_structure():
     path = fm.get_file_name(key)
 
     expected_path = (
-        "/tmp/cache/test-model_de3bba26cf36_r3/000/10_g2/0001020304050607.bin"
+        "/tmp/cache/test-model_2ae7c62d34a8_r3/000/10_g2/0001020304050607.bin"
     )
     assert path == expected_path
 
@@ -127,6 +128,7 @@ def test_get_run_config_fields():
             }
         ],
         "inference_engine": "vllm",
+        "kv_identity": "test",
         "parallel_agnostic": False,
     }
 
@@ -331,3 +333,24 @@ def test_replicated_layout_run_config_tp_invariant():
     tp2 = make_mapper_from_offloading_spec(tp_size=2, world_size=2, rank=0, **shared)
     tp4 = make_mapper_from_offloading_spec(tp_size=4, world_size=4, rank=2, **shared)
     assert tp2.get_run_config() == tp4.get_run_config()
+
+
+def test_kv_identity_namespaces_files():
+    """Engines with different KV identities must not read each other's files."""
+    first = make_mapper_from_offloading_spec(root_dir="/tmp/kv", kv_identity="a")
+    second = make_mapper_from_offloading_spec(root_dir="/tmp/kv", kv_identity="b")
+
+    assert first.get_run_config()["kv_identity"] == "a"
+    assert first.base_path != second.base_path
+
+
+def test_kv_identity_change_moves_namespace():
+    """After a weight change, files go where engines with the new identity
+    look, and the previous identity's files stay where they were."""
+    mapper = make_mapper_from_offloading_spec(root_dir="/tmp/kv", kv_identity="a")
+    before = mapper.base_path
+
+    mapper.set_kv_identity("b")
+    fresh = make_mapper_from_offloading_spec(root_dir="/tmp/kv", kv_identity="b")
+    assert mapper.base_path == fresh.base_path != before
+    assert mapper.get_run_config() == fresh.get_run_config()
