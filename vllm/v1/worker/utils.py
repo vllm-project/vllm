@@ -980,6 +980,8 @@ def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
                 layer.impl._v_scale_cache = None
             if hasattr(layer.impl, "_kv_view_cache"):
                 layer.impl._kv_view_cache = None
+            if hasattr(layer.impl, "_kv_cache_view_cache"):
+                layer.impl._kv_cache_view_cache = None
 
 
 def _block_copy_runs(blocks: torch.Tensor, block_ids: np.ndarray) -> np.ndarray:
