@@ -408,6 +408,17 @@ class SimpleCPUOffloadWorker:
         self._completed_store_events = {}
         return meta
 
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        """Return GPU block ids whose load copy failed since the last call.
+
+        Reported to the engine as `invalid_block_ids`, so a request whose
+        restore did not land is recomputed instead of resuming on a hole.
+        """
+        backend = self._backend
+        if backend is None:
+            return set()
+        return backend.take_load_failures()
+
     def handle_preemptions(
         self, kv_connector_metadata: SimpleCPUOffloadMetadata
     ) -> None:

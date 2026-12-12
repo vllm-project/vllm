@@ -9,6 +9,7 @@ import threading
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.simple_kv_offload.cuda_mem_ops import (
     CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
@@ -18,18 +19,38 @@ from vllm.v1.simple_kv_offload.cuda_mem_ops import (
     copy_blocks,
 )
 
+logger = init_logger(__name__)
+
+# How long the copy thread waits on the store queue before looking for a load
+# to do first. The thread is its own; this bounds a load's wait behind an idle
+# store queue.
+_POLL_S = 0.001
+
 
 class DmaCopyBackend:
-    """cuMemcpyBatchAsync copy backend (background thread)."""
+    """cuMemcpyBatchAsync copy backend (background thread).
+
+    Two FIFOs, because the two kinds of copy are not equally urgent: a
+    **load** (a restore the scheduler is waiting on) outranks every **store**
+    (a demotion copied ahead of need). Each class keeps its own order -- a
+    store never overtakes an earlier store of the same block, and a load
+    never overtakes an earlier load -- so the priority costs no correctness.
+    """
 
     def __init__(self) -> None:
         self._store_params: BatchMemcpyParams | None = None
         self._load_params: BatchMemcpyParams | None = None
         self._load_stream: torch.cuda.Stream | None = None
         self._store_stream: torch.cuda.Stream | None = None
-        self._queue: queue.SimpleQueue | None = None
+        self._load_queue: queue.SimpleQueue | None = None
+        self._store_queue: queue.SimpleQueue | None = None
         self._thread: threading.Thread | None = None
         self._shutdown: bool = False
+        # Blocks whose load copy raised. A failed copy must not read as a
+        # landed one: the scheduler needs the block ids to recompute instead of
+        # trusting a hole. Written by the copy thread, drained by the worker.
+        self._load_failures: set[int] = set()
+        self._failures_lock = threading.Lock()
 
     def init(
         self,
@@ -57,13 +78,29 @@ class DmaCopyBackend:
             src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
         )
 
-        self._queue = queue.SimpleQueue()
+        self._load_queue = queue.SimpleQueue()
+        self._store_queue = queue.SimpleQueue()
         self._thread = threading.Thread(
             target=self._copy_loop,
-            args=(self._queue, device, load_stream, store_stream),
+            args=(
+                self._load_queue,
+                self._store_queue,
+                device,
+                load_stream,
+                store_stream,
+                self._load_failures,
+                self._failures_lock,
+            ),
             daemon=True,
         )
         self._thread.start()
+
+    def take_load_failures(self) -> set[int]:
+        """Drain the block ids whose load copy failed (GPU blocks)."""
+        with self._failures_lock:
+            failed = self._load_failures
+            self._load_failures = set()
+            return failed
 
     def launch_copy(
         self,
@@ -75,8 +112,9 @@ class DmaCopyBackend:
         wait_event: torch.Event | None = None,
     ) -> None:
         params = self._store_params if is_store else self._load_params
-        assert params is not None and self._queue is not None
-        self._queue.put(
+        q = self._store_queue if is_store else self._load_queue
+        assert params is not None and q is not None
+        q.put(
             (
                 src_blocks,
                 dst_blocks,
@@ -92,21 +130,37 @@ class DmaCopyBackend:
         if self._shutdown:
             return
         self._shutdown = True
-        if self._queue is not None:
-            self._queue.put(None)
+        for q in (self._load_queue, self._store_queue):
+            if q is not None:
+                q.put(None)
         if self._thread is not None:
             self._thread.join(timeout=5.0)
 
     @staticmethod
     def _copy_loop(
-        q: queue.SimpleQueue,
+        load_queue: queue.SimpleQueue,
+        store_queue: queue.SimpleQueue,
         device: torch.device,
         load_stream: torch.cuda.Stream,
         store_stream: torch.cuda.Stream,
+        load_failures: set[int],
+        failures_lock: threading.Lock,
     ) -> None:
         current_platform.set_device(device)
         while True:
-            item = q.get()
+            # A restore waits on its load; nobody waits on a demotion. Both are
+            # drained on each pass, so a load queued while the thread sits on
+            # the store queue is picked up at once rather than behind the next
+            # store -- blocking on the store queue alone would starve it.
+            item = None
+            while item is None:
+                try:
+                    item = load_queue.get_nowait()
+                except queue.Empty:
+                    try:
+                        item = store_queue.get(timeout=_POLL_S)
+                    except queue.Empty:
+                        continue
             if item is None:
                 return
             (
@@ -121,7 +175,24 @@ class DmaCopyBackend:
             stream = store_stream if is_store else load_stream
             if wait_event is not None:
                 stream.wait_event(wait_event)
-            copy_blocks(src_blocks, dst_blocks, params)
-            event = torch.Event()
-            event.record(stream)
+            try:
+                copy_blocks(src_blocks, dst_blocks, params)
+                event = torch.Event()
+                event.record(stream)
+            except Exception:
+                # A raise here used to end this thread, so every later copy
+                # silently never completed and get_finished hung. Report the
+                # blocks instead and complete the item: a record that stays
+                # unrecorded queries complete, so no waiter blocks forever,
+                # and the worker marks the blocks invalid so the engine
+                # recomputes rather than resuming on a hole.
+                logger.exception(
+                    "KV copy failed (%s of %d blocks); reporting them invalid",
+                    "store" if is_store else "load",
+                    len(dst_blocks),
+                )
+                if not is_store:
+                    with failures_lock:
+                        load_failures.update(dst_blocks)
+                event = torch.Event()
             events_list.append((event_idx, event))
