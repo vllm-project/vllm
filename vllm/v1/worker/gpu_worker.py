@@ -1927,8 +1927,8 @@ class Worker(WorkerBase):
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
-        if self.model_share_engine is not None:
-            self.model_share_engine.shutdown()
+        if model_share_engine := getattr(self, "model_share_engine", None):
+            model_share_engine.shutdown()
             self.model_share_engine = None
 
         self.elastic_ep_executor.shutdown()
