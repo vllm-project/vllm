@@ -57,6 +57,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (  
     TailKeyBoundary,
     TPShardedStoreLayout,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.dummy_store import (  # noqa: E501
+    MOONCAKE_NO_AVAILABLE_HANDLE,
+    MooncakeDummyStore,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.protocol import (  # noqa: E501
     LOOKUP_MSG,
     RESET_MSG,
@@ -92,7 +96,6 @@ from .metrics import MooncakeStoreConnectorStats
 
 logger = init_logger(__name__)
 
-MOONCAKE_NO_AVAILABLE_HANDLE = -200
 _T = TypeVar("_T")
 
 
@@ -1410,16 +1413,19 @@ class MooncakeStoreWorker:
 
         self.num_kv_head = model_config.get_total_num_kv_heads()
 
-        # Initialize MooncakeDistributedStore with its own TransferEngine
+        # Initialize MooncakeDistributedStore for the selected topology.
         store_config = MooncakeStoreConfig.load_from_config()
         # Validate and create the custom memory pool before initializing the
         # store so failures cannot leak a partially initialized store handle.
         self._mem_pool = self._create_mem_pool(extra_config, model_config)
 
-        self.store = MooncakeDistributedStore()
-        local_ip = get_ip()
-        local_hostname = rdma_utils.get_requester_local_hostname(local_ip)
-        setup_mooncake_store(self.store, store_config, local_hostname)
+        store = MooncakeDistributedStore()
+        if store_config.mode == "dummy-client":
+            self.store = MooncakeDummyStore(store, store_config)
+        else:
+            local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
+            setup_mooncake_store(store, store_config, local_hostname)
+            self.store = store
 
         preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
         self.preferred_segment = preferred_segment
