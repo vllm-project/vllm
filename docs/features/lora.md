@@ -367,6 +367,40 @@ expert adapter weights requires both `enable_mixed_moe_lora_format=True`
 on the engine and `is_3d_lora_weight=True` on the request. Otherwise, adapter
 loading raises a `ValueError` naming these settings before activation.
 
+## Ergo adapters
+
+The native NVIDIA Ergo model accepts adapters saved by PEFT from the Transformers
+Ergo model for attention, dense feed-forward and shared-expert projections.
+For example, use
+`LoraConfig(r=8, lora_alpha=16, target_modules=["qkv_proj", "o_proj", "up_proj", "down_proj"])`
+with `get_peft_model`, then save with `model.save_pretrained(adapter_path)`.
+Load that directory with `LoRARequest` or `--lora-modules` as described above;
+adapter keys do not need renaming.
+
+PEFT `target_parameters` adapters for the stacked routed experts are not
+supported. Those adapters use two-dimensional factors that encode all experts
+together, which this integration does not convert. Loading them raises an error;
+merge them into the base model before serving, or use the supported targets above.
+
+With LoRA enabled, native Ergo requires Triton or Marlin experts. Backend
+selection must also match the base checkpoint's quantization format; DeepGEMM
+and TRTLLM-Gen expert backends are not supported.
+
+### Experimental native per-expert format
+
+The experimental native format uses separate two-dimensional LoRA factors for each
+expert. It has been tested with synthetic adapter files; no public trainer or
+pinned adapter artifact producing this format has been verified. For example,
+the proposed adapter keys include
+`base_model.model.layers.1.feed_forward.experts.0.up.lora_A.weight` and the
+corresponding `lora_B.weight`, with `down` factors for the second projection.
+Attention (`attention.wqkv`, `attention.wo`), dense feed-forward (`up`, `down`),
+and shared-expert (`shared.up`, `shared.down`) adapters use the same native
+layer names. Expert factors must use a uniform rank.
+
+Routed-expert adapter contributions are included before per-expert output
+normalization.
+
 ## LoRA model lineage in model card
 
 The new format of `--lora-modules` is mainly to support the display of parent model information in the model card. Here's an explanation of how your current response supports this:

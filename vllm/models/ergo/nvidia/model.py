@@ -21,6 +21,9 @@ from torch import nn
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.layers.fused_moe import (
+    fused_moe_make_expert_params_mapping,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -31,6 +34,7 @@ from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     MixtureOfExperts,
     SupportsEagle3,
+    SupportsLoRA,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.models.common.ops.sequence_parallel import (
@@ -263,13 +267,39 @@ class ErgoModel(nn.Module, EagleModelMixin):
         return hidden_states
 
 
-class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
-    hf_to_vllm_mapper = WeightsMapper(
+class _ErgoWeightsMapper(WeightsMapper):
+    def map_name(self, key: str) -> str | None:
+        if ".mlp.experts." in key and key.endswith(
+            (".lora_A.weight", ".lora_B.weight")
+        ):
+            raise ValueError(
+                "HF-format routed-expert LoRA adapters are not supported for Ergo. "
+                "Target attention, dense or shared-expert modules, or merge the "
+                "adapter into the base model before serving."
+            )
+        return super().map_name(key)
+
+
+class ErgoForCausalLM(nn.Module, SupportsEagle3, SupportsLoRA, MixtureOfExperts):
+    is_non_gated_moe = True
+    packed_modules_mapping = {"wqkv": ["wqkv"]}
+
+    hf_to_vllm_mapper = _ErgoWeightsMapper(
         orig_to_new_prefix={
             "tok_embeddings.": "model.embed_tokens.",
             "layers.": "model.layers.",
             "norm.": "model.norm.",
             "output.": "lm_head.",
+        },
+        orig_to_new_substr={
+            ".self_attn.qkv_proj.": ".attention.wqkv.",
+            ".self_attn.o_proj.": ".attention.wo.",
+            ".mlp.shared_experts.up_proj.": ".feed_forward.shared_expert.up_proj.",
+            ".mlp.shared_experts.down_proj.": ".feed_forward.shared_expert.down_proj.",
+            ".mlp.up_proj.": ".feed_forward.up.",
+            ".mlp.down_proj.": ".feed_forward.down.",
+            ".feed_forward.shared.up.": ".feed_forward.shared_expert.up_proj.",
+            ".feed_forward.shared.down.": ".feed_forward.shared_expert.down_proj.",
         },
         orig_to_new_suffix={
             ".gate_kernel": ".gate.weight",
@@ -326,6 +356,16 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         from .model_state import ErgoModelState
 
         return ErgoModelState
+
+    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+        return fused_moe_make_expert_params_mapping(
+            self,
+            ckpt_gate_proj_name="up",
+            ckpt_down_proj_name="down",
+            ckpt_up_proj_name=None,
+            num_experts=self.config.num_experts,
+            num_redundant_experts=self.num_redundant_experts,
+        )
 
     def update_physical_experts_metadata(
         self,
