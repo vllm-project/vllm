@@ -9,6 +9,7 @@ from compressed_tensors.quantization import QuantizationStrategy
 from torch.nn import Module
 
 from vllm.model_executor.layers.quantization.utils.config_utils import (
+    checkpoint_shard_names,
     find_matching_patterns,
     is_equal_or_regex_match,
 )
@@ -160,7 +161,8 @@ def _match_fused_layer(
 
     # expand path of unfused components
     unfused_paths = [
-        layer_name.replace(fused, unfused) for unfused in fused_mapping[fused]
+        layer_name.replace(fused, unfused)
+        for unfused in checkpoint_shard_names(fused_mapping, fused)
     ]
 
     # for each unfused component, find a match in targets

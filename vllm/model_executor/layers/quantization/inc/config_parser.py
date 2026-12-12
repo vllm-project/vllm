@@ -6,6 +6,9 @@ from typing import TYPE_CHECKING
 
 import regex as re
 
+from vllm.model_executor.layers.quantization.utils.config_utils import (
+    checkpoint_shard_names,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
 if TYPE_CHECKING:
@@ -190,10 +193,12 @@ class INCConfigParser:
                 )
 
         if self._config.extra_config:
-            for fusion_key, sub_keys in self._config.packed_modules_mapping.items():
+            fused_mapping = self._config.packed_modules_mapping
+            for fusion_key in fused_mapping:
                 if fusion_key in layer_name and layer_name.count(fusion_key) == 1:
                     sub_names = [
-                        layer_name.replace(fusion_key, sub_key) for sub_key in sub_keys
+                        layer_name.replace(fusion_key, sub_key)
+                        for sub_key in checkpoint_shard_names(fused_mapping, fusion_key)
                     ]
                     # Only trigger if at least one sub_name is explicitly
                     # configured in extra_config (via exact match or regex).
