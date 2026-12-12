@@ -33,6 +33,7 @@ from ..common.ngram_embedding import (
     Qwen4ExpPLENvFp4EmbeddingMethod,
     Qwen4ExpPLEPinnedHostEmbedding,
     Qwen4ExpPLESharedHostEmbedding,
+    Qwen4ExpPLESplitHostEmbedding,
     Qwen4ExpPLEUnquantizedEmbeddingMethod,
 )
 from ..common.ops.ple import ple_ngram_ids
@@ -443,10 +444,16 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             if engram_config is not None
             and engram_config.dp_shared_memory
             and get_engram_dp_group() is not None
+            else Qwen4ExpPLESplitHostEmbedding
+            if engram_config is not None
+            and engram_config.cpu_offload
+            and engram_config.gpu_resident_gib
             else Qwen4ExpPLEPinnedHostEmbedding
             if engram_config is not None and engram_config.cpu_offload
             else Qwen4ExpPLEDeviceEmbedding
         )
+        if embedding_cls is Qwen4ExpPLESplitHostEmbedding and not is_uva_available():
+            raise RuntimeError("Engram gpu_resident_gib requires UVA support")
         if (
             issubclass(embedding_cls, Qwen4ExpPLEPinnedHostEmbedding)
             and not is_uva_available()
@@ -460,6 +467,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if embedding_cls in (
             Qwen4ExpPLEDiskOffloadEmbedding,
             Qwen4ExpPLEHostMemoryEmbedding,
+            Qwen4ExpPLESplitHostEmbedding,
         ):
             embedding_quant_method.supports_pre_processed_weights = False
         # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.

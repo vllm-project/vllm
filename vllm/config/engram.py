@@ -53,6 +53,11 @@ class EngramConfig:
     rows on the host instead of allocating the table. Takes precedence over
     cpu_offload."""
 
+    gpu_resident_gib: float = Field(default=0.0, ge=0)
+    """With cpu_offload, keep the first rows of each Qwen4Exp PLE table, up to
+    this many GiB per rank, in GPU memory, and pin only the remaining rows in
+    host memory. For hosts that cannot pin the whole table. 0 pins it all."""
+
     embedding_across_dp: bool = False
     """Shard embeddings across TP and all DP ranks when enabled.
     Otherwise, each DP rank has a separate TP-sharded embedding replica."""
@@ -116,6 +121,16 @@ class EngramConfig:
     def _validate_shared_memory(self) -> Self:
         if self.dp_shared_memory and not self.cpu_offload:
             raise ValueError("dp_shared_memory requires cpu_offload=True")
+        if self.gpu_resident_gib and (
+            not self.cpu_offload
+            or self.disk_offload
+            or self.dp_shared_memory
+            or self.peer_group_size
+        ):
+            raise ValueError(
+                "gpu_resident_gib requires cpu_offload=True without disk_offload, "
+                "dp_shared_memory or peer_group_size"
+            )
         if self.use_thp and (not self.cpu_offload or self.dp_shared_memory):
             raise ValueError(
                 "use_thp requires cpu_offload=True and dp_shared_memory=False"
@@ -172,6 +187,11 @@ class EngramConfig:
                 raise ValueError(
                     "disk_offload requires a Qwen4Exp model on CUDA or XPU"
                 )
+        if self.gpu_resident_gib:
+            from vllm.platforms import current_platform
+
+            if field != "ple_layer_ids" or not current_platform.is_cuda():
+                raise ValueError("gpu_resident_gib requires a Qwen4Exp model on CUDA")
         if self.peer_group_size and field not in _PEER_GROUP_FIELDS:
             raise ValueError(
                 "peer_group_size requires a model with Engram pool support"
@@ -197,6 +217,7 @@ class EngramConfig:
             self.dp_shared_memory = (
                 self.cpu_offload
                 and not self.use_thp
+                and not self.gpu_resident_gib
                 and not self.peer_group_size
                 and parallel_config.data_parallel_size > 1
                 and not parallel_config.enable_elastic_ep
