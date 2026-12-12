@@ -1,17 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import dataclass
+from typing import Any
+
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+from vllm.config import VllmConfig
+from vllm.config.model import PROCESSED_LOGPROBS_MODES
+from vllm.logger import init_logger
+from vllm.model_executor.determinism.batch_invariant import (
+    FLASHINFER_SAMPLING_DTYPES,
+    flashinfer_sampling_enabled,
+)
+from vllm.model_executor.warmup.jit_warmup import (
+    VllmJitKernel,
+    WarmupChoices,
+    WarmupIntRange,
+)
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
 
+logger = init_logger(__name__)
+
 # Upper bound on the topk kernel's per-iteration gather width.
 _MAX_TOPK_BLOCK = 1024
+
+# FlashInfer's batch-invariant token kernel is compiled per bucket of 32 id
+# slots; a request for more ids per row than one bucket reads them from the
+# log-softmax row instead, in chunks of rows bounding the fp32 row buffer.
+_FLASHINFER_MAX_IDS = 32
+_FLASHINFER_ROW_CHUNK_BYTES = 64 << 20
+_FLASHINFER_DTYPE_STR = {
+    torch.bfloat16: "bf16",
+    torch.float16: "f16",
+    torch.float32: "f32",
+}
 
 
 @triton.jit
@@ -91,6 +119,8 @@ def compute_token_logprobs(
     batch_size, vocab_size = logits.shape
     token_ids = token_ids.to(torch.int64)
     num_logprobs = token_ids.shape[1]
+    if flashinfer_sampling_enabled() and logits.dtype in FLASHINFER_SAMPLING_DTYPES:
+        return _flashinfer_token_logprobs(logits, token_ids)
     logprobs = logits.new_empty((batch_size, num_logprobs), dtype=torch.float32)
     # Cap the kernel's per-iteration width so very large num_logprobs requests
     # stream the gather in bounded-size chunks, avoiding excessive mem use.
@@ -107,6 +137,177 @@ def compute_token_logprobs(
         TOPK_BLOCK_SIZE=topk_block_size,
     )
     return logprobs
+
+
+def _flashinfer_token_logprobs(
+    logits: torch.Tensor, token_ids: torch.Tensor
+) -> torch.Tensor:
+    """The token log-probabilities from FlashInfer's batch-invariant kernels:
+    `log_probs` gathers up to one bucket of ids per row in one launch; wider
+    requests read them from the `log_softmax` row, the same values bit for bit.
+    """
+    import flashinfer.sampling
+
+    if token_ids.shape[1] <= _FLASHINFER_MAX_IDS:
+        return flashinfer.sampling.log_probs(logits, token_ids, batch_invariant=True)
+    logprobs = logits.new_empty(token_ids.shape, dtype=torch.float32)
+    rows = max(1, _FLASHINFER_ROW_CHUNK_BYTES // (logits.shape[1] * 4))
+    for start in range(0, logits.shape[0], rows):
+        chunk = slice(start, start + rows)
+        row_logprobs = flashinfer.sampling.log_softmax(
+            logits[chunk], batch_invariant=True
+        )
+        torch.gather(row_logprobs, 1, token_ids[chunk], out=logprobs[chunk])
+    return logprobs
+
+
+def _flashinfer_row_config(
+    vocab_size: int, num_rows: int, dtype: torch.dtype, sm_count: int, mode: Any
+) -> Any:
+    """The configuration FlashInfer's dispatcher picks for `num_rows` rows."""
+    from flashinfer.batch_invariant.sampling.schedule import default_config
+
+    return default_config(
+        vocab_size, num_rows, dtype.itemsize, sm_count, row_output=mode.row_output
+    )
+
+
+def _flashinfer_id_slots(num_ids: int) -> int:
+    from flashinfer.batch_invariant.sampling.kernel import k_slots_for
+
+    return k_slots_for(num_ids)
+
+
+class _FlashInferSamplingWarmup(VllmJitKernel["_FlashInferSamplingWarmup.CompileKey"]):
+    """Compile-only warm-up of the FlashInfer batch-invariant row kernels the
+    sampler runs under VLLM_BATCH_INVARIANT: the token log-probabilities for one
+    and for a bucket of ids per row, the fp32 softmax of the FlashInfer-sample
+    path and the log-softmax rows of the logits dtype and of fp32. FlashInfer
+    compiles one kernel per
+    (dtype, vocabulary bucket, output set, id slots, configuration) and its
+    dispatcher picks the configuration from the row count, so `dispatch` asks
+    that dispatcher and `compile` builds the kernel through FlashInfer's cached
+    entry, without a launch."""
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        dtype: torch.dtype
+        vocab_size: int
+        mode: Any
+        config: Any
+        id_slots: int
+
+    def dispatch(
+        self,
+        num_rows: int,
+        vocab_size: int,
+        dtype: torch.dtype,
+        mode: Any,
+        num_ids: int,
+        sm_count: int,
+    ) -> CompileKey:
+        return self.CompileKey(
+            dtype=dtype,
+            vocab_size=vocab_size,
+            mode=mode,
+            config=_flashinfer_row_config(vocab_size, num_rows, dtype, sm_count, mode),
+            id_slots=_flashinfer_id_slots(num_ids),
+        )
+
+    def get_warmup_keys(
+        self,
+        vocab_size: int,
+        logits_dtype: torch.dtype,
+        max_num_rows: int,
+        device: torch.device,
+    ) -> list[CompileKey]:
+        from flashinfer.batch_invariant.sampling import spec
+        from flashinfer.batch_invariant.sampling.schedule import device_sm_count
+
+        sm_count = device_sm_count(device)
+        # The dispatcher changes configuration with the row count below the
+        # SM count only.
+        num_rows = WarmupIntRange(1, min(max_num_rows, sm_count) + 2)
+        trace = self._trace_dispatch(self.dispatch)
+        keys = trace(
+            num_rows=num_rows,
+            vocab_size=vocab_size,
+            dtype=logits_dtype,
+            mode=spec.LOGP,
+            num_ids=WarmupChoices(1, _FLASHINFER_MAX_IDS),
+            sm_count=sm_count,
+        )
+        keys += trace(
+            num_rows=num_rows,
+            vocab_size=vocab_size,
+            dtype=torch.float32,
+            mode=spec.SOFTMAX,
+            num_ids=1,
+            sm_count=sm_count,
+        )
+        # The row path of wide id requests forms the log-softmax row of the
+        # logits dtype; the fp32 override forms the fp32 row.
+        keys += trace(
+            num_rows=num_rows,
+            vocab_size=vocab_size,
+            dtype=WarmupChoices(logits_dtype, torch.float32),
+            mode=spec.LOG_SOFTMAX,
+            num_ids=1,
+            sm_count=sm_count,
+        )
+        return list(dict.fromkeys(keys))
+
+    def compile(self, compile_key: CompileKey) -> None:
+        from flashinfer.batch_invariant.sampling.kernel import get_compiled_kernel
+
+        if compile_key in self._compiled_cache:
+            return
+        try:
+            # The argument pattern of FlashInfer's own call site, so the runtime
+            # finds the cached entry.
+            kernel = get_compiled_kernel(
+                _FLASHINFER_DTYPE_STR[compile_key.dtype],
+                compile_key.vocab_size,
+                compile_key.config,
+                compile_key.mode,
+                False,
+                False,
+                compile_key.id_slots,
+            )
+        except Exception as exc:
+            logger.warning_once(
+                "Skipping the compile-only warm-up of FlashInfer's batch-invariant "
+                "sampling kernels (%s: %s); they compile on first use instead.",
+                type(exc).__name__,
+                str(exc),
+            )
+            return
+        self._compiled_cache[compile_key] = kernel
+
+
+_FLASHINFER_SAMPLING_WARMUP = _FlashInferSamplingWarmup()
+
+
+def register_flashinfer_sampling_warmups(
+    vllm_config: VllmConfig, vocab_size: int, device: torch.device
+) -> None:
+    """Under the mode, register the FlashInfer batch-invariant row kernels the
+    sampler runs with the JIT warm-up registry, which compiles them before CUDA
+    graph capture."""
+    if not flashinfer_sampling_enabled():
+        return
+    model_config = vllm_config.model_config
+    logits_dtype = (
+        torch.float32
+        if model_config.logprobs_mode in PROCESSED_LOGPROBS_MODES
+        else model_config.head_dtype
+    )
+    _FLASHINFER_SAMPLING_WARMUP.register_warmup(
+        vocab_size,
+        logits_dtype,
+        vllm_config.scheduler_config.max_num_batched_tokens,
+        device,
+    )
 
 
 def compute_topk_scores(
