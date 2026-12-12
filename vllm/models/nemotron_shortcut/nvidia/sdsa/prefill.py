@@ -873,6 +873,7 @@ class SdsaPrefillPlan:
         core_table: torch.Tensor,
         keep_positions: bool,
         logical_topk: torch.Tensor | None = None,
+        core_block_table: torch.Tensor | None = None,
     ) -> None:
         """Select each row's Top-K keys, given the query in tiled rows (row r
         is query query_rows[r]) and the keys, both in the config's indexer
@@ -891,6 +892,10 @@ class SdsaPrefillPlan:
         so its tokens' rows of `unions` hold their Top-K key positions, not
         slots. The plan's core is then the token core (`kv_cache_dtype`).
 
+        Under HiSparse the core's K/V are located by `core_block_table`, in place
+        of `core_table`: pages of PAGE rows whose first row is `page * PAGE` of
+        the core's cache rows.
+
         Initial and cached prefill are one pipeline: cached context is just
         more keys before the row's causal end. Panels of whole 128-row query
         tiles of one selector run in turn in one panel scratch. A fused panel
@@ -900,7 +905,11 @@ class SdsaPrefillPlan:
         from flashinfer.token_sparse import group_union_masks
 
         tiles = self.tiles
-        core_pages = self.core_pages(core_table)
+        core_pages = (
+            self.core_pages(core_table)
+            if core_block_table is None
+            else core_block_table
+        )
         mask = self.mask
         num_tiles = len(tiles.tile_requests)
         if self.arena is None:  # every layer of the step reuses the views

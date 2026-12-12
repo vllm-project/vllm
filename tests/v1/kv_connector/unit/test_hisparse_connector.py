@@ -567,3 +567,49 @@ def test_residency_updates_persist_by_state_row():
 
     assert table[0, [0, 2]].tolist() == [[4, 5, 0, 0], [1, 0, 3, 6]]
     assert table[1, [0, 2]].tolist() == [[14, 15, 0, 0], [11, 0, 13, 16]]
+
+
+@pytest.mark.parametrize("resident_block_size", [2, 4])
+def test_prefill_resident_pairs_preserve_rows_without_widening_the_full_table(
+    resident_block_size,
+):
+    from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan
+
+    block_size = 4
+    plan = build_hisparse_prefill_staging_plan(
+        torch.tensor([[5, 2, 0], [9, 3, 0]], dtype=torch.int32),
+        torch.tensor([5, 8], dtype=torch.int32),
+        block_size,
+        4,
+        0,
+    )
+    table = torch.zeros((2, 4096), dtype=torch.int32)
+    table[0, :6] = torch.tensor([11, 12, 0, 13, 0, 0])
+    table[1, :6] = torch.tensor([21, 0, 22, 23, 0, 0])
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU], profile_memory=True
+    ) as profile:
+        plan.ensure_gpu_sources(
+            table, torch.arange(2, dtype=torch.int32), resident_block_size
+        )
+    assert plan.gpu_row_ids is not None
+    expected = (
+        [
+            [-1] * 4,
+            [-1, -1, 26, 27],
+            [44, 45, 46, 47],
+            [22, 23, 24, 25],
+            [42, 43, -1, -1],
+        ]
+        if resident_block_size == 2
+        else [[-1] * 4, [48, 49, 50, 51], [-1] * 4, [44, 45, 46, 47], [84, 85, 86, 87]]
+    )
+    torch.testing.assert_close(
+        plan.gpu_row_ids, torch.tensor(expected, dtype=torch.int32).view(1, -1)
+    )
+    full_table_int64_bytes = table.numel() * 8
+    assert all(
+        event.cpu_memory_usage < full_table_int64_bytes
+        for event in profile.events()
+        if event.name == "aten::_to_copy"
+    )

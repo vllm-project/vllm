@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.config import KVTransferConfig, VllmConfig
-from vllm.config.kv_transfer import KVCacheAccess
+from vllm.config.kv_transfer import KVCacheAccess, hisparse_pd_enabled
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
 )
@@ -115,6 +115,11 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
                 "kv_role='kv_consumer' for decode instances. "
             )
 
+        if hisparse_pd_enabled(vllm_config.kv_transfer_config):
+            from .hisparse_pd import validate_config
+
+            validate_config(vllm_config)
+
         parallel_config = vllm_config.parallel_config
         pcp_size = parallel_config.prefill_context_parallel_size
         kv_role = vllm_config.kv_transfer_config.kv_role
@@ -181,6 +186,14 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig):
+        if hisparse_pd_enabled(vllm_config.kv_transfer_config):
+            assert vllm_config.kv_transfer_config is not None
+            return (
+                "LBHNC"
+                if vllm_config.attention_config.hisparse_config is None
+                and vllm_config.kv_transfer_config.kv_role == "kv_producer"
+                else None
+            )
         if vllm_config.model_config is None:
             logger.warning_once(
                 "Unable to detect current VLLM config. "
@@ -431,13 +444,18 @@ class NixlPullConnector(NixlBaseConnector):
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         # Sleep mode is only validated with the UCX backend.
-        return kv_transfer_config.get_from_extra_config("backends", ["UCX"]) == ["UCX"]
+        return not hisparse_pd_enabled(kv_transfer_config) and (
+            kv_transfer_config.get_from_extra_config("backends", ["UCX"]) == ["UCX"]
+        )
 
     @classmethod
     def supports_checkpoint(cls, vllm_config: VllmConfig) -> bool:
         # UCX state from before the capture breaks the restore, so the agent
         # must be created at restore.
-        return vllm_config.model_config.checkpoint_prepare_on_startup
+        return (
+            not hisparse_pd_enabled(vllm_config.kv_transfer_config)
+            and vllm_config.model_config.checkpoint_prepare_on_startup
+        )
 
     def unregister_kv_caches(self) -> None:
         assert self.connector_worker is not None

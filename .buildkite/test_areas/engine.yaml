@@ -557,6 +557,7 @@ steps:
   - csrc/core/cuda_compat.h
   - vllm/v1/hisparse/
   - vllm/distributed/kv_transfer/kv_connector/v1/hisparse/
+  - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
   - vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
   - vllm/v1/attention/backends/mla/index_group.py
   - vllm/model_executor/layers/attention/sparse_mla_attention.py
@@ -565,6 +566,11 @@ steps:
   - tests/v1/e2e/general/test_hisparse.py
   - tests/v1/kv_connector/unit/test_hisparse_connector.py
   - tests/v1/kv_connector/unit/test_hisparse_stats.py
+  - tests/v1/kv_connector/unit/test_nixl_hisparse_pd.py
   commands:
-  - pytest -v -s tests/v1/kv_connector/unit/test_hisparse_connector.py tests/v1/kv_connector/unit/test_hisparse_stats.py
+  - >-
+    pytest -v -s
+    tests/v1/kv_connector/unit/test_hisparse_connector.py
+    tests/v1/kv_connector/unit/test_hisparse_stats.py
+    tests/v1/kv_connector/unit/test_nixl_hisparse_pd.py
   - pytest -v -s tests/v1/e2e/general/test_hisparse.py

@@ -631,7 +631,10 @@ class Scheduler(SchedulerInterface):
         last_cache_position = get_reusable_prefix_length(
             request.num_tokens,
             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
-            alignment_tokens=block_size,
+            # The stop must land where the cache block and the checkpoint block
+            # both end. They differ when a group's block spans several cache
+            # blocks.
+            alignment_tokens=lcm(block_size, ckpt_block_size),
         )
 
         end = start + num_new_tokens

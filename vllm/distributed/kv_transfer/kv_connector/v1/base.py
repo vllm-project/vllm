@@ -191,6 +191,11 @@ class KVConnectorBase_V1(ABC):
     _cache_hit_source = CacheHitSource.EXTERNAL_UNSPECIFIED
 
     @property
+    def can_load_external_tokens(self) -> bool:
+        """Whether this connector can return external token hits."""
+        return True
+
+    @property
     def supports_transfer_polling(self) -> bool:
         """Whether the worker may call `get_transfer_results()` and
         `get_block_ids_with_load_errors()` between steps, as often as every

@@ -98,8 +98,10 @@ class _RecordingNixl:
 
     def __init__(self, *args, **kwargs):
         self.dlists: dict[int, np.ndarray] = {}
+        self.dlist_sides: dict[int, tuple[str, str]] = {}
         self.xfers: list[tuple] = []
         self.registered: list[tuple[list[tuple], object]] = []
+        self.released_dlists: list[int] = []
         self._next_handle = 1
 
     def get_reg_descs(self, caches_data, mem_type):
@@ -115,13 +117,16 @@ class _RecordingNixl:
         return b"agent-meta"
 
     def get_xfer_descs(self, blocks_data, mem_type):
-        return blocks_data
+        return blocks_data, mem_type
 
     def prep_xfer_dlist(self, agent, descs, mem_type=None):
+        if mem_type is None:
+            descs, mem_type = descs
         handle = self._next_handle
         self._next_handle += 1
         # Store per-block (addr, len, dev) rows so desc ids index directly.
         self.dlists[handle] = expand_strided_descs(np.asarray(descs, dtype=np.uint64))
+        self.dlist_sides[handle] = (agent, mem_type)
         return handle
 
     def add_remote_agent(self, metadata):
@@ -130,6 +135,32 @@ class _RecordingNixl:
     def make_prepped_xfer(
         self, op, local_handle, local_ids, remote_handle, remote_ids, notif_msg=None
     ):
+        local_ids, remote_ids = (
+            np.asarray(ids, dtype=np.int64) for ids in (local_ids, remote_ids)
+        )
+        if not len(local_ids) or len(local_ids) != len(remote_ids):
+            raise ValueError("NIXL_ERR_INVALID_PARAM: index list length mismatch")
+        for side, handle, ids in (
+            ("local", local_handle, local_ids),
+            ("remote", remote_handle, remote_ids),
+        ):
+            agent, memory = self.dlist_sides[handle]
+            assert memory in ("DRAM", "VRAM")
+            assert (agent in ("", "NIXL_INIT_AGENT")) == (side == "local")
+            if (
+                (ids < 0).any()
+                or (ids >= len(self.dlists[handle])).any()
+                or (ids > np.iinfo(np.int32).max).any()
+            ):
+                raise ValueError(
+                    f"NIXL_ERR_INVALID_PARAM: {side} index out of range: "
+                    f"{ids.min()}..{ids.max()}, dlist length={len(self.dlists[handle])}"
+                )
+        if not np.array_equal(
+            self.dlists[local_handle][local_ids, 1],
+            self.dlists[remote_handle][remote_ids, 1],
+        ):
+            raise ValueError("NIXL_ERR_INVALID_PARAM: descriptor size mismatch")
         handle = self._next_handle
         self._next_handle += 1
         self.xfers.append(
@@ -160,7 +191,11 @@ class _RecordingNixl:
         pass
 
     def release_dlist_handle(self, handle):
-        pass
+        assert handle in self.dlists
+        self.released_dlists.append(handle)
+
+    def check_remote_metadata(self, agent):
+        return True
 
     def send_notif(self, agent, notif_msg=None):
         pass

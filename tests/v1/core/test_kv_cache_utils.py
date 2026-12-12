@@ -190,7 +190,9 @@ def test_hisparse_host_pool_must_fit_max_model_len(monkeypatch, extra_blocks, ok
             hf_text_config=SimpleNamespace(index_topk=128), max_model_len=64 * 4
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=1, world_size=1),
-        cache_config=SimpleNamespace(num_gpu_blocks_override=7, kv_cache_layout=None),
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=7, kv_cache_layout=None, cache_dtype="auto"
+        ),
     )
     host_page = specs["model.layers.0.self_attn"].page_size_bytes
     host_budget = (4 + extra_blocks) * host_page
@@ -342,6 +344,48 @@ def test_hisparse_indexer_pages_divide_pool_block(kv_cache_layout, indexer_block
         assert _pool_bytes_per_block(config, groups) == 1_049_472
 
 
+def test_hisparse_mla_layout_keeps_regular_attention_layers_grouped():
+    """MLA models have no state layers: their regular layers stay one group (the
+    split into sparse-source-sized groups is for hybrid state models), so the
+    layout matches the one before Nemotron Shortcut support."""
+    mla = dict(block_size=64, num_kv_heads=1, dtype=torch.bfloat16)
+    specs: dict[str, KVCacheSpec] = {
+        "model.layers.0.self_attn": MLAAttentionSpec(
+            head_size=576,
+            cache_role=SparseCacheRole.SPARSE,
+            is_index_group_leader=True,
+            **mla,
+        ),
+        "model.layers.0.self_attn.indexer": MLAAttentionSpec(
+            head_size=128, cache_role=SparseCacheRole.INDEXER, **mla
+        ),
+        "model.layers.1.self_attn": AttentionSpec(
+            block_size=64, num_kv_heads=1, head_size=4096, dtype=torch.bfloat16
+        ),
+        "model.layers.2.self_attn": AttentionSpec(
+            block_size=64, num_kv_heads=1, head_size=4096, dtype=torch.bfloat16
+        ),
+    }
+    config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
+    config.attention_config.hisparse_config = HiSparseConfig()
+    config.cache_config.kv_cache_layout = "BLHNC"
+    config.model_config.hf_text_config.index_topk = 128
+
+    groups = get_hisparse_kv_cache_groups(
+        config, {name: full_layer(spec) for name, spec in specs.items()}
+    )
+    assert groups is not None
+    # Values from the layout before Nemotron Shortcut support was added.
+    assert [(g.block_size, g.page_size_bytes, len(g.layer_names)) for g in groups] == [
+        (64, 73728, 1),
+        (8192, 2097152, 1),
+        (64, 73728, 1),
+        (64, 73728, 1),
+        (64, 2097152, 2),
+    ]
+    assert _pool_bytes_per_block(config, groups) == 2_097_792
+
+
 def test_hisparse_rejects_deepseek_v4():
     full_specs = {
         "model.layers.0.attn": MLAAttentionSpec(
@@ -355,7 +399,9 @@ def test_hisparse_rejects_deepseek_v4():
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=HiSparseConfig()),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=512)),
-        cache_config=SimpleNamespace(num_gpu_blocks_override=7, kv_cache_layout=None),
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=7, kv_cache_layout=None, cache_dtype="auto"
+        ),
     )
 
     with pytest.raises(ValueError, match="does not support DeepSeek V4"):

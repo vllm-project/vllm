@@ -35,6 +35,8 @@ private per-rank backing or one shared physical allocation. QSA stores full K/V
 heads in private per-rank pools, with each rank writing its own shard. Its
 logical capacity counts each unique K/V head once; heads replicated when TP
 exceeds the K/V head count still consume physical memory in each rank's pool.
+A source whose single K/V head is replicated across all ranks (Nemotron Shortcut)
+uses one shared allocation, like MLA, written by one rank.
 Padding also contributes to physical allocation, not logical capacity. Physical
 host memory consumption is therefore topology- and implementation-dependent. The
 realized capacity may be slightly smaller because the budget is rounded down
@@ -103,6 +105,35 @@ The current HiSparse configuration also rejects DCP.
 QSA P/D with HiSparse requires a separate NIXL integration for mixed host/GPU
 cache registration and transfer-group mapping across P and D. It is not yet
 supported by this implementation.
+
+## Nemotron Shortcut models
+
+For Nemotron Shortcut models, `HiSparseConnector` offloads the main K/V cache of
+the SDSA layers. Compressed indexer keys and GDP recurrent state stay in their
+normal GPU cache groups.
+
+```bash
+vllm serve NEMOTRON_SHORTCUT_MODEL \
+  --tensor-parallel-size 4 \
+  --kv-cache-dtype fp8 \
+  --enable-prefix-caching \
+  --attention-config '{"hisparse_config":{"device_buffer_size":4096}}' \
+  --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":320}}'
+```
+
+- The KV cache dtype can be FP8, BF16 or NVFP4. With NVFP4 a token's K and V are
+  one 288-byte row (data and block scales) that HiSparse moves like any other row;
+  the GDP state groups then hold 6 layers (not as many as there are SDSA layers),
+  which keeps the attention block at 704 tokens instead of 1152. NVFP4 uses
+  FlashInfer's NVFP4 K/V write and gather functions.
+- The K/V head is replicated across tensor-parallel ranks, so the host pool is
+  one shared allocation per replica in `/dev/shm`. Size `/dev/shm` for
+  `host_pool_gib` plus headroom.
+- Prefill over context that is only in the host pool stages it into GPU pages
+  first.
+- P/D disaggregation and native KV offloading (`--kv-offloading-size`) are not
+  supported with HiSparse for these models. Speculative decoding (MTP) has not
+  been tested.
 
 ## Ownership
 
@@ -371,3 +402,35 @@ allocator, copy implementation, hot layout, and replacement policy should stay
 platform-specific. NVIDIA uses the current accelerator LRU and fused host/hot
 kernel. Other accelerators can implement `HiSparseBackend` and return its class
 path from their platform override without changing the shared control flow.
+
+## Prefill and decode with NIXL
+
+Set `hisparse_pd: true` in the NIXL connector's extra configuration on both sides.
+Use `MultiConnector` with only `HiSparseConnector` and `NixlConnector`
+(or `NixlPullConnector`) on the HiSparse engine, and NIXL alone on the plain
+engine. HiSparse may run on either prefill or decode; exactly one endpoint
+must use it. HiSparse decode requires NVFP4 KV. Use `kv_producer` for the
+prefill NIXL connector and `kv_consumer` for the decode NIXL connector.
+
+This path requires a BF16 model dtype and BF16, FP8 E4M3, or NVFP4 KV caches.
+The cache must have K256/V256 attention rows, matching numbers of core and
+indexer layers, and sharded GDP state with three convolution parts.
+Cache registration checks these layer and state specifications.
+Use equal TP2 or TP4 sizes, the `mp` executor, and PP1/PCP1/DCP1.
+Disable speculative decoding, native KV offloading, bidirectional transfer,
+and memory sleep or release. A plain decode engine needs enough GPU memory for
+its full context. The router must forward the exact `remote_num_tokens`,
+registration generation, and lease fields from the producer.
+
+NVFP4 transfers packed 64-token pages into the decode cache. Repacking places
+each 288-byte token row into the native data and scale planes. After the read,
+decode permutes V scales to match the existing cache kernel. K scales stay linear.
+
+In the reverse direction, plain prefill requests LBHNC device allocations;
+the model may select a supported block-outermost layout instead. HiSparse
+decode uses BLNHC or BLHNC. NIXL reads native packed core pages into the assigned
+host slots. After a leased read, CPU tensor operations undo the
+V-scale permutation and arrange the four parts into token rows. Only the node's
+host leader imports shared host pages. Indexer pages and GDP state land directly
+in device memory on every rank. Completion waits for all ranks before the
+HiSparse coordinator publishes host pages and restores the active device tail.

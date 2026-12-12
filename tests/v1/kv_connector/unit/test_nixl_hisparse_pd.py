@@ -1,0 +1,616 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU tests for HiSparse transfers over NIXL."""
+
+import ctypes
+import time
+from copy import deepcopy
+from dataclasses import dataclass, replace
+
+import msgspec
+import numpy as np
+import pytest
+import torch
+
+from vllm.config import HiSparseConfig, KVTransferConfig, ParallelConfig
+from vllm.config.kv_transfer import hisparse_pd_enabled
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.hisparse_pd import (
+    describe_regions,
+    validate_config,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    NixlAgentMetadata,
+    NixlConnectorMetadata,
+)
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.hisparse.runtime import HiSparseCacheHandle
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayout,
+    KVCacheTensor,
+    MambaSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
+    create_kv_cache_views,
+)
+
+from .test_nixl_desc_geometry import _RecordingNixl
+from .utils import create_request, create_vllm_config
+
+
+@pytest.fixture
+def bridge_config(monkeypatch):
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "support_hybrid_kv_cache", lambda: True)
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
+    config = create_vllm_config(dtype="bfloat16", disable_hybrid_kv_cache_manager=False)
+    config.parallel_config = ParallelConfig(
+        tensor_parallel_size=2, distributed_executor_backend="mp"
+    )
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_buffer_device = "cuda"
+    config.kv_transfer_config.kv_connector_extra_config["hisparse_pd"] = True
+    return config
+
+
+def gdp_spec(block_size):
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    if "gdp" not in sys.modules:
+        path = (
+            Path(__file__).resolve().parents[4]
+            / "vllm/models/nemotron_shortcut/nvidia/gdp.py"
+        )
+        module_spec = importlib.util.spec_from_file_location("gdp", path)
+        assert module_spec is not None and module_spec.loader is not None
+        module = importlib.util.module_from_spec(module_spec)
+        sys.modules["gdp"] = module
+        module_spec.loader.exec_module(module)
+    gdp = sys.modules["gdp"]
+    spec = MambaSpec(
+        block_size=block_size,
+        shapes=gdp.gdp_state_shape(2, 4, 4, 16, 8, 4, 3),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    named = gdp.gdp_kv_cache_spec(spec, 3, 16, 32)
+    assert named.page_size_bytes == spec.page_size_bytes
+    assert named.component_specs[0][1].parts == (("v", 48), ("k", 96), ("q", 32))
+    return named
+
+
+def geometry_caches(
+    dtype,
+    host,
+    block_size=640,
+    index_block=1280,
+    nvfp4=False,
+):
+    device_blocks, host_blocks, index_width = 3, 5, 72
+    core = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=256, dtype=dtype
+    )
+    if nvfp4:
+        from vllm.v1.kv_cache_interface import KVQuantMode
+
+        core = replace(
+            core,
+            kv_quant_mode=KVQuantMode.NVFP4,
+            num_head_slots=2,
+            state_content_bytes=144,
+        )
+    index = MLAAttentionSpec(
+        block_size=index_block,
+        num_kv_heads=1,
+        head_size=index_width,
+        dtype=torch.uint8,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    state = gdp_spec(block_size)
+    full = FullAttentionManager.config()
+    groups = [
+        KVCacheGroup({"core": core}, full, block_size, host_resident=host),
+        KVCacheGroup({"index": index}, full, index_block),
+        KVCacheGroup(
+            {"gdp": state}, MambaManager.config(enable_prefix_caching=True), block_size
+        ),
+    ]
+    caches = {}
+    for name, spec, capacity, kernel, padding in [
+        (
+            "core",
+            core,
+            host_blocks if host else device_blocks,
+            64 if nvfp4 and not host else None,
+            256 if host or not nvfp4 else 0,
+        ),
+        ("index", index, device_blocks, 64, 0),
+        ("gdp", state, device_blocks, None, 128),
+    ]:
+        stride = spec.page_size_bytes + padding
+        raw = torch.zeros(capacity * stride + 128, dtype=torch.int8)
+        caches[name] = create_kv_cache_views(
+            raw,
+            spec,
+            capacity,
+            KVCacheLayout.BLNHC
+            if name == "core" and host and nvfp4
+            else KVCacheLayout.BLHNC,
+            KVCacheTensor(raw.nbytes, [name], stride, stride, 128),
+            kernel,
+        )[0]
+    if host:
+        raw = torch.full(
+            (device_blocks * index_block // 128 * 192 * index_width,),
+            0x5E,
+            dtype=torch.uint8,
+        )
+        caches["index"] = raw.as_strided(
+            (device_blocks * index_block // 128, 1, 128, index_width),
+            (192 * index_width, 128 * index_width, index_width, 1),
+        )
+    return KVCacheConfig(
+        3, [], groups, hisparse_host_num_blocks=5 if host else None
+    ), caches
+
+
+def bridge_worker(
+    config,
+    cache_config,
+    caches,
+    monkeypatch,
+    nixl_cls=_RecordingNixl,
+    engine_id="decoder",
+    layout="BLHNC",
+):
+    from unittest.mock import MagicMock, patch
+
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
+        NixlPullConnectorWorker,
+    )
+
+    class DeviceCache(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+        def get_device(self):
+            return 0
+
+    backend = MagicMock()
+    backend.get_name.return_value = "NEMOTRON_SHORTCUT_SDSA"
+    backend.full_cls_name.return_value = (
+        "vllm.models.nemotron_shortcut.nvidia.sdsa.backend.SdsaAttentionBackend"
+    )
+    backend.get_supported_kernel_block_sizes.return_value = [64]
+    platform = MagicMock()
+    platform.device_type = "cuda"
+    platform.get_nixl_memory_type.return_value = "VRAM"
+    config.cache_config.kv_cache_layout = layout
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
+    with (
+        patch.object(bw, "NixlWrapper", nixl_cls),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=2),
+        patch.object(bw, "get_current_attn_backends", return_value=[backend]),
+        patch.object(bw, "current_platform", platform),
+        set_current_vllm_config(config),
+    ):
+        worker = NixlPullConnectorWorker(config, engine_id, cache_config)
+        worker.register_kv_caches(
+            {
+                name: cache
+                if cache_config.transfer_groups[
+                    cache_config.transfer_group_index_by_layer[name]
+                ].host_resident
+                else cache.as_subclass(DeviceCache)
+                for name, cache in caches.items()
+            }
+        )
+    return worker
+
+
+@dataclass
+class HostRegistration:
+    registered_host_pool: torch.Tensor
+
+
+@dataclass
+class HostLayer:
+    hisparse_cache: HiSparseCacheHandle
+
+
+def handshake_producer(worker, metadata, monkeypatch):
+    import contextlib
+    import time
+    from threading import Event
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlHandshakePayload,
+    )
+
+    socket = MagicMock()
+    payload = NixlHandshakePayload(worker.compat_hash, msgspec.msgpack.encode(metadata))
+    socket.recv_multipart.return_value = [
+        msgspec.msgpack.encode(payload),
+        msgspec.msgpack.encode(time.perf_counter()),
+    ]
+    monkeypatch.setattr(bw, "zmq_ctx", lambda *_: contextlib.nullcontext(socket))
+    monkeypatch.setattr(bw.current_platform, "set_device", lambda *_: None)
+    done = Event()
+    future = worker._ensure_handshake(
+        metadata.engine_id, "localhost", 1234, worker.world_size
+    )
+    assert future is not None
+    future.add_done_callback(lambda _: done.set())
+    assert done.wait(10)
+    future.result()
+
+
+@pytest.fixture
+def peers(bridge_config, monkeypatch):
+    def make(cache_dtype="fp8", pages=11, manager=False, **worker_options):
+        bridge_config.cache_config.cache_dtype = cache_dtype
+        dtype = torch.bfloat16 if cache_dtype == "auto" else torch.uint8
+        width = pages * 64
+        host_config = deepcopy(bridge_config)
+        host_config.attention_config.hisparse_config = HiSparseConfig()
+        host_config.kv_transfer_config.kv_role = "kv_producer"
+        hc, hv = geometry_caches(
+            dtype, True, width, 2 * width, nvfp4=cache_dtype == "nvfp4"
+        )
+        dc, dv = geometry_caches(
+            dtype, False, width, width, nvfp4=cache_dtype == "nvfp4"
+        )
+        if manager:
+            dv["core"] = dv["core"].view(3, 1, width, 288)
+        host_config.compilation_config.static_forward_context["core"] = HostLayer(
+            HiSparseCacheHandle(HostRegistration(hv["core"]))
+        )
+        host = bridge_worker(
+            host_config, hc, hv, monkeypatch, engine_id="producer", layout="BLNHC"
+        )
+        device = bridge_worker(bridge_config, dc, dv, monkeypatch, **worker_options)
+        workers.extend((host, device))
+        metadata = msgspec.msgpack.decode(
+            host.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
+        )
+        assert metadata == host.hisparse_pd.local
+        assert host.compat_hash == device.compat_hash
+        handshake_producer(device, metadata, monkeypatch)
+        return host, device, hv, dv
+
+    workers = []
+    yield make
+    for worker in workers:
+        worker.shutdown()
+        assert sorted(worker.nixl_wrapper.released_dlists) == sorted(
+            worker.nixl_wrapper.dlists
+        )
+
+
+def incoming(
+    tokens=700,
+    local=([1], [1], [1]),
+    remote=([2], [2], [2]),
+    expiry=60,
+    engine="producer",
+    computed=(0, 0, 0),
+):
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        "request",
+        tuple(list(x) for x in local),
+        dict(
+            remote_block_ids=tuple(list(x) for x in remote),
+            remote_engine_id=engine,
+            remote_request_id="export",
+            remote_host="localhost",
+            remote_port=1234,
+            remote_num_tokens=tokens,
+            tp_size=2,
+            remote_blocks_expiry_time=time.perf_counter() + expiry,
+        ),
+        local_num_computed_blocks=computed,
+        awaiting_kvs=True,
+    )
+    return metadata
+
+
+def copy_reads(worker):
+    for _, lh, lids, rh, rids in worker.nixl_wrapper.xfers:
+        dst, src = (
+            worker.nixl_wrapper.dlists[lh][lids],
+            worker.nixl_wrapper.dlists[rh][rids],
+        )
+        np.testing.assert_array_equal(dst[:, 1], src[:, 1])
+        for d, r in zip(dst, src, strict=True):
+            ctypes.memmove(int(d[0]), int(r[0]), int(d[1]))
+    result = worker.get_transfer_results()
+    assert result.finished_recving == {"request"} and not result.failed_recving
+    worker.nixl_wrapper.xfers.clear()
+
+
+@pytest.mark.parametrize("name", ["NixlConnector", "NixlPullConnector"])
+def test_hisparse_pd_opt_in_and_composition(name, bridge_config):
+    child = dict(kv_connector=name, kv_connector_extra_config={"hisparse_pd": True})
+    config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "connectors": [child, {"kv_connector": "HiSparseConnector"}]
+        },
+    )
+    assert not hisparse_pd_enabled(None)
+    assert hisparse_pd_enabled(config)
+    config.kv_connector_extra_config["connectors"].append(
+        {"kv_connector": "OffloadingConnector"}
+    )
+    with pytest.raises(ValueError, match="requires only"):
+        hisparse_pd_enabled(config)
+    child["kv_connector_extra_config"]["hisparse_pd"] = "true"
+    with pytest.raises(ValueError, match="boolean"):
+        hisparse_pd_enabled(config)
+    bridge_config.parallel_config.tensor_parallel_size = 1
+    with pytest.raises(ValueError, match="hisparse_pd"):
+        validate_config(bridge_config)
+
+
+@pytest.mark.parametrize(
+    "cache_dtype,pages,manager",
+    [
+        ("auto", 11, False),
+        ("fp8", 11, False),
+        ("nvfp4", 11, False),
+        ("nvfp4", 257, True),
+    ],
+)
+def test_prefill_export_decode_import_roundtrip(
+    peers, monkeypatch, cache_dtype, pages, manager
+):
+    from vllm.utils import torch_utils
+    from vllm.utils.torch_utils import nvfp4_split_data_scale
+
+    monkeypatch.setattr(
+        torch_utils,
+        "async_tensor_h2d",
+        lambda data, **kw: torch.tensor(data, dtype=kw["dtype"]),
+    )
+    host, device, hv, dv = peers(cache_dtype, pages, manager)
+    for cache in hv.values():
+        cache.copy_(
+            (torch.arange(cache.numel()) % 251).to(cache.dtype).reshape_as(cache)
+        )
+    for cache in dv.values():
+        cache.fill_(0x5E)
+    source = hv["core"][2].clone()
+    device.start_load_kv(
+        incoming(
+            2 * pages * 64 - 4,
+            local=([1], [1, 2], [1]),
+            remote=([1, 2], [2], [2]),
+            computed=(1, 0, 0),
+        )
+    )
+    copy_reads(device)
+    torch.testing.assert_close(dv["gdp"][1], hv["gdp"][2])
+    torch.testing.assert_close(
+        dv["index"][pages : 3 * pages, 0],
+        hv["index"].reshape(3, 2 * pages, 64, 72)[2],
+    )
+    if cache_dtype == "nvfp4":
+        rows = source.transpose(0, 1).reshape(-1, 288)
+        native = dv["core"].view(-1, 2, 64, 144)[pages : 2 * pages]
+        for side in range(2):
+            data, scales = nvfp4_split_data_scale(native[:, side : side + 1])
+            assert torch.equal(
+                data.reshape(-1, 128), rows[:, side * 144 : side * 144 + 128]
+            )
+            expected = rows[:, side * 144 + 128 : (side + 1) * 144].clone()
+            if side:
+                expected = (
+                    expected.reshape(pages, 16, 4, 4, 4)
+                    .permute(0, 1, 3, 4, 2)
+                    .contiguous()
+                )
+            assert torch.equal(
+                scales.view(torch.uint8).reshape(-1), expected.reshape(-1)
+            )
+        before = len(host.nixl_wrapper.dlists)
+        with pytest.raises(ValueError, match="kv_cache_layout"):
+            host.add_remote_agent(
+                replace(device.hisparse_pd.local, kv_cache_layout="LBNHC"),
+                remote_tp_size=2,
+            )
+        assert len(host.nixl_wrapper.dlists) == before
+        handshake_producer(host, device.hisparse_pd.local, monkeypatch)
+        host.start_load_kv(
+            incoming(
+                pages * 64 - 4,
+                local=([3], [1], [1]),
+                remote=([1], [1], [1]),
+                engine="decoder",
+            )
+        )
+        copy_reads(host)
+        assert torch.equal(hv["core"][3], source)
+    else:
+        assert torch.equal(dv["core"][1], source)
+    assert torch.equal(hv["core"][2], source)
+    untouched = (
+        dv["core"].view(-1, 2, 64, 144)[2 * pages :]
+        if cache_dtype == "nvfp4"
+        else dv["core"][2:]
+    )
+    assert (untouched == 0x5E).all()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("hisparse_pd", False),
+        ("hisparse_host", False),
+        ("region_names", []),
+        ("block_lens", [1] * 6),
+        ("region_block_sizes", [1] * 6),
+        ("region_pages_per_block", [0] * 6),
+        ("region_kernel_elements", [0] * 6),
+        ("region_num_blocks", [0] * 6),
+        ("region_page_strides", [1] * 6),
+        ("region_kernel_strides", [1] * 6),
+        ("region_mem_types", ["VRAM"] * 6),
+    ],
+)
+def test_peer_geometry_rejected_before_registration(peers, field, value):
+    host, device, _, _ = peers()
+    before = len(device.nixl_wrapper.dlists)
+    with pytest.raises(ValueError, match="hisparse_pd"):
+        device.add_remote_agent(
+            replace(host.hisparse_pd.local, engine_id="invalid", **{field: value}),
+            remote_tp_size=2,
+        )
+    assert len(device.nixl_wrapper.dlists) == before
+    metadata = host.hisparse_pd.local
+    assert device.add_remote_agent(metadata, remote_tp_size=2) == "remote-agent"
+    assert len(device.nixl_wrapper.dlists) == before
+
+
+@pytest.mark.parametrize(
+    "expiry,group,block",
+    [
+        (-60, None, None),
+        (60, 0, -1),
+        (60, 0, 0),
+        (60, 0, 5),
+        (60, 0, None),
+        (60, 2, None),
+    ],
+)
+def test_expiry_and_index_bounds_reject_reads(peers, expiry, group, block):
+    _, device, _, _ = peers()
+    request = incoming(expiry=expiry)
+    if group is not None:
+        request.reqs_to_recv["request"].remote.block_ids[group][:] = (
+            [] if block is None else [block]
+        )
+    device.start_load_kv(request)
+    assert device.nixl_wrapper.xfers == []
+    assert device.get_transfer_results().failed_recving == {"request"}
+
+
+@pytest.mark.parametrize("exported", [None, 0, -1, True, 701, 702, "700", 700])
+def test_exact_prefix_metadata(bridge_config, exported):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+        NixlPullConnectorScheduler,
+    )
+
+    cache_config, _ = geometry_caches(torch.bfloat16, False)
+    consumer = NixlPullConnectorScheduler(bridge_config, "decoder", cache_config)
+    request = create_request(num_tokens=701, do_remote_prefill=True)
+    request.kv_transfer_params["remote_num_tokens"] = exported
+    assert consumer.get_num_new_matched_tokens(request, 0) == (
+        (700, True) if exported == 700 else (0, False)
+    )
+
+
+@pytest.mark.parametrize("failure", ["post", "poll", "conversion"])
+def test_failed_reads_drain_before_retry(peers, monkeypatch, failure):
+    from vllm.utils import torch_utils
+
+    states, started, notifications = {}, [], []
+
+    class Transport(_RecordingNixl):
+        def make_prepped_xfer(self, *args, **kwargs):
+            handle = super().make_prepped_xfer(*args, **kwargs)
+            states[handle] = "PROC"
+            return handle
+
+        def transfer(self, handle):
+            started.append(handle)
+            if failure == "post" and len(started) == 2:
+                raise RuntimeError("transfer failed")
+
+        def check_xfer_state(self, handle):
+            return states[handle]
+
+        def release_xfer_handle(self, handle):
+            if states[handle] == "PROC":
+                raise RuntimeError("transfer is active")
+
+        def send_notif(self, agent, notif_msg=None):
+            notifications.append(notif_msg)
+
+    monkeypatch.setattr(
+        torch_utils,
+        "async_tensor_h2d",
+        lambda data, **kw: torch.tensor(data, dtype=kw["dtype"]),
+    )
+    _, worker, _, _ = peers("nvfp4", nixl_cls=Transport)
+    worker.start_load_kv(incoming())
+    handles = list(states)
+    assert len(handles) == 2
+    if failure == "poll":
+        states[handles[0]] = "ERR"
+    first = worker.get_transfer_results()
+    assert not first.finished_recving and not first.failed_recving
+    assert not notifications
+    for handle in handles:
+        states[handle] = "DONE"
+    with monkeypatch.context() as patch:
+        if failure == "conversion":
+
+            def fail(*args, **kwargs):
+                raise MemoryError("conversion buffer")
+
+            patch.setattr(torch, "empty_like", fail)
+        drained = worker.get_transfer_results()
+    assert drained.finished_recving == drained.failed_recving == {"request"}
+    assert not notifications
+    worker.start_load_kv(incoming())
+    for handle in states:
+        states[handle] = "DONE"
+    retried = worker.get_transfer_results()
+    assert retried.finished_recving == {"request"} and not retried.failed_recving
+    assert notifications == [b"export:1"]
+
+
+def test_descriptor_indices_split_at_native_limit(peers, monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import hisparse_pd
+
+    limit = np.iinfo(np.int8)
+    monkeypatch.setattr(hisparse_pd.np, "iinfo", lambda _: limit)
+    _, worker, _, _ = peers(pages=33)
+    worker.start_load_kv(incoming(33 * 64 - 4))
+    assert len(worker.nixl_wrapper.xfers) == 3
+    result = worker.get_transfer_results()
+    assert result.finished_recving == {"request"} and not result.failed_recving
+
+
+def test_memory_release_preserves_registration(peers):
+    _, worker, _, _ = peers()
+    registrations, descriptors = (
+        list(worker._registered_descs),
+        dict(worker._local_desc_lists),
+    )
+    with pytest.raises(RuntimeError, match="memory release.*hisparse_pd"):
+        worker.unregister_kv_caches()
+    assert worker._registered_descs == registrations
+    assert worker._local_desc_lists == descriptors
+
+
+def test_hisparse_geometry_rejects_invalid_backing_view(monkeypatch):
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
+    config, caches = geometry_caches(torch.uint8, True)
+    caches["core"] = caches["core"][:, :, :, ::2]
+    with pytest.raises(ValueError, match="contiguous"):
+        describe_regions(config, caches, 512)

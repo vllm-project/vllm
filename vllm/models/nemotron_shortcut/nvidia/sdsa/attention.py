@@ -3,7 +3,7 @@
 
 import dataclasses
 from collections.abc import Iterable
-from typing import cast
+from typing import Any, cast
 
 import torch
 from torch import nn
@@ -28,6 +28,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SDSA_CORE_HEAD_SIZE,
     SdsaAttentionBackend,
     SdsaAttentionImpl,
+    SdsaHiSparseAttentionBackend,
     SdsaIndexerBackend,
     SdsaIndexerMetadata,
     SdsaPagesMetadata,
@@ -42,6 +43,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
     select_dcp,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import check_requirements
+from vllm.models.nemotron_shortcut.nvidia.sdsa.nvfp4_rows import nvfp4_row_layout
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     INDEXER_FORMATS,
     PAGE,
@@ -72,7 +74,11 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import (
+    KVCacheLayerConfig,
+    SparseCacheRole,
+    is_quantized_kv_cache,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 E4M3 = torch.float8_e4m3fn
@@ -182,6 +188,10 @@ def nemotron_shortcut_sdsa_indexer(
         key, _ = k_proj(hidden_states)
     assert query is not None and key is not None
     layer.select(query, key)
+    if layer.index_group is not None:
+        # The selections are ready for the group's row conversion. Recorded here,
+        # in the op, so Dynamo does not trace the event into the compiled graph.
+        layer.index_group.set_logical_topk_ready(0)
 
 
 def nemotron_shortcut_sdsa_indexer_fake(
@@ -252,6 +262,27 @@ def allocate_sdsa_buffers(vllm_config: VllmConfig, top_k: int) -> SdsaBuffers:
     return SdsaBuffers(
         topk_indices=torch.zeros(rows, top_k, dtype=torch.int32, device=device),
     )
+
+
+class SdsaCoreAttention(Attention):
+    """The core's attention layer. Under HiSparse its K/V are a sparse source:
+    the layer leads its own index group, since every layer selects its own
+    keys."""
+
+    hisparse_top_k: int | None = None
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        config = super().get_kv_cache_config(vllm_config)
+        if config is None or vllm_config.attention_config.hisparse_config is None:
+            return config
+        spec = dataclasses.replace(
+            config.spec,
+            cache_role=SparseCacheRole.SPARSE,
+            max_tp_shards=1,
+            topk_buffer_width=self.hisparse_top_k,
+            is_index_group_leader=True,
+        )
+        return dataclasses.replace(config, spec=spec)
 
 
 class SdsaAttention(nn.Module):
@@ -348,7 +379,31 @@ class SdsaAttention(nn.Module):
         # model's attention pages with the first attention backend it finds,
         # which must be the core's (NVFP4 K/V pack its pages), not the indexer's.
         indexer_cache_name = f"{prefix}{SDSA_INDEXER_CACHE_SUFFIX}"
-        self.core = Attention(
+        hisparse = vllm_config.attention_config.hisparse_config is not None
+        index_group = None
+        if hisparse:
+            # Every layer selects its own keys, so each leads an index group of
+            # its own. Its cache handle holds the layer's resident and hot caches.
+            from vllm.v1.attention.backends.mla.index_group import (
+                SparseMLAIndexGroupBuilder,
+                get_sparse_mla_index_group_max_rows,
+            )
+
+            index_group, _ = SparseMLAIndexGroupBuilder(
+                buffers.topk_indices, get_sparse_mla_index_group_max_rows(vllm_config)
+            ).register_layer(
+                True,
+                vllm_config,
+                # An NVFP4 token is one 288-byte row (nvfp4_rows.py); FP8 and
+                # BF16 rows are [K | V] elements.
+                row_width=(
+                    nvfp4_row_layout(SDSA_CORE_HEAD_SIZE).row_bytes
+                    if cache_config.cache_dtype == "nvfp4"
+                    else 2 * SDSA_CORE_HEAD_SIZE
+                ),
+                kv_cache_dtype=cache_config.cache_dtype,
+            )
+        self.core = SdsaCoreAttention(
             num_heads,
             SDSA_CORE_HEAD_SIZE,
             scale if scale is not None else SDSA_CORE_HEAD_SIZE**-0.5,
@@ -356,12 +411,20 @@ class SdsaAttention(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}{SDSA_CORE_SUFFIX}",
-            attn_backend=SdsaAttentionBackend,
+            attn_backend=(
+                SdsaHiSparseAttentionBackend if hisparse else SdsaAttentionBackend
+            ),
             topk_indices_buffer=self.topk_indices,
             valid_counts_buffer=self.valid_counts,
             indexer_name=indexer_cache_name,
             sdsa_config=sdsa_config,
+            index_group=index_group,
         )
+        self.index_group = index_group
+        self.core.hisparse_cache = (
+            index_group.cache(0) if index_group is not None else None
+        )
+        self.core.hisparse_top_k = top_k
         # Calibrated KV cache scales keep FP32 precision; the model's default
         # dtype would round them as they load.
         for name in ("q_scale", "k_scale", "v_scale", "prob_scale"):
@@ -632,11 +695,16 @@ class SdsaAttention(nn.Module):
                 valid_counts=self.valid_counts,
                 topk_workspace=topk_workspace,
                 core_table=core.block_table,
-                keep_positions=self.core.kv_cache_dtype == "nvfp4",
+                # An NVFP4 core converts by key position; HiSparse's rows by row id.
+                keep_positions=self.core.kv_cache_dtype == "nvfp4"
+                and self.core.hisparse_cache is None,
                 logical_topk=(
                     self.topk_indices[num_decode_rows:]
                     if prefill_topk is not None
                     else None
+                ),
+                core_block_table=self._hisparse_core_pages(
+                    attn_metadata, prefill.block_table.shape[1]
                 ),
             )
 
@@ -729,6 +797,47 @@ class SdsaAttention(nn.Module):
             ((rows, RADIX_BINS), torch.float16),
             ((rows, 2), torch.int32),
         )
+
+    def _hisparse_core_pages(
+        self, attn_metadata: dict, num_pages: int
+    ) -> torch.Tensor | None:
+        """Under HiSparse, the prefill requests' pages of PAGE rows of the core's
+        K/V, in the resident cache's rows (None without HiSparse). Only a step
+        whose context is all resident reads the resident cache for prefill."""
+        cache = self.core.hisparse_cache
+        if cache is None:
+            return None
+        metadata = attn_metadata[self.core.layer_name]
+        if not cache.all_context_pages_on_device:
+            return self._stage_core_pages(metadata, num_pages, cache.block_table.device)
+        view, state_rows = cache.view, cache.runtime.request_state_indices
+        assert view is not None and state_rows is not None
+        assert view.block_size % PAGE == 0 and view.attention_block_stride % PAGE == 0
+        pages_per_block = view.block_size // PAGE
+        rows_per_block = view.attention_block_stride
+        # The residency table is by request state row and resident block.
+        resident = cache.block_table[
+            state_rows[metadata.num_decodes : metadata.num_reqs].clamp(min=0)
+        ]
+        page = torch.arange(num_pages, device=resident.device)
+        block = (page // pages_per_block).clamp(max=resident.shape[1] - 1)
+        return (
+            resident[:, block] * (rows_per_block // PAGE) + page % pages_per_block
+        ).to(torch.int32)
+
+    def _stage_core_pages(
+        self, metadata: Any, num_pages: int, device: torch.device
+    ) -> torch.Tensor:
+        """The prefill requests' PAGE-row pages in the cache the core stages from
+        the host source (SdsaAttentionImpl.forward), in that cache's rows."""
+        plan = metadata.prefill_staging
+        assert plan is not None and plan.block_size % PAGE == 0
+        pages_per_block = plan.block_size // PAGE
+        page = torch.arange(num_pages, device=device)
+        block = (page // pages_per_block).clamp(max=plan.block_table.shape[1] - 1)
+        return (
+            plan.block_table[:, block] * pages_per_block + page % pages_per_block
+        ).to(torch.int32)
 
     def _fused_decode(
         self,
