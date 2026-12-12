@@ -811,11 +811,14 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             if is_simple_hybrid:
                 break
 
-        # Truncate every full-attention group (target and draft) blocks
-        # to final hit_length.
+        # Bound shared checkpoints by every full-attention group's reusable
+        # prefix before truncating target and draft blocks to final hit_length.
         for group in self.attention_groups:
             if not issubclass(group.manager_cls, FullAttentionManager):
                 continue
+            longest_hit_length = min(
+                longest_hit_length, hit_length_by_group[group.group_ids[0]]
+            )
             manager = self.single_type_managers[group.group_ids[0]]
             if manager.retains_longer_hit:
                 continue
@@ -844,9 +847,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                         if cached and not block_pool.is_block_unmaterialized(cached[0]):
                             blks[-1] = cached[0]
 
-        # Uncached shared prefix detection: if any attn. group cached a longer
-        # prefix than the reconciled hit, it is an uncached common prefix across
-        # requests that a sparse-retention group hasn't cached yet.
+        # A shared prefix reachable by all full-attention groups may still
+        # need a checkpoint in a sparse-retention group.
         num_uncached_common_prefix_tokens = longest_hit_length - hit_length
         cache_hit_blocks = tuple(
             blocks if blocks is not None else [] for blocks in hit_blocks_by_group
