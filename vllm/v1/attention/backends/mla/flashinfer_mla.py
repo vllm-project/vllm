@@ -69,7 +69,7 @@ def _select_mla_decode_backend(num_heads: int) -> str | None:
     return None
 
 
-FLASHINFER_MLA_WORKSPACE_BUFFER_SIZE = 128 * 1024 * 1024
+FLASHINFER_MLA_WORKSPACE_BUFFER_SIZE = 256 * 1024 * 1024
 FLASHINFER_MLA_LSE_WORKSPACE_BUFFER_SIZE = 256 * 1024 * 1024
 
 _fi_workspace: torch.Tensor | None = None
