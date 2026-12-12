@@ -12,6 +12,7 @@ import vllm.envs as envs
 from vllm import PoolingParams, SamplingParams
 from vllm.config.diffusion import DiffusionConfig
 from vllm.exceptions import VLLMValidationError
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -419,7 +420,12 @@ def test_in_process_engine_params_are_not_serialized():
 
 
 @pytest.mark.parametrize("engine_cls", [LLMEngine, AsyncLLM])
-def test_prebuilt_request_params_are_checked(engine_cls):
+@pytest.mark.parametrize(
+    ("pooling_params", "match"),
+    [(None, "Expected `int"), (PoolingParams(), "both")],
+    ids=["wire_params", "both_params"],
+)
+def test_prebuilt_request_params_are_checked(engine_cls, pooling_params, match):
     """A prebuilt EngineCoreRequest skips process_inputs() but its params are
     decoded by the engine all the same."""
     engine = object.__new__(engine_cls)
@@ -432,17 +438,26 @@ def test_prebuilt_request_params_are_checked(engine_cls):
     request = EngineCoreRequest(
         request_id="req",
         prompt_token_ids=[1, 2, 3],
-        mm_features=None,
+        mm_features=[
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
+                identifier="img",
+                mm_position=PlaceholderRange(offset=0, length=1),
+            )
+        ],
         sampling_params=SamplingParams(max_tokens=2.5),
-        pooling_params=None,
+        pooling_params=pooling_params,
         arrival_time=0.0,
         lora_request=None,
         cache_salt=None,
         data_parallel_rank=None,
     )
 
-    with pytest.raises(VLLMValidationError, match="Expected `int"):
+    with pytest.raises(VLLMValidationError, match=match):
         result = engine.add_request("req", request, request.params)
         if asyncio.iscoroutine(result):
             asyncio.run(result)
     engine.output_processor.add_request.assert_not_called()
+    queue = engine.input_processor.renderer.queue_mm_cache_invalidations
+    queue.assert_called_once_with(["img"])

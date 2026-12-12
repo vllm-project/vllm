@@ -273,7 +273,7 @@ class InputProcessor:
 
         return watermarking
 
-    def validate_wire_params(self, params: SamplingParams | PoolingParams) -> None:
+    def _validate_wire_params(self, params: SamplingParams | PoolingParams) -> None:
         """Reject request-local params that EngineCore cannot decode.
 
         EngineCore decodes them with msgspec outside its request error
@@ -289,6 +289,22 @@ class InputProcessor:
             MsgpackDecoder(wire_type).decode(encoded)
         except msgspec.ValidationError as e:
             raise VLLMValidationError(f"Invalid {wire_type.__name__}: {e}") from e
+
+    def validate_prebuilt_request(self, request: EngineCoreRequest) -> None:
+        """Run the wire check for a request that skipped `process_inputs`."""
+        try:
+            if None not in (request.sampling_params, request.pooling_params):
+                raise VLLMValidationError(
+                    "EngineCoreRequest cannot set both sampling_params and "
+                    "pooling_params"
+                )
+            self._validate_wire_params(request.params)
+        except VLLMValidationError:
+            if request.mm_features:
+                self.renderer.queue_mm_cache_invalidations(
+                    [f.mm_hash or f.identifier for f in request.mm_features]
+                )
+            raise
 
     def _normalize_trace_replay_params(
         self, sampling_params: SamplingParams, prompt_len: int
@@ -550,10 +566,10 @@ class InputProcessor:
                     sampling_params.update_from_tokenizer(self.tokenizer)
                 if sampling_params.trace_decode_token_ids:
                     self._normalize_trace_replay_params(sampling_params, prompt_len)
-                self.validate_wire_params(sampling_params)
+                self._validate_wire_params(sampling_params)
             else:
                 pooling_params = params.clone()
-                self.validate_wire_params(pooling_params)
+                self._validate_wire_params(pooling_params)
         except Exception:
             # Rendering recorded the multimodal items as sent to the engine,
             # which a rejected request never does: resend them next time.
