@@ -467,6 +467,7 @@ class MistralTokenizer(TokenizerLike):
         to_decode_special_tokens = {
             SpecialTokens.tool_calls,
             SpecialTokens.args,
+            SpecialTokens.call_id,
             SpecialTokens.begin_think,
             SpecialTokens.end_think,
         }
@@ -526,6 +527,13 @@ class MistralTokenizer(TokenizerLike):
             if self.tokenizer.is_special(SpecialTokens.args):
                 non_skip_special_tokens_ids.add(
                     self.tokenizer.get_special_token(SpecialTokens.args)
+                )
+            # v11 tool calls may carry a call ID: `name[CALL_ID]id[ARGS]{...}`.
+            # Keep the marker so the tool parser can drop the ID instead of
+            # gluing it onto the function name.
+            if self.tokenizer.is_special(SpecialTokens.call_id):
+                non_skip_special_tokens_ids.add(
+                    self.tokenizer.get_special_token(SpecialTokens.call_id)
                 )
             # [THINK]/[/THINK] only exist in v13+ reasoning tokenizers; use the
             # same is_special gate as [ARGS] above so newer versions are covered

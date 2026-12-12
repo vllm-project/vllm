@@ -2271,6 +2271,37 @@ def test_convert_ids_to_tokens_pre_args_tekken():
     assert len(tokens) > 0
 
 
+def test_convert_ids_to_tokens_keeps_v11_call_id():
+    """The v11 [CALL_ID] marker must survive detokenization.
+
+    v11 tool calls can be written as `name[CALL_ID]id[ARGS]{...}`. If the
+    marker were skipped like other control tokens, the call ID would be glued
+    onto the function name before the tool parser sees it.
+    """
+    tokenizer = MistralTokenizer.from_pretrained(
+        "mistralai/Mistral-Small-3.2-24B-Instruct-2506"
+    )
+    assert tokenizer.tokenizer.is_special(SpecialTokens.call_id)
+    vocab = tokenizer.get_vocab()
+
+    ids = [
+        vocab["[TOOL_CALLS]"],
+        *tokenizer.encode("get_weather", add_special_tokens=False),
+        vocab["[CALL_ID]"],
+        *tokenizer.encode("abc123XYZ", add_special_tokens=False),
+        vocab["[ARGS]"],
+        *tokenizer.encode('{"city": "Paris"}', add_special_tokens=False),
+    ]
+    for skip_special_tokens in (True, False):
+        tokens = tokenizer.convert_ids_to_tokens(
+            ids, skip_special_tokens=skip_special_tokens
+        )
+        assert "[CALL_ID]" in tokens
+        assert tokenizer.convert_tokens_to_string(tokens) == (
+            '[TOOL_CALLS]get_weather[CALL_ID]abc123XYZ[ARGS]{"city": "Paris"}'
+        )
+
+
 # ---------------------------------------------------------------------------
 # validate_request_params – reasoning_effort validation (no tokenizer needed)
 # ---------------------------------------------------------------------------
