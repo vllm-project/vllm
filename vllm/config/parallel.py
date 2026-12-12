@@ -287,6 +287,8 @@ class ParallelConfig:
     `__post_init__` further bounds this by `data_parallel_size`."""
     data_parallel_rank_local: int | None = None
     """Local rank of the data parallel group, set only in SPMD mode."""
+    data_parallel_is_spmd: bool | None = None
+    """Whether this configuration was initialized in offline SPMD mode."""
     data_parallel_master_ip: str = "127.0.0.1"
     """IP of the data parallel master."""
     data_parallel_rpc_port: int = Field(default=29550, ge=1, le=65535)
@@ -1222,6 +1224,7 @@ class ParallelConfig:
             # Derived/runtime topology, networking, or launch details
             "data_parallel_rank",
             "data_parallel_rank_local",
+            "data_parallel_is_spmd",
             "data_parallel_size_local",
             "data_parallel_index",
             "data_parallel_backend",
@@ -1341,6 +1344,13 @@ class ParallelConfig:
                     "Offline data parallel mode is not supported/useful"
                     " for dense models."
                 )
+
+        if self.data_parallel_is_spmd is None:
+            # Workers also set local ranks; preserve launch mode across config copies.
+            self.data_parallel_is_spmd = (
+                self.data_parallel_size > 1
+                and self.data_parallel_rank_local is not None
+            )
 
         max_dp_size = self.elastic_ep_max_dp_size
         self.elastic_ep_max_dp_size = (

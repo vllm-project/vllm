@@ -575,6 +575,26 @@ If an adapter contains weights for an embedding module excluded by default, vLLM
 
 Enabling `lm_head` LoRA through either option disables prompt scoring for the deployment. Requests using `prompt_logprobs` (including `0`) or `prompt_logprob_token_ids` receive a validation error. This restriction also applies to base-model requests because they can be batched with LoRA requests. Input embedding LoRA supports prompt scoring when `lm_head` LoRA is disabled.
 
+### Data Parallel Compatibility
+
+MoE LoRA with data parallel size greater than one requires internal load balancing,
+`VLLM_ALLOW_RUNTIME_LORA_UPDATING=0`, and `--max-cpu-loras` equal to `--max-loras`.
+External/hybrid load balancing and offline SPMD are not supported.
+
+In this static MoE DP mode, HTTP startup adapters (`--lora-modules`, including
+merged `default_mm_loras`) receive zero-based physical GPU slots in list order
+and must fit in `--max-loras`.
+Python callers supply `LoRARequest(..., lora_slot_index=0)`, with
+`0 <= lora_slot_index < max_loras`. The first request automatically loads the
+adapter on every DP rank before inference; callers do not need to call `add_lora`.
+Concurrent first requests share a load, and subsequent requests reuse it.
+Logical adapter IDs remain independent of slots. Occupied slots
+cannot be reassigned, and runtime replacement and unloading are unsupported.
+If a load fails or is cancelled after it starts, restart the engine before
+loading any more adapters. Previously confirmed adapters remain usable.
+Single-DP-rank and dense-model callers can omit `lora_slot_index` and keep the
+existing per-rank loading and LRU behavior.
+
 ### EPLB Compatibility
 
 LoRA is not supported with EPLB because LoRA adapter weights are not migrated with the experts.

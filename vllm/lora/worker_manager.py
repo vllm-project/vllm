@@ -8,8 +8,9 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.lora import LoRAConfig
-from vllm.exceptions import LoRAAdapterNotFoundError
+from vllm.exceptions import LoRAAdapterNotFoundError, VLLMValidationError
 from vllm.logger import init_logger
+from vllm.lora.dp_manager import resolve_dp_lora_mode, validate_dp_lora_request
 from vllm.lora.lora_model import LoRAModel
 from vllm.lora.model_manager import (
     LoRAModelManager,
@@ -103,6 +104,11 @@ class WorkerLoRAManager:
         self._adapter_manager = lora_manager
         return lora_manager.model
 
+    def _validate_lora_request(self, lora_request: LoRARequest) -> None:
+        self._adapter_manager.validate_lora_slot_index(
+            lora_request.lora_int_id, lora_request.lora_slot_index
+        )
+
     def _load_adapter(self, lora_request: LoRARequest) -> LoRAModel:
         try:
             supported_lora_modules = self._adapter_manager.supported_lora_modules
@@ -185,6 +191,7 @@ class WorkerLoRAManager:
             # adapter manager can route 3D-format checkpoints through the
             # 3D->2D conversion when running under the universal 2D wrapper.
             lora.is_3d_lora_weight = lora_request.is_3d_lora_weight
+            lora.lora_slot_index = lora_request.lora_slot_index
             self._adapter_manager._validate_moe_lora_format(lora)
 
             # Validate classification-head weights.
@@ -208,6 +215,10 @@ class WorkerLoRAManager:
     def add_dummy_lora(self, lora_request: LoRARequest, rank: int) -> bool:
         if lora_request.lora_int_id in self.list_adapters():
             return False
+        dummy_lora = self._create_dummy_lora(lora_request, rank)
+        return self._adapter_manager.add_adapter(dummy_lora)
+
+    def _create_dummy_lora(self, lora_request: LoRARequest, rank: int) -> LoRAModel:
         if isinstance(self._cached_dummy_lora, LoRAModel):
             dummy_lora = self._cached_dummy_lora.clone(lora_request.lora_int_id)
         else:
@@ -216,7 +227,7 @@ class WorkerLoRAManager:
             )
             if self._cached_dummy_lora is None:
                 self._cached_dummy_lora = dummy_lora
-        return self._adapter_manager.add_adapter(dummy_lora)
+        return dummy_lora
 
     def get_dummy_lora_warmup_rank(self, default_rank: int) -> int:
         return self._adapter_manager.get_dummy_lora_warmup_rank(default_rank)
@@ -255,6 +266,7 @@ class WorkerLoRAManager:
             self.add_adapter(models_map[adapter_id])
 
     def add_adapter(self, adapter_request: Any) -> bool:
+        self._validate_lora_request(adapter_request)
         if adapter_request.adapter_id in self.list_adapters():
             return False
         # One-time per adapter
@@ -315,6 +327,9 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                 "than the number of GPU LoRA slots "
                 f"({self._adapter_manager.lora_slots})."
             )
+        self._activate_adapters(loras_map)
+
+    def _activate_adapters(self, loras_map: dict[int, LoRARequest]) -> None:
         for lora in loras_map.values():
             self.add_adapter(lora)
 
@@ -324,6 +339,7 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
         # This is ok because it's currently only called from
         # the single-threaded core engine loop.
 
+        self._validate_lora_request(lora_request)
         with gpu_sync_allowed():
             if (
                 lora_request.lora_int_id not in self.list_adapters()
@@ -355,3 +371,38 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                 )
             self._adapter_manager.activate_adapter(lora_request.lora_int_id)
         return loaded
+
+
+class StaticDPLoRAWorkerManager(LRUCacheWorkerLoRAManager):
+    def _validate_lora_request(self, lora_request: LoRARequest) -> None:
+        validate_dp_lora_request(lora_request)
+        super()._validate_lora_request(lora_request)
+
+    def _create_dummy_lora(self, lora_request: LoRARequest, rank: int) -> LoRAModel:
+        dummy_lora = super()._create_dummy_lora(lora_request, rank)
+        dummy_lora.lora_slot_index = lora_request.lora_int_id - 1
+        return dummy_lora
+
+    def remove_adapter(self, adapter_id: int) -> bool:
+        raise VLLMValidationError("Data-parallel LoRA adapters cannot be unloaded.")
+
+    def _activate_adapters(self, loras_map: dict[int, LoRARequest]) -> None:
+        if not loras_map.keys() <= self.list_adapters():
+            raise VLLMValidationError("Call add_lora() before DP inference.")
+        with gpu_sync_allowed():
+            for lora_id in loras_map:
+                self._adapter_manager.activate_adapter(lora_id)
+
+
+def create_worker_lora_manager(
+    vllm_config: VllmConfig,
+    device: torch.device,
+    embedding_modules: dict[str, str],
+) -> LRUCacheWorkerLoRAManager:
+    manager_cls = (
+        StaticDPLoRAWorkerManager
+        if resolve_dp_lora_mode(vllm_config.lora_config, vllm_config.parallel_config)
+        == "static"
+        else LRUCacheWorkerLoRAManager
+    )
+    return manager_cls(vllm_config, device, embedding_modules)

@@ -10,6 +10,7 @@ from torch import nn
 
 from vllm.config import VllmConfig
 from vllm.config.lora import LoRAConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.lora.layers import (
     BaseClassificationHeadWithLoRA,
@@ -352,6 +353,23 @@ class LoRAModelManager:
     def adapter_slots(self) -> int:
         return self.lora_slots
 
+    def validate_lora_slot_index(
+        self, lora_id: int, lora_slot_index: int | None
+    ) -> None:
+        if lora_slot_index is None:
+            return
+        if not 0 <= lora_slot_index < self.lora_slots:
+            raise VLLMValidationError(
+                f"lora_slot_index must be in [0, {self.lora_slots})."
+            )
+        owner = self.lora_index_to_id[lora_slot_index]
+        if owner is not None and owner != lora_id:
+            raise VLLMValidationError(
+                f"LoRA slot {lora_slot_index} is occupied by {owner}."
+            )
+        if lora_id in self._active_adapters and owner != lora_id:
+            raise VLLMValidationError(f"LoRA {lora_id} is active in another slot.")
+
     def activate_adapter(
         self,
         lora_id: int,
@@ -359,18 +377,20 @@ class LoRAModelManager:
         """Move LoRA into a GPU buffer to be used in the forward pass."""
         if lora_id in self._active_adapters:
             return False
-        first_free_slot = next(
-            (
-                (i, lora_id)
-                for i, lora_id in enumerate(self.lora_index_to_id)
-                if lora_id is None
-            ),
-            None,
-        )
-        if first_free_slot is None:
-            raise ValueError("No free lora slots")
-        index, _ = first_free_slot
         lora_model = self._registered_adapters[lora_id]
+        index = lora_model.lora_slot_index
+        self.validate_lora_slot_index(lora_id, index)
+        if index is None:
+            index = next(
+                (
+                    i
+                    for i, adapter in enumerate(self.lora_index_to_id)
+                    if adapter is None
+                ),
+                None,
+            )
+        if index is None:
+            raise ValueError("No free lora slots")
         logger.debug(
             "Activating LoRA. int id: %d, slot index: %d", lora_model.id, index
         )
@@ -419,6 +439,7 @@ class LoRAModelManager:
             pass
 
     def _add_adapter(self, lora: LoRAModel):
+        self.validate_lora_slot_index(lora.id, lora.lora_slot_index)
         self._validate_moe_lora_format(lora)
         self._create_merged_loras_inplace(lora)
         self._registered_adapters[lora.id] = lora
@@ -1526,7 +1547,8 @@ class LRUCacheLoRAModelManager(LoRAModelManager):
         lora_id: int,
     ) -> bool:
         if (
-            lora_id not in self._active_adapters
+            self._registered_adapters[lora_id].lora_slot_index is None
+            and lora_id not in self._active_adapters
             and len(self._active_adapters) >= self.lora_slots
         ):
             self._active_adapters.remove_oldest()

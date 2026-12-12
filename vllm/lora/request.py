@@ -35,6 +35,8 @@ class LoRARequest(
     tensors per expert). Only consulted when the engine is started with
     `enable_mixed_moe_lora_format=True`; otherwise it is ignored and the
     on-disk format is inferred from the base model."""
+    lora_slot_index: int | None = None
+    """Zero-based physical GPU slot index. Required for static MoE DP LoRA."""
 
     def __post_init__(self):
         if self.lora_int_id < 1:

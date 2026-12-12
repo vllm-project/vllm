@@ -9,6 +9,10 @@ steps:
   timeout_in_minutes: 40
   source_file_dependencies:
   - vllm/lora
+  - vllm/config/lora.py
+  - vllm/config/parallel.py
+  - vllm/entrypoints/openai/models/serving.py
+  - vllm/v1/engine/async_llm.py
   - tests/lora
   working_dir: "/vllm-workspace/"
   commands:
@@ -36,6 +40,10 @@ steps:
       timeout_in_minutes: 85
       source_file_dependencies:
       - vllm/lora
+      - vllm/config/lora.py
+      - vllm/config/parallel.py
+      - vllm/entrypoints/openai/models/serving.py
+      - vllm/v1/engine/async_llm.py
       - tests/lora
       - vllm/platforms/rocm.py
       depends_on:
@@ -52,6 +60,10 @@ steps:
   num_devices: 4
   source_file_dependencies:
   - vllm/lora
+  - vllm/config/lora.py
+  - vllm/config/parallel.py
+  - vllm/entrypoints/openai/models/serving.py
+  - vllm/v1/engine/async_llm.py
   - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/models/transformers/moe.py
   - tests/lora
@@ -86,6 +98,10 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/lora
+      - vllm/config/lora.py
+      - vllm/config/parallel.py
+      - vllm/entrypoints/openai/models/serving.py
+      - vllm/v1/engine/async_llm.py
       - vllm/model_executor/layers/fused_moe/
       - vllm/model_executor/models/transformers/moe.py
       - vllm/platforms/rocm.py

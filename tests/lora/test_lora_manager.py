@@ -11,6 +11,7 @@ from torch import nn
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.lora import LoRAConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.lora.layers import (
     BaseLayerWithLoRA,
     ColumnParallelLinearWithLoRA,
@@ -30,7 +31,7 @@ from vllm.lora.model_manager import (
 )
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
-from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager, WorkerLoRAManager
+from vllm.lora.worker_manager import WorkerLoRAManager, create_worker_lora_manager
 from vllm.model_executor.layers.fused_moe import GateLinear
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.platforms import current_platform
@@ -638,6 +639,34 @@ def test_dummy_3d_moe_lora_is_sized_by_global_experts(ep_size):
     assert dummy.loras["experts.base_layer"].lora_a.shape[0] == rank * global_experts
 
 
+def test_lora_physical_slots(default_vllm_config, dist_init, dummy_model):
+    """Explicit slots must not depend on adapter IDs or arrival order."""
+    manager = LRUCacheLoRAModelManager(
+        dummy_model,
+        2,
+        2,
+        2,
+        LoRAConfig(max_loras=2, max_lora_rank=8, lora_dtype=DEFAULT_DTYPE),
+        device=DEVICE_TYPE,
+        vllm_config=default_vllm_config,
+    )
+    for adapter_id in (101, 202):
+        adapter = create_lora(
+            adapter_id, dummy_model, ["dense1", "dense2"], device=DEVICE_TYPE
+        )
+        adapter.lora_slot_index = int(adapter_id == 101)
+        manager.add_adapter(adapter)
+        manager.activate_adapter(adapter_id)
+    assert manager.lora_index_to_id == [202, 101]
+    adapter = create_lora(303, dummy_model, ["dense1", "dense2"], device=DEVICE_TYPE)
+    for slot in (0, -1, 2):
+        adapter.lora_slot_index = slot
+        with pytest.raises(VLLMValidationError, match="slot"):
+            manager.add_adapter(adapter)
+        assert manager.lora_index_to_id == [202, 101]
+        assert set(manager.list_adapters()) == {101, 202}
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_lora_model_manager(default_vllm_config, dist_init, dummy_model, device):
     model = dummy_model
@@ -1043,7 +1072,7 @@ def test_lru_cache_worker_adapter_manager(dist_init, dummy_model, device, tmp_pa
 
     vllm_config.scheduler_config.max_num_seqs = 4
     vllm_config.scheduler_config.max_num_batched_tokens = 2
-    worker_adapter_manager = LRUCacheWorkerLoRAManager(
+    worker_adapter_manager = create_worker_lora_manager(
         vllm_config, device, EMBEDDING_MODULES
     )
 
