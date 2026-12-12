@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
 import json
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
 
 from tests.utils import create_new_process_for_each_test
+from vllm import LLM
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.worker import gpu_worker, startup_plan
@@ -44,7 +47,7 @@ def test_disabling_extensible_cache_keeps_fallback_budget(
 ):
     """Re-sizing after a disk fallback must not re-charge the daemon's weights."""
     from vllm.config import VllmConfig
-    from vllm.model_executor.model_loader.weight_cache.utils import (
+    from vllm.preload.utils import (
         record_external_weight_charge,
         record_external_weight_fallback,
     )
@@ -58,9 +61,9 @@ def test_disabling_extensible_cache_keeps_fallback_budget(
         total_memory=100, free_memory=free_memory, device="cpu", auto_measure=False
     )
     with worker._external_weight_charges.track():
-        record_external_weight_charge("weights.sock", False, 20)
+        record_external_weight_charge("weights.sock", 20)
         if fallback:
-            record_external_weight_fallback("weights.sock", False)
+            record_external_weight_fallback("weights.sock")
     worker.disable_extensible_kv_cache()
     assert worker.requested_memory == requested
 
@@ -102,30 +105,65 @@ def test_sleep_preservation_allows_empty_draft_but_rejects_target_typo(
         worker._discardable_parameters(target)
 
 
-def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
-    """Profiling must use serving's thread count to keep Dynamo guards valid."""
-    from torch._dynamo.testing import CompileCounter
-
-    from vllm.model_executor.model_loader.weight_cache.utils import (
-        ExternalWeightCharges,
+def test_checkpoint_restore_sets_kv_engine_id_before_the_connector(monkeypatch):
+    """The KV connector restores under the engine id the engine sent."""
+    worker = object.__new__(gpu_worker.Worker)
+    kv_transfer_config = SimpleNamespace(engine_id="source")
+    worker.vllm_config = SimpleNamespace(kv_transfer_config=kv_transfer_config)
+    seen = []
+    connector = MagicMock()
+    connector.checkpoint_restore.side_effect = lambda: seen.append(
+        kv_transfer_config.engine_id
     )
+    monkeypatch.setattr(
+        gpu_worker, "checkpoint_restore_distributed_state", lambda: None
+    )
+    monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(gpu_worker, "get_kv_transfer_group", lambda: connector)
 
-    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
-    # No PP group here; "auto" would set up a PP transport.
-    monkeypatch.setenv("VLLM_PP_TRANSPORT", "nccl")
+    worker.checkpoint_restore("restored")
+
+    assert seen == ["restored"]
+
+
+def _loading_worker(monkeypatch, load_model, release_weight_page_cache=False):
+    """A namespace that `Worker.load_model` can run on without a device."""
+    from vllm.preload.utils import ExternalWeightCharges
+
+    # No PP group here to set up a PP transport over.
+    monkeypatch.setattr(
+        "vllm.distributed.pp_transport.create_pp_transport", lambda *args: None
+    )
     monkeypatch.setattr(gpu_worker, "has_ec_transfer", lambda: False)
     monkeypatch.setattr(
         gpu_worker, "set_current_vllm_config", lambda config: nullcontext()
     )
-    loading_threads = []
-    worker = SimpleNamespace(
-        vllm_config=SimpleNamespace(weight_transfer_config=None),
+    return SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            load_config=SimpleNamespace(
+                release_weight_page_cache=release_weight_page_cache
+            ),
+            weight_transfer_config=None,
+        ),
         model_runner=SimpleNamespace(
-            load_model=lambda **kwargs: loading_threads.append(torch.get_num_threads())
+            load_model=load_model, intermediate_tensors=None, pp_handler=None
         ),
         _maybe_get_memory_pool_context=lambda **kwargs: nullcontext(),
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
         _external_weight_charges=ExternalWeightCharges(),
+        _pp_transport=None,
+    )
+
+
+def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
+    """Profiling must use serving's thread count to keep Dynamo guards valid."""
+    from torch._dynamo.testing import CompileCounter
+
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    loading_threads = []
+    worker = _loading_worker(
+        monkeypatch,
+        load_model=lambda **kwargs: loading_threads.append(torch.get_num_threads()),
     )
     original_threads = torch.get_num_threads()
     try:
@@ -142,6 +180,53 @@ def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
         assert counter.frame_count == 1
     finally:
         torch.set_num_threads(original_threads)
+
+
+@pytest.mark.parametrize(
+    ("load_dummy_weights", "expected"),
+    [(False, ["load", "barrier", "release"]), (True, ["load"])],
+)
+def test_page_cache_release_waits_for_every_rank(
+    monkeypatch, load_dummy_weights, expected
+):
+    """A rank drops the checkpoint pages only after every rank has loaded, so a
+    slower rank keeps the pages it prefetched; dummy weights read no checkpoint
+    and skip the barrier."""
+    log: list[str] = []
+    monkeypatch.setattr(
+        gpu_worker,
+        "get_world_group",
+        lambda: SimpleNamespace(barrier=lambda: log.append("barrier")),
+    )
+    monkeypatch.setattr(
+        gpu_worker, "release_checkpoint_page_cache", lambda: log.append("release")
+    )
+    worker = _loading_worker(
+        monkeypatch,
+        load_model=lambda **kwargs: log.append("load"),
+        release_weight_page_cache=True,
+    )
+    gpu_worker.Worker.load_model(worker, load_dummy_weights=load_dummy_weights)
+    assert log == expected
+
+
+def test_weight_reload_releases_the_checkpoint_page_cache(monkeypatch):
+    """A reload from disk records the files it reads; they are released after
+    the reload instead of staying cached for the life of the process."""
+    log: list[str] = []
+    monkeypatch.setattr(
+        gpu_worker, "release_checkpoint_page_cache", lambda: log.append("release")
+    )
+    worker = object.__new__(gpu_worker.Worker)
+    worker.vllm_config = SimpleNamespace(
+        load_config=SimpleNamespace(release_weight_page_cache=True)
+    )
+    worker.model_runner = SimpleNamespace(
+        reload_weights=lambda *args: log.append("reload")
+    )
+    with patch.object(gpu_worker, "set_current_vllm_config", nullcontext):
+        worker.reload_weights(is_checkpoint_format=False)
+    assert log == ["reload", "release"]
 
 
 @pytest.mark.skipif(
@@ -179,6 +264,31 @@ def test_scoped_max_split_keeps_freed_large_blocks_releasable():
         SimpleNamespace(), max_split_size_mb=20
     )
     assert reserved_while_small_is_live(scoped) - baseline < large
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike()
+    or not torch.accelerator.is_available()
+    or torch.cuda.memory.get_allocator_backend() != "native",
+    reason="needs the native CUDA or ROCm allocator",
+)
+@create_new_process_for_each_test("spawn")
+def test_scoped_max_split_reuses_freed_small_tensor_segments():
+    """Freed 1-10 MiB tensors (20 MiB segments) must be reused under load_model's
+    limit, not stranded: a loader that yields many of them filled the device."""
+    torch.accelerator.empty_cache()
+    with gpu_worker.Worker._scoped_allocator_max_split(
+        SimpleNamespace(), gpu_worker._MAX_SPLIT_SIZE_MB
+    ):
+        before = torch.accelerator.memory_reserved()
+        for i in range(100):
+            tensor = torch.empty(
+                (1 + i % 9) * 1024 * 1024 + 4096, dtype=torch.uint8, device="cuda"
+            )
+            del tensor
+        grown = torch.accelerator.memory_reserved() - before
+    # One segment is enough; at max_split_size_mb:20 this grows by 2000 MiB.
+    assert grown <= 20 * 1024 * 1024
 
 
 @pytest.mark.skipif(
@@ -283,26 +393,32 @@ def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_b
 
 
 @pytest.mark.parametrize(
-    "extensible,cudagraphs,estimate_enabled,estimate,warns",
+    "extensible,cudagraphs,estimate_enabled,estimate,warns,floor",
     [
         # With the extensible cache: the estimate is 0 by design, and neither
         # flag value warns about unaccounted graph memory.
-        (True, True, True, 0, False),
-        (True, True, False, 0, False),
+        (True, True, True, 0, False, 0),
+        (True, True, False, 0, False, 0),
         # Fallback (extensible cache off).
-        (False, True, True, 3, False),
-        (False, True, False, 3, True),
+        (False, True, True, 3, False, 0),
+        (False, True, False, 3, True, 0),
         # No graphs to capture and the flag at 1.
-        (False, False, True, 0, False),
+        (False, False, True, 0, False, 0),
+        # The platform's transient floor applies only without the extensible
+        # cache, and to the peak activation as well (the suggested
+        # --kv-cache-memory).
+        (True, True, True, 0, False, 5),
+        (False, True, True, 3, False, 5),
     ],
 )
 def test_cudagraph_memory_profile_runs_only_when_applied(
-    monkeypatch, extensible, cudagraphs, estimate_enabled, estimate, warns
+    monkeypatch, extensible, cudagraphs, estimate_enabled, estimate, warns, floor
 ):
     """The graph memory estimate is a throwaway capture pass; with the
     estimate disabled it is neither run nor subtracted from the KV cache
     budget, and the disabled-estimate warning only fires when graph memory
-    goes unaccounted for."""
+    goes unaccounted for. The platform's transient floor raises the profiled
+    peak when the extensible cache is off."""
     from vllm.config import CUDAGraphMode
 
     estimate *= GiB_bytes
@@ -310,7 +426,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
     warnings = []
 
     def profile_cudagraph_memory():
-        calls.append(1)
+        calls.append("profile_cudagraph_memory")
         return estimate
 
     worker = SimpleNamespace(
@@ -329,7 +445,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
         model_runner=SimpleNamespace(
-            profile_run=lambda **kwargs: None,
+            profile_run=lambda **kwargs: calls.append("profile_run"),
             model_memory_usage=0,
             profile_cudagraph_memory=profile_cudagraph_memory,
         ),
@@ -338,6 +454,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
         ),
         requested_memory=72 * GiB_bytes,
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
+        _reserve_dbo_workspaces=lambda: calls.append("reserve_dbo_workspaces"),
     )
     profile_result = SimpleNamespace(
         after_profile=SimpleNamespace(free_memory=60 * GiB_bytes),
@@ -353,6 +470,11 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
     )
     monkeypatch.setattr(gpu_worker.current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(
+        gpu_worker.current_platform,
+        "kv_cache_transient_reserve_bytes",
+        lambda _: floor * GiB_bytes,
+    )
+    monkeypatch.setattr(
         gpu_worker.logger, "warning", lambda msg, *args: warnings.append(msg)
     )
     monkeypatch.setenv(
@@ -361,9 +483,14 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
 
     available = gpu_worker.Worker.determine_available_memory(worker)
 
-    assert calls == ([1] if estimate_enabled else [])
-    expected = 52 * GiB_bytes - (estimate if estimate_enabled else 0)
-    assert available == expected
+    expected_calls = ["profile_run", "reserve_dbo_workspaces"]
+    if estimate_enabled:
+        expected_calls.append("profile_cudagraph_memory")
+    assert calls == expected_calls
+    estimate_applied = estimate if estimate_enabled else 0
+    floor_applied = 0 if extensible else floor * GiB_bytes
+    assert available == 52 * GiB_bytes - estimate_applied - floor_applied
+    assert worker.peak_activation_memory == floor_applied + estimate_applied
     disabled_warnings = [
         msg for msg in warnings if "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0" in msg
     ]
@@ -550,6 +677,8 @@ def test_execute_model_waits_previous_pp_send_before_forward(
     metadata handle is left to the GroupCoordinator's reaper."""
     import torch
 
+    from vllm.distributed import parallel_state
+    from vllm.distributed.pp_transport import IntermediateTensorSpec, NcclTransport
     from vllm.sequence import IntermediateTensors
 
     log: list[str] = []
@@ -567,7 +696,13 @@ def test_execute_model_waits_previous_pp_send_before_forward(
         isend_tensor_dict=isend_tensor_dict,
     )
     monkeypatch.setattr(gpu_worker, "get_pp_group", lambda: pp_group)
-    monkeypatch.setattr(gpu_worker, "get_tp_group", lambda: SimpleNamespace())
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace())
+    transport = NcclTransport.__new__(NcclTransport)
+    transport.send_specs = {
+        "hidden_states": IntermediateTensorSpec(torch.float32, (), False)
+    }
+    transport.send_all_gather = {}
+    transport.send_work = [previous_tensor_send]
 
     def run_model(scheduler_output, intermediate_tensors):
         log.append("forward")
@@ -581,8 +716,8 @@ def test_execute_model_waits_previous_pp_send_before_forward(
         ),
         model_runner=SimpleNamespace(execute_model=run_model, is_pooling_model=False),
         annotate_profile=lambda scheduler_output: nullcontext(),
-        _pp_send_work=[previous_tensor_send],
-        _pp_transport=None,
+        iteration_timer=None,
+        _pp_transport=transport,
     )
     scheduler_output = SimpleNamespace(
         total_num_scheduled_tokens=4, num_scheduled_tokens={"r0": 4}
@@ -591,7 +726,7 @@ def test_execute_model_waits_previous_pp_send_before_forward(
     assert gpu_worker.Worker.execute_model(worker, scheduler_output) is None
 
     assert log == ["wait:prev-tensor", "forward", "isend"]
-    assert worker._pp_send_work == [tensor_handle]
+    assert transport.send_work == [tensor_handle]
 
 
 @pytest.mark.parametrize("is_last_rank", [False, True])
@@ -749,12 +884,15 @@ def test_ranks_agree_on_extensible_kv_cache(
         reduced.append((value, op))
         return int(any_rank_unsupported)
 
-    monkeypatch.setattr(gpu_worker, "vmm_unavailable_reason", lambda: local_reason)
+    monkeypatch.setattr(
+        gpu_worker, "vmm_unavailable_reason", lambda export_handle_types: local_reason
+    )
     monkeypatch.setattr(gpu_worker, "all_reduce_int", all_reduce_int)
     monkeypatch.setattr(
         gpu_worker, "get_world_group", lambda: SimpleNamespace(cpu_group=None)
     )
-    assert Worker.extensible_kv_cache_unsupported_reason(SimpleNamespace()) == expected
+    worker = SimpleNamespace(vllm_config=SimpleNamespace(kv_transfer_config=None))
+    assert Worker.extensible_kv_cache_unsupported_reason(worker) == expected
     assert reduced == [(int(local_reason is not None), dist.ReduceOp.MAX)]
 
 
@@ -823,6 +961,93 @@ def test_extensible_extend_asks_connector_for_its_memory_pool(
     assert kv_cache_config.num_blocks == 16
 
 
+def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The views rebuilt at the final extend omit host-resident layers (HiSparse),
+    whose storage does not move, so they are left as bound. A layer sharing one's
+    KV (a DSpark draft) stays bound to it, while one sharing a device layer's KV
+    follows the new view (#68561)."""
+    from vllm.v1.worker import extensible_kv_cache
+    from vllm.v1.worker.gpu import attn_utils
+
+    host, old_device, new_device = (torch.tensor([float(i)]) for i in range(3))
+    monkeypatch.setattr(
+        attn_utils,
+        "get_shared_kv_cache_layers",
+        lambda config: {"host_reader": "host", "device_reader": "device"},
+    )
+    monkeypatch.setattr(
+        extensible_kv_cache,
+        "ensure_kv_transfer_initialized",
+        lambda config, kv_cache_config: None,
+    )
+    monkeypatch.setattr(extensible_kv_cache, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(
+        extensible_kv_cache,
+        "get_kv_connector",
+        lambda config, kv_cache_config, kv_caches, output_copy_stream: None,
+    )
+    bound: dict[str, torch.Tensor] = {}
+
+    def layer(name):
+        return SimpleNamespace(
+            bind_kv_cache=lambda kv_cache: bound.__setitem__(name, kv_cache)
+        )
+
+    names = ("host", "host_reader", "device", "device_reader")
+    runner = SimpleNamespace(
+        extensible_kv_cache=SimpleNamespace(
+            committed_kv_cache_tensors=lambda config, layout, num_blocks: [],
+            num_committed_blocks=8,
+            physical_bytes=0,
+            commit=lambda num_blocks, defragment, shrink: None,
+            committed_views=lambda config, layout, sizes: {"device": new_device},
+        ),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4,
+            kv_cache_tensors=[
+                SimpleNamespace(host_resident=True, layers=["host"]),
+                SimpleNamespace(host_resident=False, layers=["device"]),
+            ],
+        ),
+        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: None),
+        vllm_config=SimpleNamespace(
+            kv_transfer_config=None,
+            attention_config=SimpleNamespace(hisparse_config=None),
+            cache_config=SimpleNamespace(use_replayssm=False),
+        ),
+        compilation_config=SimpleNamespace(
+            static_forward_context={name: layer(name) for name in names}
+        ),
+        kernel_block_sizes=None,
+        attn_groups=[],
+        speculator=None,
+        device=torch.device("cpu"),
+        output_copy_stream=None,
+        kv_caches_by_layer={
+            "host": host,
+            "host_reader": host,
+            "device": old_device,
+            "device_reader": old_device,
+        },
+    )
+
+    extensible_kv_cache.extend_kv_cache(
+        runner, SimpleNamespace(num_blocks=4, kv_cache_tensors=[]), 8
+    )
+
+    expected = {
+        "host": host,
+        "host_reader": host,
+        "device": new_device,
+        "device_reader": new_device,
+    }
+    # The host-resident layer itself is not rebound.
+    assert bound == {name: expected[name] for name in names if name != "host"}
+    assert runner.kv_caches_by_layer == expected
+
+
 GiB = GiB_bytes
 
 
@@ -874,7 +1099,9 @@ def _weight_update_worker(
         reload_weights=lambda *args: log.append("reload"),
     )
     worker = object.__new__(Worker)
-    worker.vllm_config = None
+    worker.vllm_config = SimpleNamespace(
+        load_config=SimpleNamespace(release_weight_page_cache=False)
+    )
     worker.model_runner = runner
     worker._kv_cache_reclaimable = reclaimable
     return worker
@@ -991,3 +1218,77 @@ def test_discarding_the_kv_cache_releases_an_extensible_one(
     assert log == ["release", "pool"]
     Worker.discard(worker, ("weights",))
     assert log == ["release", "pool", "pool"]
+
+
+def test_shutdown_frees_a_model_whose_loader_references_it():
+    """A loader such as ModelExpress keeps a reference to the model it loaded.
+    Shutdown must drop the model-to-loader binding, or that model and its
+    memory outlive an engine that ran in-process."""
+    import weakref
+
+    from torch import nn
+
+    from vllm.model_executor.model_loader.base_loader import bind_model_loader
+    from vllm.v1.worker.gpu_worker import Worker
+
+    model = nn.Module()
+    bind_model_loader(model, SimpleNamespace(model=model))
+    worker = object.__new__(Worker)
+    worker.profiler = None
+    worker.elastic_ep_executor = SimpleNamespace(shutdown=lambda: None)
+    worker.model_runner = SimpleNamespace(
+        model=model, eplb_state=None, shutdown=lambda: None
+    )
+
+    worker.shutdown()
+    model_ref = weakref.ref(model)
+    del model, worker
+    gc.collect()
+
+    assert model_ref() is None
+
+
+@create_new_process_for_each_test("spawn")
+def test_startup_heap_frozen_before_weight_loading(monkeypatch):
+    """Ensure objects alive before startup are frozen by the time weights
+    load, so the loader and memory-profiling gc.collect() calls skip them."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    frozen_before = gc.get_freeze_count()
+    frozen_at_load = 0
+    load_weights = DefaultModelLoader.load_weights
+
+    def spy_load_weights(self, model, model_config):
+        nonlocal frozen_at_load
+        frozen_at_load = gc.get_freeze_count()
+        return load_weights(self, model, model_config)
+
+    monkeypatch.setattr(DefaultModelLoader, "load_weights", spy_load_weights)
+    LLM("facebook/opt-125m", enforce_eager=True)
+    assert frozen_at_load > frozen_before
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["passes", "fails"])
+def test_probe_forward_leaves_serving_state(fails):
+    """The engine keeps serving after a probe, so the probe leaves the KV
+    connector enabled and the iteration records to the engine's own dummy
+    batches."""
+    connector = SimpleNamespace(disabled=False)
+    connector.set_disabled = lambda disabled: setattr(connector, "disabled", disabled)
+
+    def dummy_run(*args, **kwargs):
+        connector.set_disabled(True)
+        if fails:
+            raise RuntimeError("injected")
+        connector.set_disabled(False)
+
+    worker = object.__new__(gpu_worker.Worker)
+    worker.model_runner = SimpleNamespace(
+        decode_query_len=1, kv_connector=connector, _dummy_run=dummy_run
+    )
+    worker.iteration_timer = Mock()
+
+    error = worker.probe_forward()
+
+    assert (error is not None and "injected" in error) == fails
+    assert not connector.disabled
+    assert not worker.iteration_timer.method_calls

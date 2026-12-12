@@ -12,7 +12,7 @@ logger = init_logger(__name__)
 SPECIALIZED = "latency_specialized"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DecodeConfig:
     max_context: int
     dcp: int
@@ -181,6 +181,18 @@ def unsupported(vllm_config) -> str | None:
         (
             spec is not None and spec.method != "dspark",
             "speculative methods but DSpark",
+        ),
+        # DraftDcp compiles each exact (n, k) at the eager warmup before capture.
+        (
+            spec is not None
+            and spec.method == "dspark"
+            and parallel.decode_context_parallel_size > 1
+            and envs.VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME,
+            (
+                "DSpark with decode context parallelism without an eager warm-up "
+                "before every CUDA graph capture "
+                "(VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME unset)"
+            ),
         ),
         (
             spec is not None and spec.enable_adaptive_verification,

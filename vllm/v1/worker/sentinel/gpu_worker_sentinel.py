@@ -17,7 +17,6 @@ from vllm.distributed import (
     stateless_destroy_torch_distributed_process_group,
     stateless_init_torch_distributed_process_group,
 )
-from vllm.distributed.eplb.eplb_state import _commit_eplb_maps
 from vllm.distributed.utils import (
     allocate_group_ports,
     enter_steady_state,
@@ -46,7 +45,7 @@ logger = init_logger(__name__)
 
 # All2all backends that support fault-tolerant timeout + rank masking,
 # required for FT under DP+EP MoE deployments.
-FT_BACKEND_SET = frozenset({"deepep_low_latency", "nixl_ep"})
+FT_BACKEND_SET = frozenset({"deepep_low_latency", "nixl_ep", "mooncake_ep"})
 
 
 def _reinit_cpu_group(
@@ -122,7 +121,7 @@ class WorkerSentinel:
         groups = [get_dp_group(), get_tp_group(), get_pp_group()]
         if parallel_config.enable_expert_parallel:
             groups.append(get_ep_group())
-        if parallel_config.enable_eplb:
+        if parallel_config.enable_eplb and parallel_config.eplb_config.rebalance:
             groups.append(get_eplb_group())
         for group in groups:
             if group.world_size > 1:
@@ -130,6 +129,9 @@ class WorkerSentinel:
                 # GroupCoordinator caches cpu_timeout at init (None under FT
                 # startup); its cpu_all_reduce_ forwards it, so update both.
                 group.cpu_timeout = timeout
+
+    def pause(self, ft_request: FaultToleranceRequest):
+        self.worker.synchronize_device()
 
     def retry(self, ft_request: FaultToleranceRequest):
         torch.accelerator.synchronize()
@@ -168,6 +170,7 @@ class WorkerSentinel:
 
             if (
                 self.worker.parallel_config.enable_eplb
+                and self.worker.parallel_config.eplb_config.rebalance
                 and not self.worker.model_runner.eep_eplb_suppressed
             ):
                 self._reinit_eplb_groups(store, round_key)
@@ -268,7 +271,7 @@ class WorkerSentinel:
             p2l, num_logical, num_local_experts
         )
         # p2l was updated in place; the commit derives l2p/lrc from it.
-        _commit_eplb_maps(eplb_model_state, p2l.cpu())
+        eplb_model_state._commit_eplb_maps(p2l.cpu())
         # Preserve physical expert IDs: slot ownership is unchanged by EPLB;
         # only the logical expert stored in each surviving slot changes.
 

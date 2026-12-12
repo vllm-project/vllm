@@ -113,7 +113,7 @@ vllm-bench \
   --max-concurrency 1400
 
 # Send token IDs instead of text (pure vLLM: skips server-side tokenization,
-# exact token counts, faster). Random dataset only.
+# exact token counts, faster). Random and speed-bench datasets.
 vllm-bench \
   --backend vllm \
   --base-url http://127.0.0.1:8000 \
@@ -529,7 +529,7 @@ Run `vllm-bench --help` for the authoritative list. Grouped reference below.
 | `--random-output-len` | `128` | Output token length |
 | `--random-prefix-len` | `0` | Shared prefix length |
 | `--random-range-ratio` | `0.0` | Length jitter `r`, range `[0, 1)`. Lengths sampled uniformly from `[len×(1−r), len×(1+r)]`; `0.0` = exact target lengths. Also accepts `'{"input": r1, "output": r2}'` for independent input/output jitter |
-| `--prompt-token-ids` | `false` | Send prompts as token-ID arrays (skips server-side tokenization, exact counts). Random dataset only |
+| `--prompt-token-ids` | `false` | Send prompts as token-ID arrays (skips server-side tokenization, exact counts). `random` and `speed-bench` datasets with the `vllm`, `openai`, `openai-embeddings` and `vllm-pooling` backends; other combinations are rejected at startup. speed-bench encodes with special tokens, as the server tokenizes the text |
 | **Random multimodal** | | |
 | `--random-mm-base-items-per-request` | `1` | Base number of multimodal items (images) per request |
 | `--random-mm-num-mm-items-range-ratio` | `0.0` | Range ratio for varying item count per request |
@@ -856,6 +856,15 @@ The Rust implementation matches Python `vllm bench serve` in:
   `tests/benchmarks/test_rust_bench_cli_parity.py` in the repo root) with an
   explicit allowlist for the Python-only remainder — so `VLLM_USE_RUST_BENCH=1`
   delegation cannot silently reject documented flags
+- Stream handling: `tests/benchmarks/stream_cases.json` in the repo root holds
+  recorded SSE streams and the result both clients must report for each
+  (ITL sample count, text and token counts for a successful stream; for a
+  failed one, that it fails and part of the error). `test_stream_cases` in
+  `src/backends/mod.rs` and `tests/benchmarks/test_stream_conformance.py` run
+  the same file, handing the client's stream reader one read per fixture
+  chunk, and also over a local socket when the result does not depend on the
+  split. A case lists a client under `known_gap`, with the values that client
+  reports instead, until that client meets it
 
 ## Environment Variables
 

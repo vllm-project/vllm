@@ -265,6 +265,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     tcp_store_group,
                     device_group=self.device_group,
                 )
+            elif self.all2all_backend == "mooncake_ep":
+                from .mooncake_ep import MooncakeEPAll2AllManager
+
+                self.all2all_manager = MooncakeEPAll2AllManager(
+                    self.cpu_group, tcp_store_group
+                )
             elif self.all2all_backend == "nixl_ep":
                 from .all2all import NixlEPAll2AllManager
 
@@ -385,6 +391,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "[" + ", ".join(f"'{b}'" for b in all_potential_ar_backends) + "]",
             scope="global",
         )
+
+    @property
+    def supports_sharded_sequential_sampling(self) -> bool:
+        return self.pynccl_comm is not None and not self.pynccl_comm.disabled
 
     def all_reduce(self, input_):
         fi_ar_comm = self.fi_ar_comm
@@ -515,6 +525,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             output_size, dtype=input_.dtype, device=input_.device
         )
         pynccl_comm.all_gather(output_tensor, input_.contiguous())
+        if dim == 0:
+            # NCCL writes rank shards in the order needed for a dim-0 gather.
+            return output_tensor
         output_tensor = output_tensor.reshape((self.world_size,) + input_size)
         output_tensor = output_tensor.movedim(0, dim)
         return output_tensor.reshape(
@@ -552,7 +565,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         world_size = self.world_size
         pynccl_comm = self.pynccl_comm
-        assert pynccl_comm is not None
+        if pynccl_comm is None or pynccl_comm.disabled:
+            # Fall back when pynccl is unavailable, e.g. an old NCCL version.
+            return super().reduce_scatter(input_, dim)
         if dim < 0:
             # Convert negative dim to positive.
             dim += input_.dim()

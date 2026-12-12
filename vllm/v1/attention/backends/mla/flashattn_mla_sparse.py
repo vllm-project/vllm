@@ -46,6 +46,10 @@ class FlashAttnMLASparseBackend(AttentionBackend):
         "bfloat16",
     ]
 
+    @classmethod
+    def supports_hisparse(cls) -> bool:
+        return True
+
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         return [MultipleOf(64)]
@@ -159,6 +163,7 @@ class FlashAttnMLASparseMetadataBuilder(
 
 class FlashAttnMLASparseImpl(SparseMLACommonImpl[FlashAttnMLASparseMetadata]):
     group_conversion_decode_only: ClassVar[bool] = True
+    supports_shardq: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -223,11 +228,12 @@ class FlashAttnMLASparseImpl(SparseMLACommonImpl[FlashAttnMLASparseMetadata]):
         block_size: int,
         is_decode: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if not isinstance(q, tuple):
-            raise NotImplementedError(
-                "FlashAttnMLASparseImpl expects split (q_nope, q_rope) input."
-            )
-        q_nope, q_rope = q
+        if isinstance(q, tuple):
+            q_nope, q_rope = q
+        else:
+            # ShardQ exchanges the absorbed query and RoPE columns together.
+            q_nope = q[..., : self.kv_lora_rank]
+            q_rope = q[..., self.kv_lora_rank :]
         kv_rows, _ = flat_kv_row_view(kv_cache, block_size)
 
         cu_seqlens_q = self.cu_seqlens_q_buffer[: q_rope.shape[0] + 1]
@@ -364,6 +370,7 @@ def _fa4_varlen_scalars(
 class FlashAttnMLASparseFA4Impl(FlashInferMLASparseImpl):
     # FA4 emits a natural-log LSE; prefill converts trtllm-gen's log2 LSE.
     lse_base_on_e: bool = True
+    supports_dcp_shardq: ClassVar[bool] = False
 
     def _forward_mqa_kernel(
         self,

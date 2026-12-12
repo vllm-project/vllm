@@ -28,6 +28,7 @@ from .common import (
 from .models import (
     FLASHINFER_ATTN,
     FLASHINFER_MLA_ATTN,
+    ROCM_AITER_MLA_ATTN,
     ROCM_AITER_UNIFIED_ATTN,
     ROCM_ATTN,
     TRITON_ATTN,
@@ -72,6 +73,7 @@ from .models import (
         ROCM_AITER_UNIFIED_ATTN,
         FLASHINFER_MLA_ATTN,
         TRITON_MLA_ATTN,
+        ROCM_AITER_MLA_ATTN,
     ],
 )
 @pytest.mark.parametrize("n_layers", [6])
@@ -125,7 +127,13 @@ def test_tp1_fp8_fusions(
         ),
     )
 
-    use_aiter = current_platform.is_rocm() and ("qwen" in model_name.lower())
+    is_aiter_mla = attn_backend.backend.name == "ROCM_AITER_MLA"
+    if is_aiter_mla and "DeepSeek-V3" not in model_name:
+        pytest.skip("ROCM_AITER_MLA only tested with DeepSeek-V3")
+
+    use_aiter = current_platform.is_rocm() and (
+        "qwen" in model_name.lower() or is_aiter_mla
+    )
 
     matches_check = [
         "rms_quant_fusion",
@@ -308,6 +316,8 @@ class Nvfp4FusionTestWorkerExtension:
 @pytest.mark.parametrize("n_layers", [4])
 @pytest.mark.parametrize("inductor_graph_partition", INDUCTOR_GRAPH_PARTITION)
 @pytest.mark.skipif(not is_blackwell(), reason="Blackwell required for fp4")
+# Compares fused vs. unfused NVFP4 MLP outputs with an absolute tolerance.
+@pytest.mark.usefixtures("narrow_dummy_fp8_weights")
 def test_tp1_fp4_mixed_precision_act_fusion(
     model_name: str,
     matches_fn: Callable[[int], Matches],
@@ -350,7 +360,6 @@ def test_tp1_fp4_mixed_precision_act_fusion(
         compilation_config=compilation_config,
         tensor_parallel_size=1,
         disable_custom_all_reduce=True,
-        trust_remote_code=False,
         enable_chunked_prefill=None,
         block_size=None,
         kernel_config={"enable_jit_warmup": True},

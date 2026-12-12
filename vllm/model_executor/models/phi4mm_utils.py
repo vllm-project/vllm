@@ -360,7 +360,6 @@ class ConvModule(nn.Module):
         self.input_dim = input_dim
         self.ext_pw_out_channel = ext_pw_out_channel
         self.ext_pw_kernel_size = ext_pw_kernel_size
-        self.depthwise_seperable_out_channel = depthwise_seperable_out_channel
         self.glu_type = glu_type
         self.bias_in_glu = bias_in_glu
         self.linear_glu_in_convm = linear_glu_in_convm
@@ -406,7 +405,6 @@ class ConvModule(nn.Module):
         self.ln1 = self.glu = self.bn_layer = self.ext_pw_conv_1d = (
             nn.Identity()
         )  # jit hacks.
-        self.squeeze_excitation = nn.Identity()  # jit.
         self.apply_ln1 = self.fix_len1 = False  # jit.
 
         if self.ext_pw_out_channel != 0:
@@ -580,7 +578,6 @@ class FeedForward(nn.Module):
     ) -> None:
         super().__init__()
         self.d_model = d_model
-        self.d_inner = d_inner
 
         self.layer_norm = nn.LayerNorm(d_model)
         module = GLULinear(d_model, d_inner, activation, bias_in_glu)
@@ -910,8 +907,6 @@ class CausalConv1D(nn.Conv1d):
             else:
                 raise ValueError(f"Invalid padding param: {padding}!")
 
-        self._max_cache_len = self._left_padding
-
         super().__init__(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -1091,11 +1086,9 @@ class NemoConvSubsampling(torch.nn.Module):
             if self.is_causal:
                 self._left_padding = self._kernel_size - 1
                 self._right_padding = self._stride - 1
-                self._max_cache_len = subsampling_factor + 1
             else:
                 self._left_padding = (self._kernel_size - 1) // 2
                 self._right_padding = (self._kernel_size - 1) // 2
-                self._max_cache_len = 0
 
             # Layer 1
             if self.is_causal:
@@ -1166,11 +1159,9 @@ class NemoConvSubsampling(torch.nn.Module):
             if self.is_causal:
                 self._left_padding = self._kernel_size - 1
                 self._right_padding = self._stride - 1
-                self._max_cache_len = subsampling_factor + 1
             else:
                 self._left_padding = (self._kernel_size - 1) // 2
                 self._right_padding = (self._kernel_size - 1) // 2
-                self._max_cache_len = 0
 
             for _ in range(self._sampling_num):
                 if self.is_causal:
@@ -1206,11 +1197,9 @@ class NemoConvSubsampling(torch.nn.Module):
             if self.is_causal:
                 self._left_padding = self._kernel_size - 1
                 self._right_padding = self._stride - 1
-                self._max_cache_len = subsampling_factor + 1
             else:
                 self._left_padding = (self._kernel_size - 1) // 2
                 self._right_padding = (self._kernel_size - 1) // 2
-                self._max_cache_len = 0
 
             for i in range(self._sampling_num):
                 if self.is_causal:
@@ -1329,12 +1318,6 @@ class NemoConvSubsampling(torch.nn.Module):
             raise ValueError(f"Not valid sub-sampling: {subsampling}!")
 
         self.conv = torch.nn.Sequential(*layers)
-
-    def get_sampling_frames(self) -> list[int]:
-        return [1, self.subsampling_factor]
-
-    def get_streaming_cache_size(self) -> list[int]:
-        return [0, self.subsampling_factor + 1]
 
     def forward(self, x: Tensor, mask: Tensor | None) -> tuple[Tensor, Tensor | None]:
         """Forward method for NeMo subsampling.
@@ -1530,19 +1513,6 @@ class NemoConvSubsampling(torch.nn.Module):
 
         return torch.cat(out_chunks, 1)
 
-    def change_subsampling_conv_chunking_factor(
-        self, subsampling_conv_chunking_factor: int
-    ) -> None:
-        if (
-            subsampling_conv_chunking_factor != -1
-            and subsampling_conv_chunking_factor != 1
-            and subsampling_conv_chunking_factor % 2 != 0
-        ):
-            raise ValueError(
-                "subsampling_conv_chunking_factor should be -1, 1, or a power of 2"
-            )
-        self.subsampling_conv_chunking_factor = subsampling_conv_chunking_factor
-
 
 def calc_length_int(
     lengths: int,
@@ -1656,14 +1626,6 @@ class MultiHeadedAttention(nn.Module):
 
         if use_pt_scaled_dot_product_attention and group_size > 1:
             raise ValueError("Cannot use PT Scaled Attention with GQA")
-
-        # Torchscript eager quantization.  Note that these functions below are
-        # NOOPs and have very little impact on performance unless quantization
-        # is enabled.
-        self.quant_q = torch.ao.quantization.QuantStub()
-        self.quant_x = torch.ao.quantization.QuantStub()
-        self.dequant = torch.ao.quantization.DeQuantStub()
-        self.ffunc = torch.ao.nn.quantized.FloatFunctional()
 
     def forward(
         self,
@@ -1790,26 +1752,6 @@ class MultiSequential(torch.nn.Sequential):
         for m in self:
             args = m(*args)
         return args
-
-
-def get_offset(input_layer: str, time_reduction: int) -> int:
-    """Get an offset. We will use the offset for determining #frames of a
-    subsampled feature.
-
-    Args:
-        input_layer: Type of an input layer
-        time_reduction: time reduction factor for downsampling a feature
-    Returns:
-        int: offset
-
-    """
-    if input_layer in ("conv2d", "nemo_conv") and time_reduction == 4:
-        return 3
-    if input_layer in ("conv2d",) and time_reduction == 6:
-        return 1
-    if input_layer in ("conv2d", "nemo_conv") and time_reduction == 8:
-        return 7
-    return 0
 
 
 def unfold_tensor(xs_pad: Tensor, max_seq_len: int) -> Tensor:

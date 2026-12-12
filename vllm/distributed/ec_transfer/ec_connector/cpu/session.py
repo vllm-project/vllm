@@ -80,7 +80,7 @@ class XferState(enum.Enum):
 # ── ProducerXfer ──────────────────────────────────────────────────────────────
 
 
-@dataclass
+@dataclass(slots=True)
 class ProducerXfer:
     """One pinned read grant on the producer side.
 
@@ -99,7 +99,7 @@ class ProducerXfer:
 # ── ConsumerXfer ──────────────────────────────────────────────────────────────
 
 
-@dataclass
+@dataclass(slots=True)
 class ConsumerXfer:
     """State machine for one NIXL READ on the consumer side.
 
@@ -117,6 +117,9 @@ class ConsumerXfer:
 
     transfer_handle: Any | None = field(default=None)
     _quarantined: bool = field(default=False, init=False)
+    # Released at the quarantine deadline but not ended by the release: the
+    # transfer may still write into this xfer's blocks until it finishes.
+    _released_handle: Any | None = field(default=None, init=False)
 
     def handle_ack(self, ack: XferAck, agent_name: str) -> bool:
         """Issue the NIXL READ on an OK XferAck. Returns False on any NACK."""
@@ -169,8 +172,7 @@ class ConsumerXfer:
             return XferState.DONE
         if state == "PROC":
             if now > self.deadline:
-                self._quarantined = True
-                self.deadline = now + _CONSUMER_QUARANTINE_TIMEOUT_S
+                self.quarantine(now)
                 logger.warning(
                     "EC Connector: READ for mm_hash=%s from %s:%d timed out; "
                     "quarantining",
@@ -189,13 +191,34 @@ class ConsumerXfer:
         self.transfer_handle = None
         return XferState.READ_FAILED
 
+    def quarantine(self, now: float) -> None:
+        """Stop waiting for this READ; its blocks stay held until it settles."""
+        self._quarantined = True
+        self.deadline = now + _CONSUMER_QUARANTINE_TIMEOUT_S
+
     def _poll_quarantined(self, now: float) -> XferState:
         if self.transfer_handle is None:
+            if self._released_handle is not None:
+                if self.data.xfer_in_flight(self._released_handle):
+                    return XferState.QUARANTINED
+                self._released_handle = None
             return XferState.SETTLED
         # If quarantine has been too long, assume NIXL is stuck and evict blocks.
         if now > self.deadline:
-            self.data.release_xfer_handle(self.transfer_handle)
+            handle = self.transfer_handle
+            self.data.release_xfer_handle(handle)
             self.transfer_handle = None
+            if self.data.xfer_in_flight(handle):
+                # The release did not end the transfer: keep the blocks.
+                self._released_handle = handle
+                logger.warning(
+                    "EC Connector: quarantined mm_hash=%s from %s:%d timed out; "
+                    "keeping its blocks until the transfer ends",
+                    self.mm_hash,
+                    self.addr[0],
+                    self.addr[1],
+                )
+                return XferState.QUARANTINED
             logger.warning(
                 "EC Connector: quarantined mm_hash=%s from %s:%d timed out; "
                 "evicting blocks",
@@ -260,6 +283,7 @@ class ProducerSession:
         # Key: "{consumer_session_id}:{mm_hash}" — matches the NIXL notif_msg exactly,
         # so completion notification lookup is a direct dict pop with no parsing.
         self._active_xfers: dict[str, ProducerXfer] = {}
+        self._granting = True
 
         self._req_decoder = msgspec.msgpack.Decoder(XferReq)
         self._req_encoder = msgspec.msgpack.Encoder()
@@ -269,6 +293,10 @@ class ProducerSession:
             self._cache.unpin(xfer.mm_hash)  # release any still-held pins
         self._active_xfers.clear()
         self._transport.close()
+
+    def stop_granting(self) -> None:
+        """Refuse new read grants; existing ones still complete or time out."""
+        self._granting = False
 
     def poll_step(self) -> None:
         """Drain the transport without blocking and process what arrived."""
@@ -292,6 +320,9 @@ class ProducerSession:
         self._sweep_timeouts()
 
     def _grant_or_nack(self, req: XferReq) -> XferAck:
+        if not self._granting:
+            # The consumer computes locally on a miss.
+            return XferAck(mm_hash=req.mm_hash, status=XferStatus.NACK_MISSING)
         if req.connector_version != EC_CONNECTOR_VERSION:
             logger.warning(
                 "EC Connector: incompatible version for mm_hash=%s", req.mm_hash
@@ -388,7 +419,7 @@ class ProducerSession:
 # ── ConsumerSession ───────────────────────────────────────────────────────────
 
 
-@dataclass
+@dataclass(slots=True)
 class ConsumerSessionResults:
     """Results from ConsumerSession.take_results()."""
 
@@ -597,11 +628,13 @@ class ConsumerSession:
 
     def on_peer_down(self) -> None:
         """WAITING_ACK xfers → cancel (retry allowed); READING xfers → quarantine."""
+        now = time.monotonic()
         for mm_hash, xfer in list(self._xfers.items()):
             if xfer.transfer_handle is None:
                 xfer.cancel()
                 self._retryable.add(mm_hash)
             else:
+                xfer.quarantine(now)
                 self._quarantined.append(xfer)
                 self._newly_quarantined.add(mm_hash)
         self._xfers.clear()
@@ -624,6 +657,14 @@ class ConsumerSession:
 
     def has_in_flight(self) -> bool:
         return bool(self._xfers) or bool(self._quarantined)
+
+    def take_quarantined(self) -> list[ConsumerXfer]:
+        """Hand over the quarantined xfers, so they outlive close().
+
+        Their blocks stay held until each one's poll() reports SETTLED.
+        """
+        xfers, self._quarantined = self._quarantined, []
+        return xfers
 
     def close(self) -> None:
         """Release all transfer handles, deregister NIXL peer, close connection.

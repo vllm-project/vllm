@@ -50,10 +50,9 @@ WIDE_LOW_LATENCY_MAX_ROWS = 48
 MIN_FLASHINFER_VERSION = "0.7.2"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DecodeConfig:
-    # Tune the executor's FlashInfer GEMMs at build
-    # (kernel_config.enable_flashinfer_autotune is not False).
+    # Tune the executor's FlashInfer GEMMs at build.
     autotune: bool
     # Compile the mHC pre-norm kernels of the executor's row counts.
     jit_warmup: bool
@@ -112,8 +111,7 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
         ),
         "FULL CUDA graphs for decode batches only (FULL_AND_PIECEWISE or "
         "FULL_DECODE_ONLY)": (
-            cudagraph_mode is not None
-            and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+            cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
             and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
         ),
         # The decode loop runs in forward; a compiled forward would trace it.
@@ -169,8 +167,26 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
     )
     kernel = vllm_config.kernel_config
     return DecodeConfig(
-        autotune=kernel.enable_flashinfer_autotune is not False,
+        autotune=kernel.enable_flashinfer_autotune,
         jit_warmup=bool(kernel.enable_jit_warmup),
+    )
+
+
+def records_decode_metadata(vllm_config: VllmConfig) -> bool:
+    """Whether SM80 or SM90 records the attention metadata builds of FULL
+    decode steps (`runtime/metadata_graphs.py`): with FULL decode CUDA
+    graphs, without micro-batching or context parallelism."""
+    from .ampere import is_ampere
+    from .hopper import is_hopper
+
+    parallel = vllm_config.parallel_config
+    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
+    return (
+        (is_ampere() or is_hopper())
+        and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+        and not parallel.use_ubatching
+        and parallel.decode_context_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
     )
 
 

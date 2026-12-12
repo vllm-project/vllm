@@ -501,6 +501,41 @@ impl BenchConfig {
             ));
         }
 
+        if args.prompt_token_ids {
+            if args.multi_turn {
+                return Err(BenchError::Config(
+                    "--prompt-token-ids is not supported with --multi-turn".into(),
+                ));
+            }
+            // timed_trace always sends token IDs.
+            if !matches!(
+                args.dataset_name,
+                DatasetName::Random | DatasetName::SpeedBench | DatasetName::TimedTrace
+            ) {
+                let name = clap::ValueEnum::to_possible_value(&args.dataset_name)
+                    .expect("DatasetName has no skipped variants");
+                return Err(BenchError::Config(format!(
+                    "--prompt-token-ids is not supported with --dataset-name {}; \
+                     supported datasets: random, speed-bench",
+                    name.get_name()
+                )));
+            }
+            // Other backends send the text prompt, which random leaves empty.
+            if !matches!(
+                args.backend,
+                BackendKind::Vllm
+                    | BackendKind::Openai
+                    | BackendKind::OpenaiEmbeddings
+                    | BackendKind::VllmPooling
+            ) {
+                return Err(BenchError::Config(format!(
+                    "--prompt-token-ids requires a backend that accepts token-ID prompts \
+                     (vllm, openai, openai-embeddings, vllm-pooling), got --backend {}",
+                    args.backend
+                )));
+            }
+        }
+
         // LoRA validation. Adapter names must be non-empty after trim; pooling
         // backends are out of scope (vLLM LoRA routing is for generative paths).
         let lora_modules = match args.lora_modules.as_ref() {
@@ -1288,6 +1323,35 @@ mod tests {
             crate::cli::SpeedBenchConfig::Throughput8k
         ));
         assert_eq!(args.speed_bench_output_len, 4096);
+    }
+
+    #[test]
+    fn test_prompt_token_ids_dataset_and_backend_support() {
+        let with = |extra: &[&'static str]| {
+            let mut args = vec!["vllm-bench", "--model", "test-model", "--prompt-token-ids"];
+            args.extend_from_slice(extra);
+            BenchConfig::from_args(&parse_args(args))
+        };
+        assert!(with(&["--dataset-name", "random"]).unwrap().prompt_token_ids);
+        assert!(with(&["--dataset-name", "speed-bench"]).unwrap().prompt_token_ids);
+        assert!(with(&["--dataset-name", "random", "--backend", "openai-embeddings"]).is_ok());
+
+        let rejects = |extra: &[&'static str], needle: &str| match with(extra) {
+            Err(BenchError::Config(msg)) => assert!(msg.contains(needle), "{msg}"),
+            other => panic!("expected config error for {extra:?}, got {other:?}"),
+        };
+        rejects(
+            &["--dataset-name", "sharegpt"],
+            "--prompt-token-ids is not supported with --dataset-name sharegpt",
+        );
+        rejects(
+            &["--dataset-name", "speed-bench", "--backend", "openai-chat"],
+            "--prompt-token-ids requires a backend that accepts token-ID prompts",
+        );
+        rejects(
+            &["--dataset-name", "random", "--multi-turn"],
+            "--prompt-token-ids is not supported with --multi-turn",
+        );
     }
 
     /// Temperature left unset is flagged, since older Python versions defaulted to greedy.

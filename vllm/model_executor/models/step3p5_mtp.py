@@ -7,7 +7,6 @@ import torch.nn as nn
 from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -24,8 +23,6 @@ from .utils import (
     get_spec_layer_idx_from_weight_name,
     maybe_prefix,
 )
-
-logger = init_logger(__name__)
 
 
 class SharedHead(nn.Module):

@@ -335,6 +335,15 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
   // BF16/FP32 x FP32 -> FP32 router GEMM for H=3072, E=256, M<=32 (SM90+).
   // conditionally compiled so impl registration is in source file
   ops.def("fp32_router_gemm(Tensor! output, Tensor mat_a, Tensor mat_b) -> ()");
+
+  // HY V4 iHC boundary: optional post step, pre and RMSNorm (SM90+).
+  // conditionally compiled so impl registration is in source file
+  ops.def(
+      "hy_v4_ihc_boundary(Tensor residual, Tensor? x, Tensor? post, "
+      "Tensor weight, Tensor hc_scale, Tensor hc_base, Tensor? norm_weight, "
+      "float magnitude, float hc_eps, float rms_eps, float variance_eps, "
+      "bool round_before_norm, bool fp8_out=False) -> "
+      "(Tensor, Tensor, Tensor, Tensor, Tensor)");
 #endif
 
   // Merge attn states
@@ -410,12 +419,18 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "                 Tensor cos_sin_cache, bool is_neox, int "
       "rope_dim_offset=0, bool inverse=False) -> ()");
 
+  // Out-of-place rotary embedding; also copies the non-rotated tail.
+  ops.def(
+      "rotary_embedding_out(Tensor positions, Tensor query, Tensor? key,"
+      "                     Tensor! query_out, Tensor!? key_out, int head_size,"
+      "                     Tensor cos_sin_cache, bool is_neox) -> ()");
+
   // Function for fused QK Norm and RoPE
   ops.def(
       "fused_qk_norm_rope(Tensor! qkv, int num_heads_q, "
       "int num_heads_k, int num_heads_v, int head_dim, float eps, "
-      "Tensor q_weight, Tensor k_weight, Tensor cos_sin_cache, "
-      "bool is_neox, Tensor position_ids, "
+      "Tensor q_weight, Tensor k_weight, Tensor? cos_sin_cache, "
+      "bool is_neox, Tensor? position_ids, "
       "int forced_token_heads_per_warp=-1) -> ()");
 
   // q_head_padded is the padded Q head count of the returned tensor, or 0 to
@@ -517,8 +532,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor positions, Tensor slot_mapping, Tensor! k_cache, "
       "Tensor! v_cache, int head_dim, int num_q_heads, int num_kv_heads, "
       "int rotary_pairs, float epsilon, float norm_weight_bias, "
-      "str kv_cache_dtype=\"auto\", Tensor? k_scale=None, Tensor? "
-      "v_scale=None) -> ()");
+      "str kv_cache_dtype=\"auto\", float q_scale=1.0, "
+      "Tensor? k_scale=None, Tensor? v_scale=None) -> ()");
 #endif
 
   ops.def(
@@ -527,8 +542,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "int head_dim, float eps, Tensor? cos_sin_cache, int rotary_dim, "
       "Tensor? slot_mapping, Tensor!? kv_cache, int block_size, "
       "str kv_cache_dtype, Tensor? k_scale=None, Tensor? v_scale=None, "
-      "Tensor!? q_fp8_out=None, Tensor? q_scale=None) "
-      "-> ()");
+      "Tensor!? q_fp8_out=None, Tensor? q_scale=None, "
+      "Tensor? q_weight=None, Tensor? k_weight=None) -> ()");
 
   // Horizontally-fused MiniMax-M3 QK-norm + partial NeoX RoPE + KV-insert.
   ops.def(
@@ -572,7 +587,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor state_indices, Tensor cu_seqlens, Tensor num_accepted_tokens, "
       "Tensor! state, Tensor output_gate, Tensor norm_weight, Tensor! out, "
       "float scale, float norm_eps=1e-5, "
-      "str output_gate_activation='silu') -> ()");
+      "str output_gate_activation='silu', bool enable_pdl=False) -> ()");
 #endif
 
 #ifdef VLLM_ENABLE_FUSED_KDA_CHUNK
@@ -611,11 +626,51 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor! flags, int multicast_ptr, int world, int rank) -> ()");
 #endif
 
+#ifdef VLLM_ENABLE_INKLING2_KERNELS
+  // Inkling2's MNNVL all-reduce fused with its short conv and AttnRes mix.
+  ops.def(
+      "inkling2_allreduce_conv_mix(Tensor? x, Tensor? down, Tensor? src2dst, "
+      "bool two_shot, int multicast_ptr, int local_ptr, int buffer_ptrs, "
+      "Tensor! flags, int rank, int world, Tensor! cache, Tensor conv_weight, "
+      "Tensor positions, Tensor seq_idx, Tensor slots, Tensor block_table, "
+      "Tensor query_start, int stream_offset, int stream_width, "
+      "float conv_scale, Tensor? residual, Tensor? addend, Tensor! conv_out, "
+      "Tensor stack, Tensor? last, Tensor queries, Tensor? norm_weight, "
+      "float eps, float norm_eps, Tensor! out) -> ()");
+  // Its short conv and AttnRes mix on an already reduced input.
+  ops.def(
+      "inkling2_conv_mix(Tensor x, Tensor! cache, Tensor conv_weight, "
+      "Tensor positions, Tensor seq_idx, Tensor slots, Tensor block_table, "
+      "Tensor query_start, int stream_offset, int stream_width, "
+      "float conv_scale, Tensor? residual, Tensor? addend, Tensor! conv_out, "
+      "Tensor stack, Tensor? last, Tensor queries, Tensor? norm_weight, "
+      "float eps, float norm_eps, Tensor! out) -> ()");
+  // Its sequence-parallel collectives: the reduce-scatter of the partial
+  // sums, and the conv + mix of a token shard that all-gathers the mixes.
+  ops.def(
+      "inkling2_seq_parallel_conv_mix(Tensor x, Tensor! cache, "
+      "Tensor conv_weight, Tensor positions, Tensor seq_idx, Tensor slots, "
+      "Tensor block_table, Tensor query_start, int stream_offset, "
+      "int stream_width, float conv_scale, Tensor? residual, Tensor? addend, "
+      "Tensor! conv_out, Tensor stack, Tensor? last, Tensor queries, "
+      "Tensor norm_weight, float eps, float norm_eps, int token_base, "
+      "int halo_rows, int out_bases, int out_offset, int world, "
+      "int out_tokens, int rank, int gather_slot, Tensor! epochs, "
+      "int staging_offset, int tail_rows, int align) -> ()");
+  ops.def(
+      "inkling2_reduce_scatter(int bases, Tensor! epochs, int rank, "
+      "int world, int src_offset, int first, Tensor! out) -> ()");
+#endif
+
 #ifdef VLLM_ENABLE_QWEN4_EXP_HC_UP_GATE_MIX
-  // SM100 only; impl registration is in csrc/qwen4_exp/hc_up_gate_mix.cu.
+  // SM100 only; impl registrations are in
+  // csrc/qwen4_exp/hc_{up_gate_mix,down_silu}.cu.
   ops.def(
       "qwen4_exp_hc_up_gate_mix(Tensor! out, Tensor lowrank, Tensor xn, "
       "Tensor w_up) -> ()");
+  ops.def(
+      "qwen4_exp_hc_down_silu(Tensor! lowrank, Tensor! inj_out, Tensor xn, "
+      "Tensor w_down) -> ()");
 #endif
 
 #ifdef VLLM_ENABLE_KIMI_K3_ATTN_RES
@@ -657,7 +712,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
   // Activation ops
   ops.def(
       "persistent_masked_m_silu_mul_quant(Tensor input, Tensor counts, Tensor! "
-      "y_q, Tensor! y_s, bool use_ue8m0) -> ()");
+      "y_q, Tensor! y_s, bool use_ue8m0, float? clamp_limit=None) -> ()");
   ops.def("weak_ref_tensor(Tensor input) -> Tensor");
 
   ops.def(
@@ -766,23 +821,17 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
   // Post processing for GPTQ.
   ops.def("gptq_shuffle(Tensor! q_weight, int bit) -> ()");
 
-  // Mamba selective scan kernel
+#ifndef USE_ROCM
+  // GDN prefill: fused causal conv1d + post-conv prep
   ops.def(
-      "selective_scan_fwd(Tensor! u, Tensor! delta,"
-      "Tensor! A, Tensor! B, Tensor! C,"
-      "Tensor? D_, Tensor!? z_, Tensor? delta_bias_,"
-      "bool delta_softplus,"
-      "Tensor? query_start_loc,"
-      "Tensor? cache_indices,"
-      "Tensor? has_initial_state,"
-      "Tensor! ssm_states,"
-      "int null_block_id,"
-      "int block_size,"
-      "Tensor? block_idx_first_scheduled_token,"
-      "Tensor? block_idx_last_scheduled_token,"
-      "Tensor? initial_state_idx,"
-      "Tensor? cu_chunk_seqlen,"
-      "Tensor? last_chunk_indices) -> ()");
+      "gdn_prefill_conv(Tensor x, Tensor weight,"
+      "Tensor! conv_states, Tensor query_start_loc,"
+      "Tensor cache_indices, Tensor has_initial_state,"
+      "Tensor a, Tensor b, Tensor A_log, Tensor dt_bias,"
+      "Tensor! q, Tensor! k, Tensor! v, Tensor! g, Tensor! beta,"
+      "int num_k_heads, int head_dim, bool output_g_exp,"
+      "float beta_scale, int null_block_id) -> ()");
+#endif  // USE_ROCM
 
   // LongCat n-gram embedding index kernel. All tensor args are marked mutable
   // to match the (non-const) stable-Tensor& C++ signature; only ne_token_table
@@ -869,6 +918,7 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
 
   // Positional encoding kernels (shared CUDA/ROCm)
   ops.impl("rotary_embedding", TORCH_BOX(&rotary_embedding));
+  ops.impl("rotary_embedding_out", TORCH_BOX(&rotary_embedding_out));
   ops.impl("fused_qk_norm_rope", TORCH_BOX(&fused_qk_norm_rope));
   ops.impl("fused_deepseek_v4_kv_rope_insert",
            TORCH_BOX(&fused_deepseek_v4_kv_rope_insert));
@@ -925,6 +975,14 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
   ops.impl("beam_allreduce_norm", TORCH_BOX(&beam_allreduce_norm));
   ops.impl("beam_allreduce", TORCH_BOX(&beam_allreduce));
 #endif
+#ifdef VLLM_ENABLE_INKLING2_KERNELS
+  ops.impl("inkling2_allreduce_conv_mix",
+           TORCH_BOX(&inkling2_allreduce_conv_mix));
+  ops.impl("inkling2_conv_mix", TORCH_BOX(&inkling2_conv_mix));
+  ops.impl("inkling2_seq_parallel_conv_mix",
+           TORCH_BOX(&inkling2_seq_parallel_conv_mix));
+  ops.impl("inkling2_reduce_scatter", TORCH_BOX(&inkling2_reduce_scatter));
+#endif
 
 #ifdef VLLM_ENABLE_KIMI_K3_ATTN_RES
   ops.impl("kimi_k3_attn_res", TORCH_BOX(&kimi_k3_attn_res));
@@ -975,9 +1033,9 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
   // GPTQ kernels
   ops.impl("gptq_gemm", TORCH_BOX(&gptq_gemm));
   ops.impl("gptq_shuffle", TORCH_BOX(&gptq_shuffle));
-
-  // Mamba kernels
-  ops.impl("selective_scan_fwd", TORCH_BOX(&selective_scan_fwd));
+#ifndef USE_ROCM
+  ops.impl("gdn_prefill_conv", TORCH_BOX(&gdn_prefill_conv));
+#endif  // USE_ROCM
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CPU, ops) {
@@ -1066,7 +1124,6 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                             Tensor? kv_scales=None,"
       "                             str kv_cache_dtype='auto') -> ()");
 
-#ifndef USE_ROCM
   ops.def(
       "hisparse_resolve_residency(Tensor host_cache,"
       "                 Tensor! hot_cache,"
@@ -1076,20 +1133,20 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                 Tensor! device_global_indices,"
       "                 Tensor! lru_slots,"
       "                 Tensor? request_state_indices,"
-      "                 int region_stride,"
+      "                 int hot_buffer_stride,"
       "                 int max_union_rows,"
       "                 Tensor(a!)? stats=None,"
       "                 Tensor(b!)? attention_indices=None,"
       "                 int attention_block_stride=0,"
       "                 Tensor? request_ids=None,"
-      "                 Tensor? source_block_table=None,"
-      "                 int source_block_size=0,"
+      "                 Tensor? host_block_table=None,"
+      "                 int host_block_size=0,"
       "                 Tensor(c!)? valid_counts=None,"
       "                 Tensor(d!)? swap_host_physical_rows=None,"
       "                 Tensor(e!)? swap_device_physical_rows=None,"
       "                 Tensor(f!)? swap_counts=None,"
-      "                 Tensor? resident_block_table=None,"
-      "                 int resident_block_size=0,"
+      "                 Tensor? device_block_table=None,"
+      "                 int device_block_size=0,"
       "                 Tensor? num_valid_rows=None) -> ()");
 
   ops.def(
@@ -1098,7 +1155,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                                   Tensor req_id_per_token,"
       "                                   Tensor written_slots,"
       "                                   int num_state_rows,"
-      "                                   int region_stride) -> ()");
+      "                                   int hot_buffer_stride) -> ()");
 
   ops.def(
       "hisparse_gather_plan(Tensor host_cache,"
@@ -1113,8 +1170,6 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                        Tensor miss_global_indices,"
       "                        Tensor miss_hot_indices,"
       "                        Tensor miss_counts) -> ()");
-
-#endif  // !USE_ROCM
 
   // Rotate Q and K, then write to kv cache for MLA
   ops.def(
@@ -1223,14 +1278,12 @@ STABLE_TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, ops) {
   ops.impl("concat_and_cache_mla_grouped",
            TORCH_BOX(&concat_and_cache_mla_grouped));
 
-#ifndef USE_ROCM
   ops.impl("hisparse_resolve_residency",
            TORCH_BOX(&hisparse_resolve_residency));
   ops.impl("hisparse_invalidate_written_slots",
            TORCH_BOX(&hisparse_invalidate_written_slots));
   ops.impl("hisparse_gather_plan", TORCH_BOX(&hisparse_gather_plan));
   ops.impl("hisparse_gather_compact", TORCH_BOX(&hisparse_gather_compact));
-#endif  // !USE_ROCM
   ops.impl("concat_and_cache_mla_rope_fused",
            TORCH_BOX(&concat_and_cache_mla_rope_fused));
   ops.impl("convert_fp8", TORCH_BOX(&convert_fp8));

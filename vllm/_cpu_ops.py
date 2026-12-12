@@ -220,6 +220,30 @@ def post_update_cpu(
     )
 
 
+def cpu_topp_sampling(logits: torch.Tensor, p: torch.Tensor) -> None:
+    """In-place top-p masking using the C++ ternary-search kernel (CPU only)."""
+    torch.ops._C.cpu_topp_sampling(logits, p)
+
+
+def cpu_topk_sampling(logits: torch.Tensor, k: torch.Tensor) -> None:
+    """In-place top-k masking using the C++ ternary-search kernel (CPU only)."""
+    torch.ops._C.cpu_topk_sampling(logits, k)
+
+
+def cpu_topk_topp_sampling(
+    logits: torch.Tensor, k: torch.Tensor, p: torch.Tensor
+) -> None:
+    """In-place fused top-k+top-p masking (CPU only)."""
+    torch.ops._C.cpu_topk_topp_sampling(logits, k, p)
+
+
+def cpu_topk_topp_exact(
+    logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
+) -> None:
+    """In-place exact top-k/top-p masking of FP32 logits (x86 CPU only)."""
+    torch.ops._C.cpu_topk_topp_exact(logits, k, p)
+
+
 def gumbel_sample_cpu(
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
@@ -558,6 +582,24 @@ if hasattr(torch.ops._C, "fp8_scaled_mm_cpu"):
 _supports_cpu_fp8_w8a16 = bool(hasattr(torch.ops._C, "fp8_scaled_mm_cpu"))
 
 
+if hasattr(torch.ops._C, "mxfp4_scaled_mm_cpu"):
+
+    @register_fake("_C::mxfp4_scaled_mm_cpu")
+    def mxfp4_scaled_mm_cpu_fake(
+        mat1: torch.Tensor,
+        mat2: torch.Tensor,
+        scales2: torch.Tensor,
+        bias: torch.Tensor | None,
+        is_vnni: bool,
+    ) -> torch.Tensor:
+        M = mat1.size(0)
+        N = mat2.size(0)
+        return torch.empty((M, N), dtype=mat1.dtype, device=mat1.device)
+
+
+_supports_cpu_mxfp4_w4a16 = bool(hasattr(torch.ops._C, "mxfp4_scaled_mm_cpu"))
+
+
 def fp8_scaled_mm_cpu(
     mat1: torch.Tensor,
     mat2: torch.Tensor,
@@ -625,6 +667,8 @@ def chunk_gated_delta_rule_cpu(
     use_qk_l2norm_in_kernel: bool,
     initial_state_indices: torch.Tensor,
     eps: float = 1e-5,
+    checkpoint_offsets: torch.Tensor | None = None,
+    checkpoint_slots: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.ops._C.chunk_gated_delta_rule_cpu(
         query,
@@ -639,6 +683,8 @@ def chunk_gated_delta_rule_cpu(
         use_qk_l2norm_in_kernel,
         initial_state_indices,
         eps,
+        checkpoint_offsets,
+        checkpoint_slots,
     )
 
 
