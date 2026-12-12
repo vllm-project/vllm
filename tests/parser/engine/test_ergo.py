@@ -3,6 +3,8 @@
 """Ergo output parsing of `<ctrl1>`/`<ctrl2>` reasoning and `<ctrl3>` JSON
 `<ctrl4>` tool calls, and the grammars that constrain them."""
 
+import json
+
 import pytest
 
 from tests.tokenizers_.test_ergo import ctrl, make_ergo_tokenizer
@@ -285,3 +287,51 @@ def test_text_between_calls_rejects_other_control_ids(tokenizer):
     assert grammar is not None
     for n in (0, 1, 2, 4):
         assert not _accepts(grammar, _output_ids(tokenizer, "now", n))
+
+
+@pytest.mark.parametrize("shape", ["member_before_arguments", "many_members"])
+def test_tool_call_argument_scan_grows_linearly(tokenizer, monkeypatch, shape):
+    import vllm.parser.ergo as ergo_module
+    from vllm.parser.engine.parser_engine import ParserEngine
+    from vllm.parser.utils import JsonMemberScan
+
+    work = 0
+    extract = ergo_module.extract_json_member_object
+    safe_prefix = ParserEngine._safe_arg_prefix
+    feed = JsonMemberScan.feed
+
+    def counting_extract(raw, key):
+        nonlocal work
+        work += len(raw)
+        return extract(raw, key)
+
+    def counting_safe_prefix(json_str, string_keys=None):
+        nonlocal work
+        work += len(json_str)
+        return safe_prefix(json_str, string_keys)
+
+    def counting_feed(scan, text):
+        nonlocal work
+        work += len(text)
+        return feed(scan, text)
+
+    monkeypatch.setattr(ergo_module, "extract_json_member_object", counting_extract)
+    monkeypatch.setattr(
+        ParserEngine, "_safe_arg_prefix", staticmethod(counting_safe_prefix)
+    )
+    monkeypatch.setattr(JsonMemberScan, "feed", counting_feed)
+
+    def scan_work(n: int) -> int:
+        nonlocal work
+        if shape == "many_members":
+            body = {"name": "f", "arguments": {f"k{i}": i for i in range(n // 10)}}
+        else:
+            body = {"name": "f", "note": "x = 1\n" * (n // 6), "arguments": {"x": 1}}
+        ids = _output_ids(tokenizer, 2, 3, json.dumps(body), 4)
+        request = _request(tools=TOOLS)
+        work = 0
+        _stream(ErgoParser(tokenizer, request.tools), tokenizer, ids, request)
+        return work
+
+    # 4x the length: about 4x the work when linear, 16x when quadratic.
+    assert scan_work(8000) < 6 * scan_work(2000)
