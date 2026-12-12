@@ -34,6 +34,7 @@ from typing import Annotated, Any, Literal, TypeAlias, cast
 import numpy as np
 import torch
 import torch.types
+from PIL import Image
 from torch import nn
 from torch.nn.init import trunc_normal_
 from transformers import BatchFeature, PreTrainedConfig
@@ -43,11 +44,13 @@ from transformers.dynamic_module_utils import (
 )
 from typing_extensions import TypedDict, TypeVar
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.multimodal import (
     ImageDummyOptions,
     MultiModalDummyOptions,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import ModalityData, MultiModalDataDict
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.resampler import (
@@ -61,6 +64,7 @@ from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
+    HfImageItem,
     MultiModalFieldConfig,
     MultiModalKwargsItems,
     NestedTensors,
@@ -77,6 +81,7 @@ from vllm.multimodal.parse import (
     VideoProcessorItems,
 )
 from vllm.multimodal.processing import BaseDummyInputsBuilder
+from vllm.multimodal.processing.context import is_profiling_media
 from vllm.multimodal.processing.processor import (
     BaseMultiModalProcessor,
     BaseProcessingInfo,
@@ -1003,6 +1008,84 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
             **self.process_videos(mm_data, mm_kwargs),
         }
 
+    def _validate_preprocessing_budget(
+        self, mm_items: MultiModalDataItems, hf_kwargs: Mapping[str, object]
+    ) -> None:
+        limit = envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES
+        if limit <= 0 or is_profiling_media():
+            return
+
+        version = self.info.get_model_version()
+        if version >= (4, 6):
+            return
+
+        legacy_grid = version in {(2, 0), (2, 5)}
+        retained = scratch = 0
+
+        def reserve(
+            modality: str, images: Iterable[HfImageItem], kwargs: Mapping[str, object]
+        ) -> None:
+            nonlocal retained, scratch
+            processor = self.info.get_image_processor(**kwargs)
+            scale, patch = processor.scale_resolution, processor.patch_size
+            for image in images:
+                if isinstance(image, Image.Image):
+                    size = image.size
+                elif image.ndim == 3 and image.shape[0] in (1, 3):
+                    size = (image.shape[2], image.shape[1])
+                else:
+                    size = (image.shape[1], image.shape[0])
+
+                source_pixels = math.prod(size)
+                pixels = source_pixels
+                if legacy_grid or processor.slice_mode:
+                    grid = (
+                        processor.get_sliced_grid(size)
+                        if legacy_grid
+                        else processor.get_sliced_grid(size, processor.max_slice_nums)
+                    )
+                    pixels = math.prod(
+                        processor.find_best_resize(
+                            size, scale, patch, allow_upscale=grid is None
+                        )
+                    )
+                    if grid is not None:
+                        pixels += math.prod(
+                            processor.get_refine_size(
+                                size, grid, scale, patch, allow_upscale=True
+                            )
+                        )
+
+                # RGB source copies, float32 patches, and the final dtype cast.
+                output_bytes = pixels * 3 * 4
+                retained += source_pixels * 4 + 2 * output_bytes
+                conversion_bytes = source_pixels * 16
+                if not isinstance(image, Image.Image):
+                    conversion_bytes = max(
+                        conversion_bytes, image.nbytes + math.prod(image.shape)
+                    )
+                scratch = max(scratch, conversion_bytes, output_bytes)
+                if retained + scratch > limit:
+                    raise VLLMValidationError(
+                        f"{modality.capitalize()} preprocessing exceeds "
+                        f"VLLM_MAX_MEDIA_PREPROCESSING_BYTES={limit}.",
+                        parameter=modality,
+                    )
+
+        images = mm_items.get("image")
+        if isinstance(images, ImageProcessorItems) and images:
+            reserve(
+                "image", (image for image in images if image is not None), hf_kwargs
+            )
+
+        videos = mm_items.get("video")
+        if isinstance(videos, VideoProcessorItems) and videos:
+            reserve(
+                "video",
+                (frame for video in videos if video is not None for frame in video),
+                {**hf_kwargs, "max_slice_nums": self.info.get_video_max_slice_num()},
+            )
+
     def _apply_prompt_updates(
         self,
         token_ids: list[int],
@@ -1084,6 +1167,7 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
         mm_items: MultiModalDataItems,
         hf_kwargs: Mapping[str, object],
     ) -> BatchFeature:
+        self._validate_preprocessing_budget(mm_items, hf_kwargs)
         mm_data, hf_kwargs, passthrough_data = self._get_hf_mm_inputs(
             mm_items, hf_kwargs
         )
