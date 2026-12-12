@@ -8632,6 +8632,66 @@ def test_waiting_encoder_stall_kv_holder_keeps_drain_priority():
     assert stalled in scheduler.kv_holding_waiting
 
 
+@pytest.mark.parametrize(
+    "kv_exhausted", [False, True], ids=["lookahead", "kv-exhausted"]
+)
+def test_running_skip_releases_only_new_encoder_cache_hits(kv_exhausted):
+    """Skipping a running request preserves the prior chunk's encoder reference."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        long_prefill_token_threshold=1,
+        max_model_len=2048,
+        encoder_cache_size=576,
+        block_size=1 if kv_exhausted else 16,
+        num_blocks=2 if kv_exhausted else 10000,
+    )
+    scheduler.num_prefill_lookahead = 1 if kv_exhausted else 3
+    if kv_exhausted:
+        scheduler.scheduler_reserve_full_isl = False
+        scheduler.defer_block_free = True
+    manager = scheduler.encoder_cache_manager
+    owner, successor = create_requests(
+        2,
+        num_tokens=578,
+        mm_hashes_list=[["owner_image", "next_image"], ["successor_image"]],
+        mm_positions=[
+            [PlaceholderRange(0, 574), PlaceholderRange(574, 1)],
+            [PlaceholderRange(0, 574)],
+        ],
+        req_ids=["owner", "successor"],
+    )
+    manager.allocate(owner, 0)
+
+    running = create_requests(
+        1,
+        num_tokens=4,
+        mm_hashes_list=[["prior_image", "next_image"]],
+        mm_positions=[[PlaceholderRange(0, 2), PlaceholderRange(2, 1)]],
+        req_ids=["running"],
+    )[0]
+    scheduler.add_request(running)
+    scheduler.add_request(successor)
+    assert scheduler.schedule().num_scheduled_tokens == {"running": 1}
+    assert manager.get_cached_input_ids(running) == {0}
+
+    # Make the second image a hit before the running request's next step.
+    manager.free(owner)
+    assert manager.can_allocate(owner, 1, 576, 0)
+    manager.allocate(owner, 1)
+    manager.free(owner)
+    output = scheduler.schedule()
+
+    assert running.status == RequestStatus.RUNNING
+    assert manager.get_cached_input_ids(running) == {0}
+    if kv_exhausted:
+        assert not output.num_scheduled_tokens
+        assert "next_image" in manager.freeable
+    else:
+        assert output.num_scheduled_tokens == {"successor": 1}
+        assert "next_image" in output.free_encoder_mm_hashes
+
+
 def test_waiting_skip_releases_encoder_cache_hits_on_lookahead_zero():
     """Skipping a waiting request after an encoder hit must release its pin.
 

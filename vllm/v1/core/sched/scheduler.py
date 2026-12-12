@@ -885,7 +885,9 @@ class Scheduler(SchedulerInterface):
             )
             evictions: list[tuple[str, int]] = []
             new_encoder_compute_budget = encoder_compute_budget
+            new_cache_hits: list[int] | None = None
             if request.has_encoder_inputs:
+                new_cache_hits = []
                 (
                     encoder_inputs_to_schedule,
                     num_new_tokens,
@@ -900,6 +902,7 @@ class Scheduler(SchedulerInterface):
                     encoder_compute_budget,
                     shift_computed_tokens=self.num_prefill_lookahead,
                     publication_inputs=publication_inputs,
+                    new_cache_hits=new_cache_hits,
                 )
 
             # Multi-module MTP: avoid ending a prefill chunk within
@@ -909,6 +912,8 @@ class Scheduler(SchedulerInterface):
             )
 
             if num_new_tokens == 0:
+                for input_id in new_cache_hits or ():
+                    self.encoder_cache_manager.free_encoder_input(request, input_id)
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when
@@ -1032,6 +1037,9 @@ class Scheduler(SchedulerInterface):
                     # it was removed from `self.running`, so `req_index`
                     # already points at the next one.
                     continue
+                if request.status == RequestStatus.RUNNING:
+                    for input_id in new_cache_hits or ():
+                        self.encoder_cache_manager.free_encoder_input(request, input_id)
                 # Cannot schedule this request.
                 break
 
@@ -2281,6 +2289,7 @@ class Scheduler(SchedulerInterface):
         shift_computed_tokens: int,
         *,
         publication_inputs: list[int] | None = None,
+        new_cache_hits: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int], list[tuple[str, int]]]:
         with self.encoder_cache_manager.plan_evictions() as evictions:
             inputs = self._try_schedule_encoder_inputs(
@@ -2291,6 +2300,7 @@ class Scheduler(SchedulerInterface):
                 shift_computed_tokens=shift_computed_tokens,
                 pending_evictions=evictions,
                 publication_inputs=publication_inputs,
+                new_cache_hits=new_cache_hits,
             )
         return (*inputs, evictions)
 
@@ -2304,6 +2314,7 @@ class Scheduler(SchedulerInterface):
         *,
         pending_evictions: list[tuple[str, int]] | None = None,
         publication_inputs: list[int] | None = None,
+        new_cache_hits: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int]]:
         """Determine which encoder inputs need to be scheduled in the current step,
         and update `num_new_tokens` and encoder token budget accordingly.
@@ -2444,7 +2455,13 @@ class Scheduler(SchedulerInterface):
                 ):
                     return [], 0, encoder_compute_budget, [], []
 
+                already_referenced = (
+                    new_cache_hits is None
+                    or i in self.encoder_cache_manager.get_cached_input_ids(request)
+                )
                 if self.encoder_cache_manager.check_and_update_cache(request, i):
+                    if new_cache_hits is not None and not already_referenced:
+                        new_cache_hits.append(i)
                     # The encoder input is already computed and cached from a
                     # previous step.
                     continue
