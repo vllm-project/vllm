@@ -12,7 +12,7 @@ custom-write loaders are unsupported.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import NamedTuple
 
 import torch
@@ -22,6 +22,7 @@ _DEFAULT_PATCH_CHUNK_BYTES = 512 << 20
 __all__ = [
     "CheckpointWeightPatch",
     "load_checkpoint_weight_patches",
+    "validate_sparse_batch",
 ]
 
 
@@ -136,38 +137,52 @@ def _load_weight_chunk(
     return set() if loaded_names is None else set(loaded_names)
 
 
-def _sparse_batch_is_invalid(
-    batch: list[CheckpointWeightPatch], validate_unique_indices: bool
-) -> bool:
-    # NaN is reserved to mean "leave this checkpoint position unchanged,"
-    # so it cannot also be supplied as a new sparse value.
-    invalid = torch.isnan(torch.cat([patch.values for patch in batch])).any()
-
-    device = batch[0].values.device
-    patch_indices = []
-    for patch in batch:
-        assert patch.indices is not None
-        patch_indices.append(patch.indices.to(device=device))
-    indices = torch.cat(patch_indices)
-    lengths = torch.tensor([i.numel() for i in patch_indices], device=device)
-    ends = lengths.cumsum(0)
-    not_increasing = indices[1:] <= indices[:-1]
-    # A step from one patch into the next says nothing about either.
-    not_increasing[ends[:-1] - 1] = False
-    if not_increasing.any().item():
-        lowest = torch.stack([i.min() for i in patch_indices])
-        highest = torch.stack([i.max() for i in patch_indices])
-        if validate_unique_indices:
-            for i in patch_indices:
-                sorted_indices = torch.sort(i).values
-                invalid = invalid | (sorted_indices[1:] == sorted_indices[:-1]).any()
-    else:
-        # Strictly increasing indices cannot repeat, and the ends bound the rest.
-        lowest, highest = indices[ends - lengths], indices[ends - 1]
-    # Sparse indices address the flattened full checkpoint tensor.
-    limits = torch.tensor([math.prod(patch.shape) for patch in batch], device=device)
-    invalid = invalid | (lowest < 0).any() | (highest >= limits).any()
-    return bool(invalid.item())
+def validate_sparse_batch(
+    indices: torch.Tensor,
+    values: Iterable[torch.Tensor],
+    counts: Sequence[int],
+    numels: Sequence[int],
+    validate_unique_indices: bool = True,
+) -> None:
+    """Reject concatenated sparse patches (`counts[i]` indices into a tensor of
+    `numels[i]` elements each) with NaN values, out-of-range indices or, if
+    checked, an index repeated within a patch."""
+    device = indices.device
+    # NaN means "unchanged" on the native-loader path, so it is no value.
+    invalid = torch.zeros((), dtype=torch.bool, device=device)
+    for v in values:
+        if v.is_floating_point():
+            invalid |= torch.isnan(v).any()
+    sizes = [(c, n) for c, n in zip(counts, numels, strict=True) if c]
+    if sizes:
+        lengths = torch.tensor([c for c, _ in sizes], device=device)
+        limits = torch.tensor([n for _, n in sizes], device=device)
+        ends = lengths.cumsum(0)
+        not_increasing = indices[1:] <= indices[:-1]
+        # A step from one patch into the next says nothing about either.
+        not_increasing[ends[:-1] - 1] = False
+        if not_increasing.any().item():
+            patch = torch.repeat_interleave(
+                torch.arange(len(sizes), device=device),
+                lengths,
+                output_size=len(indices),
+            )
+            index = indices.long()
+            invalid |= (index < 0).any() | (index >= limits[patch]).any()
+            if validate_unique_indices:
+                key = torch.sort(patch * max(n for _, n in sizes) + index).values
+                invalid |= (key[1:] == key[:-1]).any()
+        else:
+            # Strictly increasing indices cannot repeat, and the ends bound the rest.
+            lowest, highest = indices[ends - lengths], indices[ends - 1]
+            invalid |= (lowest < 0).any() | (highest >= limits).any()
+    if invalid.item():
+        reasons = (
+            "NaN values, out-of-range indices, or duplicate indices"
+            if validate_unique_indices
+            else "NaN values or out-of-range indices"
+        )
+        raise ValueError(f"Sparse checkpoint patches contain {reasons}")
 
 
 def _validate_sparse_patches(
@@ -197,13 +212,15 @@ def _validate_sparse_patches(
         batches[-1].append(patch)
         batch_bytes += patch_bytes
 
-    if any(_sparse_batch_is_invalid(b, validate_unique_indices) for b in batches):
-        invalid_reasons = (
-            "NaN values, out-of-range indices, or duplicate indices"
-            if validate_unique_indices
-            else "NaN values or out-of-range indices"
+    for batch in batches:
+        device = batch[0].values.device
+        validate_sparse_batch(
+            torch.cat([p.indices.to(device) for p in batch if p.indices is not None]),
+            [torch.cat([p.values for p in batch])],
+            [p.values.numel() for p in batch],
+            [math.prod(p.shape) for p in batch],
+            validate_unique_indices,
         )
-        raise ValueError(f"Sparse checkpoint patches contain {invalid_reasons}")
 
 
 @torch.no_grad()
