@@ -13979,21 +13979,23 @@ async fn finish_weight_update_compares_weights_against_baseline() {
                 Value::from("tp0:a"),
                 Value::from("1"),
             )])]);
-            for (method, result) in [
-                ("finish_weight_update", Value::Array(vec![Value::Nil])),
-                ("compute_weight_checksums", workers),
-            ] {
-                let utility = recv_engine_message(dealer).await;
-                let payload = decode_value(&utility[1]).expect("decode utility payload");
-                let array = payload.as_array().expect("utility payload array");
-                assert_eq!(
-                    array[3].as_array().expect("rpc args")[0],
-                    Value::from(method)
-                );
-                let call_id = array[1].as_u64().expect("call id");
-                let envelope = UtilityResultEnvelope::without_type_info(result);
-                send_outputs(push, utility_outputs(call_id, envelope)).await;
-            }
+            let utility = recv_engine_message(dealer).await;
+            let payload = decode_value(&utility[1]).expect("decode utility payload");
+            let array = payload.as_array().expect("utility payload array");
+            assert_eq!(array[2], Value::from("finish_weight_update"));
+            let call_id = array[1].as_u64().expect("call id");
+            send_outputs(push, utility_outputs(call_id, utility_none_result())).await;
+
+            let utility = recv_engine_message(dealer).await;
+            let payload = decode_value(&utility[1]).expect("decode utility payload");
+            let array = payload.as_array().expect("utility payload array");
+            assert_eq!(
+                array[3].as_array().expect("rpc args")[0],
+                Value::from("compute_weight_checksums")
+            );
+            let call_id = array[1].as_u64().expect("call id");
+            let envelope = UtilityResultEnvelope::without_type_info(workers);
+            send_outputs(push, utility_outputs(call_id, envelope)).await;
         })
     })
     .await;
@@ -15334,8 +15336,8 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
                 let args: serde_json::Value =
                     rmpv::ext::from_value(array[3].clone()).expect("decode args");
                 calls.push(format!("{} {args}", array[2].as_str().expect("method")));
-                let result = if array[2] == Value::from("get_weight_version") {
-                    utility_result_value("step-2")
+                let result = if array[2] == Value::from("get_weight_info") {
+                    utility_result_value(("step-2", "committed"))
                 } else if array[2] == Value::from("collective_rpc") {
                     utility_result_value(vec![(), ()])
                 } else {
@@ -15349,12 +15351,12 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
                     "collective_rpc [\"start_weight_update\",null,[],{}]",
                     "collective_rpc [\"update_weights\",null,[],{\"update_info\":{\"names\":[\"model.embed_tokens.weight\"],\"dtype_names\":[\"bfloat16\"],\"shapes\":[[32,16]],\"is_checkpoint_format\":true}}]",
                     "collective_rpc [\"update_weights\",null,[],{\"update_info\":[{\"rank\":0,\"ipc_handles_pickled\":\"opaque-handle-0\"},{\"rank\":1,\"ipc_handles_pickled\":\"opaque-handle-1\"}]}]",
-                    "collective_rpc [\"finish_weight_update\",null,[],{}]",
-                    "set_weight_version [\"step-1\"]",
-                    "collective_rpc [\"start_draft_weight_update\",null,[],{}]",
-                    "collective_rpc [\"finish_weight_update\",null,[],{}]",
+                    "finish_weight_update [\"step-1\"]",
+                    "commit_weight_version [\"step-1\"]",
+                    "collective_rpc [\"start_draft_weight_update\",null,[],{\"weight_version\":\"step-2\"}]",
+                    "finish_weight_update [null]",
                     "set_weight_version [\"step-2\"]",
-                    "get_weight_version []",
+                    "get_weight_info []",
                     "collective_rpc [\"shutdown_weight_transfer_engine\",null,[],{}]",
                 ]
             "#]].assert_debug_eq(&calls);
@@ -15396,7 +15398,11 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
             "/finish_weight_update",
             Some(json!({"weight_version": "step-1"})),
         ),
-        ("POST", "/start_draft_weight_update", None),
+        (
+            "POST",
+            "/start_draft_weight_update",
+            Some(json!({"weight_version": "step-2"})),
+        ),
         ("POST", "/finish_weight_update", None),
         (
             "POST",
@@ -15455,7 +15461,7 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
             "{\"message\":\"Draft weight update started\"}",
             "{\"message\":\"Weight update finished\"}",
             "{\"success\":true,\"new_version\":\"step-2\"}",
-            "{\"weight_version\":\"step-2\"}",
+            "{\"weight_version\":\"step-2\",\"state\":\"committed\"}",
             "{\"message\":\"Weight transfer shut down\"}",
         ]
     "#]]
@@ -15484,6 +15490,8 @@ async fn weight_transfer_routes_reject_invalid_payloads_before_engine_calls() {
         ("/update_weights", r#"{"update_info":null}"#),
         ("/update_weights", r#"{"update_info":1}"#),
         ("/update_weights", r#"{"update_info":[{},null]}"#),
+        ("/start_weight_update", "{"),
+        ("/start_draft_weight_update", r#"{"weight_version":1}"#),
         ("/finish_weight_update", "{"),
         ("/finish_weight_update", r#"{"weight_version":1}"#),
         ("/update_weight_version", "{}"),
@@ -15525,11 +15533,8 @@ async fn weight_transfer_routes_do_not_commit_version_when_finish_fails() {
             let utility = recv_engine_message(dealer).await;
             let payload = decode_value(&utility[1]).expect("decode utility");
             let array = payload.as_array().expect("utility array");
-            assert_eq!(array[2], Value::from("collective_rpc"));
-            assert_eq!(
-                array[3].as_array().expect("args")[0],
-                Value::from("finish_weight_update")
-            );
+            assert_eq!(array[2], Value::from("finish_weight_update"));
+            assert_eq!(array[3], Value::from(vec![Value::from("step-1")]));
             send_outputs(
                 push,
                 UtilityCallOutput {
@@ -15546,12 +15551,12 @@ async fn weight_transfer_routes_do_not_commit_version_when_finish_fails() {
             let utility = recv_engine_message(dealer).await;
             let payload = decode_value(&utility[1]).expect("decode utility");
             let array = payload.as_array().expect("utility array");
-            assert_eq!(array[2], Value::from("get_weight_version"));
+            assert_eq!(array[2], Value::from("get_weight_info"));
             send_outputs(
                 push,
                 utility_outputs(
                     array[1].as_u64().expect("call id"),
-                    utility_result_value("step-0"),
+                    utility_result_value(("step-0", "poisoned")),
                 ),
             )
             .await;
@@ -15593,7 +15598,7 @@ async fn weight_transfer_routes_do_not_commit_version_when_finish_fails() {
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).expect("decode json"),
-        json!({"weight_version": "step-0"})
+        json!({"weight_version": "step-0", "state": "poisoned"})
     );
     engine_task.await.expect("mock engine task");
 }

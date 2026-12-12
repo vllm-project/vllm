@@ -231,7 +231,7 @@ For further details on Weight Transfer, please refer to [this page](../../traini
 - `/update_weights` - Update model weights (can alter model behavior)
 - `/finish_weight_update` - Finalizes the weight update
 - `/update_weight_version` - Set the weight version without updating model weights
-- `/weight_info` - Get the latest committed weight version
+- `/weight_info` - Get the latest committed weight version and the state weight updates left the model in
 - `/get_world_size` - Get distributed world size
 
 ### Collective RPC

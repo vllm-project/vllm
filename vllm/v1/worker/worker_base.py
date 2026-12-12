@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import get_current_attn_backends
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.cache import worker_receiver_cache_from_config
@@ -227,6 +228,10 @@ class WorkerBase:
         """Whether a weight update started and has not finished successfully,
         so the model weights may be incomplete."""
         return False
+
+    def get_weight_update_state(self) -> str:
+        """The state weight update sessions left the model in."""
+        return WeightUpdateState.COMMITTED.value
 
     def apply_model(self, fn: Callable[[nn.Module], _R]) -> _R:
         """Apply a function on the model inside this worker."""

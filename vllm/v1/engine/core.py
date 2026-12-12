@@ -36,6 +36,7 @@ from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -170,6 +171,12 @@ class EngineCore:
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
         self._weight_version = "default"
+        # The version the last finished weight update committed, cleared by any
+        # later finish or manual version change.
+        self._finished_weight_version: str | None = None
+        # The version a finished weight update waits to commit, while the old
+        # version still names the new weights.
+        self._uncommitted_weight_version: str | None = None
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -1292,10 +1299,48 @@ class EngineCore:
 
     def set_weight_version(self, weight_version: str) -> None:
         self._weight_version = weight_version
+        self._finished_weight_version = None
+        self._uncommitted_weight_version = None
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        """Finish the open weight update on every worker. The caller commits
+        `weight_version` with `commit_weight_version` once every engine has
+        finished.
+
+        Repeating a finish that committed `weight_version` does nothing while
+        no update is open or has failed since, so a caller can retry a finish
+        whose reply it lost."""
+        if (
+            weight_version is not None
+            and weight_version == self._finished_weight_version
+            and not any(self.collective_rpc("has_incomplete_weight_update"))
+        ):
+            return
+        self._finished_weight_version = None
+        self.collective_rpc("finish_weight_update")
+        self._uncommitted_weight_version = weight_version
+
+    def commit_weight_version(self, weight_version: str) -> None:
+        """Commit the version of an update that every engine has finished."""
+        self._weight_version = self._finished_weight_version = weight_version
+        self._uncommitted_weight_version = None
 
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
         return self._weight_version
+
+    def get_weight_update_state(self) -> str:
+        """Return the worst state weight updates left any worker in, or
+        INCOMPLETE while a finished update waits to commit its version."""
+        states = self.collective_rpc("get_weight_update_state")
+        if self._uncommitted_weight_version is not None:
+            states.append(WeightUpdateState.INCOMPLETE)
+        return WeightUpdateState.worst(states).value
+
+    def get_weight_info(self) -> tuple[str, str]:
+        """Return the committed weight version and the weight update state,
+        read in one call so that no update can land between them."""
+        return self._weight_version, self.get_weight_update_state()
 
     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
         """Preprocess the request.
