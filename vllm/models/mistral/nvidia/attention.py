@@ -165,6 +165,7 @@ class MistralMLAAttention(nn.Module):
             index_group_builder=index_group_builder,
             kv_sharing_target_layer_name=kv_sharing_target_layer_name,
             non_causal_multi_token_decode=non_causal,
+            shardq_eligible=not non_causal,
             sliding_window=sliding_window,
         )
 
