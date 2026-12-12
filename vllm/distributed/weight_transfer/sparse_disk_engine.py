@@ -459,13 +459,9 @@ class _HostCopy:
 
     def load(self, model: torch.nn.Module) -> None:
         """Copy the whole part into the model and report it loaded."""
-        from vllm.model_executor.model_loader.reload.direct import mark_loaded
-
         for dst, src in self.pairs:
             dst.copy_(src, non_blocking=src.dtype == dst.dtype)
-        for name in self.parts:
-            for w in self.plan.entries[name].writes or ():
-                mark_loaded(model, f"{w.module}.{w.tensor}" if w.module else w.tensor)
+        self.plan.mark_delivered(model)
         if self.fallbacks:
             model.load_weights(
                 [

@@ -107,6 +107,7 @@ def _metadata(shapes: dict) -> list[ParamMeta]:
 
 def _cold_start(make, weights):
     model = make()
+    track_loaded_params(model)  # so finish checks each update is complete
     model.load_weights(weights.items())
     process_weights_after_loading(model, _MODEL_CONFIG, _CPU)
     return model
@@ -333,19 +334,31 @@ def _toy_model():
 
 
 def test_planned_update_is_checked_for_completeness():
-    """Names the plan copies count as loaded; one left out fails at finish."""
-    model = _toy_model()
-    track_loaded_params(model)  # as a direct-mode cold start does
-    model.load_weights(_checkpoint(_TOY_SHAPES, seed=0).items())
-    process_weights_after_loading(model, _MODEL_CONFIG, _CPU)
-    start_reload(model)
-    plan = _plan(model, _TOY_SHAPES)
+    """A plan whose names miss a parameter cold start loaded is refused as an
+    update without it is; an update that leaves a declared name out is
+    refused at finish, by that name, and a failed update's deliveries do not
+    carry over to the next."""
+    model = _cold_start(_toy_model, _checkpoint(_TOY_SHAPES, seed=0))
     new = _checkpoint(_TOY_SHAPES, seed=1)
+    partial = {n: t for n, t in new.items() if n != "proj.weight"}
+    start_reload(model)
+    model.load_weights(partial.items())
+    with pytest.raises(RuntimeError, match=r"did not load 1 .*proj\.weight") as e:
+        finish_reload(model, _MODEL_CONFIG, _CPU)
+    start_reload(model)
+    with pytest.raises(RuntimeError) as planned:
+        plan_loads(model, _metadata({n: _TOY_SHAPES[n] for n in partial}))
+    assert str(planned.value) == str(e.value)
+
+    plan = _plan(model, _TOY_SHAPES)
     _planned_reload(model, plan, new)
     assert plan.get_dest("proj.weight")  # a direct name
     start_reload(model)
-    partial = {n: t for n, t in new.items() if n != "proj.weight"}
-    with pytest.raises(RuntimeError, match=r"did not load 1 .*proj\.weight"):
+    load_planned(model, plan, new.items())  # an update that fails before finish
+    start_reload(model)
+    _planned_reload(model, plan, new)  # its retry counts every name again
+    start_reload(model)
+    with pytest.raises(RuntimeError, match=r"did not deliver 1 .*proj\.weight"):
         _planned_reload(model, plan, partial)
 
 
@@ -644,9 +657,21 @@ def test_copy_time_dtype_change_stays_direct(loader, sent, held, cast):
     assert dest.dtype == (cast or sent)
 
 
+def test_write_through_a_byte_view_stays_direct():
+    """MegaMoE scales: an int32 parameter written through a transient uint8
+    view. Only a loader that re-types the parameter itself falls back."""
+    make, _ = _single(
+        lambda p, w: p.unsqueeze(-1).view(U8).copy_(w.unflatten(-1, (-1, 4))),
+        shape=(2,),
+        dtype=torch.int32,
+    )
+    _, plan = _check_plan_equals_cold_start(make, {"layer.weight": ((8,), U8)})
+    assert plan.get_dest("layer.weight") is not None
+
+
 def test_tensors_sharing_one_storage():
     """Two checkpoint tensors on one storage: each write lands in its own
-    tensor, whichever tensor names the storage."""
+    tensor, whichever tensor names the storage, and both count as loaded."""
 
     def make():
         model = _Toy()
@@ -664,6 +689,23 @@ def test_tensors_sharing_one_storage():
         assert dest.data_ptr() == getattr(model, name).weight.data_ptr()
 
 
+def test_write_into_a_view_of_a_fused_tensor_loads_both():
+    """A shard of fused `f` that also has its own checkpoint view `a`
+    (registered first): the update counts as loading `f`, as cold start did."""
+
+    def make():
+        model = _Toy()
+        model.a, model.f = _Layer(), _Layer()
+        model.f.weight = _param(4, 4, loader=lambda p, w, shard: p[:2].copy_(w))
+        model.a.weight = torch.nn.Parameter(
+            model.f.weight.data[:2], requires_grad=False
+        )
+        model.stacked = {"x": ("f.weight", 0)}
+        return model
+
+    _check_plan_equals_cold_start(make, {"x": ((2, 4), BF16)})
+
+
 def _two_names(loader_a):
     """`a` through `loader_a`, `b` a plain copy."""
 
@@ -678,11 +720,17 @@ def _two_names(loader_a):
     return make, {"a.weight": ((4,), BF16), "b.weight": ((4,), BF16)}
 
 
-def test_value_read_falls_back_and_the_bake_continues():
+@pytest.mark.parametrize("first", [True, False])
+def test_value_read_falls_back_and_the_bake_continues(first):
+    """Also when the stop hides what `load_weights` loaded for an earlier
+    name: that name stays direct and its updates still count as complete."""
+
     def loader(model, param, loaded):
         param.copy_(loaded if bool(loaded.sum() > 0) else -loaded)
 
     make, shapes = _two_names(loader)
+    if not first:
+        shapes = dict(reversed(shapes.items()))
     _, plan = _check_plan_equals_cold_start(make, shapes)
     assert "reads tensor values" in (plan.entries["a.weight"].reason or "")
     assert plan.get_dest("b.weight") is not None
@@ -706,6 +754,39 @@ def test_meta_failure_is_not_called_a_value_read():
     reason = plan.entries["a.weight"].reason or ""
     assert "fails on meta" in reason and "reads tensor values" not in reason
     assert plan.get_dest("b.weight") is not None
+
+
+def test_a_bake_stop_keeps_the_completeness_check():
+    """`a` stops the bake after `b`, so the plan rebakes without it: a full
+    update counts `b` loaded, one without `b` is refused, and a plan missing
+    `c` is refused at its first update's finish."""
+
+    def loader(model, param, loaded):
+        param.copy_(loaded if bool(loaded.sum() > 0) else -loaded)
+
+    make_two, shapes = _two_names(loader)
+
+    def make():
+        model = make_two()
+        model.c = _Layer()
+        model.c.weight = _param(4)
+        return model
+
+    full = {**dict(reversed(shapes.items())), "c.weight": ((4,), BF16)}
+    model = _cold_start(make, _checkpoint(full, 0))
+    start_reload(model)
+    plan = plan_loads(model, _metadata(full))
+    _planned_reload(model, plan, _checkpoint(full, 1))
+    start_reload(model)
+    without_b = {n: t for n, t in _checkpoint(full, 2).items() if n != "b.weight"}
+    with pytest.raises(RuntimeError, match=r"did not deliver 1 .*b\.weight"):
+        _planned_reload(model, plan, without_b)
+
+    declared = dict(reversed(shapes.items()))  # no `c`
+    start_reload(model)
+    plan = plan_loads(model, _metadata(declared))
+    with pytest.raises(RuntimeError, match=r"did not load 1 .*c\.weight"):
+        _planned_reload(model, plan, _checkpoint(declared, 3))
 
 
 class _Paired(_Toy):
@@ -783,6 +864,27 @@ def test_a_stop_resumes_without_replaying_names():
     with pytest.raises(RuntimeError, match=r"write nothing themselves.*weight_b"):
         plan_loads(model, _metadata(shapes))
     assert model.pending == []
+
+
+class _PairedThenValueRead(_Paired):
+    """Combines the stashed `weight_a` into `weight_b`'s write, then reads
+    `weight_b`'s values."""
+
+    def load_weights(self, weights):
+        for name, w in weights:
+            if name == "layer.weight_a":
+                self.pending.append(w)
+            else:
+                self.layer.weight.copy_(self.pending.pop() + w)
+                bool(w.sum() > 0)
+
+
+def test_a_fallback_caused_by_a_stopped_name_stays_one():
+    """`weight_b` stops the bake after combining `weight_a`; the rebake
+    without `weight_b` only stashes `weight_a`, which must still fall back."""
+    shapes = {"layer.weight_a": ((4,), BF16), "layer.weight_b": ((4,), BF16)}
+    _, plan = _check_plan_equals_cold_start(_PairedThenValueRead, shapes)
+    assert all(plan.get_dest(n) is None for n in shapes)
 
 
 def test_a_trace_kept_past_planning_fails_loudly(monkeypatch):

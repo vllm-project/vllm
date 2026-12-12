@@ -49,6 +49,8 @@ class Target:
     tensor: str
     real: torch.Tensor
     byte_offset: int  # in its storage, as `begin_direct_reload` viewed it
+    storage: int
+    dtype: torch.dtype  # as `begin_direct_reload` restored it
 
 
 class Targets:
@@ -62,9 +64,11 @@ class Targets:
         for name, t in loadable_tensors(model):
             if hasattr(t, "_ckpt"):
                 module, _, key = name.rpartition(".")
-                target = Target(module, key, t, t.storage_offset() * t.dtype.itemsize)
+                storage = t.untyped_storage()._cdata
+                offset = t.storage_offset() * t.dtype.itemsize
+                target = Target(module, key, t, offset, storage, t.dtype)
                 # writes into a storage are labelled with its first target
-                self.by_storage.setdefault(t.untyped_storage()._cdata, target)
+                self.by_storage.setdefault(storage, target)
                 self.by_name[(module, key)] = target
 
 
@@ -296,9 +300,9 @@ def _bake(
     the loader (a value read, an op that fails on meta) unwinds the model's
     `load_weights`; it falls back, and `load_weights` is called again
     with the names after it, on the same sink. Loaders handle each name as it
-    arrives, so nothing is replayed.
+    arrives, so nothing is replayed within a bake.
     Module state a loader sets stays: it is what that loader would leave on
-    the `load_weights` path."""
+    the `load_weights` path, and a second bake (`trace_loads`) starts from it."""
     sink = _PlanSink(targets)
     names = list(metas)
 
@@ -337,21 +341,51 @@ class Traced:
     copies: dict[str, list[Copy]]  # per name
     reasons: dict[str, str]  # fallback names and why
     lonely: list[str]  # fallbacks that wrote nothing
+    stopped: list[str]  # names that stopped their loader
 
 
 def trace_loads(
     model: torch.nn.Module, metas: dict[str, "ParamMeta"], targets: Targets
 ) -> Traced:
-    """Bake all names (see `_bake`). A name that stopped the loader falls
-    back; what it recorded before stopping is dropped."""
+    """Bake all names (see `_bake`); names that stop the loader fall back. A
+    stop unwinds `load_weights` and loses what it reported, so bake again
+    without the stopped names until one call handles all the others. A
+    fallback in any bake stays one: its cause may have been a stopped name."""
+    stops: dict[str, str] = {}
+    fallback: dict[str, str] = {}
+    wrote: set[str] = set()
+    bakes = 0
     try:
-        sink = _bake(model, metas, targets)
+        while True:  # each repeat drops at least one name
+            bakes += 1
+            if model.__dict__.get("_loaded_params") is not None:
+                model._loaded_params = set()  # this bake's report only
+            rest = {n: m for n, m in metas.items() if n not in stops}
+            sink = _bake(model, rest, targets)
+            fallback = sink.fallback | fallback
+            wrote |= sink.wrote
+            if not sink.stops:
+                break
+            stops |= sink.stops
     except Exception as e:
         raise RuntimeError(f"load plan: tracing load_weights failed: {e!r}") from e
-    reasons = dict(sink.stops)
-    for name in reasons:
-        sink.copies.pop(name, None)
-    lonely = [n for n in sink.fallback if n not in sink.wrote and n not in reasons]
-    for name, reason in sink.fallback.items():
+    if stops:
+        logger.info(
+            "load plan: %d names stop the bake; baked %d times", len(stops), bakes
+        )
+    reasons = dict(stops)
+    lonely = [n for n in fallback if n not in wrote and n not in reasons]
+    for name, reason in fallback.items():
         reasons.setdefault(name, reason)
-    return Traced(sink.copies, reasons, lonely)
+    # A plan replays copies, not a loader's `param.data = <view in another dtype>`.
+    retyped = {
+        t.storage: t for t in targets.by_name.values() if t.real.dtype != t.dtype
+    }
+    for name, copies in sink.copies.items():
+        for t in (retyped[c.storage] for c in copies if c.storage in retyped):
+            reasons.setdefault(
+                name,
+                f"its loader re-views a {t.dtype} checkpoint tensor as "
+                f"{t.real.dtype}, which a plan cannot replay",
+            )
+    return Traced(sink.copies, reasons, lonely, list(stops))

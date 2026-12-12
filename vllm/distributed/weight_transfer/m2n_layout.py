@@ -33,8 +33,6 @@ class M2NDestination:
     shape: tuple[int, ...] = ()
     tensor: torch.Tensor | None = None
     copies: tuple[tuple[tuple[slice, ...], torch.Tensor], ...] = ()
-    loaded: tuple[str, ...] = ()
-    """Runtime targets this receive completes, for `mark_loaded`."""
 
 
 def _destination_box(

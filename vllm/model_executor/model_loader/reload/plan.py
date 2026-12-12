@@ -33,7 +33,12 @@ from vllm.logger import init_logger
 from vllm.model_executor.utils import storage_view
 
 from .bake import Copy, Targets, Traced, trace_loads
-from .direct import direct_reload_active, mark_loaded, reloads_directly
+from .direct import (
+    check_loads_complete,
+    direct_reload_active,
+    mark_loaded,
+    reloads_directly,
+)
 from .geometry import (
     Box,
     Fallback,
@@ -69,6 +74,29 @@ class Entry:
 class LoadPlan:
     entries: dict[str, Entry]  # per declared name, in metadata order
     dests: dict[str, Dest]  # live tensors built at plan_loads; not data
+    # parameters `load_weights` reported for the declared names when baked;
+    # None: the model does not report them
+    loads: frozenset[str] | None = None
+
+    def mark_delivered(
+        self, model: torch.nn.Module, names: Iterable[str] | None = None
+    ) -> None:
+        """Record checkpoint names this update delivered (`None`: every
+        declared name). Once all have arrived, report `loads` loaded for
+        `finish_reload`'s completeness check, which refuses an update that
+        left a declared name out."""
+        pending = model.__dict__.get("_plan_pending")
+        if pending is None:
+            pending = model._plan_pending = set(self.entries)
+        if not pending:
+            return
+        if names is None:
+            pending.clear()
+        else:
+            pending.difference_update(names)
+        if not pending:
+            for name in self.loads or ():
+                mark_loaded(model, name)
 
     def get_boxes(self, name: str) -> tuple[Box, ...] | None:
         """Parts of the checkpoint tensor this rank needs; `None`: nothing.
@@ -122,17 +150,17 @@ def plan_loads(model: torch.nn.Module, metadata: "Iterable[ParamMeta]") -> LoadP
         if meta.name in metas:
             raise ValueError(f"load plan: {meta.name!r} is declared twice")
         metas[meta.name] = meta
-    # TODO(#54477 F2): refuse when a name of the required set (cold-start
-    # checkpoint names minus `is_unused_checkpoint_weight` and
-    # VLLM_DIRECT_RELOAD_EXCLUDE_REGEX) is missing from `metas`.
 
     t0 = time.perf_counter()
     targets = Targets(model)
-    # the trace loads nothing: keep it out of the update's completeness record
+    # the trace loads nothing: keep it out of the update's completeness
+    # record, and collect what `load_weights` reports for the declared names
     loaded = model.__dict__.pop("_loaded_params", None)
+    model._loaded_params = set()
     try:
         traced = trace_loads(model, metas, targets)
     finally:
+        reported = model.__dict__.pop("_loaded_params", None)
         if loaded is not None:
             model._loaded_params = loaded
     if traced.lonely:
@@ -150,7 +178,8 @@ def plan_loads(model: torch.nn.Module, metadata: "Iterable[ParamMeta]") -> LoadP
         for name, e in entries.items()
         if e.writes is not None
     }
-    plan = LoadPlan(entries=entries, dests=dests)
+    loads = _check_coverage(model, reported, traced)
+    plan = LoadPlan(entries=entries, dests=dests, loads=loads)
     _report(plan, time.perf_counter() - t0)
     return plan
 
@@ -173,6 +202,7 @@ def load_planned(
     held = 0
     for name, full in weights:
         dest = plan.get_dest(name)
+        plan.mark_delivered(model, (name,))
         if dest is None:
             fallbacks.append((name, full))
             continue
@@ -181,8 +211,6 @@ def load_planned(
             batch[name, k] = (tensor, part.reshape(tensor.shape))
         if dest:
             held += full.nbytes
-        for w in plan.entries[name].writes or ():  # loaded without load_weights
-            mark_loaded(model, f"{w.module}.{w.tensor}" if w.module else w.tensor)
         # Bounds how many source tensors a streaming caller keeps alive.
         if held > _FLUSH_BYTES:
             _copy_all(batch)
@@ -211,6 +239,21 @@ def _copy_all(batch: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]]) -
                 raise RuntimeError(
                     f"load_planned: copying {name!r} into its destination failed: {e}"
                 ) from e
+
+
+def _check_coverage(
+    model: torch.nn.Module, reported: set[str] | None, traced: Traced
+) -> frozenset[str] | None:
+    """Raise unless the declared names load every parameter cold start
+    loaded, as `finish_reload` would; return the parameters they load."""
+    if reported is None:
+        return None
+    # Stopped names report only when they load for real, so the first
+    # update's finish checks; empty required params: a dummy start.
+    if not traced.stopped and model.__dict__.get("_required_params"):
+        preserved = model.__dict__.get("_preserved_params", ())
+        check_loads_complete(model, reported, preserved)
+    return frozenset(reported)
 
 
 def check_plannable(model: torch.nn.Module) -> None:

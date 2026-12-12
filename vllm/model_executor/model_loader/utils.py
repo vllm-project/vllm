@@ -161,7 +161,8 @@ def process_weights_after_loading(
     maybe_retie_word_embeddings(model, model_config)
 
     if direct_reload_enabled():
-        record_checkpoint_layout(model)  # cold start only; reloads reuse it
+        # cold start only; reloads reuse it
+        record_checkpoint_layout(model, model_config)
 
     ckpt_modules = model.__dict__.get("_ckpt_modules")
     for name, module in ckpt_modules.items() if ckpt_modules else model.named_modules():
