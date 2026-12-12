@@ -749,6 +749,15 @@ For additional cross-tenant isolation, set `cache_salt` on each request (see [Pr
 - **Single-tenant deployments**: Ensure UUIDs are unique per distinct media content. `cache_salt` is unnecessary when there is no cross-tenant threat.
 - **Default behavior**: Omitting `uuid` uses a hash of the media bytes as the cache identity, which requires hashing the media on every request. This avoids accidental collisions between callers, but it does not isolate tenants from each other. See [Multi-Tenant Deployments](#multi-tenant-deployments).
 
+## Client-Provided Sampling Seeds
+
+When a request includes an explicit `seed`, vLLM stores it in `SamplingStates` (`vllm/v1/worker/gpu/sample/states.py`) and passes it directly to the deterministic MurmurHash3-based Gumbel-max sampler (`vllm/v1/worker/gpu/sample/gumbel.py`) without mixing in a deployment secret.
+
+This behavior is intentional so callers can obtain reproducible outputs across requests. However, in deployments exposed to untrusted clients:
+
+- An attacker who supplies chosen `seed` and `temperature` values and repeats prompts can reconstruct the per-token sampling noise and infer underlying token probabilities even when `logprobs` is disabled (`logprobs=False`).
+- If your threat model requires keeping the output probability distribution confidential from API callers, strip or overwrite client-supplied `seed` values at an API gateway or proxy before forwarding requests to vLLM.
+
 ## Reporting Security Vulnerabilities
 
 If you believe you have found a security vulnerability in vLLM, please report it following the project's security policy. For more information on how to report security issues and the project's security policy, please see the [vLLM Security Policy](https://github.com/vllm-project/vllm/blob/main/SECURITY.md).

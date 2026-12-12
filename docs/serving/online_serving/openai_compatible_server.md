@@ -157,6 +157,9 @@ Code example: [examples/basic/online_serving/openai_completion_client.py](../../
 
 The following [sampling parameters](../../api/README.md#inference-parameters) are supported.
 
+!!! note "Client-provided `seed` and output confidentiality"
+    If untrusted callers can choose `seed` and `temperature` and repeat prompts, deterministic sampling can leak token probability information even when `logprobs` is disabled. See [Client-Provided Sampling Seeds](../../usage/security.md#client-provided-sampling-seeds).
+
 ??? code
 
     ```python
@@ -234,6 +237,9 @@ With `--reasoning-parser`, `/v1/chat/completions/batch` sums `reasoning_tokens` 
 
 The following [sampling parameters](../../api/README.md#inference-parameters) are supported.
 
+!!! note "Client-provided `seed` and output confidentiality"
+    If untrusted callers can choose `seed` and `temperature` and repeat prompts, deterministic sampling can leak token probability information even when `logprobs` is disabled. See [Client-Provided Sampling Seeds](../../usage/security.md#client-provided-sampling-seeds).
+
 ??? code
 
     ```python
@@ -265,6 +271,9 @@ token IDs, so a separate `/tokenize` call is not needed.
 In addition to the OpenAI request fields, the Responses API forwards vLLM
 [sampling parameters](../../api/README.md#inference-parameters) such as `top_k`,
 `min_p`, `min_tokens`, `repetition_penalty`, `seed`, `stop`, and `ignore_eos` to the engine.
+
+!!! note "Client-provided `seed` and output confidentiality"
+    See [Client-Provided Sampling Seeds](../../usage/security.md#client-provided-sampling-seeds) if you accept arbitrary `seed` values from untrusted callers.
 
 #### Extra parameters
 
