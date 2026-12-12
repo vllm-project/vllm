@@ -11,6 +11,35 @@ from ....utils import RemoteOpenAIServer
 MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
 
 
+@pytest.mark.asyncio
+async def test_stream_prompt_metadata_only_in_first_chunk(server):
+    async with server.get_async_client() as client:
+        stream = await client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "Say hello."}],
+            max_tokens=1,
+            seed=0,
+            top_p=1.0,
+            extra_body={
+                "top_k": -1,
+                "return_prompt_text": True,
+                "return_token_ids": True,
+            },
+            n=2,
+            stream=True,
+        )
+        chunks = [chunk.model_dump() async for chunk in stream]
+
+    assert "Say hello." in chunks[0]["prompt_text"]
+    assert chunks[0]["prompt_token_ids"]
+    assert all("prompt_text" not in chunk for chunk in chunks[1:])
+    assert all("prompt_token_ids" not in chunk for chunk in chunks[1:])
+    choice_indices = {
+        choice["index"] for chunk in chunks for choice in chunk["choices"]
+    }
+    assert choice_indices == {0, 1}
+
+
 @pytest.fixture(scope="module")
 def server():
     args = [

@@ -594,9 +594,6 @@ class OpenAIServingChat(GenerateBaseServing):
                     # the role
                     role = self.get_chat_request_role(request)
 
-                    # ``res.prompt`` is the rendered chat-templated prompt
-                    prompt_text = res.prompt if request.return_prompt_text else None
-
                     # NOTE num_choices defaults to 1 so this usually executes
                     # once per request
                     for i in range(num_choices):
@@ -610,20 +607,22 @@ class OpenAIServingChat(GenerateBaseServing):
                             finish_reason=None,
                         )
 
-                        # return prompt_token_ids at the first chunk ever
                         chunk = ChatCompletionStreamResponse(
                             id=request_id,
                             object=chunk_object_type,
                             created=created_time,
                             choices=[choice_data],
                             model=model_name,
-                            prompt_token_ids=(
+                        )
+                        if i == 0:
+                            chunk.prompt_token_ids = (
                                 res.prompt_token_ids
                                 if request.return_token_ids
                                 else None
-                            ),
-                            prompt_text=prompt_text,
-                        )
+                            )
+                            chunk.prompt_text = (
+                                res.prompt if request.return_prompt_text else None
+                            )
 
                         # if continuous usage stats are requested, add it
                         if include_continuous_usage:

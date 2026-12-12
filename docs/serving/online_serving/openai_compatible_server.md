@@ -220,6 +220,10 @@ see our [Multimodal Inputs](../../features/multimodal_inputs.md) guide for more 
 
 Code example: [examples/basic/online_serving/openai_chat_completion_client.py](../../../examples/basic/online_serving/openai_chat_completion_client.py)
 
+When streaming chat completions, the requested `prompt_text` and
+`prompt_token_ids` appear only on the first chunk, even when `n` is greater
+than one.
+
 `/v1/chat/completions/batch` uses the same `VLLM_MAX_COMPLETION_PROMPTS`
 limit as `/v1/completions`. It accepts up to 1,024 conversations in the outer
 `messages` list by default. Set the variable to a positive integer before
