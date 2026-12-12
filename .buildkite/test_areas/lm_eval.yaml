@@ -11,8 +11,9 @@ steps:
   - csrc/
   - vllm/model_executor/layers/quantization
   autorun_on_main: true
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-small.yaml
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-small.yaml
   mirror:
     amd:
       automatic_shard: true
@@ -72,9 +73,10 @@ steps:
   - vllm/v1/watermarking/
   - vllm/v1/worker/gpu/
   autorun_on_main: true
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-watermark.txt
-  - pytest -s -v watermarking/test_watermarking_e2e.py
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-watermark.txt
+  - pytest -s -v tests/watermarking/test_watermarking_e2e.py
   mirror:
     amd:
       automatic_shard: true
@@ -83,7 +85,7 @@ steps:
       device: mi355_dpx
       num_devices: 1
       timeout_in_minutes: 45
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -97,7 +99,8 @@ steps:
       env:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-watermark.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-watermark.txt
+      - pytest -s -v tests/watermarking/test_watermarking_e2e.py
 
 - label: ":nvidia: (H100) [Nightly] LM Eval Large Models"
   key: lm-eval-large-models-4xh100
@@ -135,6 +138,45 @@ steps:
       - export VLLM_USE_DEEP_GEMM=0
       - pytest -s -v test_lm_eval_correctness.py --config-list-file=configs/models-large-rocm-tp4.txt --tp-size=4
 
+# 30B FP8 Hopper models fit on 1x H100 (80GB) instead of reserving 4x H100.
+- label: ":nvidia: (H100) [Nightly] LM Eval Medium Models"
+  key: lm-eval-medium-models-1xh100
+  automatic_shard: true
+  device: h100
+  optional: true
+  num_devices: 1
+  timeout_in_minutes: 45
+  working_dir: "/vllm-workspace/.buildkite/lm-eval-harness"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  commands:
+    - export VLLM_USE_DEEP_GEMM=0  # We found Triton is faster than DeepGEMM for H100
+    - pytest -s -v test_lm_eval_correctness.py --config-list-file=configs/models-medium-hopper.txt --tp-size=1
+  mirror:
+    amd:
+      label: ":amd: (MI355) LM Eval Medium Models FP8"
+      automatic_shard: true
+      dind: false
+      device: mi355_1
+      timeout_in_minutes: 60
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - csrc/
+      - vllm/model_executor/layers/quantization
+      - vllm/model_executor/layers/fused_moe/
+      - vllm/model_executor/layers/mamba/
+      - vllm/model_executor/models/
+      - vllm/model_executor/model_loader/
+      - vllm/v1/attention/backends/
+      - vllm/v1/attention/selector.py
+      - .buildkite/lm-eval-harness/
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
+      commands:
+      - pytest -s -v test_lm_eval_correctness.py --config-list-file=configs/models-medium-rocm.txt --tp-size=1
+
 - label: ":nvidia: (B200) [Nightly] LM Eval Small Models"
   key: lm-eval-small-models-1xb200
   automatic_shard: true
@@ -144,8 +186,9 @@ steps:
   source_file_dependencies:
   - csrc/
   - vllm/model_executor/layers/quantization
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-blackwell.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-blackwell.txt
   mirror:
     amd:
       label: ":amd: (MI355 DPX) LM Eval Small Models"
@@ -154,7 +197,7 @@ steps:
       device: mi355_dpx
       num_devices: 1
       timeout_in_minutes: 45
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -171,7 +214,7 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       commands:
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-small.yaml
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-small.yaml
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Small Models Distributed"
   key: lm-eval-small-models-distributed-2xb200
@@ -184,8 +227,9 @@ steps:
   - csrc/
   - vllm/model_executor/layers/quantization
   autorun_on_main: true
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-small-tp.yaml
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-small-tp.yaml
   mirror:
     amd:
       label: ":amd: (MI355) LM Eval Small Models Distributed"
@@ -214,8 +258,8 @@ steps:
       - vllm/distributed/
       - vllm/v1/attention/ops/
       commands:
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-mi3xx-fp8-and-mixed.txt
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-small-tp.yaml
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-mi3xx-fp8-and-mixed.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-small-tp.yaml
 
 - label: ":nvidia: (B200) [Nightly] LM Eval HiSparse"
   key: lm-eval-hisparse-nightly-4xb200
@@ -233,8 +277,9 @@ steps:
   - vllm/model_executor/layers/attention/sparse_mla_attention.py
   - vllm/v1/worker/gpu/
   - csrc/hisparse_kernels.cu
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-hisparse.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-hisparse.txt
 
 - label: ":nvidia: (B200) [Nightly] LM Eval PCP"
   key: lm-eval-pcp-4xb200
@@ -265,9 +310,16 @@ steps:
   - vllm/v1/worker/gpu/model_states/default.py
   - vllm/models/deepseek_v41/
   autorun_on_main: true
+  working_dir: "/vllm-workspace/"
+  # DeepSeek-V4.1-Flash has >50GB safetensors shards, which huggingface_hub
+  # refuses to download via regular HTTP when HF_HUB_DISABLE_XET=1 is set by
+  # the isolated pod controller. Re-enable Xet directly against huggingface.co.
+  env:
+    HF_HUB_DISABLE_XET: "0"
+    HF_ENDPOINT: "https://huggingface.co"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-pcp.txt
-  - pytest -v -s distributed/test_deepseek_v41_multimodal_pcp.py
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-pcp.txt
+  - pytest -v -s tests/distributed/test_deepseek_v41_multimodal_pcp.py
   mirror:
     amd:
       label: ":amd: (MI355) LM Eval PCP"
@@ -276,13 +328,14 @@ steps:
       device: mi355_4
       num_devices: 4
       timeout_in_minutes: 60
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
       - csrc/
       - tests/evals/gsm8k/configs/GLM-5.2-MXFP4-TP2-PCP2-EP-ROCm.yaml
       - tests/evals/gsm8k/configs/GLM-5.2-MXFP4-TP1-PCP4-EP-ROCm.yaml
+      - tests/evals/gsm8k/configs/GLM-5.2-MXFP4-TP1-PCP4-DCP4-EP-ROCm.yaml
       - tests/evals/gsm8k/configs/models-pcp-rocm.txt
       - vllm/model_executor/layers/quantization
       - vllm/config/parallel.py
@@ -301,22 +354,21 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       commands:
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-pcp-rocm.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-pcp-rocm.txt
 
-- label: ":nvidia: (H100) LM Eval Watermark Feature Combination"
+- label: ":nvidia: (L4) LM Eval Watermark Feature Combination"
   key: lm-eval-dspark-watermark-2xh100
   automatic_shard: true
-  device: h100
+  device: l4
   num_devices: 2
-  # Local TP2 runs took 84–379 seconds, including startup.
-  timeout_in_minutes: 15
+  # Qwen3-4B-FP8 + DSpark uses ~4-6 GiB/GPU at TP=2 and requires no SM90/NVLink.
+  timeout_in_minutes: 30
   source_file_dependencies:
   - .buildkite/test_areas/lm_eval.yaml
   - tests/evals/gsm8k/
   - tests/watermarking/test_compatibility.py
   - tests/watermarking/test_engine_compatibility.py
   - tests/watermarking/test_parallel_compatibility.py
-  - tests/watermarking/test_watermarking_e2e.py
   - vllm/config/speculative.py
   - vllm/config/vllm.py
   - vllm/config/watermarking.py
@@ -327,14 +379,15 @@ steps:
   - vllm/v1/watermarking/
   - vllm/v1/worker/gpu/
   autorun_on_main: true
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-watermark-dspark-tp2.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-watermark-dspark-tp2.txt
+  # test_watermarking_e2e.py already runs in lm-eval-watermarking on h200_35gb.
   - >-
     pytest -s -v
-    watermarking/test_compatibility.py
-    watermarking/test_engine_compatibility.py
-    watermarking/test_parallel_compatibility.py
-    watermarking/test_watermarking_e2e.py
+    tests/watermarking/test_compatibility.py
+    tests/watermarking/test_engine_compatibility.py
+    tests/watermarking/test_parallel_compatibility.py
   mirror:
     amd:
       automatic_shard: true
@@ -343,7 +396,7 @@ steps:
       device: mi355_2
       num_devices: 2
       timeout_in_minutes: 60
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -362,7 +415,12 @@ steps:
       env:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-watermark-dspark-tp2.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-watermark-dspark-tp2.txt
+      - >-
+        pytest -s -v
+        tests/watermarking/test_compatibility.py
+        tests/watermarking/test_engine_compatibility.py
+        tests/watermarking/test_parallel_compatibility.py
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Spec Decode"
   key: lm-eval-spec-decode-4xb200
@@ -388,8 +446,15 @@ steps:
   - vllm/v1/worker/gpu/spec_decode/dspark/
   - vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
   - vllm/v1/worker/gpu/spec_decode/speculator.py
+  working_dir: "/vllm-workspace/"
+  # DeepSeek-V4.1-Flash-NVFP4 has >50GB safetensors shards, which huggingface_hub
+  # refuses to download via regular HTTP when HF_HUB_DISABLE_XET=1 is set by
+  # the isolated pod controller. Re-enable Xet directly against huggingface.co.
+  env:
+    HF_HUB_DISABLE_XET: "0"
+    HF_ENDPOINT: "https://huggingface.co"
   commands:
-  - PYTHONPATH=/vllm-workspace pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-spec-decode.txt
+  - PYTHONPATH=/vllm-workspace pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-spec-decode.txt
   mirror:
     amd:
       label: ":amd: (MI355) LM Eval Spec Decode (Fixed-length FP8)"
@@ -433,7 +498,7 @@ steps:
       - tests/utils.py
       - vllm/distributed/
       commands:
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-spec-decode-rocm.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-spec-decode-rocm.txt
 
 - label: ":nvidia: (B200) [Nightly] LM Eval ReplaySSM"
   key: lm-eval-replayssm-2xb200
@@ -459,8 +524,9 @@ steps:
   - vllm/v1/worker/mamba_utils.py
   - vllm/v1/worker/replayssm_utils.py
   - vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-replayssm.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-replayssm.txt
   mirror:
     amd:
       automatic_shard: true
@@ -469,7 +535,7 @@ steps:
       device: mi355_2
       num_devices: 2
       timeout_in_minutes: 60
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -494,7 +560,7 @@ steps:
       - vllm/platforms/rocm.py
       commands:
       - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-mi355-replayssm.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-mi355-replayssm.txt
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Large Models EP"
   key: lm-eval-large-models-ep-2xb200
@@ -506,8 +572,9 @@ steps:
   source_file_dependencies:
   - csrc/
   - vllm/model_executor/layers/quantization
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-blackwell-ep.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-blackwell-ep.txt
   mirror:
     amd:
       label: ":amd: (MI355) LM Eval Large Models EP"
@@ -516,7 +583,7 @@ steps:
       device: mi355_2
       num_devices: 2
       timeout_in_minutes: 120
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -532,8 +599,7 @@ steps:
       - vllm/model_executor/models/utils.py
       - vllm/model_executor/models/qwen3_next.py
       - vllm/model_executor/models/qwen3_next_mtp.py
-      - vllm/model_executor/models/nemotron_h.py
-      - vllm/model_executor/models/nemotron_h_mtp.py
+      - vllm/models/nemotron_h/
       - vllm/model_executor/model_loader/
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/layers/fused_moe/
@@ -549,7 +615,7 @@ steps:
       - vllm/platforms/rocm.py
       commands:
       - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-blackwell-ep-mi355.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-blackwell-ep-mi355.txt
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Qwen3.5 Models"
   key: lm-eval-qwen3-5-models-2xb200
@@ -565,8 +631,9 @@ steps:
   - vllm/model_executor/models/qwen3_next.py
   - vllm/model_executor/models/qwen3_next_mtp.py
   - vllm/third_party/flash_linear_attention/ops/
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-qwen35-blackwell.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-qwen35-blackwell.txt
   mirror:
     amd:
       label: ":amd: (MI355) LM Eval Qwen3.5 Models"
@@ -600,7 +667,7 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       commands:
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-qwen35-mi355.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-qwen35-mi355.txt
 
 - label: ":nvidia: (H200) [Nightly] LM Eval DeepSeek R1 TP"
   key: lm-eval-deepseek-r1-tp-8xh200
@@ -609,8 +676,9 @@ steps:
   device: h200
   optional: true
   num_devices: 8
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-h200-deepseek-r1-tp.txt
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-h200-deepseek-r1-tp.txt
   mirror:
     amd:
       label: ":amd: (MI355) LM Eval DeepSeek R1 TP"
@@ -619,7 +687,7 @@ steps:
       device: mi355_4
       num_devices: 4
       timeout_in_minutes: 65
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -646,7 +714,7 @@ steps:
       - vllm/model_executor/layers/sparse_attn_indexer.py
       commands:
       - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-mi355-deepseek-r1-tp.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-mi355-deepseek-r1-tp.txt
 
 - label: ":nvidia: (H200) [Nightly] LM Eval DeepSeek R1 DP"
   key: lm-eval-deepseek-r1-dp-8xh200
@@ -655,8 +723,9 @@ steps:
   device: h200
   optional: true
   num_devices: 8
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-h200-deepseek-r1-dp.txt
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-h200-deepseek-r1-dp.txt
   mirror:
     amd:
       label: ":amd: (MI355) LM Eval DeepSeek R1 DP"
@@ -665,7 +734,7 @@ steps:
       device: mi355_4
       num_devices: 4
       timeout_in_minutes: 65
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -692,7 +761,7 @@ steps:
       - vllm/model_executor/layers/sparse_attn_indexer.py
       commands:
       - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-mi355-deepseek-r1-dp.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-mi355-deepseek-r1-dp.txt
 
 - label: ":nvidia: (H200) [Nightly] LM Eval DeepSeek V3.2 TP"
   key: lm-eval-deepseek-v32-tp-8xh200
@@ -701,8 +770,9 @@ steps:
   device: h200
   optional: true
   num_devices: 8
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-h200-deepseek-v32-tp.txt
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-h200-deepseek-v32-tp.txt
   mirror:
     amd:
       label: ":amd: (MI355) LM Eval DeepSeek V3-2 TP"
@@ -711,7 +781,7 @@ steps:
       device: mi355_4
       num_devices: 4
       timeout_in_minutes: 65
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -738,7 +808,7 @@ steps:
       - vllm/model_executor/layers/sparse_attn_indexer.py
       commands:
       - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-mi355-deepseek-v32-tp.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-mi355-deepseek-v32-tp.txt
 
 - label: ":nvidia: (H200) [Nightly] LM Eval DeepSeek V3.2 DP"
   key: lm-eval-deepseek-v32-dp-8xh200
@@ -747,8 +817,9 @@ steps:
   device: h200
   optional: true
   num_devices: 8
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-h200-deepseek-v32-dp.txt
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-h200-deepseek-v32-dp.txt
   mirror:
     amd:
       label: ":amd: (MI355) LM Eval DeepSeek V3-2 DP"
@@ -757,7 +828,7 @@ steps:
       device: mi355_4
       num_devices: 4
       timeout_in_minutes: 65
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -784,7 +855,7 @@ steps:
       - vllm/model_executor/layers/sparse_attn_indexer.py
       commands:
       - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-mi355-deepseek-v32-dp.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-mi355-deepseek-v32-dp.txt
 
 - label: ":nvidia: (H200) [Nightly] LM Eval Nemotron 3 Super"
   key: lm-eval-nemotron-3-super-8xh200
@@ -793,8 +864,9 @@ steps:
   device: h200
   optional: true
   num_devices: 8
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-h200-nemotron-3-super.txt
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-h200-nemotron-3-super.txt
   mirror:
     amd:
       automatic_shard: true
@@ -803,7 +875,7 @@ steps:
       device: mi355_4
       num_devices: 4
       timeout_in_minutes: 65
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -830,7 +902,7 @@ steps:
       - vllm/model_executor/layers/mamba/
       commands:
       - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-mi355-nemotron-3-super.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-mi355-nemotron-3-super.txt
 
 - label: ":amd: (MI355) [Nightly] LM Eval Large Models"
   key: amd-lm-eval-large-models
@@ -841,21 +913,23 @@ steps:
   timeout_in_minutes: 65
   depends_on:
   - image-build-amd
+  working_dir: "/vllm-workspace/"
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx950-large.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx950-large.txt
   source_file_dependencies:
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
 
-- label: ":nvidia: (H100) [Nightly] MoE Refactor Integration TEMPORARY"
+- label: ":nvidia: (H100) [Nightly] MoE Refactor Integration"
   key: moe-refactor-integration-test-h100-temporary
   automatic_shard: true
   device: h100
   optional: true
   num_devices: 2
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/moe-refactor/config-h100.txt
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/moe-refactor/config-h100.txt
   mirror:
     amd:
       automatic_shard: true
@@ -864,7 +938,7 @@ steps:
       device: mi355_2
       num_devices: 2
       timeout_in_minutes: 105
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -876,16 +950,17 @@ steps:
       env:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/moe-refactor/config-rocm.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/moe-refactor/config-rocm.txt
 
-- label: ":nvidia: (B200) [Nightly] MoE Refactor Integration TEMPORARY"
+- label: ":nvidia: (B200) [Nightly] MoE Refactor Integration"
   key: moe-refactor-integration-test-b200-temporary
   automatic_shard: true
   device: b200-k8s
   optional: true
   num_devices: 2
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/moe-refactor/config-b200.txt
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/moe-refactor/config-b200.txt
   mirror:
     amd:
       automatic_shard: true
@@ -894,7 +969,7 @@ steps:
       device: mi355_2
       num_devices: 2
       timeout_in_minutes: 105
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -911,16 +986,17 @@ steps:
       env:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/moe-refactor/config-b200.txt -k "Llama-4-Scout-BF16-triton or Mixtral-8x7B-BF16-triton"
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/moe-refactor/config-b200.txt -k "Llama-4-Scout-BF16-triton or Mixtral-8x7B-BF16-triton"
 
-- label: ":nvidia: (B200) [Nightly] MoE Refactor DP Integration TEMPORARY"
+- label: ":nvidia: (B200) [Nightly] MoE Refactor DP Integration"
   key: moe-refactor-integration-test-b200-dp-temporary
   automatic_shard: true
   device: b200-k8s
   optional: true
   num_devices: 2
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/moe-refactor-dp-ep/config-b200.txt
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/moe-refactor-dp-ep/config-b200.txt
   mirror:
     amd:
       automatic_shard: true
@@ -929,7 +1005,7 @@ steps:
       device: mi355_2
       num_devices: 2
       timeout_in_minutes: 105
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -947,7 +1023,7 @@ steps:
       env:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/moe-refactor-dp-ep/config-b200.txt -k "Qwen3-30B-A3B-BF16-triton"
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/moe-refactor-dp-ep/config-b200.txt -k "Qwen3-30B-A3B-BF16-triton"
 
 - label: ":nvidia: (B200) [Nightly] MoE Refactor DP Integration (DeepEP v2)"
   key: moe-refactor-dp-ep-test-b200-deepep-v2
@@ -971,10 +1047,11 @@ steps:
   - tests/evals/gsm8k/configs/moe-refactor-dp-ep/Qwen3-30B-A3B-BF16-fi-trtllm-deepep-v2.yaml
   - tests/evals/gsm8k/configs/moe-refactor-dp-ep/Qwen3-30B-A3B-Fp8-AutoFp8-fi-trtllm-deepep-v2.yaml
   - tests/evals/gsm8k/configs/moe-refactor-dp-ep/Qwen3-30B-A3B-MXFP4A16-deepgemm-deepep-v2.yaml
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/moe-refactor-dp-ep/config-b200-deepep-v2.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/moe-refactor-dp-ep/config-b200-deepep-v2.txt
 
-- label: ":nvidia: (L4) [Nightly] LM Eval Humming TEMPORARY"
+- label: ":nvidia: (L4) [Nightly] LM Eval Humming"
   key: lm-eval-humming-l4
   automatic_shard: true
   optional: true
@@ -991,10 +1068,11 @@ steps:
   - vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/
   - vllm/model_executor/kernels/linear/
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/humming/config-l4.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-l4.txt
 
-- label: ":nvidia: (H100) [Nightly] LM Eval Humming Default TEMPORARY"
+- label: ":nvidia: (H100) [Nightly] LM Eval Humming Default"
   key: lm-eval-humming-h100-default
   automatic_shard: true
   optional: true
@@ -1007,10 +1085,29 @@ steps:
   - vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/
   - vllm/model_executor/kernels/linear/
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/humming/config-h100.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-h100.txt
 
-- label: ":nvidia: (H100) [Nightly] LM Eval Humming Activation FP8/INT8 TEMPORARY"
+# No AMD mirror: Humming quantization kernels are CUDA-only.
+- label: ":nvidia: (H200 MIG 35GB) [Nightly] LM Eval Humming Default"
+  key: lm-eval-humming-h200-35gb-default
+  automatic_shard: true
+  optional: true
+  timeout_in_minutes: 110
+  device: h200_35gb
+  num_devices: 1
+  source_file_dependencies:
+  - vllm/model_executor/layers/quantization/humming.py
+  - vllm/model_executor/layers/quantization/utils/humming/
+  - vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/
+  - vllm/model_executor/kernels/linear/
+  working_dir: "/vllm-workspace/"
+  commands:
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-h200-35gb.txt
+
+- label: ":nvidia: (H100) [Nightly] LM Eval Humming Activation FP8/INT8"
   key: lm-eval-humming-h100-act
   automatic_shard: true
   optional: true
@@ -1023,11 +1120,29 @@ steps:
   - vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/
   - vllm/model_executor/kernels/linear/
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/humming/config-act-fp8.txt
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/humming/config-act-int8.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-act-h100.txt
 
-- label: ":nvidia: (H100) [Nightly] LM Eval Humming DeepEP TEMPORARY"
+# No AMD mirror: Humming quantization kernels are CUDA-only.
+- label: ":nvidia: (H200 MIG 35GB) [Nightly] LM Eval Humming Activation FP8/INT8"
+  key: lm-eval-humming-h200-35gb-act
+  automatic_shard: true
+  optional: true
+  timeout_in_minutes: 110
+  device: h200_35gb
+  num_devices: 1
+  source_file_dependencies:
+  - vllm/model_executor/layers/quantization/humming.py
+  - vllm/model_executor/layers/quantization/utils/humming/
+  - vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/
+  - vllm/model_executor/kernels/linear/
+  working_dir: "/vllm-workspace/"
+  commands:
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-act-h200-35gb.txt
+
+- label: ":nvidia: (H100) [Nightly] LM Eval Humming DeepEP"
   key: lm-eval-humming-h100-deepep
   automatic_shard: true
   optional: true
@@ -1045,10 +1160,11 @@ steps:
   - vllm/model_executor/kernels/linear/
   - vllm/distributed/
   - csrc/moe/
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/humming/config-deepep.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-deepep.txt
 
-- label: ":nvidia: (B200) [Nightly] LM Eval Humming Default TEMPORARY"
+- label: ":nvidia: (B200) [Nightly] LM Eval Humming Default"
   key: lm-eval-humming-b200-default
   automatic_shard: true
   optional: true
@@ -1061,10 +1177,33 @@ steps:
   - vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/
   - vllm/model_executor/kernels/linear/
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/humming/config.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config.txt
+  mirror:
+    amd:
+      label: ":amd: (MI300 DPX) [Nightly] LM Eval Humming Checkpoints (native ROCm kernels)"
+      automatic_shard: true
+      optional: true
+      dind: false
+      device: mi300_dpx
+      timeout_in_minutes: 50
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - .buildkite/test_areas/lm_eval.yaml
+      - tests/evals/gsm8k/
+      - vllm/model_executor/kernels/linear/
+      - vllm/model_executor/layers/fused_moe/experts/
+      - vllm/model_executor/layers/fused_moe/oracle/
+      - vllm/model_executor/layers/quantization/
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
+      commands:
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-rocm.yaml
 
-- label: ":nvidia: (B200) [Nightly] LM Eval Humming Activation FP8/INT8 TEMPORARY"
+- label: ":nvidia: (B200) [Nightly] LM Eval Humming Activation FP8/INT8"
   key: lm-eval-humming-b200-act
   automatic_shard: true
   optional: true
@@ -1077,9 +1216,10 @@ steps:
   - vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/
   - vllm/model_executor/kernels/linear/
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/humming/config-act-fp8.txt
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/humming/config-act-int8.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-act-fp8.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-act-int8.txt
 
 - label: ":nvidia: (H200 MIG 18GB) LM Eval TurboQuant k8v4"
   key: lm-eval-turboquant-k8v4
@@ -1091,8 +1231,9 @@ steps:
   - vllm/v1/attention/backends/turboquant_attn.py
   - vllm/v1/attention/ops/triton_turboquant_decode.py
   - vllm/v1/attention/ops/triton_turboquant_store.py
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/models-turboquant-k8v4.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/models-turboquant-k8v4.txt
   mirror:
     amd:
       automatic_shard: true
@@ -1101,7 +1242,7 @@ steps:
       device: mi355_dpx
       num_devices: 1
       timeout_in_minutes: 30
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -1121,7 +1262,7 @@ steps:
       - vllm/v1/attention/ops/turboquant_soa/
       - vllm/platforms/rocm.py
       commands:
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/models-turboquant-k8v4-rocm.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/models-turboquant-k8v4-rocm.txt
 
 - label: ":nvidia: (H200 MIG 18GB) LM Eval TurboQuant t4nc"
   key: lm-eval-turboquant-t4nc
@@ -1133,8 +1274,9 @@ steps:
   - vllm/v1/attention/backends/turboquant_attn.py
   - vllm/v1/attention/ops/triton_turboquant_decode.py
   - vllm/v1/attention/ops/triton_turboquant_store.py
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/models-turboquant-t4nc.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/models-turboquant-t4nc.txt
   mirror:
     amd:
       label: ":amd: (MI355 DPX) LM Eval TurboQuant t4nc"
@@ -1143,7 +1285,7 @@ steps:
       device: mi355_dpx
       num_devices: 1
       timeout_in_minutes: 30
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -1163,7 +1305,7 @@ steps:
       - vllm/v1/attention/ops/turboquant_soa/
       - vllm/platforms/rocm.py
       commands:
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/models-turboquant-t4nc-rocm.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/models-turboquant-t4nc-rocm.txt
 
 - label: ":nvidia: (H200 MIG 18GB) LM Eval TurboQuant k3v4nc"
   key: lm-eval-turboquant-k3v4nc
@@ -1175,8 +1317,9 @@ steps:
   - vllm/v1/attention/backends/turboquant_attn.py
   - vllm/v1/attention/ops/triton_turboquant_decode.py
   - vllm/v1/attention/ops/triton_turboquant_store.py
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/models-turboquant-k3v4nc.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/models-turboquant-k3v4nc.txt
   mirror:
     amd:
       label: ":amd: (MI355 DPX) LM Eval TurboQuant k3v4nc"
@@ -1185,7 +1328,7 @@ steps:
       device: mi355_dpx
       num_devices: 1
       timeout_in_minutes: 30
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -1205,7 +1348,7 @@ steps:
       - vllm/v1/attention/ops/turboquant_soa/
       - vllm/platforms/rocm.py
       commands:
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/models-turboquant-k3v4nc-rocm.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/models-turboquant-k3v4nc-rocm.txt
 
 - label: ":nvidia: (H200 MIG 18GB) LM Eval TurboQuant t3nc"
   key: lm-eval-turboquant-t3nc
@@ -1217,8 +1360,9 @@ steps:
   - vllm/v1/attention/backends/turboquant_attn.py
   - vllm/v1/attention/ops/triton_turboquant_decode.py
   - vllm/v1/attention/ops/triton_turboquant_store.py
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/models-turboquant-t3nc.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/models-turboquant-t3nc.txt
   mirror:
     amd:
       label: ":amd: (MI355 DPX) LM Eval TurboQuant t3nc"
@@ -1227,7 +1371,7 @@ steps:
       device: mi355_dpx
       num_devices: 1
       timeout_in_minutes: 30
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -1247,7 +1391,7 @@ steps:
       - vllm/v1/attention/ops/turboquant_soa/
       - vllm/platforms/rocm.py
       commands:
-      - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/models-turboquant-t3nc-rocm.txt
+      - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/models-turboquant-t3nc-rocm.txt
 
 # Octave kernels are built only for gfx942 and gfx1100, so this runs on MI300.
 - label: ":amd: (MI300 DPX) LM Eval Octave KV Cache"
@@ -1257,7 +1401,7 @@ steps:
   device: mi300_dpx
   num_devices: 1
   timeout_in_minutes: 45
-  working_dir: /vllm-workspace/tests
+  working_dir: "/vllm-workspace/"
   depends_on:
   - image-build-amd
   source_file_dependencies:
@@ -1269,7 +1413,7 @@ steps:
   - vllm/v1/attention/selector.py
   - vllm/platforms/rocm.py
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=evals/gsm8k/configs/models-octave.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/models-octave.txt
 
 - label: ":nvidia: (H100) [Nightly] GPQA Eval (GPT-OSS)"
   key: gpqa-eval-gpt-oss-2xh100
@@ -1282,8 +1426,9 @@ steps:
   - csrc/
   - vllm/model_executor/layers/quantization
   - tests/evals/gpt_oss/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -s -v evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-h100.txt
+    - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-h100.txt
   mirror:
     amd:
       label: ":amd: (MI300) GPQA Eval (GPT-OSS)"
@@ -1292,7 +1437,7 @@ steps:
       device: mi300_2
       num_devices: 2
       timeout_in_minutes: 40
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -1307,7 +1452,7 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       commands:
-      - pytest -s -v evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx942.txt
+      - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx942.txt
 
 - label: ":nvidia: (B200) [Nightly] GPQA Eval (GPT-OSS)"
   key: gpqa-eval-gpt-oss-2xb200
@@ -1320,8 +1465,9 @@ steps:
   - csrc/
   - vllm/model_executor/layers/quantization
   - tests/evals/gpt_oss/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -s -v evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-b200.txt
+    - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-b200.txt
   mirror:
     amd:
       automatic_shard: true
@@ -1343,7 +1489,7 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       commands:
-      - pytest -s -v evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx950.txt
+      - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx950.txt
 
 # Disabled until DeepEP v2 can carry gpt-oss: its combine kernel requires
 # hidden % 256 == 0, but the mxfp4 TRTLLM experts emit unpadded hidden 2880.
@@ -1438,8 +1584,9 @@ steps:
   - csrc/
   - vllm/model_executor/layers/quantization
   - tests/evals/gpt_oss/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -s -v evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+    - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
   mirror:
     amd:
       automatic_shard: true
@@ -1449,7 +1596,7 @@ steps:
       device: mi355_dpx
       num_devices: 1
       timeout_in_minutes: 40
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -1464,6 +1611,155 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
 
+- label: ":amd: (Strix Halo) [Nightly] GPQA Eval (GPT-OSS)"
+  key: amd-gpqa-eval-gpt-oss-strix-halo
+  automatic_shard: true
+  dind: false
+  device: gfx1151
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 60
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gpt_oss/
+  commands:
+  - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+
+- label: ":amd: (Strix Halo) [Nightly] GPQA Eval (GPT-OSS) (AITER)"
+  key: amd-gpqa-eval-gpt-oss-aiter-strix-halo
+  automatic_shard: true
+  dind: false
+  device: gfx1151
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 60
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gpt_oss/
+  commands:
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+
+- label: ":amd: (R9700) [Nightly] GPQA Eval (GPT-OSS)"
+  key: amd-gpqa-eval-gpt-oss-r9700
+  automatic_shard: true
+  dind: false
+  device: gfx1201
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 60
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gpt_oss/
+  commands:
+  - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
+
+- label: ":amd: (R9700) [Nightly] GPQA Eval (GPT-OSS) (AITER)"
+  key: amd-gpqa-eval-gpt-oss-aiter-r9700
+  automatic_shard: true
+  dind: false
+  device: gfx1201
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 60
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gpt_oss/
+  commands:
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
+
+- label: ":nvidia: (DGX Spark) [Nightly] GSM8K Eval (NVFP4 Models)"
+  key: gsm8k-eval-nvfp4-dgx-spark
+  automatic_shard: true
+  timeout_in_minutes: 60
+  device: dgx-spark
+  optional: true
+  num_devices: 1
+  depends_on:
+  - arm64-image-build
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/model_executor/layers/mamba/
+  - vllm/model_executor/models/gemma4.py
+  - vllm/model_executor/models/gemma4_mm.py
+  - vllm/models/nemotron_h/
+  - tests/evals/gsm8k/
+  working_dir: "/vllm-workspace/"
+  commands:
+    # Each config sets --gpu-memory-utilization: GB10 memory is shared with the
+    # host, and an unset utilization resolves to 1.0.
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-dgx-spark.txt
+
+- label: ":nvidia: (DGX Spark) [Nightly] GSM8K Eval (NVFP4 MTP)"
+  key: gsm8k-eval-nvfp4-mtp-dgx-spark
+  timeout_in_minutes: 40
+  device: dgx-spark
+  optional: true
+  num_devices: 1
+  depends_on:
+  - arm64-image-build
+  source_file_dependencies:
+  - csrc/
+  - vllm/config/speculative.py
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/model_executor/layers/mamba/
+  - vllm/models/qwen3_5/
+  - vllm/utils/flashinfer.py
+  - vllm/v1/attention/backends/flashinfer.py
+  - vllm/v1/attention/backends/gdn_attn.py
+  - vllm/v1/spec_decode/
+  - vllm/v1/worker/gpu/spec_decode/
+  - tests/evals/gsm8k/
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-dgx-spark-spec-decode.txt
+
 - label: ":nvidia: (H200 MIG 35GB) LM Eval KV-Offload"
   key: kv-offload-small
   automatic_shard: true
@@ -1475,8 +1771,9 @@ steps:
   - vllm/v1/kv_offload/
   - vllm/v1/simple_kv_offload/
   - tests/evals/gsm8k/test_gsm8k_offloading.py
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_offloading.py -k "nemotron-h-8b or gemma-4-e4b-it"
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_offloading.py -k "nemotron-h-8b or gemma-4-e4b-it"
   mirror:
     amd:
       automatic_shard: true
@@ -1486,7 +1783,7 @@ steps:
       timeout_in_minutes: 55
       depends_on:
       - image-build-amd
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       source_file_dependencies:
       - vllm/distributed/kv_transfer/kv_connector/v1/offloading/
       - vllm/distributed/kv_transfer/kv_connector/v1/simple_cpu_offload_connector.py
@@ -1509,8 +1806,9 @@ steps:
   - vllm/v1/kv_offload/
   - vllm/v1/simple_kv_offload/
   - tests/evals/gsm8k/test_gsm8k_offloading.py
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_offloading.py -k "qwen3.5-35b or deepseek-v2-lite"
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_offloading.py -k "qwen3.5-35b or deepseek-v2-lite"
   mirror:
     amd:
       automatic_shard: true
@@ -1520,7 +1818,7 @@ steps:
       timeout_in_minutes: 70
       depends_on:
       - image-build-amd
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       source_file_dependencies:
       - vllm/distributed/kv_transfer/kv_connector/v1/offloading/
       - vllm/distributed/kv_transfer/kv_connector/v1/simple_cpu_offload_connector.py
@@ -1543,8 +1841,9 @@ steps:
   - vllm/v1/kv_offload/
   - vllm/v1/simple_kv_offload/
   - tests/evals/gsm8k/test_gsm8k_offloading.py
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v evals/gsm8k/test_gsm8k_offloading.py -k "deepseek-v4-flash"
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_offloading.py -k "deepseek-v4-flash"
   mirror:
     amd:
       automatic_shard: true
@@ -1554,16 +1853,19 @@ steps:
       timeout_in_minutes: 65
       depends_on:
       - image-build-amd
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       source_file_dependencies:
       - vllm/distributed/kv_transfer/kv_connector/v1/offloading/
       - vllm/distributed/kv_transfer/kv_connector/v1/simple_cpu_offload_connector.py
       - vllm/v1/kv_offload/
       - vllm/v1/simple_kv_offload/
       - tests/evals/gsm8k/test_gsm8k_offloading.py
+      - vllm/distributed/kv_transfer/kv_connector/v1/umbp/
+      - tests/v1/kv_connector/umbp_test_utils.py
+      - vllm/models/qwen4_exp/
       - vllm/platforms/rocm.py
       commands:
-      - VLLM_ROCM_USE_AITER=1 pytest -s -v evals/gsm8k/test_gsm8k_offloading.py -k "deepseek-v4-flash"
+      - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gsm8k/test_gsm8k_offloading.py -k "deepseek-v4-flash or umbp-qwen3.8"
 
 - label: ":nvidia: (H200 MIG 35GB) MRCR Eval Small Models"
   key: mrcr-eval-small-models
@@ -1572,8 +1874,9 @@ steps:
   timeout_in_minutes: 25
   source_file_dependencies:
   - tests/evals/mrcr/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -s -v evals/mrcr/test_mrcr_correctness.py --config-list-file=evals/mrcr/configs/models-small.txt
+    - pytest -s -v tests/evals/mrcr/test_mrcr_correctness.py --config-list-file=tests/evals/mrcr/configs/models-small.txt
   mirror:
     amd:
       automatic_shard: true

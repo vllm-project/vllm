@@ -35,6 +35,8 @@ from transformers.tokenization_mistral_common import MistralCommonBackend
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
+from vllm.multimodal.image import normalize_image
+from vllm.multimodal.utils import encode_image_url
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.tokenizers.protocol import TokenizerLike
 
@@ -112,6 +114,35 @@ def truncate_tool_call_ids(request: "MistralChatCompletionRequest"):
                     )
                     tool_call_id = tool_call_id[-9:]
                 request.messages[i]["tool_call_id"] = tool_call_id
+
+
+def _image_pil_parts_to_urls(
+    messages: list["ChatCompletionMessageParam"],
+) -> list["ChatCompletionMessageParam"]:
+    """Send `image_pil` parts as data URLs, which mistral-common accepts."""
+
+    def convert(part: Any) -> Any:
+        if (
+            isinstance(part, dict)
+            and part.get("type") in (None, "image_pil")
+            and (image := part.get("image_pil")) is not None
+        ):
+            # Apply EXIF orientation so mistral-common counts image tokens for
+            # the same size vLLM's vision processor sees.
+            url = encode_image_url(normalize_image(image))
+            return {"type": "image_url", "image_url": {"url": url}}
+        return part
+
+    converted = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, (list, tuple)):
+            message = cast(
+                "ChatCompletionMessageParam",
+                {**message, "content": [convert(part) for part in content]},
+            )
+        converted.append(message)
+    return converted
 
 
 def _validate_apply_chat_template_args(
@@ -397,7 +428,7 @@ class MistralTokenizer(TokenizerLike):
         # Remaining kwargs (e.g. reasoning_effort, response_format) reach
         # ChatCompletionRequest.from_openai, which drops unknown fields.
         return self.transformers_tokenizer.apply_chat_template(
-            conversation=messages,
+            conversation=_image_pil_parts_to_urls(messages),
             tools=tools,
             continue_final_message=continue_final_message,
             tokenize=tokenize,

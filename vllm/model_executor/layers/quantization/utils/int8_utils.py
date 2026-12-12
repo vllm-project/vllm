@@ -2,15 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 # Adapted from https://github.com/sgl-project/sglang/blob/4cb53ecd0cffceb6dee5c011a58f65997a86f151/python/sglang/srt/layers/quantization/int8_kernel.py
-import logging
 
 import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-
-logger = logging.getLogger(__name__)
-
 
 if current_platform.is_rocm():
 

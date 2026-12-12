@@ -26,9 +26,10 @@
   #include <hip/hip_bf16.h>
   #include <hip/hip_fp16.h>
 
+  #include "octave_arch.cuh"
   #include "octave_format.cuh"
 
-  #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1100__)
+  #if defined(__HIP_DEVICE_COMPILE__) && !defined(OCTAVE_WMMA_TARGET)
     #define OCTAVE_WMMA_STUB
   #endif
 
@@ -230,6 +231,10 @@ __global__ __launch_bounds__(64 * NSB) void decode_wmma(
     bq[3] = (h ? s1 : o1) * BIAS;
     if constexpr (KC) bq[0] += bq[1] + bq[2] + bq[3];
   }
+  // Read back per tile from LDS: held in VGPRs across the tile loop they
+  // spilled. Each lane reads only its own slot, so no barrier.
+  __shared__ float4 sB[2 * NSB][32];
+  sB[w][lane] = make_float4(bq[0], bq[1], bq[2], bq[3]);
 
   int seg0 = 0;
   while (seg0 < QG && rreq[seg0] >= 0) {
@@ -456,9 +461,13 @@ __global__ __launch_bounds__(64 * NSB) void decode_wmma(
 
         float sc[8];
         float mloc = -INFINITY;
+        int ln = __builtin_amdgcn_mbcnt_lo(~0u, 0u);
+        asm volatile("" : "+v"(ln) : "v"(S[0][0]));
+        const float4 bt = sB[w][ln];
+        const int lh = ln >> 4;
     #pragma unroll
         for (int e = 0; e < 8; ++e) {
-          const int t = base + 2 * e + h;
+          const int t = base + 2 * e + lh;
           bool ok = t < end && t < qlen;
           if constexpr (SP) {
             int off;
@@ -468,11 +477,11 @@ __global__ __launch_bounds__(64 * NSB) void decode_wmma(
           const uint32_t a = pickw(sa_c, 2 * e);
           float v;
           if constexpr (KC) {
-            v = lo16(a) * (S[0][e] - bq[0]);
+            v = lo16(a) * (S[0][e] - bt.x);
           } else {
             const uint32_t b = pickw(sb_c, 2 * e);
-            v = lo16(a) * (S[0][e] - bq[0]) + hi16(a) * (S[1][e] - bq[1]) +
-                lo16(b) * (S[2][e] - bq[2]) + hi16(b) * (S[3][e] - bq[3]);
+            v = lo16(a) * (S[0][e] - bt.x) + hi16(a) * (S[1][e] - bt.y) +
+                lo16(b) * (S[2][e] - bt.z) + hi16(b) * (S[3][e] - bt.w);
           }
           sc[e] = ok ? v * sm_log2 : -INFINITY;
           mloc = fmaxf(mloc, sc[e]);
@@ -606,12 +615,12 @@ int octave_decode_wmma(torch::Tensor query, torch::Tensor cache,
                        const int* qpos, const int* wtags, int wmask,
                        const int* stags, int smask, int64_t query_group) {
   using namespace octave_wmma;
-  // 0: gfx1100 (this file), 1: gfx942 (octave_decode_mfma_cdna.cu, dense
-  // only).
+  // 0: gfx1100 or gfx1151 (this file), 1: gfx942 (octave_decode_mfma_cdna.cu,
+  // dense only).
   static const int arch = [] {
     const std::string name =
         at::cuda::getCurrentDeviceProperties()->gcnArchName;
-    if (name.rfind("gfx1100", 0) == 0) return 0;
+    if (octave::is_wmma_arch(name)) return 0;
     if (name.rfind("gfx942", 0) == 0) return 1;
     return -1;
   }();

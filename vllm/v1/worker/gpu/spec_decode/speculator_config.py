@@ -182,13 +182,13 @@ class SpeculatorConfig:
         """Why prefill context parallelism can't be used, or None."""
         if self.supports_pcp:
             return None
-        return (
-            "MRV2 PCP only supports DSpark or single-module MTP speculative decoding."
-        )
+        return f"MRV2 PCP does not support {type(self).__name__}."
 
 
 class DraftModelSpeculatorConfig(SpeculatorConfig):
     """A speculator whose draft model is loaded from the `model` checkpoint."""
+
+    supported_options = frozenset({"draft_temperature_scale"})
 
     # The draft model takes the target's positions, so its
     # max_position_embeddings is raised to the target's max_model_len where its
@@ -253,6 +253,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             max_model_len=spec.max_model_len,  # type: ignore[arg-type]
             spec_target_max_model_len=target.max_model_len,
             quantization=spec.quantization,
+            quantization_config=cls.draft_quantization_config(spec),
             enforce_eager=target.enforce_eager,
             max_logprobs=target.max_logprobs,
             hf_overrides=draft_hf_overrides,
@@ -319,6 +320,12 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
     ) -> dict[str, Any] | None:
         """HF config updates for a draft built by the Transformers modeling
         backend, which replace the usual draft config rewrites, or None."""
+        return None
+
+    @classmethod
+    def draft_quantization_config(cls, spec: "SpeculativeConfig") -> Any:
+        """`--quantization-config` for the draft `ModelConfig`. Overridden by
+        drafts that ship inside the target checkpoint."""
         return None
 
     @classmethod

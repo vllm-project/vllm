@@ -59,7 +59,9 @@ class Sampler:
         self.use_fp64_gumbel = use_fp64_gumbel
 
         self.req_states = req_states
-        self.sampling_states = SamplingStates(max_num_reqs, vocab_size)
+        self.sampling_states = SamplingStates(
+            max_num_reqs, vocab_size, vllm_config.speculative_config
+        )
 
         lp_req_state = LogitsProcRequestState.from_request_state(req_states)
         self.penalties_state = PenaltiesState(vllm_config, lp_req_state)
@@ -232,11 +234,22 @@ class Sampler:
         seq_lens_upper_bound_np: np.ndarray,
         skip_top_k_top_p: bool = False,
     ) -> torch.Tensor:
-        if not np.any(self.needs_logits_processing[idx_mapping_np]):
+        needs_processing = np.any(self.needs_logits_processing[idx_mapping_np])
+        if not needs_processing and not (
+            envs.VLLM_BATCH_INVARIANT and self.logprobs_mode in PROCESSED_LOGPROBS_MODES
+        ):
             return logits
 
-        # Copy logits to a new FP32 tensor.
-        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+        # Copy logits to a new FP32 tensor. It must be contiguous even for one
+        # row: Triton specializes the sampling kernels on the row stride. Under
+        # batch invariance, processed logprobs take this copy even when nothing
+        # is processed, since the logprob kernel sums FP32 and BF16 inputs in a
+        # different order.
+        logits = torch.empty_like(
+            logits, dtype=torch.float32, memory_format=torch.contiguous_format
+        ).copy_(logits)
+        if not needs_processing:
+            return logits
 
         ctx = LogitsContext(
             expanded_idx_mapping=expanded_idx_mapping,
@@ -295,8 +308,8 @@ class Sampler:
             seq_lens_upper_bound_np,
             skip_top_k_top_p=True,
         )
-        top_k, top_p, has_topp_only_rows = self.sampling_states.get_top_k_top_p(
-            expanded_idx_mapping, idx_mapping_np, logits.shape[-1]
+        top_k, top_p = self.sampling_states.get_top_k_top_p(
+            expanded_idx_mapping, idx_mapping_np
         )
         # Don't use a fused sampler if no requests use top_k/top_p, if there are
         # any greedy requests or per-request seeds, or if post-processed
@@ -318,7 +331,6 @@ class Sampler:
             pos,
             top_k,
             top_p,
-            has_topp_only_rows,
             use_fused_sampler,
         )
 
@@ -330,7 +342,6 @@ class Sampler:
         pos: torch.Tensor,
         top_k: torch.Tensor | None,
         top_p: torch.Tensor | None,
-        has_topp_only_rows: bool,
         use_fused_sampler: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if use_fused_sampler:
@@ -341,9 +352,7 @@ class Sampler:
             else:  # Use XPU sampler
                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)
         else:
-            processed_logits = apply_top_k_top_p(
-                processed_logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows
-            )
+            processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
             sampled = gumbel_sample(
                 processed_logits,
                 expanded_idx_mapping,

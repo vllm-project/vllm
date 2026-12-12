@@ -486,6 +486,10 @@ class AutoGPTQLinearMethod(LinearMethodBase):
             return
 
         assert self.kernel is not None
+        if not self.kernel.config.zero_points:
+            zp_name = self.kernel.w_zp_name
+            if zp_name is not None and hasattr(layer, zp_name):
+                delattr(layer, zp_name)
         self.kernel.process_weights_after_loading(layer)
 
     def apply(
@@ -740,6 +744,7 @@ class AutoGPTQMoEMethod(FusedMoEMethodBase):
             backend=self.wna16_moe_backend,
             routing_tables=layer._expert_routing_tables(),
         )
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
         if self.wna16_moe_backend == WNA16MoEBackend.HUMMING:

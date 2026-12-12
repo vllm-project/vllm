@@ -17,6 +17,7 @@ steps:
     - vllm/models/hy_v4/nvidia/dfly.py
     - vllm/models/hy_v4/nvidia/dfly_speculator.py
     - vllm/models/hy_v4/common/
+    - vllm/models/hy_v4_flash/
     - vllm/models/qwen4_exp/
     - vllm/platforms/
     - vllm/sampling_params.py
@@ -24,10 +25,11 @@ steps:
     - vllm/utils/
     - vllm/v1/
     - tests/v1/spec_decode
+  working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-    # TODO: create another `optional` test group for slow tests
-    - pytest -v -s -m 'not slow_test' v1/spec_decode
+    # test_acceptance_length.py requires >=40GB VRAM and runs in acceptance-length-test-large-models on H100.
+    - pytest -v -s -m 'not slow_test' tests/v1/spec_decode --ignore=tests/v1/spec_decode/test_acceptance_length.py
   mirror:
     amd:
       label: ":amd: (MI300 DPX) V1 Spec Decode"
@@ -42,6 +44,9 @@ steps:
       - vllm/models/hy_v4/amd/attention.py
       - vllm/models/hy_v4/amd/dfly.py
       - vllm/models/hy_v4/amd/dfly_speculator.py
+      commands:
+      - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+      - pytest -v -s -m 'not slow_test' tests/v1/spec_decode
 
 - label: ":nvidia: (H200 MIG 35GB) Spec Decode Eagle 1: DeepSeek + Qwen"
   key: spec-decode-eagle-1-deepseek-qwen
@@ -52,8 +57,9 @@ steps:
     - vllm/v1/spec_decode/
     - vllm/v1/worker/gpu/spec_decode/
     - tests/v1/e2e/spec_decode/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/eagle/ -k "deepseek_eagle or qwen3_eagle3"
+    - pytest -v -s tests/v1/e2e/spec_decode/eagle/ -k "deepseek_eagle or qwen3_eagle3"
   mirror:
     amd:
       automatic_shard: true
@@ -81,8 +87,9 @@ steps:
     - vllm/v1/spec_decode/
     - vllm/v1/worker/gpu/spec_decode/
     - tests/v1/e2e/spec_decode/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/eagle/ -k "not deepseek_eagle and not qwen3_eagle3"
+    - pytest -v -s tests/v1/e2e/spec_decode/eagle/ -k "not deepseek_eagle and not qwen3_eagle3"
   mirror:
     amd:
       automatic_shard: true
@@ -111,8 +118,9 @@ steps:
     - vllm/v1/spec_decode/
     - vllm/v1/worker/gpu/spec_decode/
     - tests/v1/e2e/spec_decode/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/eagle/
+    - pytest -v -s tests/v1/e2e/spec_decode/eagle/
   mirror:
     amd:
       label: ":amd: (MI355) Spec Decode Eagle Nightly"
@@ -121,7 +129,7 @@ steps:
       device: mi355_1
       num_devices: 1
       timeout_in_minutes: 120
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -149,8 +157,9 @@ steps:
     - vllm/v1/attention/backends/
     - vllm/transformers_utils/configs/speculators/
     - tests/v1/e2e/spec_decode/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/speculators/
+    - pytest -v -s tests/v1/e2e/spec_decode/speculators/
   mirror:
     amd:
       automatic_shard: true
@@ -181,8 +190,9 @@ steps:
     - vllm/v1/attention/backends/
     - vllm/transformers_utils/configs/speculators/
     - tests/v1/e2e/spec_decode/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/mtp/gemma4/
+    - pytest -v -s tests/v1/e2e/spec_decode/mtp/gemma4/
   mirror:
     amd:
       automatic_shard: true
@@ -201,6 +211,7 @@ steps:
       - vllm/transformers_utils/configs/speculators/
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py
+      - vllm/v1/worker/extensible_kv_cache.py
 
 - label: ":nvidia: (H200 MIG 35GB) Spec Decode MTP DeepSeek + MiMo + GLM"
   key: spec-decode-mtp-deepseek-mimo
@@ -216,10 +227,11 @@ steps:
     - vllm/model_executor/models/glm4_moe_lite_mtp.py
     - vllm/model_executor/models/glm_ocr_mtp.py
     - tests/v1/e2e/spec_decode/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/mtp/deepseek/
-    - pytest -v -s v1/e2e/spec_decode/mtp/mimo/
-    - pytest -v -s v1/e2e/spec_decode/mtp/glm/
+    - pytest -v -s tests/v1/e2e/spec_decode/mtp/deepseek/
+    - pytest -v -s tests/v1/e2e/spec_decode/mtp/mimo/
+    - pytest -v -s tests/v1/e2e/spec_decode/mtp/glm/
   mirror:
     amd:
       automatic_shard: true
@@ -257,8 +269,9 @@ steps:
     - vllm/model_executor/models/qwen3_next_mtp.py
     - vllm/config/speculative.py
     - tests/v1/e2e/spec_decode/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/mtp/qwen3_5/
+    - pytest -v -s tests/v1/e2e/spec_decode/mtp/qwen3_5/
   mirror:
     amd:
       automatic_shard: true
@@ -290,13 +303,17 @@ steps:
   device: b200-k8s
   optional: true
   source_file_dependencies:
+    - vllm/model_executor/layers/hierarchical_lm_head.py
+    - vllm/models/nemotron_h/
+    - vllm/model_executor/models/gemma4_mtp.py
     - vllm/v1/spec_decode/
     - vllm/v1/worker/gpu/spec_decode/
     - vllm/transformers_utils/configs/speculators/
     - tests/v1/e2e/spec_decode/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/speculators/
-    - pytest -v -s v1/e2e/spec_decode/mtp/
+    - pytest -v -s tests/v1/e2e/spec_decode/speculators/
+    - pytest -v -s tests/v1/e2e/spec_decode/mtp/
   mirror:
     amd:
       label: ":amd: (MI355) Spec Decode Speculators + MTP Nightly"
@@ -305,7 +322,7 @@ steps:
       device: mi355_1
       num_devices: 1
       timeout_in_minutes: 90
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -332,8 +349,9 @@ steps:
     - vllm/v1/worker/gpu/sample/
     - vllm/v1/worker/gpu/spec_decode/
     - tests/v1/e2e/spec_decode/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/ngram_suffix/
+    - pytest -v -s tests/v1/e2e/spec_decode/ngram_suffix/
   mirror:
     amd:
       automatic_shard: true
@@ -363,8 +381,9 @@ steps:
     - vllm/v1/spec_decode/
     - vllm/v1/worker/gpu/spec_decode/
     - tests/v1/e2e/spec_decode/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/draft_model/
+    - pytest -v -s tests/v1/e2e/spec_decode/draft_model/
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Spec Decode Draft Model"
@@ -397,9 +416,10 @@ steps:
     - vllm/model_executor/model_loader/reload/
     - vllm/model_executor/utils.py
     - tests/models/test_qwen3_dflash_mxfp8_context_kv.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/draft_model/
-    - pytest -v -s models/test_qwen3_dflash_mxfp8_context_kv.py
+    - pytest -v -s tests/v1/e2e/spec_decode/draft_model/
+    - pytest -v -s tests/models/test_qwen3_dflash_mxfp8_context_kv.py
   mirror:
     amd:
       label: ":amd: (MI355) Spec Decode Draft Model Nightly"
@@ -408,7 +428,7 @@ steps:
       device: mi355_1
       num_devices: 1
       timeout_in_minutes: 120
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -435,9 +455,10 @@ steps:
     - vllm/v1/worker/gpu/spec_decode/dflash/
     - vllm/model_executor/models/qwen3_dflash.py
     - tests/v1/spec_decode/test_speculators_correctness.py
+  working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_ALLOW_INSECURE_SERIALIZATION=1
-    - pytest -v -s v1/spec_decode/test_speculators_correctness.py -m slow_test
+    - pytest -v -s tests/v1/spec_decode/test_speculators_correctness.py -m slow_test
   mirror:
     amd:
       automatic_shard: true
@@ -466,8 +487,9 @@ steps:
     - vllm/model_executor/models/deepseek_v2.py
     - vllm/model_executor/models/qwen3_next_mtp.py
     - tests/v1/e2e/spec_decode/test_mtp_parallel_load.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/test_mtp_parallel_load.py
+    - pytest -v -s tests/v1/e2e/spec_decode/test_mtp_parallel_load.py
   mirror:
     amd:
       automatic_shard: true
@@ -506,10 +528,11 @@ steps:
     - vllm/model_executor/models/qwen3_5_mtp.py
     - vllm/model_executor/models/laguna_dflash.py
     - tests/v1/e2e/spec_decode/
+  working_dir: "/vllm-workspace/"
   commands:
     # DFlash2 NVFP4 and DSpine BF16 (27B) do not fit a 35GB MIG slice; run on B200.
-    - pytest -v -s v1/e2e/spec_decode/acceptance_rates/dflash/ -k "not dflash2 and not dspine"
-    - pytest -v -s v1/e2e/spec_decode/test_distribution_shift.py
+    - pytest -v -s tests/v1/e2e/spec_decode/acceptance_rates/dflash/ -k "not dflash2 and not dspine"
+    - pytest -v -s tests/v1/e2e/spec_decode/test_distribution_shift.py
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Spec Decode AL DFlash Nightly"
@@ -518,8 +541,8 @@ steps:
       device: mi355_dpx
       timeout_in_minutes: 120
       commands:
-      - pytest -v -s v1/e2e/spec_decode/acceptance_rates/dflash/ -k "not dflash2 and not dspine"
-      - pytest -v -s v1/e2e/spec_decode/test_distribution_shift.py
+      - pytest -v -s tests/v1/e2e/spec_decode/acceptance_rates/dflash/ -k "not dflash2 and not dspine"
+      - pytest -v -s tests/v1/e2e/spec_decode/test_distribution_shift.py
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -555,8 +578,9 @@ steps:
     - vllm/model_executor/models/qwen3_5.py
     - vllm/model_executor/models/qwen3_5_mtp.py
     - tests/v1/e2e/spec_decode/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/acceptance_rates/dflash/ -k "dflash2 or dspine"
+    - pytest -v -s tests/v1/e2e/spec_decode/acceptance_rates/dflash/ -k "dflash2 or dspine"
   mirror:
     amd:
       automatic_shard: true
@@ -591,19 +615,20 @@ steps:
       - vllm/model_executor/kernels/linear/
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (H100) [Nightly] Spec Decode AL XPress"
+- label: ":nvidia: (H200 MIG 35GB) [Nightly] Spec Decode AL XPress"
   key: spec-decode-xpress-nightly
   automatic_shard: true
-  timeout_in_minutes: 30
-  device: h100
+  timeout_in_minutes: 45
+  device: h200_35gb
   optional: true
   source_file_dependencies:
     - vllm/v1/spec_decode/
     - vllm/v1/worker/gpu/spec_decode/xpress/
     - vllm/model_executor/models/qwen3_xpress.py
     - tests/v1/e2e/spec_decode/acceptance_rates/xpress/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/acceptance_rates/xpress/
+    - pytest -v -s tests/v1/e2e/spec_decode/acceptance_rates/xpress/
   mirror:
     amd:
       automatic_shard: true
@@ -637,8 +662,9 @@ steps:
     - vllm/model_executor/models/qwen3_dspark.py
     - vllm/model_executor/models/gemma4_dspark.py
     - tests/v1/e2e/spec_decode/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/acceptance_rates/dspark/
+    - pytest -v -s tests/v1/e2e/spec_decode/acceptance_rates/dspark/
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Spec Decode AL DSpark Nightly"
@@ -677,8 +703,9 @@ steps:
     - vllm/v1/worker/gpu/spec_decode/
     - tests/v1/e2e/spec_decode/conftest.py
     - tests/v1/e2e/spec_decode/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/e2e/spec_decode/acceptance_rates/mtp_other
+    - pytest -v -s tests/v1/e2e/spec_decode/acceptance_rates/mtp_other
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Spec Decode AL MTP + Other Acceptance Nightly"
@@ -688,7 +715,7 @@ steps:
       timeout_in_minutes: 55
       depends_on:
       - image-build-amd
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       source_file_dependencies:
       - vllm/v1/spec_decode/
       - vllm/v1/sample/

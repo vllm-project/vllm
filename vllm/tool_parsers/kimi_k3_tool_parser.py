@@ -33,7 +33,7 @@ a value that literally contains `<|close|>argument<|sep|>` or
 
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import regex as re
 from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
@@ -79,6 +79,8 @@ class _StreamingCall:
     arg_prefix: str = ""
     value_start: int = 0
     value_sent: int = 0
+    seen_keys: set[str] = field(default_factory=set)
+    skip_arg: bool = False
 
 
 class KimiK3ToolParser(ToolParser):
@@ -251,6 +253,9 @@ class KimiK3ToolParser(ToolParser):
         for arg_match in self._arg_re.finditer(body):
             arg_attrs = self._attrs(arg_match["attrs"])
             key = arg_attrs.get("key", "")
+            if key in arguments:
+                # Streaming cannot retract the first value once emitted.
+                continue
             arg_type = arg_attrs.get("type", "string")
             raw_value = arg_match["val"]
             if arg_type == "string":
@@ -417,10 +422,15 @@ class KimiK3ToolParser(ToolParser):
                     self._stream_call = None
                     continue
                 attrs = self._attrs(match["attrs"])
+                key = attrs.get("key", "")
                 call.arg_type = attrs.get("type", "string")
                 call.value_start = call.value_sent = pos
+                call.skip_arg = key in call.seen_keys
+                if call.skip_arg:
+                    continue
+                call.seen_keys.add(key)
                 prefix = ", " if call.arg_count else ""
-                prefix += json.dumps(attrs.get("key", ""), ensure_ascii=False) + ": "
+                prefix += json.dumps(key, ensure_ascii=False) + ": "
                 if call.arg_type == "string":
                     prefix += '"'
                     self._append_arguments(deltas, call.index, prefix)
@@ -439,7 +449,8 @@ class KimiK3ToolParser(ToolParser):
                 ),
                 default=len(text),
             )
-            if call.arg_type == "string":
+            string_open = call.arg_type == "string" and not call.skip_arg
+            if string_open:
                 value = text[call.value_sent : value_end]
                 self._append_arguments(
                     deltas, call.index, json.dumps(value, ensure_ascii=False)[1:-1]
@@ -458,7 +469,7 @@ class KimiK3ToolParser(ToolParser):
                 # The call closed before this argument closed. Typed values have
                 # not been emitted yet, so drop them like the non-streaming path.
                 # String text was already streamed, so close it as valid JSON.
-                suffix = '"}' if call.arg_type == "string" else "}"
+                suffix = '"}' if string_open else "}"
                 self._append_arguments(deltas, call.index, suffix)
                 self._stream_call = None
                 pos = m_call_close.end()
@@ -466,9 +477,9 @@ class KimiK3ToolParser(ToolParser):
             if m_value_close is None or m_value_close.partial:
                 pos = value_end
                 break
-            if call.arg_type == "string":
+            if string_open:
                 self._append_arguments(deltas, call.index, '"')
-            else:
+            elif not call.skip_arg:
                 raw_value = text[call.value_start : value_end]
                 try:
                     value = json.loads(raw_value)
@@ -489,7 +500,8 @@ class KimiK3ToolParser(ToolParser):
             if call is not None:
                 # Tool calls cannot continue after the tools channel closes. Close
                 # an already announced call so its streamed arguments stay valid.
-                suffix = '"}' if call.arg_type == "string" else "}"
+                string_open = call.arg_type == "string" and not call.skip_arg
+                suffix = '"}' if string_open else "}"
                 self._append_arguments(deltas, call.index, suffix)
                 self._stream_call = None
             self._stream_tools_closed = True

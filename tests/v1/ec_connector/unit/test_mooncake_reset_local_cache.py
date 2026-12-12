@@ -1,15 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Reset of ECMooncake local cache after reset_encoder_cache."""
+"""Mooncake connector cache-state and control-client lifecycle tests."""
 
+import contextlib
+import queue
 import threading
+import time
 from collections import OrderedDict
+from collections.abc import Callable, Generator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+import zmq
 
+from vllm.distributed.ec_transfer.ec_connector.mooncake import control
 from vllm.distributed.ec_transfer.ec_connector.mooncake.memory import (
     ConsumerMemoryPool,
     MemoryAllocation,
@@ -132,6 +140,614 @@ def _assert_expired_and_no_load(conn: ECMooncakeScheduler, mm_hash: str) -> None
     assert not conn._transfers.has_state(mm_hash, (SchedulerTransferState.LOADING,))
     assert conn._transfers.take_loads_to_dispatch() == []
     assert conn._transfers.begin_load(mm_hash, _TRANSFER_ID, "r2") is None
+
+
+@contextlib.contextmanager
+def _run_server_thread(
+    target: Callable[[], None],
+    ready: queue.Queue[Any],
+    stop: threading.Event,
+    timeout: float,
+) -> Generator[Any]:
+    server = threading.Thread(target=target, daemon=True)
+    server.start()
+    try:
+        result = ready.get(timeout=timeout)
+        if isinstance(result, Exception):
+            raise result
+        yield result
+    finally:
+        stop.set()
+        server.join(timeout=5)
+        assert not server.is_alive()
+
+
+@pytest.fixture
+def mooncake_control_server() -> Iterator[tuple[list[str], list[int]]]:
+    ready: queue.Queue[list[str] | Exception] = queue.Queue(maxsize=1)
+    stop = threading.Event()
+    requests = [0]
+
+    def serve() -> None:
+        context = zmq.Context()
+        sockets: list[zmq.Socket] = []
+        ports: list[int] = []
+        ready_sent = False
+        try:
+            for _ in range(3):
+                socket = context.socket(zmq.REP)
+                ports.append(socket.bind_to_random_port("tcp://127.0.0.1"))
+                sockets.append(socket)
+            poller = zmq.Poller()
+            for socket in sockets:
+                poller.register(socket, zmq.POLLIN)
+            addresses = [f"tcp://127.0.0.1:{port}" for port in ports]
+            ready.put(addresses)
+            ready_sent = True
+            while not stop.is_set():
+                for socket, events in poller.poll(timeout=50):
+                    if events & zmq.POLLIN:
+                        socket.recv_json()
+                        requests[0] += 1
+                        socket.send_json(
+                            {"ok": True, "result": {"ports": [19020, 19021]}}
+                        )
+        except Exception as exc:  # noqa: BLE001 - surface fixture startup failures
+            if not ready_sent:
+                ready.put(exc)
+        finally:
+            for socket in sockets:
+                socket.close(linger=0)
+            context.term()
+
+    with _run_server_thread(serve, ready, stop, timeout=10) as result:
+        yield result, requests
+
+
+def _track_control_sockets(
+    monkeypatch: pytest.MonkeyPatch, max_sockets: int | None = None
+) -> tuple[list[zmq.Socket], type[zmq.Context]]:
+    context_class = zmq.Context
+    sockets: list[zmq.Socket] = []
+    sockets_lock = threading.Lock()
+
+    class TrackingContext:
+        def __init__(self) -> None:
+            self._context = context_class()
+            if max_sockets is not None:
+                self._context.set(zmq.MAX_SOCKETS, max_sockets)
+
+        def socket(self, *args: Any, **kwargs: Any) -> zmq.Socket:
+            socket = self._context.socket(*args, **kwargs)
+            with sockets_lock:
+                sockets.append(socket)
+            return socket
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._context, name)
+
+    monkeypatch.setattr(control.zmq, "Context", TrackingContext)
+    return sockets, context_class
+
+
+def test_control_client_configures_heartbeats_before_socket_creation(
+    mooncake_control_server: tuple[list[str], list[int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    addresses, _ = mooncake_control_server
+    context_class = zmq.Context
+    calls: list[tuple[str, int, int | None]] = []
+    request_socket_options: list[tuple[int, int]] = []
+
+    class TrackingContext:
+        def __init__(self) -> None:
+            self._context = context_class()
+
+        def setsockopt(self, option: int, value: int) -> None:
+            calls.append(("setsockopt", option, value))
+            self._context.setsockopt(option, value)
+
+        def socket(self, *args: Any, **kwargs: Any) -> zmq.Socket:
+            calls.append(("socket", args[0], None))
+            socket = self._context.socket(*args, **kwargs)
+            if args[0] == zmq.REQ:
+                request_socket_options.extend(
+                    (
+                        option,
+                        socket.getsockopt(option),
+                    )
+                    for option in (
+                        zmq.HEARTBEAT_IVL,
+                        zmq.HEARTBEAT_TIMEOUT,
+                        zmq.HEARTBEAT_TTL,
+                    )
+                )
+            return socket
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._context, name)
+
+    monkeypatch.setattr(control.zmq, "Context", TrackingContext)
+    client = control.ControlClient(timeout_ms=5000)
+    try:
+        assert client.request(addresses[0], {"op": "ping"}) == {"ports": [19020, 19021]}
+    finally:
+        client.close()
+
+    assert calls[:3] == [
+        ("setsockopt", zmq.HEARTBEAT_IVL, control._HEARTBEAT_IVL_MS),
+        ("setsockopt", zmq.HEARTBEAT_TIMEOUT, control._HEARTBEAT_TIMEOUT_MS),
+        ("setsockopt", zmq.HEARTBEAT_TTL, control._HEARTBEAT_TTL_MS),
+    ]
+    assert calls[3][0] == "socket"
+    assert request_socket_options == [
+        (zmq.HEARTBEAT_IVL, control._HEARTBEAT_IVL_MS),
+        (zmq.HEARTBEAT_TIMEOUT, control._HEARTBEAT_TIMEOUT_MS),
+        (zmq.HEARTBEAT_TTL, control._HEARTBEAT_TTL_MS),
+    ]
+
+
+def test_control_client_without_connections_does_not_spin() -> None:
+    """An idle client's I/O thread must wait, not busy-poll an empty poller."""
+    client = control.ControlClient(timeout_ms=5000)
+    try:
+        thread_id = client._thread.ident
+        assert thread_id is not None
+        cpu_clock = time.pthread_getcpuclockid(thread_id)
+        start = time.clock_gettime(cpu_clock)
+        # Measurement window: a spinning thread uses most of it in CPU time.
+        time.sleep(0.5)
+        assert time.clock_gettime(cpu_clock) - start < 0.1
+    finally:
+        client.close()
+
+
+def test_control_client_reuses_one_monitored_connection_per_peer(
+    mooncake_control_server: tuple[list[str], list[int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sockets, _ = _track_control_sockets(monkeypatch)
+    addresses, requests = mooncake_control_server
+    client = control.ControlClient(timeout_ms=5000)
+    try:
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            futures = [
+                executor.submit(client.request, addresses[0], {"op": "ping"})
+                for _ in range(8)
+            ]
+            results = [future.result(timeout=10) for future in futures]
+
+        assert all(result == {"ports": [19020, 19021]} for result in results)
+        assert requests[0] == 8
+        # One REQ socket plus its PAIR monitor, irrespective of caller threads.
+        assert len(sockets) == 2
+        assert all(not socket.closed for socket in sockets)
+    finally:
+        client.close()
+    assert all(socket.closed for socket in sockets)
+
+
+def test_control_client_keeps_different_peers_in_flight_concurrently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sockets, context_class = _track_control_sockets(monkeypatch)
+    ready: queue.Queue[list[str] | Exception] = queue.Queue(maxsize=1)
+    stop = threading.Event()
+
+    def serve_after_both_requests_arrive() -> None:
+        context = None
+        peers: list[zmq.Socket] = []
+        ready_sent = False
+        try:
+            context = context_class()
+            peers = [context.socket(zmq.REP) for _ in range(2)]
+            addresses = [
+                f"tcp://127.0.0.1:{peer.bind_to_random_port('tcp://127.0.0.1')}"
+                for peer in peers
+            ]
+            poller = zmq.Poller()
+            for peer in peers:
+                poller.register(peer, zmq.POLLIN)
+            ready.put(addresses)
+            ready_sent = True
+            pending: list[zmq.Socket] = []
+            while not stop.is_set():
+                for peer, flags in poller.poll(timeout=50):
+                    if flags & zmq.POLLIN:
+                        peer.recv_json()
+                        pending.append(peer)
+                if len(pending) == 2:
+                    for peer in pending:
+                        peer.send_json({"ok": True, "result": {"alive": True}})
+                    pending.clear()
+        except Exception as exc:
+            if not ready_sent:
+                ready.put(exc)
+            raise
+        finally:
+            for peer in peers:
+                peer.close(linger=0)
+            if context is not None:
+                context.term()
+
+    with _run_server_thread(
+        serve_after_both_requests_arrive, ready, stop, timeout=5
+    ) as addresses:
+        client = control.ControlClient(timeout_ms=3000)
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [
+                    executor.submit(client.request, address, {"op": "ping"})
+                    for address in addresses
+                ]
+                assert [future.result(timeout=5) for future in futures] == [
+                    {"alive": True},
+                    {"alive": True},
+                ]
+
+            assert len(sockets) == 4
+        finally:
+            client.close()
+    assert all(socket.closed for socket in sockets)
+
+
+def test_control_client_bounds_monitored_connections_by_context_budget(
+    mooncake_control_server: tuple[list[str], list[int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(control, "_MAX_CONTROL_CONNECTIONS_PER_CLIENT", 8)
+    sockets, _ = _track_control_sockets(monkeypatch, max_sockets=6)
+    addresses, _ = mooncake_control_server
+    client = control.ControlClient(timeout_ms=5000)
+    try:
+        for address in addresses:
+            client.request(address, {"op": "ping"})
+
+        # Each monitored peer needs three libzmq sockets. With a context limit
+        # of six, the client keeps one connection and leaves teardown headroom.
+        assert len(sockets) == 6
+        assert sum(not socket.closed for socket in sockets) == 2
+    finally:
+        client.close()
+    assert all(socket.closed for socket in sockets)
+
+
+def test_control_client_evicts_idle_connection_when_peer_disconnects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monitor_disconnected = threading.Event()
+    monitor_stopped = threading.Event()
+    recv_monitor_message = control.recv_monitor_message
+
+    def record_monitor_event(
+        monitor: zmq.Socket, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        event = recv_monitor_message(monitor, *args, **kwargs)
+        if event["event"] == zmq.EVENT_DISCONNECTED:
+            monitor_disconnected.set()
+        elif event["event"] == zmq.EVENT_MONITOR_STOPPED:
+            monitor_stopped.set()
+        return event
+
+    monkeypatch.setattr(control, "recv_monitor_message", record_monitor_event)
+    sockets, context_class = _track_control_sockets(monkeypatch)
+    ready: queue.Queue[int | Exception] = queue.Queue(maxsize=1)
+    stop = threading.Event()
+    server_closed = threading.Event()
+
+    def serve_once() -> None:
+        context = None
+        socket = None
+        ready_sent = False
+        try:
+            context = context_class()
+            socket = context.socket(zmq.REP)
+            port = socket.bind_to_random_port("tcp://127.0.0.1")
+            ready.put(port)
+            ready_sent = True
+            while not stop.is_set():
+                if socket.poll(timeout=50, flags=zmq.POLLIN):
+                    socket.recv_json()
+                    socket.send_json({"ok": True, "result": {"alive": True}})
+        except Exception as exc:
+            if not ready_sent:
+                ready.put(exc)
+            raise
+        finally:
+            if socket is not None:
+                socket.close(linger=0)
+            if context is not None:
+                context.term()
+            server_closed.set()
+
+    with _run_server_thread(serve_once, ready, stop, timeout=5) as port:
+        address = f"tcp://127.0.0.1:{port}"
+        client = control.ControlClient(timeout_ms=5000)
+        try:
+            assert client.request(address, {"op": "ping"}) == {"alive": True}
+            assert len(sockets) == 2
+            request_socket = sockets[0]
+
+            stop.set()
+            assert server_closed.wait(timeout=5)
+
+            deadline = time.monotonic() + 5
+            while not request_socket.closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert request_socket.closed
+            assert monitor_disconnected.is_set()
+            assert monitor_stopped.is_set()
+        finally:
+            client.close()
+
+
+def test_control_client_rediscovers_topology_after_peer_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sockets, context_class = _track_control_sockets(monkeypatch)
+    recv_monitor_message = control.recv_monitor_message
+    monitor_stopped = threading.Event()
+
+    def record_monitor_event(
+        monitor: zmq.Socket, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        event = recv_monitor_message(monitor, *args, **kwargs)
+        if event["event"] == zmq.EVENT_MONITOR_STOPPED:
+            monitor_stopped.set()
+        return event
+
+    monkeypatch.setattr(control, "recv_monitor_message", record_monitor_event)
+
+    def start_peer(
+        peer_ports: list[int], bind_port: int | None = None
+    ) -> tuple[int, threading.Event, threading.Event, threading.Thread]:
+        ready: queue.Queue[int | Exception] = queue.Queue(maxsize=1)
+        stop = threading.Event()
+        closed = threading.Event()
+
+        def serve() -> None:
+            context = None
+            socket = None
+            ready_sent = False
+            try:
+                context = context_class()
+                socket = context.socket(zmq.REP)
+                if bind_port is None:
+                    port = socket.bind_to_random_port("tcp://127.0.0.1")
+                else:
+                    socket.bind(f"tcp://127.0.0.1:{bind_port}")
+                    port = bind_port
+                ready.put(port)
+                ready_sent = True
+                while not stop.is_set():
+                    if socket.poll(timeout=50, flags=zmq.POLLIN):
+                        socket.recv_json()
+                        socket.send_json({"ok": True, "result": {"ports": peer_ports}})
+            except Exception as exc:  # noqa: BLE001 - surface fixture failures
+                if not ready_sent:
+                    ready.put(exc)
+                raise
+            finally:
+                if socket is not None:
+                    socket.close(linger=0)
+                if context is not None:
+                    context.term()
+                closed.set()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        result = ready.get(timeout=5)
+        if isinstance(result, Exception):
+            stop.set()
+            thread.join(timeout=5)
+            raise result
+        return result, stop, closed, thread
+
+    client = control.ControlClient(timeout_ms=5000)
+    servers: list[tuple[threading.Event, threading.Event, threading.Thread]] = []
+    try:
+        base_port, stop, closed, thread = start_peer([19020, 19021])
+        servers.append((stop, closed, thread))
+        host = "tcp://127.0.0.1"
+        address = f"{host}:{base_port}"
+        assert client.discover_shards(address) == [
+            f"{host}:19020",
+            f"{host}:19021",
+        ]
+
+        stop.set()
+        assert closed.wait(timeout=5)
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert monitor_stopped.wait(timeout=5)
+
+        new_base_port, stop, closed, thread = start_peer(
+            [19022, 19023], bind_port=int(address.rsplit(":", 1)[1])
+        )
+        servers.append((stop, closed, thread))
+        assert new_base_port == base_port
+        assert client.discover_shards(address) == [
+            f"{host}:19022",
+            f"{host}:19023",
+        ]
+        assert sockets[0].closed
+        assert len(sockets) == 4
+        assert not sockets[2].closed
+    finally:
+        client.close()
+        for stop, closed, thread in servers:
+            stop.set()
+            assert closed.wait(timeout=5)
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("invalidated", ["base", "shard", "unrelated"])
+def test_control_client_invalidation_during_discovery(invalidated: str) -> None:
+    ready: queue.Queue[int | Exception] = queue.Queue(maxsize=1)
+    stop = threading.Event()
+    first_request_received = threading.Event()
+    allow_first_reply = threading.Event()
+    request_count = [0]
+
+    def serve() -> None:
+        context = None
+        socket = None
+        ready_sent = False
+        try:
+            context = zmq.Context()
+            socket = context.socket(zmq.REP)
+            port = socket.bind_to_random_port("tcp://127.0.0.1")
+            ready.put(port)
+            ready_sent = True
+            while not stop.is_set():
+                if not socket.poll(timeout=50, flags=zmq.POLLIN):
+                    continue
+                socket.recv_json()
+                request_count[0] += 1
+                if request_count[0] == 1:
+                    first_request_received.set()
+                    if not allow_first_reply.wait(timeout=5):
+                        raise TimeoutError("test did not release the first reply")
+                    ports = [19020, 19021]
+                else:
+                    ports = [19022, 19023]
+                socket.send_json({"ok": True, "result": {"ports": ports}})
+        except Exception as exc:  # noqa: BLE001 - surface fixture failures
+            if not ready_sent:
+                ready.put(exc)
+            raise
+        finally:
+            if socket is not None:
+                socket.close(linger=0)
+            if context is not None:
+                context.term()
+
+    with _run_server_thread(serve, ready, stop, timeout=5) as port:
+        host = "tcp://127.0.0.1"
+        address = f"{host}:{port}"
+        client = control.ControlClient(timeout_ms=5000)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                discovery = executor.submit(client.discover_shards, address)
+                assert first_request_received.wait(timeout=5)
+
+                # Model the monitored-peer teardown while the real request is
+                # in flight; its eventual reply belongs to the old topology.
+                endpoint = {
+                    "base": address,
+                    "shard": f"{host}:19020",
+                    "unrelated": f"{host}:19024",
+                }[invalidated]
+                client._invalidate_topology(endpoint)
+                allow_first_reply.set()
+                result = discovery.result(timeout=5)
+                if invalidated == "unrelated":
+                    assert result == [f"{host}:19020", f"{host}:19021"]
+                    assert client.discover_shards(address) == result
+                    assert request_count[0] == 1
+                    return
+                assert result is None
+
+            assert client.discover_shards(address) == [
+                f"{host}:19022",
+                f"{host}:19023",
+            ]
+            assert request_count[0] == 2
+        finally:
+            allow_first_reply.set()
+            client.close()
+
+
+def test_control_client_discards_timed_out_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sockets, context_class = _track_control_sockets(monkeypatch)
+    ready: queue.Queue[int | Exception] = queue.Queue(maxsize=1)
+    stop = threading.Event()
+    received = threading.Event()
+
+    def serve_without_reply() -> None:
+        context = None
+        socket = None
+        ready_sent = False
+        try:
+            context = context_class()
+            socket = context.socket(zmq.REP)
+            port = socket.bind_to_random_port("tcp://127.0.0.1")
+            ready.put(port)
+            ready_sent = True
+            while not stop.is_set():
+                if socket.poll(timeout=50, flags=zmq.POLLIN):
+                    socket.recv_json()
+                    received.set()
+                    stop.wait()
+        except Exception as exc:
+            if not ready_sent:
+                ready.put(exc)
+            raise
+        finally:
+            if socket is not None:
+                socket.close(linger=0)
+            if context is not None:
+                context.term()
+
+    with _run_server_thread(serve_without_reply, ready, stop, timeout=5) as port:
+        address = f"tcp://127.0.0.1:{port}"
+        client = control.ControlClient(timeout_ms=100)
+        try:
+            with pytest.raises(zmq.ZMQError) as error:
+                client.request(address, {"op": "stall"})
+            assert error.value.errno == zmq.ETIMEDOUT
+            assert received.wait(timeout=2)
+
+            deadline = time.monotonic() + 5
+            while sockets and not sockets[0].closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert sockets and sockets[0].closed
+        finally:
+            client.close()
+
+
+def test_control_client_bounds_topology_cache(
+    mooncake_control_server: tuple[list[str], list[int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(control, "_MAX_CACHED_TOPOLOGIES", 2)
+    addresses, requests = mooncake_control_server
+    address_a, address_b, address_c = addresses
+    client = control.ControlClient(timeout_ms=5000)
+    try:
+        client.discover_shards(address_a)
+        client.discover_shards(address_b)
+        client.discover_shards(address_c)
+        client.discover_shards(address_b)
+        client.discover_shards(address_a)
+
+        # C evicts A; the hit on B refreshes its position before A is queried.
+        assert requests[0] == 4
+    finally:
+        client.close()
+
+
+def test_control_client_returns_copies_of_cached_topologies(
+    mooncake_control_server: tuple[list[str], list[int]],
+) -> None:
+    addresses, _ = mooncake_control_server
+    address_a = addresses[0]
+    expected = [
+        f"{address_a.rsplit(':', 1)[0]}:19020",
+        f"{address_a.rsplit(':', 1)[0]}:19021",
+    ]
+    client = control.ControlClient(timeout_ms=5000)
+    try:
+        discovered = client.discover_shards(address_a)
+        assert discovered == expected
+        assert discovered is not None
+        discovered.append("tcp://corrupted:19020")
+        assert client.discover_shards(address_a) == expected
+    finally:
+        client.close()
 
 
 def test_scheduler_reset_encoder_cache_resets_connector():
@@ -262,7 +878,7 @@ def test_reset_does_not_reschedule_consumed_reservation():
             return allocation
 
     reservations = ConsumerReservationManager(
-        _StubMemory(),  # type: ignore[arg-type]
+        _StubMemory(),
         lease_ttl=300,
         tombstone_limit=8,
     )

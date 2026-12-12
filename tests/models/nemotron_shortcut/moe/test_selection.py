@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""How Nemotron Shortcut picks its experts implementation (no GPU needed).
+"""How Nemotron Shortcut picks its experts and communication backends.
 
 Every path must end in an experts class that applies the clamp: a generic
 ReLU² backend would run and silently drop it.
@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
@@ -22,6 +23,42 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.models.nemotron_shortcut.nvidia.moe import experts as moe_experts
 from vllm.models.nemotron_shortcut.nvidia.moe import flashinfer as moe_flashinfer
 from vllm.models.nemotron_shortcut.nvidia.moe.config import NemotronShortcutMoEConfig
+
+from ..utils import make_config, save_checkpoint_config
+
+
+@pytest.mark.parametrize("quantization", [None, "modelopt_fp4"])
+@pytest.mark.parametrize(
+    "backend", ["auto", "flashinfer_nvlink_one_sided", "deepep_high_throughput"]
+)
+def test_model_communication_restriction(tmp_path, quantization, backend):
+    """BF16 and NVFP4 default to AG/RS without rewriting explicit choices."""
+    save_checkpoint_config(tmp_path, make_config(), image_token_id=127)
+    overrides = {}
+    if quantization is not None:
+        overrides["quantization_config"] = {
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "exclude_modules": [],
+            "group_size": 16,
+        }
+    config = VllmConfig(
+        model_config=ModelConfig(
+            str(tmp_path),
+            trust_remote_code=True,
+            dtype="bfloat16",
+            hf_overrides=overrides,
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            enable_expert_parallel=True,
+            all2all_backend=backend,
+            distributed_executor_backend="mp",
+        ),
+    )
+    assert config.model_config.quantization == quantization
+    expected = "allgather_reducescatter" if backend == "auto" else backend
+    assert config.parallel_config.all2all_backend == expected
 
 
 def _moe_config(**overrides) -> NemotronShortcutMoEConfig:
@@ -100,7 +137,7 @@ def test_mixed_precision_resolves_each_expert_group(monkeypatch):
     )
     config = _moe_config()
     for index, name, args in (
-        (0, "NemotronShortcutModelOptNvFp4MoEMethod", (quant.nvfp4_config, config)),
+        (0, "NemotronShortcutModelOptNvFp4MoEMethod", (quant.nvfp4_config, config)),  # type: ignore[attr-defined]
         (1, "NemotronShortcutModelOptMxfp8MoEMethod", (config,)),
         (2, "NemotronShortcutMoEMethod", (config,)),
     ):
@@ -127,6 +164,7 @@ def test_unquantized_experts_prefer_flashinfer(monkeypatch, flashinfer):
         if flashinfer
         else moe_experts.NemotronShortcutTritonExperts
     )
+    assert method.moe_kernel is not None
     assert type(method.moe_kernel.fused_experts) is expected
 
 

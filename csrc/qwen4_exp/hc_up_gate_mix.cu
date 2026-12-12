@@ -49,9 +49,8 @@ namespace {
 
 using Barrier = cutlass::arch::ClusterTransactionBarrier;
 
-constexpr uint32_t HC = 4, H = 2560, R = 320;
+constexpr uint32_t HC = 4;
 constexpr uint32_t BLOCK_M = 128, BLOCK_K = 64, UMMA_K = 16;
-constexpr uint32_t NUM_K_BLOCKS = R / BLOCK_K;
 constexpr uint32_t kChunk = 16;  // output columns per epilogue thread
 constexpr uint32_t kEpiWarp0 = 4;
 
@@ -59,9 +58,10 @@ constexpr uint32_t kEpiWarp0 = 4;
 // so it favors narrow tiles on single CTAs; large M uses wide tiles on CTA
 // pairs (tcgen05.mma.cta_group::2), which halve the w_up tile each CTA holds
 // and leave room for deeper pipelines.
-template <uint32_t BC_, uint32_t kStages_, uint32_t kAccStages_,
-          uint32_t kXStages_, uint32_t kCtas_>
+template <uint32_t H_, uint32_t R_, uint32_t BC_, uint32_t kStages_,
+          uint32_t kAccStages_, uint32_t kXStages_, uint32_t kCtas_>
 struct Config {
+  static constexpr uint32_t H = H_, R = R_, NUM_K_BLOCKS = R_ / BLOCK_K;
   static constexpr uint32_t BC = BC_, kStages = kStages_,
                             kAccStages = kAccStages_, kXStages = kXStages_;
   // kCtas = 2: a CTA pair runs a 256-row tile; each CTA holds its 128 rows of
@@ -96,8 +96,10 @@ struct Config {
     uint32_t tmem_base;
   };
 };
-using SmallM = Config<32, 4, 4, 2, 1>;
-using LargeM = Config<64, 4, 2, 1, 2>;
+template <uint32_t H, uint32_t R>
+using SmallM = Config<H, R, 32, 4, 4, 2, 1>;
+template <uint32_t H, uint32_t R>
+using LargeM = Config<H, R, 64, 4, 2, 1, 2>;
 // Measured crossover between the two configurations on GB300 (148-152 SMs).
 constexpr int64_t kLargeM = 1600;
 
@@ -281,7 +283,7 @@ __global__ void __launch_bounds__(Cfg::kThreads, 1)
     uint32_t stage = 0, phase = 0;
     for (uint32_t t = first_tile; t < num_tiles; t += tile_step) {
       const int32_t c0 = (t % Cfg::NUM_N_BLOCKS) * BC;
-      for (uint32_t kb = 0; kb < NUM_K_BLOCKS; ++kb) {
+      for (uint32_t kb = 0; kb < Cfg::NUM_K_BLOCKS; ++kb) {
         sm.empty[stage].wait(phase ^ 1);
         __syncwarp();  // lanes leave the wait together (the elect is hoisted)
         arrive_expect_tx(sm.full[stage],
@@ -291,7 +293,7 @@ __global__ void __launch_bounds__(Cfg::kThreads, 1)
         for (uint32_t i = 0; i < HC / kCtas; ++i) {
           const uint32_t s = rank * (HC / kCtas) + i;
           tma_load_2d<kCtas>(sm.b[stage] + i * BC * BLOCK_K, &tm_w_up,
-                             int32_t(kb * BLOCK_K), int32_t(s * H) + c0,
+                             int32_t(kb * BLOCK_K), int32_t(s * Cfg::H) + c0,
                              sm.full[stage], kEvictNormal, leader);
         }
         stage = (stage + 1) % kStages;
@@ -305,7 +307,7 @@ __global__ void __launch_bounds__(Cfg::kThreads, 1)
     for (uint32_t t = first_tile; t < num_tiles; t += tile_step) {
       const int32_t m0 =
           (t / Cfg::NUM_N_BLOCKS) * BLOCK_M * kCtas + rank * BLOCK_M;
-      for (uint32_t kb = 0; kb < NUM_K_BLOCKS; ++kb) {
+      for (uint32_t kb = 0; kb < Cfg::NUM_K_BLOCKS; ++kb) {
         sm.empty[stage].wait(phase ^ 1);
         __syncwarp();
         arrive_expect_tx(sm.full[stage],
@@ -348,7 +350,7 @@ __global__ void __launch_bounds__(Cfg::kThreads, 1)
       const uint32_t acc = iter % kAccStages;
       sm.tmem_empty[acc].wait(((iter / kAccStages) & 1) ^ 1);
       tcgen05_after_thread_sync();
-      for (uint32_t kb = 0; kb < NUM_K_BLOCKS; ++kb) {
+      for (uint32_t kb = 0; kb < Cfg::NUM_K_BLOCKS; ++kb) {
         sm.full[stage].wait(phase);
         tcgen05_after_thread_sync();
         // fma and umma_arrive are called by the whole warp and both elect the
@@ -378,8 +380,9 @@ __global__ void __launch_bounds__(Cfg::kThreads, 1)
       const int32_t c0 = (t % Cfg::NUM_N_BLOCKS) * BC;
   #pragma unroll
       for (uint32_t s = 0; s < HC; ++s) {
-        tma_load_2d<1>(sm.x[xs] + s * BLOCK_M * BC, &tm_xn, int32_t(s * H) + c0,
-                       m0, sm.x_full[xs], kEvictFirst, leader);
+        tma_load_2d<1>(sm.x[xs] + s * BLOCK_M * BC, &tm_xn,
+                       int32_t(s * Cfg::H) + c0, m0, sm.x_full[xs], kEvictFirst,
+                       leader);
       }
       arrive_expect_tx(sm.x_full[xs], static_cast<uint32_t>(sizeof(sm.x[0])),
                        leader);
@@ -527,15 +530,16 @@ void launch(const torch::stable::Tensor& out,
             const torch::stable::Tensor& xn, const torch::stable::Tensor& w_up,
             int64_t M, const cudaDeviceProp* prop) {
   const CUtensorMap tm_lowrank =
-      make_tensor_map(lowrank.data_ptr(), M, R, lowrank.stride(0), BLOCK_K,
+      make_tensor_map(lowrank.data_ptr(), M, Cfg::R, lowrank.stride(0), BLOCK_K,
                       BLOCK_M, CU_TENSOR_MAP_SWIZZLE_128B);
   const CUtensorMap tm_w_up =
-      make_tensor_map(w_up.data_ptr(), HC * H, R, R, BLOCK_K, Cfg::BC,
-                      CU_TENSOR_MAP_SWIZZLE_128B);
-  const CUtensorMap tm_xn = make_tensor_map(
-      xn.data_ptr(), M, HC * H, xn.stride(0), Cfg::BC, BLOCK_M, Cfg::kXSwizzle);
+      make_tensor_map(w_up.data_ptr(), HC * Cfg::H, Cfg::R, Cfg::R, BLOCK_K,
+                      Cfg::BC, CU_TENSOR_MAP_SWIZZLE_128B);
+  const CUtensorMap tm_xn =
+      make_tensor_map(xn.data_ptr(), M, HC * Cfg::H, xn.stride(0), Cfg::BC,
+                      BLOCK_M, Cfg::kXSwizzle);
   const CUtensorMap tm_out =
-      make_tensor_map(out.data_ptr(), M, H, out.stride(0), kChunk, BLOCK_M,
+      make_tensor_map(out.data_ptr(), M, Cfg::H, out.stride(0), kChunk, BLOCK_M,
                       CU_TENSOR_MAP_SWIZZLE_32B);
 
   auto* kernel = hc_up_gate_mix_kernel<Cfg>;
@@ -578,11 +582,13 @@ void qwen4_exp_hc_up_gate_mix(torch::stable::Tensor& out,
   STD_TORCH_CHECK(lowrank.dim() == 2 && xn.dim() == 2 && w_up.dim() == 2 &&
                   out.dim() == 2);
   const int64_t M = lowrank.size(0);
-  STD_TORCH_CHECK(lowrank.size(1) == R && w_up.size(0) == HC * H &&
-                      w_up.size(1) == R && xn.size(0) == M &&
-                      xn.size(1) == HC * H && out.size(0) == M &&
-                      out.size(1) == H,
-                  "expected hc_count 4, hidden size 2560 and rank 320");
+  const int64_t H = out.size(1);
+  const int64_t R = lowrank.size(1);
+  const bool valid_shape = (H == 2560 && R == 320) || (H == 2048 && R == 256);
+  STD_TORCH_CHECK(
+      valid_shape && w_up.size(0) == HC * H && w_up.size(1) == R &&
+          xn.size(0) == M && xn.size(1) == HC * H && out.size(0) == M,
+      "expected hc_count 4 with (H, R) in {(2560, 320), (2048, 256)}");
   STD_TORCH_CHECK(lowrank.scalar_type() == ScalarType::BFloat16 &&
                   xn.scalar_type() == ScalarType::BFloat16 &&
                   w_up.scalar_type() == ScalarType::BFloat16 &&
@@ -605,10 +611,18 @@ void qwen4_exp_hc_up_gate_mix(torch::stable::Tensor& out,
       lowrank.get_device_index());
   const cudaDeviceProp* prop = get_device_prop();
   STD_TORCH_CHECK(prop->major == 10, "requires an SM100-family GPU");
-  if (M >= kLargeM) {
-    launch<LargeM>(out, lowrank, xn, w_up, M, prop);
+  if (H == 2560) {
+    if (M >= kLargeM) {
+      launch<LargeM<2560, 320>>(out, lowrank, xn, w_up, M, prop);
+    } else {
+      launch<SmallM<2560, 320>>(out, lowrank, xn, w_up, M, prop);
+    }
   } else {
-    launch<SmallM>(out, lowrank, xn, w_up, M, prop);
+    if (M >= kLargeM) {
+      launch<LargeM<2048, 256>>(out, lowrank, xn, w_up, M, prop);
+    } else {
+      launch<SmallM<2048, 256>>(out, lowrank, xn, w_up, M, prop);
+    }
   }
 }
 

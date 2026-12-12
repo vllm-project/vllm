@@ -6,28 +6,44 @@ import pytest
 from tests.models.utils import GenerateModelInfo
 from tests.utils import large_gpu_mark
 
-from .ppl_utils import vqa_ppl_test
+from .ppl_utils import PPL_TOL, vqa_ppl_test
 
+# <|vision_start|> and <|vision_end|> are image layout tokens.
 MODELS = [
     (
-        GenerateModelInfo("Qwen/Qwen2-VL-2B-Instruct", hf_ppl=9.810060501098633),
-        28,
-        {},
-    ),
-    (
-        GenerateModelInfo("Qwen/Qwen2.5-VL-3B-Instruct", hf_ppl=22.17719078063965),
-        28,
-        {},
-    ),
-    (
         GenerateModelInfo(
-            "Qwen/Qwen2.5-Omni-3B", image_token_id=151655, hf_ppl=10.976678848266602
+            "Qwen/Qwen2-VL-2B-Instruct",
+            ignore_token_ids=[151652, 151653],
+            hf_ppl=7.6421356201171875,
         ),
         28,
         {},
     ),
     (
-        GenerateModelInfo("Qwen/Qwen3-VL-4B-Instruct", hf_ppl=11.916606903076172),
+        GenerateModelInfo(
+            "Qwen/Qwen2.5-VL-3B-Instruct",
+            ignore_token_ids=[151652, 151653],
+            hf_ppl=18.106698989868164,
+        ),
+        28,
+        {},
+    ),
+    (
+        GenerateModelInfo(
+            "Qwen/Qwen2.5-Omni-3B",
+            image_token_id=151655,
+            ignore_token_ids=[151652, 151653],
+            hf_ppl=8.953783988952637,
+        ),
+        28,
+        {},
+    ),
+    (
+        GenerateModelInfo(
+            "Qwen/Qwen3-VL-4B-Instruct",
+            ignore_token_ids=[151652, 151653],
+            hf_ppl=9.847906112670898,
+        ),
         32,
         {},
     ),
@@ -35,7 +51,8 @@ MODELS = [
         GenerateModelInfo(
             "Qwen/Qwen3-Omni-30B-A3B-Instruct",
             image_token_id=151655,
-            hf_ppl=7.431634902954102,
+            ignore_token_ids=[151652, 151653],
+            hf_ppl=5.7009782791137695,
         ),
         32,
         {},
@@ -43,11 +60,55 @@ MODELS = [
         marks=[large_gpu_mark(min_gb=120)],
     ),
     (
-        GenerateModelInfo("Qwen/Qwen3.5-4B", hf_ppl=6.478141784667969),
+        GenerateModelInfo(
+            "Qwen/Qwen3.5-4B",
+            ignore_token_ids=[248053, 248054],
+            hf_ppl=5.381141185760498,
+        ),
         32,
         {"enable_prefix_caching": False},
     ),
+    # hf_ppl comes from the HF model on the inputs vLLM processes.
+    (
+        GenerateModelInfo(
+            "rednote-hilab/dots.ocr",
+            trust_remote_code=True,
+            image_token_id=151665,
+            image_placeholder="<|img|><|imgpad|><|endofimg|>",
+            hf_ppl=21.422902558055817,
+        ),
+        28,
+        {},
+    ),
+    (
+        GenerateModelInfo(
+            "xlangai/OpenCUA-7B",
+            revision="refs/pr/10",
+            trust_remote_code=True,
+            image_token_id=151664,
+            image_placeholder="<|media_begin|>image<|media_content|><|media_placeholder|><|media_end|>",
+            hf_ppl=35.174631611564386,
+        ),
+        28,
+        {},
+    ),
+    (
+        GenerateModelInfo(
+            "LiquidAI/LFM3-VL-2B",
+            image_token_id=125030,
+            image_placeholder="<|vision_start|><|image|><|vision_end|>",
+            hf_ppl=16.04661055057125,
+        ),
+        32,
+        {},
+    ),
 ]
+
+
+# AITER RMSNorm normalizes the unrounded fp32 residual sum and rounds once after
+# the weight. Inductor does the same when it inlines the native op, but inside
+# an opaque custom op it drifts from HF, and this model drifts the furthest.
+AITER_ON_PPL_TOL = {"Qwen/Qwen2.5-VL-3B-Instruct": 0.0125}
 
 
 def _pixel_factor(factor: int):
@@ -66,9 +127,11 @@ def test_ppl(
     mm_device_do_normalize: bool,
     aiter_config: str,
 ):
+    tol = PPL_TOL
     if aiter_config == "aiter_on":
+        tol = AITER_ON_PPL_TOL.get(model_info.name, PPL_TOL)
         # AITER RMSNorm rounds once, unlike HF; keep Inductor's bf16 casts so
-        # the surrounding ops round like HF (see ROCm/aiter#2236).
+        # the surrounding ops round like HF.
         extra_kwargs = {
             **extra_kwargs,
             "compilation_config": {
@@ -84,4 +147,5 @@ def test_ppl(
             **extra_kwargs,
         },
         mm_processor_kwargs=_pixel_factor(factor),
+        tol=tol,
     )
