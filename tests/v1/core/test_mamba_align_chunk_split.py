@@ -477,6 +477,8 @@ class PrefillSplitSpec:
     expected_steps: tuple[tuple[int, int, int | None], ...] = ()
     expected_deferred_steps: int = 0
     expected_mamba_cached: tuple[int, ...] = ()
+    edited_tail: int = 0
+    expected_edited_hit: int = 0
 
 
 PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
@@ -538,6 +540,19 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         expected_mamba_cached=(192,),
     ),
     # --- 2. Chunked prefill, budget deferral & retention policy ---
+    PrefillSplitSpec(
+        id="fresh_chunked_prompt_keeps_fallback_for_first_edit",
+        hash_block_size=64,
+        checkpoint_blocks=0,
+        checkpoint_alignment=None,
+        prompt_len=210,
+        max_batched_tokens=192,
+        retention_interval=0,
+        expected_steps=((0, 128, None), (128, 192, None), (192, 210, None)),
+        expected_mamba_cached=(128, 192),
+        edited_tail=32,
+        expected_edited_hit=128,
+    ),
     PrefillSplitSpec(
         id="chunked_dense_retention",
         prompt_len=250,
@@ -982,6 +997,15 @@ def test_mamba_prefill_split_declarative_matrix(
         scheduler.update_from_output(out, _mock_runner_output(out, scheduler.requests))
         if end >= prefill_end:
             break
+
+    if spec.edited_tail:
+        edited = _new_req(
+            "first_edit",
+            base_tokens[: -spec.edited_tail] + [1] * spec.edited_tail,
+        )
+        scheduler.kv_cache_manager.new_step_starts()
+        _, hit_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(edited)
+        assert hit_tokens == spec.expected_edited_hit
 
     assert deferred_steps == spec.expected_deferred_steps
     assert actual_steps == list(spec.expected_steps)
