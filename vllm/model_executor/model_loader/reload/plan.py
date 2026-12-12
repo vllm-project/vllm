@@ -333,7 +333,7 @@ class SparsePlan:
 
     def _scatter(self, geometry: tuple, writes: list) -> None:
         key, shape, box, dst_shape, dst_stride = geometry
-        index = torch.cat([i for _, i, _ in writes])
+        index = torch.cat([i for _, i, _ in writes]).long()  # bounds may pass 2**31
         values = torch.cat([v for _, _, v in writes])
         offset: int | torch.Tensor = writes[0][0]
         if len(writes) > 1:
@@ -358,7 +358,6 @@ class SparsePlan:
             if isinstance(offset, torch.Tensor):
                 offset = offset[keep]
         for c, s in zip(_unravel(index, dst_shape), dst_stride):
-            c = c.long()  # offsets may pass 2**31
             offset = (c * s if s != 1 else c) + offset
         flat = self._flat[key]
         flat.index_copy_(0, offset, values.to(flat.dtype))
