@@ -2052,6 +2052,10 @@ def test_qsa_block_expansion_correctness() -> None:
         pytest.param(128, 24, 2, 1568, True, 7, "fp8", id="tp1_r128_fp8"),
         pytest.param(2048, 24, 2, 1600, True, 63, "fp8", id="tp1_r2048_prefill_fp8"),
         pytest.param(2048, 24, 2, 1600, False, 63, "fp8", id="tp1_r2048_uniform_fp8"),
+        # Qwen4 TP2 decode at both ends of the tuned range and just above it.
+        pytest.param(16, 8, 1, 2112, False, 1, "fp8", id="tp2_r16_fp8"),
+        pytest.param(24, 8, 1, 2176, False, 1, "fp8", id="tp2_r24_fp8"),
+        pytest.param(25, 8, 1, 2176, False, 1, "fp8", id="tp2_r25_fp8"),
         # Large-magnitude Q (|Q| ~ 19, like RMS-normalized Q) and a few
         # dominant keys (peaky softmax).
         pytest.param(32, 6, 1, 800, True, 5, "fp8_hard", id="tp4_r32_fp8_hard"),

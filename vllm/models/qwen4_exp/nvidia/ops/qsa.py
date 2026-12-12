@@ -68,6 +68,14 @@ def _is_sm80() -> bool:
 
 
 @lru_cache(maxsize=1)
+def _is_l40() -> bool:
+    return (
+        current_platform.get_device_capability() == (8, 9)
+        and current_platform.get_device_name() == "NVIDIA L40"
+    )
+
+
+@lru_cache(maxsize=1)
 def _is_sm90() -> bool:
     """True on sm_90 (H100/H200/H20): selects the sm_90 tuning table."""
     return current_platform.get_device_capability() == (9, 0)
@@ -653,12 +661,33 @@ def _select_sm100_config(
     return 64, 1, 2
 
 
+def _use_l40_fp8_config(
+    num_query_heads: int,
+    cache_shape: torch.Size,
+    cache_dtype: torch.dtype,
+    block_topk: int,
+    compress_ratio: int,
+    physical_indices: bool,
+) -> bool:
+    return (
+        not physical_indices
+        and cache_dtype == torch.float8_e4m3fn
+        and num_query_heads == 8
+        and cache_shape[1] in (2112, 2176)
+        and cache_shape[2:] == (1, 256)
+        and (block_topk, compress_ratio) == (512, 4)
+        and _is_l40()
+    )
+
+
 def _select_config(
     num_rows: int,
     num_kv_heads: int,
     use_prefill_config: bool,
     num_columns: int,
     is_fp8: bool = False,
+    *,
+    use_l40_fp8_config: bool = False,
 ) -> tuple[int, int, int, int]:
     """Select (block_n, num_warps, num_tiles, num_splits) for the kernel.
 
@@ -682,6 +711,9 @@ def _select_config(
         BLOCK_N, target_splits, num_warps = _select_sm100_config(
             base_programs, use_prefill_config, is_fp8
         )
+    elif use_l40_fp8_config and not use_prefill_config and 16 <= num_rows <= 24:
+        # Match the next bucket to reduce FP32 partials at 16–24 decode rows.
+        BLOCK_N, target_splits, num_warps = 32, 16, 1
     elif base_programs > 2048:
         BLOCK_N, target_splits, num_warps = (
             (32, 1, 1) if use_prefill_config else (64, 1, 2)
@@ -882,7 +914,19 @@ def _qsa_sparse_paged_splitk(
         block_topk = 0
         selection_width = indices.shape[1]
     block_n, partial_warps, num_tiles, num_splits = _select_config(
-        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
+        q.shape[0],
+        k_cache.shape[2],
+        use_prefill_config,
+        selection_width,
+        is_fp8,
+        use_l40_fp8_config=_use_l40_fp8_config(
+            q.shape[1],
+            k_cache.shape,
+            k_cache.dtype,
+            block_topk,
+            compress_ratio,
+            physical_indices,
+        ),
     )
 
     # Split=1 writes output directly and compiles out all workspace accesses.
@@ -1015,9 +1059,22 @@ def warmup_qsa_sparse_paged_attention(
     block_m = triton.next_power_of_2(group_size)
 
     # Every config the dispatch can pick for this group size.
+    use_l40_fp8_config = _use_l40_fp8_config(
+        num_query_heads,
+        key_cache.shape,
+        cache_dtype,
+        block_topk,
+        compress_ratio,
+        physical_indices,
+    )
     profiles = {
         _select_config(
-            num_rows, num_kv_heads, use_prefill_config, selection_width, is_fp8
+            num_rows,
+            num_kv_heads,
+            use_prefill_config,
+            selection_width,
+            is_fp8,
+            use_l40_fp8_config=use_l40_fp8_config,
         )
         for num_rows in range(1, 8193)
         for use_prefill_config in (False, True)
