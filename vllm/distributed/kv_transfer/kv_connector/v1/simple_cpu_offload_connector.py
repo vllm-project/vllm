@@ -79,6 +79,12 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         return True
 
     @classmethod
+    def requires_layerwise_kv_hooks(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        return False
+
+    @classmethod
     def only_restores_canonical_kv(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         # The CPU pool is a per-process mirror of this engine's own KV cache:
         # whole blocks are copied byte for byte, GPU -> host on store and

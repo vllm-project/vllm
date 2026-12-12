@@ -1298,6 +1298,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         return KVCacheAccess.REGISTERS
 
     @classmethod
+    def requires_layerwise_kv_hooks(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return kv_transfer_config.kv_role != "kv_consumer"
+
+    @classmethod
     def only_restores_canonical_kv(cls, kv_transfer_config: KVTransferConfig) -> bool:
         # Blocks are copied whole from the producer's KV cache, which its own
         # cache writer filled. That is canonical only if the producer runs the

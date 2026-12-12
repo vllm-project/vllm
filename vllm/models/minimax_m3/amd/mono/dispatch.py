@@ -164,7 +164,11 @@ def config_refusal(vllm_config: VllmConfig, model) -> str | None:
         connector_cls = KVConnectorFactory.get_connector_class(transfer)
         if not connector_cls.only_restores_canonical_kv(transfer):
             return "KV connector with noncanonical KV"
-    return None
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        unsupported_kv_connector_for_fused_decode,
+    )
+
+    return unsupported_kv_connector_for_fused_decode(vllm_config)
 
 
 def _step_refusal(

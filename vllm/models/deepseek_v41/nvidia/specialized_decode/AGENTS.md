@@ -21,7 +21,9 @@ startup on every TP rank with the missing requirements:
 - CUDA graphs: FULL graphs for decode batches only (`FULL_AND_PIECEWISE` or
   `FULL_DECODE_ONLY`).
 - No `torch.compile` of the model, no sleep mode, no runtime weight updates.
-- No LoRA, KV transfer or batch invariance.
+- No LoRA or batch invariance. KV connectors must not require the per-layer
+  hooks skipped by the executor (`requires_layerwise_kv_hooks`);
+  `OffloadingConnector` and `SimpleCPUOffloadConnector` are supported.
 - DeepGEMM and NVLink multicast for the fused all-reduce + mHC.
 
 This check runs once, at startup. The configuration is the same on every

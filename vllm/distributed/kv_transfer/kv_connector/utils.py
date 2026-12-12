@@ -156,6 +156,20 @@ def kv_connector_may_load_foreign_kv(vllm_config: VllmConfig) -> bool:
     return not connector_cls.only_restores_canonical_kv(kv_config)
 
 
+def unsupported_kv_connector_for_fused_decode(vllm_config: VllmConfig) -> str | None:
+    """Why fused decode cannot use the configured connector, if it cannot."""
+    kv_config = vllm_config.kv_transfer_config
+    if kv_config is None or kv_config.kv_connector is None:
+        return None
+    connector_cls = KVConnectorFactory.get_connector_class(kv_config)
+    if not connector_cls.requires_layerwise_kv_hooks(kv_config):
+        return None
+    return (
+        f"KV connector {kv_config.kv_connector} requires wait_for_layer_load "
+        "and save_kv_layer, which fused decode paths do not call"
+    )
+
+
 class KVOutputAggregator:
     """Utility class to aggregate the output of all workers into a single
     output corresponding to Rank 0 for scheduler."""

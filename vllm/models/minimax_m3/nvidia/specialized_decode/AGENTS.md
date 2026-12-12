@@ -37,10 +37,11 @@ misses, and every TP rank raises with that list:
   an eager run before every capture (`VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME`
   unset), since that run compiles the stock stages' kernels.
 - No `torch.compile` of the model, no sleep mode, no LoRA or batch
-  invariance. No KV transfer except `SimpleCPUOffloadConnector` (CPU KV
-  offload): its per-layer hooks are no-ops and it loads and saves around the
-  forward, so the executor skipping the stock attention layers does not affect
-  it (`STEP_LEVEL_KV_CONNECTORS`).
+  invariance. KV connectors must not require the per-layer hooks
+  (`requires_layerwise_kv_hooks`). `OffloadingConnector`,
+  `SimpleCPUOffloadConnector`, and `MultiConnector` configurations whose
+  children all work around the forward are accepted; connectors that need the
+  stock attention hooks are refused.
 
 The GPU check is rank-local, so the ranks' results are combined with a MIN
 all-reduce over the TP group: if any rank misses a requirement, every rank

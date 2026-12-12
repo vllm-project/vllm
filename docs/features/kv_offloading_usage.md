@@ -68,6 +68,19 @@ block, and the hash unit must be divisible by the DCP size.
 Partial-tail reuse follows the hit alignment and the EAGLE/MTP hash lookahead
 resolved by the core prefix cache.
 
+## Fused and specialized decode
+
+Some fused decode executors skip the stock attention layers that invoke
+`wait_for_layer_load` and `save_kv_layer`. These paths accept only connectors
+that transfer KV around the forward instead. `OffloadingConnector` and
+`SimpleCPUOffloadConnector` satisfy this contract; a `MultiConnector` qualifies
+only when every child does. Connectors that need per-layer hooks are refused at
+startup with the missing-hook reason.
+
+This compatibility does not relax a path's other deployment restrictions. In
+particular, MiniMax M3 AMD also requires canonical KV blocks, and Qwen3.5 XPU
+continues to require prefix caching to be disabled.
+
 ## Single-Tier Setup (CPU Only)
 
 ```bash

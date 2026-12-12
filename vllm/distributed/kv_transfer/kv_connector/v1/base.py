@@ -256,6 +256,17 @@ class KVConnectorBase_V1(ABC):
         return True
 
     @classmethod
+    def requires_layerwise_kv_hooks(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """Whether attention must call `wait_for_layer_load` and `save_kv_layer`.
+
+        Execution paths that skip stock attention must refuse connectors that
+        need these hooks. Defaults to True.
+        """
+        return True
+
+    @classmethod
     def only_restores_canonical_kv(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Whether every KV block it loads is a whole block that vLLM's own
         cache writer produced for an identical KV cache layout.

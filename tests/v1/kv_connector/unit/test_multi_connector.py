@@ -1238,6 +1238,29 @@ def test_multi_connector_children_use_configured_lookahead_hashes(
             )
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("children", "expected"),
+    [
+        ([], True),
+        (["SimpleCPUOffloadConnector"], False),
+        (["SimpleCPUOffloadConnector", "OffloadingConnector"], False),
+        (["SimpleCPUOffloadConnector", "ExampleConnector"], True),
+    ],
+)
+def test_multi_connector_aggregates_layerwise_hook_requirement(children, expected):
+    config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": child, "kv_role": "kv_both"} for child in children
+            ]
+        },
+    )
+    assert MultiConnector.requires_layerwise_kv_hooks(config) is expected
+
+
 def test_multi_connector_worker_metadata(mc):
     class MockConnectorWorkerMetadata(KVConnectorWorkerMetadata):
         def __init__(self, data: set[str]):
