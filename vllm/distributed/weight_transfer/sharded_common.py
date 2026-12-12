@@ -1,19 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Sharded RDT: the wire protocol, and what both sides compute from it.
+"""Sharded weight transfer: the wire protocol, and what both sides compute
+from it, whatever the transport.
 
-Each inference worker (consumer) pulls, over NIXL through Ray Direct Transport
-(RDT), the boxes of each checkpoint tensor its load plan names from the
-trainer ranks (producers) that own them. Both sides cut the metadata into the
-same gather units, route each name the same way (`RdtRouter`), and lay a
-bucket out the same way (`flat_layout`). The protocol is described in
-docs/training/weight_updates/engines/sharded_rdt.md.
+Each inference worker (consumer) pulls the boxes of each checkpoint tensor its
+load plan names from the trainer ranks (producers) that own them. Both sides
+cut the metadata into the same gather units, route each name the same way
+(`ShardedRouter`), and lay a bucket out the same way (`flat_layout`). The
+protocol is described in the docs, under
+docs/training/weight_updates/engines/.
 """
 
 import itertools
 import math
+from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -22,11 +24,11 @@ from vllm.utils.math_utils import round_up
 if TYPE_CHECKING:
     from vllm.distributed.weight_transfer.base import ParamMeta
 
-# `register_nixl_memory`, `set_target_for_ref` and concurrent `ray.get` on
-# lists, all in Ray 2.56.
-RDT_MIN_RAY_VERSION = "2.56.0"
 DEFAULT_BUFFER_BYTES = 1 << 30
 DEFAULT_NUM_BUFFERS = 2
+# Seconds without progress before a sync fails: a peer that dies mid-sync
+# never answers or frees its buckets, which would wedge the other side.
+DEFAULT_STALL_TIMEOUT_S = 300.0
 
 Box = tuple[tuple[int, int], ...]
 # One bucket on the wire: (name, box) per piece.
@@ -39,46 +41,6 @@ def validate_int(name: str, value: object, *, minimum: int) -> None:
     """Reject a non-int (bools included) or an int below `minimum`."""
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise ValueError(f"{name}={value!r}: must be an integer >= {minimum}")
-
-
-def check_ray_rdt_version() -> None:
-    """Refuse an installed Ray older than `RDT_MIN_RAY_VERSION`, which would
-    otherwise fail deep in the first pull.
-
-    Raises:
-        ValueError: the installed Ray is too old.
-
-    """
-    import importlib.metadata
-
-    from packaging import version
-
-    current = version.parse(importlib.metadata.version("ray"))
-    if current < version.parse(RDT_MIN_RAY_VERSION):
-        raise ValueError(
-            f"The 'sharded_rdt' weight transfer backend requires Ray >= "
-            f"{RDT_MIN_RAY_VERSION}; found {current}. "
-            f"Run `pip install -U 'ray>={RDT_MIN_RAY_VERSION}'`."
-        )
-
-
-def _ray_experimental() -> Any:
-    from vllm.distributed.nixl_utils import alias_nixl_for_ray
-
-    alias_nixl_for_ray()
-    import ray.experimental
-
-    return ray.experimental
-
-
-def register_nixl_memory(tensor: torch.Tensor) -> None:
-    """Register `tensor`'s whole storage with NIXL (reference counted)."""
-    _ray_experimental().register_nixl_memory(tensor)
-
-
-def deregister_nixl_memory(tensor: torch.Tensor) -> None:
-    """Drop one registration `register_nixl_memory` took on `tensor`'s storage."""
-    _ray_experimental().deregister_nixl_memory(tensor)
 
 
 def box_shape(box: Box) -> tuple[int, ...]:
@@ -134,7 +96,7 @@ def gather_units(nbytes: Sequence[int], budget: int) -> list[int]:
     return units
 
 
-class RdtRouter:
+class ShardedRouter:
     """Which producer serves each name to each consumer; both sides derive
     the same answers from the same wire tables."""
 
@@ -162,7 +124,9 @@ class RdtRouter:
                 deployment reuses it; 0 means one deployment.
 
         Raises:
-            ValueError: `workers_per_replica` does not divide `num_consumers`.
+            ValueError: `workers_per_replica` does not divide `num_consumers`,
+                an owner set is empty or out of range, or a class index does
+                not resolve.
 
         """
         self.num_producers = max(1, num_producers)
@@ -186,6 +150,18 @@ class RdtRouter:
             n: (classes[i] if i < len(classes) else 0)
             for i, n in enumerate(names or [])
         }
+        for c, row in enumerate(self._owner_sets):
+            if not row:
+                raise ValueError(f"owner set {c} is empty: no producer holds it")
+            bad = [p for p in row if not 0 <= p < self.num_producers]
+            if bad:
+                raise ValueError(f"owner set {c} out of range: {bad}")
+        for name, c in self._class_of.items():
+            if not 0 <= c < len(self._owner_sets):
+                raise ValueError(
+                    f"{name!r} has owner class {c}, but only "
+                    f"{len(self._owner_sets)} owner set(s) were shipped"
+                )
 
     def owners(self, name: str) -> list[int]:
         """Every producer holding `name`."""
@@ -240,25 +216,6 @@ class RdtRouter:
                 parent[root(b)] = root(a)
         return [root(p) for p in range(self.num_producers)]
 
-    def validate(self) -> None:
-        """Raises:
-        ValueError: an owner set is empty or out of range, or a class index
-            does not resolve.
-
-        """
-        for c, row in enumerate(self._owner_sets):
-            if not row:
-                raise ValueError(f"owner set {c} is empty: no producer holds it")
-            bad = [p for p in row if not 0 <= p < self.num_producers]
-            if bad:
-                raise ValueError(f"owner set {c} out of range: {bad}")
-        for name, c in self._class_of.items():
-            if not 0 <= c < len(self._owner_sets):
-                raise ValueError(
-                    f"{name!r} has owner class {c}, but only "
-                    f"{len(self._owner_sets)} owner set(s) were shipped"
-                )
-
 
 def arena_bytes(*, buffer_bytes: int, num_buffers: int, num_consumers: int) -> int:
     """The NIXL arena one producer registers: `num_buffers` buckets of at most
@@ -266,3 +223,22 @@ def arena_bytes(*, buffer_bytes: int, num_buffers: int, num_consumers: int) -> i
     for a free still on its way and for fragmentation."""
     bucket = buffer_bytes + PIECE_ALIGNMENT
     return (num_buffers * max(1, num_consumers) + 1) * bucket
+
+
+class ServerAPI(ABC):
+    """What a server of buckets offers the workers that pull from it. The
+    server implements it once; a transport only carries the three calls."""
+
+    @abstractmethod
+    def register_consumer(self, consumer_id: int, buckets: list[WireBucket]) -> None:
+        """Record the buckets `consumer_id` pulls from here, in pull order."""
+
+    @abstractmethod
+    def bucket(self, consumer_id: int, seq: int, sync_idx: int) -> list[torch.Tensor]:
+        """Serve bucket `seq` of `consumer_id` in sync `sync_idx`, once it is
+        there to serve."""
+
+    @abstractmethod
+    def release(self, offset: int, sync_idx: int) -> None:
+        """A reader is done with the copy at `offset` served in sync
+        `sync_idx`; called once per reader."""
