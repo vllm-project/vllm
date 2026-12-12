@@ -11,8 +11,11 @@ import torch.nn as nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
-from vllm.logger import init_logger
-from vllm.model_executor.layers.linear import LinearBase, ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    LinearBase,
+    ReplicatedLinear,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     lm_head_padding_size,
@@ -38,7 +41,7 @@ from vllm.model_executor.models.utils import (
 from vllm.model_executor.utils import refill_derived
 from vllm.models.muse_spark.amd.model import MuseSparkDecoderLayer
 from vllm.models.muse_spark.amd.mono.drafter import maybe_attach_drafter
-from vllm.models.muse_spark.amd.ops import fused_markov
+from vllm.models.muse_spark.amd.ops import fused_markov_tp
 from vllm.models.muse_spark.amd.ops.fused_markov_sampling import (
     MuseSparkFusedMarkov,
     use_fused_markov_sampling,
@@ -48,8 +51,6 @@ from vllm.models.muse_spark.common.layers import (
     materialize_residual_path_constants,
 )
 from vllm.transformers_utils.configs.muse_spark import MuseSparkDSparkConfig
-
-logger = init_logger(__name__)
 
 
 class MuseSparkDSparkDecoderLayer(MuseSparkDecoderLayer):
@@ -134,17 +135,6 @@ class MuseSparkDSparkModel(DFlashQwen3Model):
         draft_config.model_config = vllm_config.speculative_config.draft_model_config
         draft_config.quant_config = self.quant_config
 
-        extra = vllm_config.additional_config
-        if vllm_config.kernel_config.monokernel or (
-            isinstance(extra, dict)
-            and extra.get("decode_backend") == "latency_specialized"
-        ):
-            logger.warning_once(
-                "The Muse Spark specialized decode (monokernel) is not supported "
-                "on ROCm for the DSpark draft; the draft keeps its stock layers "
-                "and Markov loop."
-            )
-
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -157,7 +147,9 @@ class MuseSparkDSparkModel(DFlashQwen3Model):
             persistent=False,
         )
         self.has_separate_mask_embedding = False
-        self.fc = ReplicatedLinear(
+        # --monokernel: a column block of fc a rank, its output all-gathered
+        fc_tp = vllm_config.kernel_config.monokernel
+        self.fc = (ColumnParallelLinear if fc_tp else ReplicatedLinear)(
             input_size=config.target_hidden_size * len(self.target_layer_ids),
             output_size=config.hidden_size,
             bias=False,
@@ -165,6 +157,7 @@ class MuseSparkDSparkModel(DFlashQwen3Model):
             quant_config=self.quant_config,
             prefix=maybe_prefix(prefix, "fc"),
             return_bias=False,
+            **({"gather_output": True} if fc_tp else {}),
         )
         self.hidden_norm = MuseSparkRMSNorm(
             config.hidden_size,
@@ -387,14 +380,14 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
         else:
             self.output_multiplier = 1.0
         self.output_soft_cap_temp = self.config.output_soft_cap_temp
-        # With --monokernel on ROCm, a Markov round of the speculator's
-        # sequential sampling is one launch. Batch-sharded sampling keeps its
-        # own sharded loop.
+        # With --monokernel on ROCm, the speculator's sequential sampling is one
+        # vocabulary-sharded launch (one launch a round where it does not apply).
+        # Batch-sharded sampling keeps its own sharded loop.
         if (
             vllm_config.kernel_config.monokernel
             and not vllm_config.parallel_config.enable_batch_sharded_sampling
         ):
-            self.sample_sequential = fused_markov.sample_sequential  # type: ignore[assignment]
+            self.sample_sequential = fused_markov_tp.sample_sequential  # type: ignore[assignment]
         if use_fused_markov_sampling(vllm_config):
             fused = MuseSparkFusedMarkov(self)
             self.sample_sequential = fused.sample  # type: ignore[assignment]

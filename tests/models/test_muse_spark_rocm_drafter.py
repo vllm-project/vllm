@@ -35,6 +35,7 @@ from vllm.models.muse_spark.amd.mono.drafter import (
     draft_dims,
     draft_layer_refusals,
     effective_norm_weight_fp32,
+    kv_refusal,
 )
 from vllm.transformers_utils.configs.muse_spark import MuseSparkDSparkConfig
 
@@ -138,6 +139,19 @@ TINY_DSPARK = DSPARK_CHECKPOINT | {
     "max_position_embeddings": 4096,
     "dflash_config": DSPARK_CHECKPOINT["dflash_config"] | {"mask_token_id": 510},
 }
+
+
+def test_kv_guard_accepts_bf16_and_fp8_lbhnc_blocks_16_and_32() -> None:
+    def kv(bs, dtype=torch.bfloat16):
+        return torch.empty(10, 2, bs, 128, dtype=dtype, device="meta")
+
+    assert kv_refusal(kv(16), 2, 16, False) is kv_refusal(kv(32), 2, 32, False) is None
+    assert kv_refusal(kv(32, torch.uint8), 2, 32, True) is None
+    assert kv_refusal(kv(32, torch.uint8), 2, 32, False) is not None
+    assert kv_refusal(kv(32), 2, 32, True) is not None
+    assert kv_refusal(kv(64), 2, 64, False) is not None
+    assert kv_refusal(kv(32), 2, 16, False) is not None  # another layer's block
+    assert kv_refusal(kv(32).transpose(1, 2), 2, 32, False) is not None
 
 
 def test_config_guard_accepts_only_the_checkpoint_shape() -> None:
@@ -372,13 +386,13 @@ class _StockDraftKernel:
         self.tiny = tiny
         self.calls: list[dict] = []
 
-    def peer_layout(self, S, world=8):
+    def peer_layout(self, S, world=8, pro=False):
         return {}, 4096
 
-    def scratch_layout(self, S, world=8):
+    def scratch_layout(self, S, world=8, pro=False):
         return {}, 4096
 
-    def build_vllm(self, S, W):
+    def build_vllm(self, S, W, pro=False, bs=16, kvfp8=False):
         return S
 
     def build(self, S):

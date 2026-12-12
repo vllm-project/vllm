@@ -488,11 +488,11 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_graph_tokens and self._aux_staging is not None:
             assert aux_hidden_states
             start = min(num_tokens, num_graph_tokens)
-            torch.cat(
-                [h[:start] for h in aux_hidden_states],
-                dim=-1,
-                out=self._aux_staging[:start],
-            )
+            srcs = [h[:start] for h in aux_hidden_states]
+            if srcs[0].dtype == self._aux_staging.dtype:
+                torch.cat(srcs, dim=-1, out=self._aux_staging[:start])
+            else:  # one cast of the concat, not one cast copy per source
+                self._aux_staging[:start].copy_(torch.cat(srcs, dim=-1))
         if start == num_tokens:
             return
         if aux_hidden_states:
