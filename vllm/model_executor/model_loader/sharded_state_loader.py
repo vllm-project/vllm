@@ -250,7 +250,15 @@ class ShardedStateLoader(BaseModelLoader):
             counter_after_loading_weights - counter_before_loading_weights,
         )
         if state_dict:
-            raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
+            # Older sharded states omit residuals loaded from ST Dense files.
+            preloaded_residuals = {
+                name
+                for name, param in model.named_parameters()
+                if getattr(param, "st_residual_preloaded", False)
+            }
+            missing = tuple(key for key in state_dict if key not in preloaded_residuals)
+            if missing:
+                raise ValueError(f"Missing keys {missing} in loaded state!")
 
     def iterate_over_files(
         self, paths
