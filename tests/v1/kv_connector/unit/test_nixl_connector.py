@@ -2613,6 +2613,7 @@ def recv_worker():
     worker.xfer_stats = NixlKVConnectorStats()
     worker.nixl_wrapper = MagicMock()
     worker.nixl_wrapper.get_xfer_telemetry.return_value = get_default_xfer_telemetry()
+    worker._has_agent = True
     return worker
 
 
@@ -3261,6 +3262,63 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
     assert payload is not None
     agent = msgspec.msgpack.decode(payload.agent_metadata_bytes, type=NixlAgentMetadata)
     assert agent.agent_metadata == b"re-registered"
+    connector.shutdown()
+
+
+@pytest.mark.cpu_test
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_aborted_request_cleanup_before_the_first_checkpoint_restore(dist_init):
+    """A worker prepared at startup has no agent until it is restored. The step
+    that cleans up a remote-prefill request it rejected reports no transfers and
+    does not contact P, whose lease on the blocks expires instead."""
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
+    vllm_config.model_config.checkpoint_prepare_on_startup = True
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    _kv_transfer_config(vllm_config).kv_buffer_device = "cpu"
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=4, head_size=16, dtype=torch.float16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["layer0"], spec)],
+    )
+    raw = torch.zeros(spec.page_size_bytes * 2, dtype=torch.int8)
+    (cache,) = dense_kv_cache_views(
+        raw, spec, 2, num_layers=1, layout=KVCacheLayout.BLHNC
+    )
+    with set_current_vllm_config(vllm_config):
+        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        connector.register_kv_caches({"layer0": cache})
+    worker = connector.connector_worker
+    assert worker is not None
+
+    # What request_finished queues for a request aborted before it was scheduled.
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="decode-req",
+        local_block_ids=(),
+        kv_transfer_params={
+            "remote_block_ids": ([0, 1],),
+            "remote_engine_id": "prefill",
+            "remote_request_id": "prefill-req",
+            "remote_host": "localhost",
+            "remote_port": 1234,
+        },
+        awaiting_kvs=False,
+    )
+    connector.bind_connector_metadata(metadata)
+    ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    with patch.object(nixl.base_worker, "zmq_ctx") as zmq_ctx:
+        # Leaving the executor waits for a handshake the step may have started.
+        with worker._handshake_initiation_executor:
+            connector.start_load_kv(ctx)
+        assert connector.get_transfer_results(set()) == KVConnectorTransferResults()
+    zmq_ctx.assert_not_called()
     connector.shutdown()
 
 

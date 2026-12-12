@@ -150,6 +150,7 @@ def region_pull_worker():
     worker._engine_by_address = {("localhost", 1): "P"}
     worker._read_blocks_mixed = MagicMock()  # type: ignore[method-assign]
     worker.nixl_wrapper = MagicMock()
+    worker._has_agent = True
     return worker
 
 
