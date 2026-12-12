@@ -30,6 +30,7 @@ def _measure_on_worker(worker: Any) -> dict[str, int]:
     from vllm.distributed.parallel_state import get_pp_group
     from vllm.multimodal import MULTIMODAL_REGISTRY
     from vllm.multimodal.encoder_budget import MultiModalBudget
+    from vllm.multimodal.image_pruning import NUM_POSITION_CHANNELS
     from vllm.multimodal.utils import group_and_batch_mm_kwargs
     from vllm.utils.torch_utils import PIN_MEMORY
 
@@ -53,6 +54,10 @@ def _measure_on_worker(worker: Any) -> dict[str, int]:
         outputs = model.embed_multimodal(**mm_kwargs)
         widths[modality] = int(outputs[0].shape[-1])
         del outputs
+    mm_config = worker.vllm_config.model_config.multimodal_config
+    if "image" in widths and mm_config and mm_config.image_pruning_rate is not None:
+        # The model runner appends the kept tokens' (h, w) to each pruned image.
+        widths["image"] += NUM_POSITION_CHANNELS
     return widths
 
 

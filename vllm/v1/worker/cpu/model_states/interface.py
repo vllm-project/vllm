@@ -46,6 +46,12 @@ class ModelState(ABC):
         self.model = model
         self.device = device
 
+        mm_config = self.model_config.multimodal_config
+        if mm_config is not None and mm_config.image_pruning_rate is not None:
+            raise ValueError(
+                "Image pruning is not supported by CPU Model Runner V2 without Triton."
+            )
+
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
         self.inputs_embeds_size = self.model_config.get_inputs_embeds_size()
