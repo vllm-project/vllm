@@ -382,18 +382,9 @@ def test_hybrid_mamba_values_hold_only_group_states():
         _minimal_vllm_config(cache_block_size=16), cfg, _DictStore()
     )
     kv_caches = allocate_kv_cache(cfg, torch.device("cpu"), KVCacheLayout.LBNHC)
-    # Like a Mamba backend, view each layer's page as its two states, here
-    # with a gap between them.
-    for name in ("M0", "M1"):
-        page_view = kv_caches[name]
-        kv_caches[name] = [
-            page_view[..., :128].view(torch.float32),
-            page_view[..., 136:160].view(torch.float16),
-        ]
     _register_with_fake_threads(worker, kv_caches)
 
-    states = [state for name in ("M0", "M1") for state in kv_caches[name]]
-    state_lens = [state[0].numel() * state.element_size() for state in states]
+    states = [kv_caches[name] for name in ("M0", "M1")]
     attn_db, mamba_db = worker.token_dbs
     attn_layout, mamba_layout = attn_db.store_layout, mamba_db.store_layout
     assert attn_layout.prepare_values([(0, 16)], [2], [0])[1] == [[page] * num_layers]
@@ -404,13 +395,13 @@ def test_hybrid_mamba_values_hold_only_group_states():
     chunk_addrs, chunk_sizes, _ = mamba_layout.prepare_values([(0, 16)], [2], [0])
     addrs, sizes = chunk_addrs[0], chunk_sizes[0]
     saved = [ctypes.string_at(addr, size) for addr, size in zip(addrs, sizes)]
-    # The value is each state of block 2 in turn.
+    # Each layer contributes both packed states of block 2.
     assert saved == [
         state[2].contiguous().view(torch.int8).numpy().tobytes() for state in states
     ]
 
     # Clobber block 2 of every layer slot, then load the saved value: only the
-    # Mamba states come back; the gap, the padding and slot A2 keep the clobber.
+    # Mamba states come back; the padding and slot A2 keep the clobber.
     def block_2(addr, length):
         start = addr - raw.data_ptr() + 2 * page
         return slice(start, start + length)
@@ -418,10 +409,9 @@ def test_hybrid_mamba_values_hold_only_group_states():
     for name in ("A0", "A1", "A2"):
         raw[block_2(kv_caches[name].data_ptr(), page)] = 7
     expected = raw.clone()
-    for state, length in zip(states, state_lens):
-        expected[block_2(state.data_ptr(), length)] = before[
-            block_2(state.data_ptr(), length)
-        ]
+    for state in states:
+        contents = block_2(state.data_ptr(), mamba.spec.state_content_size_bytes)
+        expected[contents] = before[contents]
     for addr, data in zip(addrs, saved):
         ctypes.memmove(addr, data, len(data))
     assert torch.equal(raw, expected)

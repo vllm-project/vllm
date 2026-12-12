@@ -2328,12 +2328,6 @@ class MooncakeStoreWorker:
             logger.warning("No KV caches to offload.")
             return
 
-        # A layer's cache is one tensor, or a list of state tensors that share
-        # one raw storage (Mamba).
-        def _layer_views(v: torch.Tensor | list[torch.Tensor]) -> list[torch.Tensor]:
-            assert isinstance(v, torch.Tensor | list)
-            return [v] if isinstance(v, torch.Tensor) else v
-
         register_kv = not self._reuse_pd_transfer_engine
         if not register_kv:
             logger.info(
@@ -2342,22 +2336,11 @@ class MooncakeStoreWorker:
             )
 
         assert self.store is not None
-        tp_shared = self.store_tp_size is not None
         # Address of each registered region -> whether it is host memory.
         regions: dict[int, bool] = {}
-        for group_id, (group, db) in enumerate(
-            zip(self._kv_cache_groups, self.token_dbs, strict=True)
-        ):
-            group_views = [
-                (name, _layer_views(kv_caches[name])[: 1 if tp_shared else None])
-                for name in group.layer_names
-                if name in kv_caches
-            ]
-            if tp_shared and len(group_views) != len(group.layer_names):
-                raise ValueError(
-                    f"Missing KV cache tensors for TP-shared cache group {group_id}"
-                )
-            group_tensors = [cache for _, views in group_views for cache in views]
+        for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
+            layer_names = group.layer_names
+            group_tensors = [kv_caches[name] for name in layer_names]
             for cache in group_tensors:
                 storage = cache.untyped_storage()
                 addr, length = storage.data_ptr(), storage.nbytes()
@@ -2375,9 +2358,7 @@ class MooncakeStoreWorker:
                     self._device_regions[addr] = length
             num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
             db.store_layout.register_kv_caches(
-                group_tensors,
-                num_blocks,
-                layer_names=[name for name, views in group_views for _ in views],
+                group_tensors, num_blocks, layer_names=layer_names
             )
         logger.info(
             "Registered KV caches: num_groups=%d, num_regions=%d (host=%d)",

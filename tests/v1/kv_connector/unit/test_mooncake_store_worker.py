@@ -4805,6 +4805,7 @@ def _rebuild_token_dbs(worker: mooncake_store_worker.MooncakeStoreWorker) -> Non
 def _make_bare_worker(
     *,
     num_gpu_blocks: int = 10,
+    layer_names: tuple[str, ...] = ("layer0",),
     block_size: int = 16,
     kv_role: str = "kv_both",
     save_decode_cache: bool = False,
@@ -4861,13 +4862,13 @@ def _make_bare_worker(
     spec = AttentionSpec(
         block_size=block_size, num_kv_heads=8, head_size=64, dtype=None
     )
-    group = make_kv_cache_group(["layer0", "__cross_layer__"], spec)
+    group = make_kv_cache_group(list(layer_names), spec)
     worker._kv_cache_config = KVCacheConfig(
         num_blocks=num_gpu_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
                 size=0,
-                layers=["layer0", "__cross_layer__"],
+                layers=group.layer_names,
                 layer_stride=0,
                 block_stride=0,
             )
@@ -5796,7 +5797,9 @@ def test_putting_consumer_queues_decode_save():
 def test_register_kv_caches_shared_storage(layout: KVCacheLayout):
     num_blocks = 10
     num_layers = 2
-    worker = _make_bare_worker(num_gpu_blocks=num_blocks)
+    worker = _make_bare_worker(
+        num_gpu_blocks=num_blocks, layer_names=("layer0", "__cross_layer__")
+    )
     spec = AttentionSpec(
         block_size=16,
         num_kv_heads=2,
@@ -5988,7 +5991,8 @@ def test_register_kv_caches_separate_head_groups():
     layout = KVCacheLayout.LHBNC
     num_blocks = 3
     num_layers = 2
-    worker = _make_bare_worker(num_gpu_blocks=num_blocks)
+    layer_names = ("layer0", "__cross_layer__")
+    worker = _make_bare_worker(num_gpu_blocks=num_blocks, layer_names=layer_names)
     spec = AttentionSpec(
         block_size=4,
         num_kv_heads=2,
@@ -5997,8 +6001,6 @@ def test_register_kv_caches_separate_head_groups():
         num_head_slots=2,
         state_content_bytes=2 * 8 * 2,
     )
-    layer_names = ["layer0", "__cross_layer__"]
-    worker._kv_cache_groups = [make_kv_cache_group(layer_names, spec)]
     raw = torch.zeros(
         num_blocks * num_layers * spec.page_size_bytes,
         dtype=torch.int8,
@@ -6044,10 +6046,11 @@ class _FakeRegistrationStore:
 def _registered_worker(kind: str = "dense"):
     """A worker that registered its KV caches with a fake store, plus the device
     and host regions it registered."""
-    worker = _make_bare_worker(num_gpu_blocks=2)
+    layer_names = ("layer0", "__cross_layer__")
+    worker = _make_bare_worker(num_gpu_blocks=2, layer_names=layer_names)
     if kind == "dense":  # two device regions
         worker.token_dbs[0].store_layout = MagicMock()
-        caches = {n: torch.zeros(2, 4) for n in ("layer0", "__cross_layer__")}
+        caches = {n: torch.zeros(2, 4) for n in layer_names}
     else:  # one host region and one device region
         from vllm.v1.kv_cache_interface import KVCacheTensor
 
