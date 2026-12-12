@@ -76,7 +76,6 @@ tests/models/flint/test_decode_attention.py  # CI jobs disabled pending locked g
 tests/models/flint/test_flint_moe.py  # CI jobs disabled pending locked gguf installation
 tests/models/flint/test_flint_ops.py  # CI jobs disabled pending locked gguf installation
 tests/models/flint/test_gguf_nvfp4.py  # CI jobs disabled pending locked gguf installation
-tests/models/flint/test_qk_norm_rope.py  # CI jobs disabled pending locked gguf installation
 tests/models/flint/test_qkv_fused.py  # CI jobs disabled pending locked gguf installation
 tests/parser/cohere/test_citations.py  # CI jobs disabled pending locked cmake installation
 tests/parser/cohere/test_reasoning.py  # CI jobs disabled pending locked cmake installation

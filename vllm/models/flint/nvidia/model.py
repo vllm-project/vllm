@@ -52,8 +52,9 @@ from vllm.model_executor.models.utils import (
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
-from .configs import FlintConfig
-from .gguf_nvfp4 import find_gguf_file, gguf_nvfp4_weights_iterator
+from ..common.gguf_nvfp4 import find_gguf_file, gguf_nvfp4_weights_iterator
+from ..common.qk_norm_rope import qk_norm_rope_cache
+from ..configs import FlintConfig
 from .ops import linear as flint_linear
 from .ops.moe import (
     BF16_DECODE_MAX_TOKENS,
@@ -65,7 +66,6 @@ from .ops.moe import (
     ll_weights_from_layers,
 )
 from .ops.norm import RMSNorm, silu_and_mul
-from .ops.qk_norm_rope import qk_norm_rope_cache
 from .ops.qkv_fused import MAX_M as LL_MAX_TOKENS
 from .ops.qkv_fused import flint_qkv_fused
 

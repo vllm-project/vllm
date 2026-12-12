@@ -33,15 +33,19 @@ def _qk_norm_rope_cache_kernel(
     num_slots,
     k_cache_ptr,
     v_cache_ptr,
+    k_scale_ptr,
+    v_scale_ptr,
     stride_block,
     stride_slot,
     stride_head,
     block_size,
     eps,
+    fp8_max,
     NUM_Q_HEADS: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     APPLY_ROPE: tl.constexpr,
+    FP8_KV: tl.constexpr,
     BLOCK_T: tl.constexpr,
     LAUNCH_DEPENDENTS: tl.constexpr,
 ):
@@ -65,7 +69,7 @@ def _qk_norm_rope_cache_kernel(
     w1 = tl.load(w_ptr + offs).to(tl.float32)
     w2 = tl.load(w_ptr + half + offs).to(tl.float32)
     var = (tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)) / HEAD_DIM
-    rs = tl.math.rsqrt(var + eps)[:, None]
+    rs = tl.rsqrt(var + eps)[:, None]
     n1 = (x1 * rs * w1).to(tl.bfloat16).to(tl.float32)
     n2 = (x2 * rs * w2).to(tl.bfloat16).to(tl.float32)
     if APPLY_ROPE:
@@ -97,10 +101,22 @@ def _qk_norm_rope_cache_kernel(
     )
     k_mask = (slot >= 0) & is_k
     v_mask = (slot >= 0) & is_v
-    tl.store(k_cache_ptr + dst + offs, o1, mask=k_mask)
-    tl.store(k_cache_ptr + dst + half + offs, o2, mask=k_mask)
-    tl.store(v_cache_ptr + dst + offs, o1, mask=v_mask)
-    tl.store(v_cache_ptr + dst + half + offs, o2, mask=v_mask)
+    if FP8_KV:
+        scale_ptr = tl.where(is_v, v_scale_ptr, k_scale_ptr)
+        inv_scale = 1.0 / tl.load(scale_ptr).to(tl.float32)
+        c1 = tl.clamp(o1.to(tl.float32) * inv_scale, -fp8_max, fp8_max).to(
+            k_cache_ptr.dtype.element_ty
+        )
+        c2 = tl.clamp(o2.to(tl.float32) * inv_scale, -fp8_max, fp8_max).to(
+            k_cache_ptr.dtype.element_ty
+        )
+    else:
+        c1 = o1
+        c2 = o2
+    tl.store(k_cache_ptr + dst + offs, c1, mask=k_mask)
+    tl.store(k_cache_ptr + dst + half + offs, c2, mask=k_mask)
+    tl.store(v_cache_ptr + dst + offs, c1, mask=v_mask)
+    tl.store(v_cache_ptr + dst + half + offs, c2, mask=v_mask)
 
 
 def qk_norm_rope_cache(
@@ -117,6 +133,8 @@ def qk_norm_rope_cache(
     num_kv_heads: int,
     head_dim: int,
     launch_dependents: bool = False,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Normalize and rotate q/k from `qkv` and write k/v into the cache.
 
@@ -137,6 +155,8 @@ def qk_norm_rope_cache(
         launch_dependents: Let a PDL successor that waits on the grid
             dependency before reading q / K / V (Flint decode attention) start
             its prologue early. Must stay False before other kernels.
+        k_scale: Optional scalar FP8 quantization scale for K cache writes.
+        v_scale: Optional scalar FP8 quantization scale for V cache writes.
 
     Returns:
         q: [T, Hq * D] bf16.
@@ -148,16 +168,24 @@ def qk_norm_rope_cache(
     )
     if num_tokens == 0:
         return q
+    fp8_kv = False
+    fp8_max = 0.0
     if k_cache is not None and v_cache is not None and slot_mapping is not None:
         assert k_cache.stride() == v_cache.stride() and k_cache.stride(-1) == 1
         strides = k_cache.stride()[:3]
         block_size = k_cache.shape[1]
         num_slots = slot_mapping.shape[0]
+        if k_cache.element_size() == 1:
+            assert k_scale is not None and v_scale is not None
+            fp8_kv = True
+            fp8_max = float(torch.finfo(k_cache.dtype).max)
     else:
         k_cache = v_cache = slot_mapping = qkv
         strides = (0, 0, 0)
         block_size = 1
         num_slots = 0
+    k_scale_arg = qkv if not fp8_kv else k_scale
+    v_scale_arg = qkv if not fp8_kv else v_scale
     grid = (triton.cdiv(num_tokens, _BLOCK_T), num_q_heads + 2 * num_kv_heads)
     _qk_norm_rope_cache_kernel[grid](
         qkv,
@@ -173,13 +201,17 @@ def qk_norm_rope_cache(
         num_slots,
         k_cache,
         v_cache,
+        k_scale_arg,
+        v_scale_arg,
         *strides,
         block_size,
         eps,
+        fp8_max,
         NUM_Q_HEADS=num_q_heads,
         NUM_KV_HEADS=num_kv_heads,
         HEAD_DIM=head_dim,
         APPLY_ROPE=cos_sin_cache is not None,
+        FP8_KV=fp8_kv,
         BLOCK_T=_BLOCK_T,
         LAUNCH_DEPENDENTS=launch_dependents,
         num_warps=4,

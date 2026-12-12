@@ -358,6 +358,21 @@ steps:
 #     - uv pip install --system 'gguf>=0.19.0'
 #     - pytest -v -s models/flint
 
+- label: ":amd: (MI355) Flint"
+  key: flint-unit-tests-mi355
+  timeout_in_minutes: 30
+  dind: false
+  device: mi355_1
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/flint/
+  - tests/models/flint/
+  - vllm/platforms/rocm.py
+  commands:
+  - pytest -v -s tests/models/flint/test_flint_amd.py tests/models/flint/test_qk_norm_rope.py
+
 - label: ":nvidia: (B200) Kimi K3"
   key: kimi-k3-unit-tests-b200
   automatic_shard: true

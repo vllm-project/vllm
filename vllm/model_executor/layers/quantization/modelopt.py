@@ -1109,12 +1109,16 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             ),
             weight_loader=weight_loader,
         )
-        layer.register_parameter("w13_input_scale", w13_input_scale)
-
         w2_input_scale = PerTensorScaleParameter(
             data=torch.empty(global_sf_num_experts, dtype=torch.float32),
             weight_loader=weight_loader,
         )
+        if self.use_a16 or self.per_token_activation:
+            # W4A16 / dynamic-activation checkpoints omit input_scale; do not
+            # require them for layerwise online requantization completion.
+            w13_input_scale.weight_loader_numel = 0
+            w2_input_scale.weight_loader_numel = 0
+        layer.register_parameter("w13_input_scale", w13_input_scale)
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
         # Keep dummy scales positive and gate/up global scales identical.
@@ -3246,9 +3250,11 @@ class _DropInputScale(FormatScheme):
 
     def extra_weights(self, layer, shapes, ctx, wl) -> None:
         data = torch.full((shapes.num_partitions,), torch.nan)
-        layer.register_parameter(
-            "input_scale", PerTensorScaleParameter(data=data, weight_loader=wl)
-        )
+        param = PerTensorScaleParameter(data=data, weight_loader=wl)
+        # Genuine W4A16 exports omit input_scale; do not count it as required
+        # for layerwise online requantization completion checks.
+        param.weight_loader_numel = 0
+        layer.register_parameter("input_scale", param)
 
     def post_process(self, layer) -> None:
         scale = getattr(layer, "input_scale", None)
