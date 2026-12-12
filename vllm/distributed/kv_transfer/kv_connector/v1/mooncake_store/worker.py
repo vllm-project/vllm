@@ -179,7 +179,8 @@ def _group_range_objects(
     Draft layers belong to the last range. Within an object, layers are
     ordered by KV cache spec in order of first appearance, then in group
     order. `range_namespace` maps a range's layer specs to its namespace; by
-    default every range uses `metadata`'s.
+    default every range uses `metadata`'s, suffixed with `@draft:<count>`
+    when the range contains draft layers.
     """
     specs = group.kv_cache_specs
     last_range = len(layer_ranges) - 1
@@ -187,7 +188,7 @@ def _group_range_objects(
     for name in group.layer_names:
         range_index = (
             last_range
-            if last_range == 0 or name in draft_layers
+            if last_range == 0 or (last_range >= 0 and name in draft_layers)
             else _layer_range_index(layer_ranges, _decoder_layer_index(name))
         )
         spec_layers = range_layers.setdefault(range_index, {})
@@ -198,15 +199,17 @@ def _group_range_objects(
         names = list(itertools.chain.from_iterable(range_layers[range_index].values()))
         for name in names:
             layers[name] = (len(range_metadata), len(layers))
+        if range_namespace is not None:
+            namespace = range_namespace([specs[name] for name in names])
+        elif num_draft := sum(name in draft_layers for name in names):
+            namespace = f"{metadata.store_namespace}@draft:{num_draft}"
+        else:
+            namespace = metadata.store_namespace
         range_metadata.append(
             replace(
                 metadata,
                 layer_range=layer_ranges[range_index],
-                store_namespace=(
-                    range_namespace([specs[name] for name in names])
-                    if range_namespace is not None
-                    else metadata.store_namespace
-                ),
+                store_namespace=namespace,
             )
         )
     return LayerRangeObjects(tuple(range_metadata), layers)
@@ -2087,10 +2090,16 @@ class MooncakeStoreWorker:
                 "VLLM_PP_LAYER_PARTITION or store_pp_size"
             )
         start, end = stages[self.pp_rank]
+        if start == end:
+            # A 0-layer stage (e.g. a final stage dedicated to lm_head +
+            # MTP/EAGLE draft layers via VLLM_PP_LAYER_PARTITION) still needs
+            # its own range key when it holds draft layers; groups with no
+            # layers on this stage emit no objects in _group_range_objects.
+            return ((start, end),)
         return tuple(
-            layer_range
-            for layer_range in itertools.pairwise(boundaries)
-            if start <= layer_range[0] < end
+            (range_start, range_end)
+            for range_start, range_end in itertools.pairwise(boundaries)
+            if start <= range_start < range_end <= end
         )
 
     def _build_token_databases(
