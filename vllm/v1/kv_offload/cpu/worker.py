@@ -584,6 +584,14 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         self._stream_pool: list[CopyStream] = []
         # descriptor batches available for re-use
         self._buffer_pool: list[CopyBatch] = []
+        # A non-RuntimeError from the mechanism is fatal: the transfers it
+        # touched may still land, so the direction stops taking work and the
+        # error is re-raised on shutdown with the memory kept alive.
+        self._fatal: Exception | None = None
+
+    @property
+    def _direction_name(self) -> str:
+        return "device->CPU" if self.device_to_cpu else "CPU->device"
 
     def transfer_async(
         self,
@@ -591,6 +599,9 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         device_ptrs: DevicePointers,
         cpu_spec: BlockIDsLoadStoreSpec,
     ) -> bool:
+        if self._fatal is not None:
+            return False
+
         num_copy_ops = self._estimate_max_copy_ops(device_ptrs.group_block_counts)
 
         # reuse a pooled batch, growing it if this transfer needs more room
@@ -627,10 +638,18 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         except RuntimeError:
             logger.exception(
                 "KV offload %s transfer failed for job %d",
-                "device->CPU" if self.device_to_cpu else "CPU->device",
+                self._direction_name,
                 job_id,
             )
             stream.abort()
+            failed = True
+        except Exception as e:
+            logger.exception(
+                "KV offload %s direction failed for job %d; disabling it",
+                self._direction_name,
+                job_id,
+            )
+            self._fatal = self._fatal or e
             failed = True
 
         transfer = Transfer(
@@ -647,9 +666,19 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         return True
 
     def get_finished(self) -> list[TransferResult]:
+        # A fatal load may still write its destination blocks, so its jobs must
+        # stay unreported. A fatal store only leaves bytes in CPU memory, which
+        # the manager drops, so its jobs are reported failed to drain them.
+        if self._fatal is not None and not self.device_to_cpu:
+            return []
         results: list[TransferResult] = []
         while self._transfers:
             transfer = self._transfers[0]
+            if self._fatal is not None:
+                self._transfers.popleft()
+                self._job_transfers.pop(transfer.job_id, None)
+                results.append(TransferResult(job_id=transfer.job_id, success=False))
+                continue
             try:
                 if not transfer.stream.done():
                     break
@@ -660,13 +689,23 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 logger.exception(
                     "KV offload %s transfer failed for job %d while polling "
                     "for completion",
-                    "device->CPU" if self.device_to_cpu else "CPU->device",
+                    self._direction_name,
                     transfer.job_id,
                 )
                 self._transfers.popleft()
                 self._job_transfers.pop(transfer.job_id, None)
                 results.append(TransferResult(job_id=transfer.job_id, success=False))
                 continue
+            except Exception as e:
+                logger.exception(
+                    "KV offload %s direction failed while polling; disabling it",
+                    self._direction_name,
+                )
+                self._fatal = self._fatal or e
+                for stuck in self._transfers:
+                    stuck.failed = True
+                    stuck.num_bytes = 0
+                break
 
             self._transfers.popleft()
             self._job_transfers.pop(transfer.job_id, None)
@@ -687,25 +726,46 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         return results
 
     def wait(self, job_ids: set[int]):
+        matched = False
         for job_id in job_ids:
             transfer = self._job_transfers.get(job_id)
             if transfer is None:
+                continue
+            matched = True
+            if self._fatal is not None:
+                transfer.failed = True
+                transfer.num_bytes = 0
                 continue
             try:
                 transfer.stream.synchronize()
             except RuntimeError:
                 logger.exception(
-                    "KV offload transfer for job %d failed while waiting "
+                    "KV offload %s transfer for job %d failed while waiting "
                     "for it to complete",
+                    self._direction_name,
                     job_id,
                 )
                 # Recorded here: the engine need not report it again from
                 # `done`, so the next poll must not report success.
                 transfer.failed = True
                 transfer.num_bytes = 0
+            except Exception as e:
+                logger.exception(
+                    "KV offload %s direction failed while waiting for job %d; "
+                    "disabling it",
+                    self._direction_name,
+                    job_id,
+                )
+                self._fatal = self._fatal or e
+                transfer.failed = True
+                transfer.num_bytes = 0
+        if matched and self._fatal is not None:
+            raise self._fatal
 
     def shutdown(self) -> None:
         """Drain this direction and release its transfer-side resources."""
+        if self._fatal is not None:
+            raise self._fatal
         sync_error: Exception | None = None
         while self._transfers:
             transfer = self._transfers[0]
@@ -717,11 +777,16 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                     "skipping %d remaining transfers",
                     len(self._transfers) - 1,
                 )
-                self._transfers.clear()
+                if isinstance(e, RuntimeError):
+                    self._transfers.clear()
+                else:
+                    self._fatal = e
                 sync_error = e
                 break
             self._transfers.popleft()
 
+        if self._fatal is not None:
+            raise self._fatal
         self._job_transfers.clear()
         self._stream_pool.clear()
         self._buffer_pool.clear()

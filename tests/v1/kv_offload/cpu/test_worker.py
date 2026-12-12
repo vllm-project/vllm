@@ -263,6 +263,7 @@ def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
     handler._stream_pool = [MagicMock()]
     handler._buffer_pool = [MagicMock()]
     handler.cpu_tensors = [MagicMock()]
+    handler._fatal = None
 
     with pytest.raises(RuntimeError, match="device lost"):
         handler.shutdown()
@@ -284,6 +285,7 @@ def _bare_handler(device_to_cpu: bool = True):
     handler._stream_pool = []
     handler._buffer_pool = []
     handler._engine = FakeCopyEngine()
+    handler._fatal = None
     return handler
 
 
@@ -308,6 +310,99 @@ def _submit(handler, job_id: int) -> bool:
     )
     cpu_spec = CPULoadStoreSpec(block_ids=[0])
     return handler.transfer_async(job_id, device_ptrs, cpu_spec)
+
+
+def test_fatal_submit_error_disables_the_direction() -> None:
+    """A stalled peer is fatal, but it must not escape the worker step."""
+
+    def fail_submit(batch, num_ops):
+        raise TimeoutError("peer stalled")
+
+    handler = _submittable_handler(fail_submit)
+    handler.cpu_tensors = [torch.zeros(1, dtype=torch.int8)]
+    stream = FakeCopyStream(fail_submit)
+    handler._stream_pool = [stream]
+
+    assert _submit(handler, 7) is True
+    # A store only touches CPU memory, so its job is drained as a failure.
+    assert handler.get_finished() == [TransferResult(job_id=7, success=False)]
+    assert not handler._transfers
+
+    # The direction refuses new work; the memory stays alive until shutdown.
+    assert _submit(handler, 8) is False
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.shutdown()
+    assert handler.cpu_tensors
+
+
+def test_fatal_poll_error_keeps_transfers_unreported() -> None:
+    handler = _bare_handler(device_to_cpu=False)
+    handler.cpu_tensors = [torch.zeros(1, dtype=torch.int8)]
+    failing = MagicMock()
+    failing.job_id = 7
+    failing.failed = False
+    failing.stream.done.side_effect = TimeoutError("peer stalled")
+    queued = MagicMock()
+    queued.job_id = 8
+    queued.failed = False
+    handler._transfers = deque([failing, queued])
+    handler._job_transfers = {7: failing, 8: queued}
+
+    # Their copies may still be landing, so neither may be reported finished.
+    assert handler.get_finished() == []
+    assert [t.failed for t in handler._transfers] == [True, True]
+    assert handler._job_transfers == {7: failing, 8: queued}
+    assert _submit(handler, 9) is False
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.shutdown()
+    assert handler.cpu_tensors
+    assert len(handler._transfers) == 2
+
+
+def test_fatal_wait_error_disables_the_direction() -> None:
+    handler = _bare_handler()
+    handler.cpu_tensors = [torch.zeros(1, dtype=torch.int8)]
+    transfer = MagicMock()
+    transfer.failed = False
+    transfer.num_bytes = 8
+    transfer.stream.synchronize.side_effect = TimeoutError("peer stalled")
+    handler._job_transfers = {7: transfer}
+
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.wait({7})
+
+    assert transfer.failed
+    assert transfer.num_bytes == 0
+    assert _submit(handler, 8) is False
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.shutdown()
+    assert handler.cpu_tensors
+
+
+def test_fatal_store_direction_reports_its_jobs_failed() -> None:
+    """A store's late bytes only reach CPU memory, so its jobs can be drained."""
+    handler = _bare_handler()
+    handler._fatal = TimeoutError("peer stalled")
+    stuck = MagicMock()
+    stuck.job_id = 7
+    stuck.failed = True
+    handler._transfers = deque([stuck])
+    handler._job_transfers = {7: stuck}
+
+    assert handler.get_finished() == [TransferResult(job_id=7, success=False)]
+    assert not handler._transfers
+    assert not handler._job_transfers
+
+
+def test_wait_ignores_a_fatal_for_other_handlers_jobs() -> None:
+    """The worker broadcasts wait() ids to every handler; only the one that
+    owns a matching job may raise its fatal."""
+    handler = _bare_handler()
+    handler._fatal = TimeoutError("peer stalled")
+
+    handler.wait({99})
+
+    assert handler._job_transfers == {}
 
 
 def test_submit_failure_is_not_reported_until_stream_drains() -> None:
@@ -417,33 +512,44 @@ def test_get_finished_reports_failure_when_poll_raises() -> None:
     assert handler._buffer_pool == [ready.batch]
 
 
-def test_get_finished_propagates_non_runtime_errors() -> None:
-    """Only RuntimeError, which device faults raise, becomes a failed transfer.
+def test_get_finished_contains_non_runtime_errors() -> None:
+    """A fatal mechanism error disables the direction instead of escaping the step.
 
-    Anything else, such as a missing op, must stay loud rather than silently
-    degrade the cache.
+    It is re-raised on shutdown with the memory kept alive.
     """
-    handler = _bare_handler()
+    handler = _bare_handler(device_to_cpu=False)
+    handler.cpu_tensors = [torch.zeros(1, dtype=torch.int8)]
     broken = MagicMock()
     broken.job_id = 5
+    broken.failed = False
     broken.stream.done.side_effect = AttributeError("no such op")
     handler._transfers.append(broken)
 
+    assert handler.get_finished() == []
+    assert handler._transfers
+    assert _submit(handler, 6) is False
     with pytest.raises(AttributeError, match="no such op"):
-        handler.get_finished()
+        handler.shutdown()
+    assert handler.cpu_tensors
 
 
-def test_submit_propagates_non_runtime_errors() -> None:
+def test_submit_contains_non_runtime_errors() -> None:
     def bad_submit(batch, num_ops):
         raise AttributeError("no such op")
 
-    handler = _submittable_handler(bad_submit)
+    handler = _submittable_handler(bad_submit, device_to_cpu=False)
+    handler.cpu_tensors = [torch.zeros(1, dtype=torch.int8)]
     stream = FakeCopyStream(bad_submit)
     handler._stream_pool = [stream]
 
-    with pytest.raises(AttributeError, match="no such op"):
-        _submit(handler, 7)
+    assert _submit(handler, 7) is True
     assert stream.aborted == 0
+    assert handler.get_finished() == []
+    assert handler._transfers
+    assert _submit(handler, 8) is False
+    with pytest.raises(AttributeError, match="no such op"):
+        handler.shutdown()
+    assert handler.cpu_tensors
 
 
 def test_wait_failure_is_reported_by_the_next_poll() -> None:

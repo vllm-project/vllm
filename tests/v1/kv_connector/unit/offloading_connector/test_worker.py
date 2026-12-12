@@ -397,6 +397,45 @@ def test_failed_sync_load_raises():
         worker.get_finished(set())
 
 
+def test_store_submit_rejected_marks_it_failed():
+    """A direction that stopped taking work must not trip the connector's assert."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(14))
+    worker.worker.submit_store.return_value = False
+
+    worker.start_kv_transfers(_empty_metadata())
+
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_jobs == {14: 1}
+    assert meta.failed_jobs == {14}
+
+
+def test_async_load_submit_rejected_fails_its_request():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.worker.submit_load.return_value = False
+    worker.worker.get_finished.return_value = []
+
+    worker.start_kv_transfers(_load_metadata(15))
+
+    _, finished_recving = worker.get_finished(set())
+    assert finished_recving == {"req"}
+    assert worker.take_failed_recving() == {"req"}
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_jobs == {15: 1}
+    assert meta.failed_jobs == {15}
+
+
+def test_sync_load_submit_rejected_raises():
+    """A sync load's request runs this step, so a rejection must fail loudly."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.worker.submit_load.return_value = False
+
+    with pytest.raises(RuntimeError, match="sync load job 16 failed"):
+        worker.start_kv_transfers(_load_metadata(16, sync=True))
+
+
 def test_offloading_connector_worker_accepts_plugin_spec_default_layout():
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
         OffloadingConnectorWorker,
