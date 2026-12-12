@@ -25,6 +25,7 @@ import vllm.envs as envs
 from vllm.model_executor.layers.utils import (
     _amd_l3_cache_bytes,
     _skinny_gemm_max_weight_bytes,
+    _skinny_guard_min_n,
     _skinny_guard_warned,
     lmhead_skinny_guard_permits,
     rocm_unquantized_gemm_impl,
@@ -65,10 +66,12 @@ def _clean_env(monkeypatch):
     _skinny_guard_warned.clear()
     envs.disable_envs_cache()
     _skinny_gemm_max_weight_bytes.cache_clear()
+    _skinny_guard_min_n.cache_clear()
     yield
     _skinny_guard_warned.clear()
     envs.disable_envs_cache()
     _skinny_gemm_max_weight_bytes.cache_clear()
+    _skinny_guard_min_n.cache_clear()
 
 
 def _weight(shape, seed=0):
@@ -91,6 +94,7 @@ def _set_cap(max_bytes):
         os.environ[_MAX_BYTES_VAR] = str(max_bytes)
     envs.disable_envs_cache()
     _skinny_gemm_max_weight_bytes.cache_clear()
+    _skinny_guard_min_n.cache_clear()
 
 
 def _skinny_dispatch(monkeypatch, x, w):
@@ -115,17 +119,24 @@ def _skinny_dispatch(monkeypatch, x, w):
 
 
 def test_guard_decision():
-    """Decision table: bytes-gated at 0 < n <= 5; n=1 (no pathology)
-    always permits; the cap is tunable. The default (auto) cap gates the
-    315.5 MiB site shape on every part it can run on: the memory-side
-    cache is 256 MiB (MI355X) / 128 MiB (MI300X-class), and the fallback
-    is 256 MiB."""
+    """Decision table: bytes-gated at 0 < n <= 5 (at n = 5 only on gfx942
+    with the cap unset); n=1 (no pathology) always permits; the cap is
+    tunable. The default (auto) cap gates the 315.5 MiB site shape on
+    every part it can run on: the memory-side cache is 256 MiB (MI355X) /
+    128 MiB (MI300X-class), and the fallback is 256 MiB."""
+    from vllm.platforms.rocm import on_gfx942
+
     small = torch.zeros(SMALL_SHAPE, dtype=torch.bfloat16)
     big = torch.zeros(BIG_SHAPE, dtype=torch.bfloat16)
     assert lmhead_skinny_guard_permits(small, 5)
+    gated = (5,) if on_gfx942() else (2, 3, 4, 5)
     for n in (2, 3, 4, 5):
-        assert not lmhead_skinny_guard_permits(big, n)
+        assert lmhead_skinny_guard_permits(big, n) == (n not in gated)
     assert lmhead_skinny_guard_permits(big, 1), "n=1 carve-out missing"
+
+    _set_cap(256 * 1024 * 1024)
+    for n in (2, 3, 4, 5):
+        assert not lmhead_skinny_guard_permits(big, n), "explicit cap gates all n"
 
     _set_cap(1024 * 1024 * 1024)
     assert lmhead_skinny_guard_permits(big, 5), "raised cap must permit"
@@ -209,6 +220,8 @@ def test_cap_env_hardware_fallback_precedence(monkeypatch):
 
 
 def test_census_warning_fires_once_per_site(caplog):
+    # An explicit cap gates every n on every part (gfx942 included).
+    _set_cap(256 * 1024 * 1024)
     w = torch.zeros(BIG_SHAPE, dtype=torch.bfloat16)
     with caplog.at_level("WARNING", logger="vllm.model_executor.layers.utils"):
         lmhead_skinny_guard_permits(w, 5)
@@ -254,6 +267,22 @@ def test_guard_no_op_where_it_must_be(monkeypatch, shape, n, expect_skinny):
         assert skinny == expect_skinny, (
             f"cap={cap_gib} GiB: skinny dispatch changed for shape={shape} n={n}"
         )
+        torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-1)
+
+
+def test_gfx942_default_cap_gates_n5_only(monkeypatch):
+    """gfx942 with the cap unset: a weight over the cap keeps wvSplitK at
+    n = 2..4, where it beats the generic GEMM, and leaves it at n = 5."""
+    from vllm.platforms.rocm import on_gfx942
+
+    if not on_gfx942():
+        pytest.skip("gfx942 rule")
+    w = _weight(BIG_SHAPE)
+    for n in (2, 3, 4, 5):
+        x = _x(n, BIG_SHAPE[1])
+        ref = torch.nn.functional.linear(x, w)
+        skinny, out = _skinny_dispatch(monkeypatch, x, w)
+        assert skinny == (n < 5), f"n={n}"
         torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-1)
 
 
