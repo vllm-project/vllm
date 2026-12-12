@@ -114,18 +114,19 @@ def _bad_words_kernel(
     total_len_ptr,
     input_ids_ptr,
     expanded_local_pos_ptr,
+    BLOCK_WORDS: tl.constexpr,
+    BLOCK_TOKENS: tl.constexpr,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
-    bw_idx = tl.program_id(1)
+    word_start = tl.program_id(1) * BLOCK_WORDS
 
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
     num_bad_words = tl.load(num_bad_words_ptr + req_state_idx)
 
-    if bw_idx >= num_bad_words:
+    if word_start >= num_bad_words:
         return
 
     pos = tl.load(expanded_local_pos_ptr + token_idx)
-    cur_req_first_pos = token_idx - pos
 
     prompt_len = tl.load(prompt_len_ptr + req_state_idx)
     total_len = tl.load(total_len_ptr + req_state_idx)
@@ -136,33 +137,40 @@ def _bad_words_kernel(
     bd_tokens_base = bad_word_token_ids_ptr + req_state_idx * bad_word_token_ids_stride
     output_base = all_token_ids_ptr + req_state_idx * all_token_ids_stride + prompt_len
 
-    start = tl.load(bd_offsets_base + bw_idx)
-    end = tl.load(bd_offsets_base + bw_idx + 1)
-    bad_word_len = end - start
-    prefix_len = bad_word_len - 1
+    word = word_start + tl.arange(0, BLOCK_WORDS)
+    valid = word < num_bad_words
+    start = tl.load(bd_offsets_base + word, mask=valid, other=0)
+    end = tl.load(bd_offsets_base + word + 1, mask=valid, other=0)
+    prefix_len = end - start - 1
+    match = valid & (prefix_len <= effective_len)
 
-    if prefix_len > effective_len:
-        return
+    # All words compare against the same suffix of the generated history.
+    distance = 0
+    while tl.max(tl.where(match, prefix_len, 0), axis=0) > distance:
+        steps = distance + tl.arange(0, BLOCK_TOKENS)
+        actual_pos = effective_len - 1 - steps
+        committed = (actual_pos >= 0) & (actual_pos < output_len)
+        actual = tl.load(output_base + actual_pos, mask=committed, other=0)
+        draft = tl.load(
+            input_ids_ptr + token_idx - steps,
+            mask=actual_pos >= output_len,
+            other=0,
+        )
+        actual = tl.where(committed, actual, draft)
+        pending = match[:, None] & (steps[None, :] < prefix_len[:, None])
+        expected = tl.load(
+            bd_tokens_base + end[:, None] - 2 - steps[None, :],
+            mask=pending,
+            other=0,
+        )
+        mismatch = pending & (expected != actual[None, :])
+        match &= tl.max(mismatch.to(tl.int32), axis=1) == 0
+        distance += BLOCK_TOKENS
 
-    last_token = tl.load(bd_tokens_base + end - 1)
-    match = 1
-    for i in range(prefix_len):
-        expected = tl.load(bd_tokens_base + start + i)
-        actual_pos = effective_len - prefix_len + i
-
-        from_spec_input = actual_pos >= output_len
-        if from_spec_input:
-            # input_ids at local position 0 is the last committed token;
-            # draft tokens start at local position 1.
-            spec_offset = actual_pos - output_len
-            actual = tl.load(input_ids_ptr + cur_req_first_pos + spec_offset + 1)
-        else:
-            actual = tl.load(output_base + actual_pos)
-
-        match = match & (expected == actual)
-
-    if match:
-        tl.store(logits_ptr + token_idx * logits_stride + last_token, -float("inf"))
+    last_token = tl.load(bd_tokens_base + end - 1, mask=match, other=0)
+    tl.store(
+        logits_ptr + token_idx * logits_stride + last_token, -float("inf"), mask=match
+    )
 
 
 def apply_bad_words(
@@ -179,7 +187,8 @@ def apply_bad_words(
     max_num_bad_words: int,
 ) -> None:
     num_tokens = logits.shape[0]
-    _bad_words_kernel[(num_tokens, max_num_bad_words)](
+    block_words = min(triton.next_power_of_2(max_num_bad_words), 128)
+    _bad_words_kernel[(num_tokens, triton.cdiv(max_num_bad_words, block_words))](
         logits,
         logits.stride(0),
         expanded_idx_mapping,
@@ -194,4 +203,7 @@ def apply_bad_words(
         total_len,
         input_ids,
         expanded_local_pos,
+        BLOCK_WORDS=block_words,
+        BLOCK_TOKENS=8,
+        num_warps=4,
     )
