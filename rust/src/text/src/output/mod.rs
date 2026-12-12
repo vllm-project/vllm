@@ -3,6 +3,7 @@
 
 //! Output processing helpers shared by text and chat layers.
 
+pub(crate) use decoded::decoded_text_event_stream_with_admission;
 pub use decoded::{
     DecodedTextEvent, Finished, SampledDelta, TextDecodeOptions, decoded_text_event_stream,
 };
@@ -16,7 +17,7 @@ mod logprobs;
 
 use std::sync::Arc;
 
-use futures::{StreamExt as _, pin_mut};
+use futures::{FutureExt as _, StreamExt as _, pin_mut};
 use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetrics};
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
@@ -140,6 +141,8 @@ impl<T: TextOutputStream> T {
                             collected.weight_versions = finished.weight_versions;
                             collected.routed_experts = finished.routed_experts.map(|rows| *rows);
                             collected.aux_objects = finished.aux_objects;
+                            // Resume the decoder after accepting its terminal event.
+                            let _ = stream.next().now_or_never();
                             return Ok(collected);
                         }
                     }

@@ -271,6 +271,7 @@ async fn generate_outputs_from_proto(
         prompt_token_ids: prompt.token_ids.into(),
         prompt_logprobs,
         prompt_token_id_logprobs: None,
+        suffix_corpus_admission: None,
     }));
     let mut output_tokens = 0u64;
     while let Some(frame) = frames.try_next().await? {

@@ -44,6 +44,7 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
+from vllm.v1.spec_decode.suffix import SuffixCorpusOutput
 
 if TYPE_CHECKING:
     from vllm.v1.engine.admission_control import SharedAdmissionStats
@@ -64,6 +65,7 @@ class RequestOutputCollector:
         self.aggregate = output_kind == RequestOutputKind.DELTA
         self.request_id = request_id
         self.output: RequestOutput | PoolingRequestOutput | Exception | None = None
+        self.suffix_corpus_entry: tuple[int, list[int]] | None = None
         self.ready = asyncio.Event()
 
         self._input_stream_task: asyncio.Task | None = None
@@ -105,6 +107,7 @@ class RequestOutputCollector:
         return output
 
     def close(self):
+        self.suffix_corpus_entry = None
         if self._input_stream_task is not None:
             self._input_stream_task.cancel()
         self._input_stream_task = None
@@ -166,6 +169,7 @@ class StreamingInputOutputCollector(RequestOutputCollector):
 class OutputProcessorOutput:
     request_outputs: list[RequestOutput | PoolingRequestOutput]
     reqs_to_abort: list[str]
+    suffix_corpus_entries: list[list[int]]
 
 
 @dataclass(slots=True)
@@ -597,6 +601,7 @@ class OutputProcessor:
         stream_interval: int = 1,
         tracing_enabled: bool = False,
         admission_stats: "SharedAdmissionStats | None" = None,
+        suffix_corpus_capacity: int = 0,
     ):
         self.collect_stats = collect_stats
         self.tokenizer = tokenizer
@@ -607,6 +612,11 @@ class OutputProcessor:
         self.lora_states = LoRARequestStates(collect_stats)
         self.tracing_enabled = tracing_enabled
         self.admission_stats = admission_stats
+        self.suffix_corpus = (
+            SuffixCorpusOutput(tokenizer, suffix_corpus_capacity)
+            if tokenizer is not None and suffix_corpus_capacity
+            else None
+        )
 
     def get_num_unfinished_requests(self):
         return len(self.request_states)
@@ -771,6 +781,7 @@ class OutputProcessor:
         weight_version: str | None = None,
         packed_logprobs: LogprobsLists | None = None,
         first_output_idx: int = 0,
+        engine_index: int = 0,
     ) -> OutputProcessorOutput:
         """Process the EngineCoreOutputs:
         1) Compute stats for logging
@@ -794,6 +805,7 @@ class OutputProcessor:
         """
         request_outputs: list[RequestOutput | PoolingRequestOutput] = []
         reqs_to_abort: list[str] = []
+        suffix_corpus_entries: list[list[int]] = []
         for output_idx, engine_core_output in enumerate(
             engine_core_outputs, first_output_idx
         ):
@@ -896,6 +908,21 @@ class OutputProcessor:
                 if streaming_chunk_boundary:
                     request_output.finished = False
 
+                if (
+                    self.suffix_corpus is not None
+                    and request_output.finished
+                    and error is None
+                    and (
+                        tokens := self.suffix_corpus.get_entry(
+                            req_state, finish_reason, stop_reason
+                        )
+                    )
+                ):
+                    if req_state.queue is None:
+                        suffix_corpus_entries.append(tokens)
+                    else:
+                        req_state.queue.suffix_corpus_entry = (engine_index, tokens)
+
                 if req_state.queue is not None:
                     # AsyncLLM: put into queue for handling by generate().
                     req_state.queue.put(request_output)
@@ -929,6 +956,7 @@ class OutputProcessor:
         return OutputProcessorOutput(
             request_outputs=request_outputs,
             reqs_to_abort=reqs_to_abort,
+            suffix_corpus_entries=suffix_corpus_entries,
         )
 
     @staticmethod

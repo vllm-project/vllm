@@ -1889,6 +1889,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             has_forward = scheduler_output.total_num_scheduled_tokens > 0
             self.update_pp_decode_requests(has_forward)
             self.finish_requests(scheduler_output)
+            corpus_entries = scheduler_output.suffix_corpus_entries
+            if self.speculator is not None and corpus_entries:
+                self.speculator.ingest_corpus_entries(corpus_entries)
             self.free_states(scheduler_output)
             self.add_requests(scheduler_output)
             self.update_requests(scheduler_output)

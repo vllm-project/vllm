@@ -143,6 +143,10 @@ class BaseSpeculator(ABC):
         are freed so their token history is still readable. No-op by default."""
         return
 
+    def ingest_corpus_entries(self, entries: list[list[int]]) -> None:
+        """Ingest ordered token sequences approved by the frontend."""
+        return
+
     def reset_state(self) -> None:
         """Forget anything learned across requests, called after the warmup
         requests have finished. No-op by default."""

@@ -2844,6 +2844,88 @@ async fn test_chat_with_engine_handle() -> (ChatLlm, MockEngineTask) {
     test_chat_with_engine_outputs(b"engine-openai-chat", default_stream_output_specs()).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn suffix_corpus_uses_final_visible_output() {
+    let (observed, mut admissions) = tokio::sync::mpsc::channel(2);
+    let (state, engine_task) = test_admin_state_on_engine(
+        EngineId::from_engine_index(0),
+        EngineCoreReadyResponse {
+            suffix_corpus_capacity: 3,
+            ..default_ready_response()
+        },
+        Arc::new(FakeChatBackend::new()),
+        |state| state,
+        move |dealer, push| {
+            boxed_test_future(async move {
+                for (bytes, finish_reason, admitted) in [
+                    (&b"abc"[..], EngineCoreFinishReason::Abort, false),
+                    (&b"abc!"[..], EngineCoreFinishReason::Length, false),
+                    (&b"d"[..], EngineCoreFinishReason::Length, false),
+                    (&b"abcd!"[..], EngineCoreFinishReason::Stop, true),
+                    (&b"abcd!"[..], EngineCoreFinishReason::Stop, true),
+                ] {
+                    let add = recv_engine_message(dealer).await;
+                    let request = decode_add_request(&add);
+                    send_outputs(
+                        push,
+                        engine_outputs_for_request(
+                            &request.request_id,
+                            vec![(bytes_to_token_ids(bytes), Some(finish_reason))],
+                        ),
+                    )
+                    .await;
+                    if admitted {
+                        let admission = recv_engine_message(dealer).await;
+                        assert_eq!(admission[0].as_ref(), &[7]);
+                        let documents: Vec<Vec<u32>> =
+                            vllm_engine_core_client::protocol::decode_msgpack(&admission[1])
+                                .unwrap();
+                        assert_eq!(documents, vec![bytes_to_token_ids(b"bcd")]);
+                        observed.send(()).await.unwrap();
+                    }
+                }
+            })
+        },
+    )
+    .await;
+    let mut app = build_router(state);
+    for (index, (stop, max_tokens, stream)) in [
+        (None, 8, false),
+        (Some("!"), 8, false),
+        (None, 0, false),
+        (None, 8, false),
+        (None, 8, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, response) = post_json(
+            &mut app,
+            "/v1/completions",
+            json!({
+                "prompt": "prompt",
+                "stop": stop,
+                "stream": stream,
+                "max_tokens": max_tokens,
+                "echo": max_tokens == 0
+            }),
+        )
+        .await;
+        if index >= 3 {
+            assert_eq!(status, StatusCode::OK, "{response}");
+            tokio::time::timeout(Duration::from_secs(5), admissions.recv())
+                .await
+                .expect("suffix corpus admission")
+                .expect("mock engine task");
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), engine_task)
+        .await
+        .expect("suffix corpus admission")
+        .expect("mock engine task");
+}
+
 async fn server_load(app: &axum::Router) -> u64 {
     let response = app
         .clone()

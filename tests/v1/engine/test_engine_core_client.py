@@ -458,6 +458,7 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
 
     client = object.__new__(MPClient)
     client._effective_attention_block_sizes = set()
+    client._suffix_corpus_engines = set()
     client._kv_cache_groups = []
     client.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=16, num_gpu_blocks=0),
@@ -497,6 +498,7 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
             coordinator_input_address="tcp://127.0.0.1:1235",
             coordinator_output_address="tcp://127.0.0.1:1236",
             kv_cache_groups=groups,
+            suffix_corpus_capacity=1023,
         )
     )
     fields = msgspec.msgpack.decode(payload)
@@ -504,14 +506,18 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
         del fields["effective_attention_block_size"]
     else:
         fields["effective_attention_block_size"] = effective_size
-    client._apply_ready_response(msgspec.msgpack.encode(fields))
+    engine = b"\x00\x00"
+    client._apply_ready_response(msgspec.msgpack.encode(fields), engine)
+    assert client._suffix_corpus_engines == {engine}
     assert client.vllm_config.cache_config.block_size == 1056
     assert client.get_kv_cache_group_metadata() == groups
     cache_config = client.vllm_config.cache_config
     assert cache_config.effective_attention_block_size == effective_size
 
     fields["effective_attention_block_size"] = other_size
-    client._apply_ready_response(msgspec.msgpack.encode(fields))
+    del fields["suffix_corpus_capacity"]
+    client._apply_ready_response(msgspec.msgpack.encode(fields), engine)
+    assert not client._suffix_corpus_engines
     assert cache_config.effective_attention_block_size == (
         effective_size if effective_size == other_size else None
     )
