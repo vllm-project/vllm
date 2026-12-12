@@ -261,10 +261,10 @@ into re-tuning on every start. Tables are shareable across vLLM versions as
 long as the configuration hash matches.
 
 The channel is a generic seeding point: warmup caches are the first kind, and
-further daemon state (e.g. Triton warmup caches or weight manifests) plugs in
-as additional kinds. Small JSON payloads and bundle descriptors travel over
-the authenticated control plane; compiled bundles are fetched separately from
-the configured shared Store.
+further daemon state (e.g. weight manifests) plugs in as additional kinds.
+Small JSON payloads and bundle descriptors travel over the authenticated
+control plane; compiled bundles are fetched separately from the configured
+shared Store.
 
 ## Seeding a replica from another
 
@@ -442,10 +442,11 @@ Note that the store is a trust boundary: any writer in the Mooncake cluster
 can influence the autotune tables and compiled bundles other nodes load. A
 bundle keyed on the configuration cannot be checked against a digest the way
 a source's descriptor is, so a daemon installs whatever the store holds under
-its key, and that includes host code: Triton builds a `hip_utils` extension
-module into `TRITON_CACHE_DIR` and loads it from there when it is present, so
-a store writer reaches the daemon and engine processes, not only their GPU
-kernels. Only point daemons at a trusted deployment.
+its key, and every bundled root can carry host code: Triton's `hip_utils`
+extension module in `TRITON_CACHE_DIR` and FlashInfer's JIT-compiled libraries
+in `FLASHINFER_WORKSPACE_BASE` load into the daemon and engine processes, so a
+store writer reaches those processes, not only their GPU kernels. Only point
+daemons at a trusted deployment.
 
 ## How it works
 
@@ -679,8 +680,9 @@ bind it to a trusted network.
 
 The optional shared stores (`--warmup-cache-stores`) trust the store
 they are pointed at: a writer in the store's cluster can influence the
-autotune tables and compiled bundles a daemon installs, so use them only with
-a trusted deployment.
+autotune tables and compiled bundles a daemon installs, and every bundled root
+can carry host code the daemon and engine processes load, so use them only
+with a trusted deployment.
 
 See the [security documentation](../usage/security.md) for vLLM's general
 threat model.

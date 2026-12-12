@@ -1150,13 +1150,12 @@ steps:
       - csrc/type_convert.cuh
       - csrc/cuda_view.cu
       commands:
-      # The Mooncake Store mirror runs these two.
+      # The Mooncake Store mirror runs the ROCm store test.
       - >-
         VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s
         tests/model_executor/model_loader/test_weight_cache.py
         -m 'distributed(num_gpus=1) or distributed(num_gpus=2)'
         --deselect tests/model_executor/model_loader/test_weight_cache.py::test_mooncake_compile_cache_store_e2e_rocm
-        --deselect tests/model_executor/model_loader/test_weight_cache.py::test_d2d_weight_seeding_cross_host
 
 - label: ":nvidia: (B200) Distributed Preload with Mooncake Store"
   key: preload-mooncake-store-2xb200
@@ -1190,20 +1189,51 @@ steps:
       timeout_in_minutes: 30
       depends_on:
       - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - .buildkite/scripts/check-kv-connectors.sh
       - tests/model_executor/model_loader/test_weight_cache.py
       - vllm/distributed/mooncake_store.py
       - vllm/entrypoints/cli/preload.py
       - vllm/preload/
+      - vllm/model_executor/model_loader/ipc_weight_cache_loader.py
       - vllm/model_executor/warmup/kernel_warmup.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
+      - csrc/core/
+      - csrc/activation_kernels.cu
+      - csrc/async_util.cuh
+      - csrc/attention/dsa/topk/top_k_per_row.cu
+      - csrc/attention/merge_attn_states.cu
+      - csrc/cache_kernels.cu
+      - csrc/concat_mla_q.cuh
+      - csrc/cub_helpers.h
+      - csrc/cuda_vec_utils.cuh
+      - csrc/custom_all_reduce.cu
+      - csrc/custom_all_reduce.cuh
+      - csrc/custom_collective_common.cuh
+      - csrc/dispatch_utils.h
+      - csrc/layernorm_kernels.cu
+      - csrc/moe/moe_align_sum_kernels.cu
+      - csrc/moe/topk_softmax_kernels.cu
+      - csrc/pos_encoding_kernels.cu
+      - csrc/quantization/utils.cuh
+      - csrc/quantization/vectorization.cuh
+      - csrc/quantization/vectorization_utils.cuh
+      - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+      - csrc/quantization/w8a8/fp8/common.cuh
+      - csrc/rocm/skinny_gemms.cuh
+      - csrc/rocm/skinny_gemms_llmm1.cu
+      - csrc/rocm/skinny_gemms_wvsplitk.cu
+      - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+      - csrc/torch_utils.h
+      - csrc/type_convert.cuh
+      - csrc/cuda_view.cu
       commands:
       - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
       # ROCm has no FlashInfer autotune table; the store test's counterpart
       # shares AITER's compiled kernels instead.
       - >-
-        pytest -v -s
+        VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s
         tests/model_executor/model_loader/test_weight_cache.py::test_mooncake_compile_cache_store_e2e_rocm
-        tests/model_executor/model_loader/test_weight_cache.py::test_d2d_weight_seeding_cross_host

@@ -420,7 +420,8 @@ class KernelConfig:
     kernels at startup instead of stalling the first requests that hit each
     bucket. Costs one dummy forward per bucket (164 at 8192 tokens). A
     `vllm preload` daemon with a warmup cache store and `TRITON_CACHE_DIR` set
-    runs it too, to share the compiled kernels."""
+    runs it too, to share the compiled kernels, unless an EAGLE draft is
+    configured."""
 
     # TODO(roberto): Remove after registered CuTeDSL warmups are migrated
     # to the shared JIT warmup infrastructure.

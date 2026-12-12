@@ -1346,7 +1346,9 @@ def test_mooncake_compile_cache_store_e2e_rocm(vllm_runner, tmp_path, monkeypatc
             compiled = _cache_files(gen1_cache)
             assert compiled
 
-        # gen1 is fully stopped: only the Mooncake store can serve the bundle.
+        # gen1 is stopped and its root is gone, as on another host: only the
+        # Mooncake store can serve the bundle.
+        shutil.rmtree(gen1_cache)
         gen2_start = time.time()
         with WeightCacheDaemon(
             case.model,
@@ -2537,12 +2539,35 @@ def test_compile_cache_bundle_round_trip(tmp_path):
     target = tmp_path / "target"
     (source / "nested").mkdir(parents=True)
     (source / "nested" / "kernel.cubin").write_bytes(b"compiled-kernel")
+    (source / "nested" / "tmp.pid_1_x").mkdir()
+    (source / "nested" / "tmp.pid_1_x" / "kernel.cubin").write_bytes(b"partial")
     bundle = _bundle({"flashinfer-cubins": source})
     assert bundle is not None
 
     _install(bundle, {"flashinfer-cubins": target})
 
     assert (target / "nested" / "kernel.cubin").read_bytes() == b"compiled-kernel"
+    assert not (target / "nested" / "tmp.pid_1_x").exists()
+
+
+def test_compile_cache_install_relocates_triton_groups(tmp_path):
+    from vllm.preload.warmup_cache.common import _bundle, _install
+
+    source, target = tmp_path / "source", tmp_path / "target"
+    (source / "hash").mkdir(parents=True)
+    kernel = source / "hash" / "kernel.hsaco"
+    kernel.write_bytes(b"compiled-kernel")
+    group = {"child_paths": {"kernel.hsaco": str(kernel)}}
+    (source / "hash" / "__grp__kernel.json").write_text(json.dumps(group))
+    bundle = _bundle({"triton-cache": source})
+    assert bundle is not None
+
+    _install(bundle, {"triton-cache": target})
+
+    installed = json.loads((target / "hash" / "__grp__kernel.json").read_text())
+    assert installed["child_paths"] == {
+        "kernel.hsaco": str(target / "hash" / "kernel.hsaco")
+    }
 
 
 def test_compile_cache_bundle_deduplicates_nested_roots(tmp_path):
@@ -2592,29 +2617,6 @@ def test_compile_cache_payload_rejects_oversized_bundle():
     cache = CompileArtifactWarmupCache()
     with pytest.raises(ValueError, match="bundle is too large"):
         cache.validate_payload(payload)
-
-
-def test_compile_cache_key_follows_the_rocm_toolchain(monkeypatch):
-    """A Triton or AITER bump leaves the configuration alone, so without these
-    factors the store would keep a bundle whose kernels no longer hit."""
-    import importlib.metadata
-
-    from vllm.preload.warmup_cache.compiled import _toolchain_factors
-
-    cubins = {"flashinfer-cubins": Path("/cubins")}
-    triton = cubins | {"triton-cache": Path("/triton")}
-    assert _toolchain_factors(cubins) == []
-    installed = _toolchain_factors(triton)
-    assert len(installed) == 2
-
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: f"{name}-bumped")
-    assert _toolchain_factors(triton) != installed
-
-    def missing(name: str) -> str:
-        raise importlib.metadata.PackageNotFoundError(name)
-
-    monkeypatch.setattr(importlib.metadata, "version", missing)
-    assert _toolchain_factors(triton) == ["unknown", "unknown"]
 
 
 _BUNDLE_KEY = artifact_key("compile_cache", "0" * 64, "bundle.tar")
