@@ -331,6 +331,10 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): KV checksums of push_finished_blocks requests,
         # sent to D on the WRITE completion notif.
         self.push_finished_kv_checksums: dict[ReqId, bytes] = {}
+        # Push mode (P side): transfer_ids of P requests that ended without
+        # producing blocks to push (e.g. client abort during prefill), so the
+        # P writer immediately drops any stashed D registration.
+        self.push_aborted_transfer_ids: set[TransferId] = set()
 
     def _add_new_req(
         self,

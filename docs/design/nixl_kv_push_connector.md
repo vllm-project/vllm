@@ -338,6 +338,13 @@ Two per-request timers are armed on the scheduler:
   successful WRITE. Stale leases are reaped by ``get_finished`` in the
   base worker, which then enqueues the eviction onto
   ``_evict_finished_inbox`` so the writer also stops self-polling.
+* **P-side unmatched ``PUSH_REG`` eviction** — when a D ``PUSH_REG`` arrives
+  without matching finished blocks, ``NixlPushConnectorWorker`` stashes it in
+  ``_pending_d_registrations`` with a ``push_registration_timeout`` deadline.
+  If the P request aborts before finishing prefill, the scheduler forwards its
+  ``transfer_id`` via ``push_aborted_transfer_ids`` so the writer drops any
+  stashed registration immediately; late or otherwise orphaned registrations
+  are reaped when their deadline elapses without busy-polling.
 
 ## Failure handling
 
