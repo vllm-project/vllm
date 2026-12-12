@@ -229,6 +229,8 @@ class KVChecksumScheduler:
         }
         self._sends: dict[str, _Pending] = {}
         self._recvs: dict[str, _Pending] = {}
+        # Finished loads held back until every worker's checksums arrive.
+        self._held: set[str] = set()
         # For the next step's output.
         self._reqs_to_recv: dict[str, KVChecksumBlocks] = {}
         self._to_send: dict[str, bytes] = {}
@@ -326,7 +328,11 @@ class KVChecksumScheduler:
 
     def update_from_output(self, kv_connector_output: "KVConnectorOutput") -> None:
         """Collect the workers' checksums and verify the finished loads, adding
-        those that fail to `kv_connector_output.failed_recving`."""
+        those that fail to `kv_connector_output.failed_recving`.
+
+        A load reported finished before every worker's checksums of it is held
+        back from `finished_recving` until they arrive, or until its request
+        finishes, and then verified."""
         for record in kv_connector_output.kv_checksums or ():
             worker = (record.pp_rank, record.tp_rank)
             for req_id, groups in record.checksums.items():
@@ -351,10 +357,24 @@ class KVChecksumScheduler:
                     for _, block_ids in pending.blocks.groups.values()
                 )
             }
-        for req_id in kv_connector_output.finished_recving or ():
-            pending = self._recvs.pop(req_id, None)
-            if pending is not None and not self._verify(req_id, pending):
-                failed_req_ids.add(req_id)
+        if not (self._held or kv_connector_output.finished_recving):
+            return
+        finished: set[str] = set()
+        held, self._held = self._held, set()
+        for req_id in held | (kv_connector_output.finished_recving or set()):
+            pending = self._recvs.get(req_id)
+            if pending is None:
+                # Not checksummed, known to have failed, or its request finished.
+                finished.add(req_id)
+            elif len(pending.reports) < self._num_workers:
+                # The workers' checksums follow their GPU work.
+                self._held.add(req_id)
+            else:
+                del self._recvs[req_id]
+                finished.add(req_id)
+                if not self._verify(req_id, pending):
+                    failed_req_ids.add(req_id)
+        kv_connector_output.finished_recving = finished or None
 
     def request_finished(
         self, request: "Request", kv_transfer_params: dict[str, Any] | None
@@ -364,7 +384,8 @@ class KVChecksumScheduler:
         (`SchedulerOutput.kv_checksums_to_send`).
 
         Called for every finished request, after the connector's
-        `request_finished`; drops the request's state.
+        `request_finished`; drops the request's state. A load of it held for
+        its checksums is reported unverified with the next output.
         """
         self._recvs.pop(request.request_id, None)
         pending = self._sends.pop(request.request_id, None)

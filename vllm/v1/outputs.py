@@ -268,6 +268,10 @@ class KVConnectorOutput:
     # It captures a static setup info and should almost always remain constant
     # for a given connector after discovery. Default value entails no change.
     expected_finished_count: int = 0
+    # Worker rank -> number of the last connector channel report the worker sent
+    # up to this step; every report up to it is processed with this output at
+    # the latest.
+    kv_report_fence: dict[int, int] | None = None
     # KV checksum records produced this step, concatenated across workers.
     kv_checksums: list[KVChecksumRecord] | None = None
 
@@ -281,8 +285,26 @@ class KVConnectorOutput:
             and not self.failed_recving
             and not self.kv_connector_worker_meta
             and not self.mrope_position_deltas
+            and not self.kv_report_fence
             and not self.kv_checksums
         )
+
+    def merge_transfer_results(self, other: "KVConnectorOutput") -> None:
+        """Add another output's transfer results, already counted across
+        workers, to this one."""
+        if other.finished_sending:
+            self.finished_sending = other.finished_sending | (
+                self.finished_sending or set()
+            )
+        if other.finished_recving:
+            self.finished_recving = other.finished_recving | (
+                self.finished_recving or set()
+            )
+        self.failed_recving |= other.failed_recving
+        self.invalid_block_ids |= other.invalid_block_ids
+        if (meta := other.kv_connector_worker_meta) is not None:
+            own = self.kv_connector_worker_meta
+            self.kv_connector_worker_meta = meta if own is None else own.aggregate(meta)
 
 
 @dataclass(slots=True)
@@ -365,12 +387,25 @@ class ModelRunnerOutput:
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,
     ) -> "ModelRunnerOutput":
-        """Return ModelRunnerOutput containing the provided KVConnectorOutput,
-        otherwise empty. Returns None if kv_connector_output is passed as None.
+        """Return an otherwise-empty output carrying `kv_connector_output`."""
+        return ModelRunnerOutput.with_kv_conn_output(
+            EMPTY_MODEL_RUNNER_OUTPUT, kv_connector_output
+        )
+
+    @staticmethod
+    def with_kv_conn_output(
+        output: "ModelRunnerOutput",
+        kv_connector_output: KVConnectorOutput | None,
+    ) -> "ModelRunnerOutput":
+        """Return `output` carrying `kv_connector_output`.
+
+        The shared empty output is copied rather than written to, so callers
+        must use the return value.
         """
         if kv_connector_output is None or kv_connector_output.is_empty():
-            return EMPTY_MODEL_RUNNER_OUTPUT
-        output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
+            return output
+        if output is EMPTY_MODEL_RUNNER_OUTPUT:
+            output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
         output.kv_connector_output = kv_connector_output
         return output
 

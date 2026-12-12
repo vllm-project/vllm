@@ -7,7 +7,6 @@ import time
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
-from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
@@ -177,10 +176,27 @@ class KVOutputAggregator:
     def aggregate(
         self, outputs: list[ModelRunnerOutput | None], output_rank: int = 0
     ) -> ModelRunnerOutput | None:
-        if not outputs[output_rank]:
+        output = outputs[output_rank]
+        if not output:
             return None
+        # Outputs salvaged from a failed step join this step's outputs, so that
+        # their transfer progress isn't lost.
+        kv_outputs: list[KVConnectorOutput | None] = [*self._salvaged_outputs]
+        self._salvaged_outputs = []
+        for o in outputs:
+            assert o is not None
+            kv_outputs.append(o.kv_connector_output)
+        output.kv_connector_output = self.combine(kv_outputs)
+        return output
 
-        # Aggregate kv_connector_output from all workers
+    def combine(
+        self, kv_outputs: Iterable[KVConnectorOutput | None]
+    ) -> KVConnectorOutput:
+        """Combine worker outputs, from one step or reported outside of steps.
+
+        A transfer finishes once the expected number of reports has arrived
+        over any number of calls.
+        """
 
         def update_finished_set(
             req_ids: set[str] | None,
@@ -204,17 +220,9 @@ class KVOutputAggregator:
         combined_kv_cache_events = None
         invalid_block_ids = set[int]()
         mrope_position_deltas: dict[str, int] = {}
+        kv_report_fence: dict[int, int] = {}
 
-        salvaged, self._salvaged_outputs = self._salvaged_outputs, []
-
-        kv_outputs: list[KVConnectorOutput | None] = []
-        for o in outputs:
-            assert o is not None
-            kv_outputs.append(o.kv_connector_output)
-
-        # Salvaged outputs from failed workers join this round so their
-        # transfer progress isn't lost.
-        for kv_output in chain(salvaged, kv_outputs):
+        for kv_output in kv_outputs:
             if not kv_output:
                 continue
             # Allow the worker to dynamically update the expected number of
@@ -281,15 +289,13 @@ class KVOutputAggregator:
             # Every rank computes the same deltas for the requests it adds.
             if kv_output.mrope_position_deltas:
                 mrope_position_deltas.update(kv_output.mrope_position_deltas)
+            if kv_output.kv_report_fence:
+                kv_report_fence.update(kv_output.kv_report_fence)
 
         failed_recving = self._failed_recving_pending & finished_recving
         self._failed_recving_pending -= failed_recving
 
-        # select output of the worker specified by output_rank
-        output = outputs[output_rank]
-
-        assert output is not None
-        output.kv_connector_output = KVConnectorOutput(
+        return KVConnectorOutput(
             finished_sending=finished_sending or None,
             finished_recving=finished_recving or None,
             kv_connector_stats=aggregated_kv_connector_stats or None,
@@ -299,10 +305,9 @@ class KVOutputAggregator:
             failed_recving=failed_recving,
             mrope_position_deltas=mrope_position_deltas or None,
             expected_finished_count=self._expected_finished_count,
+            kv_report_fence=kv_report_fence or None,
             kv_checksums=aggregated_kv_checksums or None,
         )
-
-        return output
 
     def ft_defer_kv_connector_outputs(
         self, kv_connector_outputs: list[KVConnectorOutput | None]

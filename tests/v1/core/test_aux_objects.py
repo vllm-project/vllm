@@ -130,7 +130,6 @@ def _async_output(
 ) -> ModelRunnerOutput:
     out = object.__new__(AsyncOutput)
     out.copy_event = Mock()
-    out.take_kv_transfer_results = None
     rows = model_runner_output.sampled_token_ids
     width = max((len(r) for r in rows), default=0)
     out.sampled_token_ids = np.array(

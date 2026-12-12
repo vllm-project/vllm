@@ -8,6 +8,10 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
     KVConnectorKVEvents,
 )
+from vllm.distributed.kv_transfer.kv_connector.channel import (
+    KVReport,
+    KVReportStreams,
+)
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorWorkerMetadata,
@@ -365,3 +369,115 @@ def test_salvaged_event_votes_are_one_shot():
     events = aggregated.kv_connector_output.kv_cache_events
     assert events is not None
     assert [e.token_ids for e in lmcache_published(events)] == [[5, 6, 7, 8]]
+
+
+def test_channel_reports_and_step_outputs_count_together():
+    """A transfer finishes once every worker has reported it, whether a worker
+    reported it in a step output or through the connector channel; a failure
+    reported on either path comes with the finish. The step output carries
+    every worker's fence."""
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    output0 = DummyModelRunnerOutput(finished_recving={"req"}, failed_recving={"req"})
+    output1 = DummyModelRunnerOutput()
+    output0.kv_connector_output.kv_report_fence = {0: 3}
+    output1.kv_connector_output.kv_report_fence = {1: 5}
+
+    step = aggregator.aggregate([output0, output1])
+    assert step is not None and step.kv_connector_output.finished_recving is None
+    assert step.kv_connector_output.kv_report_fence == {0: 3, 1: 5}
+
+    reported = aggregator.combine([KVConnectorOutput(finished_recving={"req"})])
+    assert reported.finished_recving == {"req"}
+    assert reported.failed_recving == {"req"}
+    assert aggregator.combine([KVConnectorOutput()]).finished_recving is None
+
+
+def test_salvaged_outputs_join_the_next_step_output():
+    """Outputs salvaged from a failed step carry per-step fields and the fence
+    of their step, which only a step output carries on; reports from the
+    connector channel leave them to the next step output."""
+    aggregator = KVOutputAggregator(expected_finished_count=1)
+    aggregator.ft_defer_kv_connector_outputs(
+        [KVConnectorOutput(mrope_position_deltas={"req": 2}, kv_report_fence={0: 3})]
+    )
+    aggregator.combine([KVConnectorOutput(finished_recving={"other"})])
+
+    step = aggregator.aggregate([DummyModelRunnerOutput()])
+    assert step is not None
+    assert step.kv_connector_output.mrope_position_deltas == {"req": 2}
+    assert step.kv_connector_output.kv_report_fence == {0: 3}
+
+
+def test_merge_transfer_results_keeps_step_fields():
+    """Reports applied with a step output join its transfer results and leave
+    its per-step fields alone."""
+    step = KVConnectorOutput(
+        finished_recving={"a"},
+        invalid_block_ids={1},
+        kv_connector_worker_meta=DummyWorkerMeta({"step"}),
+        mrope_position_deltas={"a": 2},
+        kv_report_fence={0: 1},
+    )
+    step.merge_transfer_results(
+        KVConnectorOutput(
+            finished_recving={"b"},
+            finished_sending={"c"},
+            failed_recving={"b"},
+            invalid_block_ids={2},
+            kv_connector_worker_meta=DummyWorkerMeta({"report"}),
+        )
+    )
+    assert step.finished_recving == {"a", "b"}
+    assert step.finished_sending == {"c"}
+    assert step.failed_recving == {"b"}
+    assert step.invalid_block_ids == {1, 2}
+    assert isinstance(step.kv_connector_worker_meta, DummyWorkerMeta)
+    assert step.kv_connector_worker_meta.tags == {"step", "report"}
+    assert step.mrope_position_deltas == {"a": 2}
+    assert step.kv_report_fence == {0: 1}
+
+
+def _report(seq: int, recv: str, step_bound: bool = False, rank: int = 0) -> KVReport:
+    return KVReport(rank, seq, step_bound, KVConnectorOutput(finished_recving={recv}))
+
+
+def _recv(reports: list[KVConnectorOutput]) -> list[str]:
+    return [next(iter(r.finished_recving or ())) for r in reports]
+
+
+def test_reports_wait_behind_a_step_bound_report():
+    """A step's output takes its step-bound report and everything sent before
+    it; the worker's later reports wait until then. With async scheduling the
+    next step reports first, and its step-bound report waits for its own
+    output."""
+    streams = KVReportStreams()
+    for report in (
+        _report(1, "a"),
+        _report(2, "b", True),
+        _report(3, "c"),
+        _report(4, "d", True),
+    ):
+        streams.add(report)
+    assert _recv(streams.take()) == ["a"]
+    assert streams.take() == []
+    assert _recv(streams.take({0: 2})) == ["b", "c"]
+    assert _recv(streams.take({0: 4})) == ["d"]
+
+
+def test_fence_waits_for_every_worker_it_names():
+    streams = KVReportStreams()
+    streams.add(_report(1, "rank 0", True, rank=0))
+    fence = {0: 1, 1: 1}
+    assert streams.missing(fence)
+    streams.add(_report(1, "rank 1", True, rank=1))
+    assert not streams.missing(fence)
+    assert sorted(_recv(streams.take(fence))) == ["rank 0", "rank 1"]
+
+
+def test_fence_on_a_report_already_taken():
+    """An output may name a free report that an earlier output already took."""
+    streams = KVReportStreams()
+    streams.add(_report(1, "a"))
+    assert _recv(streams.take()) == ["a"]
+    assert not streams.missing({0: 1})
+    assert streams.take({0: 1}) == []

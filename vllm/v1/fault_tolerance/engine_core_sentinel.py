@@ -214,7 +214,6 @@ class EngineCoreSentinel:
         engine = self.engine
         if engine.batch_queue is None:
             return
-        scheduler = cast(Scheduler, engine.scheduler)
 
         while engine.batch_queue:
             future, _, _ = engine.batch_queue.pop()
@@ -234,7 +233,7 @@ class EngineCoreSentinel:
             )
             if kv_connector_output is None or kv_connector_output.is_empty():
                 continue
-            scheduler.update_from_output(
+            engine.update_from_output(
                 SchedulerOutput.make_empty(),
                 ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output),
             )

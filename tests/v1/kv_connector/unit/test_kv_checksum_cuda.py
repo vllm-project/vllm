@@ -17,11 +17,8 @@ from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     KVChecksumScheduled,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
-from vllm.v1.worker.gpu.async_utils import (
-    AsyncKVChecksumOutput,
-    AsyncOutput,
-    KVChecksumCopy,
-)
+from vllm.v1.worker.gpu.async_utils import AsyncOutput, KVChecksumCopy
+from vllm.v1.worker.gpu.kv_connector import AsyncKVConnectorOutput
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from .test_kv_checksum import (
@@ -130,7 +127,7 @@ def test_copy_is_ordered_after_checksums_for_any_reader():
         pending = worker.post_forward(_results(), set())
         assert pending is not None
         kv_copy = KVChecksumCopy(pending, main_stream, copy_stream)
-        async_output = AsyncKVChecksumOutput(
+        async_output = AsyncKVConnectorOutput(
             ModelRunnerOutput.with_kv_conn_output_only(
                 KVConnectorOutput(kv_checksums=[kv_copy.record])
             ),
@@ -219,7 +216,7 @@ def test_sampled_output_carries_kv_checksums():
         sampled_output.model_runner_output.kv_connector_output = KVConnectorOutput(
             kv_checksums=[kv_copy.record]
         )
-        async_output = AsyncKVChecksumOutput(sampled_output, kv_copy)
+        async_output = AsyncKVConnectorOutput(sampled_output, kv_copy)
     finally:
         torch.cuda.set_stream(torch.cuda.default_stream())
 

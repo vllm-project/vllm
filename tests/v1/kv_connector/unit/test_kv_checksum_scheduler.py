@@ -167,6 +167,7 @@ class _Engine:
         self.mamba_group = len(scheduler_config.kv_cache_groups) - 1 if mamba else None
         self.scheduler = create_scheduler(vllm_config, kv_cache_config=scheduler_config)
         self.block_size = block_size
+        self.deferred_checksums: list[KVChecksumRecord] = []
         # Per layer, [blocks, heads, tokens, cell] bytes; ranks view their heads.
         self.kv = {
             layer: torch.zeros(
@@ -237,12 +238,15 @@ class _Engine:
         output: SchedulerOutput,
         finished_recving: set[str] | None = None,
         received: dict[str, bytes] | None = None,
+        defer_checksums: bool = False,
     ):
         """Run the workers' post_forward and the scheduler's update.
 
         `received`: checksums the connector received with the loads.
+        `defer_checksums`: leave the workers' checksums to the next step's
+        output, as when the connector channel reports the loads first.
         """
-        checksums = []
+        checksums, self.deferred_checksums = self.deferred_checksums, []
         for worker in self.workers:
             pending = worker.post_forward(
                 KVConnectorTransferResults(
@@ -257,6 +261,8 @@ class _Engine:
             # The copies are asynchronous; the model runner also waits for them
             # before the scheduler reads the values.
             torch.accelerator.synchronize()
+        if defer_checksums:
+            self.deferred_checksums, checksums = checksums, []
         requests = [self.scheduler.requests[i] for i in output.num_scheduled_tokens]
         model_runner_output = create_model_runner_output(requests)
         # Like the model runner, sample nothing for a prefill not yet done.
@@ -396,11 +402,13 @@ def _load(
     transfer: _Transfer,
     corrupt: str | None = None,
     early: bool = False,
+    defer_checksums: bool = False,
 ):
     """Start the load of `request` on the consumer, copy the producer's
     blocks into the consumer's, and report the load finished with the
     checksums the producer's connector sent, if any, or a step before it
-    finishes if `early`."""
+    finishes if `early`; the consumer's checksums follow with the next step's
+    output if `defer_checksums`."""
     request.kv_transfer_params = {**transfer.params, "do_remote_prefill": True}
     consumer.scheduler.add_request(request)
     output = consumer.schedule()
@@ -439,7 +447,7 @@ def _load(
     if early:
         consumer.finish_step(output, received=received)
         output, received = consumer.schedule(), None
-    return consumer.finish_step(output, {request.request_id}, received)
+    return consumer.finish_step(output, {request.request_id}, received, defer_checksums)
 
 
 CONNECTORS = pytest.mark.parametrize(
@@ -793,6 +801,53 @@ def test_checksums_received_before_the_load_finishes(connector, corrupt):
 
 
 @_NEEDS_TRITON
+@pytest.mark.parametrize("corrupt", [False, True])
+@CONNECTORS
+def test_load_reported_before_its_checksums_waits_for_them(connector, corrupt):
+    """Through the connector channel a load can reach the scheduler before the
+    workers' checksums of it, which follow their GPU work in a later step's
+    output: the load waits for them and is verified then."""
+    producer = _Engine("kv_producer", connector)
+    consumer = _Engine("kv_consumer", connector)
+    transfer = _prefill(producer, create_request(1, NUM_TOKENS, do_remote_decode=True))
+
+    request = create_request(1, NUM_TOKENS, do_remote_prefill=True)
+    engine_outputs = _load(
+        producer,
+        consumer,
+        request,
+        transfer,
+        corrupt="kv" if corrupt else None,
+        defer_checksums=True,
+    )
+    assert not _error_ids(engine_outputs)
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    engine_outputs = consumer.finish_step(consumer.schedule())
+    assert _error_ids(engine_outputs) == ({request.request_id} if corrupt else set())
+    if not corrupt:
+        consumer.schedule()
+        assert request.status == RequestStatus.RUNNING
+
+
+@_NEEDS_TRITON
+def test_load_waiting_for_its_checksums_is_freed_when_aborted():
+    """A load waiting for its checksums whose request is aborted is reported
+    with the next output, so its blocks are freed."""
+    producer = _Engine("kv_producer", "NixlConnector")
+    consumer = _Engine("kv_consumer", "NixlConnector")
+    transfer = _prefill(producer, create_request(1, NUM_TOKENS, do_remote_decode=True))
+    request = create_request(1, NUM_TOKENS, do_remote_prefill=True)
+    _load(producer, consumer, request, transfer, defer_checksums=True)
+
+    consumer.scheduler.finish_requests(
+        request.request_id, RequestStatus.FINISHED_ABORTED
+    )
+    assert request.request_id in consumer.scheduler.requests
+    consumer.finish_step(consumer.schedule())
+    assert request.request_id not in consumer.scheduler.requests
+
+
+@_NEEDS_TRITON
 @pytest.mark.parametrize("producer_group", ["skipped", "covered"])
 def test_groups_skipped_on_both_sides_are_ignored(producer_group):
     """A group neither side can checksum (e.g. SSM state) is left out of the
@@ -839,19 +894,25 @@ def test_loads_reported_failed_are_not_verified():
     """A load the connector reports failed, by request or by its blocks, is
     left to the scheduler's own handling, even if it finishes in a later step."""
     sched = _cpu_scheduler(_kv_cache_config(HEADS, LAYERS))
+    record = KVChecksumRecord(
+        tp_rank=0, pp_rank=0, fingerprints={}, skipped_groups=frozenset(), checksums={}
+    )
     for req_id, block_ids in (
         ("invalid", [1, 2]),
         ("unverified", [3, 4]),
         ("failed", [5, 6]),
     ):
         sched._recvs[req_id] = _Pending(
-            KVChecksumBlocks(num_tokens=2 * BLOCK_SIZE, groups={0: (0, block_ids)})
+            KVChecksumBlocks(num_tokens=2 * BLOCK_SIZE, groups={0: (0, block_ids)}),
+            reports={(0, 0): ({}, record)},
         )
     output = KVConnectorOutput(invalid_block_ids={2}, failed_recving={"failed"})
     sched.update_from_output(output)
     assert output.failed_recving == {"failed"}
-    output = KVConnectorOutput(finished_recving={"invalid", "unverified", "failed"})
+    finished = {"invalid", "unverified", "failed"}
+    output = KVConnectorOutput(finished_recving=set(finished))
     sched.update_from_output(output)
+    assert output.finished_recving == finished
     assert output.failed_recving == {"unverified"}
 
 

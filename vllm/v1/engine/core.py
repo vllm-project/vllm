@@ -36,6 +36,9 @@ from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
+from vllm.distributed.kv_transfer.kv_connector.channel import (
+    KVConnectorChannelReceiver,
+)
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -217,8 +220,10 @@ class EngineCore:
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion
         )
+        self.kv_channel: KVConnectorChannelReceiver | None = None
         if self.scheduler.connector is not None:
             self.model_executor.init_kv_output_aggregator(self.scheduler.connector)
+            self.kv_channel = KVConnectorChannelReceiver.connect(self.model_executor)
         if self.scheduler.ec_connector is not None:
             self.model_executor.init_ec_output_aggregator()
 
@@ -734,13 +739,20 @@ class EngineCore:
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
+        engine_core_outputs = self.update_from_output(scheduler_output, model_output)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
+
+    def update_from_output(
+        self, scheduler_output: SchedulerOutput, model_output: ModelRunnerOutput
+    ) -> dict[int, EngineCoreOutputs]:
+        """Pass a step's output to the scheduler. Every step output goes through
+        here, so that KV transfer reports are processed with it."""
+        if self.kv_channel is not None:
+            model_output = self.kv_channel.add_reports(model_output)
+        return self.scheduler.update_from_output(scheduler_output, model_output)
 
     def _wait_for_new_request(self, batch_queue: deque) -> bool:
         """PP, with a free batch slot: wait on the oldest batch, but return True
@@ -867,9 +879,7 @@ class EngineCore:
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
+        engine_core_outputs = self.update_from_output(scheduler_output, model_output)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
@@ -918,6 +928,9 @@ class EngineCore:
         self.structured_output_manager.clear_backend()
         if self.model_executor:
             self.model_executor.shutdown()
+        # After the workers, which may still send reports while shutting down.
+        if self.kv_channel is not None:
+            self.kv_channel.close()
         if self.scheduler:
             self.scheduler.shutdown()
 
