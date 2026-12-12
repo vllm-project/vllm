@@ -269,6 +269,15 @@ def _is_non_tekken_mistral(tokenizer: TokenizerLike) -> bool:
     return is_mistral_tokenizer(tokenizer) and not tokenizer.is_tekken
 
 
+def _is_legacy_structural_tag(structural_tag: str) -> bool:
+    """Whether the tag uses the deprecated `structures`/`triggers` format."""
+    try:
+        s_tag = json_mod.loads(structural_tag)
+    except json_mod.JSONDecodeError:
+        return False
+    return isinstance(s_tag, dict) and "structures" in s_tag
+
+
 def _get_llg_tokenizer(tokenizer: TokenizerLike) -> Any:
     return tokenizer.llg_tokenizer if is_mistral_tokenizer(tokenizer) else None
 
@@ -1409,10 +1418,17 @@ class SamplingParams(
                 # or includes some jsonschema feature(s) that
                 # are not supported in xgrammar.
 
+                so_params = self.structured_outputs
+                if so_params.structural_tag and not _is_legacy_structural_tag(
+                    so_params.structural_tag
+                ):
+                    # Only xgrammar reads the new structural tag format, so
+                    # falling back would replace its error with an unrelated one.
+                    raise
+
                 skip_guidance = _is_non_tekken_mistral(tokenizer)
 
                 # Check if schema has features unsupported by guidance
-                so_params = self.structured_outputs
                 if not skip_guidance and so_params.json:
                     if isinstance(so_params.json, str):
                         try:
