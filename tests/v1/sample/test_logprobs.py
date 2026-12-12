@@ -1742,3 +1742,33 @@ def test_trace_replay_with_spec_decode():
                 rel_tol=5e-2,
                 abs_tol=2.5e-1,
             )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("logits_mode", [False, True])
+@pytest.mark.parametrize("num_logprobs", [0, 5])
+def test_compute_topk_scores_ranks(dtype, logits_mode, num_logprobs):
+    """Ranks count vocabulary entries, including ties and masked trace tokens."""
+    from vllm.v1.worker.gpu.sample.logprob import (
+        compute_token_logprobs,
+        compute_topk_scores,
+    )
+
+    device = torch.device(current_platform.device_type)
+    torch.manual_seed(103)
+    logits = torch.randn(6, 1051, device=device, dtype=dtype)[::2]
+    logits[1].fill_(1)
+    logits[2, ::2] = -float("inf")
+    sampled = torch.tensor([4, 6, 0], device=device)
+
+    result = compute_topk_scores(logits, num_logprobs, sampled, logits_mode=logits_mode)
+    expected_ranks = (logits >= logits.gather(1, sampled[:, None])).sum(-1)
+    torch.testing.assert_close(
+        result.selected_token_ranks, expected_ranks, rtol=0, atol=0
+    )
+    expected_scores = (
+        logits.gather(1, result.logprob_token_ids).float()
+        if logits_mode
+        else compute_token_logprobs(logits, result.logprob_token_ids)
+    )
+    torch.testing.assert_close(result.logprobs, expected_scores, rtol=0, atol=0)
