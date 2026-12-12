@@ -11,6 +11,7 @@ from compressed_tensors.quantization import (
     QuantizationType,
 )
 
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     UnquantizedFusedMoEMethod,
@@ -34,6 +35,10 @@ from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
 from vllm.model_executor.layers.quantization.moe_wna16 import (
     MoeWNA16Config,
     MoeWNA16Method,
+)
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+    VocabParallelEmbedding,
 )
 from vllm.platforms import current_platform
 
@@ -725,3 +730,28 @@ def test_moe_wna16_experts_follow_the_checkpoint_exclusions(
     method = config.get_quant_method(_routed_experts_layer(), prefix)
 
     assert isinstance(method, UnquantizedFusedMoEMethod) is unquantized
+
+
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_moe_wna16_skipped_embedding_builds_unquantized(default_vllm_config):
+    """An embedding matched by `modules_to_not_convert` must still build.
+
+    Qwen3.5 AWQ checkpoints list "mtp" there, which matches the MTP drafter's
+    `mtp.embed_tokens`; an `UnquantizedLinearMethod` cannot do lookups.
+    """
+    config = MoeWNA16Config(
+        linear_quant_method="awq",
+        weight_bits=4,
+        group_size=128,
+        has_zp=True,
+        lm_head_quantized=False,
+        modules_to_not_convert=["mtp"],
+        full_config={},
+    )
+
+    layer = VocabParallelEmbedding(
+        64, 64, quant_config=config, prefix="mtp.embed_tokens"
+    )
+
+    assert isinstance(layer.quant_method, UnquantizedEmbeddingMethod)
