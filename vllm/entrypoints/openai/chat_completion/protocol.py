@@ -7,6 +7,7 @@ import time
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
+import msgspec
 from openai.types.chat.chat_completion_audio import (
     ChatCompletionAudio as OpenAIChatCompletionAudio,
 )
@@ -68,6 +69,7 @@ from vllm.sampling_params import (
     ThinkingTokenBudget,
 )
 from vllm.utils import random_uuid
+from vllm.v1.kv_hints import KvHintsEnvelope
 
 if TYPE_CHECKING:
     from vllm.parser.abstract_parser import Parser
@@ -571,6 +573,21 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    kv_hints: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Orchestrator KV hints envelope: {protocol_version, message_id, "
+            "actions: [{action_id, action_type, action_version, payload}]}. "
+            "`vllm.set_priority` keeps the request's cached KV blocks (a "
+            "token range or the generated tokens) at priority 1-100 for a TTL, "
+            "and `vllm.clear_priority` drops that hold; the owner is the "
+            "request's session ID, which is not authenticated, so "
+            "deploy behind a trusted gateway if clients are untrusted. "
+            "Only the envelope shape is checked here: an invalid action is "
+            "reported inside the engine, not with a 400."
+        ),
+    )
+
     repetition_detection: RepetitionDetectionParams | None = Field(
         default=None,
         description="Parameters for detecting repetitive N-gram patterns "
@@ -653,6 +670,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
     _grammar_from_parser: bool = PrivateAttr(default=False)
     """CAUTION: Should only be set by the parser-engine adapter's adjust_request."""
+
+    _kv_hints_envelope: KvHintsEnvelope | None = PrivateAttr(default=None)
 
     def resolve_reasoning_ended(
         self, parser: "Parser | None", prompt_token_ids: list[int]
@@ -1135,6 +1154,23 @@ class ChatCompletionRequest(OpenAIBaseModel):
                                 )
 
         return data
+
+    @model_validator(mode="after")
+    def validate_kv_hints(self):
+        if self.kv_hints is None:
+            return self
+        try:
+            envelope = msgspec.convert(self.kv_hints, KvHintsEnvelope)
+        except (msgspec.ValidationError, ValueError) as exc:
+            raise VLLMValidationError(
+                f"Invalid `kv_hints`: {exc}", parameter="kv_hints"
+            ) from exc
+        self._kv_hints_envelope = envelope
+        return self
+
+    @property
+    def kv_hints_envelope(self) -> KvHintsEnvelope | None:
+        return self._kv_hints_envelope
 
 
 class BatchChatCompletionRequest(OpenAIBaseModel):

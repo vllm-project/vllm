@@ -15,6 +15,7 @@ from vllm.v1.core.kv_cache_coordinator import (
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
+from vllm.v1.core.priority_eviction_queue import RetainDirective
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
@@ -24,6 +25,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheSpecKind,
     get_reusable_prefix_length,
 )
 from vllm.v1.metrics.stats import PrefixCacheStats
@@ -223,6 +225,12 @@ class KVCacheManager:
                 getattr(group.manager_config.params, "sliding_window", None),
             )
             for group in kv_cache_config.kv_cache_groups
+        )
+        self.block_pool.chain_group_ids = frozenset(
+            group_id
+            for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+            if get_kv_cache_kind(group.manager_config, group.distinct_specs)
+            in (KVCacheSpecKind.FULL_ATTENTION, KVCacheSpecKind.MLA_ATTENTION)
         )
 
         # Pre-constructed KVCacheBlocks with no blocks, callers should use this
@@ -706,6 +714,18 @@ class KVCacheManager:
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
         return self.create_kv_cache_blocks(new_blocks)
+
+    def apply_priority_directives(
+        self,
+        request: Request,
+        directives: Sequence[RetainDirective],
+        scope: str | None,
+    ) -> None:
+        """Apply retention directives to the request's cached full blocks
+        (adopted prefix-cache hits included), as `scope`'s holds."""
+        self.coordinator.apply_priority_directives(
+            request.request_id, directives, scope
+        )
 
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.

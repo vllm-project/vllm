@@ -11,15 +11,18 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     partial_hash_hits_enabled,
 )
+from vllm.v1.core.priority_eviction_queue import RetainDirective
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
     create_single_type_manager,
+    get_kv_cache_kind,
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheSpecKind,
     get_reusable_prefix_length,
     prefix_lookup_groups,
 )
@@ -332,6 +335,33 @@ class KVCacheCoordinator(ABC):
     def get_num_cacheable_tokens(self, num_computed_tokens: int) -> int:
         """Return the prefix eligible for hashing."""
         return num_computed_tokens
+
+    def apply_priority_directives(
+        self,
+        request_id: str,
+        directives: Sequence[RetainDirective],
+        scope: str | None,
+    ) -> None:
+        """Apply retention directives to the request's cached full blocks.
+
+        Only full-attention groups take part: their lookups walk the hash
+        chain from the first block, so a token range maps to whole blocks.
+        Sparse and partial checkpoints are not supported.
+        """
+        for group, manager in zip(
+            self.kv_cache_config.kv_cache_groups, self.single_type_managers
+        ):
+            if not manager.enable_caching or get_kv_cache_kind(
+                group.manager_config, group.distinct_specs
+            ) not in (KVCacheSpecKind.FULL_ATTENTION, KVCacheSpecKind.MLA_ATTENTION):
+                continue
+            num_cached_blocks = manager.num_cached_block.get(request_id, 0)
+            if not num_cached_blocks:
+                continue
+            blocks = manager.req_to_blocks.get(request_id, [])[:num_cached_blocks]
+            manager.block_pool.apply_priority_directives(
+                blocks, directives, scope, manager.block_size
+            )
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         """Cache the blocks for the request.

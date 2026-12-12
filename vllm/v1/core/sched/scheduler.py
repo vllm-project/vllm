@@ -47,6 +47,10 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.kv_priority_executor import (
+    G1ClearPriorityExecutor,
+    G1PriorityExecutor,
+)
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -76,6 +80,12 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
+)
+from vllm.v1.kv_hints.actions import ClearPriority, SetPriority
+from vllm.v1.kv_hints.dispatch import (
+    KvHintDispatcher,
+    KvHintExecutor,
+    UnsupportedExecutor,
 )
 from vllm.v1.metrics.iteration_workload import (
     QueuedWorkloadTally,
@@ -414,6 +424,26 @@ class Scheduler(SchedulerInterface):
             for manager in self.kv_cache_manager.coordinator.single_type_managers
             if not isinstance(manager, MambaManager)
         )
+        self.kv_hint_dispatcher = KvHintDispatcher()
+        # The G1 executors hold the request's cached GPU blocks for its
+        # session; without prefix caching there is nothing to hold.
+        set_executor: KvHintExecutor[SetPriority]
+        clear_executor: KvHintExecutor[ClearPriority]
+        if self.cache_config.enable_prefix_caching:
+            set_executor = G1PriorityExecutor(self.kv_cache_manager)
+            clear_executor = G1ClearPriorityExecutor(self.kv_cache_manager)
+        else:
+            set_executor = clear_executor = UnsupportedExecutor(
+                frozenset({"GPU"}), reason="prefix caching is disabled"
+            )
+        self.kv_hint_dispatcher.register(
+            "vllm.set_priority", "1.0", SetPriority, set_executor
+        )
+        self.kv_hint_dispatcher.register(
+            "vllm.clear_priority", "1.0", ClearPriority, clear_executor
+        )
+        # TODO: Let KV connectors offer executors for vllm.* actions (for
+        # example Mooncake Store or CPU offload) and register them here.
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
@@ -3415,6 +3445,10 @@ class Scheduler(SchedulerInterface):
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
+            if request.kv_hints is not None:
+                # Runs only vllm.* actions and leaves the envelope unchanged.
+                # Backend actions (kv.*, cpu.*) reach their tiers via the connector.
+                self.kv_hint_dispatcher.dispatch(request)
             if request.resumable:
                 request.streaming_queue = deque()
             if self.connector is not None:
@@ -3533,6 +3567,12 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
+
+        self.kv_hint_dispatcher.finish(
+            request,
+            successful=request.status
+            in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED),
+        )
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
