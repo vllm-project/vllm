@@ -12,6 +12,8 @@ from tests.parser.engine.replay_harness import (
     collect_output,
     replay_streaming,
 )
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.exceptions import RetryableRequestError
 from vllm.parser.deepseek_v41 import deepseek_v41_config
 from vllm.parser.parser_manager import ParserManager
 
@@ -298,3 +300,244 @@ def test_long_string_argument_streams_before_close():
     ]
     assert len(arg_chunks) > len(body) // 64
     assert json.loads("".join(arg_chunks)) == {"text": body}
+
+
+def _dsml_atom_tokenizer(segments: list[tuple[str, bool]]):
+    """Build a MockTokenizer where segments with genuine=True emit the dedicated
+    ``｜DSML｜`` token ID (56), while genuine=False splits it into character
+    tokens (plain-text BPE prose)."""
+    vocab = {
+        "<think>": 50,
+        "</think>": 51,
+        "<｜User｜>": 54,
+        "<｜Assistant｜>": 55,
+        "｜DSML｜": 56,
+    }
+    tokens: list[tuple[int, str]] = []
+    next_id = 100
+    for text, genuine in segments:
+        i = 0
+        while i < len(text):
+            if text.startswith("<think>", i):
+                tokens.append((50, "<think>"))
+                i += len("<think>")
+            elif text.startswith("</think>", i):
+                tokens.append((51, "</think>"))
+                i += len("</think>")
+            elif genuine and text.startswith("｜DSML｜", i):
+                tokens.append((56, "｜DSML｜"))
+                i += len("｜DSML｜")
+            else:
+                tokens.append((next_id, text[i]))
+                next_id += 1
+                i += 1
+    full_text = "".join(t for t, _ in segments)
+    tokenizer = MockTokenizer(vocab, tokens)
+    # Match DeepSeek-V4.1's real tokenizer where ``｜DSML｜`` (128825) is an
+    # added token with ``special=False`` so it is not in ``all_special_tokens``.
+    tokenizer._all_special_tokens = [k for k in vocab if k != "｜DSML｜"]
+    return tokenizer, tokens, full_text
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 10000])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "</think>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        (
+            '</think><｜DSML｜ parameter name="timeout_ms" string="false">'
+            "5000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        ),
+        (
+            '</think><｜DSML｜ parameter name="content" string="true">abc'
+            "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"
+            '<｜DSML｜ invoke name="get_weather">\n'
+            '<｜DSML｜ parameter name="city" string="true">Hangzhou'
+            "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        ),
+        (
+            '</think><｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n'
+            '<｜DSML｜ parameter name="city" string="true">Hangzhou'
+            "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"
+            '<｜DSML｜ parameter name="content" string="true">orphan2'
+            "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        ),
+    ],
+)
+def test_orphan_genuine_dsml_raises_retryable_error(chunk_size, raw):
+    """Genuine DSML-token orphan closers and headless parameters must raise
+    RetryableRequestError instead of leaking raw markup with finish_reason=stop."""
+    tokenizer, tokens, text = _dsml_atom_tokenizer([(raw, True)])
+    parser = parser_for(tokenizer, {"thinking": True})
+    with pytest.raises(RetryableRequestError) as stream_exc:
+        collect_output(
+            replay_streaming(
+                parser,
+                tokens,
+                chunk_size=chunk_size,
+                finished_on_last=True,
+                tools=DUMMY_TOOLS,
+                prompt_token_ids=[50],
+            )
+        )
+    assert stream_exc.value.status_code == 503
+
+    parser_full = parser_for(tokenizer, {"thinking": True})
+    parser_full.set_prompt_token_ids([50])
+    with pytest.raises(RetryableRequestError) as full_exc:
+        parser_full.parse(
+            text,
+            _test_request(tools=DUMMY_TOOLS),
+            enable_auto_tools=True,
+            model_output_token_ids=[tid for tid, _ in tokens],
+        )
+    assert full_exc.value.status_code == 503
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 10000])
+def test_plain_text_dsml_prose_is_preserved_even_before_genuine_call(chunk_size):
+    """Plain-text BPE mentions of DSML closing tags must stay content verbatim
+    without false-positive RetryableRequestError, even when followed by a real
+    DSML-token tool call later in the same response."""
+    prose = "Example closer: </｜DSML｜ invoke>\n</｜DSML｜ calls>\n"
+    tokenizer, tokens, text = _dsml_atom_tokenizer(
+        [("Plan.</think>", True), (prose, False), (CALLS, True)]
+    )
+    parser = parser_for(tokenizer, {"thinking": True})
+    out = collect_output(
+        replay_streaming(
+            parser,
+            tokens,
+            chunk_size=chunk_size,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+            prompt_token_ids=[50],
+        )
+    )
+    assert out.reasoning == "Plan."
+    assert out.content.strip() == prose.strip()
+    assert [c["name"] for c in out.tool_calls] == ["get_weather", "add"]
+
+    parser_full = parser_for(tokenizer, {"thinking": True})
+    parser_full.set_prompt_token_ids([50])
+    reasoning, content, calls = parser_full.parse(
+        text,
+        _test_request(tools=DUMMY_TOOLS),
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+    assert reasoning == "Plan."
+    assert (content or "").strip() == prose.strip()
+    assert [c.name for c in calls or []] == ["get_weather", "add"]
+
+
+def test_orphan_dsml_ignored_when_tools_disabled():
+    """tool_choice='none' and tool-less requests must never raise on orphan DSML."""
+    raw = "</think>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+    tokenizer, tokens, text = _dsml_atom_tokenizer([(raw, True)])
+    output_ids = [tid for tid, _ in tokens]
+
+    req_none = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=DUMMY_TOOLS,
+        tool_choice="none",
+    )
+    p_none = parser_for(tokenizer, {"thinking": True})
+    p_none.set_prompt_token_ids([50])
+    _, content_none, calls_none = p_none.parse(
+        text, req_none, enable_auto_tools=True, model_output_token_ids=output_ids
+    )
+    assert "</｜DSML｜ invoke>" in (content_none or "")
+    assert not calls_none
+
+    req_no_tools = _test_request(tools=None)
+    p_no_tools = parser_for(tokenizer, {"thinking": True})
+    p_no_tools.set_prompt_token_ids([50])
+    _, content_no_tools, calls_no_tools = p_no_tools.parse(
+        text, req_no_tools, enable_auto_tools=True, model_output_token_ids=output_ids
+    )
+    assert "</｜DSML｜ invoke>" in (content_no_tools or "")
+    assert not calls_no_tools
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 10000])
+@pytest.mark.parametrize(
+    ("opener", "closer"),
+    [
+        ("<｜DSML｜ tool_calls>", "</｜DSML｜ tool_calls>"),
+        ("<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"),
+        ("<｜DSML｜ tool_call>", "</｜DSML｜ tool_call>"),
+        ("<｜DSML｜tool_call>", "</｜DSML｜tool_call>"),
+    ],
+)
+def test_drifted_wrapper_variants_parse_without_leaking_closers(
+    chunk_size, opener, closer
+):
+    raw = (
+        f"Plan.</think>Checking.{opener}\n"
+        '<｜DSML｜ invoke name="get_weather">\n'
+        '<｜DSML｜ parameter name="city" string="true">Hangzhou</｜DSML｜ parameter>\n'
+        f"</｜DSML｜ invoke>\n{closer}"
+    )
+    tokenizer, tokens, text = _dsml_atom_tokenizer([(raw, True)])
+    out = collect_output(
+        replay_streaming(
+            parser_for(tokenizer, {"thinking": True}),
+            tokens,
+            chunk_size=chunk_size,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+            prompt_token_ids=[50],
+        )
+    )
+    assert out.reasoning == "Plan."
+    assert out.content.strip() == "Checking."
+    assert [c["name"] for c in out.tool_calls] == ["get_weather"]
+
+    p_full = parser_for(tokenizer, {"thinking": True})
+    p_full.set_prompt_token_ids([50])
+    reasoning, content, calls = p_full.parse(
+        text,
+        _test_request(tools=DUMMY_TOOLS),
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+    assert reasoning == "Plan."
+    assert (content or "").strip() == "Checking."
+    assert [c.name for c in calls or []] == ["get_weather"]
+
+
+def test_stray_closers_absorbed_in_reasoning_and_after_valid_call():
+    # Stray genuine closer inside <think> is absorbed instead of leaking
+    raw_reason = "Thinking </｜DSML｜ invoke> ok.</think>Final answer."
+    tok_r, tokens_r, _ = _dsml_atom_tokenizer([(raw_reason, True)])
+    out_r = collect_output(
+        replay_streaming(
+            parser_for(tok_r, {"thinking": True}),
+            tokens_r,
+            chunk_size=1,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+            prompt_token_ids=[50],
+        )
+    )
+    assert "</｜DSML｜ invoke>" not in out_r.reasoning
+    assert out_r.content == "Final answer."
+    assert out_r.tool_calls == []
+
+    # Redundant closers after a valid call stay dropped in TOOL_BETWEEN
+    raw_after = CALLS + "\n</｜DSML｜ invoke>\n</｜DSML｜ parameter>\n</｜DSML｜ calls>"
+    tok_a, tokens_a, _ = _dsml_atom_tokenizer([("</think>" + raw_after, True)])
+    out_a = collect_output(
+        replay_streaming(
+            parser_for(tok_a, {"thinking": True}),
+            tokens_a,
+            chunk_size=7,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+            prompt_token_ids=[50],
+        )
+    )
+    assert not out_a.content.strip()
+    assert [c["name"] for c in out_a.tool_calls] == ["get_weather", "add"]

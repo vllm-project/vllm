@@ -6,9 +6,12 @@ incremental lexing, and state-machine-driven semantic event emission."""
 from __future__ import annotations
 
 import functools
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from vllm.exceptions import RetryableRequestError
+from vllm.logger import init_logger
 from vllm.parser.engine.events import EventType, SemanticEvent
 from vllm.parser.engine.incremental_lexer import (
     CONTENT_TERMINAL,
@@ -32,6 +35,8 @@ from vllm.parser.engine.token_id_scanner import (
     TokenIDScanner,
 )
 
+logger = init_logger(__name__)
+
 
 @dataclass(slots=True)
 class _DropInfo:
@@ -54,6 +59,8 @@ def _build_drop_info(
         | config.terminal_literals
         | config.preserve_tokens
     )
+    if config.orphan_guard_token is not None:
+        configured_texts = configured_texts | {config.orphan_guard_token}
     return _compute_drop_info(
         tuple(config.terminals.items()),
         configured_texts,
@@ -156,6 +163,11 @@ class StreamingParserEngine:
 
         self._resolved_token_ids = resolved_token_ids
         self._has_drops = drop_info is not None
+        self._orphan_guard_token_id: int | None = (
+            vocab.get(config.orphan_guard_token)
+            if config.orphan_guard_token is not None and vocab is not None
+            else None
+        )
 
         self._scanner = TokenIDScanner(
             resolved_token_ids,
@@ -187,6 +199,7 @@ class StreamingParserEngine:
 
         self.skip_tool_parsing = False
         self.skip_reasoning_parsing = False
+        self.orphan_tool_errors_enabled = True
         self.reset(initial_state=initial_state)
 
     @property
@@ -236,8 +249,59 @@ class StreamingParserEngine:
         self._message_header_buffer = ""
         self._message_header_token_count = 0
         self._in_skipped_tool_span = False
+        self._orphan_token_window: deque[int] = deque(maxlen=64)
+        self._bulk_token_ids: Sequence[int] = ()
+        self._bulk_char_offset: int = 0
         self._reset_args_state()
         self._reset_json_collection_state()
+
+    def _is_genuine_orphan_terminal(self, value: str) -> bool:
+        """Return True iff *value* at the current position carries the guard token ID.
+
+        Only runs on the rare cold path when an orphan structural terminal
+        arrives with no matching transition, keeping the hot streaming path
+        free of extra decoding.
+        """
+        guard_id = self._orphan_guard_token_id
+        if (
+            guard_id is None
+            or not self._ever_had_token_ids
+            or self._scanner.tokenizer is None
+        ):
+            return False
+
+        tok = self._scanner.tokenizer
+        span = max(len(value), 12)
+        if self._bulk_token_ids:
+            # Non-streaming or large-delta feed: binary-search the exact token
+            # offset corresponding to the current character offset so earlier
+            # plain-text quotes cannot borrow a later real tool call's token ID.
+            ids = self._bulk_token_ids
+            target = self._bulk_char_offset
+            lo, hi = 0, len(ids)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if len(tok.decode(ids[:mid], skip_special_tokens=False)) < target:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            start = max(0, lo - 4)
+            end = min(len(ids), lo + span + 4)
+            window = ids[start:end]
+        else:
+            window = tuple(self._orphan_token_window)
+
+        if guard_id not in window:
+            return False
+        for idx, tid in enumerate(window):
+            if tid != guard_id:
+                continue
+            snippet = tok.decode(
+                window[max(0, idx - 4) : idx + span], skip_special_tokens=False
+            )
+            if value in snippet:
+                return True
+        return False
 
     def feed(
         self,
@@ -246,6 +310,13 @@ class StreamingParserEngine:
     ) -> list[SemanticEvent]:
         if delta_token_ids:
             self._ever_had_token_ids = True
+            if self._orphan_guard_token_id is not None:
+                if len(delta_token_ids) > 64:
+                    self._bulk_token_ids = delta_token_ids
+                    self._bulk_char_offset = 0
+                else:
+                    self._bulk_token_ids = ()
+                    self._orphan_token_window.extend(delta_token_ids)
 
         # Fast path: skip scanner and lexer when the delta is plain
         # content with no special tokens and no terminal-starting chars.
@@ -277,6 +348,8 @@ class StreamingParserEngine:
                     lex_tokens[0].value,
                     token_count=lex_tokens[0].token_count,
                 )
+                if self._bulk_token_ids:
+                    self._bulk_char_offset += len(lex_tokens[0].value)
             else:
                 events = self._process_lex_tokens(lex_tokens)
             self._record_reasoning_tokens(events)
@@ -294,6 +367,8 @@ class StreamingParserEngine:
             if isinstance(item, PreLexedTerminal):
                 events.extend(self._process_lex_tokens(self._lexer.flush()))
                 events.extend(self._on_terminal(item.terminal, item.text))
+                if self._bulk_token_ids:
+                    self._bulk_char_offset += len(item.text)
             elif isinstance(item, TextChunk):
                 if not item.text and item.token_count:
                     events.extend(
@@ -384,6 +459,8 @@ class StreamingParserEngine:
                 events.extend(
                     self._on_terminal(tok.terminal, tok.value, tok.token_count)
                 )
+            if self._bulk_token_ids:
+                self._bulk_char_offset += len(tok.value)
         return events
 
     _TOOL_STATES = frozenset(
@@ -435,6 +512,48 @@ class StreamingParserEngine:
         if transition is None:
             if self._has_drops and terminal == DROP_TERMINAL:
                 return []
+            if (
+                self.state == ParserState.REASONING
+                and not self.skip_reasoning_parsing
+                and terminal in self.config.absorb_reasoning_terminals
+                and self._is_genuine_orphan_terminal(value)
+            ):
+                logger.warning(
+                    "Orphan structural closer absorbed in REASONING: terminal=%s "
+                    "reasoning_tokens=%d",
+                    terminal,
+                    self._reasoning_token_count,
+                )
+                return []
+            if (
+                not self.skip_tool_parsing
+                and self.orphan_tool_errors_enabled
+                and self.state
+                in (
+                    ParserState.CONTENT,
+                    ParserState.TOOL_PREAMBLE,
+                    ParserState.TOOL_BETWEEN,
+                )
+                and terminal in self.config.orphan_tool_error_terminals
+                and self._is_genuine_orphan_terminal(value)
+            ):
+                if (
+                    self.state == ParserState.TOOL_PREAMBLE
+                    and self.tool_index >= 0
+                    and terminal in self.config.absorb_reasoning_terminals
+                ):
+                    return []
+                logger.warning(
+                    "Orphan structural tool markup in %s: terminal=%s tool_index=%d "
+                    "reasoning_tokens=%d",
+                    self.state.name,
+                    terminal,
+                    self.tool_index,
+                    self._reasoning_token_count,
+                )
+                raise RetryableRequestError(
+                    "Malformed tool-call markup without an opener; please retry"
+                )
             # The projected skip state may not define the wrapper closer.
             if self.skip_tool_parsing and terminal in self._tool_exit_terminals:
                 self._in_skipped_tool_span = False
