@@ -1348,14 +1348,17 @@ class VllmConfig:
             raise ValueError("AuxOutput Connector only supports MoE models.")
         if not self.cache_config.enable_prefix_caching:
             raise ValueError("AuxOutput Connector requires prefix caching.")
-        if (
-            self.speculative_config is not None
-            and self.speculative_config.enable_adaptive_verification
-        ):
-            raise ValueError(
-                "--enable-return-routed-experts is incompatible with "
-                "adaptive speculative verification."
-            )
+        if self.speculative_config is not None:
+            if self.speculative_config.enable_adaptive_verification:
+                raise ValueError(
+                    "--enable-return-routed-experts is incompatible with "
+                    "adaptive speculative verification."
+                )
+            if getattr(self.speculative_config, "tree_num_drafts", None) is not None:
+                raise ValueError(
+                    "--enable-return-routed-experts is incompatible with "
+                    "tree speculative verification."
+                )
         if self.parallel_config.pipeline_parallel_size > 1:
             raise ValueError(
                 "--enable-return-routed-experts is incompatible with "
@@ -1465,15 +1468,18 @@ class VllmConfig:
         if model_config is None or not model_config.return_sampling_mask:
             return
         speculative_config = self.speculative_config
-        if (
-            speculative_config is not None
-            and speculative_config.enable_adaptive_verification
-        ):
-            raise ValueError(
-                "sampling distribution replay with speculative decoding "
-                "requires fixed verification boundaries; disable adaptive "
-                "verification"
-            )
+        if speculative_config is not None:
+            if speculative_config.enable_adaptive_verification:
+                raise ValueError(
+                    "sampling distribution replay with speculative decoding "
+                    "requires fixed verification boundaries; disable "
+                    "adaptive verification"
+                )
+            if getattr(speculative_config, "tree_num_drafts", None) is not None:
+                raise ValueError(
+                    "sampling distribution replay with speculative decoding "
+                    "requires fixed linear verification; disable tree verification"
+                )
         if model_config.is_diffusion:
             raise ValueError(
                 "sampling distribution replay does not support diffusion models"

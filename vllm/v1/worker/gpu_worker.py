@@ -850,7 +850,12 @@ class Worker(WorkerBase):
                 profile_result.transient_peak_headroom += shortfall
                 profile_result.non_kv_cache_memory += shortfall
 
-        self.total_consumed = profile_result.total_consumed
+        tree_scratch_bytes = (
+            self.model_runner.get_tree_scratch_memory_bytes()
+            if hasattr(self.model_runner, "get_tree_scratch_memory_bytes")
+            else 0
+        )
+        self.total_consumed = profile_result.total_consumed + tree_scratch_bytes
         self.peak_activation_memory = (
             profile_result.transient_peak_headroom + cudagraph_memory_estimate
         )
@@ -859,6 +864,7 @@ class Worker(WorkerBase):
         self.available_kv_cache_memory_bytes = (
             self.requested_memory
             - profile_result.non_kv_cache_memory
+            - tree_scratch_bytes
             - cudagraph_memory_estimate
         )
 
