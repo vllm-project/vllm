@@ -49,7 +49,9 @@ def close_sockets(sockets: Sequence[zmq.Socket | zmq.asyncio.Socket]):
             sock.close(linger=0)
 
 
-def get_ip() -> str:
+def get_ip(peer: str | None = None) -> str:
+    """Return this host's address: `VLLM_HOST_IP` if set, else the address of
+    a non-loopback interface that routes to `peer`, else of the default route."""
     host_ip = envs.VLLM_HOST_IP
     if "HOST_IP" in os.environ and "VLLM_HOST_IP" not in os.environ:
         logger.warning(
@@ -63,6 +65,16 @@ def get_ip() -> str:
         return host_ip
 
     # IP is not set, try to get it from the network interface
+    if peer:
+        with contextlib.suppress(OSError):
+            family, _, _, _, addr = socket.getaddrinfo(
+                peer, 80, type=socket.SOCK_DGRAM
+            )[0]
+            with socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.connect(addr)
+                ip = s.getsockname()[0]
+                if not ipaddress.ip_address(ip).is_loopback:
+                    return ip
 
     # try ipv4
     try:
@@ -89,6 +101,21 @@ def get_ip() -> str:
         stacklevel=2,
     )
     return "0.0.0.0"
+
+
+def set_gloo_interface_for(peer: str) -> None:
+    """Bind Gloo to the interface that routes to `peer` unless
+    `GLOO_SOCKET_IFNAME` is set. By default Gloo binds the address the
+    hostname resolves to, which is loopback on hosts whose /etc/hosts maps
+    the hostname to 127.0.0.1 or 127.0.1.1."""
+    if os.environ.get("GLOO_SOCKET_IFNAME"):
+        return
+    ip = get_ip(peer)
+    for name, addrs in psutil.net_if_addrs().items():
+        if any(addr.address == ip for addr in addrs):
+            os.environ["GLOO_SOCKET_IFNAME"] = name
+            logger.info("Using interface %s (%s) for Gloo.", name, ip)
+            return
 
 
 def is_valid_ipv6_address(address: str) -> bool:
