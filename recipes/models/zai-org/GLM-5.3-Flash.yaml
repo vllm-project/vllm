@@ -4,7 +4,7 @@ meta:
   provider: "GLM (Z-AI)"
   description: "GLM-5.3-Flash is a 320B-total / 18B-active multimodal MoE with hybrid KDA and sparse MLA attention, native FP8 weights, MTP, and a 1M-token context window."
   date_added: 2026-08-27
-  date_updated: 2026-11-24
+  date_updated: 2026-11-30
   tasks:
     - text
     - multimodal
@@ -18,6 +18,9 @@ meta:
     # on one 4×GB300 tray (vLLM #63102).
     gb300: verified
     mi355x: verified
+    # NVFP4 TP4 + EP with MTP 2 at the native 1M context, stock v0.34.0, Python
+    # frontend, validated 2026-11-26 (the rtx_pro_6000_4x_tep_mtp2 preset).
+    rtx_pro_6000_4x: verified
 
 model:
   model_id: "zai-org/GLM-5.3-Flash"
@@ -159,6 +162,72 @@ presets:
       - "deep_gemm_mega_moe"
       - "--limit-mm-per-prompt"
       - '{"image":0,"video":0}'
+  rtx_pro_6000_4x_tep_mtp2:
+    label: "TP4 + EP, MTP 2"
+    hardware: rtx_pro_6000_4x
+    # On single_node_tp, the strategy this GPU opens on, with expert
+    # parallelism added below, so the measured command is the first one shown.
+    strategy: single_node_tp
+    # 4x96 GB holds the NVFP4 checkpoint only; the FP8 default needs 386 GB.
+    variants: [nvfp4]
+    default: true
+    description: "NVFP4 on 4x RTX PRO 6000 Blackwell (PCIe, no NVLink) at the native 1M context: TP4 with expert parallelism, 2 MTP draft tokens, on the v0.34.0 release image."
+    image: "vllm/vllm-openai:v0.34.0"
+    select:
+      # Measured on the Python frontend, which also serves image inputs.
+      frontend: python
+      features: { spec_decoding: mtp }
+    args:
+      - "--enable-expert-parallel"
+      # The measured value; v0.34.0 defaults to 1024 on 96 GB cards.
+      - "--max-num-seqs"
+      - "256"
+      # Set explicitly in the measured run, which puts the KDA layers' Mamba
+      # cache in "align" mode.
+      - "--enable-prefix-caching"
+    env:
+      # GPUs on different PCIe host bridges reach each other through the CPU;
+      # NCCL keeps P2P on for those hops only at SYS.
+      NCCL_P2P_LEVEL: "SYS"
+    json_args:
+      "--speculative-config": { num_speculative_tokens: 2 }
+    runbook: |
+      Measured 2026-11-26 on 4x RTX PRO 6000 Blackwell Server Edition (GCP
+      g4-standard-192, PCIe; GPUs 0-1 and 2-3 each share a PCIe switch) with the
+      stock `vllm/vllm-openai:v0.34.0` image and `RedHatAI/GLM-5.3-Flash-NVFP4` at
+      revision `240131d`. The engine resolved the NVFP4 MoE to `FLASHINFER_CUTLASS`
+      and attention to `FLASHINFER_MLA_SPARSE_SM120`, which stores the KV cache as
+      `fp8_ds_mla`. With `--kv-cache-dtype auto` the format is the same, and so
+      are the KV capacity and throughput.
+
+      | Native 1M context (`max_model_len` 1,048,576) | |
+      |---|---|
+      | KV cache | 4,705,262 tokens: 4 requests at the full 1M |
+      | Needle | found at 1,037,452 tokens |
+      | Single stream (1,056-token prompt) | 162 tok/s |
+      | 16 streams, aggregate | 755 tok/s |
+      | TTFT p50, 4k prompt | 0.34 s |
+      | Prefill, 32k prompt | 13,350 tok/s |
+      | MTP acceptance length | 2.18 |
+      | GSM8K, all 1,319 | 95.8% (95.9-96.8% over three runs at 262k) |
+      | Tool call round trip, image input | pass |
+      | Peak memory per GPU | 94.3 GiB of 95.6 GiB |
+
+      Throughput and GSM8K were measured with `reasoning_effort: "low"` in the
+      request's chat template kwargs.
+
+      **Why these settings.** With expert parallelism on, 2 draft tokens gave
+      the highest aggregate rate at 16 streams: 744 tok/s, against 721 at 3 and
+      688 at 4. Expert parallelism is not a measured win. At 1 draft token, TP4
+      without it measured 738 tok/s and TP4 with it 717. TP4 alone with 2 draft
+      tokens was not run.
+
+      Other layouts:
+      - TP2 + DP2 + EP (1 draft token) reached 773 tok/s at 16 streams, but only
+        96 tok/s on a single stream.
+      - TP2 alone would hold about 95 GiB of weights per GPU (TP4 loads
+        47.8 GiB), which leaves no room for the KV cache.
+      - Pipeline parallelism fails at startup.
 
 strategy_overrides:
   pd_cluster:
