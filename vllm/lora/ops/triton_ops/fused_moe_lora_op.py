@@ -173,6 +173,7 @@ def _fused_moe_lora_one_shot_kernel(
     BLOCK_K: tl.constexpr,
     EVEN_K: tl.constexpr,
     ADD_INPUTS: tl.constexpr,
+    A_ALIGNED_16: tl.constexpr,
     HAS_ROW_MAP: tl.constexpr,
 ):
     pid_full = tl.program_id(axis=0)
@@ -257,6 +258,10 @@ def _fused_moe_lora_one_shot_kernel(
 
     A_base = cur_A_ptr + lora_id * stride_A_lora + expert_id * stride_A_expert
     B_base = cur_B_ptr + lora_id * stride_B_lora + expert_id * stride_B_expert
+    if A_ALIGNED_16:
+        # A_base comes from a pointer table, so Triton cannot infer alignment.
+        # The host checks it before launch.
+        A_base = tl.multiple_of(A_base, 16)
 
     # SHRINK: tmp[BLOCK_M, BLOCK_R] = x @ A^T, accumulated in fp32 registers.
     offs_r = tl.arange(0, BLOCK_R)
@@ -321,6 +326,42 @@ def _fused_moe_lora_one_shot_kernel(
             tl.store(out_ptrs, prev + acc.to(out_ptr.dtype.element_ty), mask=out_mask)
         else:
             tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=out_mask)
+
+
+def _can_use_aligned_lora_a(
+    lora_a_stacked: list[torch.Tensor], output: torch.Tensor
+) -> bool:
+    """Return True if each LoRA A row base is 16-byte aligned.
+
+    The kernel reads each A base pointer from a table and adds the lora
+    and expert offsets. This checks those base pointers and the strides
+    the kernel uses.
+    """
+    if not lora_a_stacked:
+        return False
+
+    reference = lora_a_stacked[0]
+    if reference.dim() != 4:
+        return False
+
+    expected_shape = reference.shape
+    expected_stride = reference.stride()
+    itemsize = reference.element_size()
+    byte_strides = tuple(stride * itemsize for stride in expected_stride)
+    if byte_strides[3] != itemsize or any(
+        stride % 16 != 0 for stride in byte_strides[:3]
+    ):
+        return False
+
+    return all(
+        weight.dim() == 4
+        and weight.shape == expected_shape
+        and weight.stride() == expected_stride
+        and weight.dtype == output.dtype
+        and weight.device == output.device
+        and weight.data_ptr() % 16 == 0
+        for weight in lora_a_stacked
+    )
 
 
 def _run_fused_moe_lora_one_shot(
@@ -412,6 +453,7 @@ def _run_fused_moe_lora_one_shot(
 
     A_ptrs = _get_ptr(lora_a_stacked, device)
     B_ptrs = _get_ptr(lora_b_stacked, device)
+    a_aligned_16 = _can_use_aligned_lora_a(lora_a_stacked, output)
 
     # Flatten (num_tokens, top_k) → flat_token axis. The kernel addresses
     # output via offs_token * stride_om, which is correct iff the dim-0 /
@@ -481,6 +523,13 @@ def _run_fused_moe_lora_one_shot(
         work_per_expert = topk_weights.numel() / max(num_experts, 1)
         block_k = 128 if work_per_expert >= 16 else 64
 
+    if a_aligned_16 and current_platform.is_cuda_alike():
+        # Aligned A tiles are staged in shared memory with x, one per
+        # pipeline stage. Lower the stage count when they would not fit.
+        stage_shmem_bytes = (BLOCK_M + BLOCK_R) * block_k * output.element_size()
+        max_stages = get_max_shared_memory_bytes(device.index) // stage_shmem_bytes
+        ns = min(ns, max(1, max_stages))
+
     grid = (M_blocks * npid, num_slices, grid_lora_dim)
 
     _fused_moe_lora_one_shot_kernel[grid](
@@ -526,6 +575,7 @@ def _run_fused_moe_lora_one_shot(
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         ADD_INPUTS=add_inputs,
+        A_ALIGNED_16=a_aligned_16,
         HAS_ROW_MAP=row_map is not None,
         num_warps=nw,
         num_stages=ns,
