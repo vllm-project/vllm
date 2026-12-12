@@ -308,7 +308,11 @@ class ColQwen3Model(Qwen3VLForConditionalGeneration, SupportsLateInteraction):
             # A bias-less checkpoint keeps the zero-initialized bias, which is
             # equivalent to `bias=False`; mark it loaded so the strict check in
             # `DefaultModelLoader` does not report it as missing.
-            if not any("bias" in name for name, _ in proj_weights):
+            if (
+                self.custom_text_proj is not None
+                and self.custom_text_proj.bias is not None
+                and "custom_text_proj.bias" not in loaded
+            ):
                 loaded.add("custom_text_proj.bias")
 
         return loaded

@@ -279,7 +279,12 @@ def test_colqwen3_multimodal_image_query_text_docs(colqwen3_model) -> None:
 
 
 def _write_colqwen3_checkpoint(
-    path: Path, *, include_proj_bias: bool, vocab_size: int = 16, hidden_size: int = 4
+    path: Path,
+    *,
+    include_proj_bias: bool,
+    proj_prefix: str = "custom_text_proj",
+    vocab_size: int = 16,
+    hidden_size: int = 4,
 ) -> None:
     Qwen3VLConfig(
         architectures=["ColQwen3"],
@@ -335,10 +340,10 @@ def _write_colqwen3_checkpoint(
         "model.visual.blocks.0.norm2.bias": torch.zeros(h),
         "model.visual.merger.norm.weight": torch.ones(h),
         "model.visual.merger.norm.bias": torch.zeros(h),
-        "custom_text_proj.weight": torch.full((8, h), 3.0),
+        f"{proj_prefix}.weight": torch.full((8, h), 3.0),
     }
     if include_proj_bias:
-        tensors["custom_text_proj.bias"] = torch.full((8,), 5.0)
+        tensors[f"{proj_prefix}.bias"] = torch.full((8,), 5.0)
     save_file(tensors, str(path / "model.safetensors"))
 
 
@@ -349,11 +354,21 @@ def _write_colqwen3_checkpoint(
     [(True, 5.0), (False, 0.0)],
     ids=["trained-bias", "bias-less"],
 )
+@pytest.mark.parametrize(
+    "proj_prefix",
+    ["custom_text_proj", "embedding_proj_layer"],
+    ids=["colpali-naming", "tomoroai-naming"],
+)
 def test_colqwen3_loads_projection_bias(
-    tmp_path: Path, include_proj_bias: bool, expected_bias: float
+    tmp_path: Path,
+    include_proj_bias: bool,
+    expected_bias: float,
+    proj_prefix: str,
 ) -> None:
-    """A trained projection bias must be loaded, not silently dropped."""
-    _write_colqwen3_checkpoint(tmp_path, include_proj_bias=include_proj_bias)
+    """A trained projection bias must be applied, not silently dropped."""
+    _write_colqwen3_checkpoint(
+        tmp_path, include_proj_bias=include_proj_bias, proj_prefix=proj_prefix
+    )
     vllm_config = VllmConfig(
         model_config=ModelConfig(
             model=str(tmp_path),
@@ -366,6 +381,12 @@ def test_colqwen3_loads_projection_bias(
     )
     model = get_model(vllm_config=vllm_config)
 
-    bias = model.custom_text_proj.bias
-    assert bias is not None
-    assert torch.all(bias == expected_bias)
+    proj = model.custom_text_proj
+    assert proj.bias is not None
+    assert torch.all(proj.bias == expected_bias)
+
+    # Assert the projection semantics too: a dropped bias computes `xW` and
+    # would miss `expected_bias` on every element.
+    x = torch.ones(1, 2, proj.in_features)
+    expected = x @ proj.weight.T + expected_bias
+    torch.testing.assert_close(proj(x), expected)
