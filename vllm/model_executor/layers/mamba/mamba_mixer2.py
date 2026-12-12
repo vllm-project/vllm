@@ -1030,6 +1030,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     recurrent_state=None if ssm_state_quantized else ssm_state,
                     cu_seqlens=query_start_loc_p,
                     recurrent_rows=checkpoint_chunk_idx,
+                    trackers=self.kv_cache[-1] if self.use_replayssm else None,
                 )
                 if not ssm_state_quantized:
                     ssm_state[state_indices_tensor_p] = final_states
