@@ -57,13 +57,29 @@ def router_weight_loads(w, task, part, lane, wave, w_cm=0):
     ]
 
 
-def router_x_loads(x, part, s, lane, wave, x_cm=0, t0=0):
+def router_x_loads(x, part, s, lane, wave, x_cm=0, t0=0, tagged=None):
     """`router_tile`'s x operands: the s tokens from `t0` (column
     lane % 16; `t0` traced or an int). `x_cm`: their load cache policy
-    (device scope when another CTA of the same launch wrote x)."""
+    (device scope when another CTA of the same launch wrote x). `tagged`:
+    (poll, region) of the row as tagged bf16 pairs the writer put there; the
+    poll replaces the load and the wait on the row's flag."""
     tok = fx.min(lane % 16, s - 1)
     if const_expr(not isinstance(t0, int) or t0 != 0):
         tok = tok + t0
+    if const_expr(tagged is not None):
+        poll, region = tagged
+        k0s = _k0s(part, lane, wave)
+        got = poll(
+            [
+                (region, (tok * HIDDEN + k0) // 2 + 2 * h, 2)
+                for k0 in k0s
+                for h in (0, 1)
+            ]
+        )
+        return [
+            fx.Vector.from_elements(got[2 * i] + got[2 * i + 1], fx.Int32)
+            for i in range(len(k0s))
+        ]
     return [
         fx.Vector(
             bo.buffer_load(

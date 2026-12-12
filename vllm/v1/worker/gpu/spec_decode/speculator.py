@@ -801,6 +801,11 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.block_tables.cp_rank,
                 self.block_tables.cp_interleave,
             )
+        # With DCP the groups keep their own update.
+        elif self.model_state.update_draft_decode_metadata(
+            self.attn_groups, attn_metadata
+        ):
+            return
         for groups in self.attn_groups:
             for group in groups:
                 group.update_draft_decode_metadata(attn_metadata)

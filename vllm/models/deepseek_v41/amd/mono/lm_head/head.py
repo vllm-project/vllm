@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The fused LM head / sampling / verify path of the mono decode steps.
 
-On an eligible decode step, `MonoLmHead.serve` runs the local-shard GEMM,
-`kernels.local_pick`, one small all-gather across TP and `kernels.verify`; the
-logits are never gathered. Other steps use vLLM's own sampler.
+On an eligible decode step, `MonoLmHead.serve` runs the local-shard GEMM and
+then, without top-p rows, the two launches of `merged` (pick and push to every
+rank's mailbox; poll, verify and bookkeeping). With top-p rows, or when the
+mailbox is unavailable, it runs `kernels.local_pick`, one small all-gather
+across TP and `kernels.verify`. The logits are never gathered. Other steps use
+vLLM's own sampler.
 """
 
 from dataclasses import dataclass
@@ -15,7 +18,9 @@ import torch
 
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
+from vllm.models.deepseek_v41.amd.mono.common.peer_memory import MonoUnsupported
 from vllm.models.deepseek_v41.amd.mono.lm_head import kernels as K
+from vllm.models.deepseek_v41.amd.mono.lm_head import merged
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
 from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
@@ -38,6 +43,10 @@ class Served:
     num_sampled: torch.Tensor  # [num_reqs] int32
     num_rejected: torch.Tensor  # [num_reqs] int32
     input_batch: Any
+    # Set by the merged launch, which also ran the runner's `post_update` for
+    # this step and counted the drafts: (drafted, verified) per request.
+    post_updated: bool = False
+    draft_counts: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 def _state(sampler, cls):
@@ -134,8 +143,21 @@ class MonoLmHead:
         self.grammar_output = None
         self.has_masked = False
         self.served: Served | None = None
+        self.taken: Served | None = None
         self.num_served = 0
         self.num_fallback = 0
+        self.merged: merged.MergedHead | None = None
+        if merged.supported(self.tp):
+            try:
+                self.merged = merged.MergedHead(
+                    get_tp_group().cpu_group,
+                    get_tp_group().rank_in_group,
+                    self.tp,
+                    device,
+                    local,
+                )
+            except MonoUnsupported as err:  # raised on every rank
+                logger.warning("DSv4.1 mono fused LM head: no merged tail: %s", err)
 
     def warm_up(self) -> None:
         """Compile the kernel variants a served step can take."""
@@ -185,6 +207,36 @@ class MonoLmHead:
                 i64, i32[:1], sampler.req_states.prefill_len.gpu, temperature,
                 top_p, seeds, self.synthetic, hot, topp, warmup=True,
             )  # fmt: skip
+
+        if self.merged is not None:
+            self._warm_up_merged(stops)
+
+    def _warm_up_merged(self, stops) -> None:
+        """Compile the kernels of `merged` (greedy and temperature, every stop
+        width) without running them."""
+        sampler, dev, rows = self.sampler, self.device, self.width
+        states = sampler.sampling_states
+        req_states = sampler.req_states
+        m = self.merged
+        assert m is not None
+        logits = torch.empty(rows, self.local_cols, dtype=self.logits_dtype, device=dev)
+        i32 = torch.zeros(rows + 1, dtype=torch.int32, device=dev)
+        i64 = torch.zeros(rows + 1, dtype=torch.int64, device=dev)
+        for hot in (False, True):
+            if hot and not self.sample_ok:
+                continue
+            for stop in stops:
+                m.pick_push(
+                    logits, i64, states.temperature.gpu, states.seeds.gpu, i64, i64,
+                    self.vocab_start, self.n_valid, hot, stop, 0, compile_only=True,
+                )  # fmt: skip
+        sampled = torch.empty(1, self.width, dtype=torch.int64, device=dev)
+        m.final(
+            0, sampled, i32[:1], i32[:1], i32[:2], i64[:1], i32[:rows], i64,
+            i32[:rows], i64, i32[:1], req_states.prefill_len.gpu, states.seeds.gpu,
+            self.synthetic, self._post_args(i32), self._count_args(i64[:1], i64[:1]),
+            compile_only=True,
+        )  # fmt: skip
 
     # -- per step ---------------------------------------------------------
     def begin(self, input_batch, grammar_output, has_masked: bool) -> None:
@@ -249,6 +301,8 @@ class MonoLmHead:
         local = self.model.compute_logits_local(hidden_states)
         rows = local.shape[0]
         stop = self._stop_ids(ib)
+        if self.merged is not None and not topp:
+            return self._serve_merged(local, ib, hot, stop)
         races = K.TOPP_RACES if topp else 1
         splits = K.num_splits(local.shape[1])
         words = torch.empty(
@@ -292,6 +346,67 @@ class MonoLmHead:
         self.num_served += 1
         return True
 
+    def _post_args(self, query_start_loc) -> tuple:
+        """The tensors of the runner's `post_update` that the merged launch
+        updates."""
+        sampler = self.sampler
+        req_states = sampler.req_states
+        return (
+            req_states.num_computed_tokens.gpu,
+            req_states.last_sampled_tokens,
+            sampler.penalties_state.output_bin_counts,
+            query_start_loc,
+            req_states.all_token_ids.gpu,
+            req_states.total_len.gpu,
+        )
+
+    def _count_args(self, drafted, verified) -> tuple | None:
+        if self.spec is None:
+            return None
+        return (
+            self.sampler.req_states.draft_tokens,
+            drafted,
+            verified,
+            self.state.num_new_sampled_tokens_per_step,
+        )
+
+    def _serve_merged(self, local, ib, hot: bool, stop) -> bool:
+        """Pick and push, then one launch per request that polls the mailbox,
+        verifies, counts the drafts and does the runner's `post_update`."""
+        sampler = self.sampler
+        states = sampler.sampling_states
+        m = self.merged
+        assert m is not None
+        tag = m.next_tag()
+        m.pick_push(
+            local, ib.expanded_idx_mapping, states.temperature.gpu, states.seeds.gpu,
+            ib.logits_indices, ib.positions, self.vocab_start, self.n_valid, hot,
+            stop, tag,
+        )  # fmt: skip
+        num_reqs = ib.num_reqs
+        sampled = torch.empty(
+            num_reqs, self.width, dtype=torch.int64, device=self.device
+        )
+        num_sampled = torch.empty(num_reqs, dtype=torch.int32, device=self.device)
+        num_rejected = torch.empty_like(num_sampled)
+        counts = None
+        if self.spec is not None and ib.num_draft_tokens_per_req is not None:
+            counts = (
+                torch.empty(num_reqs, dtype=torch.int64, device=self.device),
+                torch.empty(num_reqs, dtype=torch.int64, device=self.device),
+            )
+        m.final(
+            tag, sampled, num_sampled, num_rejected, ib.cu_num_logits, ib.idx_mapping,
+            ib.expanded_local_pos, ib.logits_indices, ib.input_ids, ib.positions,
+            ib.seq_lens, sampler.req_states.prefill_len.gpu, states.seeds.gpu,
+            self.synthetic, self._post_args(ib.query_start_loc),
+            self._count_args(*counts) if counts is not None else None,
+        )  # fmt: skip
+        self.served = Served(sampled, num_sampled, num_rejected, ib, True, counts)
+        self.input_batch = None
+        self.num_served += 1
+        return True
+
     def _stop_ids(self, ib) -> "K.StopIds | None":
         """The min_tokens stop ids of the batch, or None when it has none."""
         bias = _state(self.sampler, LogitBiasState)
@@ -321,8 +436,26 @@ class MonoLmHead:
     def take(self, input_batch) -> Served | None:
         served, self.served = self.served, None
         if served is not None and served.input_batch is input_batch:
+            self.taken = served
             return served
+        self.taken = None
         return None
+
+    def take_draft_counts(self, input_batch):
+        """(drafted, verified) per request of the step just served by the merged
+        launch, or None."""
+        taken = self.taken
+        if taken is not None and taken.input_batch is input_batch:
+            return taken.draft_counts
+        return None
+
+    def post_update_done(self, sampled_tokens) -> bool:
+        """Whether the merged launch already ran the runner's `post_update` for
+        these sampled tokens (once)."""
+        taken, self.taken = self.taken, None
+        return (
+            taken is not None and taken.post_updated and taken.sampled is sampled_tokens
+        )
 
 
 def new_request_flags(max_num_reqs: int) -> np.ndarray:

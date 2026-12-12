@@ -626,44 +626,52 @@ class DFlashSpeculator(DraftModelSpeculator):
         # That buffer's address is what the captured CUDA graph reads from at replay.
         assert self.draft_kv_cache_group_id >= 0
         # Support multiple draft KV cache groups by preparing inputs once for each
+        shared: dict[str, Any] = dict(
+            input_buffers=self.input_buffers,
+            context_positions=self.context_positions,
+            sample_indices=self.sample_indices,
+            sample_pos=self.sample_pos,
+            sample_idx_mapping=self.sample_idx_mapping,
+            temperature=self.temperature,
+            seeds=self.seeds,
+            input_batch=input_batch,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+            last_sampled=last_sampled,
+            next_prefill_tokens=next_prefill_tokens,
+            input_temperature=temperature,
+            input_seeds=seeds,
+            cp_rank=self.block_tables.cp_rank,
+            cp_size=self.dcp_size,
+            cp_interleave=self.block_tables.cp_interleave,
+            parallel_drafting_token_id=self.parallel_drafting_token_id,
+            num_query_per_req=self.num_query_per_req,
+            num_speculative_steps=self.num_speculative_steps,
+            max_num_reqs=self.max_num_reqs,
+            max_num_tokens=self.max_num_tokens,
+            max_model_len=self.max_model_len,
+            sample_from_anchor=self.sample_from_anchor,
+            num_reqs_override=num_reqs,
+        )
+        groups: list[dict[str, Any]] = []
         for i, gid in enumerate(self.draft_kv_cache_group_ids):
             block_stride = self.block_tables.block_sizes[gid]
             group = self.attn_groups[gid][0]
             if group.kernel_block_stride:
                 assert group.kernel_block_size is not None
                 block_stride = group.kernel_block_stride * group.kernel_block_size
-            prepare_dflash_inputs(
-                self.input_buffers,
-                self.block_tables.slot_mappings[gid],
-                self.context_positions,
-                self._context_slot_mappings[i],
-                self.sample_indices,
-                self.sample_pos,
-                self.sample_idx_mapping,
-                self.temperature,
-                self.seeds,
-                input_batch,
-                num_sampled,
-                num_rejected,
-                last_sampled,
-                next_prefill_tokens,
-                temperature,
-                seeds,
-                self.block_tables.input_block_tables[gid],
-                self.block_tables.block_sizes[gid],
-                block_stride,
-                self.block_tables.cp_rank,
-                self.dcp_size,
-                self.block_tables.cp_interleave,
-                self.parallel_drafting_token_id,
-                self.num_query_per_req,
-                self.num_speculative_steps,
-                self.max_num_reqs,
-                self.max_num_tokens,
-                self.max_model_len,
-                self.sample_from_anchor,
-                num_reqs,
+            groups.append(
+                dict(
+                    query_slot_mapping=self.block_tables.slot_mappings[gid],
+                    context_slot_mapping=self._context_slot_mappings[i],
+                    block_table=self.block_tables.input_block_tables[gid],
+                    block_size=self.block_tables.block_sizes[gid],
+                    block_stride=block_stride,
+                )
             )
+        if not self.model_state.prepare_draft_inputs(shared, groups):
+            for group_args in groups:
+                prepare_dflash_inputs(**shared, **group_args)
 
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
