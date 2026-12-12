@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm import envs
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -18,8 +20,12 @@ __all__ = [
     "has_zentorch_op",
     "is_zentorch_moe_config_supported",
     "is_zentorch_moe_supported",
+    "zentorch_layer_is_reloading",
+    "zentorch_weight_prepack_enabled",
     "_ZENTORCH_MOE_ACTIVATIONS",
 ]
+
+logger = init_logger(__name__)
 
 
 _ZENTORCH_MOE_ACTIVATIONS = frozenset({"gelu", "gelu_tanh", "silu", "swigluoai"})
@@ -42,6 +48,42 @@ def has_zentorch_op(op_names: list[str]) -> bool:
     if ns is None:
         return False
     return all(hasattr(ns, op_name) for op_name in op_names)
+
+
+def zentorch_weight_prepack_enabled(op_names: list[str]) -> bool:
+    """Return `True` when a quantized weight is prepacked at load time.
+
+    Uses the knob of the bf16 Zen prepack, `VLLM_ZENTORCH_WEIGHT_PREPACK`
+    (default on), and needs every op in `op_names`. Off under direct reload: it
+    writes the checkpoint back into the weight's storage and reruns
+    `process_weights_after_loading`, which would leave the layer unpacked.
+    """
+    if not envs.VLLM_ZENTORCH_WEIGHT_PREPACK:
+        return False
+    if not has_zentorch_op(op_names):
+        return False
+
+    from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
+
+    if direct_reload_enabled():
+        logger.info_once(
+            "[zen_cpu] Direct weight reload is enabled: skipping the zentorch "
+            "load-time weight prepack."
+        )
+        return False
+    return True
+
+
+def zentorch_layer_is_reloading(layer: torch.nn.Module) -> bool:
+    """Return `True` while layerwise reload copies into the layer's saved tensors.
+
+    A prepacked weight has more storage than its shape shows, so that copy
+    would fill only the leading `[N, K]` part and leave the rest stale.
+    """
+    from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
+
+    info = LAYERWISE_INFO.get(layer)
+    return info is not None and info.kernel_tensors is not None
 
 
 def is_zentorch_moe_config_supported(moe_config: FusedMoEConfig) -> bool:

@@ -279,7 +279,7 @@ Otherwise, vLLM falls back to the default `CpuPlatform` (oneDNN / sgl-kernel pat
 
 ### Environment variables
 
-- `VLLM_ZENTORCH_WEIGHT_PREPACK` (default `1`): eagerly prepacks linear weights into ZenDNN's blocked layout at model load time, eliminating per-inference layout conversion overhead. Set to `0` to disable.
+- `VLLM_ZENTORCH_WEIGHT_PREPACK` (default `1`): eagerly prepacks linear weights, including W8A8 (DA8W8) and W4A8 (DA8W4) quantized weights, into ZenDNN's blocked layout at model load time, eliminating per-inference layout conversion overhead. Set to `0` to disable. A prepacked quantized weight cannot be reloaded layerwise, so set it to `0` before loading the model if you reload weights.
 
 ### Docker
 
