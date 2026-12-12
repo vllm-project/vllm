@@ -25,6 +25,17 @@ pub enum BackendKind {
 }
 
 impl BackendKind {
+    fn default_endpoint(self) -> &'static str {
+        match self {
+            Self::OpenaiChat => "/v1/chat/completions",
+            Self::OpenaiResponses => "/v1/responses",
+            Self::Vllm | Self::Openai => "/v1/completions",
+            Self::OpenaiEmbeddings | Self::OpenaiEmbeddingsChat => "/v1/embeddings",
+            Self::VllmPooling => "/pooling",
+            Self::VllmRerank => "/v1/rerank",
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Vllm => "vllm",
@@ -640,6 +651,8 @@ pub struct BenchServeArgs {
     pub sweep_request_rate: Option<String>,
 
     /// Reset the server's prefix cache before each sweep iteration.
+    /// With --base-url .../v1 and --endpoint /completions, the reset goes to
+    /// the server path preceding /v1.
     /// Requires VLLM_SERVER_DEV_MODE=1 on the vLLM server.
     #[arg(long, default_value_t = false)]
     pub reset_prefix_cache: bool,
@@ -717,19 +730,34 @@ impl BenchServeArgs {
 
     /// Resolve the API endpoint, auto-selecting based on backend if not explicit.
     pub fn resolve_endpoint(&self) -> String {
-        if let Some(ref ep) = self.endpoint {
-            return ep.clone();
+        self.endpoint
+            .as_deref()
+            .unwrap_or_else(|| self.backend.default_endpoint())
+            .to_owned()
+    }
+
+    pub(crate) fn resolve_reset_prefix_cache_url(
+        &self,
+        base_url: &str,
+        api_url: &str,
+    ) -> Result<Option<url::Url>, url::ParseError> {
+        if !self.reset_prefix_cache {
+            return Ok(None);
         }
-        match self.backend {
-            BackendKind::OpenaiChat => "/v1/chat/completions".to_string(),
-            BackendKind::OpenaiResponses => "/v1/responses".to_string(),
-            BackendKind::Vllm | BackendKind::Openai => "/v1/completions".to_string(),
-            BackendKind::OpenaiEmbeddings | BackendKind::OpenaiEmbeddingsChat => {
-                "/v1/embeddings".to_string()
-            }
-            BackendKind::VllmPooling => "/pooling".to_string(),
-            BackendKind::VllmRerank => "/v1/rerank".to_string(),
-        }
+        let mut url = url::Url::parse(base_url)?;
+        let api = url::Url::parse(api_url)?;
+        let path = url.path().trim_end_matches('/');
+        let api_mount =
+            api.path().trim_end_matches('/').strip_suffix(self.backend.default_endpoint());
+        // Strip /v1 only when it belongs to the backend's inference route.
+        let mount = match path.strip_suffix("/v1") {
+            Some(parent) if Some(parent) == api_mount => parent,
+            _ => path,
+        };
+        url.set_path(&format!("{mount}/reset_prefix_cache"));
+        url.set_query(None);
+        url.set_fragment(None);
+        Ok(Some(url))
     }
 
     /// Resolve the full API URL.

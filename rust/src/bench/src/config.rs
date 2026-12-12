@@ -207,7 +207,7 @@ pub struct BenchConfig {
     pub timed_trace_label_input_length: String,
     pub timed_trace_label_output_length: String,
     pub timed_trace_label_hash_ids: String,
-    pub reset_prefix_cache: bool,
+    pub reset_prefix_cache_url: Option<url::Url>,
     pub prompt_token_ids: bool,
     // --- Random multimodal dataset ---
     pub random_mm_base_items_per_request: usize,
@@ -268,6 +268,9 @@ impl BenchConfig {
 
         let base_url = args.resolve_base_url();
         let api_url = args.resolve_api_url();
+        let reset_prefix_cache_url = args
+            .resolve_reset_prefix_cache_url(&base_url, &api_url)
+            .map_err(|error| BenchError::Config(format!("Invalid benchmark URL: {error}")))?;
 
         let extra_headers = args.parse_headers()?;
         let mut extra_body = args.parse_extra_body()?;
@@ -912,7 +915,7 @@ impl BenchConfig {
             timed_trace_label_input_length: args.timed_trace_label_input_length.clone(),
             timed_trace_label_output_length: args.timed_trace_label_output_length.clone(),
             timed_trace_label_hash_ids: args.timed_trace_label_hash_ids.clone(),
-            reset_prefix_cache: args.reset_prefix_cache,
+            reset_prefix_cache_url,
             prompt_token_ids: args.prompt_token_ids,
             random_mm_base_items_per_request: args.random_mm_base_items_per_request,
             random_mm_num_mm_items_range_ratio: args.random_mm_num_mm_items_range_ratio,
@@ -1083,6 +1086,36 @@ mod tests {
         T: Into<std::ffi::OsString> + Clone,
     {
         TestCli::parse_from(args).args
+    }
+
+    #[test]
+    fn sweep_reset_url_uses_the_server_mount() {
+        let origin = "https://example.org:8443";
+        for (backend, base_path, endpoint, mount) in [
+            ("openai", "/proxy/v1", "/completions", "/proxy"),
+            ("openai-chat", "/v1/", "chat/completions?stream=true", ""),
+            ("openai", "/tenant/v1", "/v1/completions", "/tenant/v1"),
+            ("openai", "/tenant/v1", "/custom", "/tenant/v1"),
+            ("openai", "/proxy/v10", "/completions", "/proxy/v10"),
+            ("vllm-pooling", "/v1", "/pooling", "/v1"),
+        ] {
+            let base = format!("{origin}{base_path}");
+            let args = parse_args([
+                "bench",
+                "--backend",
+                backend,
+                "--base-url",
+                &base,
+                "--endpoint",
+                endpoint,
+                "--reset-prefix-cache",
+            ]);
+            let config = BenchConfig::from_args(&args).unwrap();
+            assert_eq!(
+                config.reset_prefix_cache_url.unwrap().as_str(),
+                format!("{origin}{mount}/reset_prefix_cache")
+            );
+        }
     }
 
     fn base_timed_trace_args() -> Vec<&'static str> {
