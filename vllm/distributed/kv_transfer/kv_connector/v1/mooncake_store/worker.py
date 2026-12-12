@@ -89,6 +89,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.selective_lease
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
     MooncakeStoreService,
+    resolve_io_config,
 )
 from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
 from vllm.distributed.utils import get_default_pp_partition, get_pp_indices
@@ -1700,6 +1701,7 @@ class MooncakeStoreWorker:
         assert kv_role is not None
         self.kv_role = kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        io_subbatch_size, io_workers = resolve_io_config(extra_config)
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.can_put = (
             self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
@@ -1747,7 +1749,11 @@ class MooncakeStoreWorker:
             local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
 
         self.store = MooncakeDistributedStore()
-        self.store_service = MooncakeStoreService(self.store)
+        self.store_service = MooncakeStoreService(
+            self.store,
+            io_subbatch_size=io_subbatch_size,
+            io_workers=io_workers,
+        )
         setup_mooncake_store(
             self.store, store_config, local_hostname, engine=shared_engine
         )
@@ -2841,11 +2847,17 @@ class MooncakeStoreWorker:
         the explicit shutdown path and `__del__`.
         """
         store = getattr(self, "store", None)
+        store_service = getattr(self, "store_service", None)
         if store is None:
+            if store_service is not None:
+                store_service.close()
             return
         self.store = None
         deadline = time.monotonic() + 5.0
-        for thread in (self.kv_send_thread, *self.kv_recv_threads):
+        for thread in (
+            getattr(self, "kv_send_thread", None),
+            *getattr(self, "kv_recv_threads", ()),
+        ):
             if thread is None:
                 continue
             while thread.request_queue.unfinished_tasks and time.monotonic() < deadline:
@@ -2857,6 +2869,8 @@ class MooncakeStoreWorker:
                     thread.name,
                     thread.request_queue.unfinished_tasks,
                 )
+        if store_service is not None:
+            store_service.close()
         try:
             store.close()
         except Exception as e:
