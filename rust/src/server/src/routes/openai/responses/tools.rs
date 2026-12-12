@@ -48,22 +48,53 @@ pub(super) fn hoist_additional_tools(input: &mut ResponsesInput, tools: &mut Vec
         }
         _ => true,
     });
+    let mut function_indices = HashMap::new();
+    let mut namespace_indices = HashMap::new();
+    let mut namespaced_function_indices = HashMap::new();
+    for (index, tool) in tools.iter().enumerate() {
+        match tool {
+            ResponsesTool::Function(function) => {
+                function_indices.entry(function.name.clone()).or_insert(index);
+            }
+            ResponsesTool::Namespace(namespace) => {
+                namespace_indices.entry(namespace.name.clone()).or_insert(index);
+                for (function_index, NamespacedTool::Function(function)) in
+                    namespace.tools.iter().enumerate()
+                {
+                    namespaced_function_indices
+                        .entry((namespace.name.clone(), function.name.clone()))
+                        .or_insert((index, function_index));
+                }
+            }
+        }
+    }
     for tool in declared {
-        merge_declared_tool(tools, tool);
+        merge_declared_tool(
+            tools,
+            tool,
+            &mut function_indices,
+            &mut namespace_indices,
+            &mut namespaced_function_indices,
+        );
     }
 }
 
 /// Add one tool of an `additional_tools` item to the request tools.
-fn merge_declared_tool(tools: &mut Vec<ResponsesTool>, declared: ResponsesTool) {
+fn merge_declared_tool(
+    tools: &mut Vec<ResponsesTool>,
+    declared: ResponsesTool,
+    function_indices: &mut HashMap<String, usize>,
+    namespace_indices: &mut HashMap<String, usize>,
+    namespaced_function_indices: &mut HashMap<(String, String), (usize, usize)>,
+) {
     match declared {
         ResponsesTool::Function(function) => {
-            let existing = tools.iter_mut().find(|tool| {
-                matches!(tool, ResponsesTool::Function(existing) if existing.name == function.name)
-            });
-            let function = ResponsesTool::Function(function);
-            match existing {
-                Some(existing) => *existing = function,
-                None => tools.push(function),
+            if let Some(&index) = function_indices.get(&function.name) {
+                tools[index] = ResponsesTool::Function(function);
+            } else {
+                let index = tools.len();
+                function_indices.insert(function.name.clone(), index);
+                tools.push(ResponsesTool::Function(function));
             }
         }
         ResponsesTool::Namespace(NamespaceTool {
@@ -71,43 +102,39 @@ fn merge_declared_tool(tools: &mut Vec<ResponsesTool>, declared: ResponsesTool) 
             description,
             tools: functions,
         }) => {
-            let mut new_functions = Vec::new();
-            for function in functions {
-                let NamespacedTool::Function(declared) = &function;
-                let existing = namespaces_named(tools, &name)
-                    .flat_map(|namespace| namespace.tools.iter_mut())
-                    .chain(&mut new_functions)
-                    .find(|NamespacedTool::Function(existing)| existing.name == declared.name);
-                match existing {
-                    Some(existing) => *existing = function,
-                    None => new_functions.push(function),
+            let namespace_index = *namespace_indices.entry(name.clone()).or_insert_with(|| {
+                let index = tools.len();
+                tools.push(ResponsesTool::Namespace(NamespaceTool {
+                    name: name.clone(),
+                    description: description.clone(),
+                    tools: Vec::new(),
+                }));
+                index
+            });
+            let ResponsesTool::Namespace(namespace) = &mut tools[namespace_index] else {
+                unreachable!("namespace index points to a function tool");
+            };
+            namespace.description = description;
+            for NamespacedTool::Function(function) in functions {
+                let key = (name.clone(), function.name.clone());
+                let (owner_index, function_index) = namespaced_function_indices
+                    .get(&key)
+                    .map_or((namespace_index, None), |&(owner_index, function_index)| {
+                        (owner_index, Some(function_index))
+                    });
+                let ResponsesTool::Namespace(namespace) = &mut tools[owner_index] else {
+                    unreachable!("namespace index points to a function tool");
+                };
+                if let Some(function_index) = function_index {
+                    namespace.tools[function_index] = NamespacedTool::Function(function);
+                } else {
+                    let function_index = namespace.tools.len();
+                    namespaced_function_indices.insert(key, (owner_index, function_index));
+                    namespace.tools.push(NamespacedTool::Function(function));
                 }
-            }
-            let first = namespaces_named(tools, &name).next();
-            match first {
-                Some(namespace) => {
-                    namespace.description = description;
-                    namespace.tools.extend(new_functions);
-                }
-                None => tools.push(ResponsesTool::Namespace(NamespaceTool {
-                    name,
-                    description,
-                    tools: new_functions,
-                })),
             }
         }
     }
-}
-
-/// The namespace tools named `name`, in request order.
-fn namespaces_named<'a>(
-    tools: &'a mut [ResponsesTool],
-    name: &str,
-) -> impl Iterator<Item = &'a mut NamespaceTool> {
-    tools.iter_mut().filter_map(move |tool| match tool {
-        ResponsesTool::Namespace(namespace) if namespace.name == name => Some(namespace),
-        _ => None,
-    })
 }
 
 /// A function tool as the client names it: a namespace tool's function
@@ -464,6 +491,24 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_names_in_one_namespace_keep_the_last_definition() {
+        let (_, tools) = hoist(
+            json!([additional_tools(json!([clock(
+                "updated",
+                json!([function("sleep", "first"), function("sleep", "last")])
+            )]))]),
+            json!([]),
+        );
+
+        expect![[r#"
+            [
+                "clock: updated [sleep: last]",
+            ]
+        "#]]
+        .assert_debug_eq(&summary(&tools));
+    }
+
+    #[test]
     fn additional_tools_redefinitions_replace_in_place() {
         let (_, tools) = hoist(
             json!([
@@ -486,6 +531,28 @@ mod tests {
                 "get_weather: v2",
                 "get_time: v1",
                 "clock: v2 [sleep: v3, timer: v1]",
+            ]
+        "#]]
+        .assert_debug_eq(&summary(&tools));
+    }
+
+    #[test]
+    fn additional_tools_preserve_the_owner_of_a_redefined_function() {
+        let (_, tools) = hoist(
+            json!([additional_tools(json!([clock(
+                "updated",
+                json!([function("timer", "v2"), function("sleep", "v1")])
+            )]))]),
+            json!([
+                clock("first", json!([function("read", "v1")])),
+                clock("second", json!([function("timer", "v1")])),
+            ]),
+        );
+
+        expect![[r#"
+            [
+                "clock: updated [read: v1, sleep: v1]",
+                "clock: second [timer: v2]",
             ]
         "#]]
         .assert_debug_eq(&summary(&tools));
