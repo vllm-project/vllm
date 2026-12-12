@@ -6,6 +6,7 @@ from collections.abc import Iterable
 
 import torch
 
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -154,6 +155,21 @@ def needs_pre_norm_all_reduce(moe_config: FusedMoEConfig) -> bool:
     Under TP the GEMM2 rows are partial sums and RMS is not linear in them.
     """
     return moe_config.moe_parallel_config.tp_size > 1
+
+
+def configure_expert_lora(moe: FusedMoEConfig, prefix: str) -> None:
+    if not moe.is_lora_enabled:
+        return
+    from vllm.lora.utils import is_in_target_modules
+
+    config = get_current_vllm_config_or_none()
+    lora = config.lora_config if config is not None else None
+    if lora is not None:
+        targets = lora.target_modules
+        moe.is_lora_enabled = is_in_target_modules(prefix, targets) or (
+            (lora.enable_mixed_moe_lora_format or lora.enable_moe_shared_loras)
+            and any(t.startswith("experts.") for t in targets or ())
+        )
 
 
 class MuseSparkMoEConfig(FusedMoEConfig):

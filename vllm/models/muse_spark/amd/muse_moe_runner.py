@@ -80,6 +80,7 @@ from vllm.models.muse_spark.common.layers import MuseSparkRMSNorm
 from vllm.models.muse_spark.common.moe import (
     MuseSparkConsolidatedRoutedExperts,
     MuseSparkRouter,
+    configure_expert_lora,
     needs_pre_norm_all_reduce,
 )
 
@@ -1015,6 +1016,7 @@ class MuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts):
         quant_config: QuantizationConfig | None,
         moe_config: FusedMoEConfig,
     ) -> FusedMoEMethodBase:
+        configure_expert_lora(moe_config, prefix)
         if quant_config is not None and not isinstance(
             quant_config, (QuarkConfig, OnlineQuantizationConfig)
         ):

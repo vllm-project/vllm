@@ -5,13 +5,18 @@
 import pytest
 import torch
 
+from vllm.config import LoRAConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
     RoutingMethodType,
 )
+from vllm.models.muse_spark.common.moe import configure_expert_lora
 from vllm.models.muse_spark.nvidia.muse_moe_runner import (
+    MuseSparkMoEConfig,
+    MuseSparkUnquantizedFusedMoE,
+    _validate_quantized_route_major_deployment,
     _validate_route_major_deployment,
     needs_pre_norm_all_reduce,
     validate_deployment,
@@ -20,6 +25,7 @@ from vllm.models.muse_spark.nvidia.muse_moe_runner import (
 
 def _moe_config(
     *,
+    is_lora_enabled: bool = False,
     tp_size: int = 1,
     ep_size: int = 1,
     dp_size: int = 1,
@@ -42,7 +48,8 @@ def _moe_config(
         all2all_backend="allgather_reducescatter",
         enable_eplb=enable_eplb,
     )
-    return FusedMoEConfig(
+    return MuseSparkMoEConfig(
+        is_lora_enabled=is_lora_enabled,
         num_experts=32,
         experts_per_token=8,
         hidden_dim=2048,
@@ -126,3 +133,76 @@ def test_hopper_route_major_deployments(kwargs, match):
         return
     with pytest.raises(NotImplementedError, match=match):
         _validate_route_major_deployment(_moe_config(**kwargs))
+
+
+@pytest.mark.parametrize(
+    ("targets", "expert_lora"),
+    [
+        (["qkv_proj"], False),
+        (["o_proj"], False),
+        (["model.layers.0.mlp.experts"], True),
+        (["model.layers.1.mlp.experts"], False),
+        (["q_proj", "v_proj"], False),
+        (None, True),
+        (["qkv_proj", "experts"], True),
+    ],
+)
+def test_muse_spark_attention_only_lora(targets, expert_lora):
+    config = VllmConfig()
+    config.lora_config = LoRAConfig(target_modules=targets)
+    with set_current_vllm_config(config):
+        moe = _moe_config(is_lora_enabled=True)
+        configure_expert_lora(moe, "model.layers.0.mlp.experts")
+    assert moe.is_lora_enabled == expert_lora
+    _validate_route_major_deployment(moe, supports_lora=True)
+    if expert_lora:
+        with pytest.raises(NotImplementedError, match="expert LoRA"):
+            _validate_route_major_deployment(moe)
+    else:
+        _validate_route_major_deployment(moe)
+
+
+@pytest.mark.parametrize("factor_dtype", [torch.bfloat16, torch.float32])
+def test_quantized_expert_lora_dtype(factor_dtype, monkeypatch):
+    from vllm.platforms import current_platform
+
+    moe = _moe_config(is_lora_enabled=True)
+    config = VllmConfig()
+    config.lora_config = LoRAConfig(lora_dtype=factor_dtype)
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda cap: cap == 90
+    )
+    with set_current_vllm_config(config):
+        if factor_dtype == torch.bfloat16:
+            _validate_quantized_route_major_deployment(moe)
+        else:
+            with pytest.raises(NotImplementedError, match="requires BF16 adapters"):
+                _validate_quantized_route_major_deployment(moe)
+
+
+@pytest.mark.parametrize(
+    ("base_dtype", "mixed", "reason"),
+    [
+        (torch.float16, False, "BF16 base activations"),
+        (torch.bfloat16, True, "native 3D"),
+    ],
+)
+def test_fp32_expert_lora_rejects_unsupported_backend_inputs(
+    base_dtype, mixed, reason, monkeypatch
+):
+    from vllm.platforms import current_platform
+
+    config = VllmConfig()
+    config.lora_config = LoRAConfig(
+        lora_dtype=torch.float32,
+        target_modules=["experts"],
+        enable_mixed_moe_lora_format=mixed,
+    )
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda cap: cap == 90
+    )
+    with set_current_vllm_config(config):
+        moe = _moe_config(is_lora_enabled=True)
+        moe.in_dtype = base_dtype
+        with pytest.raises(ValueError, match=reason):
+            MuseSparkUnquantizedFusedMoE(moe)

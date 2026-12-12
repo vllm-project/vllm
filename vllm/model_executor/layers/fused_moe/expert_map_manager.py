@@ -19,6 +19,11 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
 logger = init_logger(__name__)
 
 
+def get_linear_expert_start(global_num_experts: int, ep_size: int, ep_rank: int) -> int:
+    base, remainder = divmod(global_num_experts, ep_size)
+    return ep_rank * base + min(ep_rank, remainder)
+
+
 def determine_expert_map(
     ep_size: int,
     ep_rank: int,
@@ -30,7 +35,7 @@ def determine_expert_map(
     """Calculates how many experts should be assigned to each rank for EP and
     creates a mapping from global to local expert index. Experts are
     distributed evenly across ranks. Any remaining are assigned to the
-    last rank.
+    first ranks.
 
     Args:
         ep_size: The size of the expert parallel group
@@ -73,7 +78,7 @@ def determine_expert_map(
 
     # Create an expert map for the local experts
     if expert_placement_strategy == "linear":
-        start_idx = ep_rank * base_experts + min(ep_rank, remainder)
+        start_idx = get_linear_expert_start(global_num_experts, ep_size, ep_rank)
         expert_map[start_idx : start_idx + local_num_experts] = torch.arange(
             0, local_num_experts, dtype=torch.int32
         )

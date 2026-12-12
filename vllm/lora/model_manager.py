@@ -130,6 +130,7 @@ class LoRAModelManager:
             else None
         )
         self.packed_modules: dict[str, list[str]] = {}
+        self.layer_specific_lora_targets: set[str] = set()
         self.modules: dict[str, BaseLayerWithLoRA] = {}
         self._last_mapping: LoRAMapping | None = None
         self._last_slot_layout: tuple[int | None, ...] | None = None
@@ -164,7 +165,7 @@ class LoRAModelManager:
             vllm_config and vllm_config.parallel_config.enable_expert_parallel
         )
         self._init_punica_wrapper(max_num_batched_tokens, vllm_config)
-        self._create_lora_modules()
+        self._create_lora_modules(vllm_config)
 
         self._classification_head: tuple[str, BaseClassificationHeadWithLoRA] | None = (
             None
@@ -473,7 +474,7 @@ class LoRAModelManager:
         self._last_mapping = None
         self._last_slot_layout = None
 
-    def _create_lora_modules(self):
+    def _create_lora_modules(self, vllm_config: VllmConfig):
         def _parent_module(module_name: str) -> str:
             # module name is a dot separated name.
             # for example:
@@ -529,7 +530,7 @@ class LoRAModelManager:
                 if not module.moe_config.is_lora_enabled:
                     if (
                         self.lora_config.target_modules is not None
-                        and self._match_target_modules(module_name)
+                        and self._match_target_modules(module_name, module)
                     ):
                         raise ValueError(
                             f"LoRA targets {self.lora_config.target_modules} matched "
@@ -550,7 +551,10 @@ class LoRAModelManager:
                     ):
                         self.unsupported_lora_modules.add(module_name)
                     continue
-            elif not self._match_target_modules(module_name) and not is_classifier_head:
+            elif (
+                not self._match_target_modules(module_name, module)
+                and not is_classifier_head
+            ):
                 # Full classification heads bypass the A/B LoRA target filter.
                 continue
 
@@ -579,7 +583,11 @@ class LoRAModelManager:
 
             parts = module_name.split(".")[-1]
             packed_moduled_lst = self.packed_modules_mapping.get(parts, [])
+            layer_config = self.model.config
             if isinstance(module, MoERunner):
+                # Multimodal text configs can omit the checkpoint architecture.
+                if self._is_3d_moe_model and not layer_config.architectures:
+                    layer_config = vllm_config.model_config.hf_config
                 # packed_moduled_lst is used here to just determine whether to
                 # instantiate FusedMoE3DWithLoRA or FusedMoEWithLoRA, and the
                 # difference between these two LoRA layers is whether the
@@ -600,7 +608,7 @@ class LoRAModelManager:
                     self.lora_slots,
                     self.lora_config,
                     packed_moduled_lst,
-                    self.model.config,
+                    layer_config,
                 )
             new_module = replace_submodule(self.model, module_name, new_module)
 
@@ -690,14 +698,17 @@ class LoRAModelManager:
     ) -> LoRAModel:
         """Create zero-initialized LoRAModel for warmup."""
         model = LoRAModel(lora_id, rank, {})
-        # Not named_modules(): the lm_head wrapper is registered as `lm_head`
-        # but mounted at `logits_processor`.
+        # The lm_head wrapper is registered as lm_head but mounted at logits_processor.
         for module_name, module in self.modules.items():
-            if not is_supported_lora_module(
-                module_name, module, self.supported_lora_modules
-            ) or (
-                not isinstance(module, FusedMoEWithLoRA)
-                and not self._match_target_modules(module_name)
+            if (
+                not is_supported_lora_module(
+                    module_name, module, self.supported_lora_modules
+                )
+                or (
+                    not isinstance(module, FusedMoEWithLoRA)
+                    and not self._match_target_modules(module_name, module)
+                )
+                or self._get_punica_wrapper(module_name) is None
             ):
                 continue
             parts = module_name.split(".")
@@ -764,7 +775,10 @@ class LoRAModelManager:
                     model.loras[module_name] = lora
             else:
                 parts = module_name.split(".")
-                replacements = self.packed_modules_mapping[parts[-1]]
+                replacements = (
+                    getattr(module, "lora_packed_modules", None)
+                    or (self.packed_modules_mapping[parts[-1]])
+                )
                 n_slices = getattr(module, "n_slices", len(replacements))
                 if module.__class__.__name__ == "FusedMoEWithLoRA":
                     replacements = replacements[
@@ -838,21 +852,25 @@ class LoRAModelManager:
             )
         return adjusted_rank
 
-    def _match_target_modules(self, module_name: str) -> bool:
+    def _match_target_modules(self, module_name: str, module: nn.Module) -> bool:
         """Check if a module passes the deployment-time target filter.
 
         Args:
             module_name: Full dot-separated module name (e.g.,
                 "model.layers.0.self_attn.o_proj")
+            module: Runtime layer providing any projection-specific LoRA targets.
 
         Returns:
             True if the module passes the filter, False otherwise.
 
         """
+        mapping = self.packed_modules_mapping
+        if self.lora_config.target_modules and (
+            override := getattr(module, "lora_packed_modules", None)
+        ):
+            mapping = mapping | {module_name.rsplit(".", 1)[-1]: override}
         return is_in_target_modules(
-            module_name,
-            self.lora_config.target_modules,
-            self.packed_modules_mapping,
+            module_name, self.lora_config.target_modules, mapping
         )
 
     def _get_punica_wrapper(self, module_name: str) -> PunicaWrapperBase | None:
@@ -884,9 +902,11 @@ class LoRAModelManager:
         # A base layer may set `lora_packed_modules` to override the leaf-name
         # mapping for that layer only, e.g. Gemma4 k_eq_v layers pack
         # [q_proj, k_proj, k_proj].
-        replacements = getattr(
-            module, "lora_packed_modules", None
-        ) or self.packed_modules_mapping.get(module_name, [])
+        replacements = getattr(module, "lora_packed_modules", None)
+        if replacements:
+            self.layer_specific_lora_targets.update(replacements)
+        else:
+            replacements = self.packed_modules_mapping.get(module_name, [])
         # When replacements is less than or equal to 1, it indicates that this
         # module is not a packed module.
         if len(replacements) <= 1:
@@ -1020,6 +1040,45 @@ class LoRAModelManager:
                 for full_module in lora_model.modules_to_save.values():
                     full_module.pin_memory()
 
+    def _get_3d_expert_lora_pair(
+        self,
+        lora_model: LoRAModel,
+        module: FusedMoEWithLoRA,
+        module_name: str,
+        outer: LoRALayerWeights,
+    ) -> tuple[LoRALayerWeights, LoRALayerWeights]:
+        inner = self._get_lora_layer_weights(lora_model, module_name + ".base_layer")
+        if inner is not None:
+            return inner, outer
+
+        # PEFT uses the same outer key for either projection when targeted alone.
+        # Represent the absent update with rank-zero tensors: no storage or copy.
+        config = module.moe_config
+        hidden = config.hidden_dim_unpadded
+        unpadded = config.intermediate_size_per_partition_unpadded
+        assert hidden is not None and unpadded is not None
+        intermediate = unpadded * module.tp_size
+        shape = (outer.input_dim, outer.output_dim)
+        if shape == (hidden, 2 * intermediate):
+            gate_only = True
+            missing_in, missing_out = intermediate, hidden
+        elif shape == (intermediate, hidden):
+            gate_only = False
+            missing_in, missing_out = hidden, 2 * intermediate
+        else:
+            raise ValueError(
+                f"Unexpected expert LoRA dimensions {shape} for {module_name}."
+            )
+        missing = LoRALayerWeights(
+            module_name,
+            0,
+            0,
+            outer.lora_a.new_empty((0, missing_in)),
+            outer.lora_b.new_empty((missing_out, 0)),
+            scaling=1.0,
+        )
+        return (outer, missing) if gate_only else (missing, outer)
+
     def _stack_moe_lora_weights(
         self, lora_model: LoRAModel, module: FusedMoE3DWithLoRA, module_name: str
     ):
@@ -1028,28 +1087,13 @@ class LoRAModelManager:
         # Note (gnovack) - If MOE lora weights are not split into
         # num_experts chunks, we split them here
         if module_lora and torch.is_tensor(module_lora.lora_a):
-            # Handle PEFT file format where experts.base_layer is the
-            # gate_up_proj and experts is the down_proj
-            gate_up_proj_lora = self._get_lora_layer_weights(
-                lora_model, module_name + ".base_layer"
+            gate_up_proj_lora, down_proj_lora = self._get_3d_expert_lora_pair(
+                lora_model, module, module_name, module_lora
             )
-            down_proj_lora = module_lora
-            # FIXME Edge case where LoRA is not added to gate_up_proj
-            # or down_proj
-            assert gate_up_proj_lora is not None
-            assert down_proj_lora is not None
             if self._is_3d_moe_model:
-                local_num_experts = module.w13_lora_a_stacked[0].shape[1]
-                # The checkpoint holds weights for all global experts, but
-                # each EP rank owns only local_num_experts. Reshape against
-                # the adapter's actual expert count, then slice this rank's
-                # owned expert range before it gets copied into the local
-                # stacked buffer. For non-EP (local == global) this is a
-                # no-op slice.
                 global_num_experts = module.global_num_experts
-                ep_rank = module.ep_rank
-                expert_start = ep_rank * local_num_experts
-                expert_end = expert_start + local_num_experts
+                expert_start = module.local_expert_start
+                expert_end = expert_start + module.local_num_experts
 
                 # (num_experts,rank,input_size)
                 gate_up_proj_lora.lora_a = gate_up_proj_lora.lora_a.reshape(
@@ -1142,21 +1186,15 @@ class LoRAModelManager:
         Only invoked when `enable_mixed_moe_lora_format=True` and the
         source LoRARequest declares `is_3d_lora_weight=True`.
         """
-        gate_up_proj_lora = self._get_lora_layer_weights(
-            lora_model, module_name + ".base_layer"
-        )
-        down_proj_lora = self._get_lora_layer_weights(lora_model, module_name)
-        if gate_up_proj_lora is None or down_proj_lora is None:
-            # Either the adapter omits the experts entirely or the file
-            # layout differs from what this path supports; leave the entry
-            # untouched so set_lora can raise a clear error if needed.
+        module_lora = self._get_lora_layer_weights(lora_model, module_name)
+        if module_lora is None or not torch.is_tensor(module_lora.lora_a):
             return
-
-        local_num_experts = module.local_num_experts
+        gate_up_proj_lora, down_proj_lora = self._get_3d_expert_lora_pair(
+            lora_model, module, module_name, module_lora
+        )
         global_num_experts = module.global_num_experts
-        ep_rank = module.ep_rank
-        expert_start = ep_rank * local_num_experts
-        expert_end = expert_start + local_num_experts
+        expert_start = module.local_expert_start
+        expert_end = expert_start + module.local_num_experts
 
         # Reshape and EP-slice into per-expert 3D tensors. This mirrors
         # `_stack_moe_lora_weights`; for non-EP runs the slice is a no-op.
@@ -1191,8 +1229,8 @@ class LoRAModelManager:
                 f"got {intermediate_x2}."
             )
         intermediate = intermediate_x2 // 2
-        base_arch = self.model.config.architectures[0]
-        if base_arch == "GptOssForCausalLM":
+        architectures = self.model.config.architectures
+        if architectures and architectures[0] == "GptOssForCausalLM":
             w1_b = gate_up_b[:, ::2, :].contiguous()
             w3_b = gate_up_b[:, 1::2, :].contiguous()
         else:
@@ -1204,8 +1242,8 @@ class LoRAModelManager:
         # wrapper's set_lora copies whatever it gets here into independent
         # per-slice buffers, so the sharing is purely a CPU-side memory
         # optimization and does not affect numerics.
-        down_proj_lora.lora_a = [gate_up_a, down_a, gate_up_a]
-        down_proj_lora.lora_b = [w1_b, down_b, w3_b]
+        module_lora.lora_a = [gate_up_a, down_a, gate_up_a]
+        module_lora.lora_b = [w1_b, down_b, w3_b]
         # Drop the redundant base_layer entry to avoid double pin_memory
         # and to keep the activation path looking up only the wrapper key.
         self._pop_lora_weights(lora_model, [module_name + ".base_layer"])
@@ -1229,8 +1267,7 @@ class LoRAModelManager:
 
         local_num_experts = module.local_num_experts
         global_num_experts = module.global_num_experts
-        ep_rank = module.ep_rank
-        expert_start = ep_rank * local_num_experts
+        expert_start = module.local_expert_start
         expert_end = expert_start + local_num_experts
 
         def _slice_local(t: torch.Tensor | None) -> torch.Tensor | None:
@@ -1268,11 +1305,10 @@ class LoRAModelManager:
             return new_module_names
         global_num_experts = module.global_num_experts
         local_num_experts = module.local_num_experts
-        ep_rank = module.ep_rank
         if global_num_experts <= 0 or len(new_module_names) % global_num_experts != 0:
             return new_module_names
         per_expert = len(new_module_names) // global_num_experts
-        start = ep_rank * local_num_experts * per_expert
+        start = module.local_expert_start * per_expert
         end = start + local_num_experts * per_expert
         return new_module_names[start:end]
 
@@ -1295,6 +1331,7 @@ class LoRAModelManager:
             ep_rank=module.ep_rank,
             local_num_experts=module.local_num_experts,
             global_num_experts=module.global_num_experts,
+            local_start=module.local_expert_start,
         )
 
     def _get_lora_layer_weights(
