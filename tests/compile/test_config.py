@@ -1738,3 +1738,19 @@ def test_combo_kernel_defaults_without_inductor_deterministic_setting():
 
     assert config.inductor_compile_config["combo_kernels"] is True
     assert config.inductor_compile_config["benchmark_combo_kernel"] is True
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected_mb"), [("auto", 16), ("mnnvl", 16), ("trtllm", 1)]
+)
+def test_sm100_tp8_allreduce_fusion_cap_per_backend(monkeypatch, backend, expected_mb):
+    from vllm.platforms.interface import DeviceCapability
+
+    platform = SimpleNamespace(
+        is_cuda=lambda: True, get_device_capability=lambda: DeviceCapability(10, 0)
+    )
+    monkeypatch.setattr("vllm.platforms.current_platform", platform)
+    monkeypatch.setenv("VLLM_FLASHINFER_ALLREDUCE_BACKEND", backend)
+    sizes = PassConfig.default_fi_allreduce_fusion_max_size_mb()
+    assert sizes[8] == expected_mb
+    assert sizes[4] == 32
