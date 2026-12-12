@@ -419,6 +419,19 @@ def test_load_audio_unknown_backend_rejected(dummy_audio_bytes):
         load_audio(BytesIO(dummy_audio_bytes), sr=None, backend="not_a_backend")
 
 
+@pytest.mark.parametrize("backend", ["soundfile", "pyav", "torchcodec"])
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+def test_load_audio_rejects_non_finite_samples(backend, value):
+    if backend == "torchcodec":
+        pytest.importorskip("torchcodec")
+    samples = np.full(1600, 0.1, dtype=np.float32)
+    samples[800] = value
+    buffer = BytesIO()
+    sf.write(buffer, samples, 16000, format="WAV", subtype="FLOAT")
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        load_audio(BytesIO(buffer.getvalue()), sr=None, backend=backend)
+
+
 def test_load_audio_auto_falls_back_without_torchcodec(dummy_audio_bytes):
     """`auto` must fall back to the soundfile → PyAV chain when torchcodec
     is not importable."""
