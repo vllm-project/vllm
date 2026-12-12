@@ -108,6 +108,8 @@ Every plugin has three parts:
 
     Optionally, implement `get_moe_backends` to return the platform's MoE backends as a dict from name to `FusedMoEExperts` subclass. Names are lowercase with underscores and must not reuse an in-tree backend's; each is accepted by `--moe-backend`. With `--moe-backend auto`, the first backend in the dict whose `is_supported_config` accepts the layer is used ahead of the in-tree ones; if all are rejected, a warning lists the reasons. To change the FP8 weight layout at load time, define a static `prepare_fp8_weights` method on the class; without it, the loaded weights are used as is. Currently only FP8 MoE layers use these backends.
 
+    Override `supports_non_gated_moe()` to return `True` if the platform's MoE implementation supports non-gated activations such as `relu2_no_mul`. The default allows CUDA, ROCm, and XPU. Individual MoE backends and quantization methods still validate their supported activations.
+
     For out-of-tree EPLB, implement `supports_eplb()` and `check_and_update_eplb_config(parallel_config)` to select and validate policy and communicator names. An unset policy is `None` until this hook selects the platform default; preserve explicitly configured names. When EPLB is enabled, this hook selects the default communicator and validates names and configuration combinations; `EPLBConfig` enforces field types and numeric bounds. Built-in names retain their existing defaults and async communicator restrictions; a platform override owns validation of its custom names and combinations.
 
     To use an `EplbState` subclass, construct it in the plugin's worker or controller. The platform configuration hooks do not select the state class; the upstream `EPLBController` constructs the base `EplbState`.
