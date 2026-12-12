@@ -496,6 +496,32 @@ def test_compressed_slot_mapping_inherits_padded_token_slots():
 
 
 @requires_accelerator
+def test_compressed_slot_mapping_skips_null_block():
+    """Block 0 is the reserved null block. Even when callers pass non-PAD
+    token slots (e.g. arange_buffer in update_draft_decode_metadata), dummy
+    or padded requests mapped to block 0 must emit PAD (-1) so downstream
+    cache-insert kernels never clobber overlaid physical block 0.
+    """
+    device = torch.device(DEVICE_TYPE)
+    # Req 0: dummy/padded row pointing at null block 0;
+    # Req 1: live request pointing at physical block 5.
+    query_start_loc = torch.tensor([0, 4, 8], dtype=torch.int32, device=device)
+    seq_lens = torch.tensor([4, 4], dtype=torch.int32, device=device)
+    block_table = torch.tensor([[0], [5]], dtype=torch.int32, device=device)
+    slot_mapping = torch.arange(8, dtype=torch.int64, device=device)
+    compressed = get_compressed_slot_mapping(
+        8,
+        slot_mapping,
+        query_start_loc,
+        seq_lens,
+        block_table,
+        block_size=4,
+        compress_ratio=2,
+    )
+    assert compressed.tolist() == [-1, -1, -1, -1, -1, 5 * 4 + 0, -1, 5 * 4 + 1]
+
+
+@requires_accelerator
 def test_compressed_slot_mapping_dcp_uses_rank_local_state_positions():
     """Under DCP each rank writes only the states it owns, at the state's
     rank-local position."""
