@@ -174,9 +174,13 @@ def qr_clip_rel_tokens(
             col = chunk * BLOCK_E + e_idx
             proj = tl.load(table + tl.trans(r_cols) * W + col)
             pad = tl.load(table + D_REL * W + col)
-            rel = tl.dot(r, proj) + pad.to(tl.float32)
+            # `[BLOCK_E, BLOCK_H]`, the columns along the MFMA's rows: each
+            # store instruction then writes contiguous columns of a head row.
+            # `r @ proj` stores 8 bytes into each of 32 head rows per
+            # instruction, a third slower, with the same values.
+            rel = tl.dot(tl.trans(proj), tl.trans(r)) + tl.trans(pad).to(tl.float32)
             tl.store(
-                RelOut + t * H * E_PAD + heads * E_PAD + col,
+                RelOut + t * H * E_PAD + tl.trans(heads) * E_PAD + tl.trans(col),
                 rel.to(RelOut.dtype.element_ty),
-                h_mask,
+                tl.trans(h_mask),
             )
