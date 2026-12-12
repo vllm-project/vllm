@@ -38,6 +38,11 @@ _FP8ParamsT = tuple[
 
 
 class Fp8LinearKernel(LinearKernel[Fp8LinearLayerConfig], ABC):
+    # Kernels that require power-of-two (UE8M0) weight scales set this so the
+    # online methods round the scale up before quantizing. Off by default: the
+    # exact amax/fp8_max scale keeps full precision on kernels that accept it.
+    wants_ue8m0_weight_scale: bool = False
+
     def __init__(
         self, c: Fp8LinearLayerConfig, layer_param_names: Sequence[str]
     ) -> None:
