@@ -632,6 +632,26 @@ A `submit_load()` implementation receives its `TransferJob` un-materialized: pro
 - FS thread counts: tune `n_read_threads` and `n_write_threads` to the parallelism your storage can sustain. Reads are latency-sensitive on the prefill path, so prefer more read threads when prefill hit rates are high.
 - Sharing `root_dir` across runs: runs with the same model, `block_size`, parallelism layout, and dtype share files under the same `<digest>` subdirectory. Changing any of these produces a new subdirectory; old ones are orphaned but harmless. Delete them to reclaim disk. To share files between instances with different TP sizes, see [`canonical_layout`](#canonical-layout).
 
+### Comparing same-step load budgets
+
+The [tiering benchmark](https://github.com/vllm-project/vllm/blob/main/benchmarks/kv_offload/benchmark_tiering.py) accepts `--sync-load-budget-bytes` in `cpu` and `fs` modes. Omitting it preserves the connector default. The benchmark uses GuideLLM and `openai/gpt-oss-120b` with tensor parallel size 2.
+
+To compare asynchronous loads with a 2 GiB budget per GPU per scheduler step, run the same scenario twice from the repository root.
+
+```bash
+bench=benchmarks/kv_offload/benchmark_tiering.py
+python "$bench" --mode cpu --sync-load-budget-bytes 0 bench-scenario --scenario tight-c32
+python "$bench" --mode cpu --sync-load-budget-bytes 2147483648 bench-scenario --scenario tight-c32
+```
+
+Replace the example directories with the session directories printed by the two runs, in order.
+
+```bash
+python "$bench" compare benchmark_session_20261201_090000 benchmark_session_20261201_091000
+```
+
+Check that both runs completed successfully and recorded positive KV load bytes before comparing `ttft_p95` and throughput. The byte count sums `vllm:kv_offload_load_bytes_total` deltas across both load paths. A positive budget allows eligible hits to load in the same step. Hits that exceed the remaining budget still load asynchronously.
+
 ## Per-Request Selective Offload
 
 Individual requests can cap how many of their tokens are eligible for offload by setting `max_offload_tokens` in the request's `kv_transfer_params`. Only the first `max_offload_tokens` tokens of the request are offloaded; blocks beyond that point are skipped on the store path. This is useful when a known prefix (e.g., a system prompt or shared context) is worth caching but later request-specific tokens are not.
