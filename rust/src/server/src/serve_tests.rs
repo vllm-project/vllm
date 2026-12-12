@@ -24,7 +24,8 @@ use crate::config::{
 };
 use crate::{LlmSource, Server};
 
-/// An `Llm` that cannot take requests, and records whether it was shut down.
+/// An `Llm` that cannot take requests, fails for good when its generation
+/// readiness is checked, and records whether it was shut down.
 struct TestLlm {
     info: LlmInfo,
     health: watch::Sender<bool>,
@@ -80,7 +81,10 @@ impl Llm for TestLlm {
         &self,
         _timeout: std::time::Duration,
     ) -> Result<(), vllm_llm::NotReady> {
-        Ok(())
+        self.health.send_replace(false);
+        // Answer only once the server has reacted to the failure.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Err(vllm_llm::NotReady::EngineDead)
     }
 
     async fn generate_n(
@@ -215,4 +219,35 @@ async fn provided_llm_is_served_and_shut_down() {
     shutdown.cancel();
     server.await.expect("join server").expect("serve");
     assert!(shut_down.load(Ordering::SeqCst));
+}
+
+/// Requests in flight when the engine dies get their error response before the
+/// server exits, even under `--shutdown-timeout 0`.
+#[tokio::test]
+async fn engine_death_answers_in_flight_requests_before_exit() {
+    let model_dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )
+    .expect("write config.json");
+    let socket = model_dir.path().join("server.sock");
+    let mut config = server_config(model_dir.path(), &socket);
+    config.shutdown_timeout = Duration::ZERO;
+    let (llm, _) = TestLlm::tracked();
+    // Like `vllm-rs`, drop the runtime, and the connections on it, as soon as
+    // the server returns.
+    let server = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().expect("build runtime").block_on(
+            Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
+                .serve(CancellationToken::new()),
+        )
+    });
+
+    assert_eq!(
+        status_over_unix(&socket, "GET", "/health_generate", "").await,
+        503
+    );
+    let error = server.join().expect("join server").expect_err("engine death is fatal");
+    assert_eq!(error.to_string(), "LLM became permanently unhealthy");
 }
