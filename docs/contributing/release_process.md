@@ -38,6 +38,29 @@ Please note: **No feature work allowed for cherry picks**. All PRs that are cons
 
 ## Manual validations
 
+### Verify the published GitHub Release
+
+When publishing the stable release notes and assets, select the final Git tag
+(`vX.Y.Z`) in the release editor. Editing the release title alone can leave
+the notes and wheel downloads attached to the release candidate.
+
+After publishing, run this check with the intended final tag:
+
+```bash
+verify_stable_release() {
+    local tag="$1" metadata
+    metadata=$(gh release view "$tag" --repo vllm-project/vllm \
+        --json tagName,isDraft,isPrerelease \
+        --template '{{.tagName}} {{.isDraft}} {{.isPrerelease}}') || return 1
+    test "$metadata" = "$tag false false"
+}
+verify_stable_release vX.Y.Z
+```
+
+The check exits with a nonzero status if GitHub has no published release for
+the final tag or the release is still marked as a draft or prerelease.
+Check the expected wheel downloads on the final release page as well.
+
 ### E2E Performance Validation
 
 Before each release, we perform end-to-end performance validation to ensure no regressions are introduced. This validation uses the [vllm-benchmark workflow](https://github.com/pytorch/pytorch-integration-testing/actions/workflows/vllm-benchmark.yml) on PyTorch CI.
