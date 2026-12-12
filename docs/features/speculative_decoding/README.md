@@ -265,6 +265,28 @@ vllm serve <target-model> \
   }'
 ```
 
+#### DSpark
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `dspark_draft_topk` | `integer >= 1` | `None` | Evaluate the Markov projection only for the top-k base-logit candidates. Requires draft tensor parallel size 1. |
+| `dspark_draft_window` | `integer >= 0` | `None` | Recent tokens the DSpark draft attends to, on a backend that gathers a KV sink plus a recent window (`ROCM_AITER_FA_DSPARK`). The draft also reads the first KV page of the request as a sink. When unset it is `2048` if the draft runs `ROCM_AITER_FA_DSPARK`, which is the default for an UltraQuant target on gfx9 with AITER MHA. Other backends ignore it. `0` turns the window off, so the draft attends to the full context. It is rejected with an `ultraquant_4bit` target, because a full-context draft page does not fit the UltraQuant hybrid page. Target verification always sees the full context. |
+
+Example:
+
+```bash
+vllm serve <target-model> \
+  --attention-backend ULTRAQUANT \
+  --kv-cache-dtype ultraquant_4bit \
+  --speculative-config '{
+    "method": "dspark",
+    "num_speculative_tokens": 8,
+    "attention_backend": "ROCM_AITER_FA_DSPARK",
+    "kv_cache_dtype": "auto",
+    "dspark_draft_window": 2048
+  }'
+```
+
 ### Notes
 
 To scale probabilistic draft temperatures relative to each request's target

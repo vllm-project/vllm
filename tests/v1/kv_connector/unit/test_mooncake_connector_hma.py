@@ -155,6 +155,57 @@ def test_get_sw_clipped_blocks():
 
 
 @pytest.mark.cpu_test
+def test_get_sw_clipped_blocks_keeps_the_sink():
+    """A sliding-window group with a sink (the windowed DSpark draft) keeps
+    its leading sink block as well as the window."""
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashSlidingWindowManager,
+    )
+
+    block_size = 16
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_both",
+        block_size=block_size,
+    )
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=16, dtype=torch.float16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1000,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], spec),
+            make_kv_cache_group(
+                ["draft"],
+                DFlashSlidingWindowManager.layer_config(
+                    spec, sliding_window=128, sink_len=4
+                ),
+            ),
+        ],
+    )
+    scheduler = MooncakeConnectorScheduler(
+        vllm_config=vllm_config,
+        engine_id="test-engine",
+        kv_cache_config=kv_cache_config,
+    )
+    assert scheduler.blocks_per_sw == [0, 9]
+    assert scheduler.sink_blocks == (0, 1)
+
+    fa_blocks = list(range(20))
+    sw_blocks = list(range(100, 120))
+    clipped = scheduler.get_sw_clipped_blocks((fa_blocks, sw_blocks))
+    assert clipped[0] == fa_blocks
+    assert clipped[1] == sw_blocks[:1] + sw_blocks[-9:]
+    # A request within the sink plus the window is sent whole.
+    assert (
+        scheduler.get_sw_clipped_blocks((fa_blocks, sw_blocks[:10]))[1]
+        == (sw_blocks[:10])
+    )
+
+
+@pytest.mark.cpu_test
 def test_get_sw_clipped_blocks_noop_no_hma():
     """get_sw_clipped_blocks is a no-op when HMA is not required."""
     block_size = 16

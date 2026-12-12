@@ -21,6 +21,7 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -33,15 +34,25 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.ops.dspark_draft_window import (
+    DSPARK_DRAFT_SINK,
+    resolve_draft_window,
+)
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
-from .qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
+from .qwen3_dflash import (
+    DFlashQwen3DecoderLayer,
+    DFlashQwen3ForCausalLM,
+    DFlashQwen3Model,
+)
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
     maybe_prefix,
     process_eagle_weight,
 )
+
+logger = init_logger(__name__)
 
 
 class DSparkMarkovHead(nn.Module):
@@ -190,8 +201,42 @@ class DSparkConfidenceHead(nn.Module):
         return self.proj(x).squeeze(-1)
 
 
+def _uses_windowed_backend(vllm_config: VllmConfig) -> bool:
+    # The draft is built with its own cache dtype, so this cannot key off the
+    # target's ultraquant_4bit. It asks the selected backend whether it can
+    # gather a sink plus a recent window, which an UltraQuant target selects
+    # by default. No backend name is compared here.
+    backend = vllm_config.attention_config.backend
+    return backend is not None and backend.get_class().supports_kv_sink_window()
+
+
+def _draft_window(vllm_config: VllmConfig) -> int:
+    """Window of the draft's own attention, 0 when it sees the full context."""
+    return resolve_draft_window(
+        vllm_config.speculative_config,
+        windowed_backend=_uses_windowed_backend(vllm_config),
+    )
+
+
+class Qwen3DSparkDecoderLayer(DFlashQwen3DecoderLayer):
+    @staticmethod
+    def resolve_draft_window(
+        vllm_config: VllmConfig, sliding_window: int | None
+    ) -> tuple[int | None, int]:
+        # A checkpoint that already slides keeps its own window and sink-less
+        # cache.
+        if sliding_window is not None:
+            return sliding_window, 0
+        window = _draft_window(vllm_config)
+        if window == 0:
+            return None, 0
+        return window, DSPARK_DRAFT_SINK
+
+
 class Qwen3DSparkModel(DFlashQwen3Model):
     """DFlash Qwen3 backbone + DSpark Markov / confidence heads."""
+
+    decoder_layer_cls = Qwen3DSparkDecoderLayer
 
     def __init__(
         self,
@@ -218,6 +263,19 @@ class Qwen3DSparkModel(DFlashQwen3Model):
             ),
         )
         self.confidence_head: DSparkConfidenceHead | None = None
+        window = _draft_window(vllm_config)
+        if window:
+            logger.info_once(
+                "DSpark draft attends to its first KV page plus the last %d "
+                "tokens, and its cache keeps only that span.",
+                window,
+            )
+        elif _uses_windowed_backend(vllm_config):
+            logger.info_once(
+                "DSpark draft window is off (dspark_draft_window=0): the draft "
+                "attends to the full context and its KV cache grows with the "
+                "sequence."
+            )
         if getattr(config, "enable_confidence_head", False):
             with_markov = getattr(config, "confidence_head_with_markov", False)
             input_dim = config.hidden_size

@@ -23,6 +23,7 @@ from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
+    clip_sliding_window_blocks,
     clip_ssm_state_blocks,
     get_current_attn_backends,
 )
@@ -655,6 +656,10 @@ def _validate_mamba_specs(specs: Collection[MambaSpec]) -> MambaSpec | None:
 class MoRIIOConnectorScheduler:
     """Implementation of Scheduler side methods."""
 
+    # Per transfer group, leading blocks a sliding-window group keeps readable
+    # below its window; empty when no group keeps any.
+    sink_blocks: tuple[int, ...] = ()
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -778,6 +783,9 @@ class MoRIIOConnectorScheduler:
             cdiv(n_tokens, block_size) + 1 if n_tokens else 0
             for n_tokens, block_size in sw_sizes_tokens
         ]
+        self.sink_blocks = tuple(
+            g.num_sink_blocks for g in kv_cache_config.transfer_groups
+        )
         # Per-group block size over transfer_groups (matching blocks_per_sw and
         # the connector's block payload), used to clamp each full-attention group
         # to its prompt length on the WRITE save path.
@@ -897,7 +905,13 @@ class MoRIIOConnectorScheduler:
         if not self._is_hma_required:
             return [list(blocks) for blocks in block_ids]
         return [
-            blocks[-self.blocks_per_sw[i] :] if self.blocks_per_sw[i] > 0 else blocks
+            clip_sliding_window_blocks(
+                list(blocks),
+                self.blocks_per_sw[i],
+                self.sink_blocks[i] if self.sink_blocks else 0,
+            )
+            if self.blocks_per_sw[i] > 0
+            else blocks
             for i, blocks in enumerate(block_ids)
         ]
 

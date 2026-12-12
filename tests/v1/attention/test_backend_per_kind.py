@@ -101,6 +101,7 @@ def test_sliding_window_spec_unifies_without_padding(
         head_size_v=128,
         layer_name="layer.0",
         is_draft_layer=True,
+        kv_sink_len=0,
     )
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -163,6 +164,7 @@ def test_target_sliding_window_skip_page_size_padded(
         head_size_v=128,
         layer_name="layer.0",
         is_draft_layer=False,
+        kv_sink_len=0,
     )
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -191,6 +193,7 @@ def _draft_sw_layer(kv_cache_dtype: str, dtype: torch.dtype) -> SimpleNamespace:
         head_size_v=128,
         layer_name="draft.layers.0.self_attn.attn",
         is_draft_layer=True,
+        kv_sink_len=0,
     )
 
 
@@ -379,3 +382,42 @@ def test_hisparse_device_buffer_covers_speculative_window():
     )
     with pytest.raises(ValueError, match="expected at least 512"):
         ResolvedHiSparseConfig.from_vllm_config(vllm_config, model_top_k=128)
+
+
+def test_dspark_sink_draft_fits_hybrid_page_on_the_dflash_manager():
+    """The windowed DSpark draft gets the same hybrid-page fit, on the
+    tail-only DFlash manager with its sink."""
+    from vllm.v1.attention.backends.rocm_aiter_fa_dspark import (
+        AiterFlashAttentionDSparkBackend,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashSlidingWindowManager,
+    )
+
+    manager_block = 3136
+    target_spec = _ultraquant_target_spec(manager_block)
+    layer = _draft_sw_layer("auto", torch.bfloat16)
+    layer.attn_backend = AiterFlashAttentionDSparkBackend
+    layer.kv_sink_len = 4
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            block_size=manager_block,
+            skip_page_size_padded=None,
+            mamba_page_size_padded=target_spec.page_size_bytes,
+        ),
+        speculative_config=SimpleNamespace(
+            speculator_config=SimpleNamespace(projects_context_kv=True)
+        ),
+        num_speculative_tokens=7,
+        max_concurrent_batches=1,
+        num_lookahead_tokens=0,
+    )
+    draft_config = Attention.get_kv_cache_config(layer, vllm_config)
+    assert draft_config is not None
+    assert draft_config.manager_cls is DFlashSlidingWindowManager
+    assert draft_config.spec.block_size == 784
+    assert draft_config.spec.page_size_bytes == target_spec.page_size_bytes
+    assert (
+        DFlashSlidingWindowManager.num_sink_blocks(draft_config.manager_config, 784)
+        == 1
+    )

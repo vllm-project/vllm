@@ -620,6 +620,113 @@ def test_dflash_window_chunk_after_load_backs_only_its_tail(
     assert num_free_blocks - block_pool.get_num_free_blocks() == num_blocks
 
 
+def test_dflash_sink_is_backed_and_kept():
+    """A sink keeps the leading block backed from the first allocation, and
+    freeing past the window never reaches it."""
+    manager = new_dflash_window_manager(
+        new_dflash_window_layer(sink_len=1), num_gpu_blocks=32
+    )
+    block_pool = manager.block_pool
+    num_free_blocks = block_pool.get_num_free_blocks()
+
+    # 40 tokens with a 10-token tail back blocks 7..9, and the sink block 0.
+    num_blocks = manager.get_num_blocks_to_allocate("r", 40, [], 0, 0, 40)
+    manager.allocate_new_blocks("r", 40, 40)
+    blocks = list(manager.req_to_blocks["r"])
+    assert [i for i, b in enumerate(blocks) if not b.is_null] == [0, 7, 8, 9]
+    assert num_free_blocks - block_pool.get_num_free_blocks() == num_blocks == 4
+
+    manager.remove_skipped_blocks("r", 40)
+    kept = manager.req_to_blocks["r"]
+    assert [i for i, b in enumerate(kept) if not b.is_null] == [0, 8, 9]
+    assert kept[0] is blocks[0] and blocks[0].ref_cnt == 1
+    # The sink counts as held: 11 blocks for 44 tokens, 3 already held.
+    assert manager.get_num_blocks_to_reserve("r", 44) == 11 - 3
+
+
+@pytest.mark.parametrize("num_external_tokens", [40, 43])
+def test_dflash_sink_is_backed_on_a_connector_load(num_external_tokens):
+    """A KV-connector load past the window backs the sink too, so the
+    connector fills it, and the count matches what is taken from the pool."""
+    manager = new_dflash_window_manager(
+        new_dflash_window_layer(sink_len=1), num_gpu_blocks=32
+    )
+    block_pool = manager.block_pool
+    num_free_blocks = block_pool.get_num_free_blocks()
+    num_blocks = manager.get_num_blocks_to_allocate(
+        "r", num_external_tokens, [], num_external_tokens, 0, num_external_tokens
+    )
+    manager.add_local_computed_blocks("r", [], 0, num_external_tokens)
+    manager.allocate_external_computed_blocks("r", 0, num_external_tokens)
+    manager.allocate_new_blocks("r", num_external_tokens, num_external_tokens)
+    blocks = manager.req_to_blocks["r"]
+    held = [i for i, b in enumerate(blocks) if not b.is_null]
+    assert held[0] == 0
+    assert held[1] == (num_external_tokens - 8 + 1) // 4
+    assert num_free_blocks - block_pool.get_num_free_blocks() == num_blocks
+
+
+def test_dflash_sink_adds_its_blocks_to_the_admission_cap():
+    plain = new_dflash_window_layer(num_speculative_tokens=2).manager_config
+    sink = new_dflash_window_layer(num_speculative_tokens=2, sink_len=5).manager_config
+    assert DFlashSlidingWindowManager.num_sink_blocks(sink, 4) == 2
+    plain_cap = DFlashSlidingWindowManager.max_admission_blocks(plain, 4, 100, 1000)
+    assert plain_cap is not None
+    assert (
+        DFlashSlidingWindowManager.max_admission_blocks(sink, 4, 100, 1000)
+        == plain_cap + 2
+    )
+    # The reach is the window's, as for plain sliding window: the sink is
+    # reported on its own, so the worker and connectors keep it.
+    assert DFlashSlidingWindowManager.sliding_window_reach(sink) == 7
+    assert DFlashSlidingWindowManager.prefix_cacheable(sink)
+
+
+@pytest.mark.parametrize(
+    ("cached", "max_length", "hit_blocks"),
+    [
+        ({0, 8, 9}, 40, [0, 8, 9]),
+        ({8, 9}, 40, []),  # no sink, no hit: the drafter reads it
+        ({0}, 24, [0]),  # the hit ends below the window: only the sink
+        (set(), 24, []),
+    ],
+)
+def test_dflash_sink_hit_needs_the_cached_sink(cached, max_length, hit_blocks):
+    block_size = 4
+    block_pool = BlockPool(
+        num_gpu_blocks=32, enable_caching=True, hash_block_size=block_size
+    )
+    block_hashes = [BlockHash(str(i).encode()) for i in range(10)]
+    for i in cached:
+        block_pool.cached_block_hash_to_block.insert(
+            make_block_hash_with_group_id(block_hashes[i], 0), block_pool.blocks[i + 10]
+        )
+    (blocks,), hit_length = DFlashSlidingWindowManager.find_longest_cache_hit(
+        block_hashes=block_hashes,
+        max_length=max_length,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=block_size,
+        manager_config=new_dflash_window_layer(sink_len=1).manager_config,
+        alignment_tokens=block_size,
+        num_request_tokens=41,
+    )
+    expected_len = max_length // block_size if hit_blocks else 0
+    assert hit_length == expected_len * block_size
+    assert [b.block_id for b in blocks] == [
+        i + 10 if i in hit_blocks else 0 for i in range(expected_len)
+    ]
+
+
+def test_dflash_sink_is_kept_by_sparse_retention():
+    config = new_dflash_window_layer(sink_len=1).manager_config
+    mask = DFlashSlidingWindowManager.reachable_block_mask(
+        0, 10, 4, 4, config, retention_interval=0, reachable_boundaries=[39]
+    )
+    assert mask is not None
+    assert [i for i, keep in enumerate(mask) if keep] == [0, 8]
+
+
 def get_chunked_local_attention_manager(
     chunked_local_attention_spec,
     block_pool,

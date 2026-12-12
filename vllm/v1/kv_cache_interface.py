@@ -878,6 +878,10 @@ class KVCacheGroup:
         return self.manager_cls.sliding_window_reach(self.manager_config)
 
     @property
+    def num_sink_blocks(self) -> int:
+        return self.manager_cls.num_sink_blocks(self.manager_config, self.block_size)
+
+    @property
     def uses_slot_mapping(self) -> bool:
         return self.manager_cls.uses_slot_mapping and any(
             spec.uses_slot_mapping for spec in self.distinct_specs
