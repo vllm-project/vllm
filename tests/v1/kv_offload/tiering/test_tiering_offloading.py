@@ -1187,6 +1187,17 @@ class TestTieringOffloadingManager:
         assert sorted(restored) == list(range(len(keys)))
         assert self.primary_tier.get_num_available_chunks() == 5
 
+    def test_window_reads_share_the_pool(self, manager_setup, monkeypatch):
+        keys = to_keys(range(7))
+        self._start_windowed_load(keys)
+        submit = MagicMock(wraps=self.secondary_tier1.submit_load)
+        monkeypatch.setattr(self.secondary_tier1, "submit_load", submit)
+        self._simulate_on_schedule_end()
+        batches = [call.args[0].requested_keys for call in submit.call_args_list]
+        assert [list(batch) for batch in batches] == [keys[:2], keys[2:3]]
+        self.manager.on_request_finished(_CTX)
+        self._simulate_on_schedule_end()
+
     def test_windowed_load_late_miss_releases_pins(self, manager_setup):
         keys = to_keys(range(8))
         self._start_windowed_load(keys)

@@ -20,6 +20,7 @@ Key Design Principles:
 """
 
 import functools
+import math
 import threading
 import time
 from collections import deque
@@ -1378,8 +1379,24 @@ class TieringOffloadingManager(OffloadingManager):
             return LookupResult.RETRY, None
         return LookupResult.HIT_PENDING, copy.tier_idx
 
+    def _promotion_batches(
+        self, entries: Iterable[PendingPromotion], parallelism: int
+    ) -> Iterable[PendingPromotion]:
+        """Let independent file reads within a window use the read pool."""
+        if not self.load_window_chunks or parallelism <= 1:
+            yield from entries
+            return
+        for entry in entries:
+            state = self._req_state.get(entry.req_context.req_id)
+            if state is None or state.windowed_load is None:
+                yield entry
+                continue
+            size = math.ceil(len(entry.keys) / parallelism)
+            for i in range(0, len(entry.keys), size):
+                yield PendingPromotion(entry.req_context, entry.keys[i : i + size])
+
     def _flush_pending_promotions(self) -> None:
-        """Submit one batched submit_load() per (tier, request).
+        """Submit promotions grouped by tier and request.
 
         Called from on_schedule_end() at the end of each scheduler step,
         flushing all promotions queued by commit_hits() and serve claims.
@@ -1390,7 +1407,8 @@ class TieringOffloadingManager(OffloadingManager):
         for tier_idx, pending_by_ctx in self._pending_load_submissions.items():
             tier = self.secondary_tiers[tier_idx]
             alloc_fn = functools.partial(self._promotion_allocation, tier_idx)
-            for entry in pending_by_ctx.values():
+            entries = pending_by_ctx.values()
+            for entry in self._promotion_batches(entries, tier.load_window_parallelism):
                 job_id = self._next_job_id()
                 job_metadata = TieringTransferJob(
                     is_promotion=True,
