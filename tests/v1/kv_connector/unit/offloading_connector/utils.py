@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -45,6 +45,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -504,6 +507,7 @@ class RequestRunner:
         skip_reading_prefix_cache: bool = False,
         req_id: str | None = None,
         resumable: bool = False,
+        kv_hints: "KvHintsEnvelope | None" = None,
     ):
         if req_id is None:
             self.req_id += 1
@@ -522,6 +526,7 @@ class RequestRunner:
             pooling_params=None,
             block_hasher=self._block_hasher,
             resumable=resumable,
+            kv_hints=kv_hints,
         )
         if kv_transfer_params is not None:
             req.kv_transfer_params = kv_transfer_params
