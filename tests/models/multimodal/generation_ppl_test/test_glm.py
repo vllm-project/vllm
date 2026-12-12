@@ -8,7 +8,15 @@ from tests.models.utils import GenerateModelInfo
 from .ppl_utils import vqa_ppl_test
 
 MODELS = [
-    (GenerateModelInfo("zai-org/GLM-OCR", hf_ppl=13.885052680969238), 28),
+    (
+        GenerateModelInfo(
+            "zai-org/GLM-OCR",
+            # <|begin_of_image|> and <|end_of_image|> are image layout tokens.
+            ignore_token_ids=[59256, 59257],
+            hf_ppl=12.498954772949219,
+        ),
+        28,
+    ),
 ]
 
 

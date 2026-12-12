@@ -4,6 +4,7 @@
 #![allow(clippy::doc_lazy_continuation)]
 
 use std::fmt::Display;
+use std::marker::PhantomData;
 use std::str::FromStr;
 
 use clap::Args;
@@ -72,31 +73,50 @@ impl<'de, const ON: bool> Deserialize<'de> for Fixed<ON> {
     }
 }
 
-/// Marker type for a Python integer setting that the Rust frontend implements
-/// only up to `MAX`, such as one fetch attempt per media URL. Parsing a larger
-/// value fails, on the CLI and in JSON args alike.
+/// Marker type for a Python numeric setting of type `T` that the Rust frontend
+/// implements only up to `MAX`, such as one fetch attempt per media URL, or a
+/// video pruning rate of 0 (no pruning). Parsing a larger value fails, on the
+/// CLI and in JSON args alike.
 ///
 /// Its CLI value parser is the setting's Python parser mapped through
 /// `try_from`, such as `parse_int.try_map(AtMost::<1>::try_from)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AtMost<const MAX: i64>;
+pub struct AtMost<const MAX: i64, T = i64>(PhantomData<T>);
+
+impl<const MAX: i64, T: PartialOrd + Display> AtMost<MAX, T> {
+    fn check(value: T, max: T) -> Result<Self, String> {
+        (value <= max).then_some(Self(PhantomData)).ok_or_else(|| {
+            format!("only values up to {max} are implemented in Rust frontend, not {value}")
+        })
+    }
+}
 
 impl<const MAX: i64> TryFrom<i64> for AtMost<MAX> {
     type Error = String;
 
     fn try_from(value: i64) -> Result<Self, Self::Error> {
-        (value <= MAX).then_some(Self).ok_or_else(|| {
-            format!("only values up to {MAX} are implemented in Rust frontend, not {value}")
-        })
+        Self::check(value, MAX)
     }
 }
 
-impl<'de, const MAX: i64> Deserialize<'de> for AtMost<MAX> {
+impl<const MAX: i64> TryFrom<f64> for AtMost<MAX, f64> {
+    type Error = String;
+
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        Self::check(value, MAX as f64)
+    }
+}
+
+impl<'de, const MAX: i64, T> Deserialize<'de> for AtMost<MAX, T>
+where
+    T: Deserialize<'de>,
+    Self: TryFrom<T, Error = String>,
+{
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        Self::try_from(i64::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+        Self::try_from(T::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 

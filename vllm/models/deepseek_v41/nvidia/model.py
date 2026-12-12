@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
     get_pcp_group,
@@ -584,10 +584,17 @@ class DeepseekV4DecoderLayer(nn.Module):
         ops/mhc_boundary.py), in place so captured graphs see reloads."""
         if self.hc_attn_boundary_weight is None:
             return
-        from .ops.mhc_boundary import prepare_boundary_weight
+        from .ops.mhc_boundary import prepare_boundary_weight, warmup_mhc_boundary
 
         self.hc_attn_boundary_weight.copy_(prepare_boundary_weight(self.hc_attn_fn))
         self.hc_ffn_boundary_weight.copy_(prepare_boundary_weight(self.hc_ffn_fn))
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None and vllm_config.kernel_config.enable_jit_warmup:
+            warmup_mhc_boundary(
+                self.hidden_size,
+                self.hc_sinkhorn_iters,
+                vllm_config.compilation_config.cudagraph_capture_sizes or [],
+            )
 
     def forward(
         self,

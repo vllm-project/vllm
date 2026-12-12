@@ -4,8 +4,9 @@ Initialized engine snapshots are an experimental way to trade local disk space
 and host privileges for a faster vLLM activation. Snapshot creation initializes
 the engine and records deterministic generation output before CRIU captures the
 process tree and CUDA state. Restore validates the saved environment, restores
-the engine, binds the HTTP server, and reproduces the recorded token and sampled
-token log probability before returning.
+the engine, and checks the recorded token and sampled-token log probability
+before binding HTTP. The controller repeats the check through the public API
+before returning.
 
 This path is intended for repeatedly activating the same model and engine
 configuration on the same machine. It is not a portable model artifact.
@@ -34,11 +35,15 @@ instead keeps the same state laid out flat inside the artifact.
 
 ## Requirements
 
-Snapshots currently require:
+The `vllm snapshot create/restore` CLI currently requires:
 
 - Linux on x86-64 with one NVIDIA GPU.
 - TP1 with one unauthenticated plaintext HTTP server. Other parallel sizes,
   TLS, middleware, Unix sockets, and speculative decoding are unsupported.
+- A local executor (`mp`, `uni`, or the default). Ray, external launchers and
+  custom executors are unsupported.
+- The CLI rejects `--kv-transfer-config` and `--checkpoint-prepare-on-startup`;
+  `vllm snapshot create` owns checkpoint preparation and weight release.
 - Because snapshot mode requires an unauthenticated plaintext HTTP server, use
   a trusted host or network boundary, or external controls. See the vLLM
   [Security guide](../usage/security.md).
@@ -139,22 +144,22 @@ Stop and remove it only after the restored API server is no longer needed.
 
 Create initializes the engine, records a one-token canary, releases and reloads
 weights and KV cache to rehearse restore, then releases them again for capture.
-The manifest is published only after CRIU completes and the
-source tree stops. Once the images are written create stages the generated
-files the image still reopens by path; the process that compiled them no longer
-exists, so nothing can rewrite those bytes while they are copied.
-Creation is offline preparation and is not part of restore latency.
+Preparation and recovery also await the existing communicator checkpoint hooks.
+The manifest is published only after CRIU completes and the source tree stops.
+Once the images are written, create stages the generated files the image still
+reopens by path; the process that compiled them no longer exists, so nothing
+can rewrite those bytes while they are copied. Creation is offline preparation
+and is not part of restore latency.
 
 The private `0700` artifact contains process memory, CUDA state, engine
-arguments, compatibility identity, canary output, and the generated files
-the image reopens by path; its manifest is `0600`. Literal API keys and
-Hugging Face tokens are redacted from the manifest's engine arguments. The
-manifest records selected environment names plus deterministic name-bound
-fingerprints, not their values. The protected CRIU artifact can still
-contain process secrets, so treat it as sensitive data. Restore reloads
-model files and KV cache before binding HTTP, then reproduces the canary or
-tears down the restored tree. The inspect command prints that identity and
-canary without executing the saved process.
+arguments, compatibility identity, canary output, and the generated files the
+image reopens by path; its manifest is `0600`. Literal API keys and Hugging
+Face tokens are redacted from the manifest's engine arguments. The manifest
+records selected environment names plus deterministic name-bound fingerprints,
+not their values. The protected CRIU artifact can still contain process
+secrets, so treat it as sensitive data. Restore reloads model files and KV
+cache, then validates the canary before binding HTTP. The inspect command
+prints that identity and canary without executing the saved process.
 
 ## Restore behavior
 
@@ -164,10 +169,15 @@ paths the artifact carries are reproduced from it: a missing file is written
 back, a file that exists with the captured content is left alone, and a file
 whose content differs fails the restore instead of being overwritten. Anything
 that step wrote is removed again when the restore later fails. After CRIU
-restores the process tree, vLLM releases the saved engine to bind the requested
-HTTP address and checks the first generated token and sampled-token log
-probability against the snapshot canary. The command returns only after that
-check passes. The restored API server continues to run as a detached process.
+restores the process tree, vLLM completes communicator and memory recovery and
+checks the snapshot canary on the private engine. Only then does it bind the
+requested HTTP address. The command returns after a second canary check through
+HTTP. The restored API server continues to run as a detached process.
+
+A failed engine preparation or recovery terminates the attempt without opening
+HTTP. The artifact's `error.json` records the phase and error before worker
+cleanup, since the restored process's launch-log streams are detached. Each
+activation clears the previous recovery error before attempting recovery.
 
 The pre-release port probe is best-effort only. It neither reserves the port
 nor authenticates the listener that appears afterward.
@@ -181,6 +191,20 @@ solely because its PID appears in the manifest, since PIDs can be reused.
 
 The artifact is reusable after its previous restored tree stops. Only one
 snapshot or external CRIU operation may use a shared `/dev/shm` mount at a time.
+
+## Relationship to `/checkpoint/*` endpoints
+
+`vllm snapshot create`/`restore` and the `/checkpoint/prepare`,
+`/checkpoint/status`, and `/checkpoint/restore` HTTP endpoints share the same
+engine checkpoint lifecycle, but differ in what they release and allow:
+
+- `vllm snapshot create` releases both model weights and KV cache (sleep level
+  2), refuses capture while a weight update is incomplete, and rejects
+  `--kv-transfer-config`, `--checkpoint-prepare-on-startup`, and non-local
+  executors up front. A failed prepare or restore terminates the engine without
+  opening HTTP.
+- The `/checkpoint/*` endpoints keep model weights resident, release and
+  restore only the KV cache, and support compatible KV connectors.
 
 ## Tradeoffs and limitations
 
