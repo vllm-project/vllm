@@ -55,14 +55,35 @@ module prefix and decoder layer indices before constructing quantized layers.
     time from the backends available on the current platform (CUTLASS,
     FlashInfer, Marlin, and others). On GPUs without a supported native FP4
     GEMM kernel, vLLM falls back to weight-only (W4A16) execution via Marlin
-    and logs a warning; this may reduce throughput for compute-heavy
-    workloads. Use `--linear-backend` to override the automatic selection
+    and logs a warning. This may reduce throughput
+    for compute-heavy workloads. Use `--linear-backend` to override the automatic selection
     (this replaces the deprecated `VLLM_NVFP4_GEMM_BACKEND` environment
     variable). Values relevant to NVFP4 include `cutlass`,
     `flashinfer_cutlass`, `flashinfer_cutedsl`, `flashinfer_trtllm`,
     `flashinfer_cudnn`, and `marlin`; see `KernelConfig` on the
     [Engine Arguments](../../configuration/engine_args.md) page and shown by
     `vllm serve --help=KernelConfig`.
+
+    On SM120 and SM121, eligible Mamba2 input and output projections use
+    Marlin for ModelOpt NVFP4 weights with FP16 or BF16 activations. This
+    Mamba2-specific choice takes precedence over `--linear-backend`; attention
+    and MoE layers keep their configured backends. The choice applies to both
+    prefill and decode and uses one Marlin weight representation. LoRA,
+    batch-invariant mode and listing `MarlinNvFp4LinearKernel` in
+    `VLLM_DISABLED_KERNELS` retain their existing selection.
+
+    On SM121 (GB10), Marlin also uses tuned prefill and decode launch
+    profiles, sized by the device's SM count, for GEMMs with N=18560/K=4096,
+    N=4096/K=8192 or N=10368/K=4096. On SM120, a measured subset covers the
+    first two shapes: input parts of at most 8 rows, grouped input prefill
+    parts of at least 256 rows using 64-row tiles, output decode where
+    eligible, and output sizes of 81–96 and 113–127 rows. The profiles apply
+    to any Marlin call of at most 8192 rows with one of these shapes, BF16
+    activations and output, NVFP4 weights with FP8 group-16 scales, contiguous
+    activations, FP32 reduction without atomic adds, and no bias or zero
+    points, independently of Mamba2 backend selection. Other calls,
+    batch-invariant mode and insufficient workspace or shared memory keep
+    ordinary Marlin dispatch.
 
 !!! note
     For models quantized to MXFP8 with BF16 activations on SM100-family GPUs,

@@ -10,6 +10,7 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
     prepare_fp4_layer_for_marlin,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.platforms import current_platform
 
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 
@@ -38,12 +39,15 @@ class MarlinNvFp4LinearKernel(NvFp4LinearKernel):
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        logger.warning_once(
-            "Your GPU does not have native support for FP4 computation but "
-            "FP4 quantization is being used. Weight-only FP4 compression "
-            "will be used leveraging the Marlin kernel. This may degrade "
-            "performance for compute-heavy workloads."
-        )
+        if current_platform.has_device_capability(100):
+            logger.info_once("Using Marlin for NVFP4 weight-only GEMM.")
+        else:
+            logger.warning_once(
+                "Your GPU does not have native support for FP4 computation but "
+                "FP4 quantization is being used. Weight-only FP4 compression "
+                "will be used leveraging the Marlin kernel. This may degrade "
+                "performance for compute-heavy workloads."
+            )
         prepare_fp4_layer_for_marlin(layer)
 
     def apply_weights(
