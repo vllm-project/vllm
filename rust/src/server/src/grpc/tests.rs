@@ -27,7 +27,7 @@ use tonic_health::pb::health_check_response::ServingStatus as HealthServingStatu
 use tonic_health::pb::health_client::HealthClient;
 use tonic_health::server::health_reporter;
 use tower::service_fn;
-use vllm_chat::multimodal::{MmLimitPerPrompt, MmLimitSpec, MmModality};
+use vllm_chat::multimodal::{MmLimitPerPrompt, MmLimitSpec, MmModality, MmProcessorCache};
 use vllm_chat::{
     ChatBackend, ChatLlm, ChatRenderer, ChatRequest, ChatTextBackend, DefaultChatOutputProcessor,
     DynChatOutputProcessor, DynChatRenderer, NewChatOutputProcessorOptions, ParserSelection,
@@ -62,7 +62,7 @@ use vllm_engine_core_client::test_utils::{
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId, TransportMode};
 use vllm_llm::EngineCoreLlm;
 use vllm_metrics::METRICS;
-use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
+use vllm_mm_cache::{MmCacheConfig, MmHandouts, MmProcessorShmCache};
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, SamplingHints, TextBackend};
 use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
@@ -502,15 +502,8 @@ async fn setup_grpc_service_with_state<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    let (state, engine_health, engine_task) = setup_app_state_with_chat(
-        engine_id,
-        ready,
-        backend,
-        |chat| chat,
-        configure_state,
-        script,
-    )
-    .await;
+    let (state, engine_health, engine_task) =
+        setup_app_state_with_chat(engine_id, ready, backend, None, configure_state, script).await;
     (
         InferenceServer::new(InferenceServiceImpl::new(state.clone()))
             .max_decoding_message_size(crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES),
@@ -531,24 +524,16 @@ async fn setup_app_state_with_engine_script<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    setup_app_state_with_chat(
-        engine_id,
-        ready,
-        backend,
-        |chat| chat,
-        |state| state,
-        script,
-    )
-    .await
+    setup_app_state_with_chat(engine_id, ready, backend, None, |state| state, script).await
 }
 
-/// Like [`setup_app_state_with_engine_script`], with `customize` applied to
-/// the chat LLM and `configure_state` to the state.
+/// Like [`setup_app_state_with_engine_script`], with the shm processor cache
+/// wired as `build_state` does and `configure_state` applied to the state.
 async fn setup_app_state_with_chat<F>(
     engine_id: impl Into<EngineId>,
     ready: EngineCoreReadyResponse,
     backend: Arc<dyn ChatTextBackend>,
-    customize: impl FnOnce(ChatLlm) -> ChatLlm,
+    mm_cache: Option<Arc<MmProcessorCache>>,
     configure_state: impl FnOnce(AppState) -> AppState,
     script: F,
 ) -> (Arc<AppState>, EngineHealth, MockEngineTask)
@@ -576,13 +561,16 @@ where
     )
     .await
     .expect("connect client");
-    let llm = EngineCoreLlm::new(client);
+    let llm = EngineCoreLlm::new(client)
+        .with_mm_handouts(mm_cache.clone().map(|cache| cache as Arc<dyn MmHandouts>));
     let engine_health = EngineHealth::subscribe(&llm);
 
-    let chat = ChatLlm::from_shared_backend(llm, backend).with_served_model_name("test-model");
+    let chat = ChatLlm::from_shared_backend(llm, backend)
+        .with_served_model_name("test-model")
+        .with_mm_processor_cache(mm_cache);
     let state = Arc::new(configure_state(AppState::new(
         vec!["test-model".to_string()],
-        customize(chat),
+        chat,
     )));
     (state, engine_health, engine_task)
 }
@@ -1428,12 +1416,11 @@ async fn prompt_media_keeps_cpu_kwargs_with_the_shm_processor_cache() {
         .expect("create shm cache"),
     );
     cache.set_n_readers(1);
-    let state_cache = Arc::clone(&cache);
     let (state, engine_health, engine_task) = setup_app_state_with_chat(
         b"engine-grpc-prompt-media-shm",
         default_ready_response(),
         multimodal_backend(),
-        |chat| chat.with_mm_processor_cache(Some(state_cache)),
+        Some(Arc::clone(&cache)),
         |state| state,
         |dealer, push| {
             boxed_test_future(async move {
