@@ -12,6 +12,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::ConnectInfo;
 use axum::routing::get;
+use expect_test::expect;
 use openssl::asn1::Asn1Time;
 use openssl::bn::{BigNum, MsbOption};
 use openssl::ec::{EcGroup, EcKey};
@@ -27,9 +28,12 @@ use tokio::net::TcpStream;
 use tokio_openssl::SslStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{HttpListenerMode, TlsConfig};
+use crate::config::{
+    DEFAULT_H11_MAX_HEADER_COUNT, DEFAULT_H11_MAX_INCOMPLETE_EVENT_SIZE, HttpListenerMode,
+    RequestHeadLimits, TlsConfig,
+};
 use crate::listener::{Listener, MaybeTlsListener};
-use crate::{ConnectionTimeouts, serve_connections, tls};
+use crate::{ConnectionSettings, serve_connections, tls};
 
 // ============================================================================
 // Test infrastructure
@@ -254,22 +258,26 @@ fn build_tls(certs: &TestCerts, cert: &str, key: Option<&str>) -> TlsConfig {
     }
 }
 
-/// Generous per-connection timeouts that never fire during the fast tests.
-const TEST_TIMEOUTS: ConnectionTimeouts = ConnectionTimeouts {
+/// Per-connection settings whose timeouts never fire during the fast tests.
+const TEST_SETTINGS: ConnectionSettings = ConnectionSettings {
     header_read: Duration::from_secs(5),
     keep_alive_enabled: true,
+    head_limits: RequestHeadLimits {
+        max_headers: DEFAULT_H11_MAX_HEADER_COUNT,
+        max_size: DEFAULT_H11_MAX_INCOMPLETE_EVENT_SIZE,
+    },
 };
 
 async fn spawn_server(tls_config: Option<TlsConfig>) -> (String, CancellationToken) {
-    spawn_server_with_timeouts(tls_config, TEST_TIMEOUTS).await
+    spawn_server_with_settings(tls_config, TEST_SETTINGS).await
 }
 
 /// Bind an ephemeral listener and serve a trivial router via the production
 /// listener/connection path. The listener is bound (and thus accepting into the
 /// backlog) before returning, so a client may connect immediately without a sleep.
-async fn spawn_server_with_timeouts(
+async fn spawn_server_with_settings(
     tls_config: Option<TlsConfig>,
-    timeouts: ConnectionTimeouts,
+    settings: ConnectionSettings,
 ) -> (String, CancellationToken) {
     let listener = Listener::bind(&HttpListenerMode::BindTcp {
         host: "127.0.0.1".to_string(),
@@ -292,7 +300,7 @@ async fn spawn_server_with_timeouts(
             Some(context) => MaybeTlsListener::tls(listener, context),
             None => MaybeTlsListener::plain(listener),
         };
-        let _ = serve_connections(listener, app, server_shutdown.cancelled_owned(), timeouts).await;
+        let _ = serve_connections(listener, app, server_shutdown.cancelled_owned(), settings).await;
     });
     (addr, shutdown)
 }
@@ -562,11 +570,12 @@ async fn tls_handshake_timeout_drops_silent_client() {
 #[tokio::test]
 async fn keep_alive_timeout_closes_idle_connection() {
     // Idle keep-alive connection must be closed at the deadline.
-    let timeouts = ConnectionTimeouts {
+    let settings = ConnectionSettings {
         header_read: Duration::from_millis(150),
         keep_alive_enabled: true,
+        ..TEST_SETTINGS
     };
-    let (addr, shutdown) = spawn_server_with_timeouts(None, timeouts).await;
+    let (addr, shutdown) = spawn_server_with_settings(None, settings).await;
 
     let mut tcp = TcpStream::connect(&addr).await.expect("connect");
     // No `Connection: close`, so it stays alive until the idle deadline.
@@ -597,11 +606,12 @@ async fn keep_alive_timeout_closes_idle_tls_connection() {
     // The keep-alive idle bound lives in serve_connections, below TLS; assert it
     // still fires through tls-listener's post-handshake SslStream, not just plaintext.
     let certs = TestCerts::generate();
-    let timeouts = ConnectionTimeouts {
+    let settings = ConnectionSettings {
         header_read: Duration::from_millis(150),
         keep_alive_enabled: true,
+        ..TEST_SETTINGS
     };
-    let (addr, shutdown) = spawn_server_with_timeouts(Some(server_tls(&certs, 0)), timeouts).await;
+    let (addr, shutdown) = spawn_server_with_settings(Some(server_tls(&certs, 0)), settings).await;
 
     let mut stream = connect_tls(&certs, &addr, None).await.expect("handshake");
     // No `Connection: close`, so the connection stays alive until the idle deadline.
@@ -632,11 +642,12 @@ async fn keep_alive_timeout_closes_idle_tls_connection() {
 #[tokio::test]
 async fn idle_timeout_closes_silent_client() {
     // Silent client closed by the header-read timeout (http1-only arms it from byte 0).
-    let timeouts = ConnectionTimeouts {
+    let settings = ConnectionSettings {
         header_read: Duration::from_millis(150),
         keep_alive_enabled: true,
+        ..TEST_SETTINGS
     };
-    let (addr, shutdown) = spawn_server_with_timeouts(None, timeouts).await;
+    let (addr, shutdown) = spawn_server_with_settings(None, settings).await;
 
     let mut tcp = TcpStream::connect(&addr).await.expect("connect");
     let mut buf = [0u8; 1];
@@ -651,11 +662,12 @@ async fn idle_timeout_closes_silent_client() {
 #[tokio::test]
 async fn keep_alive_zero_disables_keep_alive() {
     // 0 disables keep-alive (serve, then close), like uvicorn's timeout_keep_alive=0.
-    let timeouts = ConnectionTimeouts {
+    let settings = ConnectionSettings {
         header_read: Duration::from_secs(5),
         keep_alive_enabled: false,
+        ..TEST_SETTINGS
     };
-    let (addr, shutdown) = spawn_server_with_timeouts(None, timeouts).await;
+    let (addr, shutdown) = spawn_server_with_settings(None, settings).await;
 
     let mut tcp = TcpStream::connect(&addr).await.expect("connect");
     tcp.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
@@ -683,11 +695,12 @@ async fn keep_alive_zero_disables_keep_alive() {
 async fn disabled_keep_alive_still_closes_silent_client() {
     // Even with keep-alive off, the head read stays bounded, so a silent client
     // is dropped rather than held open.
-    let timeouts = ConnectionTimeouts {
+    let settings = ConnectionSettings {
         header_read: Duration::from_millis(150),
         keep_alive_enabled: false,
+        ..TEST_SETTINGS
     };
-    let (addr, shutdown) = spawn_server_with_timeouts(None, timeouts).await;
+    let (addr, shutdown) = spawn_server_with_settings(None, settings).await;
 
     let mut tcp = TcpStream::connect(&addr).await.expect("connect");
     let mut buf = [0u8; 1];
@@ -696,5 +709,132 @@ async fn disabled_keep_alive_still_closes_silent_client() {
         matches!(read, Ok(Ok(0)) | Ok(Err(_))),
         "disabled keep-alive must still close a silent client (got {read:?})"
     );
+    shutdown.cancel();
+}
+
+/// Send `head` on a new connection and return the response status line.
+async fn status_of(addr: &str, head: &str) -> String {
+    let mut tcp = TcpStream::connect(addr).await.expect("connect");
+    tcp.write_all(head.as_bytes()).await.expect("write request");
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut response))
+        .await
+        .expect("response before the timeout")
+        .expect("read response");
+    let response = String::from_utf8_lossy(&response);
+    response.lines().next().unwrap_or_default().to_string()
+}
+
+/// A complete `GET /health` head: `Host`, `Connection` and `extra` headers.
+fn complete_head(extra: &str) -> String {
+    format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{extra}\r\n")
+}
+
+/// `count` header lines, each `X-Test-<i>: v`.
+fn header_lines(count: usize) -> String {
+    (0..count).map(|i| format!("X-Test-{i}: v\r\n")).collect()
+}
+
+/// One header line whose value is `len` bytes.
+fn header_of_len(len: usize) -> String {
+    format!("X-Test: {}\r\n", "v".repeat(len))
+}
+
+/// A `GET /health` head of `len` bytes whose last header never ends.
+fn incomplete_head(len: usize) -> String {
+    let head = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Test: ";
+    format!("{head}{}", "v".repeat(len - head.len()))
+}
+
+#[tokio::test]
+async fn request_head_over_limits_is_answered_431() {
+    let settings = ConnectionSettings {
+        head_limits: RequestHeadLimits {
+            max_headers: 4,
+            max_size: 16 * 1024,
+        },
+        ..TEST_SETTINGS
+    };
+    let (addr, shutdown) = spawn_server_with_settings(None, settings).await;
+
+    // `Host` and `Connection` count toward the header limit. Like h11's, the
+    // size limit applies to a head still incomplete at that size.
+    let cases = [
+        ("4 headers", complete_head(&header_lines(2))),
+        ("5 headers", complete_head(&header_lines(3))),
+        (
+            "complete 12 KiB head",
+            complete_head(&header_of_len(12 * 1024)),
+        ),
+        ("incomplete 16 KiB head", incomplete_head(16 * 1024)),
+    ];
+    let mut statuses = Vec::new();
+    for (name, head) in cases {
+        statuses.push((name, status_of(&addr, &head).await));
+    }
+    expect![[r#"
+        [
+            (
+                "4 headers",
+                "HTTP/1.1 200 OK",
+            ),
+            (
+                "5 headers",
+                "HTTP/1.1 431 Request Header Fields Too Large",
+            ),
+            (
+                "complete 12 KiB head",
+                "HTTP/1.1 200 OK",
+            ),
+            (
+                "incomplete 16 KiB head",
+                "HTTP/1.1 431 Request Header Fields Too Large",
+            ),
+        ]
+    "#]]
+    .assert_debug_eq(&statuses);
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn default_request_head_limits_are_pythons() {
+    let (addr, shutdown) = spawn_server(None).await;
+
+    // 256 headers and a 1 MiB head both exceed hyper's own defaults (100
+    // headers, ~400 KiB).
+    let cases = [
+        ("256 headers", complete_head(&header_lines(254))),
+        ("257 headers", complete_head(&header_lines(255))),
+        (
+            "complete 1 MiB head",
+            complete_head(&header_of_len(1024 * 1024)),
+        ),
+        ("incomplete 4 MiB head", incomplete_head(4 * 1024 * 1024)),
+    ];
+    let mut statuses = Vec::new();
+    for (name, head) in cases {
+        statuses.push((name, status_of(&addr, &head).await));
+    }
+    expect![[r#"
+        [
+            (
+                "256 headers",
+                "HTTP/1.1 200 OK",
+            ),
+            (
+                "257 headers",
+                "HTTP/1.1 431 Request Header Fields Too Large",
+            ),
+            (
+                "complete 1 MiB head",
+                "HTTP/1.1 200 OK",
+            ),
+            (
+                "incomplete 4 MiB head",
+                "HTTP/1.1 431 Request Header Fields Too Large",
+            ),
+        ]
+    "#]]
+    .assert_debug_eq(&statuses);
     shutdown.cancel();
 }
