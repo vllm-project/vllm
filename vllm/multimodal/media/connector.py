@@ -29,6 +29,7 @@ from vllm.connections import (
     MediaFetchDeadlineExceededError,
     MediaRequestDownloadBudget,
     MediaRequestDownloadSizeExceededError,
+    _is_dns_error,
     _is_retryable,
     global_http_connection,
 )
@@ -88,6 +89,8 @@ def _is_local_resource_error(exc: BaseException) -> bool:
 
 def _unreachable_reason(exc: Exception) -> str:
     """Describe an unreachable media host without echoing hosts or addresses."""
+    if _is_dns_error(exc):
+        return "Could not resolve host"
     if isinstance(exc, aiohttp.ClientResponseError):
         return f"HTTP {exc.status} error"
     if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
@@ -113,15 +116,19 @@ def _wrap_media_fetch_error(
     Invalid media URLs (4xx responses except 408/429 and malformed URLs) and
     exceeded media fetch deadlines produce a 422 Unprocessable Entity error.
 
-    Transient errors (5xx, DNS failures, connection errors, socket timeouts)
-    are retried inside `HTTPConnection.get_bytes`/`async_get_bytes`. When
-    they reach this function the retries are exhausted, so they are also
-    converted to 422: the media host named by the request could not be
-    reached. Local resource exhaustion (e.g. EMFILE) is returned as-is.
+    Transient errors (5xx, connection errors, socket timeouts, temporary DNS
+    failures such as `EAI_AGAIN`) are retried inside
+    `HTTPConnection.get_bytes`/`async_get_bytes`. When they reach this function
+    the retries are exhausted, so they are also converted to 422: the media
+    host named by the request could not be reached. Permanent DNS resolution
+    failures (e.g. NXDOMAIN) are not retried -- an unresolvable host will not
+    resolve on the next attempt either -- but they are converted to 422 as
+    well. Local resource exhaustion (e.g. EMFILE) is returned as-is.
 
     Returns:
         VLLMUnprocessableEntityError for invalid URLs, exceeded deadlines and
-            transient errors whose retries are exhausted
+            unreachable hosts (unresolvable, or transient errors whose retries
+            are exhausted)
         Original exception for 408/429, local resource exhaustion, or other
             exceptions
 
@@ -129,7 +136,7 @@ def _wrap_media_fetch_error(
     if isinstance(exc, VLLMValidationError):
         return exc
 
-    if _is_retryable(exc) and not _is_local_resource_error(exc):
+    if (_is_retryable(exc) or _is_dns_error(exc)) and not _is_local_resource_error(exc):
         return VLLMUnprocessableEntityError(
             f"Failed to fetch media from URL: {_unreachable_reason(exc)}",
             parameter=request_field,

@@ -8,13 +8,16 @@ HTTP 422 instead of 500.
 """
 
 import errno
+import socket
 from http import HTTPStatus
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
 import requests
+import urllib3
 
+import vllm.envs as envs
 from vllm.connections import (
     HTTPConnection,
     MediaDownloadSizeExceededError,
@@ -25,6 +28,45 @@ from vllm.exceptions import VLLMClientError, VLLMUnprocessableEntityError
 from vllm.multimodal.media import MediaConnector
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
+
+
+def _dns_gaierror(*, temporary: bool = False) -> socket.gaierror:
+    """Build the resolver error `socket.getaddrinfo` raises for a bad host."""
+    if temporary:
+        return socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+    return socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+
+def _aiohttp_dns_error(*, temporary: bool = False) -> aiohttp.ClientConnectorDNSError:
+    """Build the error `aiohttp` raises when the host cannot be resolved."""
+    return aiohttp.ClientConnectorDNSError(
+        connection_key=MagicMock(),
+        os_error=_dns_gaierror(temporary=temporary),
+    )
+
+
+def _requests_dns_error(
+    *, temporary: bool = False
+) -> requests.exceptions.ConnectionError:
+    """Build the chain that `requests` raises for a host that does not resolve."""
+    dns_error = _dns_gaierror(temporary=temporary)
+    name_resolution_error = urllib3.exceptions.NameResolutionError(
+        host="nonexistent.example",
+        conn=MagicMock(),
+        reason=dns_error,
+    )
+    name_resolution_error.__cause__ = dns_error
+    retry_error = urllib3.exceptions.MaxRetryError(
+        pool=MagicMock(),
+        url="/image.jpg",
+        reason=name_resolution_error,
+    )
+    retry_error.__cause__ = name_resolution_error
+    exc = requests.exceptions.ConnectionError(retry_error)
+    # `requests` raises inside the `except` block, so the `urllib3` wrapper is
+    # reachable through `__context__` as well as through the arguments.
+    exc.__context__ = retry_error
+    return exc
 
 
 class TestVLLMUnprocessableEntityError:
@@ -73,16 +115,13 @@ class TestMediaConnectorErrorHandling:
 
     @pytest.mark.asyncio
     async def test_fetch_image_async_dns_error(self):
-        """DNS errors that survive the fetch retries are reported as 422."""
+        """DNS errors are reported as 422 after a single attempt."""
         connector = MediaConnector()
 
         with patch.object(
             connector.connection, "async_get_bytes", new_callable=AsyncMock
         ) as mock_get:
-            mock_get.side_effect = aiohttp.ClientConnectorDNSError(
-                connection_key=MagicMock(),
-                os_error=OSError(-2, "Name or service not known"),
-            )
+            mock_get.side_effect = _aiohttp_dns_error()
 
             with pytest.raises(VLLMUnprocessableEntityError) as exc_info:
                 await connector.fetch_image_async(
@@ -90,8 +129,9 @@ class TestMediaConnectorErrorHandling:
                 )
 
             assert exc_info.value.parameter == "image_url"
-            assert "Could not connect to host" in str(exc_info.value)
+            assert "Could not resolve host" in str(exc_info.value)
             assert isinstance(exc_info.value.__cause__, aiohttp.ClientConnectorDNSError)
+            mock_get.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_fetch_image_async_500_after_retries(self):
@@ -198,22 +238,93 @@ class TestMediaConnectorErrorHandling:
             assert "10.0.0.5" not in str(exc_info.value)
             assert "Could not connect to host" in str(exc_info.value)
 
-    def test_fetch_image_dns_error_retried_then_422(self, monkeypatch):
-        """The retry loop in HTTPConnection runs before the error is wrapped."""
-        monkeypatch.setenv("VLLM_MEDIA_FETCH_MAX_RETRIES", "3")
-        monkeypatch.setattr("vllm.connections.time.sleep", lambda _: None)
+    def test_fetch_image_dns_error_not_retried(self, monkeypatch):
+        """An unresolvable host fails on the first attempt and is wrapped as 422."""
+        monkeypatch.setattr(envs, "VLLM_MEDIA_FETCH_MAX_RETRIES", 3)
+        sleep = MagicMock()
+        monkeypatch.setattr("vllm.connections.time.sleep", sleep)
         connector = MediaConnector(connection=HTTPConnection())
 
-        dns_error = requests.exceptions.ConnectionError("Name or service not known")
+        dns_error = _requests_dns_error()
         with (
             patch.object(
                 connector.connection, "get_response", side_effect=dns_error
             ) as mock_get,
-            pytest.raises(VLLMUnprocessableEntityError),
+            pytest.raises(VLLMUnprocessableEntityError) as exc_info,
+        ):
+            connector.fetch_image("https://nonexistent.example/image.jpg")
+
+        assert mock_get.call_count == 1
+        sleep.assert_not_called()
+        assert "Could not resolve host" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_fetch_image_async_dns_error_not_retried(self, monkeypatch):
+        """An unresolvable host fails on the first async attempt and is 422."""
+        monkeypatch.setattr(envs, "VLLM_MEDIA_FETCH_MAX_RETRIES", 3)
+        sleep = AsyncMock()
+        monkeypatch.setattr("vllm.connections.asyncio.sleep", sleep)
+        connector = MediaConnector(connection=HTTPConnection())
+
+        dns_error = _aiohttp_dns_error()
+        with (
+            patch.object(
+                connector.connection,
+                "get_async_response",
+                new=AsyncMock(side_effect=dns_error),
+            ) as mock_get,
+            pytest.raises(VLLMUnprocessableEntityError) as exc_info,
+        ):
+            await connector.fetch_image_async("https://nonexistent.example/image.jpg")
+
+        assert mock_get.await_count == 1
+        sleep.assert_not_awaited()
+        assert "Could not resolve host" in str(exc_info.value)
+
+    def test_fetch_image_temporary_dns_error_retried_then_422(self, monkeypatch):
+        """A temporary resolver failure keeps retrying and is still a 422."""
+        monkeypatch.setattr(envs, "VLLM_MEDIA_FETCH_MAX_RETRIES", 3)
+        sleep = MagicMock()
+        monkeypatch.setattr("vllm.connections.time.sleep", sleep)
+        connector = MediaConnector(connection=HTTPConnection())
+
+        with (
+            patch.object(
+                connector.connection,
+                "get_response",
+                side_effect=_requests_dns_error(temporary=True),
+            ) as mock_get,
+            pytest.raises(VLLMUnprocessableEntityError) as exc_info,
         ):
             connector.fetch_image("https://nonexistent.example/image.jpg")
 
         assert mock_get.call_count == 3
+        assert sleep.call_count == 2
+        assert "Could not resolve host" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_fetch_image_async_temporary_dns_error_retried_then_422(
+        self, monkeypatch
+    ):
+        """A temporary resolver failure keeps retrying on the async path too."""
+        monkeypatch.setattr(envs, "VLLM_MEDIA_FETCH_MAX_RETRIES", 3)
+        sleep = AsyncMock()
+        monkeypatch.setattr("vllm.connections.asyncio.sleep", sleep)
+        connector = MediaConnector(connection=HTTPConnection())
+
+        with (
+            patch.object(
+                connector.connection,
+                "get_async_response",
+                new=AsyncMock(side_effect=_aiohttp_dns_error(temporary=True)),
+            ) as mock_get,
+            pytest.raises(VLLMUnprocessableEntityError) as exc_info,
+        ):
+            await connector.fetch_image_async("https://nonexistent.example/image.jpg")
+
+        assert mock_get.await_count == 3
+        assert sleep.await_count == 2
+        assert "Could not resolve host" in str(exc_info.value)
 
     def test_fetch_image_download_size_limit_error(self):
         connector = MediaConnector()
