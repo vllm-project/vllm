@@ -53,9 +53,11 @@ def _top_logprob_token_ids(resp) -> list[int]:
 
 
 @pytest.mark.asyncio
-async def test_beam_search_rejects_prompt_logprobs(server):
-    """Beam search never computes prompt logprobs, so it must not return null."""
-    beam = {"use_beam_search": True, "prompt_logprobs": 0}
+@pytest.mark.parametrize(("name", "value"), [("prompt_logprobs", 0), ("top_p", 0.5)])
+async def test_beam_search_rejects_unapplied_params(server, name, value):
+    """Beam search never computes prompt logprobs or applies `top_p`, so these
+    must return a 400 instead of a null or silently unfiltered result."""
+    beam = {"use_beam_search": True, name: value}
     async with server.get_async_client() as client:
         with pytest.raises(openai.BadRequestError):
             await client.chat.completions.create(
