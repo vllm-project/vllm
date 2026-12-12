@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from typing import TYPE_CHECKING
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -25,6 +27,9 @@ from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
 
+if TYPE_CHECKING:
+    from .uma_rdma_all_reduce import UmaRdmaCommunicator
+
 logger = init_logger(__name__)
 
 # Since NCCL 2.29.2, ncclSymkPickKernel accepts registered input with
@@ -33,6 +38,8 @@ NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
 
 
 class CudaCommunicator(DeviceCommunicatorBase):
+    uma_rdma_comm: "UmaRdmaCommunicator | None" = None
+
     def __init__(
         self,
         cpu_group: ProcessGroup,
@@ -102,6 +109,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             QuickAllReduce,
         )
         from vllm.distributed.device_communicators.symm_mem import SymmMemCommunicator
+        from vllm.distributed.device_communicators.uma_rdma_all_reduce import (
+            UmaRdmaCommunicator,
+        )
 
         self.pynccl_comm: PyNcclCommunicator | None = None
         if self.world_size > 1:
@@ -118,6 +128,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
+        self.uma_rdma_comm: UmaRdmaCommunicator | None = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
 
@@ -206,6 +217,23 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # On ROCm, 'use_custom_allreduce==True' means it must currently be
             # an MI300 series.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
+
+        from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
+
+        group_prefix = unique_name.split(":")[0]
+        if (
+            _ENABLE_CUSTOM_ALL_REDUCE
+            and envs.VLLM_ALLREDUCE_USE_UMA_RDMA
+            and group_prefix in ("tp", "dp", "ep")
+            and tcp_store_group is None
+            and self.world_size == 2
+            and current_platform.is_cuda()
+            and (self.ca_comm is None or self.ca_comm.disabled)
+        ):
+            self.uma_rdma_comm = UmaRdmaCommunicator(
+                group=self.cpu_group,
+                device=self.device,
+            )
 
         if self.world_size > 1:
             self._log_all_reduce_backend_selection()
@@ -334,6 +362,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "AITER_CUSTOM",
             "CUSTOM",
             "SYMM_MEM",
+            "UMA_RDMA",
             "PYNCCL",
         ]
         enabled_ar_backends: list[str] = []
@@ -380,6 +409,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("CUSTOM")
         if self.symm_mem_comm is not None and not self.symm_mem_comm.disabled:
             enabled_ar_backends.append("SYMM_MEM")
+        if self.uma_rdma_comm is not None and not self.uma_rdma_comm.disabled:
+            enabled_ar_backends.append("UMA_RDMA")
         if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
             enabled_ar_backends.append("PYNCCL")
 
@@ -466,6 +497,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = symm_mem_comm.all_reduce(input_)
             assert out is not None
             return out
+        uma_rdma_comm = self.uma_rdma_comm
+        if (
+            uma_rdma_comm is not None
+            and not uma_rdma_comm.disabled
+            and uma_rdma_comm.should_all_reduce(input_)
+        ):
+            out = uma_rdma_comm.all_reduce(input_)
+            assert out is not None
+            return out
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             out = input_.clone()
@@ -503,6 +543,25 @@ class CudaCommunicator(DeviceCommunicatorBase):
             dim += input_.dim()
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
+
+        uma_rdma_comm = self.uma_rdma_comm
+        if (
+            uma_rdma_comm is not None
+            and not uma_rdma_comm.disabled
+            and uma_rdma_comm.should_all_gather(input_)
+        ):
+            output_tensor = uma_rdma_comm.all_gather_dim0(input_)
+            if output_tensor is not None:
+                if dim == 0:
+                    return output_tensor
+                input_size = input_.size()
+                output_tensor = output_tensor.reshape((self.world_size,) + input_size)
+                output_tensor = output_tensor.movedim(0, dim)
+                return output_tensor.reshape(
+                    input_size[:dim]
+                    + (self.world_size * input_size[dim],)
+                    + input_size[dim + 1 :]
+                )
 
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
@@ -580,6 +639,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         chunk_size = input_tensor.shape[0] // world_size
         output_shape = (chunk_size,) + input_tensor.shape[1:]
 
+        uma_rdma_comm = self.uma_rdma_comm
         if (
             envs.VLLM_BATCH_INVARIANT
             and current_platform.is_rocm()
@@ -592,6 +652,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
             output = reduce_scatter_batch_invariant(input_tensor, self.device_group)
         elif should_nccl_symm_mem_ag_rs():
             output = self._reduce_scatter_symm_mem(input_tensor)
+        elif (
+            uma_rdma_comm is not None
+            and not uma_rdma_comm.disabled
+            and uma_rdma_comm.should_reduce_scatter(input_tensor)
+        ):
+            output = uma_rdma_comm.reduce_scatter_dim0(input_tensor)
+            assert output is not None
         else:
             output = torch.empty(
                 output_shape, dtype=input_tensor.dtype, device=input_tensor.device
@@ -683,6 +750,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     )
                 aiter_comm.custom_reduce_scatter(input_tensor, output, dim=0)
                 return output.movedim(0, dim).contiguous()
+
+        uma_rdma_comm = self.uma_rdma_comm
+        if (
+            sizes is None
+            and uma_rdma_comm is not None
+            and not uma_rdma_comm.disabled
+            and uma_rdma_comm.should_reduce_scatter(input_tensor)
+        ):
+            uma_out = uma_rdma_comm.reduce_scatter_dim0(input_tensor, out=output)
+            if uma_out is not None:
+                return uma_out.movedim(0, dim).contiguous()
 
         # Symmetric memory is only used when all ranks have uniform sizes.
         # ncclCommWindowRegister is collective: asymmetric pool allocations
@@ -889,6 +967,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_pcie_ipc_ar_comm is not None:
             self.fi_pcie_ipc_ar_comm.destroy()
             self.fi_pcie_ipc_ar_comm = None
+        if self.uma_rdma_comm is not None:
+            self.uma_rdma_comm.close()
+            self.uma_rdma_comm = None
         if self.all2all_manager is not None:
             self.all2all_manager.destroy()
             self.all2all_manager = None  # type: ignore[assignment]
@@ -977,6 +1058,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
                         return out
             elif all(aiter_comm.should_custom_ag(inp) for inp in input_):
                 outs = [aiter_comm.custom_all_gather(inp, dim=0) for inp in input_]
+                if all(o is not None for o in outs):
+                    return outs
+
+        uma_rdma_comm = self.uma_rdma_comm
+        if sizes is None and uma_rdma_comm is not None and not uma_rdma_comm.disabled:
+            if isinstance(input_, torch.Tensor):
+                if uma_rdma_comm.should_all_gather(input_):
+                    out = uma_rdma_comm.all_gather_dim0(input_)
+                    if out is not None:
+                        return out
+            elif all(uma_rdma_comm.should_all_gather(inp) for inp in input_):
+                outs = [uma_rdma_comm.all_gather_dim0(inp) for inp in input_]
                 if all(o is not None for o in outs):
                     return outs
 
