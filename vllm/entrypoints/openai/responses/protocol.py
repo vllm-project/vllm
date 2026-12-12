@@ -486,7 +486,7 @@ class PromptCacheOptions(OpenAIBaseModel):
     """OpenAI prompt_cache_options; defined here because openai>=2.25 lacks it"""
 
     mode: Literal["implicit", "explicit"] = "implicit"
-    ttl: Literal["30m"] = "30m"
+    ttl: Literal["30m", "12h"] = "30m"
     comparison_response_id: str | None = None
 
 
