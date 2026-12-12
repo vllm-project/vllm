@@ -22,9 +22,9 @@ Key benefits:
   disk.
 
 !!! note
-    Weight preloading is only supported on CUDA and ROCm platforms. Tensor,
-    expert and data parallelism are supported, including across nodes;
-    pipeline parallelism is rejected when launching the daemon.
+    Weight preloading supports tensor, pipeline, expert and data parallelism
+    on CUDA and ROCm, including across nodes. With pipeline parallelism,
+    target daemons serve every stage and draft daemons serve the last stage.
 
 ## Quick start
 
@@ -48,8 +48,7 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 ```
 
 The daemon itself must load from disk (or seed from a peer replica, see
-below); passing `--load-format ipc_cache` or `peer_cache` to `vllm preload`
-is an error.
+below); passing `--load-format ipc_cache` to `vllm preload` is an error.
 
 ## Local sharing backends
 
@@ -79,7 +78,7 @@ daemons; VMM daemons reject engines that do not advertise VMM support.
 After loading, post-processing and warmup, the daemon calls `build_manifest`
 to record the final canonical parameters and buffers as logical views over
 distinct storages, including any tensors created or replaced during warmup. It
-then materializes the storages, drops the model and releases startup runtime
+then drops the model, materializes the storages and releases startup runtime
 resources. VMM moves non-empty GPU storages into exportable `cuMemCreate` or
 `hipMemCreate` allocations. By default, consecutive storages are packed in
 input order toward a 1 GiB logical cap, with 512-byte alignment between logical
@@ -94,8 +93,9 @@ strides. Each `StorageRecord` holds `owner`, `storage` and `byte_offset`. The
 manifest records each logical storage's `nbytes`, while
 `record.storage.nbytes()` reports the physical size of its potentially shared
 allocation. Granularity padding counts once per unique owner in the
-external-weight memory budget. CPU and empty storages continue to use the
-existing by-value transfer path.
+external-weight memory budget. Each non-empty pinned CPU storage is copied to a
+Linux memfd. Pageable CPU tensors and empty storages use the existing by-value
+transfer path.
 
 `WeightCacheState` carries `manifest`, `storages`, `aliases` and `attrs` on both
 sides; the producer and consumer differ only in where they use the same state
@@ -128,6 +128,46 @@ backends. They implement `IPCBackendBase`, whose `materialize(storages)` returns
 `StorageRecord`s and whose `export_storage(record)` returns a rebuildable
 `StorageEntry`. Tensor reconstruction remains separate from the model's
 processed-weight contract and daemon-to-daemon copy movers.
+
+## Qwen4Exp PLE offload
+
+To preload pinned PLE tables — either private per rank or shared across
+co-located DP replicas (`dp_shared_memory=true`, the default for `DP > 1`) —
+use the same Engram configuration for the daemon and engine:
+
+```bash
+# Single DP replica (private pinned PLE table)
+vllm preload --model Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 4 \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":false}'
+
+vllm serve Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 4 --load-format ipc_cache \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":false}'
+
+# Multiple co-located DP replicas (one shared pinned PLE table per TP shard per node)
+vllm preload --model Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 2 \
+    --data-parallel-size 2 \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
+
+vllm serve Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 2 \
+    --data-parallel-size 2 --load-format ipc_cache \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
+```
+
+The worker receives the GPU handles and pinned CPU storage descriptors in one
+`get_state` response. It maps and registers each descriptor locally, then binds
+the PLE accelerator views to the imported tables. When `dp_shared_memory=true`,
+co-located DP daemon ranks adopt the same shared backing file descriptor without
+copying, so all co-located DP daemons and serving DP workers map a single
+physical copy of each table per TP shard per node. Each worker's mapping stays
+registered until its last tensor view releases its storage, and restarting or
+stopping one DP worker does not affect sibling DP ranks. The loader's existing
+`fallback` setting applies to the whole model.
+
+Private pinned PLE (CUDA and ROCm) and DP-shared pinned PLE (CUDA) use
+`ipc_cache` with either local GPU sharing backend. Disk-backed tables
+(`disk_offload=true`), non-UVA host staging, Engram peer pools
+(`peer_group_size > 0`), Qwen4Exp HiSparse, and peer seeding of CPU-offloaded
+PLE tables are outside the supported configurations.
 
 ## Preloading the FlashInfer autotune cache
 
@@ -196,9 +236,8 @@ Compiled-cache reuse requires a live D2D source and the same Store
 configuration on source and target. After warmup, the source publishes a
 content-addressed compiled bundle as
 `vllm-warmup-cache/compile_cache/<bundle-sha256>/bundle.tar`. Its authenticated
-D2D response carries the cache manifest, bundle key, byte length and SHA256
-digest, not the bundle itself. The target fetches the bundle from the Store,
-verifies its length and digest, and installs it before model loading. A Store
+D2D response carries the bundle key, byte length and SHA256 digest, not the
+bundle itself. The target fetches the bundle from the Store, verifies its length and digest, and installs it before model loading. A Store
 miss or error, an invalid or incompatible bundle, or a D2D failure falls back
 to local compilation. A Store without a source cannot provide a compiled-cache
 cold start.
@@ -232,10 +271,10 @@ an ordinary weight cache daemon: it forms its own world group and rendezvous
 like any preload (the multi-node `--weight-cache-master-port` requirements
 apply unchanged) and builds the model itself, so the model's config files
 must be present locally — only the safetensors are never read. What changes
-is where the weights come from: the daemon's loader pulls the
-post-processed, TP-sharded weights directly from its rank-matched source
-daemon. The FlashInfer autotune table does not travel with the weights;
-instead each mirror daemon adopts it from the same source through the
+is where the weights come from: the daemon pulls the post-processed,
+TP-sharded weights directly from its rank-matched source daemon via
+`load_peer_model`. Each mirror daemon fetches the FlashInfer autotune table
+separately from the same source through the
 ordinary [warmup-cache seeding](#seeding-warmup-caches-between-daemons-d2d)
 path — with `--weight-cache-seed` set and no explicit `--seed-source-*`,
 each daemon automatically seeds its warmup caches from its weights source,
@@ -369,19 +408,19 @@ daemons at a trusted deployment.
    their storage records through the selected sharing backend (CUDA IPC by
    default). It drops the model and startup runtime resources before accepting
    engine connections.
-2. An engine started with `--load-format ipc_cache` builds its model on the
-   meta device (no storage) and requests the storage entries and state metadata
-   from the daemon on its GPU. It rebuilds each entry into a `StorageRecord`,
-   constructs `WeightCacheState`, then uses the manifest to recreate all tensor
-   views.
+2. With `--load-format ipc_cache`, the engine uses `IpcWeightCacheLoader` to
+   build its model on the meta device (no storage) and request the storage
+   entries and state metadata from the daemon on its GPU. It rebuilds each
+   entry into a `StorageRecord`, constructs `WeightCacheState`, then uses the
+   manifest to recreate all tensor views.
 3. Before serving anything, the engine and daemon compare a fingerprint of the
    cached weights: checkpoint content (hashed from safetensors metadata, so
    identical weights in different directories still match), model
    architecture, TP/DP size/rank, dtype, quantization method and config, text
    RoPE parameters, model revision, KV cache dtype and quantization skip layers,
-   the multimodal options that skip model components, and vLLM version. On any
-   mismatch the engine falls back to disk loading (unless `fallback` is
-   disabled).
+   Engram placement and sharding, indexer KV dtype, the multimodal options
+   that skip model components, and vLLM version. On any mismatch the engine
+   falls back to disk loading (unless `fallback` is disabled).
 4. The engine also verifies the daemon's GPU UUID matches its own device, so a
    stale socket cannot serve weights for the wrong GPU.
 
@@ -528,6 +567,9 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   CUTLASS block-FP8 kernel. Online `mxfp8` linear layers can reuse weights
   with an MXFP8 kernel that supports pre-processed weights, including
   FlashInfer CUTLASS on Blackwell.
+  Serialized AutoRound MXFP8 dense linear layers can also reuse weights with
+  an MXFP8 kernel that supports pre-processed weights. Select matching kernels
+  for the daemon and engine.
   The engine reuses the quantized weights and scales without running online
   quantization again. This does not enable online MoE quantization or
   conversion from an already quantized checkpoint.
