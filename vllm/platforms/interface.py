@@ -830,12 +830,11 @@ class Platform:
         # Phase 2: Align block/mamba sizes for hybrid models
         # (may override user settings).
         pre_block_size = cache_config.block_size
-        if model_config.is_hybrid:
-            cls._align_hybrid_block_size(vllm_config, backend_classes[0])
-
-        # Phase 3: Align block/page sizes when multiple KV dtypes share the
-        # block pool (e.g. nvfp4 primary + unquantized skip layers).
-        # May override the user's --block-size.
+        if model_config.is_hybrid and cls._align_hybrid_block_size(
+            vllm_config, backend_classes[0]
+        ):
+            # The packed path checked the actual block size of every layer.
+            return
         if cache_config.kv_cache_dtype_skip_layers:
             cls._align_heterogeneous_kv_block_size(vllm_config, backend_classes[0])
         cls._check_aligned_block_size(vllm_config, backend_classes, pre_block_size)
@@ -868,6 +867,91 @@ class Platform:
                 f"Aligned KV cache block size {block_size} is not supported by "
                 f"attention backend(s): {', '.join(rejecting)}."
             )
+
+    @staticmethod
+    def _layerwise_hybrid_block_size(
+        vllm_config: "VllmConfig", checkpoint_alignment: int
+    ) -> int | None:
+        """Choose a native attention and recurrent block on the checkpoint grid."""
+        cache = vllm_config.cache_config
+        if (
+            cache.cache_dtype != "auto"
+            or not cache.enable_prefix_caching
+            or vllm_config.quant_config is None
+            or not vllm_config.quant_config.has_layerwise_kv_cache()
+        ):
+            return None
+
+        from copy import copy
+
+        import vllm.envs as envs
+        from vllm.config.cache import _layout_from_name
+        from vllm.config.vllm import (
+            get_layers_from_vllm_config,
+            set_current_vllm_config,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.utils import (
+            get_kv_connector_cache_layout,
+        )
+        from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+        from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts
+        from vllm.v1.worker.utils import customize_layer_config
+
+        requested = cache.kv_cache_layout or envs.VLLM_KV_CACHE_LAYOUT
+        # Pipeline stages can advertise different layouts. Only an explicit
+        # block-outer layout commits every stage to packing before resolution.
+        if requested is None and vllm_config.parallel_config.pipeline_parallel_size > 1:
+            return None
+
+        layers = get_layers_from_vllm_config(
+            vllm_config,
+            AttentionLayerBase,  # type: ignore[type-abstract]
+        )
+        supported = get_supported_kv_cache_layouts(
+            layer.get_attn_backend() for layer in layers.values()
+        )
+        if requested is None:
+            requested = get_kv_connector_cache_layout(vllm_config)
+            if requested and _layout_from_name(requested) not in supported:
+                # The engine drops an unavailable connector preference.
+                return None
+        if requested is not None:
+            layout = _layout_from_name(requested)
+            if not layout.is_block_outermost or not layout.is_block_compact:
+                return None
+            if layout not in supported:
+                raise ValueError(f"KV cache layout {requested} is not supported.")
+        # The resolver requires contiguous pages when layer shapes differ.
+        elif not any(m.is_block_outermost and m.is_block_compact for m in supported):
+            return None
+
+        prefix_unit = cache.prefix_match_unit or 1
+        size = math.lcm(cache.block_size, checkpoint_alignment, prefix_unit)
+        probe = copy(vllm_config)
+        probe.cache_config = copy(cache)
+        probe.cache_config.block_size = probe.cache_config.mamba_block_size = size
+        with set_current_vllm_config(probe):
+            for name, layer in layers.items():
+                if layer.kv_sharing_target_layer_name:
+                    continue
+                config = layer.get_kv_cache_config(probe)
+                if config is None:
+                    continue
+                backend = layer.get_attn_backend()
+                config = customize_layer_config(backend, config, name)
+                if config.supports_packed_hybrid_block_size(
+                    prefix_unit, probe.parallel_config.decode_context_parallel_size
+                ):
+                    continue
+                if requested is None:
+                    return None
+                raise ValueError(
+                    f"Packed KV cache block size {config.spec.block_size} for "
+                    f"{backend.get_name()} ({name}) must be native and compatible "
+                    f"with prefix_match_unit={prefix_unit}. Omit the forced layout "
+                    "or choose a native size on the checkpoint grid."
+                )
+        return size
 
     @classmethod
     def _align_heterogeneous_kv_block_size(
@@ -988,10 +1072,8 @@ class Platform:
         cls,
         vllm_config: "VllmConfig",
         backend_cls: "type[AttentionBackend]",
-    ) -> None:
-        """For hybrid attention/mamba models, ensure that the attention page
-        size is >= the mamba page size, and pad the mamba page size to match.
-        """
+    ) -> bool:
+        """Align hybrid pages. Return True when per-layer sizing was validated."""
         from math import lcm
 
         from vllm.config.vllm import set_current_vllm_config
@@ -1152,7 +1234,7 @@ class Platform:
             ).page_size_bytes
 
         if mamba_page_size == 0:
-            return
+            return False
 
         # Get kernel block alignment from the backend's supported sizes
         with set_current_vllm_config(vllm_config):
@@ -1197,6 +1279,11 @@ class Platform:
                 mamba_page_size,
                 lcm(backend_block_alignment, checkpoint_alignment),
             )
+        else:
+            size = cls._layerwise_hybrid_block_size(vllm_config, checkpoint_alignment)
+            if size is not None:
+                cache_config.block_size = cache_config.mamba_block_size = size
+                return True
         if packed_block_size is not None:
             attn_block_size = packed_block_size
         else:
@@ -1222,14 +1309,14 @@ class Platform:
             cache_config.mamba_block_size = cache_config.block_size
 
         if packed_block_size is not None:
-            return
+            return False
 
         # Pad mamba page size to exactly match attention page size
         attn_page_size = cache_config.block_size * attn_page_size_1_token
         assert attn_page_size >= mamba_page_size
 
         if attn_page_size == mamba_page_size:
-            return
+            return False
 
         if (
             cache_config.mamba_page_size_padded is None
@@ -1245,6 +1332,7 @@ class Platform:
                 "exactly equal.",
                 mamba_padding_pct,
             )
+        return False
 
     @classmethod
     def verify_model_arch(cls, model_arch: str) -> None:

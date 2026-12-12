@@ -274,6 +274,10 @@ class QuantizationConfig(ABC):
         """Return a checkpoint-selected KV-cache dtype for one layer."""
         return None
 
+    def has_layerwise_kv_cache(self) -> bool:
+        """Whether the checkpoint provides a per-layer KV dtype recipe."""
+        return False
+
     def apply_vllm_mapper(  # noqa: B027
         self, hf_to_vllm_mapper: "WeightsMapper"
     ):

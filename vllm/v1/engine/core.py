@@ -58,13 +58,12 @@ from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
-from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
-    get_global_kv_cache_groups,
     get_kv_cache_configs,
     get_pipeline_stages,
+    resolve_kv_cache_layout_and_groups,
     resolve_mamba_block_size,
 )
 from vllm.v1.core.kv_cache_utils import (
@@ -316,13 +315,12 @@ class EngineCore:
             reason = executor.extensible_kv_cache_unsupported_reason(layer_configs)
             if reason is not None:
                 executor.disable_extensible_kv_cache(reason)
-        layout = resolve_kv_cache_layout(
+        layout, global_kv_cache_groups = resolve_kv_cache_layout_and_groups(
             vllm_config,
             self.model_executor.get_supported_kv_cache_layouts(),
-            [lc for layers in layer_configs for lc in layers.values()],
+            worker_layer_configs=layer_configs,
         )
 
-        global_kv_cache_groups = get_global_kv_cache_groups(vllm_config, layer_configs)
         vllm_config.adjust_dcp_kv_cache_interleave_size(global_kv_cache_groups)
         self.model_executor.set_kv_cache_layout(
             layout.name, vllm_config.parallel_config.cp_kv_cache_interleave_size

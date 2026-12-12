@@ -230,6 +230,39 @@ def register_mamba_layers(
         forward_context[name] = CheckpointingMambaLayer(checkpoint_alignment)
 
 
+def create_layerwise_config(tmp_path, *, hybrid=True):
+    from transformers import LlamaConfig, Qwen3NextConfig
+
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    if hybrid:
+        hf_config = Qwen3NextConfig(
+            architectures=["Qwen3NextForCausalLM"],
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+        )
+    else:
+        hf_config = LlamaConfig(architectures=["LlamaForCausalLM"], num_hidden_layers=2)
+    hf_config.save_pretrained(tmp_path)
+
+    class LayerwiseKVConfig(Fp8Config):
+        def has_layerwise_kv_cache(self):
+            return True
+
+        def get_kv_cache_dtype(self, prefix):
+            return "fp8" if prefix == "attn" else None
+
+    config = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=True),
+        quant_config=LayerwiseKVConfig(),
+    )
+    config.model_config = ModelConfig(
+        model=str(tmp_path), max_model_len=64, skip_tokenizer_init=True
+    )
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    return config
+
+
 def create_vllm_config(
     model_name: str = "Qwen/Qwen3-0.6B",
     tensor_parallel_size: int = 1,
