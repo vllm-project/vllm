@@ -131,7 +131,9 @@ direct_register_custom_op(
 )
 
 
-def gelu_tanh_mul_fp8_per_token_quant(x: torch.Tensor, linear) -> QuantizedActivation:
+def gelu_tanh_mul_fp8_per_token_quant(
+    x: torch.Tensor, linear, act_fn: torch.nn.Module | None = None
+) -> QuantizedActivation:
     """gelu_tanh(x[..., :d]) * x[..., d:] quantized to FP8 with per-token scales."""
     orig_shape = x.shape[:-1] + (x.shape[-1] // 2,)
     q, scale = torch.ops.vllm.gelu_tanh_mul_fp8_per_token_quant(x.view(-1, x.shape[-1]))

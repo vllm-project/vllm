@@ -29,7 +29,7 @@ from vllm.model_executor.parameter import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.deep_gemm import (
     get_tma_aligned_size,
     is_deep_gemm_e8m0_used,
@@ -425,6 +425,8 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     EXPERT_ALIGNMENT: tl.constexpr,
+    MASK_M: tl.constexpr,
+    QUANTIZE_LIKE_NATIVE: tl.constexpr,
 ):
     """Each thread block (BLOCK_N) computes [BLOCK_M, GROUP_SIZE] act-mul outputs. Then
     the thread block quantizes the [BLOCK_M, GROUP_SIZE] block of values and fills
@@ -454,7 +456,7 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
 
         act_in_ptrs = base_y_ptr + offs_m[:, None] * N + offs_n[None, :]
 
-        if EXPERT_ALIGNMENT:
+        if EXPERT_ALIGNMENT or MASK_M:
             live = m_offset + offs_m < M
             act_in = tl.load(act_in_ptrs, live[:, None], other=0)
             mul_in = tl.load(act_in_ptrs + N_2, live[:, None], other=0)
@@ -462,36 +464,43 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
             act_in = tl.load(act_in_ptrs)
             mul_in = tl.load(act_in_ptrs + N_2)
 
-        # silu & mul — match C++ silu_and_mul: clamp in fp32 then store back to the
-        # input dtype, run silu in fp32 then narrow, and do the mul at input
-        # precision so HAS_CLAMP True/False share the same multiplication path.
         if HAS_CLAMP:
             act_in = tl.minimum(act_in.to(tl.float32), clamp_limit).to(
                 y_ptr.dtype.element_ty
             )
-            mul_in = tl.clamp(mul_in.to(tl.float32), -clamp_limit, clamp_limit).to(
-                y_ptr.dtype.element_ty
-            )
-        # Unified gated activation: silu == swigluoai with alpha=1, beta=0.
-        #   glu = gate * sigmoid(alpha * gate); y = (up + beta) * glu
-        # Keep glu/up at input precision (narrow before the mul) so the alpha=1,
-        # beta=0 defaults match the C++ silu_and_mul path bit-for-bit.
+            mul_in = tl.clamp(mul_in.to(tl.float32), -clamp_limit, clamp_limit)
+            if not QUANTIZE_LIKE_NATIVE:
+                mul_in = mul_in.to(y_ptr.dtype.element_ty)
         act_in = act_in.to(tl.float32)
-        glu = (act_in / (1.0 + tl.exp(-act_in * alpha))).to(y_ptr.dtype.element_ty)
-        up = (mul_in.to(tl.float32) + beta).to(y_ptr.dtype.element_ty)
-        y = (glu * up).to(tl.float32)
+        if QUANTIZE_LIKE_NATIVE:
+            glu = tl.div_rn(act_in, 1.0 + tldevice.exp(-act_in * alpha))
+        else:
+            glu = act_in / (1.0 + tl.exp(-act_in * alpha))
+        glu = glu.to(y_ptr.dtype.element_ty)
+        up = mul_in.to(tl.float32) + beta
+        if QUANTIZE_LIKE_NATIVE:
+            # CUDA keeps the clamped up operand and beta in FP32 until the
+            # activation output is rounded to the input dtype.
+            y = (glu.to(tl.float32) * up).to(y_ptr.dtype.element_ty).to(tl.float32)
+        else:
+            y = (glu * up.to(y_ptr.dtype.element_ty)).to(tl.float32)
 
         # quant
         _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
-        scale_raw = _absmax * (1.0 / fp8_max)
+        scale_raw = (
+            tl.div_rn(_absmax, fp8_max)
+            if QUANTIZE_LIKE_NATIVE
+            else _absmax * (1.0 / fp8_max)
+        )
         y_s = tl.math.exp2(tl.ceil(tl.log2(scale_raw))) if use_ue8m0 else scale_raw
         y_s = tl.reshape(y_s, (BLOCK_M, 1))
-        y_q = tl.clamp(y / y_s, fp8_min, fp8_max).to(y_q_ptr.dtype.element_ty)
+        scaled = y * tl.div_rn(1.0, y_s) if QUANTIZE_LIKE_NATIVE else y / y_s
+        y_q = tl.clamp(scaled, fp8_min, fp8_max).to(y_q_ptr.dtype.element_ty)
 
         # store y_q
         base_y_q_ptr = y_q_ptr + m_offset * N_2 + n_offset
         y_q_ptrs = base_y_q_ptr + offs_m[:, None] * N_2 + offs_n[None, :]
-        if EXPERT_ALIGNMENT:
+        if EXPERT_ALIGNMENT or MASK_M:
             tl.store(y_q_ptrs, y_q, live[:, None])
         else:
             tl.store(y_q_ptrs, y_q)
@@ -501,7 +510,7 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
         base_y_s_ptr = y_s_ptr + group_id * y_s_col_stride + m_offset
         y_s_ptrs = base_y_s_ptr + offs_m
         y_s = tl.reshape(y_s, (BLOCK_M,))
-        if EXPERT_ALIGNMENT:
+        if EXPERT_ALIGNMENT or MASK_M:
             tl.store(y_s_ptrs, y_s, live)
         else:
             tl.store(y_s_ptrs, y_s)
@@ -521,18 +530,19 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     *,
     expert_ends: torch.Tensor | None = None,
     expert_alignment: int = 0,
+    quantize_like_native: bool = False,
 ):
     """Gated activation + block-fp8 quant. `alpha`/`beta` select the gate
     (silu: alpha=1, beta=0; swigluoai: alpha, beta from config).
 
     Optional expert endpoints follow DeepGEMM's prefix-sum layout. Padding
     values and scales are left unwritten and must not be consumed as live rows.
+    `quantize_like_native` matches CUDA activation and FP32-scale FP8 rounding.
     """
     GROUP_SIZE = group_size
     assert input.ndim == 2
     if output is not None:
         assert output.ndim == 2
-    assert input.size(0) % GROUP_SIZE == 0
     assert input.size(1) % (GROUP_SIZE * 2) == 0
 
     if use_ue8m0 is None:
@@ -548,11 +558,11 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     output_scales = torch.empty(
         ((N_2 // GROUP_SIZE), M), dtype=torch.float32, device=input.device
     ).transpose(0, 1)
+    if M == 0:
+        return output, output_scales
 
-    BLOCK_M = 8
+    BLOCK_M = 4 if quantize_like_native else 8
     BLOCK_N = GROUP_SIZE
-    assert M % BLOCK_M == 0
-    assert N_2 % BLOCK_N == 0
 
     # Using the default value (240.0) from pytorch will cause accuracy
     # issue on dynamic quantization models. Here use 224.0 for fnuz on ROCm
@@ -561,10 +571,9 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     fp8_min = -224.0 if current_platform.is_fp8_fnuz() else finfo.min
     fp8_max = 224.0 if current_platform.is_fp8_fnuz() else finfo.max
 
-    # Force even division so we can avoid edgecases within the kernel.
-    assert M % BLOCK_M == 0
+    # Quantization groups exactly tile the output width.
     assert N_2 % BLOCK_N == 0
-    grid: tuple[int, ...] = (M // BLOCK_M, N_2 // BLOCK_N)
+    grid: tuple[int, ...] = (triton.cdiv(M, BLOCK_M), N_2 // BLOCK_N)
     if expert_ends is not None:
         assert expert_ends.ndim == 1 and expert_ends.numel() > 0
         assert expert_ends.dtype == torch.int32
@@ -600,6 +609,8 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
         BLOCK_M,
         BLOCK_N,
         expert_alignment,
+        M % BLOCK_M != 0,
+        quantize_like_native,
     )
 
     return output, output_scales

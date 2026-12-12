@@ -6,6 +6,7 @@ import torch
 
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     _per_token_group_quant_fp8_colmajor,
+    per_token_group_quant_fp8,
     silu_mul_per_token_group_quant_fp8_colmajor,
     silu_mul_quant_fp8_packed_triton,
 )
@@ -83,7 +84,35 @@ def reference_with_clamp(
     return reference(torch.cat([gate, up], dim=-1), use_ue8m0)
 
 
-@pytest.mark.parametrize("T", [128, 256, 512])
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA quantizer rounding")
+@pytest.mark.parametrize("tokens", [1, 17, 129])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("limit,alpha,beta", [(10.0, 1.0, 0.0), (10.1, 1.702, 1.0)])
+def test_clamped_quant_matches_native_rounding(
+    default_vllm_config, tokens, dtype, limit, alpha, beta
+):
+    """Match native activation/quantization bytes, including non-BF16 clamp limits."""
+    from vllm.model_executor.layers.activation import SiluAndMulWithClamp
+
+    set_random_seed(0)
+    x = torch.randn(tokens, 4096, device=DEVICE, dtype=dtype) * 16
+    act = SiluAndMulWithClamp(limit, alpha, beta)
+    expected_q, expected_s = per_token_group_quant_fp8(
+        act.forward_cuda(x), group_size=128, use_ue8m0=False, column_major_scales=True
+    )
+    actual_q, actual_s = silu_mul_per_token_group_quant_fp8_colmajor(
+        x,
+        use_ue8m0=False,
+        clamp_limit=limit,
+        alpha=alpha,
+        beta=beta,
+        quantize_like_native=True,
+    )
+    assert torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8))
+    torch.testing.assert_close(actual_s, expected_s, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("T", [0, 1, 17, 128, 129, 256, 512])
 @pytest.mark.parametrize("N", [128 * 2, 256 * 2, 768 * 2, 2048 * 2, 7168 * 2])
 def test_silu_mul_fp8_quant_deep_gemm(T: int, N: int):
     set_random_seed(42)
