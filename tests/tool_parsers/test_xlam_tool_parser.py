@@ -562,3 +562,214 @@ def test_extract_tool_calls_non_ascii(xlam_tool_parser, xlam_tokenizer, streamin
 
     assert "北京" in args
     assert "\\u" not in args
+
+
+def stream_delta_message_generator_chunked(
+    xlam_tool_parser: xLAMToolParser,
+    xlam_tokenizer: TokenizerLike,
+    model_output: str,
+    chunk_size: int,
+    request: ChatCompletionRequest | None = None,
+) -> Generator[DeltaMessage, None, None]:
+    """Feed the parser `chunk_size` tokens per streaming invocation.
+
+    Simulates multi-token deltas (speculative decoding, chunked SSE
+    flushing), where a tool call can complete within one or two
+    invocations instead of one token at a time.
+    """
+    all_token_ids = xlam_tokenizer.encode(model_output, add_special_tokens=False)
+
+    previous_text = ""
+    previous_tokens = None
+    prefix_offset = 0
+    read_offset = 0
+    group_text = ""
+    group_token_ids: list[int] = []
+    group_start = 0
+    for i, delta_token in enumerate(all_token_ids):
+        current_token_ids = all_token_ids[: i + 1]
+
+        (new_tokens, delta_text, new_prefix_offset, new_read_offset) = (
+            detokenize_incrementally(
+                tokenizer=xlam_tokenizer,
+                all_input_ids=current_token_ids,
+                prev_tokens=previous_tokens,
+                prefix_offset=prefix_offset,
+                read_offset=read_offset,
+                skip_special_tokens=False,
+                spaces_between_special_tokens=True,
+            )
+        )
+        group_text += delta_text
+        group_token_ids.append(delta_token)
+        previous_tokens = (
+            previous_tokens + new_tokens if previous_tokens else new_tokens
+        )
+        prefix_offset = new_prefix_offset
+        read_offset = new_read_offset
+
+        if len(group_token_ids) < chunk_size and i + 1 < len(all_token_ids):
+            continue
+
+        current_text = previous_text + group_text
+        delta_message = xlam_tool_parser.extract_tool_calls_streaming(
+            previous_text,
+            current_text,
+            group_text,
+            all_token_ids[:group_start],
+            current_token_ids,
+            group_token_ids,
+            request=request,
+        )
+        if delta_message:
+            yield delta_message
+
+        previous_text = current_text
+        group_text = ""
+        group_token_ids = []
+        group_start = i + 1
+
+
+@pytest.mark.parametrize("chunk_size", [2, 3, 5])
+@pytest.mark.parametrize(
+    "model_output",
+    [
+        '[{"name": "get_weather", "arguments": {"city": "Paris"}}]',
+        (
+            '[{"name": "get_weather", "arguments": {"city": "Paris"}}, '
+            '{"name": "get_weather", "arguments": {"city": "London"}}]'
+        ),
+        (
+            '<tool_call>[{"name": "get_weather", "arguments": {"city": "Paris"}}]'
+            "</tool_call>"
+        ),
+    ],
+)
+def test_streaming_multi_token_chunks_match_non_streaming(
+    xlam_tool_parser, xlam_tokenizer, model_output, chunk_size
+):
+    """Multi-token chunks must stream the same tool calls as non-streaming.
+
+    Regression test: the streaming state machine used to emit at most one
+    sub-step (name, then "{", then the remaining arguments) per
+    invocation, so a chunk that finished a tool call dropped the rest of
+    its arguments, leaving invalid JSON such as "{".
+    """
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+
+    expected = xlam_tool_parser.extract_tool_calls(model_output, request)
+    assert expected.tools_called
+
+    streamed_names: dict[int, str] = {}
+    streamed_args: dict[int, str] = {}
+    for delta in stream_delta_message_generator_chunked(
+        xlam_tool_parser, xlam_tokenizer, model_output, chunk_size, request
+    ):
+        if not delta.tool_calls:
+            continue
+        for tool_call in delta.tool_calls:
+            function = get_function_delta(tool_call)
+            if function.name:
+                streamed_names[tool_call.index] = function.name
+            if function.arguments:
+                streamed_args[tool_call.index] = (
+                    streamed_args.get(tool_call.index, "") + function.arguments
+                )
+
+    assert len(streamed_names) == len(expected.tool_calls)
+    for index, expected_call in enumerate(expected.tool_calls):
+        assert streamed_names[index] == expected_call.function.name
+        # The concatenated streamed arguments must be complete, valid JSON
+        assert json.loads(streamed_args[index]) == json.loads(
+            expected_call.function.arguments
+        )
+
+
+def stream_delta_message_generator_text_chunks(
+    xlam_tool_parser: xLAMToolParser,
+    chunks: list[str],
+    request: ChatCompletionRequest | None = None,
+) -> Generator[DeltaMessage, None, None]:
+    """Feed the parser explicit text chunks, one per streaming invocation."""
+    previous_text = ""
+    for delta_text in chunks:
+        current_text = previous_text + delta_text
+        delta_message = xlam_tool_parser.extract_tool_calls_streaming(
+            previous_text,
+            current_text,
+            delta_text,
+            [],
+            [],
+            [],
+            request=request,
+        )
+        if delta_message:
+            yield delta_message
+        previous_text = current_text
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        # Chunking and payload from a PR #73628 review: the first call's
+        # arguments use compact JSON ({"a":1}).
+        [
+            '```json\n[{"name":"f","arguments":',
+            '{"a":1}',
+            "}",
+            ',{"name":"g","arguments":{"b":2}}]',
+            "\n",
+            "```",
+        ],
+        # Same shape, with a number whose raw text (1.50) also differs
+        # from its json.dumps serialization (1.5).
+        [
+            '```json\n[{"name":"f","arguments":',
+            '{"a":1.50}',
+            "}",
+            ',{"name":"g","arguments":{"b":2}}]',
+            "\n",
+            "```",
+        ],
+    ],
+)
+def test_streaming_parallel_raw_args_matching_parsed_values(xlam_tool_parser, chunks):
+    """Later tools must stream even if earlier arguments were sent raw.
+
+    Regression test: arguments first go out from the raw regex capture
+    (e.g. {"a":1}), but once the whole array parses, the parser compares
+    against json.dumps of the parsed arguments ({"a": 1}). The string
+    comparison never matched again, so the tool index stayed at 0 and
+    every later tool call was dropped.
+    """
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+    model_output = "".join(chunks)
+
+    expected = xlam_tool_parser.extract_tool_calls(model_output, request)
+    assert expected.tools_called
+    assert len(expected.tool_calls) == 2
+
+    streamed_names: dict[int, str] = {}
+    streamed_args: dict[int, str] = {}
+    for delta in stream_delta_message_generator_text_chunks(
+        xlam_tool_parser, chunks, request
+    ):
+        if not delta.tool_calls:
+            continue
+        for tool_call in delta.tool_calls:
+            function = get_function_delta(tool_call)
+            if function.name:
+                streamed_names[tool_call.index] = function.name
+            if function.arguments:
+                streamed_args[tool_call.index] = (
+                    streamed_args.get(tool_call.index, "") + function.arguments
+                )
+
+    assert len(streamed_names) == len(expected.tool_calls)
+    for index, expected_call in enumerate(expected.tool_calls):
+        assert streamed_names[index] == expected_call.function.name
+        # The concatenated streamed arguments must parse to the same
+        # value as the non-streaming arguments
+        assert json.loads(streamed_args[index]) == json.loads(
+            expected_call.function.arguments
+        )

@@ -353,23 +353,107 @@ class xLAMToolParser(ToolParser):
             while len(self.streaming_state["tool_ids"]) < tool_count:
                 self.streaming_state["tool_ids"].append(None)
 
-            # Determine if we need to move to a new tool
-            current_idx = self.streaming_state["current_tool_index"]
+            # Emit every step the current text already unblocks within
+            # this single invocation. Multi-token chunks (speculative
+            # decoding, chunked SSE flushing) can finish a tool call in
+            # one or two invocations, so returning after a single
+            # sub-step (name, then "{", then the remaining arguments)
+            # silently drops whatever the later steps had left to send.
+            delta_tool_calls: list[DeltaToolCall] = []
 
-            # If we haven't processed any tool yet or current tool is complete, move to next
-            if current_idx == -1 or current_idx < tool_count - 1:
-                next_idx = current_idx + 1
+            # Extract arguments for every tool up front; knowing whether
+            # a tool is complete is needed to decide when to move on to
+            # the next one.
+            args_pattern = r'"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*(\{(?:[^{}]|(?:\{[^{}]*\}))*\})'
+            args_matches = list(re.finditer(args_pattern, search_text))
 
-                # If tool at next_idx has not been sent yet
+            def args_text_for(tool_idx: int) -> str | None:
+                if tool_idx >= len(args_matches):
+                    return None
+                tool_args = args_matches[tool_idx].group(1)
+                # For multiple tools, parse the entire JSON structure to
+                # properly extract the arguments of this tool
+                if tool_count > 1:
+                    try:
+                        parsed_tools = json.loads(search_text)
+                        if isinstance(parsed_tools, list) and tool_idx < len(
+                            parsed_tools
+                        ):
+                            current_tool = parsed_tools[tool_idx]
+                            if isinstance(current_tool.get("arguments"), dict):
+                                tool_args = json.dumps(
+                                    current_tool["arguments"],
+                                    ensure_ascii=False,
+                                )
+                            else:
+                                tool_args = str(current_tool.get("arguments", "{}"))
+                    except (json.JSONDecodeError, KeyError, IndexError):
+                        # Fallback to regex-based extraction
+                        pass
+                return tool_args
+
+            def args_values_equal(sent_args: str, tool_args: str) -> bool:
+                # The text already sent for a tool and the text extracted
+                # now can be two serializations of the same arguments:
+                # arguments first go out from the raw regex capture (e.g.
+                # {"a":1}), but once the whole array parses, args_text_for
+                # returns json.dumps of the parsed value ({"a": 1}).
+                # String equality and prefix checks then never match
+                # again, so compare the parsed values as well.
+                if sent_args == tool_args:
+                    return True
+                try:
+                    return json.loads(sent_args) == json.loads(tool_args)
+                except ValueError:
+                    return False
+
+            def tool_complete(tool_idx: int) -> bool:
+                sent = self.streaming_state["sent_tools"][tool_idx]
+                if not sent["sent_name"] or not sent["sent_arguments"]:
+                    return False
+                tool_args = args_text_for(tool_idx)
+                return tool_args is not None and args_values_equal(
+                    sent["sent_arguments"], tool_args
+                )
+
+            def args_settled(tool_idx: int) -> bool:
+                # A tool's arguments can no longer grow once a later tool
+                # has started in the text, or once the tool list is
+                # closed after them; the full unsent suffix must then go
+                # out now instead of in a later callback that may never
+                # arrive.
+                if tool_idx < tool_count - 1:
+                    return True
+                tail = search_text[args_matches[tool_idx].end() :]
+                return "]" in tail or "</tool_call>" in tail
+
+            while True:
+                current_idx = self.streaming_state["current_tool_index"]
+
+                # Move to the next tool once the current one is complete
                 if (
-                    next_idx < tool_count
-                    and not self.streaming_state["sent_tools"][next_idx]["sent_name"]
+                    current_idx >= 0
+                    and current_idx < tool_count - 1
+                    and tool_complete(current_idx)
                 ):
-                    # Update indexes
-                    self.streaming_state["current_tool_index"] = next_idx
-                    self.current_tool_id = next_idx  # For backward compatibility
-                    current_idx = next_idx
+                    self.streaming_state["current_tool_index"] += 1
+                    self.current_tool_id = self.streaming_state[
+                        "current_tool_index"
+                    ]  # For compatibility
+                    current_idx = self.streaming_state["current_tool_index"]
 
+                if current_idx == -1:
+                    current_idx = 0
+                    self.streaming_state["current_tool_index"] = 0
+                    self.current_tool_id = 0  # For backward compatibility
+
+                if current_idx >= tool_count:
+                    break
+
+                sent_state = self.streaming_state["sent_tools"][current_idx]
+
+                # Send the tool name if it has not been sent yet
+                if not sent_state["sent_name"]:
                     # Extract the tool name
                     tool_name = name_matches[current_idx].group(1)
 
@@ -377,29 +461,24 @@ class xLAMToolParser(ToolParser):
                     tool_id = f"call_{current_idx}_{random_uuid()}"
                     self.streaming_state["tool_ids"][current_idx] = tool_id
 
-                    delta = DeltaMessage(
-                        tool_calls=[
-                            DeltaToolCall(
-                                index=current_idx,
-                                type="function",
-                                id=tool_id,
-                                function=DeltaFunctionCall(name=tool_name).model_dump(
-                                    exclude_none=True
-                                ),
-                            )
-                        ]
+                    delta_tool_calls.append(
+                        DeltaToolCall(
+                            index=current_idx,
+                            type="function",
+                            id=tool_id,
+                            function=DeltaFunctionCall(name=tool_name).model_dump(
+                                exclude_none=True
+                            ),
+                        )
                     )
-                    self.streaming_state["sent_tools"][current_idx]["sent_name"] = True
-                    self.current_tool_name_sent = True  # For backward compatibility
+                    sent_state["sent_name"] = True
+                    self.current_tool_name_sent = True  # For backward compat
 
                     # Keep track of streamed args for backward compatibility
                     while len(self.streamed_args) <= current_idx:
                         self.streamed_args.append("")
 
-                    return delta
-
-            # Process arguments for the current tool
-            if current_idx >= 0 and current_idx < tool_count:
+                # Process arguments for the current tool
                 # Support both regular and empty argument objects
                 # First, check for the empty arguments case: "arguments": {}
                 empty_args_pattern = (
@@ -408,146 +487,92 @@ class xLAMToolParser(ToolParser):
                 empty_args_match = re.search(empty_args_pattern, search_text)
 
                 # Check if this tool has empty arguments
-                if empty_args_match and empty_args_match.start() > 0:
-                    # Find which tool this empty arguments belongs to
-                    empty_args_tool_idx = 0
-                    for i in range(tool_count):
-                        if i == current_idx:
-                            # If this is our current tool and it has empty arguments
-                            if not self.streaming_state["sent_tools"][current_idx][
-                                "sent_arguments_prefix"
-                            ]:
-                                # Send empty object
-                                self.streaming_state["sent_tools"][current_idx][
-                                    "sent_arguments_prefix"
-                                ] = True
-                                self.streaming_state["sent_tools"][current_idx][
-                                    "sent_arguments"
-                                ] = "{}"
+                if (
+                    empty_args_match
+                    and empty_args_match.start() > 0
+                    and not sent_state["sent_arguments_prefix"]
+                ):
+                    # Send empty object
+                    sent_state["sent_arguments_prefix"] = True
+                    sent_state["sent_arguments"] = "{}"
 
-                                # Update streamed_args for backward compatibility
-                                while len(self.streamed_args) <= current_idx:
-                                    self.streamed_args.append("")
-                                self.streamed_args[current_idx] += "{}"
+                    # Update streamed_args for backward compatibility
+                    while len(self.streamed_args) <= current_idx:
+                        self.streamed_args.append("")
+                    self.streamed_args[current_idx] += "{}"
 
-                                delta = DeltaMessage(
-                                    tool_calls=[
-                                        DeltaToolCall(
-                                            index=current_idx,
-                                            function=DeltaFunctionCall(
-                                                arguments="{}"
-                                            ).model_dump(exclude_none=True),
-                                        )
-                                    ]
-                                )
+                    delta_tool_calls.append(
+                        DeltaToolCall(
+                            index=current_idx,
+                            function=DeltaFunctionCall(arguments="{}").model_dump(
+                                exclude_none=True
+                            ),
+                        )
+                    )
+                    continue
 
-                                # Move to next tool if available
-                                if current_idx < tool_count - 1:
-                                    self.streaming_state["current_tool_index"] += 1
-                                    self.current_tool_id = self.streaming_state[
-                                        "current_tool_index"
-                                    ]
+                args_text = args_text_for(current_idx)
+                if args_text is None:
+                    # Arguments are not extractable yet; more text is needed
+                    break
 
-                                return delta
+                # If arguments haven't been sent yet
+                sent_args = sent_state["sent_arguments"]
 
-                # Extract arguments for current tool using regex for non-empty arguments
-                args_pattern = r'"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*(\{(?:[^{}]|(?:\{[^{}]*\}))*\})'
-                args_matches = list(re.finditer(args_pattern, search_text))
+                # If we need to send more arguments
+                if args_text.startswith(sent_args):
+                    # Calculate what part of arguments we need to send
+                    args_diff = args_text[len(sent_args) :]
 
-                if current_idx < len(args_matches):
-                    args_text = args_matches[current_idx].group(1)
-
-                    # Handle transition between tools
-                    is_last_tool = current_idx == tool_count - 1
-
-                    # For multiple tools, extract only the arguments for the current tool
-                    if tool_count > 1:
-                        # Parse the entire JSON structure to properly extract arguments for each tool
-                        try:
-                            parsed_tools = json.loads(search_text)
-                            if isinstance(parsed_tools, list) and current_idx < len(
-                                parsed_tools
+                    if args_diff:
+                        prefix_only = False
+                        if not sent_state["sent_arguments_prefix"]:
+                            sent_state["sent_arguments_prefix"] = True
+                            if args_text.startswith("{") and not args_settled(
+                                current_idx
                             ):
-                                current_tool = parsed_tools[current_idx]
-                                if isinstance(current_tool.get("arguments"), dict):
-                                    args_text = json.dumps(
-                                        current_tool["arguments"], ensure_ascii=False
-                                    )
-                                else:
-                                    args_text = str(current_tool.get("arguments", "{}"))
-                        except (json.JSONDecodeError, KeyError, IndexError):
-                            # Fallback to regex-based extraction
-                            pass
+                                # More output is still coming: keep the
+                                # incremental split and send only the
+                                # opening brace in this invocation
+                                args_diff = "{"
+                                prefix_only = True
 
-                    # If arguments haven't been sent yet
-                    sent_args = self.streaming_state["sent_tools"][current_idx][
-                        "sent_arguments"
-                    ]
-
-                    # If we haven't sent the opening bracket yet
-                    if not self.streaming_state["sent_tools"][current_idx][
-                        "sent_arguments_prefix"
-                    ] and args_text.startswith("{"):
-                        self.streaming_state["sent_tools"][current_idx][
-                            "sent_arguments_prefix"
-                        ] = True
-                        self.streaming_state["sent_tools"][current_idx][
-                            "sent_arguments"
-                        ] = "{"
+                        # Update our state
+                        sent_state["sent_arguments"] = sent_args + args_diff
 
                         # Update streamed_args for backward compatibility
                         while len(self.streamed_args) <= current_idx:
                             self.streamed_args.append("")
-                        self.streamed_args[current_idx] += "{"
+                        self.streamed_args[current_idx] += args_diff
 
-                        delta = DeltaMessage(
-                            tool_calls=[
-                                DeltaToolCall(
-                                    index=current_idx,
-                                    function=DeltaFunctionCall(
-                                        arguments="{"
-                                    ).model_dump(exclude_none=True),
-                                )
-                            ]
-                        )
-                        return delta
-
-                    # If we need to send more arguments
-                    if args_text.startswith(sent_args):
-                        # Calculate what part of arguments we need to send
-                        args_diff = args_text[len(sent_args) :]
-
-                        if args_diff:
-                            # Update our state
-                            self.streaming_state["sent_tools"][current_idx][
-                                "sent_arguments"
-                            ] = args_text
-
-                            # Update streamed_args for backward compatibility
-                            while len(self.streamed_args) <= current_idx:
-                                self.streamed_args.append("")
-                            self.streamed_args[current_idx] += args_diff
-
-                            delta = DeltaMessage(
-                                tool_calls=[
-                                    DeltaToolCall(
-                                        index=current_idx,
-                                        function=DeltaFunctionCall(
-                                            arguments=args_diff
-                                        ).model_dump(exclude_none=True),
-                                    )
-                                ]
+                        delta_tool_calls.append(
+                            DeltaToolCall(
+                                index=current_idx,
+                                function=DeltaFunctionCall(
+                                    arguments=args_diff
+                                ).model_dump(exclude_none=True),
                             )
-                            return delta
+                        )
+                        if prefix_only:
+                            # The remaining arguments follow in a later
+                            # invocation
+                            break
+                        continue
+                elif args_values_equal(sent_args, args_text):
+                    # This tool's arguments already went out in full,
+                    # just under the other serialization (raw capture vs
+                    # json.dumps of the parsed array), so there is no
+                    # text diff to send. Move on to the next tool instead
+                    # of stalling here; the loop head advances the index.
+                    if current_idx < tool_count - 1:
+                        continue
+                    break
 
-                    # If the tool's arguments are complete, check if we need to move to the next tool
-                    if args_text.endswith("}") and args_text == sent_args:
-                        # This tool is complete, move to the next one in the next iteration
-                        if current_idx < tool_count - 1:
-                            self.streaming_state["current_tool_index"] += 1
-                            self.current_tool_id = self.streaming_state[
-                                "current_tool_index"
-                            ]  # For compatibility
+                # Nothing new to send for this tool right now
+                break
+
+            if delta_tool_calls:
+                return DeltaMessage(tool_calls=delta_tool_calls)
 
             # If we got here, we couldn't determine what to stream next
             return None
