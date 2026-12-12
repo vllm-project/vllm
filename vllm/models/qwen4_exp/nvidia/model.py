@@ -3,6 +3,7 @@
 """Inference-only Qwen4Exp model."""
 
 from collections.abc import Iterable
+from functools import partial
 from itertools import islice
 
 import torch
@@ -77,6 +78,9 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_padding_mask,
     sp_reduce_scatter,
     sp_shard,
+)
+from vllm.models.qwen3_5.common.fused_gdn_gated_norm import (
+    fused_gdn_gated_rms_norm_quant,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
@@ -307,6 +311,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 gqa_interleaved_layout=False,
                 reduce_results=not self.use_hc_sequence_parallel,
                 overlap_ba_proj=True,
+                fused_gdn_gated_rms_norm=partial(
+                    fused_gdn_gated_rms_norm_quant, match_fla_tiling=True
+                ),
             )
         elif layer_type == "indexed_attention":
             use_qsa = getattr(config, "indexer_n_heads", None) is not None
