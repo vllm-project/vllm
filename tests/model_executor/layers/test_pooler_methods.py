@@ -139,6 +139,39 @@ def test_build_pooling_cursor_caches_cpu_status() -> None:
     assert cursor[1:].get_finished_mask() == [False, False]
 
 
+def _track_tensor_to_non_blocking(monkeypatch) -> list[bool]:
+    calls: list[bool] = []
+    orig_to = torch.Tensor.to
+
+    def tracked_to(self, *args, **kwargs):
+        if "non_blocking" in kwargs:
+            calls.append(kwargs["non_blocking"])
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", tracked_to)
+    return calls
+
+
+def test_build_pooling_cursor_unpinned_uses_blocking_copy(monkeypatch) -> None:
+    monkeypatch.setattr("vllm.v1.pool.metadata.PIN_MEMORY", False)
+    non_blocking_calls = _track_tensor_to_non_blocking(monkeypatch)
+
+    metadata = PoolingMetadata(
+        prompt_lens=torch.tensor([3, 4], dtype=torch.long),
+        prompt_token_ids=None,
+        prompt_token_ids_cpu=None,
+        pooling_params=[PoolingParams(task="embed") for _ in range(2)],
+        pooling_states=[PoolingStates() for _ in range(2)],
+    )
+    metadata.build_pooling_cursor(
+        np.array([3, 4], dtype=np.int32),
+        seq_lens_cpu=torch.tensor([3, 4], dtype=torch.long),
+        device=_CPU,
+    )
+
+    assert non_blocking_calls == [False]
+
+
 def test_pooling_params_update_combines_token_id_requirements() -> None:
     update = PoolingParamsUpdate() | PoolingParamsUpdate(requires_token_ids=True)
     params = PoolingParams(task="embed")
@@ -660,6 +693,21 @@ class TestStepPool:
         pooler = self._make_step_pool()
         update = pooler.get_pooling_updates("token_classify")
         assert update.requires_token_ids is True
+
+    def test_step_tag_unpinned_uses_blocking_copy(self, monkeypatch):
+        monkeypatch.setattr("vllm.utils.torch_utils.PIN_MEMORY", False)
+        non_blocking_calls = _track_tensor_to_non_blocking(monkeypatch)
+
+        pooler = self._make_step_pool()
+        hidden = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]])
+        token_ids = [[10, 99, 10, 20]]
+        params = [PoolingParams(task="token_classify", step_tag_id=10)]
+        metadata = _make_metadata([4], token_ids=token_ids, pooling_params=params)
+        out = pooler(hidden, metadata)
+
+        assert non_blocking_calls == [False]
+        assert len(out) == 1
+        assert torch.equal(out[0], torch.tensor([[1.0, 2.0], [5.0, 6.0]]))
 
 
 # ---------------------------------------------------------------------------

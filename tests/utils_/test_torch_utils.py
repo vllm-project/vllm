@@ -253,6 +253,62 @@ def test_async_tensor_h2d_staging(device):
     )
 
 
+def _track_tensor_to_non_blocking(monkeypatch) -> list[bool]:
+    calls: list[bool] = []
+    orig_to = torch.Tensor.to
+
+    def tracked_to(self, *args, **kwargs):
+        if "non_blocking" in kwargs:
+            calls.append(kwargs["non_blocking"])
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", tracked_to)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+)
+def test_async_tensor_h2d_unpinned_uses_blocking_copy(monkeypatch, device):
+    """When PIN_MEMORY is False, unpinned H2D copies must be synchronous."""
+    monkeypatch.setattr("vllm.utils.torch_utils.PIN_MEMORY", False)
+    to_calls = _track_tensor_to_non_blocking(monkeypatch)
+    copy_calls: list[bool] = []
+    orig_copy = torch.Tensor.copy_
+
+    def tracked_copy(self, src, non_blocking=False):
+        copy_calls.append(non_blocking)
+        return orig_copy(self, src, non_blocking=non_blocking)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", tracked_copy)
+
+    res = async_tensor_h2d(torch.tensor([1, 2], dtype=torch.int64), device=device)
+    assert torch.equal(res.cpu(), torch.tensor([1, 2], dtype=torch.int64))
+
+    out = torch.empty(2, dtype=torch.int64, device=device)
+    async_tensor_h2d([3, 4], dtype=torch.int64, out=out)
+    assert torch.equal(out.cpu(), torch.tensor([3, 4], dtype=torch.int64))
+
+    assert to_calls == [False]
+    assert copy_calls == [False]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_async_tensor_h2d_pinned_uses_non_blocking_copy(monkeypatch):
+    """Pinned transfers and empty CUDA transfers remain non_blocking=True."""
+    to_calls = _track_tensor_to_non_blocking(monkeypatch)
+
+    monkeypatch.setattr("vllm.utils.torch_utils.PIN_MEMORY", True)
+    empty = async_tensor_h2d(torch.empty(0, dtype=torch.int64), device="cuda")
+    assert empty.numel() == 0
+
+    monkeypatch.setattr("vllm.utils.torch_utils.PIN_MEMORY", False)
+    pinned = torch.tensor([1, 2], dtype=torch.int64, pin_memory=True)
+    res = async_tensor_h2d(pinned, device="cuda")
+    assert torch.equal(res.cpu(), torch.tensor([1, 2], dtype=torch.int64))
+    assert to_calls == [True, True]
+
+
 def test_set_random_seed_differs_per_data_parallel_index():
     """Unseeded requests draw from the global RNGs; DP engines sharing the engine
     seed must get distinct, reproducible streams, and index 0 keeps the seed."""
