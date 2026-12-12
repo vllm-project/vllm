@@ -420,6 +420,22 @@ function(cuda_archs_for_compiler OUT_CUDA_ARCHS TGT_CUDA_ARCHS)
   set(${OUT_CUDA_ARCHS} ${_archs} PARENT_SCOPE)
 endfunction()
 
+
+function(cutlass_supports_sm107f OUT_SUPPORTED INCLUDE_DIR)
+  # Local CUTLASS checkouts may predate the native Rubin guards.
+  set(_config "${INCLUDE_DIR}/cutlass/arch/config.h")
+  set(_supported OFF)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.4 AND EXISTS "${_config}")
+    file(STRINGS "${_config}" _guard
+      REGEX "^[ \t]*#[ \t]*define[ \t]+CUTLASS_ARCH_MMA_SM107F_ENABLED[ \t]")
+    if(_guard)
+      set(_supported ON)
+    endif()
+  endif()
+  set(${OUT_SUPPORTED} ${_supported} PARENT_SCOPE)
+endfunction()
+
+
 #
 # Add CUDA sources to an extension when the compiler and target architectures
 # support them.

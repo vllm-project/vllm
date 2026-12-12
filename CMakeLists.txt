@@ -275,14 +275,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" AND
 endif()
 
 #
-# Enable the SM100 CUTLASS paths for SM107 targets (see the header).
-#
-if(VLLM_GPU_LANG STREQUAL "CUDA")
-  list(APPEND VLLM_GPU_FLAGS "-include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cutlass_extensions/sm107_compat.h")
-endif()
-
-#
 # Set CUDA include flags for CXX compiler.
 #
 if(VLLM_GPU_LANG STREQUAL "CUDA")
@@ -581,7 +573,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     SET(CUTLASS_ENABLE_HEADERS_ONLY ON CACHE BOOL "Enable only the header library")
 
     # Set CUTLASS_REVISION. Used for FetchContent. Also fixes some bogus messages when building.
-    set(CUTLASS_REVISION "v4.7.1")
+    set(CUTLASS_REVISION "v4.8.1")
 
     # Use the specified CUTLASS source directory for compilation if VLLM_CUTLASS_SRC_DIR is provided
     if (DEFINED ENV{VLLM_CUTLASS_SRC_DIR})
@@ -620,8 +612,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     # Arch sets shared by the kernels below, see cuda_archs_for_compiler.
     set(SM100_ARCHS
       12.8: 10.0a 10.1a 10.3a
-      13.0: 10.0f 10.7f 11.0f # 10.0f overrides 10.0a and 10.3a
+      13.0: 10.0f 11.0f # 10.0f overrides 10.0a and 10.3a
     )
+    cutlass_supports_sm107f(CUTLASS_HAS_SM107F "${cutlass_SOURCE_DIR}/include")
+    if(CUTLASS_HAS_SM107F)
+      list(APPEND SM100_ARCHS 13.4: 10.7f)
+    endif()
     set(SM120_ARCHS
       12.8: 12.0a 12.1a
       13.0: 12.0f # overrides 12.0a 12.1a

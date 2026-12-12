@@ -48,11 +48,7 @@ install(FILES "${FLASHMLA_VENDOR_DIR}/flash_mla_interface.py"
         DESTINATION vllm/third_party/flashmla/
         COMPONENT _flashmla_C)
 
-# The FlashMLA kernels only work on hopper and require CUDA 12.3 or later.
-# Only build FlashMLA kernels if we are building for something compatible with 
-# sm90a
-
-# CUDA 12.9 introduced the family-specific targets (10.0f).
+# CUDA 12.9 introduced the SM100 family target.
 cuda_archs_for_compiler(FLASH_MLA_ARCHS "${CUDA_ARCHS}"
     12.3: 9.0a
     12.8: 10.0a
@@ -61,6 +57,13 @@ cuda_archs_for_compiler(FLASH_MLA_ARCHS "${CUDA_ARCHS}"
 )
 if(FLASH_MLA_ARCHS)
     message(STATUS "FlashMLA CUDA architectures: ${FLASH_MLA_ARCHS}")
+    set(FLASH_MLA_COMPAT_FLAGS)
+    cutlass_supports_sm107f(FLASH_MLA_CUTLASS_HAS_SM107F
+        "${flashmla_SOURCE_DIR}/csrc/3rdparty/cutlass/include")
+    if(NOT FLASH_MLA_CUTLASS_HAS_SM107F)
+        list(APPEND FLASH_MLA_COMPAT_FLAGS "-include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cutlass_extensions/sm107_compat.h")
+    endif()
     set(VLLM_FLASHMLA_GPU_FLAGS ${VLLM_GPU_FLAGS})
     list(APPEND VLLM_FLASHMLA_GPU_FLAGS "--expt-relaxed-constexpr" "--expt-extended-lambda" "--use_fast_math")
 
@@ -185,7 +188,7 @@ if(FLASH_MLA_ARCHS)
         DESTINATION vllm
         LANGUAGE ${VLLM_GPU_LANG}
         SOURCES ${FlashMLA_SOURCES}
-        COMPILE_FLAGS ${VLLM_GPU_FLAGS}
+        COMPILE_FLAGS ${VLLM_GPU_FLAGS} ${FLASH_MLA_COMPAT_FLAGS}
         ARCHITECTURES ${VLLM_GPU_ARCHES}
         INCLUDE_DIRECTORIES ${FlashMLA_INCLUDES}
         USE_SABI 3
@@ -214,7 +217,7 @@ if(FLASH_MLA_ARCHS)
         DESTINATION vllm
         LANGUAGE ${VLLM_GPU_LANG}
         SOURCES ${FlashMLA_Extension_SOURCES}
-        COMPILE_FLAGS ${VLLM_FLASHMLA_GPU_FLAGS}
+        COMPILE_FLAGS ${VLLM_FLASHMLA_GPU_FLAGS} ${FLASH_MLA_COMPAT_FLAGS}
         ARCHITECTURES ${VLLM_GPU_ARCHES}
         INCLUDE_DIRECTORIES ${FlashMLA_Extension_INCLUDES}
         USE_SABI 3
