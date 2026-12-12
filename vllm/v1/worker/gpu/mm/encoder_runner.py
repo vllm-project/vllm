@@ -165,9 +165,11 @@ class EncoderRunner:
             dummy_encoder_outputs,
             expected_num_items=max_mm_items_per_batch,
         )
-        self.encoder_cache.encoder_outputs.update(
-            (f"tmp_{i}", output) for i, output in enumerate(dummy_encoder_outputs)
-        )
+        for i, ((modality, _), output) in enumerate(
+            zip(dummy_mm_inputs, dummy_encoder_outputs)
+        ):
+            set_mm_embedding_modality(output, modality)
+            self.encoder_cache.encoder_outputs[f"tmp_{i}"] = output
         cache_bytes = reserve_encoder_cache_residency(
             self.encoder_cache.encoder_outputs,
             dummy_encoder_outputs,
@@ -331,6 +333,42 @@ class EncoderRunner:
                     True if is_embed is None else is_embed
                 )
                 mm_embeds.append(mm_embeds_item)
+
+        return mm_embeds, is_mm_embed
+
+    def gather_dummy_mm_embeddings(
+        self,
+        num_tokens: int,
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """Gather dummy encoder outputs up to `num_tokens` for profiling."""
+        is_mm_embed = torch.zeros(
+            num_tokens,
+            dtype=torch.bool,
+            device="cpu",
+            pin_memory=PIN_MEMORY,
+        )
+        if num_tokens <= 0:
+            return [], is_mm_embed
+
+        mm_embeds: list[torch.Tensor] = []
+        offset = 0
+        for key, encoder_output in self.encoder_cache.encoder_outputs.items():
+            if not (key.startswith("tmp_") and key[4:].isdigit()):
+                continue
+            remaining = num_tokens - offset
+            if remaining <= 0:
+                break
+            num_item_tokens = min(encoder_output.shape[0], remaining)
+            if num_item_tokens <= 0:
+                continue
+            item = encoder_output[:num_item_tokens]
+            if (modality := getattr(encoder_output, "modality", None)) is not None:
+                set_mm_embedding_modality(
+                    item, modality, (offset, offset + num_item_tokens, None)
+                )
+            is_mm_embed[offset : offset + num_item_tokens] = True
+            mm_embeds.append(item)
+            offset += num_item_tokens
 
         return mm_embeds, is_mm_embed
 

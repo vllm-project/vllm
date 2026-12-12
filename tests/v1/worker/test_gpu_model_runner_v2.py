@@ -767,6 +767,236 @@ def test_dummy_inputs_embeds_holds_random_input_id_embeddings(multimodal):
     torch.testing.assert_close(state.dummy_inputs_embeds(5), expected)
 
 
+class _MultiModalEmbeddingModel(torch.nn.Module):
+    def __init__(self, vocab_size: int, hidden_size: int):
+        super().__init__()
+        self.embed_tokens = torch.nn.Embedding(vocab_size, hidden_size)
+        self.calls: list[dict[str, object]] = []
+
+    def embed_input_ids(
+        self,
+        input_ids: torch.Tensor,
+        multimodal_embeddings=None,
+        *,
+        is_multimodal: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        self.calls.append(
+            {
+                "input_ids": input_ids.clone(),
+                "multimodal_embeddings": multimodal_embeddings,
+                "is_multimodal": (
+                    is_multimodal.clone() if is_multimodal is not None else None
+                ),
+            }
+        )
+        inputs_embeds = self.embed_tokens(input_ids)
+        if multimodal_embeddings is not None and len(multimodal_embeddings) > 0:
+            assert is_multimodal is not None
+            flat = torch.cat(list(multimodal_embeddings), dim=0).to(inputs_embeds.dtype)
+            inputs_embeds[is_multimodal] = flat
+        return inputs_embeds
+
+
+def _make_mm_vllm_config(
+    hidden_size: int = 16,
+    *,
+    max_num_seqs: int = 4,
+    max_num_batched_tokens: int = 16,
+    max_model_len: int = 64,
+):
+    model_config = SimpleNamespace(
+        max_model_len=max_model_len,
+        dtype=torch.float32,
+        enforce_eager=True,
+        enable_prompt_embeds=False,
+        supports_multimodal_inputs=True,
+        is_mm_prefix_lm=False,
+        hf_text_config=SimpleNamespace(),
+        uses_mrope=False,
+        uses_xdrope=False,
+        get_inputs_embeds_size=lambda: hidden_size,
+    )
+    return SimpleNamespace(
+        model_config=model_config,
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=max_num_batched_tokens,
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mm_encoder=False),
+        observability_config=None,
+        kv_transfer_config=None,
+    )
+
+
+def test_dummy_inputs_embeds_merges_profile_mm_embeddings():
+    """Profiling dummy_inputs_embeds merges cached dummy encoder outputs within
+    the token limit while ignoring tmp_residency, and preserves modality info.
+    """
+    from vllm.multimodal.utils import get_mm_embedding_modality_masks
+
+    hidden_size = 16
+    vllm_config = _make_mm_vllm_config(hidden_size=hidden_size)
+    model = _MultiModalEmbeddingModel(32, hidden_size)
+    emb0 = torch.full((4, hidden_size), 2.0)
+    emb1 = torch.full((5, hidden_size), 3.0)
+    model.embed_multimodal = Mock(return_value=[emb0, emb1])
+
+    encoder_cache = EncoderCache()
+    state = DefaultModelState(vllm_config, model, encoder_cache, torch.device("cpu"))
+    dummy_mm_inputs = [
+        ("image", {"pixel_values": None}),
+        ("image", {"pixel_values": None}),
+    ]
+    budget = SimpleNamespace(
+        get_encoder_budget=lambda: 12,
+        mm_max_toks_per_item={"image": 5},
+        encoder_cache_size=12,
+        get_dummy_encoder_profile_single_input=lambda _: [],
+        get_dummy_encoder_profile_modality_inputs=lambda _: [],
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            "vllm.v1.worker.gpu.mm.encoder_runner.group_and_batch_mm_kwargs",
+            lambda items, **_: [("image", len(items), {})],
+        )
+        state.encoder_runner.profile_encoder_cache(dummy_mm_inputs, budget)
+
+    input_ids = torch.tensor([1, 2, 3, 4, 5, 6])
+
+    with torch.inference_mode():
+        # Non-profile dummy runs must keep skipping the multimodal merge.
+        state.dummy_inputs_embeds(6, input_ids)
+        assert len(model.calls) == 1
+        assert model.calls[0]["multimodal_embeddings"] is None
+        assert model.calls[0]["is_multimodal"] is None
+
+        # Profile dummy runs merge dummy encoder outputs clamped to num_tokens=6.
+        profile_embeds = state.dummy_inputs_embeds(6, input_ids, is_profile=True)
+
+    assert len(model.calls) == 2
+    mm_embeds = model.calls[1]["multimodal_embeddings"]
+    is_mm = model.calls[1]["is_multimodal"]
+    assert mm_embeds is not None and is_mm is not None
+    assert [e.shape[0] for e in mm_embeds] == [4, 2]
+    assert is_mm.tolist() == [True] * 6
+    masks = get_mm_embedding_modality_masks(mm_embeds, is_mm)
+    assert masks is not None and set(masks) == {"image"}
+    assert masks["image"].tolist() == [True] * 6
+    torch.testing.assert_close(profile_embeds[:4], emb0)
+    torch.testing.assert_close(profile_embeds[4:6], emb1[:2])
+    # Encoder outputs remain live in cache until profile_run clears them.
+    assert set(encoder_cache.encoder_outputs) == {"tmp_0", "tmp_1", "tmp_residency"}
+
+
+def test_execute_model_profile_dummy_run_exercises_mm_embed_merge(monkeypatch):
+    """GPUModelRunner.execute_model with is_profile=True exercises MM embed
+    merge for multimodal models, even when randomize_inputs=False.
+    """
+    hidden_size = 16
+    vllm_config = _make_mm_vllm_config(
+        hidden_size=hidden_size,
+        max_num_seqs=2,
+        max_num_batched_tokens=8,
+        max_model_len=16,
+    )
+    model = _MultiModalEmbeddingModel(32, hidden_size)
+    encoder_cache = EncoderCache()
+    emb0 = torch.full((3, hidden_size), 5.0)
+    encoder_cache.encoder_outputs["tmp_0"] = emb0
+    encoder_cache.encoder_outputs["tmp_residency"] = torch.empty((4, hidden_size))
+
+    state = DefaultModelState(vllm_config, model, encoder_cache, torch.device("cpu"))
+
+    class _StopAfterPrepareInputs(Exception):
+        pass
+
+    monkeypatch.setattr(state, "prepare_attn", Mock(return_value=None))
+    monkeypatch.setattr(
+        state, "prepare_inputs", Mock(side_effect=_StopAfterPrepareInputs)
+    )
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.model = model
+    runner.vllm_config = vllm_config
+    runner.model_config = vllm_config.model_config
+    runner.lora_config = None
+    runner.is_encoder_decoder = False
+    runner.pcp_manager = None
+    runner.dcp_size = 1
+    runner.parallel_config = SimpleNamespace(data_parallel_size=1, data_parallel_rank=0)
+    runner.cudagraph_manager = None
+    runner.ubatch_runner = None
+    runner.decode_query_len = 1
+    runner.is_first_pp_rank = True
+    runner.supports_mm_inputs = True
+    runner.uses_inputs_embeds = True
+    runner.encoder_cache = encoder_cache
+    runner.model_state = state
+    runner.req_states = SimpleNamespace()
+    runner.kv_connector = SimpleNamespace(handle_preemptions=Mock())
+    runner.prepare_dummy_attn = Mock(
+        return_value=([], torch.zeros(5, dtype=torch.int64))
+    )
+    runner.attn_groups = []
+    runner.kv_cache_config = SimpleNamespace()
+    monkeypatch.setattr(
+        model_runner_module, "build_slot_mappings_by_layer", lambda *_: None
+    )
+    runner.max_model_len = 16
+    runner.max_num_reqs = 2
+    runner.input_buffers = InputBuffers(
+        max_num_reqs=2,
+        max_num_tokens=8,
+        device=torch.device("cpu"),
+    )
+    runner.gather_batch_req_state = lambda *args: (None, None)
+    monkeypatch.setattr(
+        model_runner_module,
+        "dispatch_cg_and_sync_dp",
+        Mock(
+            return_value=(
+                BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.NONE, num_tokens=5, num_reqs=None
+                ),
+                None,
+            )
+        ),
+    )
+
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {"_dummy_req_0": 5}
+    scheduler_output.total_num_scheduled_tokens = 5
+
+    with pytest.raises(_StopAfterPrepareInputs):
+        GPUModelRunner.execute_model(
+            runner,
+            scheduler_output,
+            dummy_run=True,
+            skip_attn_for_dummy_run=True,
+            is_profile=True,
+            randomize_inputs=False,
+        )
+
+    assert len(model.calls) == 1
+    mm_embeds = model.calls[0]["multimodal_embeddings"]
+    is_mm = model.calls[0]["is_multimodal"]
+    assert mm_embeds is not None and [e.shape[0] for e in mm_embeds] == [3]
+    assert is_mm is not None and is_mm.tolist() == [True, True, True, False, False]
+    torch.testing.assert_close(state.encoder_runner.inputs_embeds[:3], emb0)
+
+    # Non-profile dummy runs do not invoke the multimodal merge.
+    with pytest.raises(_StopAfterPrepareInputs):
+        GPUModelRunner.execute_model(
+            runner,
+            scheduler_output,
+            dummy_run=True,
+            skip_attn_for_dummy_run=False,
+            is_profile=False,
+            randomize_inputs=False,
+        )
+    assert len(model.calls) == 1
+
+
 def test_speculator_request_hooks(gpu_model_runner_for_requests):
     runner = gpu_model_runner_for_requests
     slots = runner.req_states.req_id_to_index

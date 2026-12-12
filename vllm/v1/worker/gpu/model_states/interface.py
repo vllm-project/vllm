@@ -195,7 +195,11 @@ class ModelState(ABC):
         raise NotImplementedError
 
     def dummy_inputs_embeds(
-        self, num_tokens: int, input_ids: torch.Tensor | None = None
+        self,
+        num_tokens: int,
+        input_ids: torch.Tensor | None = None,
+        *,
+        is_profile: bool = False,
     ) -> torch.Tensor | None:
         """Pre-allocated inputs_embeds buffer for dummy runs.
 

@@ -2128,10 +2128,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # overlay). Only first PP rank prepares them.
             if dummy_run:
                 # Obtain embeddings of correct shape for compiled model. The
-                # model reads these instead of input_ids, so embed the random ids.
+                # model reads these instead of input_ids, so embed the random ids
+                # (and during profiling, merge dummy MM outputs if present).
+                has_profile_mm_embeds = (
+                    is_profile
+                    and self.supports_mm_inputs
+                    and bool(self.encoder_cache and self.encoder_cache.encoder_outputs)
+                )
+                dummy_input_ids = (
+                    input_ids[: input_batch.num_tokens]
+                    if has_profile_mm_embeds
+                    else (input_ids if randomize_inputs else None)
+                )
                 inputs_embeds = self.model_state.dummy_inputs_embeds(
                     input_batch.num_tokens_after_padding,
-                    input_ids if randomize_inputs else None,
+                    dummy_input_ids,
+                    is_profile=is_profile,
                 )
             else:
                 scheduled_encoder_inputs = scheduler_output.scheduled_encoder_inputs

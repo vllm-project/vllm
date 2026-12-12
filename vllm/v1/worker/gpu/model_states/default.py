@@ -138,7 +138,11 @@ class DefaultModelState(ModelState):
             self.prompt_embeds_state.apply_staged_writes()
 
     def dummy_inputs_embeds(
-        self, num_tokens: int, input_ids: torch.Tensor | None = None
+        self,
+        num_tokens: int,
+        input_ids: torch.Tensor | None = None,
+        *,
+        is_profile: bool = False,
     ) -> torch.Tensor:
         """Pre-allocated inputs_embeds buffer for dummy runs.
 
@@ -146,6 +150,24 @@ class DefaultModelState(ModelState):
         are unused.
         """
         if self.supports_mm_inputs:
+            if is_profile and self.encoder_cache.encoder_outputs:
+                num_embed_tokens = (
+                    input_ids.shape[0] if input_ids is not None else num_tokens
+                )
+                mm_embeds, is_mm_embed = self.encoder_runner.gather_dummy_mm_embeddings(
+                    num_embed_tokens
+                )
+                if mm_embeds:
+                    if self.mm_pruner is not None:
+                        mm_embeds = self.mm_pruner.strip(mm_embeds)
+                    if input_ids is None:
+                        input_ids = torch.zeros(
+                            num_embed_tokens, dtype=torch.int64, device=self.device
+                        )
+                    inputs_embeds = self.encoder_runner.get_inputs_embeds(
+                        input_ids, mm_embeds, is_mm_embed
+                    )
+                    return inputs_embeds[:num_tokens]
             inputs_embeds = self.encoder_runner.inputs_embeds
         else:
             inputs_embeds = self.inputs_embeds
