@@ -40,6 +40,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self.inputs_embeds: torch.Tensor | None = None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        if self.replicated_pcp_draft:
+            # Replicated drafts under PCP run eagerly in Phase 1.
+            cudagraph_mode = CUDAGraphMode.NONE
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
             self.vllm_config,
             self.device,
@@ -173,7 +176,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.max_num_reqs,
         )
 
-        if self.pcp_manager is not None:
+        if self.pcp_manager is not None and not self.replicated_pcp_draft:
             self.pcp_manager.prepare_draft_prefill(
                 input_batch, self.input_buffers.input_ids[:num_tokens_padded]
             )
@@ -216,6 +219,25 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self._prepare_eplb_forward(num_tokens)
 
         if not skip_attn_for_dummy_run:
+            if self.pcp_manager is not None and self.replicated_pcp_draft:
+                if dummy_run:
+                    self.block_tables.get_dummy_block_tables(
+                        input_batch.num_reqs_after_padding
+                    )
+                    self.block_tables.get_dummy_slot_mappings(
+                        input_batch.num_tokens_after_padding
+                    )
+                else:
+                    self.block_tables.gather_block_tables(
+                        input_batch.idx_mapping,
+                        num_reqs_padded=input_batch.num_reqs_after_padding,
+                    )
+                    self.block_tables.compute_slot_mappings(
+                        input_batch.idx_mapping,
+                        input_batch.query_start_loc,
+                        input_batch.positions,
+                        num_tokens_padded=input_batch.num_tokens_after_padding,
+                    )
             attn_metadata, slot_mappings = self._build_drafter_attn_metadata(
                 input_batch,
                 attn_metadata,
@@ -251,7 +273,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 self.draft_tokens[:num_reqs].fill_(-1)
             return self.draft_tokens[:num_reqs]
 
-        if self.pcp_manager is not None and not dummy_run:
+        if (
+            self.pcp_manager is not None
+            and not self.replicated_pcp_draft
+            and not dummy_run
+        ):
             self.block_tables.gather_block_tables(
                 input_batch.idx_mapping, num_reqs_padded=num_reqs
             )
@@ -281,7 +307,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
         is_padding = None
-        if self.pcp_manager is not None:
+        if self.pcp_manager is not None and not self.replicated_pcp_draft:
             input_buffers, is_padding = self.pcp_manager.get_draft_input_buffers(
                 self.input_buffers, num_tokens
             )
@@ -363,7 +389,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
         )
-        if self.pcp_manager is not None:
+        if self.pcp_manager is not None and not self.replicated_pcp_draft:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
                 last_hidden_states, hidden_states
             )

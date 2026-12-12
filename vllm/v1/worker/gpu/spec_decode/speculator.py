@@ -84,6 +84,7 @@ class BaseSpeculator(ABC):
 
     num_query_per_req: int = 1
     supports_mm_inputs: bool = False
+    replicated_pcp_draft: bool = False
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
@@ -360,7 +361,10 @@ class DraftModelSpeculator(BaseSpeculator):
         only one that reads its draft logits, so each TP rank keeps just the
         rows of the requests it owns. See DraftLogitsCache.
         """
-        parallel_config = self.vllm_config.parallel_config
+        parallel_config = (
+            self.speculative_config.target_parallel_config
+            or self.vllm_config.parallel_config
+        )
         dtype, fill = self.draft_logits_spec(self.vllm_config)
         self.draft_logits = DraftLogitsCache(
             self.max_num_reqs,
