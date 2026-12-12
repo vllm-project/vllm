@@ -64,10 +64,18 @@ _INDEXER_COMPILE = dict(
 
 @torch.compile(**_INDEXER_COMPILE)
 def _fused_indexer_k_norm(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, dim: int, eps: float
-) -> torch.Tensor:
-    # Fuse fp32 cast + layer_norm + cast-back (was 3 kernels) into one.
-    return F.layer_norm(x.float(), (dim,), weight, bias, eps).type_as(x)
+    k: torch.Tensor,
+    gate_score: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    dim: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Round the FP32 projection outputs to BF16 as a BF16 GEMM would, then
+    # layer_norm `k` in FP32, in one compiled leaf.
+    k = k.to(torch.bfloat16)
+    k = F.layer_norm(k.float(), (dim,), weight, bias, eps).type_as(k)
+    return k, gate_score.to(torch.bfloat16)
 
 
 @torch.compile(**_INDEXER_COMPILE)
@@ -200,25 +208,28 @@ class Glm5NextTailCache(DeepseekV32IndexerCache):
 
 
 class Glm5NextIndexerWkWeightsLinear(MergedColumnParallelLinear):
-    """Fused `wk`/`weights_proj`: returns `k` and the FP32 head gate.
+    """`wk`, `weights_proj` and the kpool gate as one GEMM: returns `k`, the
+    head gate and the kpool gate score, all FP32.
 
-    BF16 error in the gate can change near-tie pool rankings on long-context
-    tasks, so it is recomputed in FP32 from a copy built after loading.
+    BF16 error in the head gate can change near-tie pool rankings on
+    long-context tasks, so the GEMM accumulates and writes FP32. BF16 products
+    are exact in FP32, so this matches an FP32 GEMM up to summation order.
     """
 
-    _gate_weight_fp32: torch.Tensor | None = None
+    _fused_weight: torch.Tensor
 
-    def process_weights_after_loading(self) -> None:
-        """Build the FP32 gate weight from the loaded weights; reloads refill it
-        in place."""
-        head_dim = self.output_sizes[0]
-        gate = self.weight.data[head_dim:, :].t().contiguous().float()
-        refill_derived(self, "_gate_weight_fp32", gate)
+    def process_weights_after_loading(self, kpool_gate: torch.Tensor) -> None:
+        """Build the GEMM weight from the loaded weights; reloads refill it in
+        place."""
+        fused = torch.cat([self.weight.data, kpool_gate.data])
+        refill_derived(self, "_fused_weight", fused)
 
-    def forward(self, input_: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        head_dim = self.output_sizes[0]
-        kw, _ = super().forward(input_)
-        return kw[:, :head_dim], torch.mm(input_.float(), self._gate_weight_fp32)
+    def forward(
+        self, input_: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        head_dim, n_head = self.output_sizes
+        out = torch.mm(input_, self._fused_weight.t(), out_dtype=torch.float32)
+        return out.split([head_dim, n_head, out.shape[1] - head_dim - n_head], 1)
 
 
 class Indexer(nn.Module):
@@ -270,8 +281,8 @@ class Indexer(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.wq_b",
         )
-        # wk + weights_proj run as one BF16 GEMM (wk_weights_proj); unlike the
-        # rest of the indexer, wk may be block-FP8 in the checkpoint
+        # wk + weights_proj (+ the kpool gate) run as one GEMM (wk_weights_proj);
+        # unlike the rest of the indexer, wk may be block-FP8 in the checkpoint
         init_indexer_wk_weights_proj(
             self,
             hidden_size,
@@ -330,9 +341,11 @@ class Indexer(nn.Module):
         )
 
     def process_weights_after_loading(self) -> None:
-        """Refresh the fused projection and FP32 gate after loading."""
+        """Refresh the fused projection after loading."""
         fuse_indexer_wk_weights_proj(self)
-        self.wk_weights_proj.process_weights_after_loading()
+        self.wk_weights_proj.process_weights_after_loading(
+            self.index_kpool_compress_gate
+        )
 
     def forward(
         self, hidden_states: torch.Tensor, qr: torch.Tensor, positions, rotary_emb
@@ -340,10 +353,17 @@ class Indexer(nn.Module):
         q, _ = self.wq_b(qr)
         q = q.view(-1, self.n_head, self.head_dim)
 
-        k, weights = self.wk_weights_proj(hidden_states)
+        # kpool: per-token gate score driving the softmax-weighted pool. Computed
+        # from the same hidden_states that produced `k`, so it stays token-aligned.
+        k, weights, gate_score = self.wk_weights_proj(hidden_states)
 
-        k = _fused_indexer_k_norm(
-            k, self.k_norm.weight, self.k_norm.bias, self.head_dim, self.k_norm.eps
+        k, gate_score = _fused_indexer_k_norm(
+            k,
+            gate_score,
+            self.k_norm.weight,
+            self.k_norm.bias,
+            self.head_dim,
+            self.k_norm.eps,
         )
 
         if self.rope_dim > 0:
@@ -383,11 +403,6 @@ class Indexer(nn.Module):
         weights = _fused_indexer_weight_scale(
             weights, q_scale, self.softmax_scale * self.n_head**-0.5
         )
-
-        # kpool: per-token gate score driving the softmax-weighted pool. Computed
-        # from the same hidden_states that produced `k`, so it stays token-aligned.
-        # F.linear(x, gate) = x @ gate.T  with gate [head_dim, hidden_size].
-        gate_score = F.linear(hidden_states, self.index_kpool_compress_gate)
 
         # DeepGEMM's MQA-logits kernels (fp8_mqa_logits /
         # fp8_fp4_paged_mqa_logits) require num_heads in {32, 64}; this
