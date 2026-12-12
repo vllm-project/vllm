@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import (
     MoRIIOConnector,
     MoRIIOConnectorWorker,
+    _ReadLeaseWorker,
     get_moriio_expected_ack_count,
     get_moriio_remote_tp_rank,
     resolve_moriio_transfer_ack,
@@ -259,6 +260,9 @@ def test_worker_get_finished_counts_structured_release_fan_in():
         def pop_finished_req_ids(self):
             return self.batches.pop(0)
 
+        def pop_renewed_lease_transfer_ids(self):
+            return set()
+
         def shutdown(self):
             pass
 
@@ -272,6 +276,7 @@ def test_worker_get_finished_counts_structured_release_fan_in():
     worker._completed_consumer_notifications = set()
     worker._completed_notification_owners = {}
     worker._pending_unmapped_acks = []
+    worker._read_leases = _ReadLeaseWorker(60.0)
 
     assert worker.get_finished() == (set(), set())
     assert worker._consumer_notification_counts == {"tx-fanin": 1}
@@ -292,16 +297,18 @@ def test_worker_reports_unexpected_heartbeat_exit(exit_kind):
     worker.mode = MoRIIOMode.READ
     worker.moriio_wrapper = SimpleNamespace(
         pop_finished_req_ids=lambda: [],
+        pop_renewed_lease_transfer_ids=set,
         async_wait_reqid=lambda: None,
         shutdown=lambda: None,
     )
     worker._pending_unmapped_acks = []
+    worker._read_leases = _ReadLeaseWorker(60.0)
     worker._consumer_notification_counts = {}
     worker._completed_consumer_notifications = set()
     worker._completed_notification_owners = {}
     worker._heartbeat = MoRIIOHeartbeat("tcp://127.0.0.1:1", {"type": "P"}, 0.02)
     process = worker._heartbeat._process
-    metadata = SimpleNamespace(transfer_id_to_request_id={})
+    metadata = SimpleNamespace(transfer_id_to_request_id={}, reqs_to_send={})
     try:
         worker.start_load_kv(metadata)
         if exit_kind == "killed":
@@ -838,13 +845,16 @@ def test_producer_start_load_kv_posts_no_read(stream_events):
     worker._reads_issued_this_step = []
     worker._consumer_notification_counts = {}
     worker._completed_consumer_notifications = set()
+    worker._read_leases = _ReadLeaseWorker(60.0)
     worker._completed_notification_owners = {}
     wrapper = RecordingWrapper()
     worker.moriio_wrapper = wrapper
 
     worker.start_load_kv(
         SimpleNamespace(
-            transfer_id_to_request_id={}, order_reads_after_compute_stream=True
+            transfer_id_to_request_id={},
+            reqs_to_send={},
+            order_reads_after_compute_stream=True,
         )
     )
 
@@ -944,8 +954,10 @@ def test_unmatched_release_is_dropped_after_defer_timeout(monkeypatch):
     worker.moriio_config = SimpleNamespace(defer_timeout=60.0)
     worker.moriio_wrapper = SimpleNamespace(
         pop_finished_req_ids=lambda: acks.pop() if acks else [],
+        pop_renewed_lease_transfer_ids=set,
         shutdown=lambda: None,
     )
+    worker._read_leases = _ReadLeaseWorker(60.0)
     worker.transfer_id_to_request_id = {}
     worker._consumer_notification_counts = {}
     worker._completed_consumer_notifications = set()
