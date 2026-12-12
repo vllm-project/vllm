@@ -257,19 +257,20 @@ def test_request_lists_are_untracked():
     assert not gc.is_tracked(state.detokenizer.token_ids)
 
 
-@pytest.mark.parametrize("do_remote_prefill", [True, False])
-def test_remote_prefill_cached_tokens_override(do_remote_prefill: bool):
-    """P/D disaggregation: num_cached_tokens should report the P worker's
-    cache hits (passed via kv_transfer_params) instead of the local count,
-    which sees the KVs pulled from the remote prefill as a ~100% hit.
-    """
-    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+@pytest.mark.parametrize(
+    ("do_remote_prefill", "remote_cached_tokens", "expected_usage"),
+    [(True, 5, 5), (True, 0, 0), (True, None, 7), (False, 5, 7)],
+)
+def test_remote_prefill_cached_tokens_override(
+    do_remote_prefill: bool, remote_cached_tokens: int | None, expected_usage: int
+):
+    """Report Prefill hits in usage and Decode hits in request metrics."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=True)
 
     prompt_tokens = [1, 2, 3, 4, 5, 6, 7, 8]
-    kv_transfer_params = {
-        "do_remote_prefill": do_remote_prefill,
-        "remote_prefill_cached_tokens": 5,
-    }
+    kv_transfer_params: dict[str, bool | int] = {"do_remote_prefill": do_remote_prefill}
+    if remote_cached_tokens is not None:
+        kv_transfer_params["remote_prefill_cached_tokens"] = remote_cached_tokens
     request = EngineCoreRequest(
         request_id="request-0-int",
         external_req_id="request-0",
@@ -293,20 +294,22 @@ def test_remote_prefill_cached_tokens_override(do_remote_prefill: bool):
         num_local_cached_tokens=0,
         num_external_cached_tokens=len(prompt_tokens) - 1,
     )
+    iteration_stats = IterationStats()
     processed = output_processor.process_outputs(
         [
             EngineCoreOutput(
                 request_id="request-0-int",
                 new_token_ids=[42],
                 prefill_stats=prefill_stats,
+                finish_reason=FinishReason.LENGTH,
             )
-        ]
+        ],
+        engine_core_timestamp=1.0,
+        iteration_stats=iteration_stats,
     )
-    request_output = processed.request_outputs[0]
-    if do_remote_prefill:
-        assert request_output.num_cached_tokens == 5
-    else:
-        assert request_output.num_cached_tokens == len(prompt_tokens) - 1
+    assert processed.request_outputs[0].num_cached_tokens == expected_usage
+    [finished] = iteration_stats.finished_requests
+    assert finished.num_cached_tokens == 7
 
 
 def test_request_stream_interval_raises_but_not_below_engine_default(
