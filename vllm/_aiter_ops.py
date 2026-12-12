@@ -5,6 +5,7 @@ import ctypes
 import dataclasses
 import functools
 import importlib
+import inspect
 import itertools
 import logging
 import os
@@ -3033,6 +3034,18 @@ class rocm_aiter_ops:
         )
 
     @staticmethod
+    @functools.cache
+    def is_triton_qk_norm_mrope_cache_supported() -> bool:
+        try:
+            from aiter.ops.triton.rope.fused_qkv_split_qk_norm_rope_cache import (
+                fused_qkv_split_qk_norm_rope_cache,
+            )
+        except ImportError:
+            return False
+        params = inspect.signature(fused_qkv_split_qk_norm_rope_cache).parameters
+        return "mrope_section" in params and "return_gate" in params
+
+    @staticmethod
     def _gdn_triton_kernels_importable() -> bool:
         try:
             import aiter.ops.triton.causal_conv1d_update_single_token  # noqa: F401
@@ -5033,6 +5046,59 @@ class rocm_aiter_ops:
             x=16 // key_cache.element_size(),
             rotary_dim=rotary_dim,
         )
+
+    @staticmethod
+    def qk_norm_rope_gated_kv_insert(
+        qkv: torch.Tensor,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        eps: float,
+        positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        rotary_dim: int,
+        is_neox: bool,
+        mrope_section: tuple[int, int, int] | None,
+        mrope_interleaved: bool,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gated ([q | gate] heads, GemmaRMSNorm) QK-norm + RoPE/MRoPE from packed
+        qkv; K/V go to the HND caches. Returns (q, gate), each [T, heads * head_dim]."""
+        from aiter.ops.triton.rope.fused_qkv_split_qk_norm_rope_cache import (
+            fused_qkv_split_qk_norm_rope_cache,
+        )
+
+        num_tokens = qkv.shape[0]
+        half = rotary_dim // 2
+        q, gate, _, _ = fused_qkv_split_qk_norm_rope_cache(
+            qkv,
+            q_weight,
+            k_weight,
+            cos_sin_cache[:, :half],
+            cos_sin_cache[:, half:rotary_dim],
+            positions,
+            key_cache,
+            value_cache,
+            slot_mapping,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            is_neox=is_neox,
+            reuse_freqs_front_part=True,
+            attn_output_gate=True,
+            eps=eps,
+            gated_qkv_layout="interleaved",
+            kv_cache_layout="HND",
+            mrope_section=mrope_section,
+            mrope_interleaved=mrope_interleaved,
+            return_gate=True,
+            return_v=False,
+        )
+        return q.view(num_tokens, -1), gate.view(num_tokens, -1)
 
     @staticmethod
     def triton_rope_and_cache(
