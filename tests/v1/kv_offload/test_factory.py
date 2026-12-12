@@ -13,6 +13,12 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
+from vllm.config import DeviceConfig, VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+    OffloadingConnectorWorker,
+)
+from vllm.utils.math_utils import cdiv, round_up
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     OffloadingGaugeMetadata,
@@ -252,6 +258,95 @@ def test_cpu_config_info_capacity_dedups_a_replicated_layout(
     assert spec.kv_bytes_per_chunk == 2 * alignment
     assert spec.cpu_info.cpu_kv_cache_size_bytes == 12 * alignment
     assert _capacity_tokens(spec) == chunks * tokens_per_block
+
+
+@pytest.mark.parametrize("shared_region", [False, True])
+@pytest.mark.parametrize("replicated_bytes,split_bytes", [(16384, 1024), (1024, 8192)])
+@pytest.mark.parametrize("blocks_per_chunk", [1, 3])
+def test_cpu_mixed_groups_size_slots_for_one_copy(
+    monkeypatch, shared_region, replicated_bytes, split_bytes, blocks_per_chunk
+):
+    _install_runtime(monkeypatch, shared_region=shared_region)
+    spec = _create_spec(
+        cpu_bytes_to_use=1 << 20,
+        worker_kv_bytes_per_block=max(replicated_bytes, split_bytes),
+        world_size=4,
+        blocks_per_chunk=blocks_per_chunk,
+        groups=(
+            OffloadingGroupConfig(
+                16,
+                ("replicated",),
+                0,
+                kv_bytes_per_block=replicated_bytes,
+                replicated_layout=True,
+            ),
+            OffloadingGroupConfig(16, ("split",), 1, kv_bytes_per_block=split_bytes),
+        ),
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+    if shared_region:
+        expected = max(replicated_bytes, split_bytes) * blocks_per_chunk
+        assert spec.cpu_page_size_per_worker == expected
+    else:
+        expected = 4 * max(replicated_bytes, split_bytes) * blocks_per_chunk
+    expected = round_up(expected, spec.BLOCK_SIZE_ALIGNMENT)
+    assert spec.kv_bytes_per_chunk == expected
+    assert spec.num_chunks == (1 << 20) // expected
+    assert spec.replicated_layout is shared_region
+    slots_per_request = cdiv(4096, 16 * blocks_per_chunk) * (
+        sum(spec._group_slot_counts.values()) if shared_region else 2
+    )
+    assert _capacity_tokens(spec) == spec.num_chunks * 4096 // slots_per_request
+
+
+@pytest.mark.parametrize("group_count", [1, 2])
+@pytest.mark.parametrize("replicated", [False, True])
+def test_uniform_groups_keep_their_existing_slot_layout(
+    monkeypatch, group_count, replicated
+):
+    _install_runtime(monkeypatch, shared_region=True)
+    page_bytes = 8192
+    spec = _create_spec(
+        cpu_bytes_to_use=1 << 20,
+        worker_kv_bytes_per_block=page_bytes * group_count,
+        world_size=4,
+        replicated_layout=replicated,
+        groups=tuple(
+            OffloadingGroupConfig(
+                16,
+                (f"layer{i}",),
+                i,
+                kv_bytes_per_block=page_bytes,
+                replicated_layout=replicated,
+            )
+            for i in range(group_count)
+        ),
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+    copies = 1 if replicated else 4
+    row = round_up(page_bytes * group_count, spec.BLOCK_SIZE_ALIGNMENT) * copies
+    assert spec.kv_bytes_per_chunk == row
+    assert spec.num_chunks == (1 << 20) // row
+
+
+def test_cpu_replicated_groups_keep_split_group_writers(monkeypatch):
+    _install_runtime(monkeypatch, shared_region=True)
+    spec = _create_spec(
+        rank=1,
+        world_size=2,
+        groups=(
+            OffloadingGroupConfig(
+                16, ("replicated",), 0, kv_bytes_per_block=8, replicated_layout=True
+            ),
+            OffloadingGroupConfig(16, ("split",), 1, kv_bytes_per_block=8),
+        ),
+    )
+    worker = OffloadingConnectorWorker(
+        spec,
+        VllmConfig(device_config=DeviceConfig(device="cpu")),
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+    )
+    assert worker._is_store_writer
 
 
 def test_cpu_config_info_mirrors_spec_sizing():

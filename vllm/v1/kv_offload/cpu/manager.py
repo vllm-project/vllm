@@ -83,6 +83,8 @@ class CPUOffloadingManager(OffloadingManager):
         store_threshold: int = 1,
         max_tracker_size: int = 64_000,
         info: CPUOffloadingInfo | None = None,
+        group_slot_counts: Mapping[int, int] | None = None,
+        group_rank_slot_ids: Mapping[int, Sequence[int]] | None = None,
     ):
         self.medium: Medium = Medium.CPU
         self._num_chunks: int = num_chunks
@@ -91,6 +93,13 @@ class CPUOffloadingManager(OffloadingManager):
         )
         self._num_allocated_chunks: int = 0
         self._free_list: list[int] = []
+        self._group_slot_counts = dict(group_slot_counts or {})
+        self._group_rank_slot_ids = dict(group_rank_slot_ids or {})
+        self._num_ranks = max(
+            (len(slots) for slots in self._group_rank_slot_ids.values()),
+            default=max(self._group_slot_counts.values(), default=1),
+        )
+        self._chunk_slots: dict[int, list[int]] = {}
         self.events: list[OffloadingEvent] | None = [] if enable_events else None
         policy_cls = CachePolicyFactory.get_cache_policy_cls(
             cache_policy, cache_policy_module_path
@@ -126,24 +135,28 @@ class CPUOffloadingManager(OffloadingManager):
         return len(self._free_list) + self._num_chunks - self._num_allocated_chunks
 
     def _allocate_chunks(self, keys: list[OffloadKey]) -> list[ChunkStatus]:
-        num_fresh = min(len(keys), self._num_chunks - self._num_allocated_chunks)
-        num_reused = len(keys) - num_fresh
-        assert len(self._free_list) >= num_reused
-
-        # allocate fresh chunks
-        chunks: list[ChunkStatus] = []
-        for _ in range(num_fresh):
-            chunks.append(ChunkStatus(self._num_allocated_chunks))
-            self._num_allocated_chunks += 1
-
-        # allocate reused chunks
-        for _ in range(num_reused):
-            chunks.append(ChunkStatus(self._free_list.pop()))
+        chunks = []
+        for key in keys:
+            num_slots = self._slots_per_key(key)
+            slots = []
+            for _ in range(num_slots):
+                if self._num_allocated_chunks < self._num_chunks:
+                    slots.append(self._num_allocated_chunks)
+                    self._num_allocated_chunks += 1
+                else:
+                    slots.append(self._free_list.pop())
+            chunk = ChunkStatus(slots[0], num_slots)
+            if num_slots > 1:
+                self._chunk_slots[chunk.chunk_id] = slots
+            chunks.append(chunk)
         return chunks
+
+    def _slots_per_key(self, key: OffloadKey) -> int:
+        return self._group_slot_counts.get(get_offload_group_idx(key), 1)
 
     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         self._retention.on_chunk_evicted(key)
-        self._free_list.append(chunk.chunk_id)
+        self._free_list.extend(self._chunk_slots.pop(chunk.chunk_id, [chunk.chunk_id]))
 
     def _remove_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         if chunk.is_ready:
@@ -169,7 +182,7 @@ class CPUOffloadingManager(OffloadingManager):
             if chunk is None or chunk.invalidated or chunk.retained:
                 continue
             if chunk.ref_cnt == 0:
-                self._num_evictable_cache_chunks -= 1
+                self._num_evictable_cache_chunks -= chunk.num_slots
                 assert self._num_evictable_cache_chunks >= 0
                 self._remove_chunk(key, chunk)
                 removed_keys.append(key)
@@ -182,7 +195,26 @@ class CPUOffloadingManager(OffloadingManager):
         keys: Iterable[OffloadKey],
         chunks: Iterable[ChunkStatus],
     ) -> CPULoadStoreSpec:
-        return CPULoadStoreSpec([chunk.chunk_id for chunk in chunks])
+        keys, chunks = list(keys), list(chunks)
+        assert len(keys) == len(chunks)
+        rank_chunk_ids = None
+        if self._num_ranks > 1:
+            rank_chunk_ids = [
+                [
+                    self._chunk_slots[chunk.chunk_id][
+                        self._group_rank_slot_ids.get(
+                            get_offload_group_idx(key), tuple(range(chunk.num_slots))
+                        )[rank]
+                    ]
+                    if chunk.num_slots > 1
+                    else chunk.chunk_id
+                    for key, chunk in zip(keys, chunks)
+                ]
+                for rank in range(self._num_ranks)
+            ]
+        return CPULoadStoreSpec(
+            [chunk.chunk_id for chunk in chunks], rank_chunk_ids=rank_chunk_ids
+        )
 
     def _record_accesses(
         self, keys: Collection[OffloadKey], counted: Collection[OffloadKey]
@@ -344,7 +376,7 @@ class CPUOffloadingManager(OffloadingManager):
                 self._mark_demand(chunk, monotonic())
             if chunk.ref_cnt == 0:
                 self._policy.mark_non_evictable(key)
-                self._num_evictable_cache_chunks -= 1  # ref_cnt 0 -> 1
+                self._num_evictable_cache_chunks -= chunk.num_slots  # ref_cnt 0 -> 1
                 assert self._num_evictable_cache_chunks >= 0
             chunk.ref_cnt += 1
             chunks.append(chunk)
@@ -367,7 +399,7 @@ class CPUOffloadingManager(OffloadingManager):
                 self._remove_chunk(key, chunk)
                 removed_keys.append(key)
             else:
-                self._num_evictable_cache_chunks += 1  # ref_cnt 1 -> 0
+                self._num_evictable_cache_chunks += chunk.num_slots  # ref_cnt 1 -> 0
                 self._policy.mark_evictable(key)
         self._add_removed_event(removed_keys)
 
@@ -459,12 +491,12 @@ class CPUOffloadingManager(OffloadingManager):
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
             # Offered chunks are not evicted, so they are not room for the offer.
-            num_storable_keys = (
+            num_storable_slots = (
                 self._get_num_free_chunks()
                 + self._num_evictable_cache_chunks
-                - len(evictable_existing_keys)
+                - sum(self._slots_per_key(key) for key in evictable_existing_keys)
             )
-            if len(keys_to_store) > num_storable_keys:
+            if sum(map(self._slots_per_key, keys_to_store)) > num_storable_slots:
                 # Store the lowest positions, so that the groups stay aligned.
                 order = {
                     key: (
@@ -480,8 +512,13 @@ class CPUOffloadingManager(OffloadingManager):
                 # Retry each group from its first key that does not fit, resident
                 # keys included, as the connector offers all of them again.
                 group_cuts: dict[int, tuple[float, int]] = {}
-                for key in keys_by_position[num_storable_keys:]:
-                    group_cuts.setdefault(get_offload_group_idx(key), order[key])
+                for key in keys_by_position:
+                    group_idx = get_offload_group_idx(key)
+                    cost = self._slots_per_key(key)
+                    if group_idx in group_cuts or cost > num_storable_slots:
+                        group_cuts.setdefault(group_idx, order[key])
+                    else:
+                        num_storable_slots -= cost
                 keys_to_retry = [
                     key
                     for key in keys
@@ -498,8 +535,9 @@ class CPUOffloadingManager(OffloadingManager):
                         keys_to_retry=keys_to_retry,
                     )
 
-        self.allocation_sizes_in_current_batch.append(len(keys_to_store))
-        num_chunks_to_evict = len(keys_to_store) - self._get_num_free_chunks()
+        num_slots = sum(map(self._slots_per_key, keys_to_store))
+        self.allocation_sizes_in_current_batch.append(num_slots)
+        num_chunks_to_evict = num_slots - self._get_num_free_chunks()
 
         to_evict: list[OffloadKey] = []
         if num_chunks_to_evict > 0:
@@ -521,7 +559,7 @@ class CPUOffloadingManager(OffloadingManager):
                 return None
 
             # cache-policy removes only idle chunks.
-            self._num_evictable_cache_chunks -= len(evicted)
+            self._num_evictable_cache_chunks -= sum(c.num_slots for _, c in evicted)
             assert self._num_evictable_cache_chunks >= 0
 
             now = monotonic()
@@ -538,6 +576,7 @@ class CPUOffloadingManager(OffloadingManager):
                     )
                 self._chunk_stats.increase_counter(
                     CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS,
+                    chunk.num_slots,
                     labelvalues=("true" if chunk.ever_used else "false",),
                 )
                 self._free_chunk(key, chunk)
@@ -552,7 +591,7 @@ class CPUOffloadingManager(OffloadingManager):
         for key, chunk in zip(keys_to_store, chunks):
             self._retention.on_key_inserted(key, chunk)
             self._policy.insert(key, chunk, req_context)
-        self._num_write_pending_chunks += len(keys_to_store)
+        self._num_write_pending_chunks += num_slots
         state.inserted_keys.update(keys_to_store)
         # Promotions are not recorded, so a request-scoped invalidate keeps them.
         if record_stored and state.stored_keys is not None:
@@ -597,12 +636,12 @@ class CPUOffloadingManager(OffloadingManager):
             chunk = self._policy.get(key)
             if chunk is None or chunk.is_ready:
                 continue
-            self._num_write_pending_chunks -= 1
+            self._num_write_pending_chunks -= chunk.num_slots
             # An invalidated store is dropped like a failed one.
             if success and not chunk.invalidated:
                 chunk.ref_cnt = 0
                 chunk.ready_time = chunk.last_demand_time = now
-                self._num_evictable_cache_chunks += 1
+                self._num_evictable_cache_chunks += chunk.num_slots
                 self._policy.mark_evictable(key)
                 stored_keys.append(key)
             else:
@@ -700,6 +739,7 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_write_pending_chunks = 0
 
         self._free_list.clear()
+        self._chunk_slots.clear()
         self._num_allocated_chunks = 0
 
     @override

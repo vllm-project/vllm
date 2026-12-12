@@ -532,6 +532,25 @@ def test_cpu_manager_reports_chunk_eviction_metrics(monkeypatch):
     }
 
 
+def test_mixed_cpu_eviction_metric_counts_physical_slots():
+    manager = CPUOffloadingManager(5, group_slot_counts={0: 1, 1: 4})
+    trigger = StoreTrigger.ON_COMPUTE
+    replica = make_offload_key(b"replica", 0)
+    split = make_offload_key(b"split", 1)
+    replacement = make_offload_key(b"replacement", 1)
+    first = [replica, split]
+    assert manager.prepare_store(first, _EMPTY_REQ_CTX, trigger=trigger)
+    manager.complete_store(first, _EMPTY_REQ_CTX, trigger=trigger)
+    assert manager.prepare_store([replacement], _EMPTY_REQ_CTX, trigger=trigger)
+
+    stats = manager.get_stats()
+
+    assert stats is not None
+    assert stats.data["data"][CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS] == {
+        ("false",): 5
+    }
+
+
 def test_cpu_manager_reports_allocation_size_on_allocation_failure(monkeypatch):
     manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
 
@@ -3226,3 +3245,118 @@ def test_store_trigger_and_success_are_keyword_only():
             keys, _EMPTY_REQ_CTX, StoreTrigger.ON_COMPUTE
         )
     manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_mixed_keys_free_every_rank_slot_on_eviction(cache_policy):
+    manager = CPUOffloadingManager(
+        3,
+        cache_policy,
+        group_slot_counts={0: 1, 9: 2},
+        group_rank_slot_ids={9: (0, 0, 0, 1)},
+    )
+    ctx = make_req_context("initial")
+    trigger = StoreTrigger.ON_COMPUTE
+    replicated = make_offload_key(b"replica", 0)
+    split = make_offload_key(b"split", 9)
+    out = manager.prepare_store([replicated, split], ctx, trigger=trigger)
+    assert out is not None and out.keys_to_store == [replicated, split]
+    assert isinstance(out.store_spec, CPULoadStoreSpec)
+    slots = out.store_spec.rank_chunk_ids
+    assert slots is not None
+    assert slots.shape == (4, 2)
+    assert len(set(slots[:, 0])) == 1
+    assert len(set(slots[:, 1])) == 2
+    assert len(set(slots.flatten())) == 3
+    assert manager.get_num_available_chunks() == 0
+    stats = manager.get_stats()
+    assert stats.reduce()[CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC] == 1
+    manager.complete_store([replicated, split], ctx, trigger=trigger)
+    manager.on_request_finished(ctx)
+
+    # Pin the replica, so replacing a single slot must evict the split key.
+    load = manager.prepare_load([replicated], ctx)
+    replacement = make_offload_key(b"new", 0)
+    out = manager.prepare_store([replacement], make_req_context("new"), trigger=trigger)
+    assert out is not None and out.evicted_keys == [split]
+    assert isinstance(out.store_spec, CPULoadStoreSpec)
+    assert isinstance(load, CPULoadStoreSpec) and load.rank_chunk_ids is not None
+    assert manager.lookup(split, ctx) is LookupResult.MISS
+    assert out.store_spec.block_ids[0] in slots[:, 1]
+    assert manager.get_num_available_chunks() == 1
+    assert load.rank_chunk_ids[:, 0].tolist() == slots[:, 0].tolist()
+    manager.complete_load([replicated], ctx)
+    manager.complete_store([replacement], ctx, trigger=trigger)
+    manager.reset_cache()
+    assert manager.get_num_available_chunks() == 3
+    out = manager.prepare_store(
+        [split, replicated], make_req_context("reset"), trigger=trigger
+    )
+    assert out is not None and out.keys_to_store == [split, replicated]
+    assert isinstance(out.store_spec, CPULoadStoreSpec)
+    assert out.store_spec.rank_chunk_ids is not None
+    assert len(set(out.store_spec.rank_chunk_ids.flatten())) == 3
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_mixed_partial_admission_preserves_each_groups_retry_cut(cache_policy):
+    manager = CPUOffloadingManager(4, cache_policy, group_slot_counts={0: 1, 1: 2})
+    ctx = make_req_context("partial")
+    trigger = StoreTrigger.ON_COMPUTE
+    replica = [make_offload_key(bytes([i]), 0) for i in range(3)]
+    split = [make_offload_key(bytes([i]), 1) for i in range(2)]
+    keys = replica + split
+    for group in (replica, split):
+        for i, key in enumerate(group):
+            ctx.set_offload_key_position(key, (i + 1) * 16)
+    out = manager.prepare_store(keys, ctx, trigger=trigger)
+    assert out is not None
+    assert out.keys_to_store == replica[:2] + split[:1]
+    assert out.keys_to_retry == replica[2:] + split[1:]
+    assert isinstance(out.store_spec, CPULoadStoreSpec)
+    assert out.store_spec.rank_chunk_ids is not None
+    assert len(set(out.store_spec.rank_chunk_ids.flatten())) == 4
+    # A pending key protects every slot; a failed store releases every slot.
+    retry = manager.prepare_store([split[1]], ctx, trigger=trigger)
+    assert retry is not None and retry.keys_to_retry == [split[1]]
+    manager.complete_store(out.keys_to_store, ctx, trigger=trigger, success=False)
+    assert manager.get_num_available_chunks() == 4
+    retry = manager.prepare_store(split, ctx, trigger=trigger)
+    assert retry is not None and retry.keys_to_store == split
+    assert isinstance(retry.store_spec, CPULoadStoreSpec)
+    assert retry.store_spec.rank_chunk_ids is not None
+    assert len(set(retry.store_spec.rank_chunk_ids.flatten())) == 4
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_weighted_policy_eviction_is_atomic_when_slots_are_protected(cache_policy):
+    policy = {"lru": LRUCachePolicy, "arc": ARCCachePolicy}[cache_policy](5)
+    keys = to_keys([1, 2])
+    for key, count in zip(keys, (1, 4)):
+        chunk = ChunkStatus(count, num_slots=count)
+        chunk.ref_cnt = 0
+        policy.insert(key, chunk, _EMPTY_REQ_CTX)
+        policy.mark_evictable(key)
+    assert policy.evict(2, {keys[1]}) is None
+    assert all(policy.get(key) is not None for key in keys)
+    evicted = policy.evict(2, set())
+    assert evicted is not None
+    assert sum(chunk.num_slots for _, chunk in evicted) >= 2
+    assert keys[1] in [key for key, _ in evicted]
+
+
+def test_arc_partition_target_counts_physical_slots():
+    policy = ARCCachePolicy(5)
+    split, replica = to_keys([1, 2])
+    split_chunk = ChunkStatus(0, num_slots=4)
+    replica_chunk = ChunkStatus(4)
+    split_chunk.ref_cnt = replica_chunk.ref_cnt = 0
+    ctx = make_req_context("arc-slots")
+    policy.insert(split, split_chunk, ctx)
+    policy.insert(replica, replica_chunk, ctx)
+    policy.on_request_finished([[split, replica]], set(), {replica}, ctx)
+    policy.target_t1_size = 4
+
+    evicted = policy.evict(1, set())
+
+    assert evicted == [(split, split_chunk)]

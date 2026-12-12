@@ -277,14 +277,16 @@ class LRUCachePolicy(CachePolicy):
             return []
 
         selected: list[OffloadKey] = []
+        num_slots = 0
         for _, key in self._iter_evictable():
             if key in protected:
                 continue
             assert self.chunks[key].ref_cnt == 0
             selected.append(key)
-            if len(selected) == n:
+            num_slots += self.chunks[key].num_slots
+            if num_slots >= n:
                 break
-        if len(selected) < n:
+        if num_slots < n:
             return None
 
         candidates: list[tuple[OffloadKey, ChunkStatus]] = []

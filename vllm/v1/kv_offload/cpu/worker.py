@@ -12,7 +12,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import NamedTuple
 
 import numpy as np
@@ -30,6 +30,8 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
+from vllm.v1.kv_offload.config import OffloadingGroupConfig
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
@@ -284,6 +286,7 @@ class CopyPlanner:
         layer_refs_per_group: list[list[CanonicalKVCacheRef]],
         device_to_cpu: bool,
         canonical_layout: bool = False,
+        rank: int = 0,
     ):
         """Initialize a CopyPlanner.
 
@@ -295,10 +298,12 @@ class CopyPlanner:
                 to device.
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
+            rank: worker index selecting this rank's CPU slot IDs.
 
         """
         assert len(cpu_rows) > 0
 
+        self.rank = rank
         self.cpu_rows = cpu_rows
         self.device_to_cpu: bool = device_to_cpu
         self.layer_refs_per_group = layer_refs_per_group
@@ -498,7 +503,12 @@ class CopyPlanner:
         """Fill the copy descriptors of one transfer.
 
         Returns (number of descriptors filled, bytes they copy)."""
-        cpu_blocks = cpu_spec.block_ids
+        cpu_blocks = (
+            cpu_spec.rank_chunk_ids[self.rank]
+            if isinstance(cpu_spec, CPULoadStoreSpec)
+            and cpu_spec.rank_chunk_ids is not None
+            else cpu_spec.block_ids
+        )
         assert cpu_blocks.ndim == 1
         num_cpu_blocks = len(cpu_blocks)
 
@@ -546,6 +556,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         canonical_layout: bool = False,
         *,
         engine: CopyEngine,
+        rank: int = 0,
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -559,6 +570,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
             engine: copy engine for this direction.
+            rank: worker index selecting this rank's CPU slot IDs.
 
         """
         for cpu_tensor in cpu_tensors:
@@ -571,6 +583,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             layer_refs_per_group,
             device_to_cpu,
             canonical_layout,
+            rank,
         )
         # Kept alive while their rows are addressed.
         self.cpu_tensors = cpu_tensors
@@ -758,6 +771,9 @@ class CPUOffloadingWorker(OffloadingWorker):
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
         runtime: DeviceRuntime | None = None,
+        groups: tuple[OffloadingGroupConfig, ...] = (),
+        rank: int = 0,
+        slot_size: int | None = None,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
         start_deferred_setup(); prefault_shard is then the share this worker
@@ -795,7 +811,38 @@ class CPUOffloadingWorker(OffloadingWorker):
         )
 
         cpu_tensors: list[torch.Tensor] = []
-        for t_idx, kv_cache_tensor in enumerate(kv_caches.tensors):
+        cpu_refs = kv_caches.group_data_refs
+        if groups:
+            # Groups can share a device tensor but need different CPU offsets.
+            assert mmap_region is not None and not canonical_layout
+            assert len(groups) == len(cpu_refs)
+            cpu_refs = []
+            slot_size = (
+                slot_size
+                or max(g.kv_bytes_per_block for g in groups) * blocks_per_chunk
+            )
+            for group, refs in zip(groups, kv_caches.group_data_refs):
+                assert sum(r.page_size_bytes for r in refs) == group.kv_bytes_per_block
+                group_slice_size = group.kv_bytes_per_block * blocks_per_chunk
+                slices_per_slot = max(1, slot_size // group_slice_size)
+                offset = (
+                    0
+                    if group.replicated_layout
+                    else (rank % slices_per_slot) * group_slice_size
+                )
+                group_refs = []
+                for ref in refs:
+                    group_refs.append(replace(ref, tensor_idx=len(cpu_tensors)))
+                    cpu_tensors.append(
+                        mmap_region.create_next_worker_view(
+                            ref.page_size_bytes * blocks_per_chunk, offset=offset
+                        )
+                    )
+                    offset += ref.page_size_bytes * blocks_per_chunk
+                cpu_refs.append(group_refs)
+        for t_idx, kv_cache_tensor in enumerate(
+            kv_caches.tensors if not groups else ()
+        ):
             device_page_size_bytes = kv_cache_tensor.page_size_bytes
             cpu_page_size_bytes = device_page_size_bytes * blocks_per_chunk
 
@@ -829,12 +876,19 @@ class CPUOffloadingWorker(OffloadingWorker):
         ]
 
         def make_handler(device_to_cpu: bool) -> SingleDirectionOffloadingHandler:
+            refs = cpu_refs
+            if device_to_cpu and groups:
+                refs = [
+                    [] if group.replicated_layout and rank != 0 else group_refs
+                    for group, group_refs in zip(groups, cpu_refs)
+                ]
             return SingleDirectionOffloadingHandler(
                 cpu_tensors=cpu_tensors,
                 blocks_per_chunk=blocks_per_chunk,
-                layer_refs_per_group=kv_caches.group_data_refs,
+                layer_refs_per_group=refs,
                 device_to_cpu=device_to_cpu,
                 canonical_layout=canonical_layout,
+                rank=rank,
                 engine=self._runtime.create_copy_engine(
                     device_to_cpu=device_to_cpu,
                     host_memory_is_pinned=host_memory_is_pinned,

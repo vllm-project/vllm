@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -30,8 +31,20 @@ class CPULoadStoreSpec(BlockIDsLoadStoreSpec):
 
     The inherited block_ids field holds chunk indices into the
     CPU cache (not GPU block IDs). The chunk_ids alias exposes
-    the same array under the name used by the tiering layer.
+    the same array under the name used by the tiering layer. Mixed CPU layouts
+    additionally carry one slot index per rank and key; replicated keys repeat
+    the same index across ranks.
     """
+
+    def __init__(
+        self, block_ids: list[int], rank_chunk_ids: list[list[int]] | None = None
+    ):
+        super().__init__(block_ids)
+        self.rank_chunk_ids = (
+            np.array(rank_chunk_ids, dtype=np.int32)
+            if rank_chunk_ids is not None
+            else None
+        )
 
     @property
     def chunk_ids(self) -> np.ndarray:
@@ -54,17 +67,27 @@ class CPUOffloadingInfo(ConfigInfo):
 
     @classmethod
     def from_config(
-        cls, config: OffloadingConfig, num_chunks: int, kv_bytes_per_chunk: int
+        cls,
+        config: OffloadingConfig,
+        num_chunks: int,
+        kv_bytes_per_chunk: int,
+        group_slot_counts: Mapping[int, int] | None = None,
     ) -> "CPUOffloadingInfo":
         return cls(
             cpu_num_chunks=num_chunks,
             cpu_blocks_per_chunk=config.cache.blocks_per_chunk,
             cpu_kv_cache_size_bytes=num_chunks * kv_bytes_per_chunk,
-            cpu_kv_cache_size_tokens=_kv_cache_size_tokens(config, num_chunks),
+            cpu_kv_cache_size_tokens=_kv_cache_size_tokens(
+                config, num_chunks, group_slot_counts
+            ),
         )
 
 
-def _kv_cache_size_tokens(config: OffloadingConfig, num_chunks: int) -> int | None:
+def _kv_cache_size_tokens(
+    config: OffloadingConfig,
+    num_chunks: int,
+    group_slot_counts: Mapping[int, int] | None = None,
+) -> int | None:
     """KV tokens the tier holds at max_model_len, like GPU kv_cache_size_tokens."""
     max_model_len = config.model.max_model_len
     if max_model_len <= 0 or not config.groups:
@@ -76,5 +99,7 @@ def _kv_cache_size_tokens(config: OffloadingConfig, num_chunks: int) -> int | No
         )
         if group.sliding_window_size_in_chunks is not None:
             group_chunks = min(group_chunks, group.sliding_window_size_in_chunks)
-        chunks_per_request += group_chunks
+        chunks_per_request += group_chunks * (group_slot_counts or {}).get(
+            group.group_id, 1
+        )
     return num_chunks * max_model_len // chunks_per_request

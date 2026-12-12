@@ -76,6 +76,8 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## State
 
+- A CPU key owns all its physical slots through one lifetime; admission and
+  atomic eviction account for slot counts, while policy ordering stays over keys.
 - One typed holder per layer. Which layer owns `ReqContext` and which owns
   `RequestOffloadState` is ARCHITECTURE **Ownership**.
 - `ReqContext` is a frozen value built per call; keep per-request state with
