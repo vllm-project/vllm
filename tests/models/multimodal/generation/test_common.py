@@ -562,6 +562,19 @@ VLM_TEST_SETTINGS = {
         num_logprobs=10,
         patch_hf_runner=model_utils.h2ovl_patch_hf_runner,
     ),
+    "hunyuan_vl": VLMTestInfo(
+        models=["tencent/HunyuanOCR"],
+        test_type=VLMTestType.IMAGE,
+        prompt_formatter=lambda img_prompt: (
+            f"<｜hy_begin▁of▁sentence｜>{img_prompt}<｜hy_User｜>"
+        ),
+        img_idx_to_prompt=lambda idx: (
+            "<｜hy_place▁holder▁no▁100｜><｜hy_place▁holder▁no▁102｜>"
+            "<｜hy_place▁holder▁no▁101｜>"
+        ),
+        max_model_len=4096,
+        auto_cls=AutoModelForImageTextToText,
+    ),
     "idefics3": VLMTestInfo(
         models=["HuggingFaceTB/SmolVLM-256M-Instruct"],
         test_type=(VLMTestType.IMAGE, VLMTestType.MULTI_IMAGE),
