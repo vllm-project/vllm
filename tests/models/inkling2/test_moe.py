@@ -307,6 +307,16 @@ def test_bmm_matches_dequantized_matmul(
     the dequantized operands, scaled per row (NVFP4) and rounded to bf16.
     With `a16` (ROCm), of bf16 activations and the dequantized weights
     scaled per expert (NVFP4)."""
+    _check_bmm(fmt, tile, n, k, counts, a16)
+
+
+@pytest.mark.skipif(not _cuda_sm12x, reason="SM12x native MXFP8")
+def test_mini_mxfp8_gate_up_prefill_sm12x():
+    # Row 65 exercises the second 64-row subtile of a 128-row routed tile.
+    _check_bmm("mxfp8", 128, 2304, 2304, counts=[65, 0, 1], a16=False)
+
+
+def _check_bmm(fmt: str, tile: int, n: int, k: int, counts: list[int], a16: bool):
     torch.manual_seed(0)
     nvfp4 = fmt == "nvfp4"
     random_q = random_nvfp4 if nvfp4 else random_mxfp8
