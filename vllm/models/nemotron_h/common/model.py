@@ -406,6 +406,7 @@ class NemotronHMambaDecoderLayer(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.mixer",
+            time_step_limit=getattr(config, "time_step_limit", None),
         )
 
         self.norm = RMSNorm(config.hidden_size, eps=config.layer_norm_epsilon)

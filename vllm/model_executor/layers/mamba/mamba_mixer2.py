@@ -3,6 +3,7 @@
 
 
 import itertools
+import math
 from collections.abc import Callable, Sequence
 from functools import cache
 from typing import Self
@@ -92,6 +93,25 @@ logger = init_logger(__name__)
 
 # Max length of the SSD autotune warmup, in chunks.
 _SSD_WARMUP_MAX_CHUNKS = 32
+_DEFAULT_TIME_STEP_LIMIT: tuple[float, float] = (0.0, float("inf"))
+
+
+def _normalize_time_step_limit(
+    time_step_limit: Sequence[float | None] | None,
+) -> tuple[float, float]:
+    """Normalize a model config's ``time_step_limit`` into ``(dt_min, dt_max)``."""
+    if time_step_limit is None:
+        return _DEFAULT_TIME_STEP_LIMIT
+    if len(time_step_limit) != 2:
+        raise ValueError(f"time_step_limit must have length 2, got {time_step_limit!r}")
+    dt_min = 0.0 if time_step_limit[0] is None else float(time_step_limit[0])
+    dt_max = float("inf") if time_step_limit[1] is None else float(time_step_limit[1])
+    if math.isnan(dt_min) or math.isnan(dt_max) or dt_min > dt_max:
+        raise ValueError(
+            f"Invalid time_step_limit: ({dt_min}, {dt_max}); "
+            "bounds must be non-NaN with dt_min <= dt_max"
+        )
+    return (dt_min, dt_max)
 
 
 def _view_mtp_decode_tensor(
@@ -294,6 +314,10 @@ class MambaMixer2(MambaBase, PluggableLayer):
 
     # --8<-- [end:mamba_mixer2]
 
+    time_step_limit: tuple[float, float] = _DEFAULT_TIME_STEP_LIMIT
+    has_time_step_limit: bool = False
+    _zero_dt_bias: torch.Tensor | None
+
     def __init__(
         self,
         hidden_size: int,
@@ -312,6 +336,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        time_step_limit: Sequence[float | None] | None = None,
     ):
         super().__init__()
 
@@ -523,6 +548,17 @@ class MambaMixer2(MambaBase, PluggableLayer):
         )
         self.D = nn.Parameter(torch.ones(num_heads // self.tp_size))
         self.dt_bias = nn.Parameter(torch.ones(num_heads // self.tp_size))
+        self.time_step_limit = _normalize_time_step_limit(time_step_limit)
+        self.has_time_step_limit = self.time_step_limit[
+            0
+        ] > 0.0 or self.time_step_limit[1] < float("inf")
+        # Non-persistent zero bias used during decode when dt_bias, softplus,
+        # and time_step_limit clamping are applied before the recurrent kernel.
+        self.register_buffer(
+            "_zero_dt_bias",
+            torch.zeros_like(self.dt_bias) if self.has_time_step_limit else None,
+            persistent=False,
+        )
         self.use_rms_norm = use_rms_norm
 
         set_weight_attrs(self.D, {"weight_loader": sharded_weight_loader(0)})
@@ -581,6 +617,13 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.use_flashinfer_prefill = (
             self.mamba_config.prefill_backend == MambaBackendEnum.FLASHINFER
         )
+        if self.use_flashinfer_prefill and self.has_time_step_limit:
+            logger.warning_once(
+                "FlashInfer Mamba2 prefill backend does not support "
+                "time_step_limit=%s; falling back to Triton SSD prefill.",
+                self.time_step_limit,
+            )
+            self.use_flashinfer_prefill = False
         if self.use_flashinfer_prefill and (
             self.head_dim != FLASHINFER_SSD_HEAD_DIM
             or self.ssm_state_size != FLASHINFER_SSD_STATE_SIZE
@@ -771,7 +814,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     dt_bias=self.dt_bias,
                     initial_states=initial_states,
                     dt_softplus=True,
-                    dt_limit=(0.0, float("inf")),
+                    dt_limit=self.time_step_limit,
                     state_dtype=ssm_state_dtype,
                     final_states_out=final_states if write_final_states else None,
                     final_state_indices=(
@@ -1000,7 +1043,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     initial_states=initial_states,
                     return_intermediate_states=has_checkpoints,
                     dt_softplus=True,
-                    dt_limit=(0.0, float("inf")),
+                    dt_limit=self.time_step_limit,
                     out=preallocated_ssm_out_p.view(
                         num_prefill_tokens, -1, self.head_dim
                     ),
@@ -1087,8 +1130,25 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 .expand(-1, self.head_dim, self.ssm_state_size)
                 .to(dtype=torch.float32)
             )
+            if self.has_time_step_limit:
+                # Recurrent SSU kernels have no dt_limit argument, so apply
+                # bias, softplus, and clamping here and pass a zero bias with
+                # dt_softplus=False to the kernel.
+                dt_d = (
+                    torch.nn.functional.softplus(dt_d.float() + self.dt_bias.float())
+                    .clamp(
+                        min=self.time_step_limit[0],
+                        max=self.time_step_limit[1],
+                    )
+                    .to(dt_d.dtype)
+                )
+                assert self._zero_dt_bias is not None
+                dt_bias = self._zero_dt_bias[:, None, ...].expand(-1, self.head_dim)
+                dt_softplus = False
+            else:
+                dt_bias = self.dt_bias[:, None, ...].expand(-1, self.head_dim)
+                dt_softplus = True
             dt_d = dt_d[:, :, None].expand(-1, -1, self.head_dim)
-            dt_bias = self.dt_bias[:, None, ...].expand(-1, self.head_dim)
             D_d = self.D[:, None, ...].expand(-1, self.head_dim)
             B_d = B_d.view(-1, n_groups, B_d.shape[1] // n_groups)
             C_d = C_d.view(-1, n_groups, C_d.shape[1] // n_groups)
@@ -1160,7 +1220,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                         prev_num_accepted,
                         D=D_d,
                         dt_bias=dt_bias,
-                        dt_softplus=True,
+                        dt_softplus=dt_softplus,
                         state_batch_indices=replayssm_state_indices_d,
                         scratch=attn_metadata.replayssm_scratch,
                         enable_stochastic_rounding=(
@@ -1200,7 +1260,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                         state_batch_indices=replayssm_state_indices_d,
                         D=D_d,
                         dt_bias=dt_bias,
-                        dt_softplus=True,
+                        dt_softplus=dt_softplus,
                     )
                 else:
                     assert ring_start is not None
@@ -1227,7 +1287,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                         C_d,
                         D_d,
                         dt_bias,
-                        dt_softplus=True,
+                        dt_softplus=dt_softplus,
                         x_cache=x_cache,
                         dt_cache=dt_cache,
                         B_cache=B_cache,
@@ -1254,7 +1314,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     C_d,
                     D_d,
                     dt_bias,
-                    dt_softplus=True,
+                    dt_softplus=dt_softplus,
                     state_batch_indices=state_indices_tensor_d,
                     dst_state_batch_indices=state_indices_tensor_d,
                     out=preallocated_ssm_out_d,
