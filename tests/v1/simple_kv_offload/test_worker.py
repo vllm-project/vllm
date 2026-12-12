@@ -890,3 +890,69 @@ def test_cpu_caches_round_trip_on_pinned_host_buffer(hugepages, hugepage_with_fr
     finally:
         if worker._backend is not None:
             worker._backend.shutdown()
+
+
+def _in_expandable_segment(tensor: torch.Tensor) -> bool:
+    ptr = tensor.data_ptr()
+    return any(
+        seg["address"] <= ptr < seg["address"] + seg["total_size"]
+        and seg.get("is_expandable", False)
+        for seg in torch.cuda.memory_snapshot()
+    )
+
+
+def test_cpu_caches_round_trip_with_expandable_segments():
+    """The KV cache sits in an expandable segment that maps and unmaps pages
+    around it between store and load. The copies use virtual addresses, so the
+    round trip still returns the same bytes."""
+    num_layers, num_blocks = 2, 4
+    names = [f"layer.{i}" for i in range(num_layers)]
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    from vllm.device_allocator.alloc_conf import current_alloc_conf, set_alloc_conf
+
+    saved_conf = current_alloc_conf()
+    set_alloc_conf("expandable_segments:True")
+    worker = None
+    try:
+        raw = (
+            torch.arange(num_layers * num_blocks * BLOCK_BYTES, device="cuda") % 127
+        ).to(torch.int8)
+        if not _in_expandable_segment(raw):
+            pytest.skip("the allocator did not use an expandable segment")
+        config = KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=raw.nbytes,
+                    layers=names,
+                    layer_stride=num_blocks * BLOCK_BYTES,
+                    block_stride=BLOCK_BYTES,
+                )
+            ],
+            kv_cache_groups=[],
+        )
+        caches = dict(zip(names, raw.view(num_layers, num_blocks, BLOCK_BYTES)))
+        worker = SimpleCPUOffloadWorker(None, config, raw.nbytes)
+        blocks = list(range(num_blocks))
+        expected = raw.clone()
+        worker.register_kv_caches(caches)
+        # The copy streams do not wait on the default stream.
+        torch.cuda.synchronize()
+        _launch_and_wait(worker._backend, blocks, is_store=True)
+
+        # Grow the segment past the cache, then release those pages again.
+        filler = torch.empty(64 << 20, dtype=torch.int8, device="cuda")
+        del filler
+        torch.cuda.empty_cache()
+
+        raw.zero_()
+        torch.cuda.synchronize()
+        _launch_and_wait(worker._backend, blocks, is_store=False)
+        assert torch.equal(raw, expected)
+    finally:
+        # shutdown() also unregisters the pinned host ranges, so a later
+        # test's registration can reuse those addresses.
+        if worker is not None:
+            worker.shutdown()
+        set_alloc_conf(saved_conf or "expandable_segments:False")
