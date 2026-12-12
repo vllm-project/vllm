@@ -3103,7 +3103,7 @@ def test_supports_sleep_mode_with_reused_engine_ignores_store_json(
         "MOONCAKE_CONFIG_PATH",
         _write_mooncake_config(
             tmp_path,
-            _p2p_store_config(protocol="tcp", device_name=""),
+            _p2p_store_config(protocol="rdma", device_name=""),
         ),
     )
     reused = KVTransferConfig(

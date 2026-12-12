@@ -220,11 +220,18 @@ def test_kv_connectors_opt_in_to_process_checkpoints(
     assert connector_cls.supports_checkpoint(config) == supported
 
 
-def test_mooncake_store_supports_sleep_with_explicit_rdma(monkeypatch, tmp_path):
-    """Disabling auto-discovery keeps explicit RDMA despite NVLink overrides."""
+@pytest.mark.parametrize(
+    "store_config",
+    ['{"protocol": "rdma", "device_name": "mlx5_0"}', '{"protocol": "tcp"}'],
+)
+def test_mooncake_store_supports_sleep_without_auto_discovery(
+    monkeypatch, tmp_path, store_config
+):
+    """Disabling auto-discovery keeps explicit RDMA or TCP despite NVLink
+    overrides."""
     monkeypatch.setitem(sys.modules, "mooncake", None)
     config_path = tmp_path / "mooncake.json"
-    config_path.write_text('{"protocol": "rdma", "device_name": "mlx5_0"}')
+    config_path.write_text(store_config)
     monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(config_path))
     monkeypatch.setenv("MC_MS_AUTO_DISC", "0")
     monkeypatch.delenv("MC_USE_TENT", raising=False)
@@ -234,6 +241,32 @@ def test_mooncake_store_supports_sleep_with_explicit_rdma(monkeypatch, tmp_path)
     config = KVTransferConfig(kv_connector="MooncakeStoreConnector", kv_role="kv_both")
     connector_cls = KVConnectorFactory.get_connector_class(config)
     assert connector_cls.supports_sleep_mode(config)
+
+
+@pytest.mark.parametrize(
+    ("store_config", "env"),
+    [
+        ('{"protocol": "rdma"}', None),
+        ('{"protocol": "nvlink"}', None),
+        ('{"protocol": "tcp"}', "MC_MS_AUTO_DISC"),
+        ('{"protocol": "tcp"}', "MC_USE_TENT"),
+    ],
+)
+def test_mooncake_store_refuses_sleep(monkeypatch, tmp_path, store_config, env):
+    """Sleep needs TCP or RDMA on named devices, without auto-discovery or
+    TENT."""
+    monkeypatch.setitem(sys.modules, "mooncake", None)
+    config_path = tmp_path / "mooncake.json"
+    config_path.write_text(store_config)
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(config_path))
+    for name in ("MC_MS_AUTO_DISC", "MC_USE_TENT", "MC_USE_TEV1"):
+        monkeypatch.delenv(name, raising=False)
+    if env:
+        monkeypatch.setenv(env, "1")
+    config = KVTransferConfig(kv_connector="MooncakeStoreConnector", kv_role="kv_both")
+    connector_cls = KVConnectorFactory.get_connector_class(config)
+    with pytest.raises(ValueError, match="sleep requires"):
+        connector_cls.supports_sleep_mode(config)
 
 
 def test_kv_connector_allows_other_alloc_conf(monkeypatch):
