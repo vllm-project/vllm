@@ -1458,9 +1458,13 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             # above with model-dtype Q, while SM100 uses trtllm-gen.
             # Architectures with only fa2 (e.g. SM89, SM120) cannot
             # consume FP8 queries, so keep the model dtype for Q there.
-            if current_platform.is_device_capability(
-                90
-            ) or current_platform.is_device_capability_family(100):
+            if current_platform.is_device_capability(90) or (
+                current_platform.is_device_capability_family(100)
+                and self.vllm_config.attention_config.use_trtllm_attention is not False
+                and can_use_trtllm_attention(
+                    self.num_qo_heads, self.num_kv_heads, is_prefill=is_prefill
+                )
+            ):
                 return FlashInferBackend.get_dtype_for_flashinfer(cache_dtype)
             return self.model_config.dtype
         if cache_dtype.startswith("nvfp4"):
@@ -2507,6 +2511,11 @@ class FlashInferImpl(AttentionImpl):
             and current_platform.is_device_capability_family(100)
             and vllm_config is not None
             and not vllm_config.attention_config.disable_flashinfer_q_quantization
+            and vllm_config.attention_config.use_trtllm_attention is not False
+            and (
+                self.dcp_world_size > 1
+                or can_use_trtllm_attention(num_heads, num_kv_heads, is_prefill=True)
+            )
         )
         self.requires_unquantized_query = (
             self.dcp_world_size > 1 and self.supports_quant_query_input
@@ -2577,10 +2586,8 @@ class FlashInferImpl(AttentionImpl):
         # XQA does not support FP8/NVFP4 output, so require trtllm-gen
         # (SM100+) here. DCP prefill also cannot fuse output quantization.
         return (
-            self.supports_xqa_or_trtllm_gen_decode
+            self.supports_quant_query_input
             and self.dcp_world_size == 1
-            and is_quantized_kv_cache(self.kv_cache_dtype)
-            and current_platform.is_device_capability_family(100)
             and quant_key in (kFp8StaticTensorSym, kNvfp4Dynamic)
             # The mm-prefix branch quantizes FP8 outputs only, as the composite.
             and (
