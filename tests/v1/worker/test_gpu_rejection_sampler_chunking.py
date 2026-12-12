@@ -11,7 +11,7 @@ import torch
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
-from vllm.v1.worker.gpu.sample.logprob import LogprobTokenIdsState
+from vllm.v1.worker.gpu.sample.logprob import LogprobTokenIdsState, compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
@@ -73,6 +73,49 @@ def test_iter_request_chunks_preserves_request_boundaries():
         (2, 3),
         (3, 4),
     ]
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Requires CUDA, ROCm or XPU",
+)
+@pytest.mark.parametrize("logprobs_mode", get_args(LogprobsMode))
+def test_sampled_logprobs_after_partial_rejection(logprobs_mode: str):
+    """Keep token zero and subsequent requests' scores when skipping rejected rows."""
+    device = torch.device(current_platform.device_type)
+    logits = torch.arange(5 * 37, device=device).view(5, 37).float().remainder(7)
+    sampler = _make_rejection_sampler(
+        SimpleNamespace(logprobs_mode=logprobs_mode, logprob_token_ids_state=None),
+        num_speculative_steps=2,
+    )
+    batch = _make_input_batch(
+        np.array([0, 3, 5], dtype=np.int32), np.array([0, 1], dtype=np.int32), device
+    )
+    # The first request rejects its first draft and recovers with token zero.
+    sampled = torch.tensor([[0, 7, 9], [3, 0, 8]], device=device)
+    scores = sampler._get_logprobs_tensors(
+        sampled,
+        torch.tensor([1, 2], dtype=torch.int32, device=device),
+        logits,
+        batch.cu_num_logits,
+        batch.cu_num_logits_np,
+        batch.expanded_idx_mapping,
+        logprobs_dims=(0, 0),
+    )
+    assert scores is not None
+    kept = [0, 3, 4]
+    logits_mode = logprobs_mode in ("raw_logits", "processed_logits")
+    if not logits_mode:
+        assert torch.all(scores.logprobs[1:3] == 0)
+        assert torch.all(scores.selected_token_ranks[1:3] == 0)
+    reference = compute_topk_scores(
+        logits[kept], 0, torch.tensor([0, 3, 0], device=device), logits_mode=logits_mode
+    )
+    assert torch.equal(scores.logprobs[kept], reference.logprobs)
+    assert torch.equal(
+        scores.selected_token_ranks[kept], reference.selected_token_ranks
+    )
+    assert torch.equal(scores.logprob_token_ids[kept], reference.logprob_token_ids)
 
 
 @pytest.mark.skipif(
