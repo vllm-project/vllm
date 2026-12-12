@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Encoder attention through the zentorch SDPA kernel on Zen CPUs."""
+"""Encoder attention through zentorch SDPA, and the gate for decoder prefill."""
 
 from __future__ import annotations
 
@@ -10,11 +10,34 @@ import torch
 
 from vllm.model_executor.kernels.linear.zentorch_utils import has_zentorch_op
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.cpu_attn import CPUAttentionMetadata
 
-__all__ = ["should_use_zentorch_sdpa", "zentorch_sdpa_attn"]
+__all__ = [
+    "should_use_zentorch_prefill_sdpa",
+    "should_use_zentorch_sdpa",
+    "zentorch_sdpa_attn",
+]
+
+# Per-tensor fp8 KV caches the prefill op can dequantize. Anything else stays
+# on the paged CPU kernel.
+_FP8_KV_CACHE_DTYPES = frozenset({"fp8", "fp8_e4m3", "fp8_e5m2"})
+
+
+def _supports_dtype(dtype: torch.dtype) -> bool:
+    """Whether the zentorch SDPA kernels run `dtype` on this CPU.
+
+    dtype must match the op's ISA gate (bf16: AVX512-BF16, fp32: AVX512);
+    fp16 needs AVX512-FP16, which torch exposes no query for, so it stays
+    native.
+    """
+    if dtype == torch.bfloat16:
+        return torch.cpu._is_avx512_bf16_supported()
+    if dtype == torch.float32:
+        return torch.cpu._is_avx512_supported()
+    return False
 
 
 def should_use_zentorch_sdpa(
@@ -26,20 +49,46 @@ def should_use_zentorch_sdpa(
     Full, sliding-window, and ALiBi encoder layers all dispatch. A window is
     a single-head [1, 1, S, S] additive mask; ALiBi is a per-query-head
     [1, H, S, S] bias. The zentorch_sdpa_attn op builds both.
-
-    dtype must match the op's ISA gate (bf16: AVX512-BF16, fp32: AVX512);
-    fp16 needs AVX512-FP16, which torch exposes no query for, so it stays
-    native.
     """
     if attn_type not in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
         return False
     if not has_zentorch_op(["zentorch_sdpa_attn"]):
         return False
-    if dtype == torch.bfloat16:
-        return torch.cpu._is_avx512_bf16_supported()
-    if dtype == torch.float32:
-        return torch.cpu._is_avx512_supported()
-    return False
+    return _supports_dtype(dtype)
+
+
+def should_use_zentorch_prefill_sdpa(
+    attn_type: str,
+    dtype: torch.dtype,
+    kv_cache_dtype: str,
+    alibi_slopes: torch.Tensor | None,
+    logits_soft_cap: float | None,
+    sinks: torch.Tensor | None,
+    kv_sharing_target_layer_name: str | None,
+) -> bool:
+    """True when decoder prefill should dispatch to zentorch_prefill_sdpa_attn.
+
+    Only plain causal self-attention over an unquantized or per-tensor fp8 KV
+    cache is routed; decode stays on the paged CPU kernel.
+    """
+    if (
+        attn_type != AttentionType.DECODER
+        or alibi_slopes is not None
+        or logits_soft_cap
+        or sinks is not None
+        # KV-shared layers (Gemma) project Q only and receive no key/value.
+        or kv_sharing_target_layer_name is not None
+        or (
+            is_quantized_kv_cache(kv_cache_dtype)
+            and kv_cache_dtype not in _FP8_KV_CACHE_DTYPES
+        )
+    ):
+        return False
+    return (
+        has_zentorch_op(["zentorch_sdpa"])
+        and hasattr(torch.ops.zentorch.zentorch_sdpa, "out")
+        and _supports_dtype(dtype)
+    )
 
 
 def zentorch_sdpa_attn(
