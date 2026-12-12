@@ -2754,9 +2754,20 @@ class MambaManager(SingleTypeKVCacheManager):
         return idx
 
     def cache_blocks_on_free(self, request: Request) -> None:
-        """Cache the held latest decode-crossed boundary state and deprioritize
-        superseded states."""
+        """Refresh the latest prompt state, cache the held latest decode-crossed
+        boundary state and deprioritize superseded states."""
         if self.keep_decode_resume_state:
+            if request.is_finished():
+                # The prompt state was freed early in decode; give it the age of
+                # the decode state, as the next turn may not replay the output.
+                tip = self._req_tip.get(request.request_id)
+                prompt_hash = tip[1] if tip else self._req_hit.get(request.request_id)
+                if prompt_hash is not None and (
+                    cached := self.block_pool.get_cached_block(
+                        prompt_hash, [self.kv_cache_group_id]
+                    )
+                ):
+                    self.block_pool.refresh_blocks(cached)
             blocks = self.req_to_blocks.get(request.request_id, [])
             idx = self._decode_resume_block_idx(
                 request.request_id,
