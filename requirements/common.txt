@@ -59,3 +59,5 @@ opentelemetry-sdk >= 1.45.1
 opentelemetry-api >= 1.45.1
 opentelemetry-exporter-otlp >= 1.45.1
 opentelemetry-semantic-conventions-ai >= 0.4.1
+zstandard >= 0.23.0  # Decode zstd-compressed HTTP request bodies
+brotli >= 1.1.0  # Decode Brotli-compressed HTTP request bodies
