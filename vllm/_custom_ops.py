@@ -2050,6 +2050,50 @@ def gdn_prefill_conv(
     )
 
 
+def gdn_decode_fused_rmsnorm(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    dt_bias: torch.Tensor,
+    z: torch.Tensor | None,
+    norm_w: torch.Tensor | None,
+    ssm_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    out: torch.Tensor,
+    num_tokens_per_seq: int = 1,
+    softplus_beta: float = 1.0,
+    softplus_threshold: float = 20.0,
+    scale: float | None = None,
+    eps: float = 1e-6,
+    use_qk_l2norm: bool = True,
+) -> None:
+    """Single-CTA fused Gated DeltaNet decode + optional RMSNormGated (head_dim=128)."""
+    eff_scale = (q.shape[-1] ** -0.5) if scale is None else scale
+    torch.ops._C.gdn_decode_fused_rmsnorm(
+        q,
+        k,
+        v,
+        A_log,
+        a,
+        b,
+        dt_bias,
+        z,
+        norm_w,
+        ssm_state,
+        state_indices,
+        out,
+        num_tokens_per_seq,
+        softplus_beta,
+        softplus_threshold,
+        eff_scale,
+        eps,
+        use_qk_l2norm,
+    )
+
+
 # ROCm skinny gemms
 def LLMM1(a: torch.Tensor, b: torch.Tensor, rows_per_block: int) -> torch.Tensor:
     return torch.ops._rocm_C.LLMM1(a, b, rows_per_block)

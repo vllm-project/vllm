@@ -2706,23 +2706,56 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 query_decode, key_decode, value_decode = self.rearrange_mixed_qkv(
                     mixed_qkv_non_spec[:num_decode_tokens]  # type: ignore[index]
                 )
-                core_attn_out_decode, _ = fused_sigmoid_gating_delta_rule_update(
-                    A_log=self.A_log,
-                    a=a[:num_decode_tokens],
-                    b=b[:num_decode_tokens],
-                    dt_bias=self.dt_bias,
-                    q=query_decode,
-                    k=key_decode,
-                    v=value_decode,
-                    initial_state=ssm_state,
-                    inplace_final_state=True,
-                    cu_seqlens=non_spec_query_start_loc[  # type: ignore[index]
-                        : attn_metadata.num_decodes + 1
-                    ],
-                    ssm_state_indices=non_spec_state_indices_tensor,
-                    use_qk_l2norm_in_kernel=True,
-                    beta_scale=self.beta_scale,
-                )
+                if (
+                    query_decode.is_cuda
+                    and query_decode.dtype == torch.bfloat16
+                    and query_decode.shape[-1] == 128
+                    and value_decode.shape[-1] == 128
+                    and ssm_state.dtype in (torch.bfloat16, torch.float16)
+                    and query_decode.shape[0] == 1
+                    and query_decode.shape[1] == attn_metadata.num_decodes
+                    and self.beta_scale == 1.0
+                    and hasattr(torch.ops._C, "gdn_decode_fused_rmsnorm")
+                ):
+                    from vllm import _custom_ops as vllm_ops
+
+                    core_attn_out_decode = torch.empty_like(value_decode)
+                    vllm_ops.gdn_decode_fused_rmsnorm(
+                        q=query_decode.squeeze(0).contiguous(),
+                        k=key_decode.squeeze(0).contiguous(),
+                        v=value_decode.squeeze(0).contiguous(),
+                        A_log=self.A_log.float(),
+                        a=a[:num_decode_tokens].contiguous(),
+                        b=b[:num_decode_tokens].contiguous(),
+                        dt_bias=self.dt_bias.to(torch.bfloat16),
+                        z=None,
+                        norm_w=None,
+                        ssm_state=ssm_state,
+                        state_indices=non_spec_state_indices_tensor[
+                            : attn_metadata.num_decodes
+                        ].to(torch.int32),
+                        out=core_attn_out_decode.squeeze(0),
+                        num_tokens_per_seq=1,
+                        use_qk_l2norm=True,
+                    )
+                else:
+                    core_attn_out_decode, _ = fused_sigmoid_gating_delta_rule_update(
+                        A_log=self.A_log,
+                        a=a[:num_decode_tokens],
+                        b=b[:num_decode_tokens],
+                        dt_bias=self.dt_bias,
+                        q=query_decode,
+                        k=key_decode,
+                        v=value_decode,
+                        initial_state=ssm_state,
+                        inplace_final_state=True,
+                        cu_seqlens=non_spec_query_start_loc[  # type: ignore[index]
+                            : attn_metadata.num_decodes + 1
+                        ],
+                        ssm_state_indices=non_spec_state_indices_tensor,
+                        use_qk_l2norm_in_kernel=True,
+                        beta_scale=self.beta_scale,
+                    )
         else:
             core_attn_out_decode = None
 

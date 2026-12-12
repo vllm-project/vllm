@@ -635,6 +635,19 @@ void gdn_prefill_conv(
     const torch::stable::Tensor& beta, int64_t num_k_heads, int64_t head_dim,
     bool output_g_exp, double beta_scale, int64_t null_block_id);
 
+void gdn_decode_fused_rmsnorm(
+    const torch::stable::Tensor& q, const torch::stable::Tensor& k,
+    const torch::stable::Tensor& v, const torch::stable::Tensor& A_log,
+    const torch::stable::Tensor& a, const torch::stable::Tensor& b,
+    const torch::stable::Tensor& dt_bias,
+    const std::optional<torch::stable::Tensor>& z,
+    const std::optional<torch::stable::Tensor>& norm_w,
+    const torch::stable::Tensor& ssm_state,
+    const torch::stable::Tensor& state_indices,
+    const torch::stable::Tensor& out, int64_t num_tokens_per_seq,
+    double softplus_beta, double softplus_threshold, double scale, double eps,
+    bool use_qk_l2norm);
+
 using fptr_t = int64_t;
 fptr_t init_custom_ar(const std::vector<int64_t>& fake_ipc_ptrs,
                       torch::stable::Tensor& rank_data, int64_t rank,
