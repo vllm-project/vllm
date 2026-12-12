@@ -397,7 +397,82 @@ def test_namespace_separates_engines_whose_siblings_load_foreign_kv(
 
     assert (namespace != plain) is separate
     explicit = _vllm_config({"mode": "standalone", "key_namespace": "v2"})
-    assert UMBPNamespace.from_vllm_config(explicit, config).value == "v2"
+    explicit_namespace = UMBPNamespace.from_vllm_config(explicit, config)
+    assert explicit_namespace.value.startswith("explicit:")
+    assert explicit_namespace.value == UMBPNamespace.from_vllm_config(
+        explicit, config
+    ).value
+    assert explicit_namespace.value != plain
+    assert not UMBPStoreConnector.only_restores_canonical_kv(
+        explicit.kv_transfer_config
+    )
+
+
+def test_explicit_namespace_cannot_collide_with_auto_or_spoof_rank():
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.embedded import (
+        _rank_namespace_from_key_prefix,
+    )
+
+    cache_config = _kv_cache_config()
+    auto_config = _vllm_config({"mode": "standalone"})
+    auto_namespace = UMBPNamespace.from_vllm_config(auto_config, cache_config)
+    explicit_config = _vllm_config(
+        {"mode": "standalone", "key_namespace": auto_namespace.value}
+    )
+    explicit_namespace = UMBPNamespace.from_vllm_config(explicit_config, cache_config)
+    assert explicit_namespace != auto_namespace
+
+    hostile_config = _vllm_config(
+        {
+            "mode": "standalone",
+            "key_namespace": "tenant:tp9:pcp9:dcp9:pp9:g9:",
+        }
+    )
+    hostile_namespace = UMBPNamespace.from_vllm_config(hostile_config, cache_config)
+    key = BlockIdentityCodec(hostile_namespace, tp_rank=1).key(b"hash")
+    assert "tenant:tp9" not in key
+    assert _rank_namespace_from_key_prefix(key.rpartition(":")[0] + ":") == (
+        1,
+        0,
+        0,
+        0,
+    )
+
+
+def test_namespace_fingerprints_physical_cache_representation(monkeypatch):
+    from vllm import envs
+
+    def namespace(
+        *,
+        dtype="auto",
+        layout="LBHNC",
+        reverse_tensors=False,
+        backend=None,
+        indexer_dtype="auto",
+        shuffled=False,
+    ):
+        vllm_config = _vllm_config({"mode": "standalone"})
+        vllm_config.cache_config.cache_dtype = dtype
+        vllm_config.attention_config = SimpleNamespace(
+            backend=backend,
+            backend_per_kind={},
+            indexer_kv_dtype=indexer_dtype,
+        )
+        cache_config = _uniform_type_kv_cache_config()
+        cache_config.kv_cache_layout = layout
+        if reverse_tensors:
+            cache_config.kv_cache_tensors.reverse()
+        monkeypatch.setattr(envs, "VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT", shuffled)
+        return UMBPNamespace.from_vllm_config(vllm_config, cache_config)
+
+    baseline = namespace()
+    assert namespace() == baseline
+    assert namespace(dtype="fp8") != baseline
+    assert namespace(layout="BHLNC") != baseline
+    assert namespace(reverse_tensors=True) != baseline
+    assert namespace(backend="ROCM_AITER_FA") != baseline
+    assert namespace(indexer_dtype="fp8") != baseline
+    assert namespace(shuffled=True) != baseline
 
 
 def test_namespace_distinguishes_effective_model_configs():
