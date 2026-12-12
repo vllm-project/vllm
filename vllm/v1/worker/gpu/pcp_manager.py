@@ -14,6 +14,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
@@ -85,6 +86,7 @@ class PCPManager:
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
         self._local_gather_idx: torch.Tensor | None = None
+        self._local_to_global_batch_req_idx_np: np.ndarray | None = None
         self.draft_prefill_batch: InputBatch | None = None
         self._hidden_restore_idx: torch.Tensor | None = None
         self._padded_gather_idx: torch.Tensor | None = None
@@ -511,6 +513,7 @@ class PCPManager:
             dtype=np.intp,
             count=num_local_reqs,
         )
+        self._local_to_global_batch_req_idx_np = local_to_global_batch_req_idx_np
         local_start_pos_np = np.fromiter(
             (
                 num_computed_tokens[segment.global_batch_req_idx]
@@ -761,18 +764,23 @@ class PCPManager:
             block_table[:num_reqs].zero_() for block_table in self._local_block_tables
         )
 
-    def prepare_attn(
+    def _gather_local_block_tables(
         self, input_batch: InputBatch
-    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+    ) -> tuple[torch.Tensor, ...]:
         assert self._block_tables is not None
         assert self._local_block_tables is not None
         assert self._local_block_table_ptrs is not None
-        block_tables = self._block_tables.gather_block_tables(
+        return self._block_tables.gather_block_tables(
             input_batch.idx_mapping,
             input_batch.num_reqs_after_padding,
             out=self._local_block_tables,
             out_ptrs=self._local_block_table_ptrs,
         )
+
+    def prepare_attn(
+        self, input_batch: InputBatch
+    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        block_tables = self._gather_local_block_tables(input_batch)
         slot_mappings = self.prepare_slot_mappings()
         return block_tables, slot_mappings
 
@@ -838,22 +846,112 @@ class PCPManager:
             return batch, batch.is_padding
         return input_buffers, self.moe_is_padding(input_buffers.is_padding[:num_tokens])
 
+    def is_active_global_batch(self, input_batch: InputBatch) -> bool:
+        return input_batch is self._global_batch and self._local_batch is not None
+
+    def gather_draft_tensor(
+        self,
+        tensor: torch.Tensor,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Gather a global draft tensor into this PCP rank's padded layout."""
+        assert self._local_gather_idx is not None
+        assert self.draft_prefill_batch is not None
+        num_local_tokens = self.draft_prefill_batch.num_tokens
+        num_local_tokens_padded = self._local_gather_idx.shape[0]
+        if out is None:
+            gathered = torch.index_select(tensor, 0, self._local_gather_idx)
+        else:
+            gathered = out[:num_local_tokens_padded]
+            torch.index_select(tensor, 0, self._local_gather_idx, out=gathered)
+        if num_local_tokens_padded > num_local_tokens:
+            gathered[num_local_tokens:num_local_tokens_padded].zero_()
+        return gathered
+
+    def refresh_draft_input_ids(self, input_ids: torch.Tensor) -> None:
+        if self.draft_prefill_batch is None:
+            return
+        self.gather_draft_tensor(input_ids, out=self.draft_prefill_batch.input_ids)
+
+    def clear_draft_prefill(self) -> None:
+        self.draft_prefill_batch = None
+
     def prepare_draft_prefill(
         self, input_batch: InputBatch, input_ids: torch.Tensor
     ) -> None:
         self.draft_prefill_batch = None
-        if input_batch is not self._global_batch or self._local_batch is None:
+        if not self.is_active_global_batch(input_batch):
             return
         local_batch = self._local_batch
-        assert self._local_gather_idx is not None
-        num_local_tokens = self._local_gather_idx.shape[0]
-        torch.index_select(
-            input_ids,
-            0,
-            self._local_gather_idx,
-            out=local_batch.input_ids[:num_local_tokens],
-        )
+        assert local_batch is not None
         self.draft_prefill_batch = local_batch
+        self.gather_draft_tensor(input_ids, out=local_batch.input_ids)
+
+    def prepare_multi_module_draft(
+        self,
+        input_batch: InputBatch,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        seq_lens: torch.Tensor,
+        global_slot_mappings: torch.Tensor,
+    ) -> tuple[InputBatch, tuple[torch.Tensor, ...], torch.Tensor]:
+        """Partition prepared global multi-module MTP inputs onto this PCP rank."""
+        assert self.is_active_global_batch(input_batch)
+        local_batch = self._local_batch
+        assert local_batch is not None
+        assert self._local_to_global_batch_req_idx_np is not None
+
+        self.draft_prefill_batch = local_batch
+        self.gather_draft_tensor(input_ids, out=local_batch.input_ids)
+        self.gather_draft_tensor(positions, out=local_batch.positions)
+
+        # Prefill segments never reject speculative tokens, so their chunk-end
+        # seq_lens stay unchanged. Decode segments are unsplit and may shrink
+        # seq_lens when re-prefilling cached tokens after rejection.
+        num_local_reqs = local_batch.num_reqs
+        local_decode_mask = ~local_batch.is_prefilling_np[:num_local_reqs] & (
+            local_batch.num_scheduled_tokens > 0
+        )
+        if local_decode_mask.any():
+            local_decode_indices = np.flatnonzero(local_decode_mask)
+            global_decode_indices = self._local_to_global_batch_req_idx_np[
+                local_decode_indices
+            ]
+            local_decode_idx_t = async_tensor_h2d(
+                local_decode_indices.astype(np.int64), device=self.device
+            )
+            global_decode_idx_t = async_tensor_h2d(
+                global_decode_indices.astype(np.int64), device=self.device
+            )
+            local_batch.seq_lens.index_copy_(
+                0,
+                local_decode_idx_t,
+                seq_lens.index_select(0, global_decode_idx_t),
+            )
+
+        local_block_tables = self._gather_local_block_tables(local_batch)
+        gathered_slot_mappings = self._convert_to_gathered_slot_mappings(
+            global_slot_mappings
+        )
+
+        draft_batch = local_batch
+        if self.dcp_world_size > 1:
+            assert self._input_buffers is not None
+            draft_batch = replace(
+                local_batch,
+                dcp_local_seq_lens=prepare_dcp_local_seq_lens(
+                    self._input_buffers.dcp_local_seq_lens,
+                    local_batch.seq_lens,
+                    local_batch.num_reqs,
+                    self.dcp_world_size,
+                    self.dcp_rank,
+                    self.cp_interleave,
+                    num_reqs_padded=local_batch.num_reqs_after_padding,
+                ),
+            )
+            self.draft_prefill_batch = draft_batch
+
+        return draft_batch, local_block_tables, gathered_slot_mappings
 
     def restore_draft_prefill(
         self,
