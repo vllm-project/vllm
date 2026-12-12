@@ -1016,9 +1016,7 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
 
         # If the target does not consist of special tokens, it may be
         # tokenized differently inside the prompt, so fall back to
-        # performing the updates on the decoded text, then encoding the
-        # result back. The segments are encoded separately to avoid BPE
-        # merges across segment boundaries.
+        # performing the updates on the decoded text.
         if not all(
             all(update_idx is not None for update_idx in update_idxs)
             for update_idxs in match_result.values()
@@ -1026,7 +1024,6 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
             new_token_ids, match_result = self._apply_prompt_updates_via_text(
                 token_ids,
                 mm_prompt_updates,
-                encode_segments_separately=True,
             )
 
         matched_updates = defaultdict[str, list[Sequence[ResolvedPromptUpdate]]](list)
