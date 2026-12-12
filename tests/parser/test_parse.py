@@ -598,3 +598,32 @@ def test_prompt_reasoning_streaming_matches_non_streaming(tokenizer, case):
 
     assert (streamed_reasoning, streamed_content) == non_streaming
     assert parser.count_reasoning_tokens(output_ids) == non_streaming_count
+
+
+@pytest.mark.parametrize("parser_name", ["deepseek_r1", "holo2"])
+def test_prompt_earlier_turn_closed_reasoning_streaming_base_thinking(
+    tokenizer, parser_name
+):
+    """A `</think>` in an earlier turn must not disable streaming reasoning
+    extraction for `BaseThinkingReasoningParser` subclasses (#73518)."""
+    prompt_ids, request, output = prompt_case(
+        tokenizer, "earlier_turn_closed_reasoning"
+    )
+    output_ids = encode(tokenizer, output)
+
+    parser = reasoning_parser(tokenizer, parser_name)
+    streamed_reasoning = streamed_content = ""
+    for i, token_id in enumerate(output_ids):
+        delta = parser.parse_delta(
+            tokenizer.decode([token_id]),
+            [token_id],
+            request,
+            prompt_token_ids=prompt_ids,
+            finished=i == len(output_ids) - 1,
+        )
+        if delta is not None:
+            streamed_reasoning += delta.reasoning or ""
+            streamed_content += delta.content or ""
+
+    assert streamed_reasoning.strip() == "let me think"
+    assert streamed_content.strip() == PLAIN_TEXT

@@ -133,6 +133,54 @@ class TestBaseThinkingReasoningParserMethods:
             is False
         )
 
+    def test_is_reasoning_end_scoped_to_current_turn(self, test_tokenizer):
+        """A closing tag in an earlier turn must not mark the current turn ended."""
+        parser = TestThinkingReasoningParser(test_tokenizer)
+        start_id = parser.start_token_id
+        end_id = parser.end_token_id
+        vocab = test_tokenizer.get_vocab()
+        assistant_id = vocab["<｜Assistant｜>"]
+        user_id = vocab["<｜User｜>"]
+        eos_id = vocab["<｜end▁of▁sentence｜>"]
+
+        # Earlier turn closed reasoning; current turn has not closed yet.
+        assert (
+            parser.is_reasoning_end(
+                [
+                    user_id,
+                    1,
+                    assistant_id,
+                    start_id,
+                    2,
+                    end_id,
+                    3,
+                    eos_id,
+                    user_id,
+                    4,
+                    assistant_id,
+                ]
+            )
+            is False
+        )
+
+        # User turn mentions the closing tag before the assistant turn starts.
+        assert parser.is_reasoning_end([user_id, 1, end_id, 2, assistant_id]) is False
+
+        # Current turn closes reasoning (e.g. enable_thinking=False or
+        # continue_final_message) -> still True.
+        assert (
+            parser.is_reasoning_end([user_id, 1, assistant_id, start_id, end_id, 2])
+            is True
+        )
+
+        # Current turn closed then reopened reasoning -> False.
+        assert (
+            parser.is_reasoning_end(
+                [user_id, 1, assistant_id, start_id, end_id, start_id, 2]
+            )
+            is False
+        )
+
     def test_is_reasoning_end_streaming(self, test_tokenizer):
         """Test the is_reasoning_end_streaming method."""
         parser = TestThinkingReasoningParser(test_tokenizer)
