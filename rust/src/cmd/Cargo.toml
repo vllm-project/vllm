@@ -11,6 +11,10 @@ path = "src/main.rs"
 [features]
 default = []
 native-tls-vendored = ["dep:native-tls-vendored"]
+openssl-crypto = [
+    "vllm-engine-core-client/openssl-crypto",
+    "vllm-mm-cache/openssl-auth",
+]
 
 [dependencies]
 anyhow.workspace = true

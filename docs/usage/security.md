@@ -526,6 +526,8 @@ Operators running vLLM on FIPS-enabled hosts should select FIPS-approved algorit
 - **Prefix-cache hashing** — set `--prefix-caching-hash-algo` (config field `prefix_caching_hash_algo`) to `sha256` or `sha256_cbor`. The `xxhash` and `xxhash_cbor` options are not FIPS-approved.
 - **TLS ciphers** — use `--ssl-ciphers` to restrict the API server's TLS handshake to FIPS-approved cipher suites that match your environment's policy.
 
+**Rust frontend.** To use system OpenSSL for shared-memory handle authentication and SHA-256 prefix-cache hashing, install the OpenSSL development package and run `OPENSSL_NO_VENDOR=1 VLLM_RUST_OPENSSL_CRYPTO=1 ./tools/build_rust.sh`. Use the same variables when building a wheel from a clean checkout. For direct Cargo builds, set `OPENSSL_NO_VENDOR=1` and enable the `openssl-crypto` feature on `vllm-cmd`. At runtime, configure both the Rust frontend and the Python engine to use the validated system provider.
+
 ### Automatic fallback for non-security MD5 use
 
 vLLM uses MD5 in a few places to derive non-security cache keys (for example, configuration hashes). These call sites pass `usedforsecurity=False` and additionally fall back to SHA-256 when the underlying OpenSSL provider refuses MD5 outright (see `safe_hash()` in `vllm/utils/hashing.py`). No user action is required; this behavior is documented so that auditors and security reviewers can identify the MD5 references and understand their purpose.
