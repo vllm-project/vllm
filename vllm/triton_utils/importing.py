@@ -32,6 +32,18 @@ if HAS_TRITON:
             for name, x in backends.items()
             if name != "cpu" and x.driver and x.driver.is_active()
         ]
+        if (
+            len(active_drivers) > 1
+            and current_platform.is_xpu()
+            and "intel" in backends
+            and backends["intel"].driver
+            and backends["intel"].driver.is_active()
+        ):
+            import triton.runtime.driver as triton_driver
+
+            intel_driver = backends["intel"].driver
+            triton_driver.set_active(intel_driver())
+            active_drivers = [intel_driver]
 
         # Check Triton CPU
         if vllm_version_matches_substr("cpu"):
