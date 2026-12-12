@@ -68,6 +68,8 @@ from vllm.plugins.endpoint_plugins.interface import (
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 _TIMEOUT_S = 10
+# A child process that imports vllm takes about 10 s to start on some hosts.
+_CHILD_TIMEOUT_S = 60
 
 
 class _RaisingEndpointPlugin:
@@ -1256,7 +1258,7 @@ def test_process_exit_from_start(error: str, returncode: int):
         [sys.executable, "-c", _EXITING_START_CHILD.format(error=error)],
         capture_output=True,
         text=True,
-        timeout=_TIMEOUT_S,
+        timeout=_CHILD_TIMEOUT_S,
     )
     output = result.stdout + result.stderr
     assert result.returncode == returncode, output
