@@ -1088,7 +1088,7 @@ presets:
     variants: [fp8]
     workload: "Agentic (InferenceX AgentX)"
     description: "TP8 with resident Engram tables, TP4 with monokernel and host Engram, and TP2 with host Engram and smaller scheduler and graph budgets; six concurrency points per topology."
-    source: { label: "InferenceX #4617", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/4617", key: "dsv41flash-fp4-mi325x-vllm-agentic-dspark", revision: 7c375027a3cd50f63153222fa6eb7069ee86d3b4 }
+    source: { label: "InferenceX #5395", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5395", key: "dsv41flash-fp4-mi325x-vllm-agentic-dspark", revision: 7c375027a3cd50f63153222fa6eb7069ee86d3b4 }
     image: "vllm/vllm-openai-rocm:nightly-rocm101-f07ca06331e194be6b7ef56504f38a0f258535ee@sha256:9568bcda8769922d290d1f7430213e2cccf9dcd0f7cabc7c9e72135ca4d0656a"
     select:
       frontend: rust
@@ -1272,7 +1272,8 @@ presets:
       falls back to the ordinary path for larger steps. On this image it also
       quantizes DSpark draft FFN inputs from BF16 to MXFP8. The profile records
       the measured configuration; its [InferenceX draft-precision qualification](https://github.com/SemiAnalysisAI/InferenceX/blob/main/CONTRIBUTING.md#draft-model-precision)
-      remains unresolved. TP8 and TP2 use the ordinary FFN path. Adaptive
+      remains unresolved. TP2 uses the ordinary FFN path; TP8 takes the
+      monokernel path with the same draft-FFN quantization. Adaptive
       verification remains disabled for the gfx942 startup issue tracked in
       [vLLM #63816](https://github.com/vllm-project/vllm/pull/63816).
 
@@ -1297,8 +1298,8 @@ presets:
     strategy: single_node_tp
     variants: [fp8]
     workload: "Agentic (InferenceX AgentX)"
-    description: "TP8 with resident Engram tables and TP4 with host Engram; six concurrency points per topology."
-    source: { label: "InferenceX #5058", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5058", key: "dsv41flash-fp4-mi300x-vllm-agentic-dspark", revision: 3df6aeb375cc662c8613f77b9b4e22dadc5b4032 }
+    description: "TP8 with resident Engram tables and TP4 with host Engram; fifteen concurrency points across the two topologies."
+    source: { label: "InferenceX #5046", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5046", key: "dsv41flash-fp4-mi300x-vllm-agentic-dspark", revision: 3df6aeb375cc662c8613f77b9b4e22dadc5b4032 }
     image: "vllm/vllm-openai-rocm:nightly-rocm101-f07ca06331e194be6b7ef56504f38a0f258535ee@sha256:9568bcda8769922d290d1f7430213e2cccf9dcd0f7cabc7c9e72135ca4d0656a"
     select:
       frontend: rust
@@ -1364,14 +1365,20 @@ presets:
         label: "32 (TP8)"
         concurrency: 32
         tp: 8
+        json_args:
+          "--engram-config": { cpu_offload: false }
       tp8_c28:
         label: "28 (TP8)"
         concurrency: 28
         tp: 8
+        json_args:
+          "--engram-config": { cpu_offload: false }
       tp8_c24:
         label: "24 (TP8)"
         concurrency: 24
         tp: 8
+        json_args:
+          "--engram-config": { cpu_offload: false }
       tp8_c20:
         label: "20 (TP8)"
         concurrency: 20
@@ -1413,8 +1420,10 @@ presets:
       These points serve the 0909 launch checkpoint with five-token DSpark and
       real block verification. TP8 keeps Engram in HBM; TP4 offloads it to host
       memory. Decode uses full graphs and prefill runs eagerly. There is no TP2
-      lane, and no monokernel point: its weight copies leave about 2.7 GiB a
-      rank on this 192 GB part.
+      lane. The TP8 points run the monokernel. The TP4 points remove it and use
+      the ordinary FFN path, which is the configuration InferenceX #5046
+      measured. The TP8 points' kernel weight copies are what leave the margin
+      tight on a 192 GB part.
 
       Decoder SWA bounded replay keeps vLLM's enabled default. The pinned image
       carries [vLLM #65249](https://github.com/vllm-project/vllm/pull/65249),
