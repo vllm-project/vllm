@@ -1385,6 +1385,27 @@ def test_mtp_draft_for_multimodal_model(tmp_path, tp_init):
     assert len(model.model.layers) == num_mtp_layers
 
 
+@pytest.mark.parametrize(
+    ("model_type", "tied"),
+    [
+        # Untied, though the text config defaults to tied (Qwen3-VL-30B-A3B)
+        ("qwen3_vl_moe", False),
+        # Tied, though the text config defaults to untied
+        ("mistral3", True),
+        # No top-level field, so the text config decides
+        ("blip-2", True),
+    ],
+)
+def test_tie_word_embeddings_prefers_top_level_config(model_type, tied):
+    """The top-level `tie_word_embeddings` decides if it is set, else the text
+    config's, as in `VllmConfig.with_hf_config`."""
+    config = AutoConfig.for_model(model_type)
+    stub = SimpleNamespace(config=config, text_config=config.get_text_config())
+    Base._patch_config(stub)
+
+    assert Base._get_tie_word_embeddings(stub) is tied
+
+
 def test_init_parameters_keeps_declared_dtype_and_requires_grad():
     """Meta parameters materialize in their own dtype, as with `from_pretrained`,
     and an integer parameter, which cannot require grad, does not fail."""
