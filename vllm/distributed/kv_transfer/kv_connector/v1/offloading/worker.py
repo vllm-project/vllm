@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheRegion,
     KVCaches,
     MambaSpec,
 )
@@ -92,20 +93,17 @@ class OffloadingConnectorWorker:
             assert not kv_cache_group.host_resident
             split = memory.kernel_block_sizes[group_id] != kv_cache_group.block_size
             for layer_name, spec in kv_cache_group.kv_cache_specs.items():
-                if isinstance(spec, AttentionSpec):
-                    unpadded = spec.unpadded_page_size_bytes
-                    # A padded page split into kernel blocks spreads its padding
-                    # over them, but offloading copies the payload from page start.
-                    if split and spec.page_size_bytes > unpadded:
-                        raise NotImplementedError(
-                            "KV offloading does not support padded KV pages split "
-                            f"into kernel blocks (layer {layer_name}). Use an "
-                            "attention backend that takes the full block size."
-                        )
-                elif isinstance(spec, MambaSpec):
-                    unpadded = spec.unpadded_page_size_bytes
-                else:
+                if not isinstance(spec, (AttentionSpec, MambaSpec)):
                     raise NotImplementedError
+                unpadded = spec.unpadded_page_size_bytes
+                # A padded page split into kernel blocks spreads its padding
+                # over them, but offloading copies the payload from page start.
+                if split and spec.page_size_bytes > unpadded:
+                    raise NotImplementedError(
+                        "KV offloading does not support padded KV pages split "
+                        f"into kernel blocks (layer {layer_name}). Use an "
+                        "attention backend that takes the full block size."
+                    )
                 regions = memory.placement.layers[layer_name]
                 tensors_per_block[layer_name] = tuple(
                     memory.region_view(
@@ -141,16 +139,13 @@ class OffloadingConnectorWorker:
 
         block_tensors: list[CanonicalKVCacheTensor] = []
         block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
-        # Layers that alias the same bytes (cache groups overlay each other) share
-        # one transfer region: exactly the views with equal address and strides.
-        aliased_layers: dict[tuple[int, tuple[int, ...]], list[str]] = defaultdict(list)
-        for layer_name, layer_tensors in tensors_per_block.items():
-            view = layer_tensors[0]
-            aliased_layers[(view.data_ptr(), view.stride())].append(layer_name)
+        # Layers that alias the same bytes (cache groups overlay each other) have
+        # equal regions and share one transfer region.
+        aliased_layers: dict[tuple[KVCacheRegion, ...], list[str]] = defaultdict(list)
+        for layer_name in tensors_per_block:
+            aliased_layers[memory.placement.layers[layer_name]].append(layer_name)
 
         for tensor_layer_names in aliased_layers.values():
-            assert len({len(tensors_per_block[n]) for n in tensor_layer_names}) == 1
-
             first_layer_name = tensor_layer_names[0]
             for tensor in tensors_per_block[first_layer_name]:
                 block_tensors.append(CanonicalKVCacheTensor(tensor, tensor.shape[1]))

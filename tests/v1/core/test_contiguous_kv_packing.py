@@ -17,10 +17,11 @@ import pytest
 import torch
 
 from tests.v1.core.utils import (
+    element_byte_addrs,
     full_layer,
     new_kv_cache_group,
+    region_bytes,
     sliding_window_layer,
-    viewed_bytes,
 )
 from vllm.config import CacheConfig
 from vllm.model_executor.layers.mamba.abstract import MambaBase
@@ -313,11 +314,8 @@ def test_placement_covers_exactly_what_the_views_address(groups, layout, num_blo
     assert placement.layers.keys() == pages.keys()
     for name, regions in placement.layers.items():
         for block in (0, num_blocks - 1):
-            viewed = viewed_bytes(kv_caches[name], block)
-            starts = [r.offset + block * r.block_stride for r in regions]
-            held = {
-                start + i for start, r in zip(starts, regions) for i in range(r.length)
-            }
+            viewed = set(element_byte_addrs(kv_caches[name][block]))
+            held = region_bytes(kv_caches.memory, regions, block)
             assert min(held) == min(viewed) and viewed <= held
             assert len(held) == pages[name]
         for region in regions:

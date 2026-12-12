@@ -9,7 +9,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.v1.core.utils import full_layer, new_kv_cache_group, viewed_bytes
+from tests.v1.core.utils import (
+    element_byte_addrs,
+    full_layer,
+    new_kv_cache_group,
+    region_bytes,
+)
 from vllm.config import ModelConfig, VllmConfig
 from vllm.device_allocator.alloc_conf import expandable_segments_enabled
 from vllm.platforms import current_platform
@@ -150,15 +155,9 @@ def test_committed_memory_backs_the_device_pool_with_committed_segments(vmm, lay
         assert [s.data_ptr() - base for s in segments] == kv_cache.segment_offsets
         assert [s.nbytes for s in segments] == [2 * n for n in kv_cache.segment_strides]
         for name, regions in committed.placement.layers.items():
-            storage = kv_caches[name].untyped_storage().data_ptr()
             for block in range(2):
-                viewed = viewed_bytes(kv_caches[name], block)
-                held = {
-                    committed.address(r) + block * r.block_stride + i
-                    for r in regions
-                    for i in range(r.length)
-                }
-                assert held == {storage + offset for offset in viewed}
+                viewed = set(element_byte_addrs(kv_caches[name][block]))
+                assert region_bytes(committed, regions, block) == viewed
     finally:
         kv_cache.free()
 

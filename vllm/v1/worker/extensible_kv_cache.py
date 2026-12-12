@@ -572,11 +572,11 @@ def extend_kv_cache(
         kv_cache.physical_bytes / (1 << 30),
     )
     forward_context = runner.compilation_config.static_forward_context
-    allocated = runner.kv_caches_by_layer
+    memory = kv_cache.committed_memory(runner.kv_caches_by_layer.memory)
     committed = kv_cache.committed_views(
         runner.kv_cache_config, layout, runner.kernel_block_sizes
     )
-    views: dict[str, torch.Tensor] = allocated
+    views: dict[str, torch.Tensor] = runner.kv_caches_by_layer
     if committed is not None:
         if runner.vllm_config.attention_config.hisparse_config is not None:
             rebind_hisparse_device_caches(
@@ -603,7 +603,7 @@ def extend_kv_cache(
             if name not in host_resident_layers
         }
         views = bind_kv_caches(
-            allocated | committed,
+            views | committed,
             layers_to_rebind,
             runner.kv_cache_config,
             runner.vllm_config,
@@ -612,10 +612,7 @@ def extend_kv_cache(
         runner.kv_caches = [
             cache for cache in views.values() if cache.device == runner.device
         ]
-    runner.kv_caches_by_layer = KVCaches(
-        views,
-        kv_cache.committed_memory(allocated.memory),
-    )
+    runner.kv_caches_by_layer = KVCaches(views, memory)
     runner.kv_connector = get_kv_connector(
         runner.vllm_config,
         runner.kv_cache_config,

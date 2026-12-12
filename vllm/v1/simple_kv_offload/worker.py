@@ -101,16 +101,16 @@ class SimpleCPUOffloadWorker:
                 of the device pool, whichever layers it holds.
 
         """
-        if not kv_caches:
+        memory = kv_caches.memory
+        if not memory.allocations:
             logger.warning("No KV caches to offload.")
             return
 
-        self.device = next(iter(kv_caches.values())).device
+        self.device = memory.allocations[0].device
 
         # The DMA backend copies blocks as base + block_id * stride(0), so every
         # region is a [num_blocks, block_bytes] view of one segment.
         assert self.kv_cache_config is not None
-        memory = kv_caches.memory
         num_blocks = self.kv_cache_config.pool_num_blocks(0)
         device_segments = [s for s in memory.placement.segments if s.pool == 0]
         unique_gpu_caches = {

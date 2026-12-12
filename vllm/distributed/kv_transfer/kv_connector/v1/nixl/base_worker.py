@@ -1521,7 +1521,7 @@ class NixlBaseConnectorWorker:
         region_mem_types: list[str] = []
         base_addrs: list[int] = []
         region_layers: list[list[str]] = []
-        xfer_regions: list[tuple[int, int, int, int, str]] = []
+        regions: list[tuple[int, int, int, int, str]] = []
         if (
             self._has_packed_cache
             and self._supports_pp_hma
@@ -1567,19 +1567,19 @@ class NixlBaseConnectorWorker:
                 contiguous = True
             else:
                 # A page of several runs (heads apart) starts at its first.
-                regions = memory.placement.layers[layer_name]
-                pool = regions[0].pool
-                base_addr = memory.address(regions[0])
+                page_regions = memory.placement.layers[layer_name]
+                pool = page_regions[0].pool
+                base_addr = memory.address(page_regions[0])
                 registered = next(
                     r
                     for r in memory.registration_ranges[pool]
                     if 0 <= base_addr - r.data_ptr() < r.nbytes
                 )
                 memory_ptr, memory_len = registered.data_ptr(), registered.nbytes
-                block_stride = regions[0].block_stride // physical_blocks
-                block_len = sum(r.length for r in regions) // physical_blocks
+                block_stride = page_regions[0].block_stride // physical_blocks
+                block_len = sum(r.length for r in page_regions) // physical_blocks
                 num_blocks = config.pool_num_blocks(pool) * physical_blocks
-                contiguous = len(regions) == 1
+                contiguous = len(page_regions) == 1
             if cache.device.type == "cpu":
                 mem_type = "DRAM"
                 region_device_id = 0
@@ -1600,10 +1600,10 @@ class NixlBaseConnectorWorker:
             )
             # Layers that view the same blocks are one region.
             region = (base_addr, block_len, block_stride, group_id, mem_type)
-            if region in xfer_regions:
-                region_layers[xfer_regions.index(region)].append(layer_name)
+            if region in regions:
+                region_layers[regions.index(region)].append(layer_name)
                 continue
-            xfer_regions.append(region)
+            regions.append(region)
             region_layers.append([layer_name])
             base_addrs.append(base_addr)
             self.block_len_per_layer.append(block_len)

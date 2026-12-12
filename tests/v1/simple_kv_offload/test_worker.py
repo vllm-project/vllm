@@ -21,6 +21,7 @@ from vllm.platforms import current_platform
 if not current_platform.is_cuda_alike():
     pytest.skip("Requires CUDA or ROCm", allow_module_level=True)
 
+from tests.v1.attention.utils import dense_kv_cache_tensor
 from tests.v1.core.utils import (
     get_kv_cache_configs,
     new_kv_cache_layer,
@@ -53,9 +54,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayout,
     KVCaches,
     KVCacheSpec,
-    KVCacheTensor,
     MLAAttentionSpec,
-    compute_layout_strides,
 )
 from vllm.v1.simple_kv_offload.copy_backend import DmaCopyBackend
 from vllm.v1.simple_kv_offload.cuda_mem_ops import (
@@ -114,18 +113,11 @@ def _allocate(
 ) -> tuple[KVCacheConfig, KVCaches]:
     """`names` in one cache group of `spec`, in one dense allocation laid out by
     `layout`; `padding` spare bytes follow the last layer."""
-    layer_stride, block_stride, *_ = compute_layout_strides(
-        spec, num_blocks, len(names), layout
-    )
+    size = len(names) * num_blocks * spec.page_size_bytes + padding
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
-            KVCacheTensor(
-                size=len(names) * num_blocks * spec.page_size_bytes + padding,
-                layers=names,
-                layer_stride=layer_stride,
-                block_stride=block_stride,
-            )
+            dense_kv_cache_tensor(size, spec, num_blocks, len(names), layout, names)
         ],
         kv_cache_groups=[make_kv_cache_group_from_specs(dict.fromkeys(names, spec))],
     )

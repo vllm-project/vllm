@@ -27,7 +27,7 @@ import ray
 import torch
 from transformers import DeepseekV2Config
 
-from tests.v1.core.utils import new_kv_cache_group, uniform_spec
+from tests.v1.core.utils import element_byte_addrs, new_kv_cache_group, uniform_spec
 from tests.v1.kv_connector.unit.utils import (
     KVCacheGroupSpec,
     allocate_kv_caches,
@@ -2735,19 +2735,6 @@ def test_hisparse_shared_host_pool_dram_reader_per_node(nnodes):
             dram_readers.append(tp_rank)
 
     assert dram_readers == list(range(0, tp_size, tp_size // nnodes))
-
-
-def element_byte_addrs(view: torch.Tensor) -> list[int]:
-    """Absolute byte addresses of every element of a (possibly strided) view."""
-    offsets = torch.zeros(view.shape, dtype=torch.int64)
-    for dim, (size, stride) in enumerate(zip(view.shape, view.stride())):
-        shape = [1] * view.ndim
-        shape[dim] = size
-        offsets = offsets + torch.arange(size, dtype=torch.int64).view(shape) * stride
-    esize = view.element_size()
-    byte_offsets = (offsets.flatten() * esize).tolist()
-    base = view.data_ptr()
-    return [base + offset + i for offset in byte_offsets for i in range(esize)]
 
 
 @pytest.mark.parametrize(
