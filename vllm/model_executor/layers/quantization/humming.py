@@ -44,6 +44,7 @@ from vllm.model_executor.layers.quantization.utils.humming import (
 from vllm.model_executor.layers.quantization.utils.humming.linear import (
     get_live_param,
     kernel_parameters,
+    mark_requantization_sources,
     replace_layer_parameters,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -563,8 +564,9 @@ class HummingLinearMethod(LinearMethodBase):
             self.weight_schema = self.force_weight_schema
 
             names = [name for name in layer._parameters if name != "bias"]
+            mark_requantization_sources(layer, names)
             replace_layer_parameters(layer, tensors, names)
-            del tensors
+            del source_tensors, tensors
 
         self.input_schema = check_and_fallback_input_schema(
             weight_schema=self.weight_schema,

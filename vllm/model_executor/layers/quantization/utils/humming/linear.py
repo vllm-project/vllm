@@ -34,6 +34,16 @@ def _nbytes(t: torch.Tensor) -> int:
     return t.numel() * t.element_size()
 
 
+def mark_requantization_sources(layer: torch.nn.Module, names: list[str]) -> None:
+    """Tag pre-requantization parameters so `replace_parameter` drops their
+    oversized backing storage instead of aliasing smaller requantized tensors
+    inside it. Parameters carrying direct-reload `_ckpt` records are left alone."""
+    for name in names:
+        param = layer._parameters.get(name)
+        if param is not None and not hasattr(param, "_ckpt"):
+            param.requantization_source = True
+
+
 def replace_layer_parameters(
     layer: torch.nn.Module, tensors: dict[str, torch.Tensor], names: list[str]
 ) -> None:
