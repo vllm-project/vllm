@@ -1810,6 +1810,7 @@ def build(key: Build):
             REGION_IDS["ss"],
             batch=33,
             oks=oks + [fx.Boolean(True)],
+            expect=True,
         )
         s_ = fx.Float32(0.0)
         for q in range_constexpr(32):
