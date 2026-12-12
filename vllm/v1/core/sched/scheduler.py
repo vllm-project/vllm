@@ -3355,20 +3355,8 @@ class Scheduler(SchedulerInterface):
             if pending is None:
                 continue
             encoding = scheduled_encoder_inputs.get(req_id, ())
-            if not pending and not encoding:
+            if not pending:
                 continue
-            for input_id in encoding:
-                feature = request.mm_features[input_id]
-                data = feature.data
-                if (
-                    input_id not in pending
-                    and data is not None
-                    and "address" not in data
-                    and feature.shm_encoder_input_source is None
-                ):
-                    # A running request may rewind without being reinstalled.
-                    updates.setdefault(req_id, {})[input_id] = data
-                    pending.add(input_id)
 
             # schedule() advances progress before execution. Exclude in-flight
             # prefill and speculative placeholders to obtain confirmed progress.

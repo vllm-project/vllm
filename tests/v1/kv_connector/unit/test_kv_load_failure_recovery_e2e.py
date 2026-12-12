@@ -9,7 +9,7 @@ from vllm.config import KVTransferConfig
 
 MODEL = "Qwen/Qwen3-0.6B"
 EXAMPLE_DIR = (
-    Path(__file__).resolve().parents[3]
+    Path(__file__).resolve().parents[4]
     / "examples/disaggregated/kv_load_failure_recovery_offline"
 )
 PROMPTS = [

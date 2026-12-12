@@ -190,7 +190,37 @@ steps:
   key: v1-kv-connectors
   automatic_shard: true
   timeout_in_minutes: 45
-  source_file_dependencies: *v1-core-kv-metrics-deps
+  source_file_dependencies:
+    - vllm/config/
+    - vllm/env_override.py
+    - vllm/distributed/
+    - "!vllm/distributed/kv_transfer/"
+    - vllm/engine/
+    - vllm/entrypoints/pooling/
+    - vllm/inputs/
+    - vllm/lora/
+    - vllm/model_executor/
+    - vllm/multimodal/
+    - vllm/outputs.py
+    - vllm/platforms/
+    - vllm/pooling_params.py
+    - vllm/profiler/
+    - vllm/sampling_params.py
+    - vllm/tokenizers/
+    - vllm/transformers_utils/
+    - vllm/utils/
+    - vllm/v1/
+    - examples/disaggregated/kv_load_failure_recovery_offline/
+    - tests/v1/core
+    - tests/v1/executor
+    - tests/v1/kv_offload
+    - tests/v1/simple_kv_offload
+    - tests/v1/worker
+    - tests/v1/streaming_input
+    - tests/v1/kv_connector/unit
+    - tests/v1/ec_connector/unit
+    - tests/v1/metrics
+    - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   working_dir: "/vllm-workspace/"
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
