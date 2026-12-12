@@ -111,6 +111,10 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     """Triton-based fused MoE expert implementation."""
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def is_supported_config(
         cls: type[mk.FusedMoEExperts],
         moe_config: FusedMoEConfig,
@@ -838,6 +842,10 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
 
 class TritonWNA16Experts(TritonExperts):
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return False
+
     @staticmethod
     def _supports_current_device() -> bool:
         return current_platform.is_cuda_alike() or current_platform.is_xpu()

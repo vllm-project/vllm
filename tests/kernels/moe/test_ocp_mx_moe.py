@@ -3833,6 +3833,7 @@ def test_packed_mxfp4_auto_honors_activation_override(
     assert layer.quant_method.mxfp4_backend.name == expected
 
 
+@pytest.mark.skipif(not TRTLLM_GEN_MXFP4_AVAILABLE, reason="Requires SM100")
 def test_mxfp4_cutlass_rejects_expert_bias(default_vllm_config):
     """The common CUTLASS mapping must reject GPT-OSS's unsupported bias."""
     from vllm.model_executor.layers.quantization.mxfp4 import GptOssMxfp4MoEMethod

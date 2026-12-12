@@ -642,7 +642,8 @@ def test_flashinfer_cutedsl_batched_mxfp8_supported_config(
     )
     assert result == supported
     if not supported:
-        assert reason is not None and "mxfp8" in reason
+        expected = "expert bias" if moe_config.has_bias else "mxfp8"
+        assert reason is not None and expected in reason
 
 
 @pytest.mark.parametrize("all2all_backend", ["deepep_low_latency", "nixl_ep"])

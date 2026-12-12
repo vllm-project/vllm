@@ -572,6 +572,10 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
         self.emulate_mxfp8_activations = moe_config.qat_activation_key == kMxfp8Dynamic
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def _supports_current_device() -> bool:
         p = current_platform
         return p.is_cuda() and p.has_device_capability((7, 5))

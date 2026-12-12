@@ -190,8 +190,6 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append("skip_final_all_reduce")
     if moe.in_dtype != torch.bfloat16:
         unsupported.append(f"activation dtype {moe.in_dtype}")
-    if moe.has_bias:
-        unsupported.append("expert bias")
     if moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
         unsupported.append("custom SwiGLU alpha or beta")
     if (

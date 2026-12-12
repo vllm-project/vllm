@@ -926,6 +926,10 @@ class AiterMxfp4Experts(AiterExperts):
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
