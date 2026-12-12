@@ -1132,10 +1132,31 @@ class RocmPlatform(Platform):
         return DeviceCapability(major=major, minor=minor)
 
     @classmethod
-    @with_amdsmi_context
     def is_fully_connected(cls, physical_device_ids: list[int]) -> bool:
         """Query if the set of gpus are fully connected by xgmi (1 hop)."""
-        handles = [amdsmi_get_processor_handles()[i] for i in physical_device_ids]
+        try:
+            amdsmi_indices = {
+                cls.visible_device_id_to_physical_device_id(
+                    visible_device_id
+                ): _visible_gpu_to_amdsmi_index(visible_device_id)
+                for visible_device_id in range(cls.device_count())
+            }
+        except AmdSmiException as error:
+            logger.error("AMD 1 hop XGMI detection failed.", exc_info=error)
+            return False
+        if all(i in amdsmi_indices for i in physical_device_ids):
+            return cls._is_fully_connected(
+                [amdsmi_indices[i] for i in physical_device_ids]
+            )
+        # torch.cuda cannot identify a GPU this process does not see (e.g. the
+        # peers of a worker that was given one GPU), so the physical device
+        # IDs are taken as amdsmi indices.
+        return cls._is_fully_connected(physical_device_ids)
+
+    @classmethod
+    @with_amdsmi_context
+    def _is_fully_connected(cls, amdsmi_indices: list[int]) -> bool:
+        handles = [amdsmi_get_processor_handles()[i] for i in amdsmi_indices]
         for i, handle in enumerate(handles):
             for j, peer_handle in enumerate(handles):
                 if i < j:

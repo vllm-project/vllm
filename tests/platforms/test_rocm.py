@@ -58,8 +58,9 @@ def rocm():
 @pytest.fixture
 def host(rocm, monkeypatch):
     """Fake host: `amdsmi` is what amdsmi lists, `visible` is what torch.cuda
-    enumerates for this process, each in its own order."""
-    host = SimpleNamespace(amdsmi=[], visible=[], cuda_queries=[])
+    enumerates for this process, each in its own order. `xgmi` holds the
+    groups of GPUs that are linked by XGMI."""
+    host = SimpleNamespace(amdsmi=[], visible=[], xgmi=[], cuda_queries=[])
 
     def cuda_get_device_properties(device, names, init_cuda=False):
         host.cuda_queries.append(SimpleNamespace(device=device, init_cuda=init_cuda))
@@ -75,6 +76,10 @@ def host(rocm, monkeypatch):
             "pci_device_id": dev,
         }
         return tuple(props[name] for name in names)
+
+    def link_type(gpu, peer):
+        linked = any(gpu in group and peer in group for group in host.xgmi)
+        return {"hops": 1, "type": 2} if linked else {"hops": 2, "type": 1}
 
     monkeypatch.setattr(rocm, "amdsmi_init", lambda: None)
     monkeypatch.setattr(rocm, "amdsmi_shut_down", lambda: None)
@@ -94,6 +99,7 @@ def host(rocm, monkeypatch):
     monkeypatch.setattr(
         rocm, "amdsmi_topo_get_numa_node_number", lambda gpu: gpu.numa_node
     )
+    monkeypatch.setattr(rocm, "amdsmi_topo_get_link_type", link_type)
     monkeypatch.setattr(rocm, "cuda_get_device_properties", cuda_get_device_properties)
     monkeypatch.setattr(
         rocm, "_rocm_device_count_stateless", lambda _: len(host.visible)
@@ -156,3 +162,25 @@ def test_numa_nodes_follow_visible_devices(rocm, host):
     host.amdsmi = MI300X_HOST
     host.visible = MI300X_HOST[4:] + MI300X_HOST[:4]
     assert rocm.RocmPlatform.get_all_device_numa_nodes() == [1, 1, 1, 1, 0, 0, 0, 0]
+
+
+def test_xgmi_links_follow_visible_devices(rocm, host):
+    host.amdsmi = MI300X_HOST
+    # The GPUs of the two sockets alternate in the order this process sees.
+    host.visible = [
+        gpu for pair in zip(MI300X_HOST[:4], MI300X_HOST[4:]) for gpu in pair
+    ]
+    host.xgmi = [MI300X_HOST[:4], MI300X_HOST[4:]]
+    assert rocm.RocmPlatform.is_fully_connected([0, 2, 4, 6])
+    assert rocm.RocmPlatform.is_fully_connected([1, 3, 5, 7])
+    assert not rocm.RocmPlatform.is_fully_connected([0, 1])
+
+
+def test_xgmi_links_of_devices_this_process_does_not_see(rocm, host, monkeypatch):
+    """Physical device IDs are taken as amdsmi indices, as before."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4")
+    host.amdsmi = MI300X_HOST
+    host.visible = [MI300X_HOST[0]]
+    host.xgmi = [MI300X_HOST[:4], MI300X_HOST[4:]]
+    assert rocm.RocmPlatform.is_fully_connected([4, 5])
+    assert not rocm.RocmPlatform.is_fully_connected([3, 4])
