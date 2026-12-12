@@ -35,6 +35,11 @@ _DEEPGEMM_BLACKWELL_EXCLUDED_MODEL_TYPES: dict[str, tuple[int, ...]] = {
     # Accuracy
     "qwen3_5_text": (100, 120),
     "qwen3_5_moe_text": (100, 120),
+    # Qwen4 block-FP8 experts: fp32 [128, 128] checkpoint scales are
+    # ceil-rounded to UE8M0 (power-of-two) at load time on family 120, a
+    # second rounding on top of the checkpoint's own. SM120 evidence only.
+    "qwen4_moe_text": (120,),
+    "qwen4_exp_text": (120,),
     # Latency
     "kolibri1": (120,),
 }
