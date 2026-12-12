@@ -36,6 +36,7 @@ from transformers import PreTrainedTokenizerBase
 
 from vllm import LLM, SamplingParams
 from vllm.engine.arg_utils import EngineArgs
+from vllm.inputs import TokensPrompt
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 try:
@@ -158,10 +159,65 @@ def repeat_and_sort_requests(
     return [req.prompt for req in repeated_requests]
 
 
+def benchmark_edited_histories(args, tokenizer, history_len: int) -> None:
+    edit_len = args.edit_tail_tokens
+    if not 0 < edit_len < history_len:
+        raise ValueError("--edit-tail-tokens must be between 1 and history length - 1")
+    if args.num_prompts < 1:
+        raise ValueError("--num-prompts must be positive")
+    if args.dataset_path or args.prefix_len or args.repeat_count != 1 or args.sort:
+        raise ValueError("--edit-tail-tokens requires independent random histories")
+
+    # Token IDs preserve the exact edit position across block boundaries.
+    sample = sample_tokens(tokenizer, args.num_prompts * (history_len + edit_len))
+    stride = history_len + edit_len
+    cold = []
+    returning = []
+    for offset in range(0, len(sample), stride):
+        history = sample[offset : offset + history_len]
+        suffix = sample[offset + history_len : offset + stride]
+        if suffix[0] == history[-edit_len]:
+            suffix[0] = next(token for token in sample if token != suffix[0])
+        cold.append(TokensPrompt(prompt_token_ids=history))
+        returning.append(TokensPrompt(prompt_token_ids=history[:-edit_len] + suffix))
+
+    llm = LLM.from_engine_args(EngineArgs.from_cli_args(args))
+    timings = {}
+    for name, prompts, output_len in (
+        ("prime", cold, 1),
+        ("return", returning, args.output_len),
+    ):
+        sampling = SamplingParams(
+            temperature=0,
+            max_tokens=output_len,
+            ignore_eos=True,
+            detokenize=not args.disable_detokenize,
+        )
+        start = time.perf_counter()
+        outputs = llm.generate(prompts, sampling_params=sampling, use_tqdm=False)
+        elapsed = time.perf_counter() - start
+        timings[name] = {
+            "elapsed_s": elapsed,
+            "cached_tokens": sum(output.num_cached_tokens or 0 for output in outputs),
+            "prompt_tokens": args.num_prompts * history_len,
+            "output_tokens": sum(
+                len(output.outputs[0].token_ids) for output in outputs
+            ),
+        }
+    timings["total_s"] = timings["prime"]["elapsed_s"] + timings["return"]["elapsed_s"]
+    print(json.dumps(timings, indent=2))
+
+
 def main(args):
     tokenizer = get_tokenizer(args.model, trust_remote_code=True)
     input_length_range = tuple(map(int, args.input_length_range.split(":")))
     random.seed(args.seed)
+    if args.edit_tail_tokens is not None:
+        min_len, max_len = input_length_range
+        if min_len != max_len:
+            raise ValueError("--edit-tail-tokens requires a fixed input length")
+        benchmark_edited_histories(args, tokenizer, min_len)
+        return
     if args.dataset_path is not None:
         if args.prefix_len > 0:
             raise ValueError(
@@ -255,6 +311,13 @@ def create_argument_parser():
         "added to the input prompt. The input-length-range will "
         "subtract this length when filtering prompts. Only used "
         "when dataset-path is not provided.",
+    )
+    parser.add_argument(
+        "--edit-tail-tokens",
+        type=int,
+        default=None,
+        help="Prime independent fixed-length histories, then replace this many "
+        "trailing tokens and report reuse and timings for both passes.",
     )
     parser.add_argument(
         "--disable-detokenize",
