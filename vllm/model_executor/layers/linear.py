@@ -24,6 +24,11 @@ from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
 )
+
+# Registers torch.ops.vllm.quack_gemm_swiglu. The QuACK SwiGLU compile pass
+# inserts it into graphs, and a graph loaded from the compile cache needs the
+# op even when the pass itself is not constructed.
+from vllm.model_executor.layers import quack_swiglu  # noqa: F401
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization import resolve_quant_method
 from vllm.model_executor.layers.quantization.base_config import (
