@@ -679,6 +679,23 @@ def test_prompt_suffix_parses_like_full_prompt_or_no_prompt(prompt_token_ids, ex
     assert (reasoning, content) == expected
 
 
+@pytest.mark.parametrize("history", [0, 5000])
+@pytest.mark.parametrize("prefill", [0, 100, 5000])
+def test_long_prompt_parses_from_its_last_start_anchor(history, prefill):
+    """Only the end of the prompt is decoded, and it parses like the full
+    prompt however far before the end the last start anchor is."""
+    parser = ResponseTemplateParser(
+        FakeTokenizer(GEMMA4_RESPONSE_TEMPLATE), TOOLS, enable_auto_tools=True
+    )
+    prompt = [103] * history + TWO_TURN_PROMPT_TOKEN_IDS + [102] * prefill
+    parser.set_prompt_token_ids(prompt)
+
+    reasoning, content, _ = parser.parse("plan<channel|>answer<turn|>", request())
+
+    assert (reasoning, content) == ("plan", "answer")
+    assert not parser.is_reasoning_end(prompt)
+
+
 def test_gemma4_response_template_reasoning_suppression_matches_registered_parser():
     req = request(include_reasoning=False)
     text = THINKING + "Final answer<turn|>"
