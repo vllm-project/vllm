@@ -364,6 +364,7 @@ class MambaHybridModelState(DefaultModelState):
             positions=input_batch.positions,
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
+            cudagraph_mode=cudagraph_mode,
             rswa_prefix_lens=input_batch.prompt_lens,
         )
         if self._use_replayssm_trackers:

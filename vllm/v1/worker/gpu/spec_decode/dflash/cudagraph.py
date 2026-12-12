@@ -67,6 +67,7 @@ def _prepare_dflash_inputs_to_capture(
             slot_mappings=slot_mappings,
             kv_cache_config=kv_cache_config,
             for_cudagraph_capture=True,
+            cudagraph_mode=CUDAGraphMode.FULL,
             causal=causal,
         )
     return AttentionState(attn_metadata, slot_mappings_by_layer)

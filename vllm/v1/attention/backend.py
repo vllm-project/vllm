@@ -19,6 +19,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.cache import CacheDType
+    from vllm.config.compilation import CUDAGraphMode
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
     from vllm.platforms.interface import DeviceCapability
@@ -474,6 +475,10 @@ class CommonAttentionMetadata:
     """(batch_size,) index of each row's request in the runner's request
     table. Rows of one request are adjacent, so equal neighbours are PCP
     chunks sharing one KV context."""
+
+    cudagraph_mode: "CUDAGraphMode | None" = None
+    """Runtime CUDA graph mode for this batch (e.g. FULL, PIECEWISE, NONE).
+    None when unspecified by the caller."""
 
     mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
     """PrefixLM bidirectional ranges for multimodal tokens. Maps
