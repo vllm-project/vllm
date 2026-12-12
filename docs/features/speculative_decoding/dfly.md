@@ -60,7 +60,8 @@ attention backend.
 On ROCm, DFly is validated with HY4 FP8 (`tencent/Hy4-FP8`), HY4 Flash FP8
 (`tencent/Hy4-flash-FP8`) and HY4 Flash BF16 (`tencent/Hy4-flash`) on eight
 MI355X GPUs with TP8. Other targets, such as HY4 BF16, NVFP4 experts, or
-MXFP4, are accepted on gfx950 but have not been validated. Set
+MXFP4, are accepted on gfx950 but have not been validated. DFly is also
+accepted on MI300X and MI325X (gfx942), where it has not been validated. Set
 `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1`, as described in the
 [HY4 model notes](../../models/supported_models.md):
 
