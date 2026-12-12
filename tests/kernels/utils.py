@@ -137,6 +137,45 @@ def fp8_ulp_distance(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return (key(a) - key(b)).abs()
 
 
+def assert_rope_close(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    head_size: int,
+    is_neox: bool,
+    product_eps: float = torch.finfo(torch.float32).eps,
+) -> None:
+    """Check that `out` is within one ulp of the exact rotation of `x`, plus the
+    rounding of the products. `product_eps` is the eps of the dtype the products are
+    rounded to."""
+    x = x.double().reshape(positions.numel(), -1, head_size)
+    cos, sin = cos_sin_cache.double()[positions].unsqueeze(1).chunk(2, dim=-1)
+    if is_neox:
+        x1, x2 = x.chunk(2, dim=-1)
+    else:
+        x1, x2 = x[..., ::2], x[..., 1::2]
+
+    def merge(o1: torch.Tensor, o2: torch.Tensor) -> torch.Tensor:
+        if is_neox:
+            return torch.cat((o1, o2), dim=-1).flatten()
+        return torch.stack((o1, o2), dim=-1).flatten()
+
+    exact = merge(x1 * cos - x2 * sin, x2 * cos + x1 * sin)
+    products = merge(
+        (x1 * cos).abs() + (x2 * sin).abs(), (x2 * cos).abs() + (x1 * sin).abs()
+    )
+    finfo = torch.finfo(out.dtype)
+    ulp = finfo.eps * torch.exp2(exact.abs().clamp_min(finfo.tiny).log2().floor())
+    bound = ulp + 2 * product_eps * products
+    err = (out.double().flatten() - exact).abs()
+    i = (err / bound).argmax()
+    assert (err <= bound).all(), (
+        f"The output is {out.flatten()[i].item()}, but the exact rotation is "
+        f"{exact[i].item()}, with an allowed error of {bound[i].item():.3g}."
+    )
+
+
 # Marlin MoE test utils
 
 
