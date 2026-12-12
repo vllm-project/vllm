@@ -87,6 +87,7 @@ async fn main() -> Result<()> {
         max_logprobs: None,
         api_server_options: ApiServerOptions::default(),
         fingerprint_mode: Default::default(),
+        response_role: "assistant".to_string(),
         cors: CorsConfig::default(),
         access_log: AccessLogConfig::default(),
         tls: None,

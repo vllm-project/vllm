@@ -434,6 +434,9 @@ pub struct ServerConfig {
     pub api_server_options: ApiServerOptions,
     /// What `system_fingerprint` reports on chat and completion responses.
     pub fingerprint_mode: FingerprintMode,
+    /// Role of a chat completion message that starts a new turn
+    /// (`--response-role`).
+    pub response_role: String,
     /// CORS settings applied to every HTTP response.
     pub cors: CorsConfig,
     /// HTTP access log settings.

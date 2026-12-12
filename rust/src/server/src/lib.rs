@@ -255,6 +255,7 @@ async fn build_state(
         .with_cors(config.cors.clone())
         .with_access_log(config.access_log.clone())
         .with_system_fingerprint(system_fingerprint)
+        .with_response_role(config.response_role.clone())
         .with_decisions(decisions);
     if let Some((engine_core, server_info)) = &engine_core {
         state = (state.with_engine_core_client())
