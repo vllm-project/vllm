@@ -62,6 +62,7 @@ def test_mixed_warmup_disables_watermarking():
         num_speculative_steps=0,
         model_state=SimpleNamespace(max_encoder_len=0),
         kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),
+        block_tables=SimpleNamespace(redirect_writes_to_null_block=False),
     )
 
     assert run_mixed_prefill_decode_warmup(
@@ -103,6 +104,7 @@ def test_mixed_warmup_reserves_drafting_slots():
         num_speculative_steps=0,
         model_state=SimpleNamespace(max_encoder_len=0),
         kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),
+        block_tables=SimpleNamespace(redirect_writes_to_null_block=False),
     )
 
     assert run_mixed_prefill_decode_warmup(
