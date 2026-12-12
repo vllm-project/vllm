@@ -16,6 +16,7 @@
 //! [`UnifiedParserEvent`]: super::UnifiedParserEvent
 
 mod content;
+mod control;
 mod parser;
 mod pcre;
 mod spec;

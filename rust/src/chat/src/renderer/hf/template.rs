@@ -14,6 +14,7 @@ use std::fs;
 use std::iter;
 use std::path::Path;
 
+use minijinja::machinery::{Token, tokenize};
 use minijinja::{Environment, Error as MinijinjaError, ErrorKind, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{self};
@@ -170,6 +171,21 @@ pub fn load_chat_template(template_path: &Path) -> Result<Option<String>> {
     Ok(Some(template))
 }
 
+/// The literal strings of a chat template (its template data and string
+/// literals), joined with NUL characters so that a substring search cannot match
+/// across two of them, like Transformers' `_get_template_literal_text`.
+pub(crate) fn template_literal_text(source: &str) -> std::result::Result<String, MinijinjaError> {
+    let mut literals = Vec::new();
+    for token in tokenize(source, false, Default::default(), Default::default()) {
+        match token?.0 {
+            Token::TemplateData(text) | Token::Str(text) => literals.push(text.to_owned()),
+            Token::String(text) => literals.push(text.into()),
+            _ => {}
+        }
+    }
+    Ok(literals.join("\0"))
+}
+
 /// Resolve a configured chat template value into a template string.
 pub fn resolve_chat_template(chat_template: &str) -> Result<String> {
     let path = Path::new(chat_template);
@@ -283,6 +299,19 @@ mod tests {
         template: &CompiledChatTemplate,
     ) -> ChatTemplateContentFormat {
         template.content_format_for(&[ChatMessage::user("hello")])
+    }
+
+    #[test]
+    fn template_literal_text_has_text_and_unescaped_string_literals() {
+        let text = template_literal_text(
+            r#"<s>{% if x %}{{ '\n</parameter>' }}{% endif %}{{ x ~ "<b>" }}{# <c> #}"#,
+        )
+        .unwrap();
+        let literals: Vec<_> = text.split('\0').collect();
+        for literal in ["<s>", "\n</parameter>", "<b>"] {
+            assert!(literals.contains(&literal), "{literal:?} in {literals:?}");
+        }
+        assert!(!text.contains("<c>"));
     }
 
     #[test]

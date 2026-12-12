@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Map, Value};
 
 use super::content::{ContentParser, TextArgs};
+use super::control::ControlTokens;
 use super::pcre::{MatchError, Regex};
 use super::spec::{AnchorSpec, FieldSpec, TemplateSpec};
 use super::transform::{FieldTransform, Transform};
@@ -35,6 +36,8 @@ pub struct ResponseTemplate {
     pub(super) idle_watch: WatchSet,
     /// Characters of consumed text any boundary may look behind at.
     pub(super) max_lookbehind: usize,
+    /// Tokens that match delimiters only when generated as their token.
+    pub(super) control_tokens: Option<ControlTokens>,
     warned_missing_anchor: AtomicBool,
 }
 
@@ -214,8 +217,18 @@ impl ResponseTemplate {
             implicit,
             idle_watch,
             max_lookbehind,
+            control_tokens: None,
             warned_missing_anchor: AtomicBool::new(false),
         })
+    }
+
+    /// Set the checkpoint's control tokens, as `(spelling, token ID)` pairs:
+    /// the tokens `apply_chat_template(..., sanitize_control_tokens=True)`
+    /// protects. Spelled out with ordinary tokens, they stay text.
+    #[must_use]
+    pub fn with_control_tokens(mut self, tokens: impl IntoIterator<Item = (String, u32)>) -> Self {
+        self.control_tokens = ControlTokens::new(tokens);
+        self
     }
 
     /// The `xml-inline` tag pattern of tool-call arguments, if any.

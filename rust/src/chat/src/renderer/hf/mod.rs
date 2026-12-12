@@ -30,6 +30,7 @@ mod generation;
 mod template;
 mod tojson;
 
+pub(crate) use template::template_literal_text;
 pub use template::{load_chat_template, resolve_chat_template};
 
 pub use self::format::ChatTemplateContentFormatOption;
