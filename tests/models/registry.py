@@ -1116,6 +1116,13 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "LlavaNextVideoForConditionalGeneration": _HfExamplesInfo(
         "llava-hf/LLaVA-NeXT-Video-7B-hf"
     ),
+    "LlavaOnevision2_5ForConditionalGeneration": _HfExamplesInfo(
+        "lmms-lab-encoder/LLaVA-OneVision-2.5-4B-Instruct",
+        trust_remote_code=True,
+        max_model_len=1024,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+    ),
     "LlavaOnevision2ForConditionalGeneration": _HfExamplesInfo(
         "lmms-lab-encoder/LLaVA-OneVision-2-8B-Instruct",
         trust_remote_code=True,
