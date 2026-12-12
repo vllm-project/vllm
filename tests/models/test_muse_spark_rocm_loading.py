@@ -217,8 +217,6 @@ def test_router_weight_reload_refolds_and_preserves_planes(monkeypatch) -> None:
     moe.router.weight_loader = ReplicatedLinear.weight_loader.__get__(moe.router)
     moe.router.weight.weight_loader = moe._load_router_weight
     moe.router_output_multiplier = 0.25
-    moe._router_multiplier_folded = False
-    moe.moe_router = SimpleNamespace(router_output_multiplier=0.25)
     monkeypatch.setattr(amd_model, "_supports_router_bf16x3_device", lambda: True)
     monkeypatch.setattr(amd_model, "supports_router_bf16x3", lambda *args: True)
 
@@ -227,18 +225,17 @@ def test_router_weight_reload_refolds_and_preserves_planes(monkeypatch) -> None:
     for value in (1.0, 3.0):
         raw = torch.full_like(moe.router.weight, value)
         moe.router.weight.weight_loader(moe.router.weight, raw)
-        moe.fold_router_output_multiplier()
         expected = raw * 0.25
         torch.testing.assert_close(moe.router.weight, expected)
+        moe.process_weights_after_loading()
         torch.testing.assert_close(moe._router_planes.float().sum(0), expected)
         assert moe.router.weight.data_ptr() == weight_ptr
         if planes_ptr is None:
             planes_ptr = moe._router_planes.data_ptr()
         assert moe._router_planes.data_ptr() == planes_ptr
-        assert moe.moe_router.router_output_multiplier is None
 
-        # Repeated materialization without loading must not rescale the weights.
-        moe.fold_router_output_multiplier()
+        # Repeated post-load hooks without loading must not rescale the weights.
+        moe.process_weights_after_loading()
         torch.testing.assert_close(moe.router.weight, expected)
         assert moe._router_planes.data_ptr() == planes_ptr
 
