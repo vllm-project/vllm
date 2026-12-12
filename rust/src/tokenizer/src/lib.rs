@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use crate::incremental::DecodeStream;
@@ -92,6 +93,16 @@ pub trait Tokenizer: Send + Sync {
     /// `usize::MAX`, an effectively unbounded value used only by test stubs.
     fn vocab_size(&self) -> usize {
         usize::MAX
+    }
+
+    /// Return the byte length of the longest token in the vocabulary, or
+    /// `None` when the backend does not report a vocabulary.
+    ///
+    /// One token covers at most this many bytes of text, so text longer than
+    /// `max_tokens * max_token_len()` bytes cannot encode to `max_tokens`
+    /// tokens.
+    fn max_token_len(&self) -> Option<NonZeroUsize> {
+        None
     }
 
     /// Return whether the given token ID is special.

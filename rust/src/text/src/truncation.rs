@@ -75,6 +75,27 @@ impl PromptTruncation {
         }
         Ok(())
     }
+
+    /// Keep at most `max_len` bytes of prompt text, discarding the excess from
+    /// the side this policy truncates, on a UTF-8 boundary.
+    pub(crate) fn trim_text(self, text: &mut String, max_len: usize) {
+        match self.side {
+            TruncationSide::Left => {
+                let mut start = text.len().saturating_sub(max_len);
+                while !text.is_char_boundary(start) {
+                    start += 1;
+                }
+                text.drain(..start);
+            }
+            TruncationSide::Right => {
+                let mut end = max_len.min(text.len());
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -187,5 +208,30 @@ mod tests {
             .unwrap();
             assert_eq!(prompt, vec![1, 2, 3]);
         }
+    }
+
+    #[test]
+    fn trims_text_from_either_side_on_char_boundaries() {
+        let truncation = |side| PromptTruncation {
+            limit: PromptTruncationLimit::Fixed(2),
+            side,
+        };
+
+        let mut left = "abcdefghij".to_string();
+        truncation(TruncationSide::Left).trim_text(&mut left, 4);
+        assert_eq!(left, "ghij");
+
+        let mut right = "abcdefghij".to_string();
+        truncation(TruncationSide::Right).trim_text(&mut right, 4);
+        assert_eq!(right, "abcd");
+
+        // `é` is two bytes: neither cut may split it.
+        let mut left = "aébc".to_string();
+        truncation(TruncationSide::Left).trim_text(&mut left, 3);
+        assert_eq!(left, "bc");
+
+        let mut right = "aébc".to_string();
+        truncation(TruncationSide::Right).trim_text(&mut right, 2);
+        assert_eq!(right, "a");
     }
 }
