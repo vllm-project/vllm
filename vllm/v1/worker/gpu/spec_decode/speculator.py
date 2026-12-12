@@ -87,6 +87,13 @@ class BaseSpeculator(ABC):
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
+    # For speculators that draft trees: `[max_num_reqs, num_speculative_tokens
+    # + 1]` int32, the parent of each verify row of the request in that
+    # request-state slot (-1 at the root), written by `propose` with its draft
+    # tokens. The runner verifies every step along it (`SpecTreeInputs`,
+    # `TreeRejectionSampler`) and requires every target attention backend to
+    # support that. None: chains.
+    spec_tree_parents: torch.Tensor | None = None
 
     @abstractmethod
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
