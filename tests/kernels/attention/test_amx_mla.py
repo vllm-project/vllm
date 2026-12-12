@@ -245,6 +245,67 @@ def test_extend_attention_cpu_matches_reference(prefix_lens, extend_lens):
             torch.testing.assert_close(o_extend[start + t], ref, atol=ATOL, rtol=RTOL)
 
 
+@pytest.mark.parametrize("num_heads", [16, 128])
+def test_decode_attention_cpu_mla_same_result_at_any_thread_count(num_heads):
+    """MLA decode on sequences of unequal length: the work is split over the
+    threads differently at each thread count, but every head and KV split is
+    computed the same way, so the result is bitwise the same."""
+    set_random_seed(0)
+    # DeepSeek's sizes: decode_attention_cpu runs its MLA kernel only when
+    # head_size == kv_lora_rank + 64, which HEAD_SIZE (64 + 32) is not
+    kv_lora_rank, head_size, block_size = 512, 576, 32
+    # the long sequence second: at 8 threads some threads start inside it and
+    # run on into sequences with fewer head blocks
+    seq_lens = [300, 4099, 1, 33, 1024]
+    max_blocks = (max(seq_lens) + block_size - 1) // block_size
+    num_blocks = len(seq_lens) * max_blocks
+    kv_cache = _random_paged_cache(num_blocks * block_size, head_size)
+    block_table = torch.randperm(num_blocks).view(len(seq_lens), max_blocks)
+    req_to_token = _expand_block_table(block_table, block_size)
+    kv_cache_flat = kv_cache.view(-1, 1, head_size)
+    q = torch.randn(len(seq_lens), num_heads, head_size, dtype=DTYPE)
+    scale = head_size**-0.5
+
+    outputs = []
+    default_threads = torch.get_num_threads()
+    try:
+        for threads in (1, 2, 3, 8):
+            torch.set_num_threads(threads)
+            o = torch.zeros(len(seq_lens), num_heads, kv_lora_rank, dtype=DTYPE)
+            attn_logits = torch.zeros(
+                len(seq_lens), num_heads, 2, kv_lora_rank + 1, dtype=torch.float32
+            )
+            ops.cpu_mla_decode(
+                q,
+                kv_cache_flat,
+                kv_cache_flat[..., :kv_lora_rank],
+                o,
+                None,
+                None,
+                None,
+                attn_logits,
+                req_to_token,
+                torch.arange(len(seq_lens), dtype=torch.int64),
+                torch.tensor(seq_lens, dtype=torch.int64),
+                scale,
+                0.0,
+                False,
+                0,
+                None,
+                None,
+            )
+            outputs.append(o)
+    finally:
+        torch.set_num_threads(default_threads)
+
+    for o in outputs[1:]:
+        assert torch.equal(o, outputs[0])
+    for i, seq_len in enumerate(seq_lens):
+        keys = kv_cache.view(-1, head_size)[req_to_token[i, :seq_len]]
+        ref = _ref_latent_attn(q[i], keys, scale, kv_lora_rank)
+        torch.testing.assert_close(outputs[0][i], ref, atol=ATOL, rtol=RTOL)
+
+
 class _FakeLinear:
     """Minimal duck-typed stand-in for kv_b_proj: only .weight and
     .quant_method are read by get_and_maybe_dequant_weights()."""
