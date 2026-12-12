@@ -138,28 +138,7 @@ class EncoderRunner:
             dummy_modality,
         )
 
-        if single_input := budget.get_dummy_encoder_profile_single_input(
-            dummy_mm_inputs
-        ):
-            logger.info_once(
-                "Encoder profiling also runs one %s item that fills the budget "
-                "of %s tokens.",
-                dummy_modality,
-                encoder_budget,
-            )
-            self.execute_mm_encoder(single_input)
-
-        for modality_inputs in budget.get_dummy_encoder_profile_modality_inputs(
-            dummy_mm_inputs
-        ):
-            logger.info_once(
-                "Encoder profiling also runs %s %s items.",
-                len(modality_inputs),
-                modality_inputs[0][0],
-            )
-            self.execute_mm_encoder(modality_inputs)
-
-        dummy_encoder_outputs = self.execute_mm_encoder(dummy_mm_inputs)
+        dummy_encoder_outputs = self.execute_dummy_mm_encoder(dummy_mm_inputs, budget)
 
         sanity_check_mm_encoder_outputs(
             dummy_encoder_outputs,
@@ -180,6 +159,36 @@ class EncoderRunner:
             dummy_modality,
             format_gib(cache_bytes),
         )
+
+    def execute_dummy_mm_encoder(
+        self,
+        dummy_mm_inputs: list[tuple[str, MultiModalKwargsItem]],
+        budget: MultiModalBudget,
+    ) -> list[torch.Tensor]:
+        """Run the encoder on every batch of the profiling inputs; returns the
+        outputs of the full batch."""
+        if single_input := budget.get_dummy_encoder_profile_single_input(
+            dummy_mm_inputs
+        ):
+            logger.info_once(
+                "Encoder profiling also runs one %s item that fills the budget "
+                "of %s tokens.",
+                single_input[0][0],
+                budget.get_encoder_budget(),
+            )
+            self.execute_mm_encoder(single_input)
+
+        for modality_inputs in budget.get_dummy_encoder_profile_modality_inputs(
+            dummy_mm_inputs
+        ):
+            logger.info_once(
+                "Encoder profiling also runs %s %s items.",
+                len(modality_inputs),
+                modality_inputs[0][0],
+            )
+            self.execute_mm_encoder(modality_inputs)
+
+        return self.execute_mm_encoder(dummy_mm_inputs)
 
     @torch.inference_mode()
     def execute_mm_encoder(
