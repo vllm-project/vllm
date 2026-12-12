@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-from unittest.mock import MagicMock
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -584,12 +584,21 @@ def test_pin_memory_for_packed_lora(count_pins, v_only):
     assert len(count_pins) == 2 * sum(t is not None for t in subloras)
 
 
-def test_3d_moe_lora_pinned_once(count_pins):
-    num_experts, rank = 2, 4
-    module = MagicMock(spec=FusedMoE3DWithLoRA)
-    module.w13_lora_a_stacked = (torch.zeros(1, num_experts, rank, 8),)
-    module.global_num_experts = num_experts
-    module.ep_rank = 0
+@pytest.mark.parametrize(
+    ("num_experts", "ep_size", "ep_rank", "local_experts"),
+    [(2, 1, 0, slice(0, 2)), (5, 2, 1, slice(3, 5))],
+)
+def test_3d_moe_lora_pinned_once(
+    count_pins, num_experts, ep_size, ep_rank, local_experts
+):
+    rank = 4
+    module = FusedMoE3DWithLoRA.__new__(FusedMoE3DWithLoRA)
+    nn.Module.__init__(module)
+    module.moe_config = SimpleNamespace(
+        num_experts=num_experts,
+        moe_parallel_config=SimpleNamespace(ep_rank=ep_rank, ep_size=ep_size),
+    )
+    module.w13_lora_a_stacked = (torch.zeros(1, 2, rank, 8),)
 
     gate_up = LoRALayerWeights(
         "experts.base_layer",
@@ -606,11 +615,17 @@ def test_3d_moe_lora_pinned_once(count_pins):
         torch.randn(8, rank * num_experts),
     )
     lora_model = LoRAModel(1, rank, {"experts.base_layer": gate_up, "experts": down})
+    expected_gate_a = gate_up.lora_a.reshape(num_experts, rank, 8)[local_experts]
+    expected_down_b = down.lora_b.reshape(8, rank, num_experts)[
+        ..., local_experts
+    ].permute(2, 0, 1)
 
     _bare_manager(modules={"experts": module})._create_merged_loras_inplace(lora_model)
 
     assert list(lora_model.loras) == ["experts"]
     assert len(count_pins) == 4
+    torch.testing.assert_close(lora_model.loras["experts"].lora_a[0], expected_gate_a)
+    torch.testing.assert_close(lora_model.loras["experts"].lora_b[1], expected_down_b)
 
 
 @pytest.mark.parametrize("ep_size", [1, 2, 3])
