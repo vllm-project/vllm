@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import bisect
-import heapq
-from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
 from itertools import chain
 
@@ -14,124 +11,10 @@ from vllm.v1.kv_offload.cpu.policies.base import (
     ChunkStatus,
     order_request_keys,
 )
+from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
 _Rank = tuple[int, int]
 _IndexEntry = tuple[_Rank, OffloadKey]
-
-# Target sublist length of _SortedEntries; a sublist is split at twice this.
-_SUBLIST_LOAD = 512
-
-
-class _SortedEntries:
-    """Sorted list of distinct index entries in sublists of bounded length.
-
-    An insert or remove bisects the per-sublist maxima, then moves at most one
-    sublist's worth of elements. Splitting a full sublist or dropping an empty
-    one also shifts the per-sublist lists, which is O(number of sublists).
-    """
-
-    __slots__ = ("_len", "_lists", "_maxes")
-
-    def __init__(self) -> None:
-        self._lists: list[list[_IndexEntry]] = []
-        self._maxes: list[_IndexEntry] = []
-        self._len = 0
-
-    def __len__(self) -> int:
-        return self._len
-
-    def __iter__(self) -> Iterator[_IndexEntry]:
-        for sublist in self._lists:
-            yield from sublist
-
-    def clear(self) -> None:
-        self._lists.clear()
-        self._maxes.clear()
-        self._len = 0
-
-    def add(self, entry: _IndexEntry) -> None:
-        lists, maxes = self._lists, self._maxes
-        if not maxes:
-            lists.append([entry])
-            maxes.append(entry)
-            self._len += 1
-            return
-        i = bisect.bisect_left(maxes, entry)
-        if i == len(maxes):
-            i -= 1
-            lists[i].append(entry)
-            maxes[i] = entry
-        else:
-            bisect.insort(lists[i], entry)
-        sublist = lists[i]
-        if len(sublist) > 2 * _SUBLIST_LOAD:
-            upper = sublist[_SUBLIST_LOAD:]
-            del sublist[_SUBLIST_LOAD:]
-            maxes[i] = sublist[-1]
-            lists.insert(i + 1, upper)
-            maxes.insert(i + 1, upper[-1])
-        self._len += 1
-
-    def remove(self, entry: _IndexEntry) -> None:
-        lists, maxes = self._lists, self._maxes
-        i = bisect.bisect_left(maxes, entry)
-        if i == len(maxes):
-            raise ValueError(f"{entry!r} not in index")
-        sublist = lists[i]
-        j = bisect.bisect_left(sublist, entry)
-        if j == len(sublist) or sublist[j] != entry:
-            raise ValueError(f"{entry!r} not in index")
-        del sublist[j]
-        self._len -= 1
-        if not sublist:
-            del lists[i]
-            del maxes[i]
-        elif j == len(sublist):
-            maxes[i] = sublist[-1]
-
-
-class _EvictionIndex:
-    """Exact rank order for one retention class.
-
-    Fresh maximum ranks append to the ordered tail in O(1). Entries that
-    cannot append go into bounded sorted sublists. Iteration merges both
-    parts, and each indexed key has exactly one entry.
-    """
-
-    def __init__(self) -> None:
-        self.tail: OrderedDict[OffloadKey, _Rank] = OrderedDict()
-        self.sorted_entries = _SortedEntries()
-        self.sorted_ranks: dict[OffloadKey, _Rank] = {}
-
-    def discard(self, key: OffloadKey) -> None:
-        if self.tail.pop(key, None) is None:
-            rank = self.sorted_ranks.pop(key, None)
-            if rank is not None:
-                self.sorted_entries.remove((rank, key))
-
-    def add(self, key: OffloadKey, rank: _Rank) -> None:
-        tail = self.tail
-        if tail:
-            last_key = next(reversed(tail))
-            if (rank, key) > (tail[last_key], last_key):
-                tail[key] = rank
-                return
-        elif not self.sorted_ranks:
-            tail[key] = rank
-            return
-        self.sorted_entries.add((rank, key))
-        self.sorted_ranks[key] = rank
-
-    def __iter__(self) -> Iterator[_IndexEntry]:
-        tail_entries = ((rank, key) for key, rank in self.tail.items())
-        if not self.sorted_ranks:
-            return tail_entries
-        return heapq.merge(self.sorted_entries, tail_entries)
-
-    def clear(self) -> None:
-        self.tail.clear()
-        self.sorted_entries.clear()
-        self.sorted_ranks.clear()
 
 
 class LRUCachePolicy(CachePolicy):
@@ -159,7 +42,10 @@ class LRUCachePolicy(CachePolicy):
         self._ranks: dict[OffloadKey, _Rank] = {}
         # Record the indexed class so a lease change can remove the old entry.
         self._evictable: dict[OffloadKey, bool] = {}
-        self._indexes = (_EvictionIndex(), _EvictionIndex())  # unretained, retained
+        self._indexes: tuple[EvictionIndex[_Rank], EvictionIndex[_Rank]] = (
+            EvictionIndex(),
+            EvictionIndex(),
+        )  # unretained, retained
         self._next_rank = 0
         # Provisional rank of each unfinished request, by req_id.
         self._request_ranks: dict[str, int] = {}
@@ -195,7 +81,7 @@ class LRUCachePolicy(CachePolicy):
                 index = self._indexes[retained]
                 index.discard(key)
                 # A fresh rank sorts after every indexed rank.
-                index.tail[key] = rank
+                index.append_max(key, rank)
 
     def _iter_evictable(self) -> Iterator[_IndexEntry]:
         return chain.from_iterable(self._indexes)

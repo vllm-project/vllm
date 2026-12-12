@@ -20,11 +20,11 @@ from vllm.v1.kv_offload.cpu.policies.base import (
     ChunkStatus,
     order_request_keys,
 )
-from vllm.v1.kv_offload.cpu.policies.lru import (
+from vllm.v1.kv_offload.cpu.policies.eviction_index import (
     _SUBLIST_LOAD,
-    LRUCachePolicy,
     _SortedEntries,
 )
+from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 
 _HeapEntry = tuple[bool, tuple[int, int], OffloadKey]
 

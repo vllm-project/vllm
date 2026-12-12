@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import partial
@@ -72,15 +71,26 @@ class ExpectedPrepareStoreOutput:
     evicted_keys: list[int]
 
 
-class _CountingOrderedDict(OrderedDict):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+class _CountingEvictionIndex:
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
         self.items_yielded = 0
 
-    def items(self):
-        for item in super().items():
+    def __len__(self) -> int:
+        return len(self._wrapped)
+
+    def __iter__(self):
+        for item in self._wrapped:
             self.items_yielded += 1
             yield item
+
+    def iter_keys(self):
+        for key in self._wrapped.iter_keys():
+            self.items_yielded += 1
+            yield key
+
+    def __getattr__(self, name: str):
+        return getattr(self._wrapped, name)
 
 
 def to_key(int_hash: int) -> OffloadKey:
@@ -1265,14 +1275,11 @@ class TestARCPolicy:
         arc_policy.target_t1_size = 64
 
         protected = {keys[0], keys[2], keys[255]}
-        arc_policy.t1[keys[1]].ref_cnt = 1
-        arc_policy.t2[keys[254]].ref_cnt = 1
+        cpu_manager.prepare_load([keys[1], keys[254]], _EMPTY_REQ_CTX)
 
         num_evictions = 124
         num_t1_evictions = len(arc_policy.t1) - int(arc_policy.target_t1_size) + 1
         num_t2_evictions = num_evictions - num_t1_evictions
-        t1_order = list(arc_policy.t1)
-        t2_order = list(arc_policy.t2)
         expected_t1 = [
             key
             for key, chunk in arc_policy.t1.items()
@@ -1283,13 +1290,19 @@ class TestARCPolicy:
             for key, chunk in arc_policy.t2.items()
             if chunk.ref_cnt == 0 and key not in protected
         ][:num_t2_evictions]
-        expected_t1_scans = t1_order.index(expected_t1[-1]) + 1
-        expected_t2_scans = t2_order.index(expected_t2[-1]) + 1
+        # Pinned keys are absent from the evictable indexes; only protected
+        # evictable keys preceding the last selected key are skipped.
+        expected_t1_scans = num_t1_evictions + 2
+        expected_t2_scans = num_t2_evictions + 1
 
-        counting_t1 = _CountingOrderedDict(arc_policy.t1)
-        counting_t2 = _CountingOrderedDict(arc_policy.t2)
-        arc_policy.t1 = counting_t1
-        arc_policy.t2 = counting_t2
+        counting_t1 = _CountingEvictionIndex(arc_policy._indexes[0])
+        counting_t2 = _CountingEvictionIndex(arc_policy._indexes[2])
+        arc_policy._indexes = (
+            counting_t1,
+            arc_policy._indexes[1],
+            counting_t2,
+            arc_policy._indexes[3],
+        )
 
         evicted = arc_policy.evict(num_evictions, protected)
 
@@ -1313,8 +1326,7 @@ class TestARCPolicy:
         t1_order = list(arc_policy.t1)
         t2_order = list(arc_policy.t2)
         protected = set(t1_order[1:3])
-        for key in t1_order[3:]:
-            arc_policy.t1[key].ref_cnt = 1
+        cpu_manager.prepare_load(t1_order[3:], _EMPTY_REQ_CTX)
 
         # Selecting the sole eligible T1 entry leaves virtual_t1_size above
         # the target, so each remaining selection must retry T1 then use T2.
@@ -1326,16 +1338,22 @@ class TestARCPolicy:
         assert eligible_t1 == t1_order[:1]
         assert len(t1_order) - 1 >= int(arc_policy.target_t1_size)
 
-        counting_t1 = _CountingOrderedDict(arc_policy.t1)
-        counting_t2 = _CountingOrderedDict(arc_policy.t2)
-        arc_policy.t1 = counting_t1
-        arc_policy.t2 = counting_t2
+        counting_t1 = _CountingEvictionIndex(arc_policy._indexes[0])
+        counting_t2 = _CountingEvictionIndex(arc_policy._indexes[2])
+        arc_policy._indexes = (
+            counting_t1,
+            arc_policy._indexes[1],
+            counting_t2,
+            arc_policy._indexes[3],
+        )
 
         evicted = arc_policy.evict(3, protected)
 
         assert evicted is not None
         assert [key for key, _ in evicted] == [t1_order[0], *t2_order]
-        assert counting_t1.items_yielded == len(t1_order)
+        # Only the 3 evictable T1 entries are indexed; the 3 pinned entries are
+        # never scanned.
+        assert counting_t1.items_yielded == 3
         assert counting_t2.items_yielded == len(t2_order)
 
     @pytest.mark.parametrize(
@@ -1374,19 +1392,23 @@ class TestARCPolicy:
         assert list(policy.t2) == to_keys([6, 5])
         manager.prepare_load(to_keys(pinned), _EMPTY_REQ_CTX)
 
-        counting_t1 = _CountingOrderedDict(policy.t1)
-        counting_t2 = _CountingOrderedDict(policy.t2)
-        policy.t1 = counting_t1
-        policy.t2 = counting_t2
-        before = [list(q.items()) for q in (policy.t1, policy.t2, policy.b1, policy.b2)]
-        counting_t1.items_yielded = counting_t2.items_yielded = 0
+        counting_t1 = _CountingEvictionIndex(policy._indexes[0])
+        counting_t2 = _CountingEvictionIndex(policy._indexes[2])
+        policy._indexes = (
+            counting_t1,
+            policy._indexes[1],
+            counting_t2,
+            policy._indexes[3],
+        )
+        t1_evictable_before = len(counting_t1)
+        t2_evictable_before = len(counting_t2)
         output = manager.prepare_store(
             to_keys(protected + new_keys),
             _EMPTY_REQ_CTX,
             trigger=StoreTrigger.ON_COMPUTE,
         )
-        assert counting_t1.items_yielded <= len(before[0])
-        assert counting_t2.items_yielded <= len(before[1])
+        assert counting_t1.items_yielded <= t1_evictable_before
+        assert counting_t2.items_yielded <= t2_evictable_before
 
         # Each eviction makes room for one new key. The rest is not consumed.
         stored_keys = new_keys[: len(expected_evicted)]
