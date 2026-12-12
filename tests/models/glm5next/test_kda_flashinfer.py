@@ -525,3 +525,35 @@ def test_decode_cuda_graph_replay(model_dir):
     torch.testing.assert_close(out[live], expected[live], atol=0, rtol=0)
     for replayed, reference in zip(captured[0].kv_cache, eager[0].kv_cache):
         torch.testing.assert_close(replayed, reference, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "layout", ["strided", "misaligned"], ids=["strided", "misaligned"]
+)
+@torch.inference_mode()
+def test_decode_misaligned_and_strided_state_indices(model_dir, layout: str):
+    """Fused KDA decode handles both strided (`block_table[:, 0]`) and
+    contiguous-but-misaligned (`data_ptr() % 16 != 0`) `state_indices`."""
+    num_heads = 16
+    flashinfer = _make_layer(model_dir, num_heads, "auto")
+    _require_flashinfer_decode(flashinfer[0])
+    triton = _make_layer(model_dir, num_heads, "triton")
+    slots = [3, 0, 7, 11, 19, 1]
+    n = len(slots)
+    if layout == "strided":
+        meta = _non_spec_metadata([1] * n, n, slots, [True] * n, block_table_width=3)
+        assert meta.non_spec_state_indices_tensor is not None
+        assert not meta.non_spec_state_indices_tensor.is_contiguous()
+    else:
+        meta = _non_spec_metadata([1] * n, n, slots, [True] * n)
+        padded = torch.zeros(n + 1, dtype=torch.int32, device="cuda")
+        padded[1:] = torch.tensor(slots, dtype=torch.int32, device="cuda")
+        misaligned = padded[1:]
+        assert misaligned.is_contiguous()
+        assert misaligned.data_ptr() % 16 != 0
+        meta.non_spec_state_indices_tensor = misaligned
+
+    out_f, out_t, state_f, state_t = _run_both(flashinfer, triton, meta, _hidden(n))
+    torch.testing.assert_close(state_f, state_t, atol=2e-3, rtol=2e-3)
+    live = torch.tensor(slots) > 0
+    torch.testing.assert_close(out_f[live], out_t[live], atol=3e-2, rtol=3e-2)
