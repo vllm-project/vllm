@@ -150,6 +150,7 @@ pub(super) mod tests {
     use super::super::tests::{
         QWEN3_IMAGE_PAD_ID, kimi_k3_info, muse_spark_info, nemotron_omni_info, qwen3_vl_info,
     };
+    use super::super::tracker::cache_key;
     use super::*;
 
     fn address_of(item: &MmKwargsItem) -> (i64, i64) {
@@ -304,6 +305,7 @@ pub(super) mod tests {
                     ModelDtype::Float32,
                     None,
                     cache,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -334,6 +336,7 @@ pub(super) mod tests {
                     ModelDtype::Float32,
                     None,
                     Some(&shm),
+                    None,
                 )
                 .await
                 .unwrap()
@@ -411,7 +414,7 @@ pub(super) mod tests {
         cache: Option<&MmProcessorCache>,
     ) -> Result<MmFeatures> {
         let mut tokens = tokens.to_vec();
-        info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, None, cache)
+        info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, None, cache, None)
             .await
     }
 
@@ -576,6 +579,60 @@ pub(super) mod tests {
         .await
         .unwrap_err();
         assert!(err.kind().is_invalid_request());
+    }
+
+    /// A warm entry skips the fetch or decode only for requests with the salt
+    /// it was stored under; other salts and unsalted requests miss it.
+    #[tokio::test]
+    async fn cache_hits_stay_within_their_cache_salt() {
+        let shm = test_shm_cache();
+        let info = qwen3_vl_info();
+        let prepare = async |part: &MediaContentPart, cache_salt: Option<&str>| {
+            let mut tokens = vec![1, QWEN3_IMAGE_PAD_ID, 2];
+            info.prepare_multimodal(
+                vec![part.clone()],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                Some(&shm),
+                cache_salt,
+            )
+            .await
+        };
+        let address = |features: MmFeatures| address_of(features[0].data.as_ref().unwrap());
+        let uuid_miss = "Cache miss for image at index 0 but data is not provided.";
+
+        let uuid_key = cache_key("uuid", "img-1", Some("tenant-a"));
+        let (sent, _) = seed(&info, &shm, &uuid_key, Modality::Image);
+        let uuid_only = img_url("", Some("img-1"));
+        let features = prepare(&uuid_only, Some("tenant-a")).await.unwrap();
+        assert_eq!(features[0].mm_hash.as_deref(), Some(uuid_key.as_str()));
+        assert_eq!(address(features), address_of(&sent));
+        for cache_salt in [Some("tenant-b"), None] {
+            let err = prepare(&uuid_only, cache_salt).await.unwrap_err();
+            assert_eq!(err.to_report_string(), uuid_miss);
+        }
+        seed(&info, &shm, "uuid:img-2", Modality::Image);
+        let err = prepare(&img_url("", Some("img-2")), Some("tenant-a")).await.unwrap_err();
+        assert_eq!(err.to_report_string(), uuid_miss);
+
+        // The bytes are no image, so a content miss fails to decode.
+        let hash = hasher::hash_image_with_transparency(
+            INVALID_BYTES,
+            None,
+            TransparencyPolicy::CompositeOverWhite,
+        );
+        let content_key = cache_key("content", &hash, Some("tenant-a"));
+        let (sent, _) = seed(&info, &shm, &content_key, Modality::Image);
+        let invalid = img_url(format!("data:image/png;base64,{INVALID_B64}"), None);
+        let features = prepare(&invalid, Some("tenant-a")).await.unwrap();
+        assert_eq!(features[0].mm_hash.as_deref(), Some(content_key.as_str()));
+        assert_eq!(address(features), address_of(&sent));
+        for cache_salt in [Some("tenant-b"), None] {
+            let err = prepare(&invalid, cache_salt).await.unwrap_err();
+            assert!(err.kind().is_invalid_request());
+            assert_ne!(err.to_report_string(), uuid_miss);
+        }
     }
 
     #[test]

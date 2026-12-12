@@ -9,6 +9,7 @@ use llm_multimodal::{AudioClip, AudioSource, Modality, PreprocessedEncoderInputs
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
+use super::tracker::cache_key;
 use super::{
     AudioModalitySupport, MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia,
     RawMediaInput,
@@ -31,6 +32,7 @@ impl MultimodalModelInfo {
         &self,
         sources: Vec<(RawMediaInput<AudioSource>, String)>,
         mm_cache: Option<&MmProcessorCache>,
+        cache_salt: Option<&str>,
     ) -> Result<PreparedMedia> {
         let support = self
             .audio
@@ -52,7 +54,10 @@ impl MultimodalModelInfo {
                             })
                             .await?;
                         let clip = self.media_connector.decode_audio(raw.bytes, raw.source).await?;
-                        debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
+                        debug_assert!(
+                            !key.starts_with("content:")
+                                || *key == cache_key("content", &clip.hash, cache_salt)
+                        );
                         Ok::<_, crate::error::Error>(clip)
                     },
                 ))
@@ -332,6 +337,7 @@ mod tests {
             ModelDtype::Float32,
             None,
             None,
+            None,
         )
         .instrument(mm_request_span(REQUEST_ID))
         .await
@@ -367,11 +373,12 @@ mod tests {
                     uuid: Some("audio-1".to_string()),
                 }],
                 None,
+                None,
             )
             .await
             .unwrap();
 
-        let prepared = info.prepare_audios(fetched.audios, None).await.unwrap();
+        let prepared = info.prepare_audios(fetched.audios, None, None).await.unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         assert!(
@@ -411,11 +418,12 @@ mod tests {
                     uuid: Some("audio-1".to_string()),
                 }],
                 None,
+                None,
             )
             .await
             .unwrap();
 
-        let prepared = info.prepare_audios(fetched.audios, None).await.unwrap();
+        let prepared = info.prepare_audios(fetched.audios, None, None).await.unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         // Every replacement token is the soft placeholder; the typed
@@ -477,7 +485,7 @@ mod tests {
         ];
 
         let features = info
-            .prepare_multimodal(media, &mut tokens, ModelDtype::BFloat16, None, None)
+            .prepare_multimodal(media, &mut tokens, ModelDtype::BFloat16, None, None, None)
             .await
             .unwrap();
 

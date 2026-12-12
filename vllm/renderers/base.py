@@ -1155,6 +1155,7 @@ class BaseRenderer(ABC, Generic[_T]):
         mm_processor_kwargs: Mapping[str, object] | None,
         media_io_kwargs: Mapping[str, Mapping[str, object]] | None = None,
         *,
+        cache_salt: str | None = None,
         skip_mm_cache: bool = False,
     ) -> "MultiModalInput":
         self._drain_mm_cache_invalidations()
@@ -1169,6 +1170,9 @@ class BaseRenderer(ABC, Generic[_T]):
             mm_data, mm_data_items, mm_uuid_items, mm_req_id
         )
 
+        if not self.model_config.get_multimodal_config().mm_cache_salt_isolation:
+            cache_salt = None
+
         mm_processor_inputs = MMProcessorInputs(
             prompt,
             mm_data_items,
@@ -1180,6 +1184,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 if skip_mm_cache
                 else self._mm_processor_cache
             ),
+            cache_salt=cache_salt,
         )
         mm_timing_ctx = self._mm_timing_registry.get(mm_req_id)
 
@@ -1212,6 +1217,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 mm_processor_kwargs=prompt.get("mm_processor_kwargs"),
                 mm_uuids=prompt.get("multi_modal_uuids"),
                 media_io_kwargs=prompt.get("media_io_kwargs"),
+                cache_salt=prompt.get("cache_salt"),
                 skip_mm_cache=skip_mm_cache,
             )
         else:
@@ -1284,6 +1290,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 mm_processor_kwargs=prompt.get("mm_processor_kwargs"),
                 mm_uuids=prompt.get("multi_modal_uuids"),
                 media_io_kwargs=prompt.get("media_io_kwargs"),
+                cache_salt=prompt.get("cache_salt"),
                 skip_mm_cache=skip_mm_cache,
             )
         else:

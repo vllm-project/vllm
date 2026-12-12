@@ -13,6 +13,7 @@ use llm_multimodal::{
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
+use super::tracker::cache_key;
 use super::{
     MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia, RawMediaInput,
     VisionModalitySupport,
@@ -37,6 +38,7 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
         preprocessing_context: VisionPreprocessingContext,
         mm_cache: Option<&MmProcessorCache>,
+        cache_salt: Option<&str>,
     ) -> Result<PreparedMedia> {
         let support = self
             .image
@@ -54,7 +56,7 @@ impl MultimodalModelInfo {
                     inputs
                         .into_iter()
                         .zip(&hashes)
-                        .map(|(input, key)| self.decode_image_input(input, key)),
+                        .map(|(input, key)| self.decode_image_input(input, key, cache_salt)),
                 )
                 .await?;
                 let preprocessed =
@@ -69,6 +71,7 @@ impl MultimodalModelInfo {
         &self,
         input: RawMediaInput<ImageSource, ImageFetchConfig>,
         key: &str,
+        cache_salt: Option<&str>,
     ) -> Result<Arc<ImageFrame>> {
         let (raw, cfg) = input
             .resolve_bytes(Modality::Image, |s| {
@@ -82,7 +85,9 @@ impl MultimodalModelInfo {
             cfg.transparency,
             raw.source,
         )?;
-        debug_assert!(key.strip_prefix("content:").is_none_or(|h| frame.hash == h));
+        debug_assert!(
+            !key.starts_with("content:") || key == cache_key("content", &frame.hash, cache_salt)
+        );
         Ok(frame)
     }
 

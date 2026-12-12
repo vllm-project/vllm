@@ -1194,6 +1194,95 @@ async fn generate_prompt_info(
     Ok(prompt_info.expect("prompt info in the first frame"))
 }
 
+/// An encoder scopes a salted request's media identifiers to its
+/// `cache_salt`, both in the features it submits and in the prompt media it
+/// returns, so an EC or KV consumer finds them under that salt only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn prompt_media_identifiers_are_scoped_to_cache_salt() {
+    let mut identifiers = Vec::new();
+    for cache_salt in ["", "tenant-a", "tenant-b"] {
+        let (submitted_tx, submitted_rx) = tokio::sync::oneshot::channel();
+        let (inference_service, control_service, engine_health, engine_task) =
+            setup_grpc_service_with_backend(
+                b"engine-grpc-epd-salted-encoder",
+                default_stream_output_specs(),
+                multimodal_backend(),
+                move |request| {
+                    let features = request.mm_features.clone().expect("multimodal features");
+                    submitted_tx.send(features).unwrap();
+                },
+            )
+            .await;
+        let (channel, encoder_task) = start_grpc_test_server(
+            inference_service,
+            control_service,
+            engine_health,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let mut encoder = InferenceClient::new(channel);
+
+        let request = pb::GenerateRequest {
+            request_id: "test-epd-salted-encode".to_string(),
+            model: "test-model".to_string(),
+            prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                ids: vec![11, QWEN_IMAGE_TOKEN_ID, 12],
+            })),
+            media: vec![pb::MediaItem {
+                modality: pb::Modality::Image as i32,
+                source: Some(pb::media_item::Source::DataUri(
+                    TINY_PNG_DATA_URI.to_string(),
+                )),
+                mime_type: String::new(),
+                uuid: "image-1".to_string(),
+            }],
+            kv: Some(pb::KvCacheParameters {
+                cache_salt: cache_salt.to_string(),
+                ..Default::default()
+            }),
+            response: Some(pb::ResponseOptions {
+                prompt_media: true,
+                ..Default::default()
+            }),
+            stopping: Some(pb::StoppingCriteria {
+                max_new_tokens: 10,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let prompt_info = generate_prompt_info(&mut encoder, request, false)
+            .await
+            .expect("encoder generate");
+        let features = submitted_rx.await.expect("encoder engine request");
+        engine_task.await.expect("mock engine task");
+        encoder_task.abort();
+
+        let [feature] = features.as_slice() else {
+            panic!("one submitted feature");
+        };
+        let [
+            pb::MediaItem {
+                source: Some(pb::media_item::Source::Features(returned)),
+                ..
+            },
+        ] = prompt_info.media.as_slice()
+        else {
+            panic!("prompt media must be one preprocessed feature");
+        };
+        assert_eq!(returned.identifier, feature.identifier);
+        assert!(
+            feature.identifier.starts_with("uuid:"),
+            "{}",
+            feature.identifier
+        );
+        identifiers.push(feature.identifier.clone());
+    }
+    assert_eq!(identifiers[0], "uuid:image-1");
+    assert_ne!(identifiers[1], identifiers[0]);
+    assert_ne!(identifiers[2], identifiers[1]);
+}
+
 /// An encoder instance returns the media features it submitted with only
 /// their CPU kwargs; sent back with the expanded prompt, they reach an EC or
 /// KV consumer engine as the same features without the encoder inputs, while
