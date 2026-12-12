@@ -32,6 +32,7 @@ from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     DispatchSpec,
     TritonWarmupTensor,
@@ -239,6 +240,7 @@ def kernel_args(
         ROUNDS=ROUNDS,
         WINDOW=WINDOW,
         KEPT=KEPT,
+        BATCH_INVARIANT=envs.VLLM_BATCH_INVARIANT,
     )
     return levels, filter_
 
@@ -325,7 +327,10 @@ def split_chunk(vocab: int, splits: int) -> int:
 
 
 def num_splits(rows: int, sms: int) -> int:
-    """Split rows for streaming until the grid has about 4 programs per SM."""
+    """Split rows for streaming until the grid has about 4 programs per SM. Under
+    batch invariance the count is fixed: it sets how a row's top-p mass is summed."""
+    if envs.VLLM_BATCH_INVARIANT:
+        return MAX_SPLITS
     return min(MAX_SPLITS, triton.next_power_of_2(triton.cdiv(4 * sms, rows)))
 
 
@@ -427,6 +432,7 @@ def _filter_kernel(
     ROUNDS: tl.constexpr,
     WINDOW: tl.constexpr,
     KEPT: tl.constexpr,
+    BATCH_INVARIANT: tl.constexpr,
 ):
     pid = tl.program_id(0)
     programs = tl.num_programs(0)
@@ -474,8 +480,11 @@ def _filter_kernel(
     # spread over the programs wherever those rows sit in the batch.
     queued = hist_rows
     while hist_rows != 0:
-        # Split those rows until there are about HIST_ITEMS items per program.
+        # Split those rows until there are about HIST_ITEMS items per program (batch
+        # invariance: a fixed count, which sets how the masses above a cut are summed).
         hsplits = tl.minimum(MAX_SPLITS, tl.cdiv(HIST_ITEMS * programs, hist_rows))
+        if BATCH_INVARIANT:
+            hsplits = MAX_SPLITS
         hchunk = tl.cdiv(tl.cdiv(vocab, hsplits), BLOCK) * BLOCK
         for item in range(pid, queued * hsplits, programs):
             row = tl.load(queue_ptr + item // hsplits, volatile=True)
