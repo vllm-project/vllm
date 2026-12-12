@@ -248,3 +248,75 @@ def test_hadamard_fp4_routing(
         Mock(), scheme, {0: input_tfm}, output_tfms
     )
     assert isinstance(method, HummingNvFP4HadamardLinearMethod) is expect_humming
+
+
+def test_marlin_input_routing(vllm_runner, monkeypatch):
+    """A trained expert must apply input routing weights exactly once."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    def check_routing(model):
+        import torch
+
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+        from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
+            MarlinExperts,
+        )
+
+        layers = [
+            layer for layer in model.modules() if isinstance(layer, RoutedExperts)
+        ]
+        assert len(layers) == 48
+        assert all(not parameter.is_meta for parameter in model.parameters())
+        layer = layers[0]
+        assert layer.apply_router_weight_on_input
+        assert isinstance(layer.quant_method.moe_kernel.fused_experts, MarlinExperts)
+        errors = []
+        for tokens in (1, 17):
+            x = (
+                (
+                    torch.randn(
+                        (tokens, layer.hidden_size),
+                        generator=torch.Generator(device="cpu").manual_seed(20261209),
+                        device="cpu",
+                        dtype=torch.float32,
+                    )
+                    * 0.3
+                )
+                .to(torch.bfloat16)
+                .to(layer.w13_weight.device)
+            )
+            ids = (
+                torch.arange(tokens, device=x.device) % layer.local_num_experts
+            ).int()
+            ids = ids.view(-1, 1)
+            weights = torch.full((tokens, 1), 0.5, device=x.device, dtype=torch.float32)
+            actual = layer.forward_modular(x.clone(), weights, ids).clone()
+            expected = layer.forward_modular(
+                x * 0.5, torch.ones_like(weights), ids
+            ).clone()
+            assert torch.isfinite(actual).all() and torch.isfinite(expected).all()
+            norm = expected.float().norm()
+            assert norm > 0
+            errors.append(float((actual.float() - expected.float()).norm() / norm))
+        return errors
+
+    with vllm_runner(
+        "RedHatAI/Llama-4-Scout-17B-16E-Instruct-NVFP4",
+        revision="cab2ae98491335d52625f92fc6c72649292f5c9d",
+        dtype="bfloat16",
+        load_format="safetensors",
+        tensor_parallel_size=1,
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=1,
+        max_num_batched_tokens=128,
+        kv_cache_memory_bytes=256 << 20,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=False,
+        limit_mm_per_prompt={"image": 0},
+        seed=20261207,
+        kernel_config={"moe_backend": "marlin", "linear_backend": "marlin"},
+    ) as llm:
+        errors = llm.apply_model(check_routing)
+        assert len(errors) == 1
+        assert all(error <= 0.001 for error in errors[0]), errors
