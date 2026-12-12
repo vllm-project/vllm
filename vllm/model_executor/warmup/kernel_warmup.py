@@ -355,6 +355,16 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         rocm_segmented_attn_autotune_warmup(worker)
         _rocm_aiter_gemm_warmup(worker)
+        if worker.vllm_config.model_config.hf_text_config.model_type == (
+            "muse_spark_text"
+        ):
+            from vllm.models.muse_spark.amd import ulysses_sp
+
+            ulysses_sp.warmup(worker)
+        if "vllm.models.deepseek_v41.amd.akr_hooks" in sys.modules:
+            from vllm.models.deepseek_v41.amd import akr_warmup
+
+            akr_warmup.prefill_warmup(worker)
 
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)
@@ -394,11 +404,8 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc_allreduce(worker)
 
-    enable_flashinfer_autotune = (
-        worker.vllm_config.kernel_config.enable_flashinfer_autotune
-    )
     # FlashInfer autotune for Hopper (SM 9.0) and Blackwell (SM 10.0) GPUs
-    if enable_flashinfer_autotune is False:
+    if not worker.vllm_config.kernel_config.enable_flashinfer_autotune:
         logger.info_once("Skipping FlashInfer autotune because it is disabled.")
     elif has_flashinfer() and current_platform.has_device_capability(90):
         with _outside_kv_cache_transient_window(worker):

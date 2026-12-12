@@ -42,15 +42,17 @@ impl TestLlm {
                 model_dtype: None,
                 supports_lora: false,
                 allow_missing_mm_embeddings: false,
+                is_kv_consumer: false,
+                writes_aux_objects: false,
                 vllm_version: "test".to_string(),
-                fingerprint: LlmFingerprint {
+                fingerprint: Some(LlmFingerprint {
                     vllm_version: "test".to_string(),
                     config_hash: None,
                     tensor_parallel_size: 1,
                     pipeline_parallel_size: 1,
                     data_parallel_size: 1,
                     enable_expert_parallel: false,
-                },
+                }),
             },
             health: watch::channel(true).0,
             readiness: watch::channel(true).0,
@@ -72,6 +74,13 @@ impl Llm for TestLlm {
 
     fn subscribe_readiness(&self) -> watch::Receiver<bool> {
         self.readiness.subscribe()
+    }
+
+    async fn check_health_generate(
+        &self,
+        _timeout: std::time::Duration,
+    ) -> Result<(), vllm_llm::NotReady> {
+        Ok(())
     }
 
     async fn generate_n(
@@ -127,6 +136,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         exclude_tools_when_tool_choice_none: false,
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
+        media_access: Default::default(),
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
         max_logprobs: None,
         api_server_options: ApiServerOptions {
@@ -181,8 +191,10 @@ async fn provided_llm_is_served_and_shut_down() {
     let config = server_config(model_dir.path(), &socket);
     let (llm, shut_down) = TestLlm::tracked();
     let shutdown = CancellationToken::new();
-    let server =
-        tokio::spawn(Server::new(config, LlmSource::Provided(llm)).serve(shutdown.clone()));
+    let server = tokio::spawn(
+        Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
+            .serve(shutdown.clone()),
+    );
 
     assert_eq!(status_over_unix(&socket, "GET", "/health", "").await, 200);
     // Generation goes through the provided `Llm`, whose unavailability maps to

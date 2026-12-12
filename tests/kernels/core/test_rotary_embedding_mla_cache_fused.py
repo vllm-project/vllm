@@ -270,8 +270,8 @@ def test_concat_and_cache_mla_rope_fused(
 
     # On ROCm the AITER Triton rope diverges by up to 2 product-ULPs from the
     # fused kernel, which the default tolerance misses at the rare
-    # catastrophic-cancellation elements. fp8 keeps its calibrated tolerance.
-    rocm_neox = current_platform.is_rocm() and is_neox_style
+    # catastrophic-cancellation elements. In the fp8 cache that can round to
+    # the neighboring e4m3 value, up to 12.5% apart.
     rocm_bf16 = current_platform.is_rocm() and dtype == torch.bfloat16
     if kv_cache_dtype == "fp8":
         result_temp = torch.empty_like(kv_cache, dtype=torch.float16)
@@ -289,7 +289,7 @@ def test_concat_and_cache_mla_rope_fused(
             result_temp,
             expected_temp,
             atol=0.004 if rocm_bf16 else 0.001,
-            rtol=0.15 if rocm_neox or rocm_bf16 else 0.1,
+            rtol=0.15 if current_platform.is_rocm() else 0.1,
         )
     elif current_platform.is_rocm() and dtype in (torch.half, torch.bfloat16):
         # gather the rope region of the cache back to token order

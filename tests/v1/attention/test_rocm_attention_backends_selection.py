@@ -162,7 +162,7 @@ def test_segmented_attention_admits_unified_fallback_features(
         RocmSegmentedAttentionImpl,
     )
 
-    monkeypatch.setattr(rocm, "on_gfx1x", lambda: True)
+    monkeypatch.setattr(rocm, "on_rdna", lambda: True)
     monkeypatch.setattr(rocm, "on_gfx12x", lambda: True)
     sinks = torch.zeros(8) if has_sinks else None
 
@@ -202,7 +202,7 @@ def test_segmented_attention_requires_rocm_rdna(monkeypatch, platform, rdna):
         assert platform == "rocm", "Must not probe ROCm on another platform"
         return rdna
 
-    monkeypatch.setattr(rocm, "on_gfx1x", on_rdna)
+    monkeypatch.setattr(rocm, "on_rdna", on_rdna)
     reason = segmented.RocmSegmentedAttentionBackend.supports_combination(
         128,
         torch.bfloat16,
@@ -238,7 +238,7 @@ def test_segmented_triton_cache_survives_standalone_compilation(
         RocmSegmentedAttentionImpl,
     )
 
-    monkeypatch.setattr(rocm, "on_gfx1x", lambda: True)
+    monkeypatch.setattr(rocm, "on_rdna", lambda: True)
     monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
     monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
     monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
@@ -264,7 +264,7 @@ def test_segmented_attention_is_opt_in(monkeypatch):
         use_mla=False, use_sparse=False
     )
 
-    monkeypatch.setattr(rocm, "on_gfx1x", lambda: True)
+    monkeypatch.setattr(rocm, "on_rdna", lambda: True)
     monkeypatch.setattr(rocm, "on_gfx12x", lambda: True)
     config = AttentionSelectorConfig(
         head_size=128,
@@ -285,7 +285,7 @@ def test_segmented_attention_rejects_mm_prefix_at_selection(monkeypatch):
     from vllm.platforms import rocm
     from vllm.platforms.rocm import RocmPlatform
 
-    monkeypatch.setattr(rocm, "on_gfx1x", lambda: True)
+    monkeypatch.setattr(rocm, "on_rdna", lambda: True)
     config = AttentionSelectorConfig(
         head_size=128,
         dtype=torch.bfloat16,
@@ -301,6 +301,40 @@ def test_segmented_attention_rejects_mm_prefix_at_selection(monkeypatch):
         )
 
 
+def test_rdna4_octave_advertises_only_the_supported_head_size(monkeypatch):
+    from vllm.platforms import rocm
+    from vllm.v1.attention.backends.rocm_octave_attn import (
+        RocmOctaveAttentionBackend,
+    )
+
+    monkeypatch.setattr(rocm, "on_rdna4", lambda: True)
+    assert RocmOctaveAttentionBackend.get_supported_head_sizes() == [256]
+
+
+@pytest.mark.parametrize("head_dim,rope_dim", [(128, 32), (256, 32), (256, 128)])
+def test_qsa_octave_spec_selection_rejects_unsupported_geometry(
+    monkeypatch, head_dim, rope_dim
+):
+    """QSA cache selection must reject an unsupported Octave D/R pair early."""
+    from vllm.models.qwen4_exp.amd import model as _qwen4_exp_model  # noqa: F401
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSABackend
+    from vllm.platforms import rocm
+    from vllm.v1.attention.ops import rocm_octave
+    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
+
+    monkeypatch.setattr(rocm, "on_rdna4", lambda: True)
+    monkeypatch.setattr(rocm_octave, "registered_rope_dim", lambda _: rope_dim)
+    spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=head_dim,
+        dtype=torch.uint8,
+        kv_quant_mode=get_kv_quant_mode("octave_k3v4"),
+    )
+    with pytest.raises(ValueError, match="only head dimension 256 with 64 RoPE"):
+        Qwen4ExpQSABackend.customize_spec(spec)
+
+
 def test_segmented_attention_forward_uses_dedicated_dispatch(monkeypatch):
     from vllm.config import KernelConfig
     from vllm.platforms import rocm
@@ -308,7 +342,7 @@ def test_segmented_attention_forward_uses_dedicated_dispatch(monkeypatch):
         RocmSegmentedAttentionImpl,
     )
 
-    monkeypatch.setattr(rocm, "on_gfx1x", lambda: True)
+    monkeypatch.setattr(rocm, "on_rdna", lambda: True)
     impl = RocmSegmentedAttentionImpl(8, 128, 128**-0.5, 2, None, None, "auto")
     impl._segmented_attention_config = SimpleNamespace(
         kernel_config=KernelConfig(),
@@ -709,13 +743,13 @@ def test_mla_backend_selection(
             assert backend_path == expected_backend_path
 
 
+@pytest.mark.parametrize("has_sink", [False, True])
 @pytest.mark.parametrize("use_dcp", [False, True])
 @pytest.mark.parametrize(
     "selected_backend", [None, AttentionBackendEnum.ROCM_AITER_MLA_SPARSE]
 )
-def test_sparse_mla_backend_supports_dcp(selected_backend, use_dcp):
-    """Sparse MLA is selectable with and without DCP; the impl enforces the
-    fp8_ds_mla, no-sink requirement of its DCP path."""
+def test_sparse_mla_backend_dcp_support(selected_backend, use_dcp, has_sink):
+    """Sparse MLA supports DCP unless sinks leave it without a mergeable LSE."""
     from vllm.platforms.rocm import RocmPlatform
 
     selector_config = AttentionSelectorConfig(
@@ -724,11 +758,65 @@ def test_sparse_mla_backend_supports_dcp(selected_backend, use_dcp):
         kv_cache_dtype="auto",
         block_size=16,
         use_mla=True,
+        has_sink=has_sink,
         use_sparse=True,
         use_dcp=use_dcp,
     )
+    if use_dcp and has_sink:
+        with pytest.raises(ValueError, match="DCP not supported"):
+            RocmPlatform.get_attn_backend_cls(selected_backend, selector_config)
+        return
     assert RocmPlatform.get_attn_backend_cls(selected_backend, selector_config) == (
         AttentionBackendEnum.ROCM_AITER_MLA_SPARSE.get_path()
+    )
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "bfloat16", "fp8"])
+def test_sparse_mla_backend_pcp_dcp_requires_fp8_kv(kv_cache_dtype):
+    """PCP+DCP with a BF16 KV cache produces wrong outputs, so reject it."""
+    from vllm.platforms.rocm import RocmPlatform
+
+    selector_config = AttentionSelectorConfig(
+        head_size=576,
+        dtype=torch.bfloat16,
+        kv_cache_dtype=kv_cache_dtype,
+        block_size=16,
+        use_mla=True,
+        use_sparse=True,
+        use_pcp=True,
+        use_dcp=True,
+    )
+    if kv_cache_dtype != "fp8":
+        with pytest.raises(ValueError, match="requires an fp8 KV cache"):
+            RocmPlatform.get_attn_backend_cls(None, selector_config)
+        return
+    assert RocmPlatform.get_attn_backend_cls(None, selector_config) == (
+        AttentionBackendEnum.ROCM_AITER_MLA_SPARSE.get_path()
+    )
+
+
+@pytest.mark.parametrize("use_pcp", [False, True])
+def test_sparse_mla_backend_fp8_ds_mla_dcp_support(use_pcp):
+    """fp8_ds_mla DCP runs the packed-row path, which has no PCP+DCP KV gather."""
+    from vllm.platforms.rocm import RocmPlatform
+
+    selector_config = AttentionSelectorConfig(
+        head_size=576,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="fp8_ds_mla",
+        block_size=64,
+        use_mla=True,
+        use_sparse=True,
+        use_pcp=use_pcp,
+        use_dcp=True,
+    )
+    backend = AttentionBackendEnum.ROCM_AITER_MLA_SPARSE
+    if use_pcp:
+        with pytest.raises(ValueError, match="fp8_ds_mla"):
+            RocmPlatform.get_attn_backend_cls(backend, selector_config)
+        return
+    assert RocmPlatform.get_attn_backend_cls(backend, selector_config) == (
+        backend.get_path()
     )
 
 

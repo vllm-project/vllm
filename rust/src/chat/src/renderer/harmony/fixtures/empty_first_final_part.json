@@ -1,0 +1,33 @@
+[
+  {
+    "role": "user",
+    "content": "Q1"
+  },
+  {
+    "role": "assistant",
+    "reasoning_content": "R1",
+    "content": "A1"
+  },
+  {
+    "role": "user",
+    "content": "Q2"
+  },
+  {
+    "role": "assistant",
+    "reasoning_content": "R2",
+    "content": [
+      {
+        "type": "text",
+        "text": ""
+      },
+      {
+        "type": "text",
+        "text": "A2"
+      }
+    ]
+  },
+  {
+    "role": "user",
+    "content": "Q3"
+  }
+]

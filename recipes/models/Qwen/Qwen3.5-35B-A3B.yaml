@@ -103,6 +103,8 @@ variants:
         extra_args:
           - "--max-model-len"
           - "8192"
+          - "--max-num-seqs"
+          - "128"
 
   redhat_fp8:
     model_id: "RedHatAI/Qwen3.5-35B-A3B-FP8-dynamic"

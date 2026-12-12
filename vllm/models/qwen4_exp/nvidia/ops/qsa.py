@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Triton kernels for Qwen4Exp QSA sparse attention and cache updates."""
-
-from __future__ import annotations
+"""Qwen4Exp QSA sparse attention and cache updates."""
 
 from functools import lru_cache
 
@@ -12,6 +10,11 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
 )
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8
+from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
+    qsa_selected_tokens,
+    qsa_selection_count,
+    qsa_selection_width,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
@@ -76,13 +79,16 @@ def _is_sm100() -> bool:
     return current_platform.get_device_capability() == (10, 0)
 
 
-@triton.jit(do_not_specialize=["num_rows", "num_requests", "num_cache_blocks"])
+@triton.jit(
+    do_not_specialize=["num_rows", "num_requests", "num_cache_blocks"],
+    do_not_specialize_on_alignment=["positions_or_counts_ptr", "token_to_req_ptr"],
+)
 def _qsa_sparse_paged_gqa_splitk_kernel(
     q_ptr,
     k_cache_ptr,
     v_cache_ptr,
     indices_ptr,
-    valid_counts_ptr,
+    positions_or_counts_ptr,
     block_table_ptr,
     token_to_req_ptr,
     partial_output_ptr,
@@ -100,7 +106,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     stride_v_token,
     stride_v_head,
     stride_indices_row,
-    stride_valid_counts,
+    stride_counts,
     stride_table_req,
     stride_output_row,
     stride_output_head,
@@ -110,6 +116,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     num_cache_blocks,
     num_requests,
     TOPK: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     PAGE_TABLE_WIDTH: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
@@ -130,7 +138,11 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
 
-    valid_count = tl.load(valid_counts_ptr + row * stride_valid_counts)
+    if PHYSICAL_BLOCK_STRIDE:
+        valid_count = tl.load(positions_or_counts_ptr + row * stride_counts)
+    else:
+        position = tl.load(positions_or_counts_ptr + row * stride_counts)
+        valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
 
     head_offsets = tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, HEAD_DIM)
@@ -145,6 +157,9 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         mask=head_offsets[:, None] < GROUP_SIZE,
         other=0.0,
     )
+    # Below sm_89 (raw e4m3 bytes) there is no FP8 MMA: upcast Q to fp16 once.
+    if query.dtype == tl.uint8:
+        query = _maybe_dequant(query)
 
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
@@ -158,11 +173,20 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
 
     for tile in range(split_id, tile_end, NUM_SPLITS):
         columns = tile * BLOCK_N + column_offsets
-        selected_token = tl.load(
-            indices_ptr + row * stride_indices_row + columns,
-            mask=columns < TOPK,
-            other=-1,
-        )
+        if PHYSICAL_BLOCK_STRIDE:
+            selected_token = tl.load(
+                indices_ptr + row * stride_indices_row + columns,
+                mask=columns < TOPK,
+                other=-1,
+            )
+        else:
+            selected_token = qsa_selected_tokens(
+                indices_ptr + row * stride_indices_row,
+                position,
+                columns,
+                BLOCK_TOPK,
+                COMPRESS_RATIO,
+            )
         safe_token = tl.maximum(selected_token, 0)
         valid = (request >= 0) & (request < num_requests) & (selected_token >= 0)
         if PHYSICAL_BLOCK_STRIDE:
@@ -193,9 +217,12 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             mask=valid[None, :],
             other=0.0,
         )
-        # e4m3 -> Q dtype is exact; keep the QK dot in Q's dtype (fp8 QK
-        # measured slower here and less accurate).
-        keys = _maybe_dequant(keys).to(query.dtype)
+        # FP8 Q and K go to tl.dot as is: sm_89/sm_120 run an FP8 mma.sync;
+        # sm_90/sm_100 have FP8 MMAs only via wgmma/tcgen05, whose tiles are
+        # larger than BLOCK_M here, so Triton upcasts both to fp16 (exact).
+        # Below sm_89, dequant K to fp16 to match the upcast Q.
+        if keys.dtype != query.dtype:
+            keys = _maybe_dequant(keys)
         values = tl.load(
             v_cache_ptr
             + safe_page[:, None] * stride_v_block
@@ -696,6 +723,8 @@ def qsa_sparse_paged_attention(
     v_scale: float | None = None,
     *,
     output_gate: torch.Tensor,
+    positions: torch.Tensor | None = None,
+    compress_ratio: int = 0,
     valid_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
@@ -707,14 +736,14 @@ def qsa_sparse_paged_attention(
     pre-multiplied into the softmax scale and v_scale becomes the kernel's
     output scale, so the kernel needs no device scale buffers.
 
-    By default, `indices` is the PACKED logical selection buffer:
-    `[rows, selection_width + 1]` with the trailing column holding each row's
-    valid-entry count (written by the expand kernel; never a token index). The
-    kernel reads it as the tile-loop bound. use_prefill_config steers the top
-    of the config table (see _select_config). Blackwell FP8 logical-index
-    batches use the kernel in qsa_fp8. With `valid_counts` (e.g. HiSparse),
-    `indices` instead holds `[rows, selection_width]` resolved physical rows of
-    the supplied cache view, which split-K reads without the block table.
+    By default (`valid_counts is None`), `indices` holds `[rows, block_topk]`
+    compressed block IDs (-1 padded, valid entries first) and `positions`
+    holds each row's query position; the kernels attend those blocks' tokens
+    plus the open group's causal tail (see qsa_indexer.qsa_selected_tokens).
+    Blackwell FP8 logical-index batches use the kernel in qsa_fp8. With
+    `valid_counts` (e.g. HiSparse), `indices` instead holds
+    `[rows, selection_width]` resolved physical rows of the supplied cache
+    view, which split-K reads without the block table.
     """
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
         raise ValueError("QSA sparse attention received invalid Q/K/V shapes")
@@ -725,17 +754,23 @@ def qsa_sparse_paged_attention(
     if not all(k_cache.shape[:3]) or not all(block_table.shape):
         raise ValueError("QSA sparse attention cache and block table must be nonempty")
     if valid_counts is None:
-        if indices.shape[1] < 2:
-            raise ValueError(
-                "QSA packed indices need selection columns plus the count column"
-            )
+        if indices.shape[1] < 1:
+            raise ValueError("QSA block IDs must have at least one column")
+        if (
+            positions is None
+            or positions.shape != (q.shape[0],)
+            or positions.dtype != torch.int64
+        ):
+            raise ValueError("QSA positions must be one int64 entry per query")
+        if compress_ratio <= 0:
+            raise ValueError("QSA block-ID attention requires compress_ratio > 0")
+        assert q.device == positions.device and positions.stride(0) == 1
     elif valid_counts.shape != (q.shape[0],) or valid_counts.dtype != torch.int32:
         raise ValueError("QSA valid counts must be one int32 count per query")
     if q.shape[2] != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
         raise ValueError("QSA sparse attention requires valid grouped-query heads")
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
-    assert q.dtype == torch.bfloat16
     assert k_cache.dtype == v_cache.dtype
     is_fp8 = k_cache.dtype != torch.bfloat16
     if is_fp8:
@@ -745,13 +780,18 @@ def qsa_sparse_paged_attention(
         softmax_scale = (head_dim**-0.5) * float(k_scale)
         output_scale = float(v_scale)
         if k_cache.dtype == torch.uint8:
-            # _maybe_dequant's byte decode yields x * 2^-8; fold 2^8 into the
-            # scales so the decode needs no multiply.
-            softmax_scale *= 256.0
+            # Below sm_89 Triton lacks fp8e4nv pointers, so Q goes as raw bytes
+            # too. _maybe_dequant yields x * 2^-8 for Q, K and V: fold 2^16
+            # into the scores and 2^8 into the output.
+            assert q.dtype == torch.float8_e4m3fn
+            q = q.view(torch.uint8)
+            softmax_scale *= 256.0 * 256.0
             output_scale *= 256.0
         else:
             assert k_cache.dtype == torch.float8_e4m3fn
+            assert q.dtype == torch.float8_e4m3fn
     else:
+        assert q.dtype == torch.bfloat16
         softmax_scale = head_dim**-0.5
         output_scale = 1.0
     assert indices.dtype == block_table.dtype == torch.int32
@@ -764,10 +804,10 @@ def qsa_sparse_paged_attention(
     assert token_to_req.stride(0) == 1
 
     if out is None:
-        out = torch.empty_like(q)
+        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
     if out.shape != q.shape:
         raise ValueError("QSA sparse output must match its query")
-    assert out.dtype == q.dtype and out.device == q.device
+    assert out.dtype == torch.bfloat16 and out.device == q.device
     assert out.stride(2) == 1
     assert output_gate.is_contiguous()
     output_gate_view = output_gate.view_as(q)
@@ -777,17 +817,20 @@ def qsa_sparse_paged_attention(
     if valid_counts is None and qsa_fp8.use_fp8_decode_kernel(
         q.shape[0] * k_cache.shape[2], k_cache.dtype
     ):
+        assert positions is not None
         return qsa_fp8.qsa_sparse_paged_decode(
             q,
             k_cache,
             v_cache,
             indices,
+            positions,
             block_table,
             token_to_req,
             out,
             output_gate_view,
             softmax_scale,
             output_scale,
+            compress_ratio,
         )
     return _qsa_sparse_paged_splitk(
         q,
@@ -801,6 +844,8 @@ def qsa_sparse_paged_attention(
         output_gate_view,
         softmax_scale,
         output_scale,
+        positions=positions,
+        compress_ratio=compress_ratio,
         valid_counts=valid_counts,
     )
 
@@ -818,6 +863,8 @@ def _qsa_sparse_paged_splitk(
     softmax_scale: float,
     output_scale: float,
     *,
+    positions: torch.Tensor | None,
+    compress_ratio: int,
     valid_counts: torch.Tensor | None,
 ) -> torch.Tensor:
     """The split-K kernel (and merge) at _select_config's config."""
@@ -826,9 +873,13 @@ def _qsa_sparse_paged_splitk(
     block_m = triton.next_power_of_2(group_size)
     physical_indices = valid_counts is not None
     if valid_counts is None:
-        valid_counts = indices[:, -1]
-        selection_width = indices.shape[1] - 1
+        assert positions is not None
+        positions_or_counts = positions
+        block_topk = indices.shape[1]
+        selection_width = qsa_selection_width(block_topk, compress_ratio)
     else:
+        positions_or_counts = valid_counts
+        block_topk = 0
         selection_width = indices.shape[1]
     block_n, partial_warps, num_tiles, num_splits = _select_config(
         q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
@@ -858,7 +909,7 @@ def _qsa_sparse_paged_splitk(
         k_cache,
         v_cache,
         indices,
-        valid_counts,
+        positions_or_counts,
         block_table,
         token_to_req,
         partial_output,
@@ -876,7 +927,7 @@ def _qsa_sparse_paged_splitk(
         v_cache.stride(1),
         v_cache.stride(2),
         indices.stride(0),
-        valid_counts.stride(0),
+        positions_or_counts.stride(0),
         block_table.stride(0),
         out.stride(0),
         out.stride(1),
@@ -886,6 +937,8 @@ def _qsa_sparse_paged_splitk(
         k_cache.shape[0],
         block_table.shape[0],
         TOPK=selection_width,
+        BLOCK_TOPK=block_topk,
+        COMPRESS_RATIO=compress_ratio,
         PAGE_SIZE=k_cache.shape[1],
         PAGE_TABLE_WIDTH=block_table.shape[1],
         GROUP_SIZE=group_size,
@@ -931,10 +984,12 @@ def warmup_qsa_sparse_paged_attention(
     block_table: torch.Tensor,
     *,
     num_query_heads: int,
-    selection_width: int,
+    block_topk: int,
+    compress_ratio: int,
     physical_indices: bool = False,
 ) -> tuple[tuple[int | str, ...], ...]:
     """Warm split-K/merge and, for logical indices, the Blackwell FP8 kernel."""
+    selection_width = qsa_selection_width(block_topk, compress_ratio)
     head_dim = kv_cache.shape[-1] // 2
     key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
     # An fp8 cache is allocated as uint8 storage; warm the dtype the impl hands
@@ -952,7 +1007,8 @@ def warmup_qsa_sparse_paged_attention(
             kv_cache,
             block_table,
             num_query_heads=num_query_heads,
-            selection_width=selection_width,
+            block_topk=block_topk,
+            compress_ratio=compress_ratio,
         )
     num_kv_heads = key_cache.shape[2]
     group_size = num_query_heads // num_kv_heads
@@ -972,7 +1028,8 @@ def warmup_qsa_sparse_paged_attention(
     num_rows = 16
     num_requests = 16
     q_ptr = TritonWarmupTensor(
-        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
+        cache_dtype if is_fp8 else torch.bfloat16,
+        shape=(num_rows, num_query_heads, head_dim),
     )
     k_cache_ptr = TritonWarmupTensor(
         cache_dtype,
@@ -984,17 +1041,15 @@ def warmup_qsa_sparse_paged_attention(
         shape=tuple(value_cache.shape),
         strides=tuple(value_cache.stride()),
     )
-    # Counts are always the packed logical buffer's trailing column; physical
-    # rows come from a separate buffer without it.
-    packed_width = selection_width + 1
-    indices_width = selection_width if physical_indices else packed_width
-    indices_ptr = TritonWarmupTensor(torch.int32, shape=(num_rows, indices_width))
-    valid_counts_ptr = TritonWarmupTensor(
-        torch.int32,
-        aligned=selection_width * torch.int32.itemsize % 16 == 0,
-        shape=(num_rows,),
-        strides=(packed_width,),
-    )
+    if physical_indices:
+        indices_width = selection_width
+        indices_ptr = TritonWarmupTensor(torch.int32, shape=(num_rows, indices_width))
+        counts_or_positions_ptr = TritonWarmupTensor(torch.int32, shape=(num_rows,))
+    else:
+        indices_width = block_topk
+        indices_ptr = TritonWarmupTensor(torch.int32, shape=(num_rows, block_topk))
+        counts_or_positions_ptr = TritonWarmupTensor(torch.int64, shape=(num_rows,))
+    counts_stride = 1
     block_table_ptr = TritonWarmupTensor(
         block_table.dtype,
         shape=tuple(block_table.shape),
@@ -1031,7 +1086,7 @@ def warmup_qsa_sparse_paged_attention(
             k_cache_ptr,
             v_cache_ptr,
             indices_ptr,
-            valid_counts_ptr,
+            counts_or_positions_ptr,
             block_table_ptr,
             token_to_req_ptr,
             partial_output_ptr,
@@ -1049,7 +1104,7 @@ def warmup_qsa_sparse_paged_attention(
             value_cache.stride(1),
             value_cache.stride(2),
             indices_width,
-            packed_width,
+            counts_stride,
             block_table.stride(0),
             row_stride,
             head_stride,
@@ -1059,6 +1114,8 @@ def warmup_qsa_sparse_paged_attention(
             num_cache_blocks,
             num_requests,
             TOPK=selection_width,
+            BLOCK_TOPK=0 if physical_indices else block_topk,
+            COMPRESS_RATIO=0 if physical_indices else compress_ratio,
             PAGE_SIZE=key_cache.shape[1],
             PAGE_TABLE_WIDTH=block_table.shape[1],
             GROUP_SIZE=group_size,

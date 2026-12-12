@@ -594,6 +594,9 @@ You can pass pre-computed audio embeddings similar to image embeddings:
 
 When using multi-modal inputs, vLLM normally hashes each media item by content to enable caching across requests. You can optionally pass `multi_modal_uuids` to provide your own stable IDs for each item so caching can reuse work across requests without rehashing the raw content.
 
+!!! warning
+    vLLM does not check a provided UUID against the media. Requests that use the same UUID can share cached processor and encoder outputs when the rest of the cache key also matches and the entry is still cached. `media_io_kwargs` and `mm_processor_kwargs` are part of that key, and with `enable_tower_connector_lora` the encoder key also includes the LoRA adapter. The caller is not part of the key, so outputs can be shared across callers. If untrusted callers can choose UUIDs, read [Multimodal Media UUID Security](../usage/security.md#multimodal-media-uuid-security) first.
+
 ??? code
 
     ```python
@@ -648,12 +651,15 @@ Using UUIDs, you can also skip sending media data entirely if you expect cache h
         print(o.outputs[0].text)
     ```
 
-!!! warning
-    If both multimodal processor caching and prefix caching are disabled, user-provided `multi_modal_uuids` are ignored.
+!!! note
+    If both multimodal processor caching and prefix caching are disabled, vLLM skips content hashing and gives each item without a UUID a request-local ID. User-provided `multi_modal_uuids` are still used as given.
 
 ## Online Serving
 
 Our OpenAI-compatible server accepts multi-modal data via the [Chat Completions API](https://platform.openai.com/docs/api-reference/chat). Media inputs also support optional UUIDs users can provide to uniquely identify each media, which is used to cache the media results across requests.
+
+!!! warning
+    The server uses a client's `uuid` as the cache identity of that media item and does not check it against the media. The examples below use the media URL as the UUID. That works in a trusted deployment only while each URL keeps serving the same media. If the content behind a URL can change, a cache hit can reuse outputs computed from the old media. If clients you do not trust share the server, follow [Multimodal Media UUID Security](../usage/security.md#multimodal-media-uuid-security).
 
 !!! important
     A chat template is **required** to use Chat Completions API.
@@ -814,6 +820,12 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     URLs using `VLLM_AUDIO_FETCH_TIMEOUT` and `VLLM_VIDEO_FETCH_TIMEOUT`.
     When a fetch exceeds this limit, the API returns HTTP 422 with `error.param`
     set to the request field that supplied the URL.
+
+!!! note
+    If an image, video or audio URL cannot be fetched, the request fails with HTTP 422 (`UnprocessableEntityError`).
+    This covers 4xx responses from the media host, malformed URLs, and DNS failures, connection errors, timeouts
+    and 5xx responses that persist after `VLLM_MEDIA_FETCH_MAX_RETRIES` attempts (default `3`).
+    The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) returns the same status after a single fetch attempt.
 
 ### Video Inputs
 
@@ -1172,8 +1184,7 @@ Images with transparency, CMYK or 16-bit images, animated images and
 !!! note
     The `torchcodec` backend requires torchcodec >= 0.16 and falls back to
     Pillow when it is unavailable. Some processors only accept PIL images
-    (e.g. InternVL, DeepSeek-VL2, DeepSeek-OCR, Step3-VL and Kimi-VL) and do
-    not support this backend yet.
+    (e.g. Kimi-K2.5 and Kimi-K3) and do not support this backend yet.
 
 ### Audio Inputs
 

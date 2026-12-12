@@ -8,7 +8,6 @@ from pydantic import BeforeValidator, Field
 
 from vllm import PoolingParams
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
-from vllm.logger import init_logger
 from vllm.utils import random_uuid
 
 from ..base.protocol import (
@@ -19,8 +18,6 @@ from ..base.protocol import (
     PoolingBasicRequestMixin,
     reject_removed_pooling_parameters,
 )
-
-logger = init_logger(__name__)
 
 
 class ClassificationCompletionRequest(

@@ -9,7 +9,6 @@ import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonBackend,
     MLACommonDecodeMetadata,
@@ -33,8 +32,6 @@ from vllm.v1.attention.backends.fa_utils import (
     get_scheduler_metadata,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
-
-logger = init_logger(__name__)
 
 
 class FlashAttnMLABackend(MLACommonBackend):

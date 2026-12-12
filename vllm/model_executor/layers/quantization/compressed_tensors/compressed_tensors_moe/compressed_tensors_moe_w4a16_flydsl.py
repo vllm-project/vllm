@@ -8,7 +8,6 @@ from compressed_tensors.quantization import (
     QuantizationArgs,
 )
 
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     SharedExperts,
@@ -22,8 +21,6 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
     CompressedTensorsMoEMethod,
 )
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
-
-logger = init_logger(__name__)
 
 
 def _pack_shuffled_int8_to_packed_int4_no_perm(x_shuf_i8: torch.Tensor) -> torch.Tensor:

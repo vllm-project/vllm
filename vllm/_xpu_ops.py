@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -173,6 +174,10 @@ def _fused_add_nemotron_layer_norm_impl(
     torch.ops._C.fused_add_nemotron_layer_norm(input, residual, weight, bias, epsilon)
 
 
+# The SYCL GDN kernel processes prefills in 64-token chunks.
+SYCL_GDN_CHECKPOINT_ALIGNMENT = 64
+
+
 def _gdn_attention_core_xpu_impl(
     core_attn_out: torch.Tensor,
     z: torch.Tensor,
@@ -228,6 +233,23 @@ def _gdn_attention_core_xpu_impl(
         self.conv1d.weight.size(0), self.conv1d.weight.size(2)
     )
 
+    # Only passed when set, so kernels without checkpoint support still work.
+    checkpoint_kwargs: dict[str, torch.Tensor] = {}
+    checkpoint = attn_metadata.checkpoint
+    if checkpoint is not None:
+        assert non_spec_query_start_loc is not None
+        num_pad_rows = (
+            non_spec_query_start_loc.numel() - 1 - checkpoint.checkpoint_offsets.numel()
+        )
+        checkpoint_kwargs = {
+            "checkpoint_offsets": torch.nn.functional.pad(
+                checkpoint.checkpoint_offsets, (0, num_pad_rows)
+            ),
+            "checkpoint_state_indices": torch.nn.functional.pad(
+                checkpoint.state_indices.to(torch.int32), (0, num_pad_rows)
+            ),
+        }
+
     torch.ops._xpu_C.gdn_attention(
         core_attn_out,
         z,
@@ -258,6 +280,7 @@ def _gdn_attention_core_xpu_impl(
         num_actual_tokens=num_actual_tokens,  # type: ignore[attr-defined]
         tp_size=self.tp_size,
         reorder_input=not self.gqa_interleaved_layout,
+        **checkpoint_kwargs,
     )
 
 
@@ -675,6 +698,17 @@ _OPS_REGISTERED = False
 
 class xpu_ops:
     @staticmethod
+    @functools.cache
+    def supports_fp8_compute() -> bool:
+        """Whether the device computes FP8 natively (Xe3p: CRI, Nova Lake-P);
+        older XPUs convert FP8 to 16-bit. False if the installed
+        vllm-xpu-kernels lacks the arch query."""
+        try:
+            return bool(torch.ops._xpu_C.is_xe3p_arch())
+        except (AttributeError, RuntimeError):
+            return False
+
+    @staticmethod
     @torch.compile
     def dynamic_per_token_int8_quant_ref(
         input: torch.Tensor, use_sym_quant: bool, bits: int
@@ -741,6 +775,7 @@ class xpu_ops:
         dynamic_causal: torch.Tensor | None = None,
         mask_mod: Callable | None = None,
         aux_tensors: list | None = None,
+        is_mix_batch: bool = True,
         **kwargs,
     ):
         assert cu_seqlens_k is not None or seqused_k is not None, (
@@ -790,6 +825,8 @@ class xpu_ops:
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
+            dynamic_causal=dynamic_causal,
+            is_mix_batch=is_mix_batch,
         )
 
     @staticmethod

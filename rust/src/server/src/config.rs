@@ -13,10 +13,10 @@ use educe::Educe;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vllm_chat::multimodal::MmLimitPerPrompt;
+use vllm_chat::multimodal::{MediaAccess, MmLimitPerPrompt};
 use vllm_chat::{
-    ChatTemplateContentFormatOption, GenerationConfigMode, ParserSelection, RendererSelection,
-    ToolStrictLevel,
+    ChatTemplateContentFormatOption, GenerationConfigMode, ModelRegistry, ParserSelection,
+    RendererSelection, ToolStrictLevel,
 };
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
@@ -24,6 +24,7 @@ use vllm_engine_core_client::{CoordinatorMode as EngineCoreCoordinatorMode, Tran
 use vllm_llm::AdmissionLimits;
 use vllm_metrics::CustomHistogramBuckets;
 use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
+use vllm_tracing::LogLevel;
 
 use crate::fingerprint::FingerprintMode;
 use crate::routes::openai::utils::types::ReasoningEffort;
@@ -40,6 +41,10 @@ pub const DEFAULT_REQUEST_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Default upper bound on a request's `n`, like Python's `VLLM_MAX_N_SEQUENCES`.
 pub const DEFAULT_MAX_N_SEQUENCES: i64 = 16384;
+
+/// Default upper bound on the prompts in one completions request, like
+/// Python's `VLLM_MAX_COMPLETION_PROMPTS`.
+pub const DEFAULT_MAX_COMPLETION_PROMPTS: i64 = 1024;
 
 /// How the HTTP or gRPC server obtains its listening socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -111,6 +116,17 @@ pub struct ApiServerOptions {
     /// Upper bound on a request's `n` (`VLLM_MAX_N_SEQUENCES`, default 16384).
     #[educe(Default(expression = DEFAULT_MAX_N_SEQUENCES))]
     pub max_n_sequences: i64,
+    /// Upper bound on the prompts in one completions request
+    /// (`VLLM_MAX_COMPLETION_PROMPTS`, default 1024).
+    #[educe(Default(expression = DEFAULT_MAX_COMPLETION_PROMPTS))]
+    pub max_completion_prompts: i64,
+    /// Level at which Python logs each request's JSON body under
+    /// `enable_log_requests` (`VLLM_REQUEST_BODY_LOG_LEVEL`, default DEBUG),
+    /// or `None` to log no bodies, as Python does for a name that is no
+    /// logging level. Request bodies are not logged yet, so `validate`
+    /// accepts no other level there.
+    #[educe(Default(expression = Some(LogLevel::Debug)))]
+    pub request_body_log_level: Option<LogLevel>,
 }
 
 /// The Decisions API read strategies the Rust frontend implements, named
@@ -407,6 +423,8 @@ pub struct ServerConfig {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    /// Which media sources a request may name besides inline data.
+    pub media_access: MediaAccess,
     /// How to serialize `message.content` for chat-template rendering.
     pub chat_template_content_format: ChatTemplateContentFormatOption,
     /// Optional maximum number of top log probabilities accepted by the
@@ -489,14 +507,24 @@ pub struct EngineCoreConfig {
 
 impl ServerConfig {
     /// Validate frontend configuration that can be checked before engine
-    /// startup.
-    pub fn validate(&self) -> Result<()> {
+    /// startup, resolving names against `registry`.
+    pub fn validate(&self, registry: &ModelRegistry) -> Result<()> {
         if self.api_server_options.log_outputs.logs_complete()
             && !self.api_server_options.enable_log_requests
         {
             bail!("--enable-log-outputs requires --enable-log-requests");
         }
-        vllm_chat::validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
+        if self.api_server_options.enable_log_requests
+            && let Some(level) = self.api_server_options.request_body_log_level
+            && level != LogLevel::Debug
+        {
+            bail!(
+                "VLLM_REQUEST_BODY_LOG_LEVEL={level} is not implemented in Rust frontend, which \
+                 does not log request bodies; only DEBUG is supported with --enable-log-requests"
+            );
+        }
+        registry.validate_renderer_selection(&self.renderer)?;
+        registry.validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
         if matches!(
             self.tool_strict_level,
             Some(ToolStrictLevel::Function | ToolStrictLevel::Parameter)

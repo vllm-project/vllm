@@ -3,8 +3,9 @@
 
 use serde_json::Value;
 
-use super::types::CompletionRequest;
+use super::types::{CompletionPrompt, CompletionRequest};
 use crate::error::{ApiError, bail_invalid_request};
+use crate::routes::openai::utils::validate_beam_search;
 
 /// Validate OpenAI completions protocol invariants and reject unimplemented
 /// request fields.
@@ -67,18 +68,63 @@ fn reject_unsupported_fields(request: &CompletionRequest) -> Result<(), ApiError
         bail_invalid_request!(param = "prompt_embeds", "prompt_embeds is not supported.");
     }
 
+    validate_beam_search(
+        request.use_beam_search,
+        request.length_penalty,
+        &[
+            ("kv_transfer_params", request.kv_transfer_params.is_some()),
+            ("ec_transfer_params", request.ec_transfer_params.is_some()),
+            (
+                "response_format",
+                request.response_format.as_ref().is_some_and(|format| {
+                    format.get("type").and_then(|kind| kind.as_str()) != Some("text")
+                }),
+            ),
+        ],
+    )?;
     if request.use_beam_search {
+        if request.stream {
+            bail_invalid_request!("Streaming is not currently supported with beam search");
+        }
+        if request.echo && request.logprobs.is_some() {
+            bail_invalid_request!(
+                param = "echo",
+                "`echo` with `logprobs` is not supported with beam search because beam \
+                 search does not compute prompt logprobs."
+            );
+        }
+        // TODO: Python returns the bare prompt as a single choice.
+        if request.max_tokens == Some(0) {
+            bail_invalid_request!(
+                param = "max_tokens",
+                "max_tokens=0 is not supported with beam search."
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Reject a batch of more prompts than `VLLM_MAX_COMPLETION_PROMPTS` allows,
+/// like Python's `validate_prompt_list_length`. A single prompt, a flat token-ID
+/// list included, is never counted.
+pub(super) fn validate_prompt_count(
+    prompt: Option<&CompletionPrompt>,
+    max_completion_prompts: i64,
+) -> Result<(), ApiError> {
+    let prompt_count = match prompt {
+        Some(CompletionPrompt::Texts(texts)) => texts.len(),
+        Some(CompletionPrompt::TokenIds(token_ids)) => token_ids.len(),
+        Some(CompletionPrompt::Single(_)) | None => return Ok(()),
+    };
+    if i64::try_from(prompt_count).map_or(true, |count| count > max_completion_prompts) {
         bail_invalid_request!(
-            param = "use_beam_search",
-            "use_beam_search is not supported."
+            param = "prompt",
+            "prompt list length {prompt_count} exceeds the maximum allowed count of \
+             {max_completion_prompts}. To increase this limit, set the \
+             VLLM_MAX_COMPLETION_PROMPTS environment variable."
         );
     }
-
-    // Python's default is 1.0, which SDKs may send explicitly.
-    if request.length_penalty.is_some_and(|penalty| penalty != 1.0) {
-        bail_invalid_request!(param = "length_penalty", "length_penalty is not supported.");
-    }
-
     Ok(())
 }
 

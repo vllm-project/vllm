@@ -3,7 +3,7 @@
 """Scheduler-side manager for direct device <-> filesystem offloading."""
 
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 
 from typing_extensions import override
 
@@ -17,6 +17,8 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    StepEndContext,
+    StepResult,
     StoreTrigger,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -50,7 +52,9 @@ class FSOffloadingManager(OffloadingManager):
         self._index: OrderedDict[OffloadKey, None] = OrderedDict()
         # Keys whose store is in flight; their files may be incomplete.
         self._storing: set[OffloadKey] = set()
-        self._fs_lookup = FsAsyncLookupManager(file_mapper, tier_type="fs")
+        self._fs_lookup = FsAsyncLookupManager(
+            file_mapper, tier_type="fs", all_ranks=True
+        )
 
     def _remember(self, key: OffloadKey) -> None:
         self._index[key] = None
@@ -78,10 +82,15 @@ class FSOffloadingManager(OffloadingManager):
         return LookupResult.HIT
 
     @override
-    def get_load_source(
-        self, key: OffloadKey, req_context: ReqContext
-    ) -> CacheHitSource:
-        return CacheHitSource.DISK
+    def commit_hits(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+        # Nothing to pin, and the bounded index may already have dropped a key
+        # the lookup just found: trust the lookup, as a missing file fails the
+        # load like any other read error.
+        if not keys:
+            return None
+        return dict.fromkeys(keys, CacheHitSource.DISK)
 
     @override
     def prepare_load(
@@ -96,6 +105,7 @@ class FSOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
         keys_to_store = [
             k for k in keys if k not in self._index and k not in self._storing
@@ -108,7 +118,6 @@ class FSOffloadingManager(OffloadingManager):
             evicted_keys=[],
         )
 
-    @override
     def complete_store(
         self,
         keys: Collection[OffloadKey],
@@ -125,8 +134,27 @@ class FSOffloadingManager(OffloadingManager):
             self._fs_lookup.mark_present(keys)
 
     @override
-    def on_schedule_end(self, context: ScheduleEndContext) -> None:
+    def on_step_end(self, context: StepEndContext) -> StepResult:
+        for transfer in context.transfers:
+            if transfer.trigger is not None:
+                self.complete_store(
+                    transfer.keys,
+                    transfer.req_context,
+                    trigger=transfer.trigger,
+                    success=transfer.success,
+                )
+            elif not transfer.success:
+                # Forget keys whose files could not be read, so later requests
+                # miss and store them again instead of repeating the load.
+                for key in transfer.keys:
+                    self._index.pop(key, None)
+                self._fs_lookup.mark_miss(transfer.keys)
+        return StepResult()
+
+    @override
+    def on_schedule_end(self, context: ScheduleEndContext) -> bool:
         self._fs_lookup.flush()
+        return False
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:

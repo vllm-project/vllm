@@ -168,7 +168,6 @@ class AutoEncoder(nn.Module):
         mlp_ratio: float = 4.0,
     ) -> None:
         super().__init__()
-        self.latent_channels = latent_channels
         self.patch_size = patch_size
         self.kernel_size = kernel_size
         self.data_channels = data_channels

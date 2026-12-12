@@ -246,7 +246,8 @@ def unify_kv_cache_spec_page_size(
         layer_spec = layer_config.spec
         if layer_spec.page_size_bytes == max_page_size:
             new_layer_configs[layer_name] = layer_config
-        elif isinstance(layer_spec, MambaSpec):
+            continue
+        if isinstance(layer_spec, MambaSpec):
             # MambaSpec's page size is determined by its state shapes and does
             # not scale with block_size, so pad the page instead. This is the
             # same padding mechanism the platform uses to align Mamba pages
@@ -254,26 +255,41 @@ def unify_kv_cache_spec_page_size(
             # when another layer (e.g. from a draft model) has a larger page
             # than the already-aligned Mamba page.
             new_spec: KVCacheSpec = replace(layer_spec, page_size_padded=max_page_size)
-            assert new_spec.page_size_bytes == max_page_size
-            new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
+        elif isinstance(layer_spec, AttentionSpec) and not isinstance(
+            layer_spec, MLAAttentionSpec
+        ):
+            # Re-evaluate from the unpadded page first so prior page_size_padded
+            # alignment neither blocks integer scaling nor amplifies waste.
+            unpadded_page_size = layer_spec.unpadded_page_size_bytes
+            if max_page_size % unpadded_page_size == 0:
+                ratio = max_page_size // unpadded_page_size
+                new_spec = replace(
+                    layer_spec,
+                    block_size=layer_spec.block_size * ratio,
+                    page_size_padded=None,
+                )
+            elif max_page_size % layer_spec.page_size_bytes == 0:
+                ratio = max_page_size // layer_spec.page_size_bytes
+                new_spec = replace(
+                    layer_spec,
+                    block_size=layer_spec.block_size * ratio,
+                    page_size_padded=max_page_size,
+                )
+            else:
+                new_spec = replace(layer_spec, page_size_padded=max_page_size)
         else:
             layer_page_size = layer_spec.page_size_bytes
             if max_page_size % layer_page_size == 0:
                 ratio = max_page_size // layer_page_size
-                new_block_size = layer_spec.block_size * ratio
-                new_spec = replace(layer_spec, block_size=new_block_size)
-            elif isinstance(layer_spec, AttentionSpec) and not isinstance(
-                layer_spec, MLAAttentionSpec
-            ):
-                new_spec = replace(layer_spec, page_size_padded=max_page_size)
+                new_spec = replace(layer_spec, block_size=layer_spec.block_size * ratio)
             else:
                 raise NotImplementedError(
                     f"Layer {layer_name}: page size is not divisible by the "
                     "maximum page size and cannot be padded. Padding is only "
                     "supported for non-MLA attention layers."
                 )
-            assert new_spec.page_size_bytes == max_page_size
-            new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
+        assert new_spec.page_size_bytes == max_page_size
+        new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
     return new_layer_configs
 
 
@@ -593,8 +609,13 @@ def get_kv_cache_config_from_groups(
 
 
 def _is_local_attention(layer_config: KVCacheLayerConfig) -> bool:
-    return issubclass(
+    if not issubclass(
         layer_config.manager_cls, (SlidingWindowManager, ChunkedLocalAttentionManager)
+    ):
+        return False
+    params = layer_config.manager_config.params
+    return not (
+        isinstance(params, SlidingWindowManager.Params) and not params.same_step_hits
     )
 
 
@@ -1046,7 +1067,7 @@ def _check_exact_partition(
     assert not missing, f"KV cache groups miss layers: {sorted(missing)}."
 
 
-def _layer_tp_replicas(spec: KVCacheSpec, tp_size: int, dcp_size: int) -> int:
+def layer_tp_replicas(spec: KVCacheSpec, tp_size: int, dcp_size: int) -> int:
     if not isinstance(spec, AttentionSpec) or spec.max_tp_shards is None:
         return 1
     if spec.dcp_sharded and dcp_size > 1:
@@ -1062,7 +1083,7 @@ def kv_cache_groups_tp_replicas(
     if not specs:
         return 1
     return reduce(
-        math.gcd, (_layer_tp_replicas(s, tp_size, dcp_size) for s in specs), tp_size
+        math.gcd, (layer_tp_replicas(s, tp_size, dcp_size) for s in specs), tp_size
     )
 
 

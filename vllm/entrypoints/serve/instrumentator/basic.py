@@ -6,12 +6,9 @@ from fastapi.responses import JSONResponse
 
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
-from vllm.logger import init_logger
 from vllm.version import __version__ as VLLM_VERSION
 
 router = APIRouter()
-
-logger = init_logger(__name__)
 
 
 def base(request: Request) -> ServingTokenization:
