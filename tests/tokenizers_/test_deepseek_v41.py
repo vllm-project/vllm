@@ -288,6 +288,66 @@ def test_images_preserve_content_order_and_reference_separator(image_type):
     assert parts[1]["type"] == parts[3]["type"] == image_type
 
 
+@pytest.mark.parametrize(
+    "tools",
+    [[{"x": 1}], ["bad"], [{"function": "not-a-dict"}], "not-a-list"],
+)
+def test_malformed_message_level_tools_raise_value_error(tools):
+    from vllm.tokenizers.deepseek_v41_encoding import tools_from_openai_format
+
+    with pytest.raises(ValueError):
+        tools_from_openai_format(tools)
+
+
+def test_valid_message_level_tools_are_extracted():
+    from vllm.tokenizers.deepseek_v41_encoding import tools_from_openai_format
+
+    tools = [{"function": {"name": "ok"}}]
+    assert tools_from_openai_format(tools) == [{"name": "ok"}]
+
+
+def test_message_level_tools_must_be_a_list():
+    from vllm.tokenizers.deepseek_v41_encoding import tools_from_openai_format
+
+    with pytest.raises(ValueError):
+        tools_from_openai_format("not-a-list")
+
+
+@pytest.mark.parametrize("bad_tools", [[{"x": 1}], ["bad"]])
+def test_malformed_message_level_tools_are_request_errors(bad_tools):
+    with pytest.raises(ValueError):
+        render(
+            [
+                {
+                    "role": "developer",
+                    "content": "You are helpful.",
+                    "tools": bad_tools,
+                },
+                {"role": "user", "content": "hi"},
+            ]
+        )
+
+
+def test_bare_string_content_parts_with_message_level_tools():
+    messages = [
+        {
+            "role": "developer",
+            "content": ["You are helpful."],
+            "tools": [{"function": {"name": "get_weather"}}],
+        },
+        {"role": "user", "content": ["hi"]},
+    ]
+    prompt = render(messages)
+    assert "You are helpful." in prompt
+    assert "hi" in prompt
+    assert '"name": "get_weather"' in prompt
+
+
+def test_non_dict_non_str_content_part_is_a_request_error():
+    with pytest.raises(ValueError):
+        render([{"role": "user", "content": [123]}])
+
+
 def test_unsupported_media_is_a_request_error():
     with pytest.raises(ValueError, match="text and image content only"):
         render([{"role": "user", "content": [{"type": "input_audio"}]}])
