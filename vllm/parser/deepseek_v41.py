@@ -9,6 +9,7 @@ from vllm.parser.deepseek_v4 import (
     DeepSeekV4Parser,
     _dsml_arg_converter,
     _dsml_arg_value_extender,
+    _invoke_prefixes,
     _param_patterns,
     deepseek_v4_config,
 )
@@ -50,6 +51,12 @@ def deepseek_v41_config(thinking: bool = False) -> ParserEngineConfig:
             # terminal_overrides keeps a single TOOL_START spelling because
             # token_id_terminals below reuses it; add the variants only here.
             "TOOL_START": (DSML_TOOL_START, *DSML_TOOL_START_VARIANTS),
+            "INVOKE_PREFIX": _invoke_prefixes(
+                DSML_INVOKE_PREFIX,
+                "<｜DSML｜ call>",
+                "<｜DSML｜ tool_call>",
+                "<｜DSML｜tool_call>",
+            ),
         },
         token_id_terminals={
             key: terminal_overrides.get(key, value)

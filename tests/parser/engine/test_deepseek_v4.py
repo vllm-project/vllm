@@ -1499,6 +1499,24 @@ class TestMalformedDsmlNoise:
         assert json.loads(collect_tool_arguments(results)) == {"city": "Seoul"}
         assert collect_content(results) == (expected.content or "")
 
+    @pytest.mark.parametrize("preamble", ["", "Let me check. "])
+    def test_singular_wrapper_before_invoke_does_not_leak(
+        self, mock_tokenizer, mock_request, preamble
+    ):
+        text = f"{preamble}<｜DSML｜tool_call>\n{self._INNER}"
+
+        result = self._parser(mock_tokenizer).extract_tool_calls(text, mock_request)
+        assert [tc.function.name for tc in result.tool_calls] == ["get_weather"]
+        assert json.loads(result.tool_calls[0].function.arguments) == {"city": "Seoul"}
+        assert (result.content or "") == preamble
+
+        deltas = simulate_tool_streaming(
+            self._parser(mock_tokenizer), mock_request, list(text)
+        )
+        assert collect_function_name(deltas) == "get_weather"
+        assert json.loads(collect_tool_arguments(deltas)) == {"city": "Seoul"}
+        assert collect_content(deltas) == preamble
+
     @pytest.mark.parametrize("wrapper", _WRAPPER_VARIANTS)
     def test_corrupted_wrapper_ends_reasoning(
         self, mock_tokenizer, mock_request, wrapper
