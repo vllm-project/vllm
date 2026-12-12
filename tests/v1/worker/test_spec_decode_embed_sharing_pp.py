@@ -76,40 +76,48 @@ def test_drafter_with_distinct_weights_keeps_them():
     assert draft_inner.embed_tokens is draft_embed
 
 
+class _Drafter(nn.Module):
+    pass
+
+
+class _DrafterWithOwnEmbedding(nn.Module):
+    has_own_embed_tokens = True
+
+
 @pytest.mark.parametrize(
-    "method,may_use_target_embed,pp_size,is_last_rank,expected",
+    "method,draft_cls,pp_size,is_last_rank,expected",
     [
-        ("eagle", True, 2, True, True),
-        ("eagle3", True, 2, True, True),
-        ("dflash", True, 2, True, True),
-        ("dspark", True, 2, True, True),
-        ("eagle3", True, 1, True, False),
-        ("eagle3", True, 2, False, False),
-        # Depends on the MTP draft model (e.g. MiniMax-M3's may use it).
-        ("mtp", True, 2, True, True),
-        ("mtp", False, 2, True, False),
+        ("eagle", _Drafter, 2, True, True),
+        ("eagle3", _Drafter, 2, True, True),
+        ("dflash", _Drafter, 2, True, True),
+        ("dspark", _Drafter, 2, True, True),
+        ("eagle3", _Drafter, 1, True, False),
+        ("eagle3", _Drafter, 2, False, False),
+        ("mtp", _Drafter, 2, True, True),
+        # Never reuses the target's embedding, as it always owns one.
+        ("mtp", _DrafterWithOwnEmbedding, 2, True, False),
         # Not a hidden-state drafter, so never reuses the target's embedding.
-        ("draft_model", True, 2, True, False),
-        (None, True, 2, True, False),
+        ("draft_model", _Drafter, 2, True, False),
+        (None, _Drafter, 2, True, False),
     ],
 )
 def test_target_embedding_provisioning(
-    monkeypatch, method, may_use_target_embed, pp_size, is_last_rank, expected
+    monkeypatch, method, draft_cls, pp_size, is_last_rank, expected
 ):
     monkeypatch.setattr(
         "vllm.distributed.parallel_state.get_pp_group",
         _fake_pp(pp_size, is_last_rank),
         raising=True,
     )
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.utils.get_model_cls",
+        lambda _: draft_cls,
+        raising=True,
+    )
     speculative_config = (
         None
         if method is None
-        else fake_speculative_config(
-            method=method,
-            draft_model_config=SimpleNamespace(
-                may_use_target_embed=may_use_target_embed
-            ),
-        )
+        else fake_speculative_config(method=method, draft_model_config=None)
     )
     config = SimpleNamespace(speculative_config=speculative_config)
     assert spec_decode_needs_target_embed(config) is expected
@@ -141,9 +149,7 @@ def m3_config():
         model_config=SimpleNamespace(hf_text_config=hf_config),
         speculative_config=fake_speculative_config(
             method="mtp",
-            draft_model_config=SimpleNamespace(
-                hf_config=hf_config, may_use_target_embed=True
-            ),
+            draft_model_config=SimpleNamespace(hf_config=hf_config),
         ),
         parallel_config=ParallelConfig(),
         quant_config=None,
