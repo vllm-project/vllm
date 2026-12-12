@@ -188,3 +188,34 @@ def test_cute_dsl_mxfp8_experts_apply_the_clamp(
         assert torch.all(captured_up == a)
         assert torch.all(captured_down == b)
         assert kernel._alpha is alpha
+
+
+@torch.inference_mode()
+def test_bf16_experts_preserve_route_order_on_graph_replay():
+    """Exercise a partial tile, an expert spanning two tiles and a changed routing."""
+    from vllm.models.nemotron_shortcut.nvidia.moe.kernels import routed_experts
+
+    torch.manual_seed(7)
+    with torch.device("cuda"):
+        x = torch.randn(19, 128, dtype=torch.bfloat16)
+        up = torch.randn(4, 256, 128, dtype=x.dtype)
+        down = torch.randn(4, 128, 256, dtype=x.dtype)
+        ids = torch.tensor([[5, 3, 4]] * len(x), dtype=torch.int32)
+        weights = torch.rand(ids.shape)
+
+    def run(rows):
+        return routed_experts(x[rows], up, down, ids[rows], weights[rows], 3, 0.5)
+
+    run(slice(None))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run(slice(None))
+    for shift in (0, 1):
+        if shift:
+            ids[::2, 0] = -1
+            ids[1::2, 1] = 7
+            weights.uniform_()
+        graph.replay()
+        # Single-token calls use the original per-assignment GEMMs.
+        expected = torch.cat([run(slice(i, i + 1)) for i in range(len(x))])
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
