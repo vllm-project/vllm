@@ -842,7 +842,7 @@ void hisparse_resolve_residency(
     std::optional<torch::stable::Tensor> const& num_valid_rows,
     std::optional<torch::stable::Tensor> const& slot_priorities,
     std::optional<torch::stable::Tensor> const& request_steps,
-    int64_t rplru_initial_age);
+    int64_t rplru_initial_age, bool advance_rplru_step);
 
 void hisparse_invalidate_written_slots(
     torch::stable::Tensor const& device_global_indices_ptrs,
