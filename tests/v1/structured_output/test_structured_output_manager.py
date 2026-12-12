@@ -217,6 +217,43 @@ def boundary_parser_model(request, tmp_path_factory):
     return str(path)
 
 
+@pytest.mark.parametrize("boundary_parser_model", ["gpt2"], indirect=True)
+@pytest.mark.parametrize("committed", [False, True])
+def test_k2_horizon_tool_call_opener_ends_reasoning(boundary_parser_model, committed):
+    """K2 Horizon ends reasoning without a close tag when it opens a tool call;
+    `<ifm|tool_calls>` is then the first content token."""
+    manager = StructuredOutputManager(
+        VllmConfig(
+            model_config=ModelConfig(model=boundary_parser_model),
+            device_config=DeviceConfig(device="cpu"),
+            structured_outputs_config=StructuredOutputsConfig(
+                backend="xgrammar", reasoning_parser="k2_horizon"
+            ),
+        )
+    )
+    tokenizer = manager.tokenizer
+    (opener,) = tokenizer.encode("<ifm|tool_calls>")
+    plain = tokenizer.encode(".")
+    draft = plain * 2 + [opener] + plain
+    try:
+        request = _build_request(
+            manager,
+            tokenizer,
+            request_id="k2-implicit-end",
+            backend="xgrammar",
+            reasoning_ended=False,
+        )
+        if committed:
+            request.append_output_token_ids(draft)
+        bounds = manager._get_constraint_bounds(request, draft, committed)
+        assert bounds == (2, 3)
+        # A JSON grammar cannot start with the opener, so it is masked while
+        # reasoning.
+        assert manager._masked_reasoning_ends(request) == (opener,)
+    finally:
+        manager.clear_backend()
+
+
 @pytest.mark.parametrize("committed", [False, True])
 @pytest.mark.parametrize(
     "parser,opening,closing,kwargs",

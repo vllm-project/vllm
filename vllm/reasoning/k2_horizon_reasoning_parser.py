@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
 
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -10,6 +11,9 @@ from vllm.reasoning.deepseek_r1_reasoning_parser import DeepSeekR1ReasoningParse
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.utils import partial_tag_overlap
 from vllm.v1.token_buffer import rfind_tokens
+
+if TYPE_CHECKING:
+    from vllm.parser.engine.parser_engine import ReasoningEnd
 
 
 class K2HorizonReasoningParser(DeepSeekR1ReasoningParser):
@@ -75,14 +79,34 @@ class K2HorizonReasoningParser(DeepSeekR1ReasoningParser):
         i = rfind_tokens(input_ids, tokens)
         return i >= 0 and input_ids[i] != self.start_token_id
 
+    @property
+    def implicit_reasoning_end_token_ids(self) -> frozenset[int]:
+        tool_calls_start_id = self._tool_calls_start_id
+        return (
+            frozenset()
+            if tool_calls_start_id is None
+            else frozenset((tool_calls_start_id,))
+        )
+
+    def find_reasoning_end(self, token_ids: Sequence[int]) -> "ReasoningEnd | None":
+        from vllm.parser.engine.parser_engine import ReasoningEnd
+
+        for offset, token_id in enumerate(token_ids):
+            if token_id == self.end_token_id:
+                return ReasoningEnd(offset, False)
+            if token_id == self._tool_calls_start_id:
+                return ReasoningEnd(offset, True)
+        return ReasoningEnd(len(token_ids), False)
+
     def is_reasoning_end_streaming(
         self,
         input_ids: Sequence[int],
         delta_ids: Iterable[int],
     ) -> bool:
         del input_ids
-        return self._stream_finished or super().is_reasoning_end_streaming(
-            (), delta_ids
+        return self._stream_finished or any(
+            token_id in (self.end_token_id, self._tool_calls_start_id)
+            for token_id in delta_ids
         )
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
