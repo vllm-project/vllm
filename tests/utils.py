@@ -1203,6 +1203,7 @@ def compare_all_settings(
     method: str = "generate",
     max_wait_seconds: float | None = None,
     include_seeded_sampling: bool = True,
+    prompt: str = "Hello, my name is",
 ) -> None:
     """Launch API server with several different sets of arguments/environments
     and compare the results of the API calls with the first set of arguments.
@@ -1213,6 +1214,7 @@ def compare_all_settings(
         all_envs: A list of environment dictionaries to pass to the API server.
         include_seeded_sampling: Whether to include temperature=1.0 seeded
             sampling checks in the default generate comparison.
+        prompt: The prompt used for the comparison.
 
     """
     trust_remote_code = False
@@ -1240,7 +1242,6 @@ def compare_all_settings(
             can_force_load_format = False
             break
 
-    prompt = "Hello, my name is"
     token_ids = tokenizer(prompt).input_ids
     ref_results: list = []
     for i, (args, env) in enumerate(zip(all_args, all_envs)):
