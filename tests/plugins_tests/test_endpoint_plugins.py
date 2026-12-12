@@ -405,7 +405,10 @@ async def test_render_server_attaches_endpoint_plugins_with_no_engine_client(
     args = _build_args()
     app = build_app(args, ("render",))
 
-    assert len(app.state.endpoint_plugins) == 1
+    assert [plugin.name for plugin in app.state.endpoint_plugins] == [
+        "sagemaker",
+        "dummy_admin_endpoint_plugin",
+    ]
     assert any(
         getattr(route, "path", None) == "/v1/admin/scheduler_config"
         for route in app.routes
@@ -425,13 +428,15 @@ async def test_render_server_attaches_endpoint_plugins_with_no_engine_client(
 @pytest.mark.asyncio
 async def test_endpoint_plugin_end_to_end(monkeypatch: pytest.MonkeyPatch):
     """Phase A (attach) + Phase B (init) wired through `build_app` then
-    exercised with a real HTTP request against the worked example plugin."""
+    exercised against an allowlisted plugin with built-in plugins disabled."""
     monkeypatch.setenv("VLLM_PLUGINS", "dummy_admin_endpoint_plugin")
 
-    args = _build_args()
+    args = _build_args("--disable-endpoint-plugins", "all")
     app = build_app(args, supported_tasks=())
 
-    assert len(app.state.endpoint_plugins) == 1
+    assert [plugin.name for plugin in app.state.endpoint_plugins] == [
+        "dummy_admin_endpoint_plugin",
+    ]
     assert any(
         getattr(route, "path", None) == "/v1/admin/scheduler_config"
         for route in app.routes
@@ -449,6 +454,72 @@ async def test_endpoint_plugin_end_to_end(monkeypatch: pytest.MonkeyPatch):
     assert response.status_code == 200
     assert response.json() == {"scheduler_config": ["cfg-a", "cfg-b"]}
     assert fake_engine_client.rpc_calls == [("get_scheduler_config", (), {})]
+
+
+def test_endpoint_plugin_configure_app_runs_after_middleware(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`configure_app` runs after core middleware and tolerates returning `None`."""
+    observed: list[tuple[str, int]] = []
+
+    class _ReturningPlugin(DummyAdminEndpointPlugin):
+        name = "returning_configure_plugin"
+
+        def configure_app(self, app: FastAPI) -> FastAPI:
+            observed.append(("returning", len(app.user_middleware)))
+            app.state.configure_returning_called = True
+            return app
+
+    class _InPlacePlugin(DummyAdminEndpointPlugin):
+        name = "in_place_configure_plugin"
+
+        def configure_app(self, app: FastAPI) -> None:
+            observed.append(("in_place", len(app.user_middleware)))
+            app.state.configure_in_place_called = True
+
+    monkeypatch.setenv("VLLM_PLUGINS", "returning_plugin,in_place_plugin")
+    monkeypatch.setattr(
+        "vllm.plugins.load_plugins_by_group",
+        _fake_loader(
+            {
+                "returning_plugin": _ReturningPlugin,
+                "in_place_plugin": _InPlacePlugin,
+            }
+        ),
+    )
+
+    args = _build_args("--disable-endpoint-plugins", "all")
+    app = build_app(args, supported_tasks=())
+
+    assert isinstance(app, FastAPI)
+    assert app.state.configure_returning_called is True
+    assert app.state.configure_in_place_called is True
+    assert [name for name, _ in observed] == ["returning", "in_place"]
+    assert all(middleware_count > 0 for _, middleware_count in observed)
+
+
+def test_endpoint_plugin_configure_app_rejects_new_app_instance(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`configure_app` must mutate `app` in place; returning a different
+    `FastAPI` instance fails loudly so `app.state`, lifespan, and middleware
+    cannot be silently dropped."""
+
+    class _ReplacingPlugin(DummyAdminEndpointPlugin):
+        name = "replacing_configure_plugin"
+
+        def configure_app(self, app: FastAPI) -> FastAPI:
+            return FastAPI()
+
+    monkeypatch.setenv("VLLM_PLUGINS", "replacing_plugin")
+    monkeypatch.setattr(
+        "vllm.plugins.load_plugins_by_group",
+        _fake_loader({"replacing_plugin": _ReplacingPlugin}),
+    )
+
+    args = _build_args("--disable-endpoint-plugins", "all")
+    with pytest.raises(TypeError, match="configure the FastAPI app in place"):
+        build_app(args, supported_tasks=())
 
 
 class _LegacyEndpointPlugin:
@@ -520,7 +591,11 @@ async def _build_plugin_app(
     monkeypatch.setattr(
         "vllm.plugins.load_endpoint_plugins", lambda supported_tasks: plugins
     )
-    args = _build_args(f"--endpoint-plugin-stop-timeout={stop_timeout}")
+    args = _build_args(
+        f"--endpoint-plugin-stop-timeout={stop_timeout}",
+        "--disable-endpoint-plugins",
+        "all",
+    )
     app = build_app(args, supported_tasks=())
     app.state.engine_client = engine_client
     app.state.log_stats = False
