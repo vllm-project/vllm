@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+openssl-auth = ["vllm-shm-object-storage/openssl-auth"]
+
 [dependencies]
 base64.workspace = true
 parking_lot.workspace = true
