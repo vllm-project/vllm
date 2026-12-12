@@ -82,7 +82,12 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from .utils import mamba_layer, new_kv_cache_group, sliding_window_layer
+from .utils import (
+    chunked_local_layer,
+    mamba_layer,
+    new_kv_cache_group,
+    sliding_window_layer,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -5005,6 +5010,176 @@ def test_sparse_retention_keeps_the_lookahead_replay_boundary(lookahead: int):
     _, num_computed_tokens, _ = manager.get_computed_blocks(resend)
     # With three lookahead tokens, the block ending at 64 has no hash.
     assert num_computed_tokens == (64 if lookahead == 1 else 48)
+
+def _lookahead_kv_cache_config(layout: str, block_size: int) -> KVCacheConfig:
+    """Single-group config exercising one find_longest_cache_hit path."""
+    if layout == "mamba":
+        return _make_hybrid_kv_cache_config(block_size, 64, ["mamba"])
+    if layout == "sliding_window":
+        layer = _swa_layer(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+            sliding_window=4 * block_size,
+        )
+    elif layout == "dflash":
+        layer = _dflash_layer(
+            sliding_window=4 * block_size,
+            num_speculative_tokens=2,
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        )
+    elif layout == "chunked_local":
+        layer = chunked_local_layer(
+            AttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+            ),
+            attention_chunk_size=2 * block_size,
+        )
+    else:
+        raise ValueError(f"unknown layout: {layout}")
+    return KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["layer"], layer)],
+    )
+
+
+@pytest.mark.parametrize("lookahead,num_tokens", [(2, 17), (3, 18)])
+@pytest.mark.parametrize(
+    "layout", ["sliding_window", "mamba", "dflash", "chunked_local"]
+)
+def test_lookahead_prefix_lookup_does_not_index_past_block_hashes(
+    lookahead, num_tokens, layout
+):
+    """With L >= 2 lookahead tokens, a request has fewer block hashes than
+    max_length // block_size; the lookup must not index past the last hash
+    (regression test for #72748)."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _lookahead_kv_cache_config(layout, block_size),
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=block_size,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    request = make_request(
+        "r",
+        list(range(1, num_tokens + 1)),
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    # On an empty cache the lookup must return a zero-length hit, not raise.
+    for lookup in (
+        manager.get_computed_blocks,
+        manager.get_computed_blocks_for_connector,
+    ):
+        assert lookup(request)[1] == 0
+
+    # The scheduler's cache probe funnels through the same lookup, so it
+    # must not crash either (kv_cache_manager.py: get_num_cached_tokens).
+    assert manager.get_num_cached_tokens(request) == 0
+
+
+@pytest.mark.parametrize("layout", ["sliding_window", "dflash"])
+def test_lookahead_prefix_lookup_populated_cache_hit(layout):
+    """On a populated cache the bounded lookup must return the real hit, not
+    just avoid the crash (regression test for #72748)."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _lookahead_kv_cache_config(layout, block_size),
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=block_size,
+        num_hash_lookahead_tokens=2,
+    )
+    # The writer has 33 tokens with L=2, so exactly one block hash; caching
+    # its first 32 tokens publishes that hash.
+    shared = list(range(1, 19))  # block 0 + its 2 lookahead tokens
+    writer = make_request(
+        "w",
+        shared + list(range(100, 115)),
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=2,
+    )
+    assert writer.num_tokens == 33
+    assert len(writer.block_hashes) == 1
+    assert manager.allocate_slots(writer, writer.num_tokens) is not None
+    manager.cache_blocks(writer, 32)
+    manager.free(writer)
+
+    reader = make_request(
+        "r",
+        shared + list(range(200, 215)),
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=2,
+    )
+    assert reader.num_tokens == 33
+    assert len(reader.block_hashes) == 1
+    # Pre-fix this indexed block_hashes[1] and raised IndexError.
+    _, hit, _ = manager.get_computed_blocks(reader)
+    assert hit == 16
+    assert manager.get_num_cached_tokens(reader) == 16
+
+
+def test_lookahead_prefix_lookup_populated_mamba_hit():
+    """Same populated-cache check for the hybrid full-attention + Mamba
+    layout (regression test for #72748). A 16-token Mamba hit is impossible
+    by design (Mamba retains only the latest state), so the reader is sized
+    so its last hash matches the producer's cached 32-token boundary."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 200, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        num_hash_lookahead_tokens=2,
+    )
+    shared = [7] * (2 * block_size)
+
+    # The producer prefills up to the end of the shared prefix, which commits
+    # the Mamba state at that block boundary, then finishes its prompt.
+    manager.new_step_starts()
+    producer = make_request(
+        "p", shared + [50] * 16, block_size, sha256, num_hash_lookahead_tokens=2
+    )
+    blocks, num_computed, _ = manager.get_computed_blocks(producer)
+    assert num_computed == 0
+    assert manager.allocate_slots(producer, 2 * block_size, num_computed, blocks)
+    producer.num_computed_tokens = 2 * block_size
+    manager.new_step_starts()
+    assert manager.allocate_slots(producer, 16) is not None
+    producer.num_computed_tokens = 48
+
+    # The reader shares tokens 0..33 with the producer (first 32 + lookahead
+    # 32, 33): n=49, L=2, so it has 2 hashes and the old code indexed a
+    # third, past-the-end one.
+    reader = make_request(
+        "r",
+        shared + [50, 50] + list(range(200, 215)),
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=2,
+    )
+    assert reader.num_tokens == 49
+    assert len(reader.block_hashes) == 2
+    assert reader.block_hashes[1] == producer.block_hashes[1]
+    _, per_group = manager.coordinator.find_longest_cache_hit_per_group(
+        reader.block_hashes, 48
+    )
+    assert per_group == (32, 32)
+    _, hit, _ = manager.get_computed_blocks(reader)
+    assert hit == 32
+    assert manager.get_num_cached_tokens(reader) == 32
 
 
 @pytest.mark.parametrize("lookahead", [1, 2])
