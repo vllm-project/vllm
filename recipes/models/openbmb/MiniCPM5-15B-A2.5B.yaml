@@ -7,7 +7,7 @@ meta:
     A 15B-parameter mixture-of-experts language model with about 2.5B active
     non-embedding parameters per token.
   date_added: 2026-12-01
-  date_updated: 2026-12-01
+  date_updated: 2026-12-12
   tasks:
     - text
   related_recipes:
@@ -75,8 +75,9 @@ guide: |
   MiniCPM5-15B-A2.5B is a Mixture-of-Experts language model from OpenBMB.
   The [BF16 checkpoint](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)
   and [GPTQ INT4 checkpoint](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GPTQ)
-  use the native vLLM model implementation. vLLM reads the quantization
-  settings from the INT4 checkpoint and selects the kernels for the hardware.
+  run on vLLM's Transformers modeling backend, which needs Transformers 5.25.0
+  or newer. vLLM reads the quantization settings from the INT4 checkpoint and
+  selects the kernels for the hardware.
 
   ## Context length and parallelism
 

@@ -451,8 +451,13 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         },
         trust_remote_code=True,
     ),
-    "MiniCPM5MoEForCausalLM": _HfExamplesInfo(
-        "openbmb/MiniCPM5-15B-A2.5B", max_model_len=4096
+    "MiniCPM5MoeForCausalLM": _HfExamplesInfo(
+        "openbmb/MiniCPM5-15B-A2.5B",
+        max_model_len=4096,
+        min_transformers_version="5.25.0",
+        transformers_version_reason={
+            "vllm": "Needs https://github.com/huggingface/transformers/pull/51218"
+        },
     ),
     "MiniMaxM2ForCausalLM": _HfExamplesInfo("MiniMaxAI/MiniMax-M2"),
     "MiniMaxM3SparseForCausalLM": _HfExamplesInfo(
