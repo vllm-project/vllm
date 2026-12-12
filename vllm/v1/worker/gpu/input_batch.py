@@ -143,9 +143,11 @@ class InputBatch:
         input_buffers: InputBuffers,
         max_query_len: int | None = None,
         is_padding: bool = True,
+        num_logits_per_req: int = 1,
         uniform_token_count: int | None = None,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
+        assert num_reqs * num_logits_per_req <= num_tokens
         device = input_buffers.device
         num_reqs_after_padding = num_reqs
         num_tokens_after_padding = num_tokens
@@ -158,8 +160,6 @@ class InputBatch:
         req_ids = [f"req_{i}_{random_uuid()}" for i in range(num_reqs)]
         idx_mapping_np = np.arange(num_reqs, dtype=np.intp)
         idx_mapping = torch.arange(num_reqs, dtype=torch.int64, device=device)
-        expanded_idx_mapping = idx_mapping
-        expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=device)
 
         # Active rows follow the uniform query length when specified. Otherwise,
         # spread the tokens evenly across requests. Unused graph slots have
@@ -200,9 +200,25 @@ class InputBatch:
         input_buffers.is_padding[:num_tokens_after_padding].fill_(is_padding)
         is_padding = input_buffers.is_padding[:num_tokens_after_padding]
 
-        logits_indices = query_start_loc[1 : num_reqs + 1] - 1
-        cu_num_logits = torch.arange(num_reqs + 1, device=device, dtype=torch.int32)
-        cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
+        if num_logits_per_req == 1:
+            logits_indices = query_start_loc[1 : num_reqs + 1] - 1
+            expanded_idx_mapping = idx_mapping
+            expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=device)
+        else:
+            # Spec-decode verify shape: the last num_logits_per_req tokens of
+            # each request (its target token and drafts) each produce logits.
+            last = torch.arange(
+                1 - num_logits_per_req, 1, device=device, dtype=torch.int32
+            )
+            logits_indices = (
+                (query_start_loc[1 : num_reqs + 1, None] - 1) + last[None, :]
+            ).flatten()
+            expanded_idx_mapping = idx_mapping.repeat_interleave(num_logits_per_req)
+            expanded_local_pos = torch.arange(
+                num_logits_per_req, dtype=torch.int32, device=device
+            ).repeat(num_reqs)
+        cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32) * num_logits_per_req
+        cu_num_logits = torch.from_numpy(cu_num_logits_np).to(device)
         # Copy so set_dummy_context can add context in place without touching
         # num_scheduled_tokens.
         seq_lens_cpu_upper_bound = torch.from_numpy(
