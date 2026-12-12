@@ -279,6 +279,146 @@ def test_minimax_reduce_rms_qk(
     )
 
 
+@ensure_current_vllm_config()
+def _worker_scalar_lamport_clear_and_reuse(
+    local_rank: int,
+    world_size: int,
+    port: str,
+    seed: int,
+    eps: float,
+) -> None:
+    """Verify scalar Lamport clear sizing, wrap-around, and cross-dtype reuse."""
+    assert hasattr(torch.ops._C, "minimax_allreduce_rms_qk")
+    device = torch.device(f"cuda:{local_rank}")
+    torch.accelerator.set_device_index(device)
+    init_test_distributed_environment(
+        world_size, 1, local_rank, port, local_rank=local_rank
+    )
+    try:
+        from vllm.distributed.parallel_state import get_tp_group
+        from vllm.model_executor.layers.minimax_rms_norm.lamport_workspace import (
+            get_allreduce_workspace,
+        )
+
+        q_size = 3072
+        hidden_q_full = q_size * world_size
+        workspace = get_allreduce_workspace(
+            rank=local_rank,
+            world_size=world_size,
+            max_tokens=2048,
+            process_group=get_tp_group().cpu_group,
+        )
+
+        # kv_size=0 routes through the scalar minimax_reduce_rms_kernel_lamport
+        # path. Repeated calls wrap the 3-slot Lamport triple buffer, exercise
+        # shrink/odd token counts (ceil(bytes / 16)), multi-token grid-stride
+        # reductions, and cross-dtype (bf16 <-> fp32) workspace reuse.
+        scalar_cases = (
+            (1024, torch.bfloat16, 3e-2),
+            (1024, torch.bfloat16, 3e-2),
+            (1, torch.bfloat16, 3e-2),
+            (3, torch.bfloat16, 3e-2),
+            (7, torch.bfloat16, 3e-2),
+            (2048, torch.bfloat16, 3e-2),
+            (128, torch.float32, 1e-4),
+            (128, torch.bfloat16, 3e-2),
+        )
+        q_norm = MiniMaxText01RMSNormTP(hidden_q_full, eps=eps).cuda()
+        for call_idx, (num_tokens, dtype, tol) in enumerate(scalar_cases):
+            set_random_seed(seed + call_idx)
+            qw = torch.randn(hidden_q_full, dtype=dtype, device="cuda")
+            q_norm.weight = nn.Parameter(
+                qw[local_rank * q_size : (local_rank + 1) * q_size]
+            )
+            empty_kw = torch.empty(0, dtype=dtype, device="cuda")
+
+            torch.manual_seed(seed + 1000 + call_idx * 10 + local_rank)
+            q_in = torch.randn(num_tokens, q_size, dtype=dtype, device="cuda")
+            ref_q = q_norm(q_in.clone())
+
+            fused_q, fused_k = torch.ops._C.minimax_allreduce_rms_qk(
+                q_in.clone(),
+                q_norm.weight,
+                empty_kw,
+                workspace,
+                q_size,
+                0,
+                local_rank,
+                world_size,
+                eps,
+            )
+            torch.accelerator.synchronize()
+            assert fused_k.shape == (num_tokens, 0)
+            torch.testing.assert_close(fused_q, ref_q, atol=tol, rtol=tol)
+
+        # Verify byte-unit clear_size across dtype changes on the sibling
+        # float4 QK kernel sharing the same cached Lamport workspace, wrapping
+        # all 3 slots so a post-FP32 BF16 clear is actually read back and checked.
+        hq = 6144 // world_size
+        hk = 1024 // world_size
+        for call_idx, (num_tokens, dtype, tol) in enumerate(
+            (
+                (333, torch.bfloat16, 3e-2),
+                (128, torch.float32, 1e-4),
+                (333, torch.bfloat16, 3e-2),
+                (333, torch.float32, 1e-4),
+                (128, torch.bfloat16, 3e-2),
+            )
+        ):
+            set_random_seed(seed + 200 + call_idx)
+            qw_full = torch.randn(6144, dtype=dtype, device="cuda")
+            kw_full = torch.randn(1024, dtype=dtype, device="cuda")
+            qw_shard = qw_full[local_rank * hq : (local_rank + 1) * hq]
+            kw_shard = kw_full[local_rank * hk : (local_rank + 1) * hk]
+
+            torch.manual_seed(seed + 3000 + call_idx * 10 + local_rank)
+            qkv = torch.randn(num_tokens, hq + 2 * hk, dtype=dtype, device="cuda")
+            ref_q, ref_k = rms_norm_tp._minimax_qk_norm_tp_eager(
+                qkv.clone(), qw_shard, kw_shard, hq, hk, world_size, eps
+            )
+            fused_q, fused_k = torch.ops._C.minimax_allreduce_rms_qk(
+                qkv.clone(),
+                qw_shard,
+                kw_shard,
+                workspace,
+                hq,
+                hk,
+                local_rank,
+                world_size,
+                eps,
+            )
+            torch.accelerator.synchronize()
+            torch.testing.assert_close(fused_q, ref_q, atol=tol, rtol=tol)
+            torch.testing.assert_close(fused_k, ref_k, atol=tol, rtol=tol)
+    finally:
+        cleanup_dist_env_and_memory()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="CUDA required",
+)
+def test_minimax_reduce_rms_scalar_lamport_clear():
+    """Regression test for scalar Lamport clear sizing and workspace reuse."""
+    import uuid
+
+    world_size = 2
+    num_gpus = current_platform.device_count()
+    if num_gpus < world_size:
+        pytest.skip(f"Need >= {world_size} GPUs, have {num_gpus}")
+    if not (
+        torch.cuda.can_device_access_peer(0, 1)
+        and torch.cuda.can_device_access_peer(1, 0)
+    ):
+        pytest.skip("Bidirectional CUDA P2P access required for Lamport IPC")
+    spawn(
+        _worker_scalar_lamport_clear_and_reuse,
+        args=(world_size, uuid.uuid4().hex, 42, 1e-6),
+        nprocs=world_size,
+        join=True,
+    )
+
+
 @pytest.mark.skipif(
     not (current_platform.is_cuda_alike() or current_platform.is_xpu())
     or not HAS_TRITON,
