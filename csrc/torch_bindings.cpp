@@ -1133,20 +1133,20 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                 Tensor! device_global_indices,"
       "                 Tensor! lru_slots,"
       "                 Tensor? request_state_indices,"
-      "                 int region_stride,"
+      "                 int hot_buffer_stride,"
       "                 int max_union_rows,"
       "                 Tensor(a!)? stats=None,"
       "                 Tensor(b!)? attention_indices=None,"
       "                 int attention_block_stride=0,"
       "                 Tensor? request_ids=None,"
-      "                 Tensor? source_block_table=None,"
-      "                 int source_block_size=0,"
+      "                 Tensor? host_block_table=None,"
+      "                 int host_block_size=0,"
       "                 Tensor(c!)? valid_counts=None,"
       "                 Tensor(d!)? swap_host_physical_rows=None,"
       "                 Tensor(e!)? swap_device_physical_rows=None,"
       "                 Tensor(f!)? swap_counts=None,"
-      "                 Tensor? resident_block_table=None,"
-      "                 int resident_block_size=0,"
+      "                 Tensor? device_block_table=None,"
+      "                 int device_block_size=0,"
       "                 Tensor? num_valid_rows=None) -> ()");
 
   ops.def(
@@ -1155,7 +1155,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                                   Tensor req_id_per_token,"
       "                                   Tensor written_slots,"
       "                                   int num_state_rows,"
-      "                                   int region_stride) -> ()");
+      "                                   int hot_buffer_stride) -> ()");
 
   ops.def(
       "hisparse_gather_plan(Tensor host_cache,"

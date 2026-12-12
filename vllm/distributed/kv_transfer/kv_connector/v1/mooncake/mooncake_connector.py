@@ -35,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     check_compressed_kernel_split,
     get_current_attn_backends,
     get_current_attn_backends_and_specs,
+    sliding_window_transfer_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -62,6 +63,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend impo
     TransferBackend,
     TransferOp,
     TransferState,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.factory import (
+    create_transfer_backend,
+    resolve_transfer_engine,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.te import (
     TransferEngineBackend,
@@ -124,15 +129,25 @@ _PULL_LOST_EVENTS: Final[int] = zmq.EVENT_DISCONNECTED | zmq.EVENT_CONNECT_RETRI
 _PULL_HEARTBEAT_IVL_MS: Final[int] = 2000
 _PULL_HEARTBEAT_TIMEOUT_MS: Final[int] = 10000
 
-try:
-    from mooncake.engine import TransferEngine
-except ImportError:
-    logger.warning(
-        "Please install mooncake by following the instructions at "
-        "https://github.com/kvcache-ai/Mooncake/blob/main/doc/en/build.md "
-        "to run VLLM with MooncakeTransferEngine."
-    )
-    TransferEngine = None
+
+def _load_transfer_engine() -> type | None:
+    """Imports the classic engine only when the TE backend is selected.
+
+    The TENT module and the engine bundled with older Mooncake releases link
+    different asio builds, so loading the classic engine on a TENT worker can
+    make `import tent` fail with an undefined symbol.
+    """
+    try:
+        from mooncake.engine import TransferEngine
+    except ImportError:
+        logger.warning(
+            "Please install mooncake by following the instructions at "
+            "https://github.com/kvcache-ai/Mooncake/blob/main/doc/en/build.md "
+            "to run VLLM with MooncakeTransferEngine."
+        )
+        return None
+    return TransferEngine
+
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -736,6 +751,8 @@ class MooncakeXferResponse(
     # after seeing it, so a P that predates this field always gets it.
     layout_id: int = 0
     covered_layers: list[str] = msgspec.field(default_factory=list)
+    # Producer KV checksums of ok_reqs, keyed by decode req id.
+    kv_checksums: dict[ReqId, bytes] | None = None
 
 
 class MooncakeLeaseHeartbeat(
@@ -797,6 +814,7 @@ class SendBlockMeta:
     need_send: int = 0
     sent: int = 0
     sending: int = 0
+    kv_checksums: bytes | None = None
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -806,6 +824,8 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         self.reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]] = defaultdict(dict)
         self.reqs_to_send: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
         self.reqs_not_processed: set[TransferId] = set()
+        # KV checksums of finished reqs_to_send, sent to D with their KV.
+        self.kv_checksums: dict[ReqId, bytes] = {}
         # D side: lease renewals to send this step, by remote P engine.
         self.lease_heartbeats: dict[EngineId, LeaseHeartbeat] = {}
         self.requests: tuple[PushReqMeta, ...] = ()
@@ -1585,18 +1605,8 @@ class MooncakeConnectorScheduler:
         self._lease_reqs: dict[ReqId, tuple[EngineId, str, TransferId]] = {}
         self._last_heartbeat_time = 0.0
 
-        # Compute sliding window block counts per KV cache group.
-        sw_sizes_tokens: list[tuple[int, int]] = [
-            (p.sliding_window, g.block_size)
-            if isinstance(p := g.manager_config.params, SlidingWindowManager.Params)
-            else (0, self.block_size)
-            for g in kv_cache_config.transfer_groups
-        ]
-        # cdiv(n_tokens, block_size) gives blocks/window; add 1 to
-        # conservatively account for boundary overlap.
         self.blocks_per_sw = [
-            cdiv(n_tokens, block_size) + 1 if n_tokens else 0
-            for n_tokens, block_size in sw_sizes_tokens
+            sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
         ]
         if self._layerwise:
             self._prefill_requests: dict[str, Request] = {}
@@ -1926,6 +1936,8 @@ class MooncakeConnectorScheduler:
                     load_remote_cache=False,
                 )
             self._reqs_need_send.clear()
+            # Sent to D on the MooncakeXferResponse that reports the transfer.
+            meta.kv_checksums = scheduler_output.kv_checksums_to_send or {}
             meta.reqs_not_processed = self._reqs_not_processed
             self._reqs_not_processed = set()
 
@@ -2064,9 +2076,6 @@ class MooncakeConnectorWorker:
         kv_cache_config: "KVCacheConfig",
     ):
         self._layerwise = _use_layerwise(vllm_config.kv_transfer_config)
-        if TransferEngine is None:
-            logger.error("Mooncake is not available")
-            raise RuntimeError("Mooncake is not available")
         logger.info("Initializing Mooncake Transfer Engine worker %s", engine_id)
 
         self.vllm_config = vllm_config
@@ -2113,14 +2122,27 @@ class MooncakeConnectorWorker:
         device_name = kv_transfer_config.kv_connector_extra_config.get(  # type: ignore[union-attr]
             "device_name", ""
         )
+        self._transfer_engine = resolve_transfer_engine(
+            kv_transfer_config.kv_connector_extra_config
+        )
+        engine_cls = _load_transfer_engine() if self._transfer_engine == "te" else None
+        if self._transfer_engine == "te" and engine_cls is None:
+            logger.error("Mooncake is not available")
+            raise RuntimeError("Mooncake is not available")
         logger.info(
             "The Mooncake Transfer Engine is using %s as its protocol.", protocol
         )
-        self.transfer_backend: TransferBackend = TransferEngineBackend(
-            engine_cls=TransferEngine,
+        logger.info("The Mooncake connector is using %s.", self._transfer_engine)
+        self.transfer_backend: TransferBackend = create_transfer_backend(
+            self._transfer_engine,
+            engine_cls=engine_cls,
             hostname=self.hostname,
             protocol=protocol,
             device_name=device_name,
+            transfer_timeout_s=kv_transfer_config.kv_connector_extra_config.get(
+                "transfer_timeout_s"
+            ),
+            overrides=kv_transfer_config.kv_connector_extra_config.get("tent_config"),
         )
         self.rpc_port = self.transfer_backend.rpc_port
 
@@ -2238,6 +2260,9 @@ class MooncakeConnectorWorker:
         # thread. Never replaced, so that no addition is lost.
         self.finished_sending_reqs: set[ReqId] = set()
         self.finished_recving_reqs: set[ReqId] = set()
+        # D-side: producer KV checksums of loads, put by the receiver loop
+        # and reported by the next get_transfer_results.
+        self._received_kv_checksums: queue.Queue[tuple[ReqId, bytes]] = queue.Queue()
         # Written from the receiver loop, drained from the worker thread.
         self._invalid_block_ids: queue.Queue[set[int]] = queue.Queue()
         self._is_hma_required = len(kv_cache_config.kv_cache_groups) > 1
@@ -2710,77 +2735,84 @@ class MooncakeConnectorWorker:
                 else MooncakeXferResponseStatus.FINISH
             )
             ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
-            for task in done:
-                d_req_id, send_meta = task.result()
-                del pending_reqs[d_req_id]
-                # Do we still in reqs_need_send (not expired)?
-                if send_meta.transfer_id in self.reqs_need_send:
-                    # Mark it sending to avoid expiration.
-                    send_meta.sending += 1
-                    if not send_meta.need_send:
-                        self.resolve_need_send(
-                            send_meta, remote_tp_ranks, meta.remote_pp_size
+            try:
+                for task in done:
+                    d_req_id, send_meta = task.result()
+                    del pending_reqs[d_req_id]
+                    # Do we still in reqs_need_send (not expired)?
+                    if send_meta.transfer_id in self.reqs_need_send:
+                        # Mark it sending to avoid expiration.
+                        send_meta.sending += 1
+                        ready_reqs.append((d_req_id, send_meta))
+                        if not send_meta.need_send:
+                            self.resolve_need_send(
+                                send_meta, remote_tp_ranks, meta.remote_pp_size
+                            )
+                    else:
+                        # Otherwise (expired, very unlikely), just forget it.
+                        logger.warning(
+                            "Request %s expired before sending on P side.", d_req_id
                         )
-                    ready_reqs.append((d_req_id, send_meta))
-                else:
-                    # Otherwise (expired, very unlikely), just forget it.
-                    logger.warning(
-                        "Request %s expired before sending on P side.", d_req_id
-                    )
 
-            (
-                src_ptrs,
-                dst_ptrs,
-                lengths,
-                err_reqs,
-                err_msg,
-            ) = await self._build_transfer_params(
-                ready_reqs,
-                meta,
-                local_regions,
-                remote_regions,
-            )
-            err_req_set = set(err_reqs)
-            ok_ready_reqs = [
-                (d_req_id, send_meta)
-                for d_req_id, send_meta in ready_reqs
-                if d_req_id not in err_req_set
-            ]
-
-            if len(src_ptrs):
-                remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
-                transfer_err_msg = await self.sender_loop.run_in_executor(
-                    self._sender_executor,
-                    self._send_blocks,
-                    remote_session,
+                (
                     src_ptrs,
                     dst_ptrs,
                     lengths,
+                    err_reqs,
+                    err_msg,
+                ) = await self._build_transfer_params(
+                    ready_reqs,
+                    meta,
+                    local_regions,
+                    remote_regions,
                 )
-                if transfer_err_msg is not None:
-                    err_msg = (
-                        transfer_err_msg
-                        if err_msg is None
-                        else f"{err_msg}; {transfer_err_msg}"
+                err_req_set = set(err_reqs)
+                ok_ready_reqs = [
+                    (d_req_id, send_meta)
+                    for d_req_id, send_meta in ready_reqs
+                    if d_req_id not in err_req_set
+                ]
+
+                if len(src_ptrs):
+                    remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+                    transfer_err_msg = await self.sender_loop.run_in_executor(
+                        self._sender_executor,
+                        self._send_blocks,
+                        remote_session,
+                        src_ptrs,
+                        dst_ptrs,
+                        lengths,
                     )
-                    err_reqs = list(err_reqs)
-                    for d_req_id, _ in ok_ready_reqs:
-                        err_reqs.append(d_req_id)
-                        err_req_set.add(d_req_id)
-                    ok_ready_reqs = []
+                    if transfer_err_msg is not None:
+                        err_msg = (
+                            transfer_err_msg
+                            if err_msg is None
+                            else f"{err_msg}; {transfer_err_msg}"
+                        )
+                        err_reqs = list(err_reqs)
+                        for d_req_id, _ in ok_ready_reqs:
+                            err_reqs.append(d_req_id)
+                            err_req_set.add(d_req_id)
+                        ok_ready_reqs = []
 
-            for d_req_id, send_meta in ready_reqs:
-                send_meta.sending -= 1
+                for d_req_id, send_meta in ready_reqs:
+                    if d_req_id in err_req_set:
+                        continue
 
-                if d_req_id in err_req_set:
-                    continue
-
-                send_meta.sent += 1
-                if (
-                    send_meta.sent == send_meta.need_send
-                    and self.reqs_need_send.pop(send_meta.transfer_id, None) is not None
-                ):
-                    self.finished_sending_reqs.add(send_meta.p_req_id)
+                    send_meta.sent += 1
+                    if (
+                        send_meta.sent == send_meta.need_send
+                        and self.reqs_need_send.pop(send_meta.transfer_id, None)
+                        is not None
+                    ):
+                        self.finished_sending_reqs.add(send_meta.p_req_id)
+            except BaseException:
+                for task in wait_tasks:
+                    task.cancel()
+                raise
+            finally:
+                for _, send_meta in ready_reqs:
+                    send_meta.sending -= 1
 
             response = MooncakeXferResponse(
                 status=response_status,
@@ -2788,6 +2820,12 @@ class MooncakeConnectorWorker:
                 err_reqs=err_reqs or None,
                 err_msg=err_msg,
                 layout_id=meta.layout_id,
+                kv_checksums={
+                    d_req_id: send_meta.kv_checksums
+                    for d_req_id, send_meta in ok_ready_reqs
+                    if send_meta.kv_checksums is not None
+                }
+                or None,
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
@@ -3710,6 +3748,11 @@ class MooncakeConnectorWorker:
         to track which workers are done.
         """
         finished_sending_reqs, finished_recving_reqs = self.get_finished()
+        kv_checksums: dict[ReqId, bytes] = {}
+        while not self._received_kv_checksums.empty():
+            req_id, checksums = self._received_kv_checksums.get_nowait()
+            # Every producer worker sending to this one sends the same.
+            kv_checksums[req_id] = checksums
 
         failed_recving_reqs: set[ReqId] = set()
         while True:
@@ -3722,6 +3765,7 @@ class MooncakeConnectorWorker:
             finished_sending=set(finished_sending_reqs or ()),
             finished_recving=set(finished_recving_reqs or ()),
             failed_recving=failed_recving_reqs,
+            kv_checksums=kv_checksums,
         )
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
@@ -3913,9 +3957,12 @@ class MooncakeConnectorWorker:
             )
         ok_reqs: list[ReqId] = response.ok_reqs or []
 
+        kv_checksums = response.kv_checksums or {}
         for req_id in ok_reqs:
             pull_meta = pull_metas.pop(req_id, None)
             if pull_meta is not None:
+                if (checksums := kv_checksums.get(req_id)) is not None:
+                    self._received_kv_checksums.put((pull_meta.d_req_id, checksums))
                 self._complete_pull_task(pull_meta)
 
         if ok_reqs:
@@ -4130,6 +4177,7 @@ class MooncakeConnectorWorker:
                 send_meta = self.reqs_need_send[transfer_id]
                 send_meta.p_req_id = p_req_id
                 send_meta.local_block_ids = block_ids
+                send_meta.kv_checksums = metadata.kv_checksums.get(p_req_id)
                 send_meta.expire_time = time.perf_counter() + (
                     self._kv_lease_duration or envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
                 )

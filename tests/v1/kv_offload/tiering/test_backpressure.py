@@ -255,7 +255,7 @@ class TestIdleDecay:
     def test_update_ignores_jobs_that_wrote_nothing(self):
         """A store that wrote nothing is not a latency sample."""
         bp = self._make_detector()
-        bp.update(time.monotonic() - 1.0, 0)
+        bp.update(1.0, 0)
         assert bp._completions == 0
         assert bp.store_latency_ema == 0.0
 
@@ -406,6 +406,30 @@ class TestBackpressure:
 
         assert bp.store_latency_ema > _BP_HIGH_WATER_S
         assert bp.is_under_pressure() is True
+
+    @pytest.mark.parametrize("finish_after_s, pressured", [(0.001, False), (0.1, True)])
+    def test_latency_ends_when_the_tier_finished_not_when_polled(
+        self, setup, finish_after_s, pressured
+    ):
+        """Latency is measured to when the tier finished the store, so a fast
+        store collected late (e.g. one engine step later) is not pressure."""
+        bp = _ema_detector(self.tier)
+        for i in range(_BP_WARMUP):
+            self._store_blocks(to_keys([200 + i]))
+            self._backdate_held_jobs(0.001)
+            self.tier.release_jobs()
+            self._simulate_on_schedule_end()
+
+        # Polled 0.1s after submit, which alone is above high water.
+        self._store_blocks(to_keys([100]))
+        self._backdate_held_jobs(0.1)
+        for result in self.tier._held_jobs:
+            submit_time = self.manager._jobs[result.job_id].transfer_job.submit_time
+            result.finished_at = submit_time + finish_after_s
+        self.tier.release_jobs()
+        self._simulate_on_schedule_end()
+
+        assert bp.is_under_pressure() is pressured
 
     def test_pressure_clears_below_low_water(self, setup):
         bp = _ema_detector(self.tier)

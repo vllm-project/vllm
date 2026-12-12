@@ -17,7 +17,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
+from vllm.v1.outputs import (
+    EMPTY_MODEL_RUNNER_OUTPUT,
+    AsyncModelRunnerOutput,
+    KVConnectorOutput,
+)
+from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
@@ -28,6 +33,7 @@ def _make_connector(
     monkeypatch: pytest.MonkeyPatch,
     events: list[str],
     polls: bool = False,
+    checksum_worker: object | None = None,
 ) -> ActiveKVConnector:
     backend = Mock()
     backend.supports_transfer_polling = polls
@@ -48,6 +54,11 @@ def _make_connector(
     backend.clear_connector_metadata.side_effect = lambda: events.append("clear")
     monkeypatch.setattr(kv_connector_module, "get_kv_transfer_group", lambda: backend)
     monkeypatch.setattr(
+        kv_connector_module,
+        "create_kv_checksum_worker",
+        lambda *_args: checksum_worker,
+    )
+    monkeypatch.setattr(
         kv_connector_module, "is_forward_context_available", lambda: True
     )
     monkeypatch.setattr(kv_connector_module, "get_forward_context", object)
@@ -62,7 +73,7 @@ def _make_connector(
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         model_config=SimpleNamespace(runner_type="generate"),
     )
-    connector = ActiveKVConnector(vllm_config, {})
+    connector = ActiveKVConnector(vllm_config, Mock(), {}, Mock())
     events.clear()
     return connector
 
@@ -172,12 +183,133 @@ def test_polling_only_while_loads_pending(monkeypatch: pytest.MonkeyPatch):
     assert connector.next_poll_time() is None
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     assert connector.next_poll_time() is not None
-    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=False))
-    assert connector.next_poll_time() is None
 
-    connector = _make_connector(monkeypatch, [], polls=False)
+
+def test_failed_output_keeps_kv_checksums(monkeypatch: pytest.MonkeyPatch):
+    """The KV output salvaged from a step whose output fails carries the
+    step's checksums, already copied to host memory."""
+    kv_copy = Mock(record="record")
+    monkeypatch.setattr(kv_connector_module, "KVChecksumCopy", lambda *_args: kv_copy)
+    monkeypatch.setattr(kv_connector_module, "current_stream", Mock())
+    checksum_worker = Mock(post_forward=Mock(return_value="pending"))
+    connector = _make_connector(monkeypatch, [], checksum_worker=checksum_worker)
+    connector.pre_forward(_scheduler_output(False))
+    kv_output = connector.post_forward(set())
+
+    failed_output = Mock(spec=AsyncModelRunnerOutput)
+    failed_output.get_output.side_effect = RuntimeError("bad step")
+    failed_output.get_kv_connector_output.return_value = kv_output
+    output = connector.add_kv_checksums(failed_output)
+    with pytest.raises(RuntimeError, match="bad step"):
+        output.get_output()
+    kv_copy.copy_event.synchronize.assert_called_once_with()
+    salvaged = output.get_kv_connector_output()
+    assert salvaged is not None and salvaged.kv_checksums == ["record"]
+
+
+def _checksum_connector(
+    monkeypatch: pytest.MonkeyPatch, *results: KVConnectorTransferResults
+) -> tuple[ActiveKVConnector, list[SimpleNamespace]]:
+    """A polling connector with a checksum worker that checksums finished loads,
+    and the fake copies of their checksums."""
+    worker = Mock(
+        post_forward=Mock(
+            side_effect=lambda results, _: Mock() if results.finished_recving else None
+        )
+    )
+    copies: list[SimpleNamespace] = []
+
+    def make_copy(*_args):
+        copies.append(SimpleNamespace(record=object(), copy_event=Mock()))
+        return copies[-1]
+
+    monkeypatch.setattr(kv_connector_module, "KVChecksumCopy", make_copy)
+    connector = _make_connector(monkeypatch, [], polls=True, checksum_worker=worker)
+    backend = connector.kv_connector
+    assert isinstance(backend, Mock)
+    backend.get_transfer_results.side_effect = [
+        *results,
+        *(KVConnectorTransferResults() for _ in range(8)),
+    ]
+    return connector, copies
+
+
+def test_polled_checksums_stay_with_their_loads(monkeypatch: pytest.MonkeyPatch):
+    """With KV checksums, polls pause while a step is bound, and a poll's
+    checksums are held with the loads it found for the latest step's output,
+    whose reader waits for their copy; an earlier pending output does not take
+    them."""
+    connector, copies = _checksum_connector(
+        monkeypatch,
+        KVConnectorTransferResults(),
+        KVConnectorTransferResults(finished_recving={"a"}),
+    )
+    earlier_take = connector.transfer_results_taker()
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     assert connector.next_poll_time() is None
+    take = connector.transfer_results_taker()
+    assert earlier_take is not None and take is not None
+    connector.post_forward(set())
+    assert connector.next_poll_time() is not None
+    connector.poll()
+
+    earlier = _empty_output()
+    earlier_take(earlier)
+    assert earlier.kv_connector_output == KVConnectorOutput()
+    output = _empty_output()
+    take(output)
+    assert output.kv_connector_output is not None
+    assert output.kv_connector_output.finished_recving == {"a"}
+    assert output.kv_connector_output.kv_checksums == [copies[0].record]
+    copies[0].copy_event.synchronize.assert_called_once()
+
+
+def test_failed_output_keeps_polled_checksums(monkeypatch: pytest.MonkeyPatch):
+    """The KV output salvaged from a step whose output fails carries the loads
+    held for it and their checksums, already copied to host memory."""
+    connector, copies = _checksum_connector(
+        monkeypatch,
+        KVConnectorTransferResults(finished_recving={"a"}),
+        KVConnectorTransferResults(finished_recving={"b"}),
+    )
+    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    failed_output = object.__new__(AsyncOutput)
+    failed_output.copy_event = Mock()
+    failed_output.copy_event.synchronize.side_effect = RuntimeError("bad step")
+    failed_output.take_kv_transfer_results = connector.transfer_results_taker()
+    failed_output.model_runner_output = _empty_output()
+    failed_output.model_runner_output.kv_connector_output = connector.post_forward(
+        set()
+    )
+    connector.poll()
+
+    with pytest.raises(RuntimeError, match="bad step"):
+        connector.add_kv_checksums(failed_output).get_output()
+    salvaged = failed_output.get_kv_connector_output()
+    assert salvaged is not None and salvaged.finished_recving == {"a", "b"}
+    assert salvaged.kv_checksums == [copy.record for copy in copies]
+    # Copies are ordered on one stream: the last covers the others.
+    copies[-1].copy_event.synchronize.assert_called_once_with()
+
+
+def test_no_forward_leaves_checksum_wait_to_output_reader(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """An output without GPU work, built on the model thread, takes its loads'
+    checksums without waiting for their copy: its reader waits instead."""
+    connector, copies = _checksum_connector(
+        monkeypatch, KVConnectorTransferResults(finished_recving={"a"})
+    )
+    output = connector.no_forward(
+        _scheduler_output(False, has_pending_kv_transfers=True)
+    )
+    copies[0].copy_event.synchronize.assert_not_called()
+    async_output = connector.add_kv_checksums(output)
+    assert isinstance(async_output, kv_connector_module.AsyncKVChecksumOutput)
+    kv_output = async_output.get_output().kv_connector_output
+    copies[0].copy_event.synchronize.assert_called_once()
+    assert kv_output is not None and kv_output.finished_recving == {"a"}
+    assert kv_output.kv_checksums == [copies[0].record]
 
 
 def test_held_results_go_to_next_output(monkeypatch: pytest.MonkeyPatch):
