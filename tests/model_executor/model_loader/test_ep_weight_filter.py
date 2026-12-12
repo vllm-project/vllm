@@ -506,3 +506,195 @@ class TestEpFilterOnSyntheticMoeWeights:
         # Experts 2, 3, 4 are on rank 0's plain partition and stay filtered.
         expert_names = {n for n in loaded if parse_expert_id(n) is not None}
         assert len(expert_names) == 5 * 3
+
+
+# ---------------------------------------------------------------------------
+# Unit tests for DefaultModelLoader._init_ep_weight_filter
+# ---------------------------------------------------------------------------
+
+
+class _DummyMoEExperts(torch.nn.Module):
+    def __init__(self, num_logical_experts: int):
+        super().__init__()
+        self.num_logical_experts = num_logical_experts
+
+
+class _DummyMoEDraftModel(torch.nn.Module):
+    """Minimal MoE draft model implementing the MixtureOfExperts protocol."""
+
+    def __init__(self, num_logical_experts: int, num_redundant_experts: int = 0):
+        super().__init__()
+        self.experts = _DummyMoEExperts(num_logical_experts)
+        self.expert_weights = []
+        self.moe_layers = [self.experts]
+        self.num_moe_layers = 1
+        self.num_expert_groups = 1
+        self.num_logical_experts = num_logical_experts
+        self.num_physical_experts = num_logical_experts + num_redundant_experts
+        self.num_local_physical_experts = self.num_physical_experts
+        self.num_routed_experts = num_logical_experts
+        self.num_shared_experts = 0
+        self.num_redundant_experts = num_redundant_experts
+
+    def set_eplb_state(
+        self,
+        expert_load_view: torch.Tensor,
+        logical_to_physical_map: torch.Tensor,
+        logical_replica_count: torch.Tensor,
+    ) -> None:
+        del expert_load_view, logical_to_physical_map, logical_replica_count
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        self.num_physical_experts = num_physical_experts
+        self.num_local_physical_experts = num_local_physical_experts
+
+
+class _DummyHeterogeneousMoEModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layer0 = _DummyMoEExperts(64)
+        self.layer1 = _DummyMoEExperts(128)
+
+
+class _DummyDenseStageModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = torch.nn.Linear(4, 4)
+
+
+class _FakeModelConfig:
+    """Minimal ModelConfig stand-in carrying the target checkpoint expert count."""
+
+    def __init__(self, num_experts: int):
+        self._num_experts = num_experts
+        self.is_moe = num_experts > 0
+
+    def get_num_experts(self) -> int:
+        return self._num_experts
+
+
+class _FakeGroup:
+    def __init__(self, rank: int):
+        self.rank_in_group = rank
+
+
+class TestDefaultModelLoaderEpWeightFilter:
+    """Regression tests for #70841: DefaultModelLoader._init_ep_weight_filter
+    must size the filter from the instantiated model's expert count."""
+
+    def _run_init_filter(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        model: torch.nn.Module,
+        *,
+        config_num_experts: int,
+        ep_size: int,
+        ep_rank: int,
+        enable_eplb: bool = False,
+        num_redundant_experts: int = 0,
+    ):
+        from types import SimpleNamespace
+
+        from vllm.config.load import LoadConfig
+        from vllm.config.parallel import EPLBConfig, ParallelConfig
+        from vllm.model_executor.model_loader.default_loader import (
+            DefaultModelLoader,
+        )
+
+        if enable_eplb:
+            monkeypatch.setattr(
+                "vllm.config.parallel.current_platform.supports_eplb",
+                lambda: True,
+            )
+        parallel_config = ParallelConfig(
+            data_parallel_size=ep_size,
+            enable_expert_parallel=True,
+            enable_ep_weight_filter=True,
+            enable_eplb=enable_eplb,
+            eplb_config=EPLBConfig(num_redundant_experts=num_redundant_experts),
+        )
+        fake_vllm_config = SimpleNamespace(parallel_config=parallel_config)
+
+        monkeypatch.setattr(
+            "vllm.config.get_current_vllm_config", lambda: fake_vllm_config
+        )
+        monkeypatch.setattr(
+            "vllm.distributed.get_dp_group", lambda: _FakeGroup(ep_rank)
+        )
+
+        loader = DefaultModelLoader(LoadConfig())
+        loader._init_ep_weight_filter(model, _FakeModelConfig(config_num_experts))
+        return loader
+
+    def test_dspark_draft_uses_model_expert_count_not_target_config(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """In-checkpoint DSpark draft (128 experts) loaded with target config
+        (384 experts) under EP=8 must partition [0, 128) across all ranks."""
+        model = _DummyMoEDraftModel(num_logical_experts=128)
+        all_ids: set[int] = set()
+        for rank in range(8):
+            loader = self._run_init_filter(
+                monkeypatch,
+                model,
+                config_num_experts=384,
+                ep_size=8,
+                ep_rank=rank,
+            )
+            assert loader.ep_filter_enabled
+            assert loader.local_expert_ids == set(range(rank * 16, (rank + 1) * 16))
+            all_ids |= loader.local_expert_ids
+
+        assert all_ids == set(range(128))
+
+    def test_dspark_draft_with_eplb_uses_model_expert_count(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """With draft EPLB enabled, the layout check and EPLB filter set must
+        use the draft's 128 logical experts rather than the target's 384."""
+        model = _DummyMoEDraftModel(num_logical_experts=128, num_redundant_experts=8)
+        loader = self._run_init_filter(
+            monkeypatch,
+            model,
+            config_num_experts=384,
+            ep_size=8,
+            ep_rank=7,
+            enable_eplb=True,
+            num_redundant_experts=8,
+        )
+        assert loader.ep_filter_enabled
+        assert loader.local_expert_ids == compute_eplb_local_expert_ids(
+            128, 8, ep_size=8, ep_rank=7
+        )
+
+    def test_heterogeneous_moe_disables_filter(self, monkeypatch: pytest.MonkeyPatch):
+        """Layers with different routed expert counts must disable filtering."""
+        model = _DummyHeterogeneousMoEModel()
+        loader = self._run_init_filter(
+            monkeypatch,
+            model,
+            config_num_experts=128,
+            ep_size=4,
+            ep_rank=1,
+        )
+        assert loader.ep_filter_enabled
+        assert loader.local_expert_ids is None
+
+    def test_dense_stage_falls_back_to_config_expert_count(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A dense-only pipeline stage falls back to model_config.get_num_experts."""
+        model = _DummyDenseStageModel()
+        loader = self._run_init_filter(
+            monkeypatch,
+            model,
+            config_num_experts=64,
+            ep_size=4,
+            ep_rank=2,
+        )
+        assert loader.ep_filter_enabled
+        assert loader.local_expert_ids == set(range(32, 48))
