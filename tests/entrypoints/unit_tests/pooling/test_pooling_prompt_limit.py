@@ -4,14 +4,23 @@
 
 The fan-out bound was originally only applied to /v1/completions
 (CVE-2026-73559). These tests verify it is now also enforced on
-/score, /rerank, /pooling, and /classify request models.
+/score, /rerank, /pooling, /classify, /v1/embeddings, and /v2/embed request
+models.
 """
 
 import pytest
+from pydantic import TypeAdapter
 
 from vllm import envs
 from vllm.entrypoints.pooling.classify.protocol import (
     ClassificationCompletionRequest,
+)
+from vllm.entrypoints.pooling.embed.protocol import (
+    CohereEmbedRequest,
+    EmbeddingBatchChatInputRequest,
+    EmbeddingBatchChatRequest,
+    EmbeddingChatRequest,
+    EmbeddingRequest,
 )
 from vllm.entrypoints.pooling.pooling.protocol import (
     IOProcessorRequest,
@@ -151,3 +160,72 @@ class TestClassifyPromptLimit:
 
         req = ClassificationCompletionRequest(model="m", input=["x"] * 5)
         assert len(req.input) == 5
+
+
+_CONVERSATION = [{"role": "user", "content": "hi"}]
+
+
+class TestEmbedPromptLimit:
+    """Batched chat embeddings and Cohere embed reject oversized lists."""
+
+    def test_batch_chat_messages_limit(self, monkeypatch):
+        monkeypatch.setenv("VLLM_MAX_COMPLETION_PROMPTS", "5")
+        _clear_envs_cache()
+
+        req = EmbeddingBatchChatRequest(model="m", messages=[_CONVERSATION] * 5)
+        assert len(req.messages) == 5
+        with pytest.raises(VLLMValidationError, match="messages list length 6"):
+            EmbeddingBatchChatRequest(model="m", messages=[_CONVERSATION] * 6)
+
+    def test_batch_chat_input_limit(self, monkeypatch):
+        monkeypatch.setenv("VLLM_MAX_COMPLETION_PROMPTS", "5")
+        _clear_envs_cache()
+
+        req = EmbeddingBatchChatInputRequest.model_validate(
+            {"model": "m", "input": [_CONVERSATION] * 5}
+        )
+        assert len(req.messages) == 5
+        with pytest.raises(VLLMValidationError, match="input list length 6"):
+            EmbeddingBatchChatInputRequest.model_validate(
+                {"model": "m", "input": [_CONVERSATION] * 6}
+            )
+
+    @pytest.mark.parametrize("field", ["messages", "input"])
+    def test_embedding_request_rejects_batch_chat(self, monkeypatch, field):
+        monkeypatch.setenv("VLLM_MAX_COMPLETION_PROMPTS", "5")
+        _clear_envs_cache()
+        adapter = TypeAdapter(EmbeddingRequest)
+
+        req = adapter.validate_python({"model": "m", field: [_CONVERSATION] * 5})
+        assert len(req.messages) == 5
+        with pytest.raises(VLLMValidationError) as exc_info:
+            adapter.validate_python({"model": "m", field: [_CONVERSATION] * 6})
+        assert exc_info.value.parameter == field
+
+    def test_single_chat_unaffected(self, monkeypatch):
+        """The limit counts conversations, not turns in one conversation."""
+        monkeypatch.setenv("VLLM_MAX_COMPLETION_PROMPTS", "5")
+        _clear_envs_cache()
+
+        req = TypeAdapter(EmbeddingRequest).validate_python(
+            {"model": "m", "messages": _CONVERSATION * 6}
+        )
+        assert isinstance(req, EmbeddingChatRequest)
+        assert len(req.messages) == 6
+
+    @pytest.mark.parametrize(
+        ("field", "item"),
+        [
+            ("texts", "x"),
+            ("images", "data:image/png;base64,AA=="),
+            ("inputs", {"content": [{"type": "text", "text": "x"}]}),
+        ],
+    )
+    def test_cohere_embed_limit(self, monkeypatch, field, item):
+        monkeypatch.setenv("VLLM_MAX_COMPLETION_PROMPTS", "5")
+        _clear_envs_cache()
+
+        req = CohereEmbedRequest(**{field: [item] * 5})
+        assert len(getattr(req, field)) == 5
+        with pytest.raises(VLLMValidationError, match=f"{field} list length 6"):
+            CohereEmbedRequest(**{field: [item] * 6})
