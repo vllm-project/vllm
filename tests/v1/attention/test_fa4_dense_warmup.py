@@ -25,6 +25,7 @@ def _config():
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
+            max_model_len=8192,
             rswa_window=None,
             hf_text_config=SimpleNamespace(attn_logit_softcapping=None),
         ),
