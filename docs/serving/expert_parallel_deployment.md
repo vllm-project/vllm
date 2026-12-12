@@ -576,6 +576,19 @@ of masking the rank. Other backends, including `deepep_low_latency`, reject it.
 A value that is too short can treat a peer that is only slow, for example one
 compiling kernels on its first step, as failed.
 
+With fault tolerance enabled, vLLM warns at startup when a timeout that reports
+a peer fault (the all2all kernel timeout, `--cpu-distributed-timeout-seconds`,
+`VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`) is not shorter than
+`engine_recovery_timeout_sec`, or when a kernel or CPU timeout is not shorter
+than `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`. The all2all timeout is
+`--all2all-timeout-seconds` when set, otherwise the backend default.
+With a non-elastic group, the `torch_nccl` EPLB communicator uses a torch NCCL
+process group; the NCCL watchdog aborts the process on a failed collective, so
+it cannot be used with fault tolerance. Use `nixl` or, with a non-elastic group,
+`torch_gloo` instead. `pynccl` uses a raw NCCL communicator and is not subject
+to that watchdog. Elastic EP rejects `torch_gloo` and promotes `torch_nccl` to
+`pynccl`.
+
 ### Coordinating recovery
 
 Send recovery instructions to `POST /v1/fault_tolerance/apply`, then poll
