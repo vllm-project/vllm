@@ -39,8 +39,8 @@ The longer match wins. The draft always has `num_speculative_tokens` tokens; slo
 
 Seeded sampling isn't reproducible with suffix decoding: drafts come from previously finished requests, and with adaptive verification the number of verified slots depends on the batch. For reproducible seeded sampling, set `suffix_decoding_corpus_tokens: 0` and leave adaptive verification off.
 
-!!! warning "The corpus is shared"
-    The corpus holds responses from all requests, whatever their `cache_salt` or LoRA adapter, and any request can draft from it. Drafts never change the output distribution, but how many are accepted shows in decode speed. Where requests must not influence each other, set `suffix_decoding_corpus_tokens: 0`.
+!!! warning "The corpus is shared like the prefix cache"
+    A request drafts only from responses of requests with the same `cache_salt` and LoRA adapter; requests with neither share one corpus. Drafts never change the output distribution, but how many are accepted shows in decode speed, so set `cache_salt` per tenant, as for prefix caching, where tenants must not see each other's responses through decode speed. All requests still share one ring, so one tenant's traffic can evict another's responses sooner, and with adaptive verification they share the acceptance statistics. Where requests must not influence each other at all, set `suffix_decoding_corpus_tokens: 0`.
 
 ## Adaptive verification
 
