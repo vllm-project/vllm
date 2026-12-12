@@ -3160,11 +3160,7 @@ class Scheduler(SchedulerInterface):
         reordered = list(head)
         for slot, source in zip(slots, order):
             reordered[slot] = head[source]
-        # One pass to drop the whole window, then re-insert in the new order;
-        # removing each request individually would be quadratic.
-        self.waiting.remove_requests(head)
-        for request in reversed(reordered):
-            self.waiting.prepend_request(request)
+        self.waiting.reorder_head(reordered)
 
     def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
         """self.waiting or self.async_kv_waiting, whichever head goes first."""
