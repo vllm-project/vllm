@@ -915,6 +915,7 @@ class Molmo2Attention(nn.Module):
             self.total_num_kv_heads,
             bias=config.qkv_bias,
             quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "qkv_proj"),
         )
 
         self.tp_rank: int | None = None
@@ -966,6 +967,7 @@ class Molmo2Attention(nn.Module):
             self.hidden_size,
             bias=False,
             quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "o_proj"),
         )
 
     def _apply_qk_norm(
@@ -1032,6 +1034,7 @@ class LanguageModelMLP(nn.Module):
         intermediate_size: int,
         hidden_act: str,
         quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
     ) -> None:
         super().__init__()
 
@@ -1040,6 +1043,7 @@ class LanguageModelMLP(nn.Module):
             [intermediate_size] * 2,
             bias=False,
             quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "up_gate_proj"),
         )
         # Activation function.
         assert hidden_act == "silu"
@@ -1050,6 +1054,7 @@ class LanguageModelMLP(nn.Module):
             input_dim,
             bias=False,
             quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "down_proj"),
         )
 
     def forward(
@@ -1087,6 +1092,7 @@ class Molmo2DecoderLayer(nn.Module):
             config.intermediate_size,
             config.hidden_act,
             quant_config,
+            prefix=maybe_prefix(prefix, "mlp"),
         )
 
         # LayerNorm
@@ -1174,6 +1180,7 @@ class Molmo2TextModel(nn.Module, SupportsQuant):
             self.embedding_size,
             text_config.hidden_size,
             quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
         decoder_layer = (
@@ -1190,7 +1197,7 @@ class Molmo2TextModel(nn.Module, SupportsQuant):
                 quant_config=quant_config,
                 prefix=prefix,
             ),
-            prefix=f"{prefix}.layers",
+            prefix=maybe_prefix(prefix, "layers"),
         )
 
         self.norm = RMSNorm(text_config.hidden_size, eps=text_config.layer_norm_eps)
@@ -2179,6 +2186,7 @@ class Molmo2ForConditionalGeneration(
             hf_text_config.vocab_size,
             hf_text_config.hidden_size,
             quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "lm_head"),
         )
         self.logits_processor = LogitsProcessor(hf_text_config.vocab_size)
 
