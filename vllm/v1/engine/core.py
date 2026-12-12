@@ -1463,6 +1463,10 @@ class EngineCoreProc(EngineCore):
                 executor_fail_callback,
                 internal_dp_balancing,
             )
+            connector = self.scheduler.get_kv_connector()
+            if connector is not None:
+                wake = (EngineCoreRequestType.WAKEUP, None)
+                connector.set_engine_wakeup(partial(self.input_queue.put_nowait, wake))
 
             # Initialize fault tolerance settings.
             self.enable_fault_tolerance = (
@@ -2079,7 +2083,10 @@ class EngineCoreProc(EngineCore):
             req, request_wave = request
             if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
                 return
-            self.add_request(req, request_wave)
+            try:
+                self.add_request(req, request_wave)
+            except VLLMValidationError as error:
+                self._handle_request_validation_error(req, error)
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
         elif request_type == EngineCoreRequestType.UTILITY:
@@ -2548,7 +2555,7 @@ class EngineCoreProc(EngineCore):
         self._send_error_outputs_to_client([request.request_id], request.client_index)
 
     def _handle_request_validation_error(
-        self, request: EngineCoreRequest, error: VLLMValidationError
+        self, request: EngineCoreRequest | Request, error: VLLMValidationError
     ) -> None:
         logger.info("Request %s failed validation: %s", request.request_id, error)
         self._send_finish_outputs_to_client(

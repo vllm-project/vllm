@@ -226,6 +226,7 @@ steps:
   - vllm/distributed/kv_transfer/kv_connector/v1/ssm_conv_transfer_utils.py
   - examples/disaggregated/disaggregated_serving/moriio_toy_proxy_server.py
   - tests/v1/kv_connector/unit/moriio/
+  - tests/v1/kv_connector/unit/hybrid_cache_utils.py
   - tests/v1/kv_connector/unit/utils.py
   - requirements/test/rocm.txt
   commands:
@@ -261,6 +262,31 @@ steps:
   # Fail loudly instead of skipping every test if the image lacks mori.
   - python3 -c "import mori"
   - pytest -v -s -rs tests/v1/kv_connector/unit/test_umbp_*.py
+
+- label: ":computer: (CPU) Peer L1 Connector Unit Tests"
+  key: peer-l1-connector-unit-cpu
+  automatic_shard: true
+  depends_on:
+  - image-build-cpu
+  device: cpu-small
+  timeout_in_minutes: 20
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/distributed/kv_transfer/kv_connector/v1/peer_l1/
+  - vllm/v1/core/kv_cache_coordinator.py
+  - vllm/v1/core/block_pool.py
+  - vllm/v1/core/kv_cache_utils.py
+  - vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_engine.py
+  - tests/v1/kv_connector/unit/peer_l1/
+  - tests/v1/kv_connector/unit/utils.py
+  - tests/v1/kv_connector/unit/hybrid_cache_utils.py
+  - tests/v1/core/test_prefix_caching.py
+  - tests/v1/core/utils.py
+  commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+  - >-
+    pytest -v -s
+    tests/v1/kv_connector/unit/peer_l1/
 
 - label: ":amd: (MI355 DPX) UMBP Connector Integration"
   key: amd-umbp-connector-integration-mi355

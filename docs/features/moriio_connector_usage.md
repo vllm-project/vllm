@@ -295,6 +295,53 @@ docker run \
     }'
 ```
 
+## Retaining replay tails
+
+`pd_replay_retention` (default `false`) lets the decode instance cache the
+sliding-window KV blocks that later prefix-cache hits on a prompt need. A
+later request can hit the prompt at its end, as in a follow-up turn, or just
+before its end, as in a resend. For each sliding-window cache group, the
+prefill instance keeps the blocks of the window before both positions until
+the decode instance has read them. The decode instance reads them together
+with the normal READ transfer and keeps them in its prefix cache. Full-attention
+groups transfer their normal prefix range. Startup memory planning reserves
+space for the retained blocks.
+
+Enable it in MoRIIO's `kv_connector_extra_config` on both PD instances,
+together with `"read_mode": true`. With `MultiConnector`, set it on the MoRIIO
+child. Requirements:
+
+- Prefix caching, and the `kv_producer` or `kv_consumer` role.
+- Full-attention and plain sliding-window cache groups only, with DCP and PCP
+  sizes of 1. WRITE mode and `DFlashSlidingWindowManager` groups are rejected.
+- Both instances must use the same cache-group block sizes, sliding windows,
+  hash lookahead and speculative decoding settings. The decode instance
+  rejects requests whose settings differ.
+- Prefill requests must use `max_tokens=1`; other values are rejected.
+- The router must forward the `pd_replay` field that prefill returns in
+  `kv_transfer_params` to decode unchanged. The example
+  `moriio_toy_proxy_server.py` copies only selected keys and must be adapted.
+
+A request with invalid `pd_replay` metadata is rejected without stopping the
+engine. If `kv_transfer_params` has no `remote_engine_id`, the decode instance
+computes the prompt itself.
+
+### DeepSeek-V4 SWA replay on ROCm
+
+With `"rebuild_sliding_window": true`, DeepSeek-V4 keeps its sliding-window
+cache and compressor states out of prefix caching and rebuilds them by
+recomputing the last window of each prefix hit, as described for the
+[UMBP connector](umbp_store_connector_usage.md#deepseek-v4-on-rocm). The value
+must be a JSON boolean (default `false`). It requires READ mode,
+`"pd_replay_retention": true` and a `kv_producer` or `kv_consumer` role. Set it
+on both PD instances; with `MultiConnector`, set it in every child's own
+`kv_connector_extra_config`.
+
+When decode reads KV from prefill, it also reads the live sliding window,
+including blocks below a decode-local prefix hit, so it does not replay. A
+local-only hit, or a READ with no external tokens, rebuilds the window by
+replay, and the rebuilt window is an approximation.
+
 ## Troubleshooting
 
 ### `availDevices.size() > 0` assertion failure
