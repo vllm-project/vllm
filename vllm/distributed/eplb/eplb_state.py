@@ -301,6 +301,8 @@ class EplbModelState:
         self,
         new_physical_to_logical_map: torch.Tensor,
         layer: int,
+        precomputed_logical: torch.Tensor | None = None,
+        precomputed_replica_count: torch.Tensor | None = None,
     ) -> None:
         """Per-layer version of _commit_eplb_maps used by async EPLB."""
         src = new_physical_to_logical_map
@@ -329,8 +331,14 @@ class EplbModelState:
         else:
             dst.copy_(src, non_blocking=True)
 
-        num_logical_experts = self.logical_to_physical_map.shape[1]
-        new_logical, new_replica_count = compute_logical_maps(src, num_logical_experts)
+        if precomputed_logical is not None and precomputed_replica_count is not None:
+            new_logical = precomputed_logical
+            new_replica_count = precomputed_replica_count
+        else:
+            num_logical_experts = self.logical_to_physical_map.shape[1]
+            new_logical, new_replica_count = compute_logical_maps(
+                src, num_logical_experts
+            )
         dst_l2p = self.logical_to_physical_map[layer]
         if PIN_MEMORY:
             if (
@@ -413,22 +421,44 @@ class EplbModelState:
     ) -> None:
         result = self.pending_result
         assert result is not None
-        if result.transfer_metadata is not None:
-            move_from_buffer(
-                expert_weights=self.model.expert_weights[result.layer_idx],
-                expert_weights_buffers=self.expert_buffer,
-                transfer_metadata=result.transfer_metadata,
-                new_indices=result.new_physical_to_logical_map.numpy(),
-                ep_rank=ep_rank,
-            )
+        if result.packed_layers is not None:
+            for item in result.packed_layers:
+                if item.dst_rows:
+                    copy_rows(
+                        self.model.expert_weights[item.layer_idx],
+                        item.dst_rows,
+                        self.expert_buffer,
+                        item.buf_src_rows,
+                    )
+                self._commit_eplb_maps_for_layer(
+                    item.new_physical_to_logical_map,
+                    item.layer_idx,
+                    precomputed_logical=item.logical_to_physical_map,
+                    precomputed_replica_count=item.logical_replica_count,
+                )
+            self.num_committed_layers += len(result.packed_layers)
+        else:
+            if result.transfer_metadata is not None:
+                move_from_buffer(
+                    expert_weights=self.model.expert_weights[result.layer_idx],
+                    expert_weights_buffers=self.expert_buffer,
+                    transfer_metadata=result.transfer_metadata,
+                    new_indices=result.new_physical_to_logical_map.numpy(),
+                    ep_rank=ep_rank,
+                )
 
-            self._commit_eplb_maps_for_layer(
-                result.new_physical_to_logical_map,
-                result.layer_idx,
-            )
-        self.num_committed_layers = result.layer_idx + 1
+                self._commit_eplb_maps_for_layer(
+                    result.new_physical_to_logical_map,
+                    result.layer_idx,
+                )
+            self.num_committed_layers = result.layer_idx + 1
 
-        if result.layer_idx == self.model.num_moe_layers - 1:
+        is_done = (
+            result.is_last
+            if result.packed_layers is not None
+            else (result.is_last or result.layer_idx == self.model.num_moe_layers - 1)
+        )
+        if is_done:
             self.rebalanced = False
 
         # Reset pending_result before unblocking the async worker
@@ -1512,7 +1542,15 @@ class EplbState:
                 if self._all_ranks_result_ready(ms):
                     result = ms.pending_result
                     assert result is not None
-                    if result.layer_idx == ms.model.num_moe_layers - 1:
+                    is_done = (
+                        result.is_last
+                        if result.packed_layers is not None
+                        else (
+                            result.is_last
+                            or result.layer_idx == ms.model.num_moe_layers - 1
+                        )
+                    )
+                    if is_done:
                         ms.rebalanced = False
                     ms.pending_result = None
                     result.consumed_event.record()

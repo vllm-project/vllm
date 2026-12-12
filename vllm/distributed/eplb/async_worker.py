@@ -14,7 +14,12 @@ from vllm.logger import init_logger
 from .eplb_utils import CpuGpuEvent, device_stream
 from .migration_scheduler import schedule_migration_batches_for_layers
 from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
-from .rebalance_execute import AsyncEplbLayerResult, transfer_layer
+from .rebalance_execute import (
+    AsyncEplbLayerResult,
+    plan_packed_layer_batches,
+    transfer_layer,
+    transfer_packed_layers,
+)
 
 if TYPE_CHECKING:
     from .eplb_state import EplbModelState, EplbState
@@ -243,32 +248,20 @@ def _transfer_cycle(
                     new_physical_to_logical_map.numpy(),
                 )
 
-        # Execute one EPLB layer transfer per model forward pass. Each iteration
-        # of this loop will copy the new set of expert weights into
-        # model_state.expert_buffer, which will be consumed by the main thread in
-        # move_to_workspace.
-        # We sync the rebalanced flag across ranks before each iteration so
-        # all ranks make a coordinated decision to continue or stop.
+        # Fast path: pack multiple changed layers into the existing 1-layer
+        # symmetric-memory buffer (0 extra HBM) and execute each batch in a
+        # single 0-SM Copy Engine round instead of 1 layer per forward pass.
+        # Branch condition depends only on rank-invariant config/communicator.
+        use_packed = (
+            not is_profile
+            and migration_batches_by_layer is None
+            and getattr(model_state.communicator, "supports_packed_layers", False)
+        )
         transferred_layers = 0
-        while layer_idx < num_layers:
-            if (
-                state.ft_reset_epoch != reset_epoch
-                and eplb_cpu_group is not get_eplb_group().cpu_group
-            ):
-                return
-            if state.ft_reset_epoch == reset_epoch:
-                model_state.worker_progress = 2 * layer_idx
+        num_batches = 0
+        if use_packed:
             stopping = state.async_worker_stop.is_set()
-            layer_changed = (
-                is_profile
-                or physical_to_logical_map_cpu is None
-                or new_physical_to_logical_map is None
-                or not torch.equal(
-                    physical_to_logical_map_cpu[layer_idx],
-                    new_physical_to_logical_map[layer_idx],
-                )
-            )
-            flag = torch.tensor(
+            init_flag = torch.tensor(
                 [
                     int(
                         model_state.rebalanced
@@ -277,28 +270,16 @@ def _transfer_cycle(
                         and policy_error is None
                     ),
                     int(policy_error is not None and not stopping),
-                    int(layer_changed),
                 ],
                 dtype=torch.int32,
                 device="cpu",
             )
-            torch.distributed.all_reduce(flag, group=eplb_cpu_group)
-            if int(flag[1].item()):
+            torch.distributed.all_reduce(init_flag, group=eplb_cpu_group)
+            if int(init_flag[1].item()):
                 raise EplbPolicyProcessError(
                     "EPLB policy process failed on at least one rank"
                 ) from policy_error
-            if int(flag[0].item()) != eplb_cpu_group.size():
-                log = (
-                    logger.debug if state.async_worker_stop.is_set() else logger.warning
-                )
-                log(
-                    "async worker (rank=%d): layer %d coordinated stop "
-                    "(flag_sum=%d, group_size=%d)",
-                    ep_rank,
-                    layer_idx,
-                    int(flag[0].item()),
-                    eplb_cpu_group.size(),
-                )
+            if int(init_flag[0].item()) != eplb_cpu_group.size():
                 if state.ft_reset_epoch == reset_epoch:
                     for cancelled_model in state.model_states.values():
                         cancelled_model.rebalanced = False
@@ -306,80 +287,238 @@ def _transfer_cycle(
 
             assert physical_to_logical_map_cpu is not None
             assert new_physical_to_logical_map is not None
-            if int(flag[2].item()) == 0:
-                # Skip unchanged layers; keep a final-layer sentinel so
-                # _move_to_workspace resets rebalanced cleanly.
-                if layer_idx < num_layers - 1:
-                    layer_idx += 1
-                    continue
-                transfer_metadata = None
-            else:
-                transferred_layers += 1
-                transfer_metadata = transfer_layer(
-                    old_layer_indices=physical_to_logical_map_cpu[layer_idx],
-                    new_layer_indices=new_physical_to_logical_map[layer_idx],
-                    expert_weights=model_state.model.expert_weights[layer_idx],
-                    expert_weights_buffer=model_state.expert_buffer,
-                    communicator=communicator,
-                    ep_group=eplb_group,
-                    is_profile=is_profile,
-                    stream=stream,
-                    layer_idx=layer_idx,
-                    enable_migration_batching=(
-                        state.parallel_config.eplb_config.migration_batching_enabled
-                    ),
-                    migration_batches=(
-                        # This is only the current layer's schedule; it does not
-                        # combine transfers from different layers.
-                        migration_batches_by_layer[layer_idx]
-                        if migration_batches_by_layer is not None
-                        else None
-                    ),
-                )
+            assert model_state.communicator is not None
+            num_local_experts = model_state.model.expert_weights[0][0].shape[0]
+            packed_batches = plan_packed_layer_batches(
+                physical_to_logical_map_cpu.numpy(),
+                new_physical_to_logical_map.numpy(),
+                num_local_experts=num_local_experts,
+                ep_size=eplb_group.size(),
+                max_layers_per_batch=8,
+            )
+            # Precompute logical maps once on the background CPU thread so
+            # main-thread _move_to_workspace() does zero Python map work.
+            pre_l2p_all = None
+            pre_rep_all = None
+            if packed_batches:
+                from .eplb_state import compute_logical_maps
 
-                # Wait until all writes to expert_buffer have finished before
-                # making the AsyncEplbLayerResult visible to the main thread.
-                if stream is not None:
-                    stream.synchronize()
-
-            # Do not publish a stale transfer. The next layer's collective
-            # coordinates cancellation with peers still finishing this layer.
-            if state.async_worker_stop.is_set():
-                return
-            if state.ft_reset_epoch == reset_epoch:
-                # This event guarantees that expert_buffer will not be overwritten by
-                # subsequent iterations of this loop until the main thread has consumed
-                # it. Record is called by the main thread after move_from_buffer().
-                consumed_event = CpuGpuEvent()
-                model_state.pending_result = AsyncEplbLayerResult(
-                    layer_idx=layer_idx,
-                    new_physical_to_logical_map=new_physical_to_logical_map[layer_idx],
-                    transfer_metadata=transfer_metadata,
-                    consumed_event=consumed_event,
+                pre_l2p_all, pre_rep_all = compute_logical_maps(
+                    new_physical_to_logical_map,
+                    model_state.logical_to_physical_map.shape[1],
                 )
-                model_state.worker_progress = 2 * layer_idx + 1
-                if state.ft_reset_epoch != reset_epoch:
-                    model_state.pending_result = None
-                else:
-                    # Wait for the main thread to consume or discard the buffer.
-                    while not consumed_event.wait(stream=stream, timeout=0.1):
-                        if state.async_worker_stop.is_set():
-                            return
-                    # Host-issued writes (e.g. RDMA reads) are not stream-ordered.
+            # If 0 layers changed, publish a single no-op final result so
+            # main thread clears `rebalanced = False` in lockstep.
+            work_batches: list[list[int]] = packed_batches if packed_batches else [[]]
+            num_batches = len(packed_batches)
+            for b_idx, batch_layers in enumerate(work_batches):
+                if (
+                    state.ft_reset_epoch != reset_epoch
+                    and eplb_cpu_group is not get_eplb_group().cpu_group
+                ):
+                    return
+                rep_layer = batch_layers[-1] if batch_layers else (num_layers - 1)
+                if state.ft_reset_epoch == reset_epoch:
+                    model_state.worker_progress = 2 * rep_layer
+                if b_idx > 0:
+                    stopping = state.async_worker_stop.is_set()
+                    flag = torch.tensor(
+                        [
+                            int(
+                                model_state.rebalanced
+                                and state.ft_reset_epoch == reset_epoch
+                                and not stopping
+                            ),
+                            0,
+                        ],
+                        dtype=torch.int32,
+                        device="cpu",
+                    )
+                    torch.distributed.all_reduce(flag, group=eplb_cpu_group)
+                    if int(flag[0].item()) != eplb_cpu_group.size():
+                        if state.ft_reset_epoch == reset_epoch:
+                            for cancelled_model in state.model_states.values():
+                                cancelled_model.rebalanced = False
+                        return
+
+                packed_commits = None
+                if batch_layers:
+                    transferred_layers += len(batch_layers)
+                    packed_commits = transfer_packed_layers(
+                        batch_layers=batch_layers,
+                        old_indices_all_cpu=physical_to_logical_map_cpu,
+                        new_indices_all_cpu=new_physical_to_logical_map,
+                        all_expert_weights=model_state.model.expert_weights,
+                        ep_group=eplb_group,
+                        communicator=model_state.communicator,
+                        stream=stream,
+                    )
+                    if pre_l2p_all is not None and pre_rep_all is not None:
+                        for item in packed_commits:
+                            item.logical_to_physical_map = pre_l2p_all[item.layer_idx]
+                            item.logical_replica_count = pre_rep_all[item.layer_idx]
                     if stream is not None:
                         stream.synchronize()
-                    assert model_state.pending_result is None
-            layer_idx += 1
+
+                if state.async_worker_stop.is_set():
+                    return
+                if state.ft_reset_epoch == reset_epoch:
+                    consumed_event = CpuGpuEvent()
+                    is_last = b_idx == len(work_batches) - 1
+                    model_state.pending_result = AsyncEplbLayerResult(
+                        layer_idx=rep_layer,
+                        new_physical_to_logical_map=new_physical_to_logical_map[
+                            rep_layer
+                        ],
+                        transfer_metadata=None,
+                        consumed_event=consumed_event,
+                        packed_layers=packed_commits,
+                        is_last=is_last,
+                    )
+                    model_state.worker_progress = 2 * rep_layer + 1
+                    if state.ft_reset_epoch != reset_epoch:
+                        model_state.pending_result = None
+                    else:
+                        while not consumed_event.wait(stream=stream, timeout=0.1):
+                            if state.async_worker_stop.is_set():
+                                return
+                        if stream is not None:
+                            stream.synchronize()
+                        assert model_state.pending_result is None
+            layer_idx = num_layers
+        else:
+            # Execute one EPLB layer transfer per model forward pass.
+            while layer_idx < num_layers:
+                if (
+                    state.ft_reset_epoch != reset_epoch
+                    and eplb_cpu_group is not get_eplb_group().cpu_group
+                ):
+                    return
+                if state.ft_reset_epoch == reset_epoch:
+                    model_state.worker_progress = 2 * layer_idx
+                stopping = state.async_worker_stop.is_set()
+                layer_changed = (
+                    is_profile
+                    or physical_to_logical_map_cpu is None
+                    or new_physical_to_logical_map is None
+                    or not torch.equal(
+                        physical_to_logical_map_cpu[layer_idx],
+                        new_physical_to_logical_map[layer_idx],
+                    )
+                )
+                flag = torch.tensor(
+                    [
+                        int(
+                            model_state.rebalanced
+                            and state.ft_reset_epoch == reset_epoch
+                            and not stopping
+                            and policy_error is None
+                        ),
+                        int(policy_error is not None and not stopping),
+                        int(layer_changed),
+                    ],
+                    dtype=torch.int32,
+                    device="cpu",
+                )
+                torch.distributed.all_reduce(flag, group=eplb_cpu_group)
+                if int(flag[1].item()):
+                    raise EplbPolicyProcessError(
+                        "EPLB policy process failed on at least one rank"
+                    ) from policy_error
+                if int(flag[0].item()) != eplb_cpu_group.size():
+                    log = (
+                        logger.debug
+                        if state.async_worker_stop.is_set()
+                        else logger.warning
+                    )
+                    log(
+                        "async worker (rank=%d): layer %d coordinated stop "
+                        "(flag_sum=%d, group_size=%d)",
+                        ep_rank,
+                        layer_idx,
+                        int(flag[0].item()),
+                        eplb_cpu_group.size(),
+                    )
+                    if state.ft_reset_epoch == reset_epoch:
+                        for cancelled_model in state.model_states.values():
+                            cancelled_model.rebalanced = False
+                    return
+
+                assert physical_to_logical_map_cpu is not None
+                assert new_physical_to_logical_map is not None
+                if int(flag[2].item()) == 0:
+                    # Skip unchanged layers; keep a final-layer sentinel so
+                    # _move_to_workspace resets rebalanced cleanly.
+                    if layer_idx < num_layers - 1:
+                        layer_idx += 1
+                        continue
+                    transfer_metadata = None
+                else:
+                    transferred_layers += 1
+                    num_batches += 1
+                    transfer_metadata = transfer_layer(
+                        old_layer_indices=physical_to_logical_map_cpu[layer_idx],
+                        new_layer_indices=new_physical_to_logical_map[layer_idx],
+                        expert_weights=model_state.model.expert_weights[layer_idx],
+                        expert_weights_buffer=model_state.expert_buffer,
+                        communicator=model_state.communicator,
+                        ep_group=eplb_group,
+                        is_profile=is_profile,
+                        stream=stream,
+                        layer_idx=layer_idx,
+                        enable_migration_batching=(
+                            state.parallel_config.eplb_config.migration_batching_enabled
+                        ),
+                        migration_batches=(
+                            migration_batches_by_layer[layer_idx]
+                            if migration_batches_by_layer is not None
+                            else None
+                        ),
+                    )
+
+                    if stream is not None:
+                        stream.synchronize()
+
+                # Do not publish a stale transfer. The next layer's collective
+                # coordinates cancellation with peers still finishing this layer.
+                if state.async_worker_stop.is_set():
+                    return
+                if state.ft_reset_epoch == reset_epoch:
+                    # This event guarantees that expert_buffer will not be overwritten
+                    # by subsequent iterations until the main thread consumes it.
+                    consumed_event = CpuGpuEvent()
+                    model_state.pending_result = AsyncEplbLayerResult(
+                        layer_idx=layer_idx,
+                        new_physical_to_logical_map=new_physical_to_logical_map[
+                            layer_idx
+                        ],
+                        transfer_metadata=transfer_metadata,
+                        consumed_event=consumed_event,
+                        is_last=(layer_idx == num_layers - 1),
+                    )
+                    model_state.worker_progress = 2 * layer_idx + 1
+                    if state.ft_reset_epoch != reset_epoch:
+                        model_state.pending_result = None
+                    else:
+                        while not consumed_event.wait(stream=stream, timeout=0.1):
+                            if state.async_worker_stop.is_set():
+                                return
+                        if stream is not None:
+                            stream.synchronize()
+                        assert model_state.pending_result is None
+                layer_idx += 1
         if (
             ep_rank == 0
             and state.ft_reset_epoch == reset_epoch
             and not state.async_worker_stop.is_set()
         ):
             logger.info(
-                "Async EPLB rearranged %d/%d layers (%d changed) of %s in %.2f s.",
+                "Async EPLB rearranged %d/%d layers (%d changed, %d batches) of %s "
+                "in %.2f s.",
                 layer_idx,
                 num_layers,
                 transferred_layers,
+                num_batches,
                 model_state.model_name,
                 time.perf_counter() - t_start,
             )

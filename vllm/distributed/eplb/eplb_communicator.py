@@ -3,6 +3,7 @@
 """EPLB communicator implementations and factory."""
 
 import contextlib
+import ctypes
 import itertools
 import time
 import uuid
@@ -39,6 +40,69 @@ from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import PIN_MEMORY
 
 logger = init_logger(__name__)
+
+_CUDART_MEMCPY_ASYNC = None
+_CUDART_MEMCPY_CHECKED = False
+_CUDA_MEMCPY_D2D = 3
+
+
+def _get_cudart_memcpy_async():
+    global _CUDART_MEMCPY_ASYNC, _CUDART_MEMCPY_CHECKED
+    if not _CUDART_MEMCPY_CHECKED:
+        _CUDART_MEMCPY_CHECKED = True
+        try:
+            lib = ctypes.CDLL("libcudart.so")
+            fn = lib.cudaMemcpyAsync
+            fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+            fn.restype = ctypes.c_int
+            _CUDART_MEMCPY_ASYNC = fn
+        except OSError:
+            _CUDART_MEMCPY_ASYNC = None
+    return _CUDART_MEMCPY_ASYNC
+
+
+def ce_copy_d2d(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    stream: torch.Stream | None = None,
+) -> None:
+    """Copy contiguous CUDA tensor via 0-SM Hardware Copy Engine (cudaMemcpyAsync)."""
+    if (
+        dst.is_cuda
+        and src.is_cuda
+        and dst.is_contiguous()
+        and src.is_contiguous()
+        and dst.dtype == src.dtype
+        and dst.numel() == src.numel()
+    ):
+        nbytes = src.nbytes
+        if nbytes == 0:
+            return
+        fn = _get_cudart_memcpy_async()
+        if fn is not None:
+            raw_stream = (
+                getattr(stream, "cuda_stream", None) if stream is not None else None
+            )
+            if raw_stream is None:
+                # Inside `with device_stream(stream):`, current_stream() carries
+                # the active raw cudaStream_t handle even for generic torch.Stream.
+                raw_stream = torch.cuda.current_stream(dst.device).cuda_stream
+            rc = fn(
+                ctypes.c_void_p(dst.data_ptr()),
+                ctypes.c_void_p(src.data_ptr()),
+                ctypes.c_size_t(nbytes),
+                _CUDA_MEMCPY_D2D,
+                ctypes.c_void_p(raw_stream),
+            )
+            if rc == 0:
+                return
+    dst.copy_(src, non_blocking=True)
 
 
 def has_nixl() -> bool:
@@ -106,6 +170,30 @@ class EplbCommunicator(ABC):
     def needs_recv_rows(self) -> bool:
         """Whether set_transfer_context must be given every rank's recv rows."""
         return False
+
+    @property
+    def supports_packed_layers(self) -> bool:
+        """Whether multiple changed layers can pack into one buffer round."""
+        return False
+
+    def add_send_to_row(
+        self,
+        tensors: list[torch.Tensor],
+        dst_rank: int,
+        dst_row: int,
+    ) -> None:
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support packed-layer transfers."
+        )
+
+    def add_local_copy(
+        self,
+        tensors: list[torch.Tensor],
+        buf_row: int,
+    ) -> None:
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support packed-layer transfers."
+        )
 
     @property
     def owned_expert_buffer(self) -> list[torch.Tensor] | None:
@@ -853,6 +941,7 @@ class SymmMemEplbCommunicator(EplbCommunicator):
         self._group_coordinator = group_coordinator
         self._recv_rows: Sequence[dict[int, int]] = []
         self._sends: list[tuple[list[torch.Tensor], int, int]] = []
+        self._local_copies: list[tuple[list[torch.Tensor], int]] = []
         self._log_initialized()
 
     @property
@@ -861,6 +950,10 @@ class SymmMemEplbCommunicator(EplbCommunicator):
 
     @property
     def needs_recv_rows(self) -> bool:
+        return True
+
+    @property
+    def supports_packed_layers(self) -> bool:
         return True
 
     @property
@@ -882,6 +975,14 @@ class SymmMemEplbCommunicator(EplbCommunicator):
         row = self._recv_rows[dst_rank][expert_id]
         self._sends.append((tensors, dst_rank, row))
 
+    def add_send_to_row(
+        self, tensors: list[torch.Tensor], dst_rank: int, dst_row: int
+    ) -> None:
+        self._sends.append((tensors, dst_rank, dst_row))
+
+    def add_local_copy(self, tensors: list[torch.Tensor], buf_row: int) -> None:
+        self._local_copies.append((tensors, buf_row))
+
     def add_recv(
         self, tensors: list[torch.Tensor], src_rank: int, expert_id: int
     ) -> None:
@@ -891,11 +992,15 @@ class SymmMemEplbCommunicator(EplbCommunicator):
     def execute(self) -> None:
         with device_stream(self._stream):
             self._barrier()  # Every peer's buffer rows are free to overwrite.
+            for tensors, buf_row in self._local_copies:
+                for src, dst_buf in zip(tensors, self._buffer):
+                    ce_copy_d2d(dst_buf[buf_row], src, self._stream)
             for tensors, dst_rank, row in self._sends:
                 for src, peer in zip(tensors, self._peer_buffers[dst_rank]):
-                    peer[row].copy_(src, non_blocking=True)
+                    ce_copy_d2d(peer[row], src, self._stream)
             self._barrier()  # Every push has landed in its receiver's buffer.
         self._sends.clear()
+        self._local_copies.clear()
 
     def _barrier(self) -> None:
         with gpu_sync_allowed():
