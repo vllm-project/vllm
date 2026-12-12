@@ -2393,6 +2393,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
             cudagraph_stats=cudagraph_stats,
         )
+        take_async_output_check = getattr(self.model, "take_async_output_check", None)
+        output_ready_callback = (
+            take_async_output_check() if callable(take_async_output_check) else None
+        )
         pending_aux_output = None
         if self.aux_output_connector is not None:
             pending_aux_output = self.aux_output_connector.prepare_output(input_batch)
@@ -2411,6 +2415,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output=pending_aux_output,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
+            output_ready_callback=output_ready_callback,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
 

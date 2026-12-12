@@ -51,6 +51,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.models.qwen3.amd.specialized_decode import specialized_decode_config
+from vllm.models.qwen3.amd.specialized_decode.hooks import SpecializedDecodeMixin
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import set_default_rope_theta
 from vllm.v1.attention.backend import AttentionType
@@ -436,6 +438,7 @@ class Qwen3ForCausalLM(
     SupportsEagle,
     SupportsEagle3,
     SupportsQuant,
+    SpecializedDecodeMixin,
 ):
     hf_to_vllm_mapper = Qwen3Model.hf_to_vllm_mapper
     packed_modules_mapping = {
@@ -448,7 +451,9 @@ class Qwen3ForCausalLM(
     }
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        decode_config = specialized_decode_config(vllm_config)
         super().__init__()
+        self.init_specialized_decode(decode_config)
         config = vllm_config.model_config.hf_config.get_text_config()
         quant_config = vllm_config.quant_config
 
@@ -488,6 +493,14 @@ class Qwen3ForCausalLM(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        hidden_states = self.maybe_specialized_decode(
+            input_ids,
+            positions,
+            intermediate_tensors=intermediate_tensors,
+            inputs_embeds=inputs_embeds,
+        )
+        if hidden_states is not None:
+            return hidden_states
         hidden_states = self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds
         )
