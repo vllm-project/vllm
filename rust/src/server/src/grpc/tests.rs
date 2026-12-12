@@ -39,6 +39,7 @@ use vllm_engine_core_client::mock_engine::{
 };
 use vllm_engine_core_client::protocol::decode_value;
 use vllm_engine_core_client::protocol::dtype::TensorDtype;
+use vllm_engine_core_client::protocol::fault_tolerance::FT_STATUS_CALL_ID;
 use vllm_engine_core_client::protocol::handshake::{
     EngineCoreReadyResponse, KvEventsConfig, PrefixHashConfig,
 };
@@ -484,6 +485,35 @@ where
     .await
 }
 
+/// Like [`setup_grpc_service_with_engine_script`], with `configure` applied to
+/// the engine-core client config before connecting.
+async fn setup_grpc_service_with_client_config<F>(
+    engine_id: impl Into<EngineId>,
+    ready: EngineCoreReadyResponse,
+    backend: Arc<dyn ChatTextBackend>,
+    engine_shutdown: Option<tokio_util::sync::CancellationToken>,
+    configure: impl FnOnce(EngineCoreClientConfig) -> EngineCoreClientConfig,
+    script: F,
+) -> (
+    InferenceServer<InferenceServiceImpl>,
+    ControlServer<ControlServiceImpl>,
+    EngineHealth,
+    MockEngineTask,
+)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
+    let (state, engine_health, engine_task) =
+        setup_app_state_with_engine_script(engine_id, ready, backend, configure, script).await;
+    (
+        InferenceServer::new(InferenceServiceImpl::new(state.clone()))
+            .max_decoding_message_size(crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES),
+        ControlServer::new(ControlServiceImpl::new(state).with_engine_shutdown(engine_shutdown)),
+        engine_health,
+        engine_task,
+    )
+}
+
 /// Like [`setup_grpc_service_with_engine_script`], with `configure_state`
 /// applied to the server state.
 async fn setup_grpc_service_with_state<F>(
@@ -521,20 +551,23 @@ where
 }
 
 /// Build the application state over a mock engine that reports `ready` and
-/// then runs `script`.
+/// then runs `script`, with `configure` applied to the engine-core client
+/// config before connecting.
 async fn setup_app_state_with_engine_script<F>(
     engine_id: impl Into<EngineId>,
     ready: EngineCoreReadyResponse,
     backend: Arc<dyn ChatTextBackend>,
+    configure: impl FnOnce(EngineCoreClientConfig) -> EngineCoreClientConfig,
     script: F,
 ) -> (Arc<AppState>, EngineHealth, MockEngineTask)
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    setup_app_state_with_chat(
+    setup_app_state_with_config_and_chat(
         engine_id,
         ready,
         backend,
+        configure,
         |chat| chat,
         |state| state,
         script,
@@ -555,6 +588,30 @@ async fn setup_app_state_with_chat<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
+    setup_app_state_with_config_and_chat(
+        engine_id,
+        ready,
+        backend,
+        |config| config,
+        customize,
+        configure_state,
+        script,
+    )
+    .await
+}
+
+async fn setup_app_state_with_config_and_chat<F>(
+    engine_id: impl Into<EngineId>,
+    ready: EngineCoreReadyResponse,
+    backend: Arc<dyn ChatTextBackend>,
+    configure: impl FnOnce(EngineCoreClientConfig) -> EngineCoreClientConfig,
+    customize: impl FnOnce(ChatLlm) -> ChatLlm,
+    configure_state: impl FnOnce(AppState) -> AppState,
+    script: F,
+) -> (Arc<AppState>, EngineHealth, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
     let engine_id = engine_id.into();
@@ -566,14 +623,14 @@ where
         script,
     ));
 
-    let client = EngineCoreClient::connect(
+    let client = EngineCoreClient::connect(configure(
         EngineCoreClientConfig::new_single(handshake_address)
             .with_model_name("test-model")
             .with_local_input_output_addresses(
                 Some(ipc.input_endpoint()),
                 Some(ipc.output_endpoint()),
             ),
-    )
+    ))
     .await
     .expect("connect client");
     let llm = EngineCoreLlm::new(client);
@@ -3543,6 +3600,7 @@ async fn control_aggregates_multi_engine_capacity() {
             model_name: "test-model".to_string(),
             client_index: 0,
             engine_stats_enabled: true,
+            enable_fault_tolerance: false,
             assign_kv_event_addresses: false,
         };
         let client_task = tokio::spawn(EngineCoreClient::connect(client_config));
@@ -3982,6 +4040,158 @@ async fn grpc_pause_withdraws_readiness_but_not_liveness() {
     server_task.abort();
 }
 
+/// Push an unsolicited fault-tolerance status for engine 0, as the Python
+/// `EngineCoreSentinel` does.
+async fn push_ft_status(push: &mut PushSocket, status: &str) {
+    send_outputs(
+        push,
+        UtilityCallOutput {
+            output: UtilityOutput {
+                call_id: FT_STATUS_CALL_ID.into(),
+                failure_message: None,
+                result: Some(UtilityResultEnvelope::without_type_info(Value::Map(vec![
+                    (Value::from("id"), Value::from(0)),
+                    (Value::from("status"), Value::from(status)),
+                ]))),
+            },
+            ..Default::default()
+        }
+        .into(),
+    )
+    .await;
+}
+
+fn unary_text_request(request_id: &str) -> pb::GenerateRequest {
+    pb::GenerateRequest {
+        request_id: request_id.to_string(),
+        model: "test-model".to_string(),
+        prompt: Some(pb::generate_request::Prompt::Text("hello".to_string())),
+        stopping: Some(pb::StoppingCriteria {
+            max_new_tokens: 10,
+            ..Default::default()
+        }),
+        response: Some(pb::ResponseOptions {
+            output_text: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn grpc_fault_withdraws_readiness_and_rejects_requests_until_healthy() {
+    let (status_tx, mut status_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_client_config(
+            EngineId::from_engine_index(0),
+            default_ready_response(),
+            Arc::new(FakeTextBackend::default()),
+            None,
+            |config| config.with_fault_tolerance(true),
+            move |dealer, push| {
+                boxed_test_future(async move {
+                    while let Some(status) = status_rx.recv().await {
+                        push_ft_status(push, status).await;
+                        if status == "healthy" {
+                            break;
+                        }
+                    }
+                    // Only the request sent after recovery reaches the engine.
+                    let add = recv_engine_message(dealer).await;
+                    let request = decode_add_request(&add);
+                    assert!(
+                        request.request_id.starts_with("ft-after-recovery"),
+                        "unexpected request {}",
+                        request.request_id
+                    );
+                    send_outputs(
+                        push,
+                        engine_outputs_for_request(
+                            &request.request_id,
+                            default_stream_output_specs(),
+                        ),
+                    )
+                    .await;
+                })
+            },
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut inference_client = InferenceClient::new(channel.clone());
+    let mut health_client = HealthClient::new(channel);
+    let mut readiness_streams = Vec::new();
+    for service in ["readiness", "vllm.Inference"] {
+        let mut stream = health_client
+            .watch(HealthCheckRequest {
+                service: service.to_string(),
+            })
+            .await
+            .expect("start health watch")
+            .into_inner();
+        assert_eq!(
+            next_health_status(&mut stream).await,
+            HealthServingStatus::Serving
+        );
+        readiness_streams.push(stream);
+    }
+
+    status_tx.send("unhealthy").unwrap();
+    for stream in &mut readiness_streams {
+        assert_eq!(
+            next_health_status(stream).await,
+            HealthServingStatus::NotServing
+        );
+    }
+    for service in ["liveness", ""] {
+        let status = health_client
+            .check(HealthCheckRequest {
+                service: service.to_string(),
+            })
+            .await
+            .expect("check health")
+            .into_inner()
+            .status;
+        assert_eq!(
+            status,
+            HealthServingStatus::Serving as i32,
+            "a fault must not fail {service:?}"
+        );
+    }
+
+    let status = inference_client
+        .generate(unary_text_request("ft-while-faulted"))
+        .await
+        .expect_err("faulted engine must reject new requests");
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+
+    // Only a `healthy` push restores readiness.
+    status_tx.send("dead").unwrap();
+    status_tx.send("healthy").unwrap();
+    for stream in &mut readiness_streams {
+        assert_eq!(
+            next_health_status(stream).await,
+            HealthServingStatus::Serving
+        );
+    }
+
+    let response = inference_client
+        .generate(unary_text_request("ft-after-recovery"))
+        .await
+        .expect("generate after recovery")
+        .into_inner();
+    assert_eq!(response.outputs.expect("outputs present").text, "hi");
+
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
 type KvEventStream =
     <KvEventsServiceImpl as pb::kv_events_server::KvEvents>::SubscribeKvEventsStream;
 
@@ -3996,6 +4206,7 @@ async fn kv_events_service(
         b"engine-kv-events".to_vec(),
         ready,
         Arc::new(FakeTextBackend::default()),
+        |config| config,
         |_, _| boxed_test_future(std::future::pending()),
     )
     .await;
