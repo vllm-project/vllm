@@ -122,6 +122,17 @@ def test_image_size_hwc_chw(image):
     assert items.get_image_size(0) == (W, H)
 
 
+@pytest.mark.parametrize("shape", [(3, 16, 4), (3, 2, 1), (4, 16, 3), (1, 2, 1)])
+@pytest.mark.skip_global_cleanup
+def test_image_size_narrow_chw_tensor(shape):
+    """Narrow PyTorch images remain CHW when their width looks like channels."""
+    image = torch.zeros(shape, dtype=torch.uint8)
+    items = MultiModalDataParser().parse_mm_data({"image": [image]})["image"]
+
+    assert isinstance(items, ImageProcessorItems)
+    assert items.get_image_size(0) == (shape[2], shape[1])
+
+
 @pytest.mark.parametrize("axis", [0, 1, 2])
 @pytest.mark.skip_global_cleanup
 def test_parse_image_normalizes_negative_strides(axis):
@@ -180,6 +191,22 @@ def test_parse_image_normalizes_tensor_to_rgb(tensor):
     parsed = items.get(0)
     assert isinstance(parsed, torch.Tensor)
     assert tuple(parsed.shape) == (H, W, 3)
+
+
+@pytest.mark.parametrize("channels", [1, 2, 4])
+@pytest.mark.skip_global_cleanup
+def test_parse_image_narrow_hwc_tensor_matches_array(channels):
+    """Short HWC tensors use the same layout and RGB normalization as arrays."""
+    image = torch.arange(2 * 16 * channels, dtype=torch.uint8).reshape(2, 16, channels)
+    parser = MultiModalDataParser()
+    tensor_items = parser.parse_mm_data({"image": image})["image"]
+    array_items = parser.parse_mm_data({"image": image.numpy()})["image"]
+
+    assert isinstance(tensor_items, ImageProcessorItems)
+    parsed_tensor = tensor_items.get(0)
+    assert tuple(parsed_tensor.shape) == (2, 16, 3)
+    np.testing.assert_array_equal(parsed_tensor.numpy(), array_items.get(0))
+    assert tensor_items.get_image_size(0) == (16, 2)
 
 
 @pytest.mark.skip_global_cleanup

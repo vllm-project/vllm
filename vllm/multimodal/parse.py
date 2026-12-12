@@ -360,6 +360,10 @@ class ImageSize(NamedTuple):
     height: int
 
 
+def _is_chw_image_tensor(image: torch.Tensor) -> bool:
+    return image.ndim == 3 and image.shape[0] in (1, 3, 4)
+
+
 class ImageProcessorItems(ProcessorBatchItems[HfImageItem | None]):
     def __init__(self, data: Sequence[HfImageItem | None]) -> None:
         super().__init__(data, "image")
@@ -372,7 +376,9 @@ class ImageProcessorItems(ProcessorBatchItems[HfImageItem | None]):
         if isinstance(image, PILImage.Image):
             return ImageSize(*image.size)
         if isinstance(image, (np.ndarray, torch.Tensor)):
-            if image.ndim == 3 and image.shape[-1] in (1, 3, 4):
+            if isinstance(image, torch.Tensor) and _is_chw_image_tensor(image):
+                _, h, w = image.shape
+            elif image.ndim == 3 and image.shape[-1] in (1, 3, 4):
                 # HWC format (e.g. from np.array(PIL.Image)).
                 # PIL images are always channels-last.
                 h, w = image.shape[0], image.shape[1]
@@ -583,7 +589,11 @@ def _normalize_torch_image(image: torch.Tensor) -> torch.Tensor:
     """
     if image.device.type != "cpu" or image.dtype != torch.uint8:
         return image
-    if image.ndim != 3 or image.shape[2] not in (1, 2, 4):
+    if (
+        image.ndim != 3
+        or _is_chw_image_tensor(image)
+        or image.shape[2] not in (1, 2, 4)
+    ):
         return image
     return torch.from_numpy(_normalize_image_array(image.detach().numpy()))
 
