@@ -12,6 +12,7 @@ import pytest
 from vllm.config import ParallelConfig
 from vllm.config.utils import hash_config
 from vllm.utils import numa_utils
+from vllm.v1.executor.uniproc_executor import UniProcExecutor
 
 
 @pytest.fixture(autouse=True)
@@ -366,7 +367,7 @@ def test_get_numactl_args_engine_core_baseline_multi_node_within_dp_spans_locals
 
 
 def test_get_numactl_args_engine_core_skips_user_cpu_list(monkeypatch):
-    """EngineCore ignores `--numa-bind-cpus`.
+    """An EngineCore that spawns workers ignores `--numa-bind-cpus`.
 
     Those are per-worker lists; binding EngineCore to any of them would
     shrink its `cpus_allowed` below the strict-superset workers'
@@ -386,6 +387,41 @@ def test_get_numactl_args_engine_core_skips_user_cpu_list(monkeypatch):
             vllm_config.parallel_config, local_rank=0
         )
         == "--cpunodebind=0,1 --membind=0,1"
+    )
+
+
+class _InProcessExecutor(UniProcExecutor):
+    """A custom executor that runs its only worker in-process."""
+
+
+@pytest.mark.parametrize(
+    ("backend", "auto", "user_cpus", "expected"),
+    [
+        ("uni", False, False, "--cpunodebind=1 --membind=1"),
+        ("uni", False, True, "--physcpubind=4-7 --membind=1"),
+        (_InProcessExecutor, False, True, "--physcpubind=4-7 --membind=1"),
+        ("uni", True, False, "--cpunodebind=1 --preferred=1"),
+    ],
+    ids=["uni-nodes", "uni-cpus", "uni-subclass-cpus", "uni-auto"],
+)
+def test_get_numactl_args_engine_core_binds_like_its_in_process_worker(
+    backend, auto, user_cpus, expected
+):
+    """An EngineCore whose executor runs its only worker in-process (a
+    `UniProcExecutor` or subclass, world size 1) is bound like that worker,
+    `--numa-bind-cpus` included, for its DP rank's GPU."""
+    vllm_config = _make_config(
+        numa_bind=True,
+        _numa_bind_auto=auto,
+        numa_bind_nodes=[0, 1, 2, 3],
+        numa_bind_cpus=["0-3", "4-7", "8-11", "12-15"] if user_cpus else None,
+        distributed_executor_backend=backend,
+    )
+    assert (
+        numa_utils._get_numactl_enginecore_args(
+            vllm_config.parallel_config, local_rank=0, dp_local_rank=1
+        )
+        == expected
     )
 
 
