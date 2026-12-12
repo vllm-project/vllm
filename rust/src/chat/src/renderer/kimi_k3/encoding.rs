@@ -5,6 +5,7 @@
 //!
 //! Port of Moonshot remote-code `encoding_k3.py::build_chat_segments()`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
@@ -14,6 +15,7 @@ use super::super::MediaPartSource;
 use super::KimiK3Variant;
 use crate::EffortValue;
 use crate::error::{Error, Result, invalid_messages};
+use crate::event::AssistantMessageExt as _;
 use crate::reasoning::ReasoningControl;
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
@@ -104,69 +106,24 @@ pub(super) fn render_request_with_media_order(
         )?;
     }
 
-    // Track prior assistant tool-call ids for tool-result reordering / naming.
-    let mut tool_call_id_index: HashMap<String, (usize, String)> = HashMap::new();
-    let mut pending_tool_run: Vec<(usize, ChatMessage)> = Vec::new();
-
-    let flush_tool_run = |out: &mut K3TokenWriter<'_>,
-                          run: &mut Vec<(usize, ChatMessage)>,
-                          id_index: &HashMap<String, (usize, String)>|
-     -> Result<()> {
-        if run.is_empty() {
-            return Ok(());
-        }
-
-        let mut resolved = Vec::with_capacity(run.len());
-        let mut unresolved = false;
-        for (offset, message) in run.drain(..) {
-            let ChatMessage::ToolResponse {
-                content,
-                tool_call_id,
-            } = message
-            else {
-                unreachable!("pending tool run only holds tool responses");
-            };
-            match id_index.get(&tool_call_id) {
-                Some(&(position, ref name)) => {
-                    resolved.push((position, offset, content, Some(name.clone())));
-                }
-                None => {
-                    unresolved = true;
-                    resolved.push((usize::MAX, offset, content, None));
-                }
-            }
-        }
-
-        if unresolved {
-            // Preserve original order when the run cannot be fully matched.
-            resolved.sort_by_key(|item| item.1);
-        } else {
-            resolved.sort_by_key(|item| (item.0, item.1));
-        }
-
-        for (position, message_index, content, name) in resolved {
-            let tool_name = name.as_deref().ok_or_else(|| {
-                invalid_messages!(
-                    "Kimi K3 tool messages need a resolvable tool name: \
-                         carry a matching tool_call_id against a preceding \
-                         assistant tool_call"
-                )
-            })?;
-            write_tool_message(out, tool_name, position, message_index, &content)?;
-        }
-        Ok(())
-    };
+    let mut tool_runs = ToolRunTracker::default();
 
     for (message_index, message) in request.messages.iter().enumerate() {
-        match message {
-            ChatMessage::ToolResponse { .. } => {
-                pending_tool_run.push((message_index, message.clone()));
-                continue;
-            }
-            _ => {
-                flush_tool_run(&mut out, &mut pending_tool_run, &tool_call_id_index)?;
-            }
+        if let ChatMessage::ToolResponse {
+            content,
+            tool_call_id,
+            name,
+        } = message
+        {
+            tool_runs.push(PendingToolResponse {
+                message_index,
+                content,
+                tool_call_id,
+                name: name.as_deref(),
+            });
+            continue;
         }
+        tool_runs.flush(&mut out)?;
 
         match message {
             // Python: role=system with a `tools` field renders a dynamic
@@ -188,19 +145,7 @@ pub(super) fn render_request_with_media_order(
                 write_role_message(&mut out, "user", None, message_index, content)?;
             }
             ChatMessage::Assistant { content } => {
-                tool_call_id_index.clear();
-                let mut call_position = 0usize;
-                for block in content {
-                    if let AssistantContentBlock::ToolCall(call) = block {
-                        call_position += 1;
-                        if !call.id.is_empty() {
-                            tool_call_id_index
-                                .entry(call.id.clone())
-                                .or_insert((call_position, call.name.clone()));
-                        }
-                    }
-                }
-
+                tool_runs.record_assistant_calls(content);
                 write_assistant_message(&mut out, content, thinking)?;
             }
             ChatMessage::ToolResponse { .. } => unreachable!("handled above"),
@@ -209,7 +154,7 @@ pub(super) fn render_request_with_media_order(
             }
         }
     }
-    flush_tool_run(&mut out, &mut pending_tool_run, &tool_call_id_index)?;
+    tool_runs.flush(&mut out)?;
 
     match request.tool_choice() {
         ChatToolChoice::Required => {
@@ -245,6 +190,122 @@ pub(super) fn render_request_with_media_order(
     }
 
     Ok(out.finish())
+}
+
+struct PendingToolResponse<'a> {
+    message_index: usize,
+    content: &'a ChatContent,
+    tool_call_id: &'a str,
+    name: Option<&'a str>,
+}
+
+/// Tracks the latest assistant message's tool calls and renders each run of
+/// consecutive tool responses against them.
+///
+/// A run immediately following an assistant message whose `tool_call_id`s all
+/// match (by explicit `id` or synthetic `{name}:{zero_based_index}` alias,
+/// matching Python's `_order_k3_tool_messages`) is reordered into call order.
+/// Any other run keeps its message order and ignores the ids, as
+/// `encoding_k3.py::build_chat_segments()` does: each message takes the
+/// non-empty `name` sent with it, else the call at its position among the tool
+/// messages since that assistant message.
+#[derive(Default)]
+struct ToolRunTracker<'a> {
+    id_index: HashMap<Cow<'a, str>, (usize, &'a str)>,
+    preceding_tool_names: Vec<&'a str>,
+    tool_index: usize,
+    pending: Vec<PendingToolResponse<'a>>,
+}
+
+impl<'a> ToolRunTracker<'a> {
+    fn record_assistant_calls(&mut self, content: &'a [AssistantContentBlock]) {
+        self.id_index.clear();
+        self.preceding_tool_names.clear();
+        self.tool_index = 0;
+        for (zero_based_position, call) in content.tool_calls().enumerate() {
+            let call_position = zero_based_position + 1;
+            self.preceding_tool_names.push(call.name.as_str());
+            if !call.name.is_empty() {
+                if !call.id.is_empty() {
+                    self.id_index
+                        .entry(Cow::Borrowed(call.id.as_str()))
+                        .or_insert((call_position, call.name.as_str()));
+                }
+                self.id_index
+                    .entry(Cow::Owned(format!("{}:{zero_based_position}", call.name)))
+                    .or_insert((call_position, call.name.as_str()));
+            }
+        }
+    }
+
+    fn push(&mut self, response: PendingToolResponse<'a>) {
+        self.pending.push(response);
+    }
+
+    fn flush(&mut self, out: &mut K3TokenWriter<'_>) -> Result<()> {
+        if self.pending.is_empty() {
+            // Matching Python's `_order_k3_tool_messages`, only a tool run
+            // immediately following an assistant message can match its ids.
+            self.id_index.clear();
+            return Ok(());
+        }
+
+        let matched: Option<Vec<_>> = self
+            .pending
+            .iter()
+            .map(|response| self.id_index.get(response.tool_call_id).copied())
+            .collect();
+        self.id_index.clear();
+
+        if let Some(targets) = matched {
+            self.tool_index += self.pending.len();
+            let mut resolved: Vec<_> = self
+                .pending
+                .drain(..)
+                .zip(targets)
+                .map(|(response, (position, tool_name))| {
+                    (
+                        position,
+                        response.message_index,
+                        response.content,
+                        tool_name,
+                    )
+                })
+                .collect();
+            resolved.sort_by_key(|item| (item.0, item.1));
+            for (position, message_index, content, tool_name) in resolved {
+                write_tool_message(out, tool_name, position, message_index, content)?;
+            }
+        } else {
+            for response in self.pending.drain(..) {
+                self.tool_index += 1;
+                let tool_name = response
+                    .name
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| {
+                        self.preceding_tool_names
+                            .get(self.tool_index - 1)
+                            .copied()
+                            .filter(|name| !name.is_empty())
+                    })
+                    .ok_or_else(|| {
+                        invalid_messages!(
+                            "Tool messages need a resolvable tool name: \
+                             carry a matching tool_call_id, an explicit `name`, or \
+                             match a preceding assistant tool_call by order."
+                        )
+                    })?;
+                write_tool_message(
+                    out,
+                    tool_name,
+                    self.tool_index,
+                    response.message_index,
+                    response.content,
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn request_tools(request: &ChatRequest) -> &[ChatTool] {
@@ -453,17 +514,19 @@ fn write_assistant_tool_call(
         ],
     )?;
 
-    let (args, json_block) = normalize_tool_arguments(&tool_call.arguments)?;
-    if let Some(raw) = json_block {
-        write_open_tag(out, "json", &[("type", "object")])?;
-        out.ordinary(&raw)?;
-        write_close_tag(out, "json")?;
-    } else {
-        for (key, value) in args {
-            let typ = xtml_type(&value);
-            write_open_tag(out, "argument", &[("key", key.as_str()), ("type", typ)])?;
-            out.ordinary(&xtml_value(&value))?;
-            write_close_tag(out, "argument")?;
+    match normalize_tool_arguments(&tool_call.arguments) {
+        ToolArguments::Raw(raw) => {
+            write_open_tag(out, "json", &[("type", "object")])?;
+            out.ordinary(raw)?;
+            write_close_tag(out, "json")?;
+        }
+        ToolArguments::Fields(args) => {
+            for (key, value) in args {
+                let typ = xtml_type(&value);
+                write_open_tag(out, "argument", &[("key", key.as_str()), ("type", typ)])?;
+                out.ordinary(&xtml_value(&value))?;
+                write_close_tag(out, "argument")?;
+            }
         }
     }
 
@@ -559,17 +622,19 @@ fn extract_response_schema(response_format: &Value) -> Option<Value> {
     Some(json_schema.clone())
 }
 
-fn normalize_tool_arguments(arguments: &str) -> Result<(Map<String, Value>, Option<String>)> {
+enum ToolArguments<'a> {
+    Fields(Map<String, Value>),
+    Raw(&'a str),
+}
+
+fn normalize_tool_arguments(arguments: &str) -> ToolArguments<'_> {
     let trimmed = arguments.trim();
     if trimmed.is_empty() {
-        return Ok((Map::new(), None));
+        return ToolArguments::Fields(Map::new());
     }
     match serde_json::from_str::<Value>(trimmed) {
-        Ok(Value::Object(map)) => Ok((map, None)),
-        Ok(_) => Err(invalid_messages!(
-            "Kimi K3 tool call arguments must be a JSON object"
-        )),
-        Err(_) => Ok((Map::new(), Some(arguments.to_string()))),
+        Ok(Value::Object(map)) => ToolArguments::Fields(map),
+        Ok(_) | Err(_) => ToolArguments::Raw(arguments),
     }
 }
 

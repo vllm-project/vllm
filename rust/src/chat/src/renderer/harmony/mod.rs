@@ -300,6 +300,7 @@ impl HarmonyChatRenderer {
             ChatMessage::ToolResponse {
                 content,
                 tool_call_id,
+                ..
             } => {
                 let name = conversation.tool_call_names.get(tool_call_id).ok_or_else(|| {
                     invalid_messages!(

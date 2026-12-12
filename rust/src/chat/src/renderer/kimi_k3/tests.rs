@@ -16,6 +16,7 @@ use vllm_tokenizer::test_utils::TestTokenizer;
 use super::{KimiK3ChatRenderer, KimiK3Variant};
 use crate::ChatRenderer;
 use crate::EffortValue;
+use crate::MediaPartSource;
 use crate::renderer::kimi_k3::encoding::{CLOSE, END_OF_MSG, IMAGE_PLACEHOLDER, OPEN, SEP};
 use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
 use crate::request::{ChatContentPart, ChatMessage, ChatTool, GenerationPromptMode};
@@ -115,8 +116,9 @@ fn render_request(request: &crate::request::ChatRequest) -> String {
     tokenizer.decode(&token_ids, false).unwrap()
 }
 
-/// A tool result that matches no tool call, and replayed tool-call arguments
-/// that are JSON but not an object, are the request's messages' errors.
+/// A tool message nothing can name (no matching id, no non-empty `name`, and
+/// no preceding assistant tool call at its position) is the request's
+/// `messages` error.
 #[test]
 fn message_refusals_are_request_errors() {
     let renderer = KimiK3ChatRenderer::new(
@@ -124,20 +126,18 @@ fn message_refusals_are_request_errors() {
         Default::default(),
         KimiK3Variant::K3,
     );
-    let call = |arguments: &str| {
-        ChatMessage::assistant_blocks(vec![AssistantContentBlock::ToolCall(AssistantToolCall {
-            id: "call-known".to_string(),
-            name: "lookup".to_string(),
-            arguments: arguments.to_string(),
-        })])
-    };
+    let call = ChatMessage::assistant_blocks(vec![tool_call("call-known", "lookup", "{}")]);
     for messages in [
         vec![
             ChatMessage::user("hi"),
-            call("{}"),
-            ChatMessage::tool_response("{}", "call-unknown"),
+            ChatMessage::tool_response("orphaned result", "unknown-id"),
         ],
-        vec![ChatMessage::user("hi"), call("[1]")],
+        vec![
+            ChatMessage::user("hi"),
+            call,
+            ChatMessage::tool_response("first", "rewritten-1"),
+            ChatMessage::tool_response("extra", "rewritten-2"),
+        ],
     ] {
         let request = crate::request::ChatRequest {
             messages,
@@ -149,6 +149,12 @@ fn message_refusals_are_request_errors() {
             crate::error::ErrorKind::invalid_param("messages"),
             "{error:?}"
         );
+        expect![[r#"
+            InvalidMessages {
+                message: "Tool messages need a resolvable tool name: carry a matching tool_call_id, an explicit `name`, or match a preceding assistant tool_call by order.",
+            }
+        "#]]
+        .assert_debug_eq(&error);
     }
 }
 
@@ -452,6 +458,242 @@ fn image_part(uuid: &str) -> ChatContentPart {
         detail: None,
         uuid: Some(uuid.to_string()),
     }
+}
+
+fn tool_call(id: &str, name: &str, arguments: &str) -> AssistantContentBlock {
+    AssistantContentBlock::ToolCall(AssistantToolCall {
+        id: id.to_string(),
+        name: name.to_string(),
+        arguments: arguments.to_string(),
+    })
+}
+
+/// Render a history alone: no thinking-effort preamble, no generation prompt.
+fn render_history_with_media(messages: Vec<ChatMessage>) -> (String, Vec<MediaPartSource>) {
+    let mut request = crate::request::ChatRequest::for_test();
+    request.messages = messages;
+    request
+        .chat_options
+        .template_kwargs
+        .insert("thinking".to_string(), json!(false));
+    request.chat_options.generation_prompt_mode = GenerationPromptMode::NoGenerationPrompt;
+    let renderer = KimiK3ChatRenderer::new(
+        Arc::new(test_tokenizer()),
+        Default::default(),
+        KimiK3Variant::K3,
+    );
+    let rendered = renderer.render(&request).unwrap();
+    let media_order = rendered.media_order.unwrap();
+    let Prompt::TokenIds(token_ids) = rendered.prompt else {
+        panic!("kimi k3 renderer should return token IDs")
+    };
+    let prompt = test_tokenizer().decode(&token_ids, false).unwrap();
+    (prompt, media_order)
+}
+
+fn render_history(messages: Vec<ChatMessage>) -> String {
+    render_history_with_media(messages).0
+}
+
+/// A client that rewrote `tool_call_id` (a gateway, a session compactor) can
+/// still name the tool on the message.
+#[test]
+fn unmatched_tool_call_id_falls_back_to_explicit_name() {
+    let rendered = render_history(vec![
+        ChatMessage::user("weather?"),
+        ChatMessage::tool_response_named(
+            "Sunny",
+            "compacted-call-id",
+            Some("get_weather".to_string()),
+        ),
+    ]);
+
+    expect![[r#"<|open|>message role="user"<|sep|>weather?<|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="get_weather" index="1"<|sep|>Sunny<|close|>message<|sep|><|end_of_msg|>"#]]
+        .assert_eq(&rendered);
+}
+
+fn weather_and_search_calls() -> ChatMessage {
+    ChatMessage::assistant_blocks(vec![
+        tool_call("call-a", "weather", "{}"),
+        tool_call("call-b", "search", "{}"),
+    ])
+}
+
+/// Matching Python's `_order_k3_tool_messages`, synthetic `{name}:{zero_based_index}`
+/// aliases reorder out-of-order tool results and keep their images aligned with
+/// rendered call order.
+#[test]
+fn synthetic_tool_call_id_alias_reorders_results_and_media() {
+    let (prompt, media_order) = render_history_with_media(vec![
+        weather_and_search_calls(),
+        ChatMessage::tool_response(
+            vec![ChatContentPart::text("result-b"), image_part("image-b")],
+            "search:1",
+        ),
+        ChatMessage::tool_response(
+            vec![ChatContentPart::text("result-a"), image_part("image-a")],
+            "weather:0",
+        ),
+    ]);
+
+    expect![[r#"<|open|>message role="assistant"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|><|close|>call<|sep|><|open|>call tool="search" index="2"<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="weather" index="1"<|sep|>result-a<|media_pad|><|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="search" index="2"<|sep|>result-b<|media_pad|><|close|>message<|sep|><|end_of_msg|>"#]]
+        .assert_eq(&prompt);
+    expect![[r#"
+        [
+            MediaPartSource {
+                message_index: 2,
+                content_part_index: 1,
+            },
+            MediaPartSource {
+                message_index: 1,
+                content_part_index: 1,
+            },
+        ]
+    "#]]
+    .assert_debug_eq(&media_order);
+}
+
+/// Matching Python's `_order_k3_tool_messages`, an intervening non-tool message
+/// breaks `tool_call_id` adjacency: later tool messages do not reuse the prior
+/// turn's id index and an orphaned extra result returns 400.
+#[test]
+fn intervening_user_message_invalidates_tool_call_id_index() {
+    let rendered = render_history(vec![
+        weather_and_search_calls(),
+        ChatMessage::user("interjection"),
+        ChatMessage::tool_response("result-b", "call-b"),
+        ChatMessage::tool_response("result-a", "call-a"),
+    ]);
+
+    expect![[r#"<|open|>message role="assistant"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|><|close|>call<|sep|><|open|>call tool="search" index="2"<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role="user"<|sep|>interjection<|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="weather" index="1"<|sep|>result-b<|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="search" index="2"<|sep|>result-a<|close|>message<|sep|><|end_of_msg|>"#]]
+        .assert_eq(&rendered);
+
+    let renderer = KimiK3ChatRenderer::new(
+        Arc::new(test_tokenizer()),
+        Default::default(),
+        KimiK3Variant::K3,
+    );
+    let request = crate::request::ChatRequest {
+        messages: vec![
+            ChatMessage::assistant_blocks(vec![tool_call("call-a", "weather", "{}")]),
+            ChatMessage::tool_response("result-a", "call-a"),
+            ChatMessage::user("follow-up"),
+            ChatMessage::tool_response("orphan", "call-a"),
+        ],
+        ..crate::request::ChatRequest::for_test()
+    };
+    let error = renderer.render(&request).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        crate::error::ErrorKind::invalid_param("messages"),
+        "{error:?}"
+    );
+}
+
+/// Empty `call.id` never matches an empty `tool_call_id`, while synthetic
+/// `{name}:{pos}` aliases and duplicate tool names still resolve in call order.
+#[test]
+fn empty_call_id_and_duplicate_tool_names_use_aliases_and_positions() {
+    let rendered = render_history(vec![
+        ChatMessage::assistant_blocks(vec![
+            tool_call("", "lookup", "{}"),
+            tool_call("", "lookup", "{}"),
+        ]),
+        ChatMessage::tool_response("second", "lookup:1"),
+        ChatMessage::tool_response("first", "lookup:0"),
+    ]);
+
+    expect![[r#"<|open|>message role="assistant"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool="lookup" index="1"<|sep|><|close|>call<|sep|><|open|>call tool="lookup" index="2"<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="lookup" index="1"<|sep|>first<|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="lookup" index="2"<|sep|>second<|close|>message<|sep|><|end_of_msg|>"#]]
+        .assert_eq(&rendered);
+}
+
+/// As in `build_chat_segments()`, the name on the message wins over call order.
+#[test]
+fn explicit_name_takes_precedence_over_preceding_assistant_order() {
+    let rendered = render_history(vec![
+        weather_and_search_calls(),
+        ChatMessage::tool_response_named("result-b", "rewritten-b", Some("search".to_string())),
+    ]);
+
+    expect![[r#"<|open|>message role="assistant"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|><|close|>call<|sep|><|open|>call tool="search" index="2"<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="search" index="1"<|sep|>result-b<|close|>message<|sep|><|end_of_msg|>"#]]
+        .assert_eq(&rendered);
+}
+
+#[test]
+fn unmatched_tool_call_id_falls_back_to_preceding_assistant_order() {
+    let rendered = render_history(vec![
+        weather_and_search_calls(),
+        ChatMessage::tool_response("result-a", "rewritten-a"),
+        ChatMessage::tool_response("result-b", "rewritten-b"),
+    ]);
+
+    expect![[r#"<|open|>message role="assistant"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|><|close|>call<|sep|><|open|>call tool="search" index="2"<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="weather" index="1"<|sep|>result-a<|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="search" index="2"<|sep|>result-b<|close|>message<|sep|><|end_of_msg|>"#]]
+        .assert_eq(&rendered);
+}
+
+/// As in `build_chat_segments()` and Python's `_order_k3_tool_messages`, one
+/// unmatched id makes the whole run stay in arrival order (both text and
+/// media) and fall back to call-order naming.
+#[test]
+fn partly_matched_tool_run_ignores_ids_and_preserves_media_order() {
+    let (prompt, media_order) = render_history_with_media(vec![
+        weather_and_search_calls(),
+        ChatMessage::tool_response(
+            vec![ChatContentPart::text("result-b"), image_part("image-b")],
+            "call-b",
+        ),
+        ChatMessage::tool_response(
+            vec![ChatContentPart::text("result-a"), image_part("image-a")],
+            "rewritten-a",
+        ),
+    ]);
+
+    expect![[r#"<|open|>message role="assistant"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|><|close|>call<|sep|><|open|>call tool="search" index="2"<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="weather" index="1"<|sep|>result-b<|media_pad|><|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="search" index="2"<|sep|>result-a<|media_pad|><|close|>message<|sep|><|end_of_msg|>"#]]
+        .assert_eq(&prompt);
+    expect![[r#"
+        [
+            MediaPartSource {
+                message_index: 1,
+                content_part_index: 1,
+            },
+            MediaPartSource {
+                message_index: 2,
+                content_part_index: 1,
+            },
+        ]
+    "#]]
+    .assert_debug_eq(&media_order);
+}
+
+/// An empty `name` is no name: the result falls back to call order.
+#[test]
+fn empty_tool_name_counts_as_absent() {
+    let rendered = render_history(vec![
+        ChatMessage::assistant_blocks(vec![tool_call("call-a", "weather", "{}")]),
+        ChatMessage::tool_response_named("result-a", "rewritten-a", Some(String::new())),
+    ]);
+
+    expect![[r#"<|open|>message role="assistant"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="weather" index="1"<|sep|>result-a<|close|>message<|sep|><|end_of_msg|>"#]]
+        .assert_eq(&rendered);
+}
+
+/// Like malformed text, valid JSON that is not an object keeps its raw text.
+#[test]
+fn non_object_json_tool_arguments_render_as_raw_json_block() {
+    let rendered = ["[1, 2]", "123", "true", "null"]
+        .map(|raw| {
+            render_history(vec![ChatMessage::assistant_blocks(vec![tool_call(
+                "call-1", "weather", raw,
+            )])])
+        })
+        .join("\n");
+
+    expect![[r#"
+        <|open|>message role="assistant"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|><|open|>json type="object"<|sep|>[1, 2]<|close|>json<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>
+        <|open|>message role="assistant"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|><|open|>json type="object"<|sep|>123<|close|>json<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>
+        <|open|>message role="assistant"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|><|open|>json type="object"<|sep|>true<|close|>json<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>
+        <|open|>message role="assistant"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|><|open|>json type="object"<|sep|>null<|close|>json<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>"#]]
+        .assert_eq(&rendered);
 }
 
 #[test]
