@@ -3,6 +3,7 @@
 """Utilities for selecting and loading models."""
 
 import inspect
+import sys
 import time
 import warnings
 from contextlib import contextmanager, nullcontext
@@ -140,6 +141,15 @@ def initialize_model(
     return model
 
 
+def _clear_hadamard_scaled_ptrs() -> None:
+    """Clear HadamardTransform's per-pass deduplication set if loaded."""
+    mod = sys.modules.get(
+        "vllm.model_executor.layers.quantization.compressed_tensors.transform.module"
+    )
+    if mod is not None:
+        mod.HadamardTransform.scaled_data_ptrs.clear()
+
+
 def process_weights_after_loading(
     model: nn.Module, model_config: ModelConfig, target_device: torch.device
 ) -> None:
@@ -165,55 +175,61 @@ def process_weights_after_loading(
     if direct_reload_enabled():
         record_checkpoint_layout(model)  # cold start only; reloads reuse it
 
-    ckpt_modules = model.__dict__.get("_ckpt_modules")
-    for name, module in ckpt_modules.items() if ckpt_modules else model.named_modules():
-        quant_method = getattr(module, "quant_method", None)
-        if isinstance(quant_method, QuantizeMethodBase):
-            if (
-                is_weights_pre_processed()
-                and not quant_method.supports_pre_processed_weights
-            ):
-                raise RuntimeError(
-                    f"layer {name or '<root>'}: {type(quant_method).__name__} "
-                    "does not support pre-processed weights"
+    _clear_hadamard_scaled_ptrs()
+    try:
+        ckpt_modules = model.__dict__.get("_ckpt_modules")
+        for name, module in (
+            ckpt_modules.items() if ckpt_modules else model.named_modules()
+        ):
+            quant_method = getattr(module, "quant_method", None)
+            if isinstance(quant_method, QuantizeMethodBase):
+                if (
+                    is_weights_pre_processed()
+                    and not quant_method.supports_pre_processed_weights
+                ):
+                    raise RuntimeError(
+                        f"layer {name or '<root>'}: {type(quant_method).__name__} "
+                        "does not support pre-processed weights"
+                    )
+                # When quant methods need to process weights after loading
+                # (for repacking, quantizing, etc), they typically expect parameters
+                # to be on the global target device. This scope is for the
+                # case where cpu offloading is used, where we will move the
+                # parameters onto device for processing and back off after.
+                # Methods that can process weights in place (e.g. PLE scale
+                # validation) set requires_device_loading=False to skip this move.
+                loading_context = (
+                    device_loading_context(module, target_device)
+                    if quant_method.requires_device_loading
+                    else nullcontext()
                 )
-            # When quant methods need to process weights after loading
-            # (for repacking, quantizing, etc), they typically expect parameters
-            # to be on the global target device. This scope is for the
-            # case where cpu offloading is used, where we will move the
-            # parameters onto device for processing and back off after.
-            # Methods that can process weights in place (e.g. PLE scale
-            # validation) set requires_device_loading=False to skip this move.
-            loading_context = (
-                device_loading_context(module, target_device)
-                if quant_method.requires_device_loading
-                else nullcontext()
-            )
-            timing_context = (
-                online_quantization_timing_context(module, quant_method)
-                if isinstance(quant_method, (OnlineLinearBase, OnlineMoEMethodBase))
-                else nullcontext()
-            )
-            with loading_context, timing_context:
-                # Quantize the staged fused shared experts into their slots.
-                shared_expert_loader = getattr(
-                    module, "shared_expert_online_loader", None
+                timing_context = (
+                    online_quantization_timing_context(module, quant_method)
+                    if isinstance(quant_method, (OnlineLinearBase, OnlineMoEMethodBase))
+                    else nullcontext()
                 )
-                if shared_expert_loader is not None:
-                    shared_expert_loader.finalize(module)
-                quant_method.process_weights_after_loading(module)
-            # process_weights_after_loading may swap in freshly-created
-            # Parameters (e.g. FP8 requantization), which are stamped with the
-            # global rank in BasevLLMParameter.__init__. Re-reconcile their TP
-            # state to the layer so a later weight reload / RL weight-refit
-            # narrows replicated (disable_tp) weights at the correct offset.
-            if hasattr(module, "update_param_tp_status"):
-                module.update_param_tp_status()
-            # Repacking transients above can leave large amounts of memory in
-            # the caching allocator, which starves the OS on UMA devices.
-            release_device_memory_under_pressure(target_device)
+                with loading_context, timing_context:
+                    # Quantize the staged fused shared experts into their slots.
+                    shared_expert_loader = getattr(
+                        module, "shared_expert_online_loader", None
+                    )
+                    if shared_expert_loader is not None:
+                        shared_expert_loader.finalize(module)
+                    quant_method.process_weights_after_loading(module)
+                # process_weights_after_loading may swap in freshly-created
+                # Parameters (e.g. FP8 requantization), which are stamped with the
+                # global rank in BasevLLMParameter.__init__. Re-reconcile their TP
+                # state to the layer so a later weight reload / RL weight-refit
+                # narrows replicated (disable_tp) weights at the correct offset.
+                if hasattr(module, "update_param_tp_status"):
+                    module.update_param_tp_status()
+                # Repacking transients above can leave large amounts of memory in
+                # the caching allocator, which starves the OS on UMA devices.
+                release_device_memory_under_pressure(target_device)
 
-    finalize_model_weights(model, target_device)
+        finalize_model_weights(model, target_device)
+    finally:
+        _clear_hadamard_scaled_ptrs()
 
 
 @contextmanager

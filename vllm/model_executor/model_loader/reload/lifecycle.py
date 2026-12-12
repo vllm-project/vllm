@@ -26,6 +26,9 @@ def weight_update_active() -> bool:
 def start_reload(model: torch.nn.Module) -> None:
     """Begin a weight update in the configured mode."""
     global _weight_update_active
+    from vllm.model_executor.model_loader.utils import _clear_hadamard_scaled_ptrs
+
+    _clear_hadamard_scaled_ptrs()
     if reloads_directly(model):
         begin_direct_reload(model)
     else:

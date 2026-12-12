@@ -394,6 +394,10 @@ class SharedWeightParameter(BasevLLMParameter):
     # this dict holds weaksrefs to avoid memory leak after model cleanup
     tensors_registry: WeakValueDictionary = WeakValueDictionary()
 
+    # callbacks invoked with `data_ptr` when a shared partition is written by a
+    # weight loader (e.g. HadamardTransform invalidating its scaling cache)
+    _on_partition_loaded_callbacks: list[Callable[[int], None]] = []
+
     # local container for strong references to shared tensors
     # this set compensates for the fact that torch.nn.Parameter
     # and Parameter subclasses do not hold reliable references to tensors
@@ -448,22 +452,44 @@ class SharedWeightParameter(BasevLLMParameter):
         # see https://github.com/pytorch/pytorch/issues/75932
         self.local_tensors.add(data)
 
+    @classmethod
+    def register_on_partition_loaded(cls, callback: Callable[[int], None]) -> None:
+        if callback not in cls._on_partition_loaded_callbacks:
+            cls._on_partition_loaded_callbacks.append(callback)
+
+    @classmethod
+    def _notify_partition_loaded(cls, data_ptr: int) -> None:
+        for callback in cls._on_partition_loaded_callbacks:
+            callback(data_ptr)
+
+    def _partition_for_loading(self, index: int) -> ModelWeightParameter:
+        partition = self.partitions[index]
+        if not isinstance(partition, ModelWeightParameter):
+            # process_weights_after_loading replaces partitions with plain
+            # torch.nn.Parameter for torch.compile; re-wrap the same underlying
+            # storage so subsequent reloads can use ModelWeightParameter loaders
+            # in place while preserving data_ptr().
+            partition = ModelWeightParameter(data=partition.data, **self.kwargs)  # type: ignore[arg-type]
+        return partition
+
     def load_column_parallel_weight(self, loaded_weight: torch.Tensor):
         assert len(self.partitions) == 1 and 0 in self.partitions
-        partition = self.partitions[0]
+        partition = self._partition_for_loading(0)
 
         ModelWeightParameter.load_column_parallel_weight(partition, loaded_weight)
+        self._notify_partition_loaded(partition.data.data_ptr())
 
     def load_row_parallel_weight(self, loaded_weight: torch.Tensor):
         assert len(self.partitions) == 1 and 0 in self.partitions
-        partition = self.partitions[0]
+        partition = self._partition_for_loading(0)
 
         ModelWeightParameter.load_row_parallel_weight(partition, loaded_weight)
+        self._notify_partition_loaded(partition.data.data_ptr())
 
     def load_merged_column_weight(self, loaded_weight: torch.Tensor, **kwargs):
         partition_id = kwargs.pop("shard_id")
         partition_id = self._shard_id_as_int(partition_id)
-        partition = self.partitions[partition_id]
+        partition = self._partition_for_loading(partition_id)
 
         input_dim = self.kwargs.get("input_dim")
         shard_size = partition.data.size(input_dim) // self.tp_size
@@ -472,10 +498,11 @@ class SharedWeightParameter(BasevLLMParameter):
         ModelWeightParameter.load_merged_column_weight(
             partition, loaded_weight, shard_offset=shard_offset, shard_size=shard_size
         )
+        self._notify_partition_loaded(partition.data.data_ptr())
 
     def load_qkv_weight(self, loaded_weight: torch.Tensor, **kwargs):
         partition_id = self._shard_id_as_int(kwargs.pop("shard_id"))
-        partition = self.partitions[partition_id]
+        partition = self._partition_for_loading(partition_id)
 
         input_dim = self.kwargs.get("input_dim")
         shard_size = partition.data.size(input_dim) // self.tp_size
@@ -491,12 +518,14 @@ class SharedWeightParameter(BasevLLMParameter):
             shard_id=shard_id,
             num_heads=num_heads,
         )
+        self._notify_partition_loaded(partition.data.data_ptr())
 
     def process_weights_after_loading(self):
-        for key in self.partitions:
-            self.partitions[key] = torch.nn.Parameter(
-                data=self.partitions[key].data, requires_grad=False
-            )
+        for key, param in self.partitions.items():
+            if type(param) is not torch.nn.Parameter:
+                self.partitions[key] = torch.nn.Parameter(
+                    data=param.data, requires_grad=False
+                )
 
     @property
     def data(self):

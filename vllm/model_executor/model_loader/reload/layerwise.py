@@ -329,8 +329,13 @@ def _check_requantization_source_fully_loaded(
 
 
 def finalize_layerwise_reload(model: torch.nn.Module, model_config: ModelConfig):
-    finalize_layerwise_processing(model, model_config)
-    finalize_model_weights(model)
+    from vllm.model_executor.model_loader.utils import _clear_hadamard_scaled_ptrs
+
+    try:
+        finalize_layerwise_processing(model, model_config)
+        finalize_model_weights(model)
+    finally:
+        _clear_hadamard_scaled_ptrs()
 
 
 def _finalize_attention_layer(
