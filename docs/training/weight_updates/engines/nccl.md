@@ -314,7 +314,7 @@ for patches in patch_chunks:
 client.finish_weight_update()
 ```
 
-Sparse NCCL sends only `O(nnz)` indices and values, in batches of at most 512 MiB (a larger patch travels alone). Workers validate and apply each batch before receiving the next, so an invalid batch fails after earlier ones landed. Checkpoint application still uses `O(N)` staging through the native loader, and the caller owns export/diff state and restart or reseed after a partial failure.
+Sparse NCCL sends only `O(nnz)` indices and values, in batches of at most 512 MiB (a larger patch travels alone). Workers validate and apply each batch before receiving the next, so an invalid batch fails after earlier ones landed. By default, checkpoint application uses `O(N)` NaN staging through the native loader; pass `use_load_plan=True` with checkpoint `metadata` on `SparseNCCLTrainerInitInfo` to build a `LoadPlan` once at the first update and scatter received entries directly into live rank-local storage (skipping foreign EP experts and other PP stages without staging full checkpoint tensors). In-place planned sparse updates require direct reload without EPLB and models whose post-load processing keeps checkpoint weight layout and byte order (for example, unquantized models with Triton MoE backends). The caller owns export/diff state and restart or reseed after a partial failure.
 
 [`rlhf_sparse_nccl.py`](../../../../examples/rl/rlhf_sparse_nccl.py) demonstrates per-expert checkpoint patches with a Qwen3 MoE TP2/EP2 engine.
 

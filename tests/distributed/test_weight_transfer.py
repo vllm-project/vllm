@@ -462,9 +462,9 @@ class TestNCCLEngineParsing:
 
 @pytest.mark.parametrize("backend", ["nccl", "sparse_nccl"])
 def test_use_load_plan_refused_after_the_group_forms(monkeypatch, backend):
-    """The dense backend without metadata, and the sparse backend, refuse
-    `use_load_plan` after the group forms, so the error reaches the trainer,
-    and destroy the group."""
+    """Both dense and sparse NCCL backends refuse `use_load_plan` without
+    metadata after the group forms, so the error reaches the trainer, and
+    destroy the group."""
     import vllm.distributed.weight_transfer.nccl_engine as nccl_engine_mod
     import vllm.distributed.weight_transfer.sparse_nccl_engine as sparse_mod
 
@@ -489,8 +489,7 @@ def test_use_load_plan_refused_after_the_group_forms(monkeypatch, backend):
         world_size=2,
         use_load_plan=True,
     )
-    match = "dense NCCL backend" if sparse else "metadata"
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match="metadata"):
         engine.init_transfer_engine(init_info)
     group.destroy.assert_called_once()
     assert engine.model_update_group is None
@@ -1341,7 +1340,7 @@ def _sparse_test_patch(name, indices, values, dtype, full_shape=(4,)):
     )
 
 
-def _replay_sparse_patches(monkeypatch, patches, batch_bytes):
+def _replay_sparse_patches(monkeypatch, patches, batch_bytes, use_load_plan=False):
     """Send patches over a fake wire. Returns the receiving toy model, the wire, the
     tensors received, the number received at each load, and the receive call."""
     monkeypatch.setattr(
@@ -1392,6 +1391,20 @@ def _replay_sparse_patches(monkeypatch, patches, batch_bytes):
     receiver.model_update_group = MagicMock()
     receiver.model_update_group.device = torch.device("cpu")
     receiver.model_update_group.broadcast.side_effect = receive_broadcast
+    if use_load_plan:
+        from vllm.distributed.weight_transfer.nccl_common import build_manifest
+        from vllm.model_executor.model_loader.reload import SparsePlan, plan_loads
+        from vllm.model_executor.model_loader.reload.direct import (
+            record_checkpoint_layout,
+        )
+
+        metas = {
+            p.name: ParamMeta(p.name, p.values.dtype, p.full_shape) for p in patches
+        }
+        record_checkpoint_layout(model)
+        receiver._plan = SparsePlan(plan_loads(model, metas.values(), in_place=True))
+        receiver._plan_manifest = build_manifest(metas.values())
+        loads.clear()
     info = SparseNCCLWeightTransferUpdateInfo(**client.last_update_info)
     return model, wire, received, loads, lambda: receiver.receive_weights(info)
 
@@ -1422,7 +1435,8 @@ def test_sparse_nccl_wire_batches_land_every_patch_cpu(
     assert model.b.tolist() == [[-1.0, -1.0], [-1.0, 4.0]]
 
 
-def test_sparse_nccl_failed_batch_still_drains_the_wire_cpu(monkeypatch):
+@pytest.mark.parametrize("use_load_plan", [False, True])
+def test_sparse_nccl_failed_batch_still_drains_the_wire_cpu(monkeypatch, use_load_plan):
     """A failed batch skips the rest of the update but raises only once every
     broadcast has its receive, since an unmatched one would hang the trainer."""
     model, wire, received, _, receive = _replay_sparse_patches(
@@ -1433,6 +1447,7 @@ def test_sparse_nccl_failed_batch_still_drains_the_wire_cpu(monkeypatch):
             _sparse_test_patch("b", [3], [7.0], torch.float32, (2, 2)),
         ],
         1,
+        use_load_plan,
     )
 
     with pytest.raises(ValueError, match="NaN"):
@@ -1440,6 +1455,314 @@ def test_sparse_nccl_failed_batch_still_drains_the_wire_cpu(monkeypatch):
 
     assert len(received) == len(wire)
     assert model.b.eq(-1).all()
+
+
+class _SparsePlanModel(torch.nn.Module):
+    """Small real model exercising every LoadPlan geometry under sparse NCCL:
+    contiguous full tensor, row slice, strided column slice, transpose,
+    split-dim reshape, multi-write, shared storage (packed experts), copy-time
+    dtype cast, 0-D scalar, fill_on_reload padding, unneeded foreign expert /
+    other PP stage, fallback loader, and derived state rebuilt in finish."""
+
+    def __init__(self, device: torch.device) -> None:
+        super().__init__()
+        self.full = torch.nn.Parameter(
+            torch.zeros(4, 4, dtype=torch.bfloat16, device=device), requires_grad=False
+        )
+        self.row_tp = torch.nn.Parameter(
+            torch.zeros(2, 4, dtype=torch.bfloat16, device=device), requires_grad=False
+        )
+        self.col_tp = torch.nn.Parameter(
+            torch.zeros(4, 4, dtype=torch.bfloat16, device=device), requires_grad=False
+        )
+        self.transposed = torch.nn.Parameter(
+            torch.zeros(4, 3, dtype=torch.bfloat16, device=device), requires_grad=False
+        )
+        self.reshaped = torch.nn.Parameter(
+            torch.zeros(2, 3, 2, dtype=torch.bfloat16, device=device),
+            requires_grad=False,
+        )
+        self.split_a = torch.nn.Parameter(
+            torch.zeros(2, 2, dtype=torch.bfloat16, device=device), requires_grad=False
+        )
+        self.split_b = torch.nn.Parameter(
+            torch.zeros(2, 2, dtype=torch.bfloat16, device=device), requires_grad=False
+        )
+        # Shared storage: two local experts packed into one w13 parameter.
+        self.experts_w13 = torch.nn.Parameter(
+            torch.zeros(2, 4, 4, dtype=torch.bfloat16, device=device),
+            requires_grad=False,
+        )
+        # Copy-time cast: float32 checkpoint weight into bfloat16 parameter.
+        self.cast_dst = torch.nn.Parameter(
+            torch.zeros(4, dtype=torch.bfloat16, device=device), requires_grad=False
+        )
+        self.scalar = torch.nn.Parameter(
+            torch.zeros((), dtype=torch.float32, device=device), requires_grad=False
+        )
+        # Padded parameter marked fill_on_reload=True: padding rows must stay 0
+        # and untouched live rows must NOT be zeroed by sparse updates.
+        self.padded = torch.nn.Parameter(
+            torch.zeros(6, 4, dtype=torch.bfloat16, device=device), requires_grad=False
+        )
+        self.padded.fill_on_reload = True  # type: ignore[attr-defined]
+        # Fallback weight: loader multiplies incoming tensor (not a pure copy_).
+        self.fallback_w = torch.nn.Parameter(
+            torch.zeros(4, dtype=torch.float32, device=device), requires_grad=False
+        )
+        self.derived = torch.zeros(4, 4, dtype=torch.bfloat16, device=device)
+        self.load_calls: list[list[str]] = []
+
+    def process_weights_after_loading(self) -> None:
+        self.derived.copy_(self.full * 2)
+
+    def load_weights(self, weights):
+        loaded = set()
+        seen = []
+        for name, w in weights:
+            seen.append(name)
+            if name == "full":
+                self.full.data.copy_(w)
+            elif name == "row_tp":
+                self.row_tp.data.copy_(w[2:4])
+            elif name == "col_tp":
+                # Non-contiguous destination slice (columns 1:3 of a 4x4 param).
+                self.col_tp.data[:, 1:3].copy_(w[:, 2:4])
+            elif name == "transposed":
+                self.transposed.data.copy_(w.t())
+            elif name == "reshaped":
+                self.reshaped.data.copy_(w.unflatten(0, (2, 3)))
+            elif name == "split":
+                self.split_a.data.copy_(w[:, :2])
+                self.split_b.data.copy_(w[:, 2:])
+            elif name == "experts.0.gate":
+                self.experts_w13.data[0, :2].copy_(w[:2, :])
+            elif name == "experts.0.up":
+                self.experts_w13.data[0, 2:].copy_(w[2:, :])
+            elif name == "experts.1.gate":
+                self.experts_w13.data[1, :2].copy_(w[:2, :])
+            elif name == "experts.1.up":
+                self.experts_w13.data[1, 2:].copy_(w[2:, :])
+            elif name in ("experts.2.gate", "pp_other_stage.weight"):
+                continue  # unneeded on this rank
+            elif name == "cast_dst":
+                self.cast_dst.data.copy_(w)
+            elif name == "scalar":
+                self.scalar.data.copy_(w)
+            elif name == "padded":
+                self.padded.data[:4].copy_(w)
+                self.padded.data[4:].zero_()
+            elif name == "fallback_w":
+                # Reading/transforming incoming weight forces fallback.
+                self.fallback_w.data.copy_(w + 1.0)
+            else:
+                raise AssertionError(name)
+            loaded.add(name)
+        self.load_calls.append(seen)
+        return loaded
+
+
+def _sparse_plan_base_weights(device: torch.device) -> dict[str, torch.Tensor]:
+    gen = torch.Generator(device="cpu").manual_seed(17)
+
+    def make(shape, dtype):
+        return torch.randn(shape, generator=gen, dtype=torch.float32).to(
+            dtype=dtype, device=device
+        )
+
+    return {
+        "full": make((4, 4), torch.bfloat16),
+        "row_tp": make((4, 4), torch.bfloat16),
+        "col_tp": make((4, 4), torch.bfloat16),
+        "transposed": make((3, 4), torch.bfloat16),
+        "reshaped": make((6, 2), torch.bfloat16),
+        "split": make((2, 4), torch.bfloat16),
+        "experts.0.gate": make((4, 4), torch.bfloat16),
+        "experts.0.up": make((4, 4), torch.bfloat16),
+        "experts.1.gate": make((4, 4), torch.bfloat16),
+        "experts.1.up": make((4, 4), torch.bfloat16),
+        "experts.2.gate": make((4, 4), torch.bfloat16),
+        "pp_other_stage.weight": make((4, 4), torch.bfloat16),
+        "cast_dst": make((4,), torch.float32),
+        "scalar": make((), torch.float32),
+        "padded": make((4, 4), torch.bfloat16),
+        "fallback_w": make((4,), torch.float32),
+    }
+
+
+def _cold_start_sparse_plan_model(
+    weights: dict[str, torch.Tensor], device: torch.device
+) -> _SparsePlanModel:
+    from vllm.model_executor.model_loader.reload.direct import (
+        record_checkpoint_layout,
+    )
+
+    model = _SparsePlanModel(device)
+    model.load_weights(weights.items())
+    record_checkpoint_layout(model)
+    model.process_weights_after_loading()
+    return model
+
+
+def _apply_patches_to_dense(
+    base: dict[str, torch.Tensor], patches: list[SparseWeightPatch]
+) -> dict[str, torch.Tensor]:
+    updated = {k: v.clone() for k, v in base.items()}
+    for p in patches:
+        flat = updated[p.name].reshape(-1)
+        if p.indices.numel():
+            flat[p.indices.to(torch.long)] = p.values.to(
+                dtype=flat.dtype, device=flat.device
+            )
+    return updated
+
+
+@pytest.mark.parametrize(
+    "device_type",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no cuda"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("wire_batch_bytes", [16, 1 << 20])
+def test_sparse_nccl_load_plan_bit_equal_to_cold_start(
+    monkeypatch, device_type, wire_batch_bytes
+):
+    """Planned sparse NCCL matches a cold start on the patched checkpoint bit
+    for bit across all geometries, skips unneeded weights, falls back only for
+    non-direct loaders, and preserves fill_on_reload padding."""
+    import vllm.distributed.weight_transfer.sparse_nccl_engine as sparse_mod
+    import vllm.model_executor.model_loader.reload.plan as plan_mod
+
+    device = torch.device(device_type)
+    monkeypatch.setattr(sparse_mod, "_WIRE_BATCH_BYTES", wire_batch_bytes)
+    monkeypatch.setattr(plan_mod, "_SCATTER_CHUNK", 2)
+    if device_type == "cpu":
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda *_, **__: None)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(torch.accelerator, "device_index", lambda *_: nullcontext())
+
+    base = _sparse_plan_base_weights(device)
+    metas = [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in base.items()]
+    model = _cold_start_sparse_plan_model(base, device)
+
+    # Drive real sender and receiver over an in-memory queue (sender and
+    # receiver run on separate threads inside `_broadcast_chunk`).
+    import queue
+
+    wire: queue.Queue[torch.Tensor] = queue.Queue()
+
+    receiver = SparseNCCLWeightTransferEngine(
+        WeightTransferConfig(backend="sparse_nccl"),
+        create_mock_vllm_config(),
+        device,
+        model,
+    )
+    recv_group = MagicMock()
+    recv_group.device = device
+    recv_group.broadcast.side_effect = lambda tensor, **_: tensor.copy_(wire.get())
+    monkeypatch.setattr(
+        sparse_mod, "worker_init_process_group", lambda info, pc: recv_group
+    )
+
+    send_group = MagicMock()
+    send_group.device = device
+    send_group.broadcast.side_effect = lambda tensor, **_: wire.put(tensor.clone())
+    monkeypatch.setattr(sparse_mod, "open_trainer_endpoint", lambda info: send_group)
+
+    class DirectClient:
+        def init_weight_transfer_engine(self, init_info: dict) -> None:
+            receiver.init_transfer_engine(NCCLWeightTransferInitInfo(**init_info))
+
+        def start_weight_update(self) -> None:
+            receiver.start_weight_update()
+
+        def update_weights(self, update_info: dict) -> None:
+            receiver.receive_weights(SparseNCCLWeightTransferUpdateInfo(**update_info))
+
+        def finish_weight_update(self) -> None:
+            receiver.finish_weight_update()
+
+    client = DirectClient()
+    sender = WeightTransferTrainerFactory.trainer_init(
+        init_info=SparseNCCLTrainerInitInfo(
+            master_address="127.0.0.1",
+            master_port=29500,
+            world_size=2,
+            rank=0,
+            use_load_plan=True,
+            metadata=metas,
+        ),
+        client=client,
+    )
+    assert isinstance(sender, SparseNCCLTrainerWeightTransferEngine)
+
+    def make_patch(name: str, indices: list[int], values: list[float]):
+        t = base[name]
+        return SparseWeightPatch(
+            name=name,
+            indices=torch.tensor(indices, dtype=torch.int32, device=device),
+            values=torch.tensor(values, dtype=t.dtype, device=device),
+            full_shape=tuple(t.shape),
+        )
+
+    # Round 1: unsorted indices, mixed dtypes, repeated name, empty patch,
+    # foreign expert, other PP stage, strided col_tp, split, padding, fallback.
+    round1 = [
+        make_patch("full", [15, 0, 5], [11.0, -3.5, 2.25]),
+        make_patch("row_tp", [1, 10, 8, 15], [99.0, 4.5, -2.0, 7.5]),
+        make_patch("col_tp", [0, 2, 3, 6, 15], [88.0, 1.5, -1.5, 3.25, 6.5]),
+        make_patch("transposed", [11, 0, 5], [5.0, -4.0, 2.5]),
+        make_patch("reshaped", [11, 2, 7], [-6.0, 1.25, 8.5]),
+        make_patch("split", [7, 0, 3, 5], [10.0, 1.0, 4.0, 6.0]),
+        make_patch("experts.0.gate", [1, 7, 12], [2.0, 3.0, 99.0]),
+        make_patch("experts.0.up", [2, 9, 15], [99.0, -5.0, 8.0]),
+        make_patch("experts.1.gate", [0, 5], [4.0, -2.5]),
+        make_patch("experts.1.up", [8, 14], [6.0, 7.0]),
+        make_patch("experts.2.gate", [0, 1, 2], [100.0, 200.0, 300.0]),
+        make_patch("pp_other_stage.weight", [3, 4], [50.0, 60.0]),
+        make_patch("cast_dst", [3, 1], [1.5, -2.5]),
+        make_patch("scalar", [0], [9.25]),
+        make_patch("padded", [0, 15], [3.5, -7.5]),
+        make_patch("fallback_w", [2, 0], [5.0, -1.0]),
+        # Empty patch and repeated name overwriting earlier index 0 on `full`.
+        make_patch("full", [], []),
+        make_patch("full", [0, 1], [42.0, -8.0]),
+    ]
+    # Round 2 reuses the same plan without re-tracing.
+    round2 = [
+        make_patch("col_tp", [7, 10], [-9.0, 12.5]),
+        make_patch("experts.0.gate", [0, 1], [-1.25, 9.5]),
+        make_patch("padded", [3], [6.25]),
+        make_patch("experts.2.gate", [5], [123.0]),
+    ]
+
+    model.load_calls.clear()
+    current = base
+    for round_idx, patches in enumerate((round1, round2), start=1):
+        sender.send_weights(patches)
+        current = _apply_patches_to_dense(current, patches)
+        expected = _cold_start_sparse_plan_model(current, device)
+        for name, param in model.named_parameters():
+            exp = expected.get_parameter(name)
+            assert torch.equal(
+                param.reshape(-1).view(torch.uint8),
+                exp.reshape(-1).view(torch.uint8),
+            ), f"round {round_idx} mismatch on {name}"
+        assert torch.equal(
+            model.derived.view(torch.uint8), expected.derived.view(torch.uint8)
+        )
+        assert not model.padded[4:].any()
+
+    # After the first update's trace, only fallback_w should invoke load_weights
+    # (and round 2 has no fallback, so zero load_weights calls in round 2).
+    assert model.load_calls == [list(base.keys()), ["fallback_w"]]
+
+    sender.shutdown()
+    receiver.shutdown()
 
 
 _SPARSE_DISK_BASE = {

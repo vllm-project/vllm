@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NCCL-based (dense) weight transfer engine."""
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from functools import partial
@@ -26,10 +26,20 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferUpdateInfo,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
+    Manifest,
     NCCLWeightTransferInitInfo,
     build_worker_init_payload,
     run_trainer_rendezvous,
     worker_init_process_group,
+)
+from vllm.distributed.weight_transfer.nccl_common import (
+    build_manifest as _manifest,
+)
+from vllm.distributed.weight_transfer.nccl_common import (
+    check_manifest as _check_manifest,
+)
+from vllm.distributed.weight_transfer.nccl_common import (
+    metadata_payload as _metadata_payload,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
     trainer_init as open_trainer_endpoint,
@@ -126,41 +136,6 @@ class NCCLWeightTransferUpdateInfo(WeightTransferUpdateInfo):
                 f"`shapes` should be of the same size as `names`: "
                 f"got {len(self.shapes)} and {len(self.names)}"
             )
-
-
-# name -> (dtype, shape) of the tensors a load plan is built for
-Manifest = Mapping[str, tuple[torch.dtype, tuple[int, ...]]]
-
-
-def _manifest(metadata: Iterable[ParamMeta]) -> Manifest:
-    return {m.name: (m.dtype, tuple(m.shape)) for m in metadata}
-
-
-def _check_manifest(
-    manifest: Manifest, sent: Iterable[tuple[str, torch.dtype, Sequence[int]]]
-) -> None:
-    """Every sent (name, dtype, shape) must be in the manifest sent at init; a
-    subset is fine (a broadcaster sends only its own). The trainer checks
-    before an update; the worker checks again for trainers that drive it out
-    of band."""
-    for name, dtype, shape in sent:
-        declared = manifest.get(name)
-        if declared == (dtype, tuple(shape)):
-            continue
-        if declared is None:
-            problem = "was not declared in the metadata sent at init"
-        else:
-            problem = f"was declared at init as ({declared[0]}, {list(declared[1])})"
-        raise ValueError(
-            f"NCCL weight transfer: {name!r} sent as ({dtype}, {list(shape)}) "
-            f"{problem}; with use_load_plan, re-init the engine to re-plan"
-        )
-
-
-def _metadata_payload(
-    metadata: Iterable[ParamMeta],
-) -> list[tuple[str, str, list[int]]]:
-    return [(m.name, dtype_name(m.dtype), list(m.shape)) for m in metadata]
 
 
 class NCCLWeightTransferEngine(

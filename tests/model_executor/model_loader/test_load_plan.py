@@ -25,6 +25,9 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.model_loader.checkpoint_weight_patch import (
+    CheckpointWeightPatch,
+)
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
     lifecycle,
@@ -930,3 +933,65 @@ def test_eplb_is_refused():
     start_reload(model)
     with pytest.raises(RuntimeError, match="EPLB"):
         plan_loads(model, _metadata(shapes))
+
+
+@pytest.mark.parametrize(
+    ("shape", "box", "indices", "expected"),
+    [
+        # Box bounds, not indices, pass the int32 range.
+        ((2**29, 4), ((2**29 - 2, 2**29), (0, 4)), [2**31 - 8, 2**31 - 1], [0, 7]),
+        ((2**30, 8), ((2**29, 2**29 + 1), (0, 8)), [0, 3], []),
+        ((2, 2**31), ((0, 2), (0, 4)), [1, 3], [1, 3]),
+    ],
+)
+def test_sparse_plan_in_tensors_past_the_int32_range(shape, box, indices, expected):
+    # A hand-made plan, since planning would allocate the whole tensor.
+    dst = torch.zeros([b - a for a, b in box])
+    entry = plan_module.Entry("w", shape, torch.float32, (box,), ())
+    plan = plan_module.SparsePlan(LoadPlan({"w": entry}, {"w": ((box, dst),)}))
+    values = torch.arange(1.0, len(indices) + 1)
+    patch = CheckpointWeightPatch(
+        "w", shape, torch.float32, values, torch.tensor(indices, dtype=torch.int32)
+    )
+    plan.apply(torch.nn.Module(), [patch])
+    assert dst.flatten().nonzero().flatten().tolist() == expected
+
+
+@pytest.mark.parametrize(
+    ("case", "refusal"),
+    [
+        ("layout_changed", "changed the layout"),
+        ("moe_oot", "repacks weights"),
+        ("moe_tpu", None),
+        ("quantized", "quant method"),
+    ],
+)
+def test_check_sparse_plannable(case, refusal):
+    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
+        UnquantizedMoeBackend,
+    )
+    from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+        UnquantizedFusedMoEMethod,
+    )
+    from vllm.model_executor.model_loader.reload import check_sparse_plannable
+    from vllm.model_executor.model_loader.reload.direct import (
+        record_checkpoint_layout,
+    )
+
+    model = torch.nn.Module()
+    model.w = torch.nn.Parameter(torch.zeros(2, 3), requires_grad=False)
+    record_checkpoint_layout(model)
+    if case == "layout_changed":
+        model.w.data = model.w.data.t()
+    elif case.startswith("moe_"):
+        method = object.__new__(UnquantizedFusedMoEMethod)
+        torch.nn.Module.__init__(method)
+        method.unquantized_backend = UnquantizedMoeBackend[case[4:].upper()]
+        model.quant_method = method
+    else:
+        model.quant_method = _PwalMethod(lambda layer: None)
+    if refusal is None:
+        check_sparse_plannable(model)
+    else:
+        with pytest.raises(RuntimeError, match=refusal):
+            check_sparse_plannable(model)

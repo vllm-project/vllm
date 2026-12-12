@@ -9,7 +9,7 @@ sparse engine does not have to subclass the dense one.
 """
 
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Protocol
@@ -25,10 +25,11 @@ if TYPE_CHECKING:
 from vllm.distributed.device_communicators.pynccl_wrapper import (
     NCCL_UNIQUE_ID_BYTES,
 )
-from vllm.distributed.weight_transfer.base import WeightTransferInitInfo
+from vllm.distributed.weight_transfer.base import ParamMeta, WeightTransferInitInfo
 from vllm.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     DEFAULT_PACKED_NUM_BUFFERS,
+    dtype_name,
 )
 from vllm.platforms import current_platform
 from vllm.utils.nccl import unpinned_nccl_env
@@ -107,10 +108,12 @@ class NCCLWeightTransferInitInfo(WeightTransferInitInfo):
     packed_buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES
     packed_num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS
     use_load_plan: bool = False
-    """Dense backend only: write received tensors of the target model through a
+    """Write received tensors or sparse patches of the target model through a
     load plan built from `metadata` at the first weight update (see
-    `NCCLTrainerInitInfo.use_load_plan`). The server must reload directly (the
-    default with weight updates) and run without EPLB; init refuses otherwise."""
+    `NCCLTrainerInitInfo.use_load_plan` and
+    `SparseNCCLTrainerInitInfo.use_load_plan`). The server must reload directly
+    (the default with weight updates) and run without EPLB; init refuses
+    otherwise."""
     metadata: list[tuple[str, str, list[int]]] | None = None
     """(name, dtype name, shape) of every tensor the trainer sends; required
     with `use_load_plan`."""
@@ -126,6 +129,40 @@ class NCCLWeightTransferInitInfo(WeightTransferInitInfo):
             nccl_unique_id_b64=self.nccl_unique_id_b64,
             ctx="NCCLWeightTransferInitInfo",
         )
+
+
+# name -> (dtype, shape) of the tensors a load plan is built for
+Manifest = Mapping[str, tuple[torch.dtype, tuple[int, ...]]]
+
+
+def build_manifest(metadata: Iterable[ParamMeta]) -> Manifest:
+    return {m.name: (m.dtype, tuple(m.shape)) for m in metadata}
+
+
+def check_manifest(
+    manifest: Manifest, sent: Iterable[tuple[str, torch.dtype, Sequence[int]]]
+) -> None:
+    """Every sent (name, dtype, shape) must be in the manifest sent at init; a
+    subset is fine. The trainer checks before an update; the worker checks
+    again for trainers that drive it out of band."""
+    for name, dtype, shape in sent:
+        declared = manifest.get(name)
+        if declared == (dtype, tuple(shape)):
+            continue
+        if declared is None:
+            problem = "was not declared in the metadata sent at init"
+        else:
+            problem = f"was declared at init as ({declared[0]}, {list(declared[1])})"
+        raise ValueError(
+            f"NCCL weight transfer: {name!r} sent as ({dtype}, {list(shape)}) "
+            f"{problem}; with use_load_plan, re-init the engine to re-plan"
+        )
+
+
+def metadata_payload(
+    metadata: Iterable[ParamMeta],
+) -> list[tuple[str, str, list[int]]]:
+    return [(m.name, dtype_name(m.dtype), list(m.shape)) for m in metadata]
 
 
 def worker_init_payload(init_info: NCCLWeightTransferInitInfo) -> dict:

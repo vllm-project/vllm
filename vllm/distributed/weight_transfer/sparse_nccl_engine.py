@@ -7,8 +7,9 @@ weight loader maps them to rank-local runtime parameters, including TP shards an
 packed parameters.
 """
 
+import math
 import traceback
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
@@ -19,9 +20,11 @@ import torch
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+    from vllm.model_executor.model_loader.reload import SparsePlan
 
 from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed.weight_transfer.base import (
+    ParamMeta,
     TrainerInitInfo,
     TrainerWeightTransferEngine,
     VLLMWeightSyncClient,
@@ -30,8 +33,12 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferUpdateInfo,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
+    Manifest,
     NCCLWeightTransferInitInfo,
+    build_manifest,
     build_worker_init_payload,
+    check_manifest,
+    metadata_payload,
     run_trainer_rendezvous,
     worker_init_process_group,
 )
@@ -41,6 +48,7 @@ from vllm.distributed.weight_transfer.nccl_common import (
 from vllm.model_executor.model_loader.checkpoint_weight_patch import (
     CheckpointWeightPatch,
     load_checkpoint_weight_patches,
+    validate_sparse_batch,
 )
 
 __all__ = [
@@ -78,6 +86,15 @@ class SparseNCCLTrainerInitInfo(TrainerInitInfo):
     master_address: str
     master_port: int
     world_size: int
+    use_load_plan: bool = False
+    """Have the workers scatter received sparse patches straight into live
+    target-model storage through a load plan instead of full NaN staging and
+    `load_weights` (off by default). Requires `metadata` describing every
+    checkpoint tensor that may be patched, direct reload without EPLB, and
+    runtime weights kept in checkpoint layout."""
+    metadata: Sequence[ParamMeta] | None = None
+    """Checkpoint parameter metadata `(name, dtype, shape)` sent to the workers
+    at init when `use_load_plan` is enabled."""
 
 
 @dataclass
@@ -158,6 +175,11 @@ class SparseNCCLWeightTransferEngine(
     ) -> None:
         super().__init__(config, vllm_config, device, model)
         self.model_update_group: PyNcclCommunicator | None = None
+        # With `use_load_plan`: the trainer's metadata from init, and the plan
+        # built from it at the first update.
+        self._plan_manifest: Manifest | None = None
+        self._plan_metadata: list[ParamMeta] | None = None
+        self._plan: SparsePlan | None = None
 
     def _init_process_group(self, init_info: NCCLWeightTransferInitInfo) -> Any:
         return worker_init_process_group(init_info, self.parallel_config)
@@ -167,17 +189,50 @@ class SparseNCCLWeightTransferEngine(
 
     def init_transfer_engine(self, init_info: NCCLWeightTransferInitInfo) -> None:
         """Initialize the NCCL process group with the trainer."""
+        from vllm.model_executor.model_loader.reload import check_sparse_plannable
+
         self.shutdown()
         self.model_update_group = self._init_process_group(init_info)
-        # after the group forms, so the error reaches the trainer; destroy the
-        # group, so a retry starts clean
+        # After the group forms, so these errors reach the trainer; destroy the
+        # group on refusal, so a retry starts clean.
         if init_info.use_load_plan:
-            self.shutdown()
-            raise ValueError("use_load_plan is supported by the dense NCCL backend")
+            try:
+                if not init_info.metadata:
+                    raise ValueError(
+                        "Sparse NCCL weight transfer: use_load_plan needs the "
+                        "trainer's metadata in the init info"
+                    )
+                check_sparse_plannable(self._default_model)
+                self._plan_metadata = [
+                    ParamMeta(name, getattr(torch, dtype_name), tuple(shape))
+                    for name, dtype_name, shape in init_info.metadata
+                ]
+            except Exception:
+                self.shutdown()
+                raise
+            self._plan_manifest = build_manifest(self._plan_metadata)
 
     def start_weight_update(self) -> None:
-        """No-op: sparse patches are applied in place, no layerwise reload."""
-        pass
+        """Plan on the first target update; sparse patches change live tensors
+        in place, so no reload lifecycle starts."""
+        if (
+            self._plan_metadata is not None
+            and self._plan is None
+            and self.model is self._default_model
+        ):
+            from vllm.model_executor.model_loader.reload import SparsePlan, plan_loads
+
+            try:
+                plan = plan_loads(self.model, self._plan_metadata, in_place=True)
+                self._plan = SparsePlan(plan)
+            except Exception as e:
+                self._plan_metadata = self._plan_manifest = None
+                e.add_note(
+                    "Sparse NCCL weight transfer: load planning failed; "
+                    "later updates fall back to load_checkpoint_weight_patches; "
+                    "re-init the engine to retry planning"
+                )
+                raise
 
     def finish_weight_update(self) -> None:
         """No layerwise reload; rebuild model-level derived state once."""
@@ -195,6 +250,24 @@ class SparseNCCLWeightTransferEngine(
                 "Call init_transfer_engine() first."
             )
 
+        plan = self._plan if self.model is self._default_model else None
+        if plan is not None:
+            assert self._plan_manifest is not None
+            # Like the dense engine, before receiving: a trainer driving the
+            # engine out of band with an undeclared name is not drained.
+            check_manifest(
+                self._plan_manifest,
+                (
+                    (name, getattr(torch, dtype_name), shape)
+                    for name, dtype_name, shape in zip(
+                        update_info.names,
+                        update_info.dtype_names,
+                        update_info.shapes,
+                        strict=True,
+                    )
+                ),
+            )
+
         failure: Exception | None = None
         # Receive on the communicator's device rather than relying on the
         # ambient current device in the RPC thread.
@@ -210,6 +283,7 @@ class SparseNCCLWeightTransferEngine(
                 self.model_update_group.broadcast(indices, src=0, stream=stream)
                 # One run of values per dtype, in order of first appearance.
                 values_by_dtype: dict[torch.dtype, Iterator[torch.Tensor]] = {}
+                received: list[torch.Tensor] = []
                 for dtype in dict.fromkeys(dtypes):
                     sizes = [
                         count
@@ -219,29 +293,33 @@ class SparseNCCLWeightTransferEngine(
                     values = torch.empty(sum(sizes), dtype=dtype, device=device)
                     self.model_update_group.broadcast(values, src=0, stream=stream)
                     values_by_dtype[dtype] = iter(values.split(sizes))
+                    received.append(values)
                 # After a failure, keep receiving so every broadcast is matched.
                 if failure is not None:
                     continue
                 try:
-                    load_checkpoint_weight_patches(
-                        self.model,
-                        [
-                            CheckpointWeightPatch(
-                                name=name,
-                                shape=tuple(shape),
-                                dtype=dtype,
-                                values=next(values_by_dtype[dtype]),
-                                indices=patch_indices,
-                            )
-                            for name, shape, dtype, patch_indices in zip(
-                                update_info.names[batch],
-                                update_info.shapes[batch],
-                                dtypes,
-                                indices.split(counts),
-                                strict=True,
-                            )
-                        ],
-                    )
+                    patches = [
+                        CheckpointWeightPatch(
+                            name=name,
+                            shape=tuple(shape),
+                            dtype=dtype,
+                            values=next(values_by_dtype[dtype]),
+                            indices=patch_indices,
+                        )
+                        for name, shape, dtype, patch_indices in zip(
+                            update_info.names[batch],
+                            update_info.shapes[batch],
+                            dtypes,
+                            indices.split(counts),
+                            strict=True,
+                        )
+                    ]
+                    if plan is None:
+                        load_checkpoint_weight_patches(self.model, patches)
+                    else:
+                        numels = [math.prod(p.shape) for p in patches]
+                        validate_sparse_batch(indices, received, counts, numels)
+                        plan.apply(self.model, patches)
                 except Exception as e:
                     # Otherwise the traceback keeps the batch's tensors alive.
                     traceback.clear_frames(e.__traceback__)
@@ -253,6 +331,7 @@ class SparseNCCLWeightTransferEngine(
         if self.model_update_group is not None:
             self.model_update_group.destroy()
             self.model_update_group = None
+        self._plan = self._plan_metadata = self._plan_manifest = None
 
 
 class SparseNCCLTrainerWeightTransferEngine(
@@ -293,10 +372,25 @@ class SparseNCCLTrainerWeightTransferEngine(
             )
         super().__init__(client=client, source=source, is_sender=is_sender)
         self.model_update_group: PyNcclCommunicator | None = None
+        # With `use_load_plan`: the metadata the workers plan from, sent at init.
+        self._plan_manifest: Manifest | None = None
 
     @classmethod
-    def _build_worker_init_payload(cls, init_info: SparseNCCLTrainerInitInfo) -> dict:
-        return build_worker_init_payload(init_info)
+    def _build_worker_init_payload(
+        cls,
+        init_info: SparseNCCLTrainerInitInfo,
+        *,
+        metadata: Sequence[ParamMeta] | None = None,
+    ) -> dict:
+        """`metadata`: what the workers plan from; passed only with
+        `use_load_plan`, so overrides without it keep working otherwise."""
+        if not init_info.use_load_plan:
+            return build_worker_init_payload(init_info)
+        return build_worker_init_payload(
+            init_info,
+            use_load_plan=True,
+            metadata=None if metadata is None else metadata_payload(metadata),
+        )
 
     @staticmethod
     def _open_trainer_endpoint(init_info: SparseNCCLTrainerInitInfo) -> Any:
@@ -313,11 +407,27 @@ class SparseNCCLTrainerWeightTransferEngine(
         client: VLLMWeightSyncClient,
         source: WeightSource | None = None,
     ) -> Self:
+        if init_info.use_load_plan and not init_info.metadata:
+            raise ValueError(
+                "Sparse NCCL weight transfer: use_load_plan requires metadata "
+                "on SparseNCCLTrainerInitInfo"
+            )
         engine = cls(client=client, source=source, is_sender=init_info.is_sender)
+        plan_meta = (
+            list(init_info.metadata)
+            if init_info.use_load_plan and init_info.metadata
+            else None
+        )
+        if plan_meta is not None:
+            engine._plan_manifest = build_manifest(plan_meta)
         if not engine.is_sender:
             return engine
 
-        payload = cls._build_worker_init_payload(init_info)
+        # Without the plan, keep calling overrides that take no `metadata`.
+        if plan_meta is None:
+            payload = cls._build_worker_init_payload(init_info)
+        else:
+            payload = cls._build_worker_init_payload(init_info, metadata=plan_meta)
         try:
             run_trainer_rendezvous(
                 init_worker=lambda: engine.client.init_weight_transfer_engine(payload),
@@ -363,6 +473,14 @@ class SparseNCCLTrainerWeightTransferEngine(
             raise RuntimeError("trainer_init() must be called before sending weights.")
         for patch in prepared:
             self._validate_patch(patch)
+        if self._plan_manifest is not None:
+            check_manifest(
+                self._plan_manifest,
+                (
+                    (patch.name, patch.values.dtype, patch.full_shape)
+                    for patch in prepared
+                ),
+            )
         return prepared
 
     def _broadcast_chunk(self, patches: list[SparseWeightPatch]) -> None:
