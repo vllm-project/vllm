@@ -30,6 +30,18 @@ from .indexpool_ops import pool_quantize_write, quantize_query, select_expand_gr
 from .indexpool_prepare import prepare_groups, write_tails
 
 
+def _aligned_logits_chunk(logits_budget: int, width: int) -> int:
+    """Row chunk size for paged MQA logits, aligned so sliced `int32` views
+    (`score_lengths`, `owner`, `token_table`) keep DeepGEMM's 8-byte pointer
+    alignment without copying."""
+    chunk = max(1, logits_budget // width)
+    if chunk >= 16:
+        return chunk & ~15
+    if chunk >= 2:
+        return chunk & ~1
+    return chunk
+
+
 class FlashCompressedIndexer(nn.Module):
     def __init__(self, vllm_config, config, topk_indices_buffer, prefix):
         super().__init__()
@@ -177,16 +189,22 @@ class FlashCompressedIndexer(nn.Module):
         )
         if self.logits_budget < width:
             raise ValueError("IndexPool logits budget cannot hold a single scoring row")
-        chunk = max(1, self.logits_budget // width)
+        chunk = _aligned_logits_chunk(self.logits_budget, width)
         for begin in range(0, tokens, chunk):
             end = min(tokens, begin + chunk)
             bounds = upper[begin:end]
             lengths = score_lengths[begin:end]
             indices = owner[begin:end] if self.varlen else None
+            if lengths.data_ptr() % 8 != 0:
+                lengths = lengths.clone()
+            if indices is not None and indices.data_ptr() % 8 != 0:
+                indices = indices.clone()
             schedule = get_paged_mqa_logits_metadata(
                 lengths, POOL_PAGE_SIZE, self.num_sms, indices=indices
             )
             table = token_table[begin:end]
+            if table.data_ptr() % 8 != 0:
+                table = table.clone()
             logits = fp8_fp4_paged_mqa_logits(
                 (
                     quant_q[begin:end],
