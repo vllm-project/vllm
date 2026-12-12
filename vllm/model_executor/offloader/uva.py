@@ -15,6 +15,7 @@ from vllm.model_executor.offloader.base import BaseOffloader, should_pin_memory
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.mem_utils import format_gib
+from vllm.utils.pinned_memory import empty_pinned
 from vllm.utils.platform_utils import is_uva_available
 
 logger = init_logger(__name__)
@@ -118,9 +119,12 @@ class UVAOffloader(BaseOffloader):
                 )
                 continue
 
-            cpu_data = p.data.to(device="cpu")
             if self.pin_memory:
-                cpu_data = cpu_data.pin_memory()
+                cpu_data = empty_pinned(
+                    p.data.size(), p.data.dtype, stride=p.data.stride()
+                ).copy_(p.data)
+            else:
+                cpu_data = p.data.to(device="cpu")
 
             if not self.uva_offloading:
                 p.data = cpu_data
