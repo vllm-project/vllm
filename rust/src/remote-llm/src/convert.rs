@@ -90,6 +90,7 @@ pub(crate) fn to_grpc_request(
             ..Default::default()
         }),
         response: Some(pb::ResponseOptions {
+            output_mode: pb::OutputMode::Unspecified as i32,
             output_text: Some(output_text),
             skip_special_tokens,
             output_token_ids: true,
