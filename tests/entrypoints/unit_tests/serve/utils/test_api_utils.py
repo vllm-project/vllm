@@ -8,6 +8,8 @@ import numpy as np
 import pytest
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from vllm.entrypoints.generate.base.protocol import StreamOptions
@@ -427,6 +429,10 @@ def test_high_payload_routers_use_fast_json_route():
     from vllm.entrypoints.scale_out.render.api_router import (
         router as render_router,
     )
+    from vllm.entrypoints.scale_out.token_in_token_out.api_router import abort_router
+    from vllm.entrypoints.scale_out.token_in_token_out.api_router import (
+        router as generate_router,
+    )
     from vllm.entrypoints.serve.tokenize.api_router import (
         router as tokenize_router,
     )
@@ -437,6 +443,7 @@ def test_high_payload_routers_use_fast_json_route():
         completion_router,
         responses_router,
         render_router,
+        generate_router,
         tokenize_router,
         embed_router,
         pooling_router,
@@ -445,3 +452,40 @@ def test_high_payload_routers_use_fast_json_route():
         token_embed_router,
     ):
         assert router.route_class is api_utils.FastJsonAPIRoute
+    assert abort_router.route_class is APIRoute
+
+
+def test_generate_route_uses_fast_json_for_long_token_ids(monkeypatch):
+    from vllm.entrypoints.scale_out.token_in_token_out.api_router import router
+    from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
+        GenerateRequest,
+        GenerateResponseBase,
+    )
+
+    parsed_token_ids = []
+    from_json = api_utils.pydantic_core.from_json
+
+    def record_token_ids(body):
+        parsed = from_json(body)
+        parsed_token_ids.append(parsed["token_ids"])
+        return parsed
+
+    monkeypatch.setattr(api_utils.pydantic_core, "from_json", record_token_ids)
+
+    class EchoTokens:
+        async def serve_tokens(self, request: GenerateRequest, raw_request: Request):
+            return GenerateResponseBase(prompt_token_ids=request.token_ids)
+
+    app = FastAPI()
+    app.state.serving_tokens = EchoTokens()
+    app.include_router(router)
+
+    token_ids = list(range(32 * 1024))
+    response = TestClient(app).post(
+        "/inference/v1/generate",
+        json={"token_ids": token_ids, "sampling_params": {"max_tokens": 1}},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["prompt_token_ids"] == token_ids
+    assert parsed_token_ids == [token_ids]
