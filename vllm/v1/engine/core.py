@@ -3052,10 +3052,11 @@ class DPEngineCoreProc(EngineCoreProc):
             self.enable_fault_tolerance
             and self.ft_sentinel.coordinator_disabled
             and not self.ignore_start_dp_wave
+            and not has_unfinished
         ):
-            # Coordinator disabled: never idle-pause; engines keep stepping
-            # unless generation is paused.
-            return True
+            # Without a coordinator, idle ranks keep stepping until all agree
+            # to shut down.
+            return ParallelConfig.has_unfinished_dp(self.dp_group, self.is_running())
 
         return has_unfinished
 

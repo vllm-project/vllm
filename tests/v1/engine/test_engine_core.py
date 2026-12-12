@@ -750,6 +750,7 @@ def _cadenced_dp_engine_core(
     returns the core and the step numbers at which the all-reduce ran."""
     core = object.__new__(DPEngineCoreProc)
     core.enable_fault_tolerance = False
+    core.shutdown_state = EngineShutdownState.RUNNING
     core.dp_group = object()
     core.vllm_config = MagicMock(parallel_config=ParallelConfig())
     core.dp_sync_interval = dp_sync_interval
@@ -798,6 +799,28 @@ def test_dp_sync_interval_idle_pause_consensus_on_first_step(monkeypatch):
     assert not core.pending_pause
 
 
+@pytest.mark.parametrize("shutdown_state", list(EngineShutdownState))
+@pytest.mark.parametrize("has_unfinished", [False, True])
+@pytest.mark.parametrize("peer_running", [False, True])
+def test_ft_scale_down_requires_shutdown_consensus(
+    monkeypatch, shutdown_state, has_unfinished, peer_running
+):
+    """Keep stepping until all ranks request shutdown and requests drain."""
+    core, _ = _cadenced_dp_engine_core(monkeypatch, [(has_unfinished, False)])
+    core.enable_fault_tolerance = True
+    core.ft_sentinel = MagicMock(coordinator_disabled=True)
+    core.shutdown_state = shutdown_state
+    monkeypatch.setattr(
+        ParallelConfig,
+        "has_unfinished_dp",
+        staticmethod(lambda group, running: running or peer_running),
+    )
+
+    assert core._has_global_unfinished_reqs(False) is (
+        shutdown_state == EngineShutdownState.RUNNING or peer_running or has_unfinished
+    )
+
+
 def test_scheduler_dp_state_syncs_every_step(monkeypatch):
     """A scheduler that provides DP state forces the all-reduce every step and
     receives the synced DP state back each time."""
@@ -832,6 +855,7 @@ def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
     core.output_queue = MagicMock()
     core.model_executor = MagicMock(failure_callback=None, is_failed=False)
     core.scheduler = MagicMock()
+    core.scheduler.has_unfinished_requests.return_value = False
     core._checkpoint_state = CheckpointState.RUNNING
     core._kv_cache_reclaimable = False
     core.enable_fault_tolerance = True
@@ -840,7 +864,7 @@ def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
     sentinel = core.ft_sentinel = EngineCoreSentinel(core, config)
     monkeypatch.setattr(sentinel, "_prepare_round", MagicMock())
     monkeypatch.setattr(sentinel, "_recover_and_vote", MagicMock())
-    monkeypatch.setattr(ParallelConfig, "has_unfinished_dp", lambda *_: False)
+    monkeypatch.setattr(ParallelConfig, "has_unfinished_dp", lambda _, local: local)
 
     if generation_paused:
         core._pause_complete()
