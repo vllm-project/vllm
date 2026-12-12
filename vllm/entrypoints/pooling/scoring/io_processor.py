@@ -52,6 +52,7 @@ from ..utils import reserve_tokens
 from .protocol import RerankRequest, ScoreRequest, ScoringRequest
 from .types import ScoreData, ScoreInput, ScoringData
 from .utils import (
+    RerankImageQuery,
     compress_token_type_ids,
     compute_maxsim_score,
     get_num_special_tokens_for_pair,
@@ -599,6 +600,12 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         num_requests = len(data_2)
 
         if len(data_1) == 1:
+            if (
+                isinstance(request, RerankRequest)
+                and num_requests > 1
+                and isinstance(data_1[0], list)
+            ):
+                data_1 = [RerankImageQuery(data_1[0])]
             data_1 = data_1 * num_requests
 
         max_tokens_per_query, max_tokens_per_doc = self._get_token_limits(

@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterable
+from dataclasses import replace
 from itertools import groupby
+from threading import Lock
 from typing import Any, cast
 
 import torch
+from PIL import Image
 
 from vllm import PromptType, TextPrompt
 from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
+from vllm.multimodal.media import MediaConnector, MediaWithBytes
 from vllm.renderers.chat_utils import (
     BaseMultiModalItemTracker,
     ChatCompletionContentPartParam,
@@ -27,6 +31,38 @@ from .types import (
     ScoreInput,
     ScoringData,
 )
+
+
+class RerankImageQuery(list[ScoreContentPartParam]):
+    def __init__(self, parts: list[ScoreContentPartParam]) -> None:
+        super().__init__(parts)
+        self._images: dict[str, MediaWithBytes[Image.Image]] = {}
+        self._lock = Lock()
+
+    def load_image(self, connector: MediaConnector, url: str) -> object:
+        if (
+            not url.startswith("data:image/jpeg;")
+            or type(connector) is not MediaConnector
+        ):
+            return connector.fetch_image(url)
+
+        with self._lock:
+            image = self._images.get(url)
+            if image is None:
+                decoded = connector.fetch_image(url)
+                if not isinstance(decoded, MediaWithBytes) or not isinstance(
+                    decoded.media, Image.Image
+                ):
+                    return decoded
+                image = decoded
+                self._images[url] = image
+            elif connector.decoded_budget is not None:
+                width, height = image.media.size
+                connector.decoded_budget.charge(width * height * 4)
+
+        pixels = image.media.copy()
+        pixels.format = image.media.format
+        return replace(image, media=pixels)
 
 
 def get_num_special_tokens_for_pair(tokenizer) -> int:
@@ -266,7 +302,10 @@ def parse_score_messages(
 ]:
     """Parse a scoring pair, retaining content blocks for OpenAI-format templates."""
     mm_tracker = MultiModalItemTracker(model_config, media_io_kwargs)
+    if isinstance(data_1, RerankImageQuery):
+        mm_tracker.image_loader = data_1.load_image
     conversation = _parse_score_content("query", data_1, mm_tracker, content_format)
+    mm_tracker.image_loader = None
     conversation += _parse_score_content("document", data_2, mm_tracker, content_format)
     mm_items, mm_uuids = mm_tracker.resolve_items()
     return conversation, mm_items, mm_uuids

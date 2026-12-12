@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -30,6 +31,7 @@ from vllm.entrypoints.pooling.scoring.io_processor import (
     LateInteractionIOProcessor,
     _apply_post_tokenization_to_token_type_ids,
 )
+from vllm.entrypoints.pooling.scoring.protocol import RerankRequest
 from vllm.entrypoints.pooling.scoring.types import (
     ScoreContentPartParam,
     ScoreData,
@@ -43,11 +45,13 @@ from vllm.entrypoints.pooling.types import (
     EncodeCMPLRenderParams,
     OfflineScoringInputsContext,
     PoolingEngineInput,
+    PoolingServeContext,
     ScoringRenderParams,
 )
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.jina_vl import JinaVLForSequenceClassification
 from vllm.multimodal.media.connector import merge_media_io_kwargs
+from vllm.multimodal.media.image import ImageMediaIO
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput, RequestError
 from vllm.renderers import TokenizeParams
@@ -514,6 +518,44 @@ def test_scoring_template_keeps_images_distinct_from_literal_placeholder_text(
     assert inputs["prompt_token_ids"] == processor.tokenizer.encode(expected)
     assert inputs["multi_modal_data"]["image"][0].getpixel((0, 0)) == (255, 0, 0)
     assert inputs["multi_modal_uuids"] == {"image": ["document-image"]}
+
+
+def test_rerank_decodes_inline_query_jpeg_once(multimodal_reranker_processor):
+    processor = multimodal_reranker_processor
+    url = encode_image_url(Image.new("RGB", (2, 2), "red"), format="JPEG")
+    request = RerankRequest(
+        query={"content": [{"type": "image_url", "image_url": {"url": url}}]},
+        documents=["a", "bc"],
+    )
+    ctx = PoolingServeContext(
+        request=request,
+        model_name="test",
+        request_id="rerank-test",
+        pooling_params=PoolingParams(task="classify"),
+        prompt_extras=None,
+        priorities=0,
+        lora_request=None,
+    )
+    with patch.object(
+        ImageMediaIO, "load_bytes", autospec=True, side_effect=ImageMediaIO.load_bytes
+    ) as decode:
+        for request_count in (1, 2):
+            pairs = processor.get_request_factory_online(ctx)
+            budget = MediaRequestBudgets()
+            with use_media_request_budgets(budget):
+                for params in pairs:
+                    pair = cast(ScoringRenderParams, params)
+                    _, inputs = processor.get_score_prompt(
+                        pair["data_1"],
+                        pair["data_2"],
+                        {},
+                        chat_template=_BLOCK_TEMPLATE,
+                    )
+                    pixels = inputs["multi_modal_data"]["image"][0]
+                    assert pixels.getpixel((0, 0)) != (0, 0, 0)
+                    pixels.putpixel((0, 0), (0, 0, 0))
+            assert decode.call_count == request_count
+            assert budget.decoded.used == 2 * 2 * 4 * len(pairs)
 
 
 @pytest.mark.parametrize(

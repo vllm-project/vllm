@@ -78,6 +78,8 @@ def use_media_request_budgets(budgets: MediaRequestBudgets) -> Generator[None]:
 if TYPE_CHECKING:
     import torch
     import transformers
+
+    from vllm.multimodal.media import MediaConnector
 else:
     transformers = LazyLoader("transformers", globals(), "transformers")
     torch = LazyLoader("torch", globals(), "torch")
@@ -547,6 +549,8 @@ def _resolve_items(
 
 
 class MultiModalItemTracker(BaseMultiModalItemTracker[tuple[object, str | None]]):
+    image_loader: Callable[["MediaConnector", str], object] | None = None
+
     def resolve_items(
         self,
     ) -> tuple[MultiModalDataDict | None, MultiModalUUIDDict | None]:
