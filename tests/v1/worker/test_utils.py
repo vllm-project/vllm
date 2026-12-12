@@ -254,6 +254,77 @@ def test_hisparse_appends_reference_slots_within_a_mirror_phase(monkeypatch):
     assert state.device_group_index == 1
 
 
+def test_hisparse_stages_target_and_draft_rows_in_one_capacity(monkeypatch):
+    """Target and draft forwards share the combined staging capacity."""
+    worker = _make_hisparse_worker()
+    worker.is_host_writer = True
+    max_num_batched_tokens = 8
+    max_num_reqs = 2
+    num_lookahead_tokens = 0
+    staging_capacity = 2 * max_num_batched_tokens + max_num_reqs * (
+        num_lookahead_tokens + 1
+    )
+    assert staging_capacity == 18
+    state = _SlotMappingStaging(
+        MagicMock(), MagicMock(), torch.empty(staging_capacity, dtype=torch.int64)
+    )
+    worker._slot_mapping_staging = state
+    handle = SimpleNamespace(runtime=SimpleNamespace(device_group_index=0))
+    worker.cache_handles = _as_cache_handles(handle)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: MagicMock())
+
+    handle.slot_mapping = torch.arange(max_num_batched_tokens, dtype=torch.int64)
+    worker._stage_row_mirror_mapping(max_num_batched_tokens)
+    handle.slot_mapping = torch.arange(
+        max_num_batched_tokens, 2 * max_num_batched_tokens, dtype=torch.int64
+    )
+    worker._stage_row_mirror_mapping(max_num_batched_tokens)
+
+    torch.testing.assert_close(
+        state.slots[: 2 * max_num_batched_tokens],
+        torch.arange(2 * max_num_batched_tokens, dtype=torch.int64),
+    )
+    assert state.num_tokens == 2 * max_num_batched_tokens
+
+
+def test_hisparse_initialization_sizes_staging_for_target_and_draft_rows(monkeypatch):
+    """Initialization must retain rows from both forwards before mirror reset."""
+    worker = object.__new__(HiSparseConnectorWorker)
+    worker._initialized = False
+    worker.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        num_lookahead_tokens=0,
+    )
+    captured: dict[str, int] = {}
+
+    class StopInitialization(Exception):
+        pass
+
+    def capture_staging(*, stream, event, slots):
+        captured["capacity"] = slots.numel()
+        raise StopInitialization
+
+    monkeypatch.setattr(hisparse_worker_module, "_SlotMappingStaging", capture_staging)
+    monkeypatch.setattr(
+        hisparse_worker_module.torch, "Stream", lambda device: MagicMock()
+    )
+    monkeypatch.setattr(hisparse_worker_module.torch, "Event", MagicMock)
+
+    cache_handle = SimpleNamespace(view=SimpleNamespace(block_size=16))
+    with pytest.raises(StopInitialization):
+        worker.initialize(
+            [cache_handle],
+            [],
+            max_num_reqs=2,
+            host_num_blocks=0,
+            device=torch.device("cpu"),
+            pinned_host_pools=[],
+            is_host_writer=True,
+        )
+
+    assert captured["capacity"] == 18
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_calls"),
     [(CUDAGraphMode.PIECEWISE, 1), (CUDAGraphMode.FULL, 0)],
