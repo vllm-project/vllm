@@ -14,7 +14,8 @@ import inspect
 import os
 import shutil
 from collections.abc import Callable
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
+from weakref import WeakKeyDictionary
 
 import requests
 import torch
@@ -26,7 +27,15 @@ from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import PIN_MEMORY
 
+if TYPE_CHECKING:
+    from vllm.distributed.parallel_state import GroupCoordinator
+
 logger = init_logger(__name__)
+
+_TpSupport = tuple[bool, bool]
+_trtllm_attention_tp_support: WeakKeyDictionary["GroupCoordinator", _TpSupport] = (
+    WeakKeyDictionary()
+)
 
 
 def is_flashinfer_autotuning() -> bool:
@@ -881,8 +890,64 @@ def has_nvidia_artifactory() -> bool:
         return False
 
 
-@functools.cache
+def init_trtllm_attention_tp_support(force_use_trtllm: bool | None) -> None:
+    """Resolve TRTLLM support once across TP, before selecting attention backends."""
+    if force_use_trtllm is False or envs.VLLM_BATCH_INVARIANT:
+        return
+
+    from vllm.distributed.parallel_state import get_tp_group
+
+    tp_group = get_tp_group()
+    if tp_group.world_size == 1 or tp_group in _trtllm_attention_tp_support:
+        return
+
+    # Do not skip the collective based on rank-local packages or reachability.
+    available = has_flashinfer()
+    local = (
+        available and _local_trtllm_attention_support(False),
+        available and _local_trtllm_attention_support(True),
+    )
+    votes = torch.tensor(local, dtype=torch.int32, device="cpu")
+    tp_group.cpu_all_reduce_(votes)
+    decode_votes, prefill_votes = votes.tolist()
+    _trtllm_attention_tp_support[tp_group] = (
+        decode_votes == tp_group.world_size,
+        prefill_votes == tp_group.world_size,
+    )
+    if any(0 < count < tp_group.world_size for count in (decode_votes, prefill_votes)):
+        logger.warning_once(
+            "Disabling TRTLLM attention for phases not supported by all TP ranks "
+            "(decode: %d/%d, prefill: %d/%d).",
+            decode_votes,
+            tp_group.world_size,
+            prefill_votes,
+            tp_group.world_size,
+        )
+
+
+def get_trtllm_attention_tp_support() -> tuple[bool, bool] | None:
+    """Return the active TP group's decode and prefill verdicts, if initialized."""
+    if not _trtllm_attention_tp_support:
+        return None
+    from vllm.distributed.parallel_state import (
+        get_tp_group,
+        model_parallel_is_initialized,
+    )
+
+    if not model_parallel_is_initialized():
+        return None
+    return _trtllm_attention_tp_support.get(get_tp_group())
+
+
 def supports_trtllm_attention(is_prefill: bool = False) -> bool:
+    verdict = get_trtllm_attention_tp_support()
+    if verdict is not None:
+        return verdict[is_prefill]
+    return _local_trtllm_attention_support(is_prefill)
+
+
+@functools.cache
+def _local_trtllm_attention_support(is_prefill: bool = False) -> bool:
     """Return whether TRTLLM attention is available on the current platform
     for the given attention phase.
 
@@ -893,18 +958,15 @@ def supports_trtllm_attention(is_prefill: bool = False) -> bool:
     if envs.VLLM_BATCH_INVARIANT:
         return False
 
-    # Requires NVIDIA artifactory to be accessible to download cubins
-    if not has_nvidia_artifactory():
-        return False
-
-    # SM90 and SM12x have XQA decode only.
-    if current_platform.is_device_capability(
-        90
-    ) or current_platform.is_device_capability_family(120):
-        return not is_prefill
-
-    # SM100/SM103 has both prefill and decode TRTLLM kernels.
-    return current_platform.is_device_capability_family(100)
+    # Check the hardware before probing the network at worker startup.
+    supported = current_platform.is_device_capability_family(100) or (
+        not is_prefill
+        and (
+            current_platform.is_device_capability(90)
+            or current_platform.is_device_capability_family(120)
+        )
+    )
+    return supported and has_nvidia_artifactory()
 
 
 def force_use_trtllm_attention() -> bool | None:

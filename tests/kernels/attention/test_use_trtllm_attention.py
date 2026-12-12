@@ -8,6 +8,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
+    _local_trtllm_attention_support,
     can_use_trtllm_attention,
     supports_trtllm_attention,
     use_trtllm_attention,
@@ -56,7 +57,7 @@ def _call(**overrides) -> bool:
 @pytest.fixture(autouse=True)
 def _clear_supports_cache():
     """Clear functools.cache to ensure each test runs independently."""
-    supports_trtllm_attention.cache_clear()
+    _local_trtllm_attention_support.cache_clear()
 
 
 # supports_trtllm_attention

@@ -198,8 +198,11 @@ def get_attn_backend(
 
     # The KV cache layout is resolved across all of the model's backends at once
     # in the engine core; a single selection cannot see its peers.
+    from vllm.utils.flashinfer import get_trtllm_attention_tp_support
+
     return _cached_get_attn_backend(
         backend=backend,
+        _trtllm_tp_support=get_trtllm_attention_tp_support(),
         attn_selector_config=attn_selector_config,
         num_heads=num_heads,
         _run_kv_cache_dtype=(
@@ -215,9 +218,10 @@ def _cached_get_attn_backend(
     num_heads: int | None = None,
     *,
     _run_kv_cache_dtype: CacheDType | None = None,
+    _trtllm_tp_support: tuple[bool, bool] | None = None,
 ) -> type[AttentionBackend]:
-    # Some platform selectors inspect the run-wide cache dtype. Keep it in the
-    # cache key even though they read the value from the current config.
+    # Platform validation can inspect the run-wide dtype and TP support.
+    # Key both so a pre-worker selection cannot mask the group's decision.
     from vllm.platforms import current_platform
 
     attention_cls = current_platform.get_attn_backend_cls(

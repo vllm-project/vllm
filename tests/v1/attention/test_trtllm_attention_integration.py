@@ -60,6 +60,44 @@ class MockAttentionLayer(torch.nn.Module):
 
 
 MODEL = "Qwen/Qwen2.5-0.5B"
+
+
+def test_tp_artifactory_mismatch_matches_native_flashinfer(vllm_runner):
+    """A rank-local artifact outage must not split a TP model's backend."""
+    from vllm import SamplingParams
+    from vllm.inputs import TokensPrompt
+
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("Requires two CUDA devices for tensor parallelism")
+
+    common = dict(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        dtype="bfloat16",
+        enforce_eager=True,
+        max_model_len=128,
+        gpu_memory_utilization=0.3,
+        worker_cls="tests.v1.attention.trtllm_tp_helpers.ArtifactProbeWorker",
+        skip_tokenizer_init=True,
+    )
+    prompt = TokensPrompt(prompt_token_ids=list(range(10, 42)))
+    params = SamplingParams(temperature=0, max_tokens=1, logprobs=16, detokenize=False)
+    outputs = []
+    for force in (False, None):
+        with vllm_runner(
+            MODEL,
+            **common,
+            attention_config={"backend": "FLASHINFER", "use_trtllm_attention": force},
+        ) as runner:
+            llm = runner.llm
+            if force is None:
+                assert llm.collective_rpc("trtllm_prefill_available") == [False, False]
+            response = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
+            assert response.logprobs
+            outputs.append((response.token_ids, response.logprobs))
+    assert outputs[0] == outputs[1]
+
+
 MODEL_NVFP4 = "Qwen/Qwen3-4B"  # nvfp4 needs head_dim >= 128 (or 80)
 BLOCK_SIZE = 16
 NUM_GPU_BLOCKS = 8192
