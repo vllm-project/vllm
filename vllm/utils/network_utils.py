@@ -245,6 +245,14 @@ def find_process_using_port(port: int) -> psutil.Process | None:
 
 def split_zmq_path(path: str) -> tuple[str, str, str]:
     """Split a zmq path into its parts."""
+    if "://" in path:
+        raw_scheme, _, rest = path.partition("://")
+        scheme = raw_scheme.lower()
+        if scheme in ("ipc", "inproc"):
+            if not rest:
+                raise ValueError(f"Invalid zmq path: {path}")
+            return scheme, rest, ""
+
     parsed = parse_url(path)
     if not parsed.scheme:
         raise ValueError(f"Invalid zmq path: {path}")
