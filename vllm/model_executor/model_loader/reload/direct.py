@@ -41,7 +41,6 @@ logger = init_logger(__name__)
 
 __all__ = [
     "begin_direct_reload",
-    "check_in_place_reloadable",
     "direct_reload_active",
     "direct_reload_enabled",
     "direct_reload_refusal",
@@ -344,31 +343,6 @@ def _checkpoint_views(
             )
         views.append((t, storage_view(storage, offset, shape, stride, dtype)))
     return views
-
-
-def check_in_place_reloadable(model: torch.nn.Module) -> None:
-    """Verify every checkpoint tensor already holds its cold-start layout and
-    loader metadata, so sparse in-place updates can trace and write live
-    storage without `begin_direct_reload` or rerunning quant PWAL."""
-    if not hasattr(model, "_ckpt_param_names"):
-        raise RuntimeError("direct reload: no checkpoint layout was recorded")
-    _check_params_kept(model)
-    views = _checkpoint_views(model)
-    if views:
-        raise RuntimeError(
-            f"sparse load plan: post-load processing changed the layout of "
-            f"{len(views)} tensors; sparse in-place updates require runtime "
-            "weights to stay in checkpoint layout"
-        )
-    for name, t in loadable_tensors(model):
-        if not _owned(model, t):
-            continue
-        current = {k: t.__dict__[k] for k in _LOADER_ATTRS if k in t.__dict__}
-        if current != t._ckpt[2]:
-            raise RuntimeError(
-                f"sparse load plan: post-load processing modified loader "
-                f"attributes on {name!r}"
-            )
 
 
 @torch.no_grad()

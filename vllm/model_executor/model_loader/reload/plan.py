@@ -15,8 +15,9 @@ fallback, which the engine sends in full through `load_weights`.
 The plan holds for every later update of the same model.
 
 `load_planned` loads full checkpoint tensors through `get_dest`; the NCCL
-engine uses it. `get_boxes` (with `get_dest`) is for engines that send or
-read only the slices a rank needs (sharded RDT, NCCL M2N follow-ups).
+engine uses it. `SparsePlan` scatters sparse patches into the same
+destinations (sparse NCCL). `get_boxes` (with `get_dest`) is for engines
+that send or read only the slices a rank needs (sharded RDT, NCCL M2N).
 """
 
 import functools
@@ -40,8 +41,12 @@ from vllm.model_executor.utils import storage_view
 
 from .bake import Copy, Targets, Traced, trace_loads
 from .direct import (
-    check_in_place_reloadable,
+    _LOADER_ATTRS,
+    _check_params_kept,
+    _checkpoint_views,
+    _owned,
     direct_reload_active,
+    loadable_tensors,
     mark_loaded,
     reloads_directly,
 )
@@ -102,8 +107,9 @@ class LoadPlan:
         its tensor's shape, into that tensor is exactly what the loader would
         have written. `None`: fallback, send the full tensor through
         `load_weights`. Write only between `start_reload` and
-        `finish_reload`; never read. A tensor may be in another dtype than
-        the checkpoint tensor, so write it with `copy_`, not as raw bytes.
+        `finish_reload`, or anytime with an `in_place` plan; never read. A
+        tensor may be in another dtype than the checkpoint tensor, so write
+        it with `copy_`, not as raw bytes.
 
         `load_planned` copies full tensors through it; an engine that sends
         only `get_boxes` copies its slices the same way."""
@@ -121,11 +127,11 @@ def plan_loads(
     """Trace `model.load_weights` over the declared checkpoint tensors once
     and return where each lands on this rank.
 
-    Call between `start_reload` and `finish_reload` (the default): the plan
-    traces the real tensors in the layout `begin_direct_reload` applied. With
-    `in_place=True` (for sparse in-place updates), `start_reload` is not
-    required; `check_sparse_plannable` verifies the live tensors already keep
-    their cold-start checkpoint layout and byte order. Incoming
+    Call between `start_reload` and `finish_reload`: the plan traces the
+    real tensors in the layout `begin_direct_reload` applied. With
+    `in_place=True` (sparse updates), trace the live tensors instead, which
+    `check_sparse_plannable` requires to hold checkpoint bytes; a loader's
+    constant writes then land on live tensors (padding fills). Incoming
     tensors are data-free traces, so nothing is loaded. Loaders' constant
     writes land, as on the `load_weights` path; so do writes into
     non-checkpoint GPU tensors fed by a read of a checkpoint tensor (a
@@ -419,14 +425,13 @@ def check_plannable(model: torch.nn.Module) -> None:
 
 
 def check_sparse_plannable(model: torch.nn.Module) -> None:
-    """Refuse a model that cannot take sparse in-place writes through a load
-    plan. In addition to `check_plannable`, every checkpoint tensor must stay
-    in its cold-start checkpoint layout and byte order (no quant repack, MoE
-    weight shuffle/swap/interleave, or derived weight split that only quant
-    PWAL rebuilds).
+    """Refuse a model whose live tensors are not its checkpoint bytes, beyond
+    `check_plannable`: post-load processing changed a layout or loader
+    attribute, quantized, or reordered MoE weights in place (FlashInfer, AITER,
+    MoonEP and out-of-tree backends), so sparse writes would land wrong.
 
     Raises:
-        RuntimeError: the model cannot use a sparse in-place load plan.
+        RuntimeError: the model cannot take sparse in-place writes.
 
     """
     from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
@@ -442,41 +447,35 @@ def check_sparse_plannable(model: torch.nn.Module) -> None:
     )
 
     check_plannable(model)
-    check_in_place_reloadable(model)
-
-    in_place_moe_backends = {
-        UnquantizedMoeBackend.TRITON,
-        UnquantizedMoeBackend.BATCHED_TRITON,
-        UnquantizedMoeBackend.OOT,
-    }
-    for name, module in model.named_modules():
-        if getattr(module, "allow_rocm_bf16x3_router_gemm", False):
-            raise RuntimeError(
-                f"sparse load plan: ROCm BF16x3 router GEMM keeps derived weight "
-                f"state that sparse updates do not rebuild ({name})"
-            )
-        method = getattr(module, "quant_method", None)
-        if not isinstance(method, QuantizeMethodBase):
-            continue
-        if isinstance(method, (UnquantizedLinearMethod, UnquantizedEmbeddingMethod)):
-            continue
-        if isinstance(method, UnquantizedFusedMoEMethod):
-            backend = getattr(method, "unquantized_backend", None)
-            if backend not in in_place_moe_backends:
-                raise RuntimeError(
-                    f"sparse load plan: MoE backend {backend!r} reorders or transforms "
-                    f"weights after loading ({name})"
-                )
-            for p_name, p in module.named_parameters(recurse=False):
-                if getattr(p, "is_shuffled", False):
-                    raise RuntimeError(
-                        f"sparse load plan: shuffled parameter {name}.{p_name}"
-                    )
-            continue
+    _check_params_kept(model)
+    if views := _checkpoint_views(model):
         raise RuntimeError(
-            f"sparse load plan: quant method {type(method).__name__} is not "
-            f"supported for in-place sparse updates ({name})"
+            f"sparse load plan: post-load processing changed the layout of "
+            f"{len(views)} checkpoint tensors (e.g. their shape or strides)"
         )
+    for name, t in loadable_tensors(model):
+        attrs = {k: t.__dict__[k] for k in _LOADER_ATTRS if k in t.__dict__}
+        if _owned(model, t) and attrs != t._ckpt[2]:
+            raise RuntimeError(
+                f"sparse load plan: post-load processing changed the loader "
+                f"attributes of {name!r}"
+            )
+    in_place = (UnquantizedMoeBackend.TRITON, UnquantizedMoeBackend.BATCHED_TRITON)
+    for name, module in model.named_modules():
+        method = getattr(module, "quant_method", None)
+        if getattr(module, "allow_rocm_bf16x3_router_gemm", False):
+            reason = "ROCm BF16x3 router GEMM keeps derived weights"
+        elif not isinstance(method, QuantizeMethodBase) or isinstance(
+            method, (UnquantizedLinearMethod, UnquantizedEmbeddingMethod)
+        ):
+            continue
+        elif isinstance(method, UnquantizedFusedMoEMethod):
+            if method.unquantized_backend in in_place:
+                continue
+            reason = f"MoE backend {method.unquantized_backend} may reorder weights"
+        else:
+            reason = f"quant method {type(method).__name__}"
+        raise RuntimeError(f"sparse load plan: {reason} ({name})")
 
 
 def _entry(meta: "ParamMeta", traced: Traced, targets: Targets) -> Entry:
