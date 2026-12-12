@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.config import KVTransferConfig
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.models.deepseek_v41 import attention as attention_module
 from vllm.models.deepseek_v41.amd import model as amd_model_module
@@ -298,6 +299,46 @@ def test_pcp_rejects_speculation_other_than_fixed_length_dspark(method, adaptive
     )
     with pytest.raises(NotImplementedError, match="fixed-length DSpark"):
         model_module.DeepseekV4Model(vllm_config=config)
+
+
+@pytest.mark.parametrize(
+    "overrides,pp_size,error",
+    [
+        ({}, 1, None),
+        ({"kv_connector": "NixlConnector"}, 1, None),
+        (
+            {
+                "kv_connector": "NixlConnector",
+                "kv_connector_extra_config": {"transfer_mode": "push"},
+            },
+            1,
+            "NIXL pull connector",
+        ),
+        ({"kv_connector": "NixlPushConnector"}, 1, "NIXL pull connector"),
+        ({"kv_connector_module_path": "custom_connector"}, 1, "NIXL pull connector"),
+        ({"kv_buffer_device": "cpu"}, 1, "kv_buffer_device"),
+        ({}, 2, "PP=1"),
+    ],
+)
+def test_pcp_nixl_pull_config(default_vllm_config, overrides, pp_size, error):
+    config = default_vllm_config
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.pipeline_parallel_size = pp_size
+    config.parallel_config.data_parallel_size = 2
+    config.scheduler_config.async_scheduling = True
+    config.kv_transfer_config = KVTransferConfig(
+        kv_role="kv_producer",
+        **(
+            {"kv_connector": "NixlPullConnector", "kv_buffer_device": "cuda"}
+            | overrides
+        ),
+    )
+
+    if error is None:
+        model_module._validate_pcp_kv_transfer(config)
+    else:
+        with pytest.raises(NotImplementedError, match=error):
+            model_module._validate_pcp_kv_transfer(config)
 
 
 def _rocm_pcp_config():
