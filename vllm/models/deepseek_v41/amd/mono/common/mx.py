@@ -15,7 +15,7 @@ from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 
 from vllm.models.deepseek_v41.amd.mono.common.arch import GFX942
-from vllm.models.deepseek_v41.amd.mono.common.ops import CM_NT, rsrc
+from vllm.models.deepseek_v41.amd.mono.common.ops import CM_NT, fmax, fmin, rsrc
 
 # gfx942 quantizes to FNUZ with 224: the same bytes as OCP with 448 and a scale
 # code one higher (common/gfx942.py).
@@ -27,7 +27,7 @@ UNIT_SCALE = 127  # the E8M0 code of 1.0
 
 def clamp_fp8(v):
     """`v` clamped to the E4M3 range."""
-    return fx.max(fx.min(v, fx.Float32(FP8_MAX)), fx.Float32(-FP8_MAX))
+    return fmax(fmin(v, fx.Float32(FP8_MAX)), fx.Float32(-FP8_MAX))
 
 
 def code_ceil(v):
@@ -56,10 +56,12 @@ def scale_index(row, col, cols, sm=False):
 
 
 def udiv(x, d, unsigned=True):
-    """`x // d` by a constant `d > 0` as a shift (`d` a power of two, any
-    sign) or an unsigned division (`x >= 0`), where a traced `//` is a
-    signed floor division with its fix-ups. `unsigned` false: `//`."""
-    if isinstance(x, int) or not unsigned:
+    """`x // d` by a constant `d > 0` as a shift (`d` a power of two) or an
+    unsigned division, for the non-negative traced indices every caller passes
+    (a traced `//` would be a signed floor division with its fix-ups).
+    `unsigned` is kept for the call sites' build flag but no longer selects the
+    signed path: every caller's x is an index."""
+    if isinstance(x, int):
         return x // d
     if d & (d - 1) == 0:
         return x >> (d.bit_length() - 1)
@@ -67,8 +69,8 @@ def udiv(x, d, unsigned=True):
 
 
 def umod(x, d, unsigned=True):
-    """`x % d` as a mask or an unsigned remainder (`udiv`)."""
-    if isinstance(x, int) or not unsigned:
+    """`x % d` as a mask or an unsigned remainder (`udiv`), non-negative x."""
+    if isinstance(x, int):
         return x % d
     if d & (d - 1) == 0:
         return x & (d - 1)

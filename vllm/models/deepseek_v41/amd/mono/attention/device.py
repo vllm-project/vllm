@@ -261,16 +261,18 @@ def row_shr(v, lane, k):
 
 
 def bf16_round(a):
-    return fx.Float32(fx.Float32(a).to(fx.BFloat16))
+    """RNE to bf16 in f32 bits (bit-identical to truncf-then-extend for
+    finite input)."""
+    b = fx.Float32(a).bitcast(fx.Int32)
+    r = (b + fx.Int32(0x7FFF) + ((b >> 16) & fx.Int32(1))) & fx.Int32(-65536)
+    return r.bitcast(fx.Float32)
 
 
 def bf16_pair(a, b):
     """Two f32 -> one f32-typed word holding (bf16(a), bf16(b))."""
-    return (
-        fx.Vector.from_elements([a, b], fx.Float32)
-        .to(fx.BFloat16)
-        .bitcast(fx.Float32)[0]
-    )
+    lo = (bf16_round(a).bitcast(fx.Int32) >> 16) & fx.Int32(0xFFFF)
+    hi = bf16_round(b).bitcast(fx.Int32) & fx.Int32(-65536)
+    return (lo | hi).bitcast(fx.Float32)
 
 
 def bf_lo(w):
@@ -333,7 +335,7 @@ def ceil_exp(v):
 
 def mx_code(amax):
     """VLLM's ROCm MXFP8 scale code of a 32-group: clamp(ceil(log2(amax / 448))
-    + 127, 0, 254), amax floored at FLT_MIN."""
+    + 127, 0, 254)."""
     a = fx.max(amax, fx.Float32(FLT_MIN))
     q = div_rn(a, fx.Float32(FP8_MAX), fx.Float32(1.0 / FP8_MAX))
     bits = q.bitcast(fx.Int32)
@@ -372,17 +374,17 @@ def mfma_bf16(a, b, c):
 
 
 @traced
-def _spin(load_all, pending):
+def _spin(load_all, pending, sleep=1):
     v = load_all()
     while pending(v):
-        rocdl.s_sleep(1)
+        rocdl.s_sleep(sleep)
         v = load_all()
     return v
 
 
-def spin_until(load, pending):
-    """`load()` again (s_sleep between) while `pending(value)`; the value."""
-    return _spin(load, pending)
+def spin_until(load, pending, sleep=1):
+    """`load()` again (s_sleep(`sleep`) between) while `pending(value)`."""
+    return _spin(load, pending, sleep)
 
 
 class Mailbox:
@@ -430,13 +432,15 @@ class Mailbox:
             cache_modifier=CM_DEV,
         )
 
-    def poll(self, specs, batch=POLL_MAX):
+    def poll(self, specs, batch=POLL_MAX, sleep=1):
         """Batched poll of `specs` = [(base, pair index, npairs in {1, 2})]: all
         re-loaded while any tag is stale. Returns the value words."""
         if const_expr(len(specs) == 0):
             return []
         if const_expr(len(specs) > batch):
-            return self.poll(specs[:batch], batch) + self.poll(specs[batch:], batch)
+            return self.poll(specs[:batch], batch, sleep) + self.poll(
+                specs[batch:], batch, sleep
+            )
         tag = self.tag
 
         def load_all():
@@ -462,7 +466,7 @@ class Mailbox:
                 bad = bad | (v[e] != tag)
             return bad
 
-        v = _spin(load_all, pending)
+        v = _spin(load_all, pending, sleep)
         outs, e = [], 0
         for _, _, n in specs:
             outs.append([v[e + 2 * q] for q in range(n)])
