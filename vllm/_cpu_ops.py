@@ -829,6 +829,7 @@ class CPUDNNLGEMMHandler:
         self.handler_tensor: torch.Tensor | None = None
         self.n = -1
         self.k = -1
+        self.weight_scales: torch.Tensor | None = None
         self.dtor = torch.ops._C.release_dnnl_matmul_handler
 
     def __del__(self):
@@ -880,6 +881,8 @@ def create_onednn_scaled_mm(
 ) -> CPUDNNLGEMMHandler:
     handler = CPUDNNLGEMMHandler()
     handler.k, handler.n = weight.size()
+    # the native handler keeps a pointer to the scales, not a copy
+    handler.weight_scales = weight_scales
     # store the handler pointer in a tensor so it doesn't get inlined
     handler.handler_tensor = torch.tensor(
         torch.ops._C.create_onednn_scaled_mm_handler(
