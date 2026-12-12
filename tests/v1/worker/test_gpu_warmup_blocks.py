@@ -364,7 +364,71 @@ def test_context_prefill_warmup_is_capped_by_the_committable_blocks():
     assert not run_context_prefill_warmup(
         runner, recorder.execute_model, recorder.sample_tokens, MAX_MODEL_LEN
     )
+    assert not run_context_prefill_warmup(
+        runner, recorder.execute_model, recorder.sample_tokens, 0, num_query_tokens=16
+    )
     assert recorder.steps == []
+
+
+@pytest.mark.parametrize(
+    ("max_model_len", "context_tokens", "query_tokens", "expected_steps"),
+    [
+        # Long model fits full context + full query budget in one request.
+        (8192, 2048, 512, [(2048, 512)]),
+        # Shorter model splits the query budget across the requests filling context.
+        (1024, 1536, 512, [(768, 255), (768, 255)]),
+    ],
+)
+def test_context_prefill_warmup_fills_query_budget_alongside_context(
+    max_model_len, context_tokens, query_tokens, expected_steps
+):
+    """MLA sizing warmup pairs cached context with the full query budget so
+    query activations and context up-projection are measured live together."""
+    runner = _make_runner(
+        [_attention_group()], num_lookahead_tokens=0, num_spec_steps=0
+    )
+    runner.max_model_len = max_model_len
+    runner.extensible_kv_cache = _StubExtensibleCache(1024)
+    recorder = _StepRecorder()
+
+    assert run_context_prefill_warmup(
+        runner,
+        recorder.execute_model,
+        recorder.sample_tokens,
+        num_context_tokens=context_tokens,
+        num_query_tokens=query_tokens,
+    )
+
+    assert [
+        (num_computed, num_scheduled)
+        for _, num_computed, num_scheduled in recorder.steps
+    ] == expected_steps
+
+
+def test_context_prefill_warmup_falls_back_to_short_query_when_blocks_tight():
+    """If the expanded query length no longer fits in the committable blocks,
+    fall back to the minimum prefill query length rather than skipping warmup."""
+    runner = _make_runner(
+        [_attention_group()], num_lookahead_tokens=0, num_spec_steps=0
+    )
+    runner.max_model_len = 8192
+    # 2048 context + 2 min query needs 129 blocks (+1 null = 130); 2048 + 512 needs 160.
+    min_blocks = cdiv(2048 + runner.decode_query_len + 1, BLOCK_SIZE)
+    runner.extensible_kv_cache = _StubExtensibleCache(1 + min_blocks)
+    recorder = _StepRecorder()
+
+    assert run_context_prefill_warmup(
+        runner,
+        recorder.execute_model,
+        recorder.sample_tokens,
+        num_context_tokens=2048,
+        num_query_tokens=512,
+    )
+
+    assert [
+        (num_computed, num_scheduled)
+        for _, num_computed, num_scheduled in recorder.steps
+    ] == [(2048, runner.decode_query_len + 1)]
 
 
 @pytest.mark.parametrize("enable_prefix_caching", [False, True])
