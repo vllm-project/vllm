@@ -88,7 +88,6 @@ from vllm.v1.metrics.stats import (
     KV_FETCH_STAGES,
     KV_FETCH_WAITING_TO_START,
     PrefixCacheStats,
-    RequestSpecDecodeMetrics,
     SchedulerStats,
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
@@ -2717,12 +2716,9 @@ class Scheduler(SchedulerInterface):
                     num_accepted_tokens=num_accepted,
                     num_verified_tokens=num_verified,
                 )
-                if request.spec_decode_metrics is not None:
-                    request.spec_decode_metrics.observe(
-                        num_draft_tokens=num_draft_tokens,
-                        num_accepted=num_accepted,
-                        detailed=self.spec_decode_metrics_level == "detailed",
-                        num_verified_tokens=num_verified,
+                if request.pending_spec_decode_steps is not None:
+                    request.pending_spec_decode_steps.append(
+                        (num_draft_tokens, num_accepted, num_verified)
                     )
 
             # Frees inputs held back by pending output placeholders.
@@ -2887,10 +2883,9 @@ class Scheduler(SchedulerInterface):
                         stop_reason=request.stop_reason,
                         events=request.take_events(),
                         prefill_stats=prefill_stats,
-                        spec_decode_metrics=(
-                            request.spec_decode_metrics
-                            if finish_reason is not None
-                            else None
+                        spec_decode_delta=request.take_spec_decode_delta(
+                            self.num_spec_tokens,
+                            self.spec_decode_metrics_level == "detailed",
                         ),
                         kv_transfer_params=kv_transfer_params,
                         ec_transfer_params=ec_transfer_params,
@@ -3423,9 +3418,7 @@ class Scheduler(SchedulerInterface):
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
             if self.spec_decode_metrics_level != "none":
-                request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
-                    self.num_spec_tokens
-                )
+                request.pending_spec_decode_steps = []
             if self.connector is not None:
                 kv_transfer_params = request.kv_transfer_params
                 if kv_transfer_params and kv_transfer_params.get("do_remote_prefill"):

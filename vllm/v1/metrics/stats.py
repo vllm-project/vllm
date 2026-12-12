@@ -369,9 +369,9 @@ class RequestSpecDecodeMetrics:
     Accumulates, over one sequence's verify steps, a histogram of accepted
     draft-token counts (`j`, draft-only) and the total number of proposed
     draft tokens. When `detailed` is requested it also records the ordered
-    per-step accepted/proposed sequences (`summary` omits them). Tracked per
-    engine `Request` (one per sampled sequence, so `n > 1` yields one per
-    child), surfaced via `EngineCoreOutput` and the response
+    per-step accepted/proposed sequences (`summary` omits them). Accumulated per
+    frontend request from the deltas in `EngineCoreOutput` (one per sampled
+    sequence, so `n > 1` yields one per child), surfaced in the response
     `metrics.speculative_decoding` for single-sequence requests (see
     `to_dict`).
 

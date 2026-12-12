@@ -21,9 +21,10 @@ from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreRequest,
     FinishReason,
+    SpecDecodeDelta,
 )
 from vllm.v1.kv_hints import KvHintsEnvelope
-from vllm.v1.metrics.stats import PrefillStats, RequestSpecDecodeMetrics
+from vllm.v1.metrics.stats import PrefillStats
 from vllm.v1.structured_output.request import StructuredOutputRequest
 from vllm.v1.token_buffer import TokenBuffer
 from vllm.v1.utils import ConstantList
@@ -234,10 +235,9 @@ class Request:
 
         self.prefill_stats: PrefillStats | None = PrefillStats()
 
-        # Per-request speculative-decoding acceptance accumulator. Populated by
-        # the scheduler when --per-request-spec-decode-metrics is set (eagerly on
-        # add_request, then observed each verify step); stays None otherwise.
-        self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
+        # Verification counts since the last emitted EngineCoreOutput. A step
+        # without output (e.g. diffusion with no accepted tokens) stays pending.
+        self.pending_spec_decode_steps: list[tuple[int, int, int]] | None = None
 
         # Prompt block hashes precomputed by the frontend; the hasher continues
         # from the first block they don't cover. Hidden from the cyclic GC: it
@@ -405,6 +405,14 @@ class Request:
             return None
         events, self.events = self.events, []
         return events
+
+    def take_spec_decode_delta(
+        self, num_spec_tokens: int, detailed: bool
+    ) -> SpecDecodeDelta | None:
+        if self.pending_spec_decode_steps is None:
+            return None
+        steps, self.pending_spec_decode_steps = self.pending_spec_decode_steps, []
+        return SpecDecodeDelta(num_spec_tokens, detailed, steps)
 
     def take_prefill_stats(self) -> PrefillStats | None:
         if self.prefill_stats is None:

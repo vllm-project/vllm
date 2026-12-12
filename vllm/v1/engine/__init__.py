@@ -309,6 +309,13 @@ class EngineCoreEvent(msgspec.Struct):
         return cls(event_type, timestamp)
 
 
+class SpecDecodeDelta(msgspec.Struct, array_like=True):  # type: ignore[call-arg]
+    num_spec_tokens: int
+    detailed: bool
+    # (drafted, accepted, verified) for each verification since the last output.
+    steps: list[tuple[int, int, int]]
+
+
 class EngineCoreOutput(
     msgspec.Struct,
     array_like=True,  # type: ignore[call-arg]
@@ -344,8 +351,7 @@ class EngineCoreOutput(
 
     new_sampling_mask: SamplingMaskLists | None = None
 
-    # Per-request spec-decode acceptance; attached only on the final output.
-    # Appended last so `array_like` positional serialization stays compatible.
+    # Terminal snapshot from older engine cores. Keep its wire position.
     spec_decode_metrics: RequestSpecDecodeMetrics | None = None
 
     # [num_scored_rows, num_token_ids]; appended last for array_like compatibility.
@@ -360,6 +366,9 @@ class EngineCoreOutput(
     watermarking: bool | None = None
 
     aux_objects: list[tuple[str, int, int]] | None = None
+
+    # An older Omni engine can append its multimodal output map in this slot.
+    spec_decode_delta: SpecDecodeDelta | dict[str, msgspec.Raw] | None = None
 
     @property
     def finished(self) -> bool:

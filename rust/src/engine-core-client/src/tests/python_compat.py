@@ -140,6 +140,7 @@ class EngineCoreOutput(
     error: RequestError | None = None
     watermarking: bool | None = None
     aux_objects: list[tuple[str, int, int]] | None = None
+    spec_decode_delta: tuple[int, bool, list[tuple[int, int, int]]] | None = None
 
 
 class ExtendedEngineCoreOutput(EngineCoreOutput):

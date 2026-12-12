@@ -20,6 +20,8 @@ pub enum Error {
         token_count: usize,
         row_count: usize,
     },
+    #[error("speculative decoding histogram width changed during request `{request_id}`")]
+    SpecDecodeWidthChanged { request_id: String },
     #[error("invalid auxiliary output rows")]
     AuxOutputRows(#[from] vllm_engine_core_client::protocol::tensor::ArrayRowsError),
     /// The request asks for prompt logprobs, which the engine does not compute,
