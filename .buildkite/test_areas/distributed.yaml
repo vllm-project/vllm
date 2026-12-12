@@ -551,12 +551,18 @@ steps:
   - vllm/v1/engine/llm_engine.py
   - vllm/v1/executor/uniproc_executor.py
   - vllm/v1/worker/gpu_worker.py
+  - tests/distributed/test_nccl_symm_mem.py
+  - vllm/config/engram.py
+  - vllm/models/qwen4_exp/
 
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
   # test with torchrun tp=2 and dp=4 with ep
   - torchrun --nproc-per-node=8 examples/features/torchrun/torchrun_dp_example_offline.py --tp-size=2 --pp-size=1 --dp-size=4 --enable-ep
+  - >-
+    REQUIRE_ETP_CUDA_GPUS=1 pytest -v -s
+    tests/distributed/test_nccl_symm_mem.py::test_llm_nccl_symm_mem_allreduce_uses_etp_group
   mirror:
     amd:
       automatic_shard: true
