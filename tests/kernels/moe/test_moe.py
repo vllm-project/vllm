@@ -367,7 +367,7 @@ def iterative_moe(
         else:
             final_hidden_states = final_hidden_states + current_hidden_states
 
-    return final_hidden_states.view(orig_shape)  # type: ignore
+    return final_hidden_states.view(orig_shape)
 
 
 NUM_EXPERTS = [8, 64, 192]
@@ -739,7 +739,6 @@ def test_host_resident_weights_take_sorted_path(
     the sorted path instead, with the same output."""
     from vllm.platforms import current_platform
     from vllm.utils.platform_utils import is_uva_available
-    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
     if host_resident and not is_uva_available():
         pytest.skip("needs UVA")
@@ -751,8 +750,8 @@ def test_host_resident_weights_take_sorted_path(
     w2 = torch.randn((e, k, n), dtype=dtype) / 8
     score = torch.randn((m, e), device="cuda", dtype=dtype)
     if host_resident:
-        w1_dev = get_accelerator_view_from_cpu_tensor(w1.pin_memory())
-        w2_dev = get_accelerator_view_from_cpu_tensor(w2.pin_memory())
+        w1_dev = current_platform.get_accelerator_view_from_cpu_tensor(w1.pin_memory())
+        w2_dev = current_platform.get_accelerator_view_from_cpu_tensor(w2.pin_memory())
         w1_dev._vllm_is_uva_offloaded = True
         w2_dev._vllm_is_uva_offloaded = True
     else:
@@ -1760,11 +1759,11 @@ def test_fused_marlin_moe_non_gated(
     torch.testing.assert_close(marlin_output, torch_output, atol=1e-1, rtol=0)
 
 
-def _make_humming_indexed_experts(activation: MoEActivation):
+def _make_humming_experts(
+    activation: MoEActivation, experts_cls_name: str = "HummingIndexedExperts"
+):
     pytest.importorskip("humming")
-    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
-        HummingIndexedExperts,
-    )
+    from vllm.model_executor.layers.fused_moe.experts import fused_humming_moe
     from vllm.model_executor.layers.quantization.utils import humming as humming_utils
     from vllm.utils import humming
 
@@ -1797,16 +1796,17 @@ def _make_humming_indexed_experts(activation: MoEActivation):
             stack_size=stack_size,
         )
         for tensor_name, attrs in tensor_attrs.items():
+            shape, dtype = attrs["shape"], attrs["dtype"]
+            if dtype == torch.uint8:
+                # Random FP4 codes (all finite) make every expert distinct.
+                value = torch.randint(256, shape, dtype=dtype, device="cuda")
+            else:
+                # Small group scales keep the activations O(1).
+                fill = 2**-6 if dtype == torch.float8_e4m3fn else 1
+                value = torch.full(shape, fill, dtype=dtype, device="cuda")
             layer.register_parameter(
                 f"{sublayer_name}_{tensor_name}",
-                Parameter(
-                    torch.ones(
-                        attrs["shape"],
-                        dtype=attrs["dtype"],
-                        device="cuda",
-                    ),
-                    requires_grad=False,
-                ),
+                Parameter(value, requires_grad=False),
             )
 
     humming_utils.convert_to_humming_moe_kernel_format(
@@ -1819,7 +1819,7 @@ def _make_humming_indexed_experts(activation: MoEActivation):
     layer.hidden_size = hidden_size
     layer.intermediate_size_per_partition = intermediate_size
     quant_config = humming_utils.get_humming_moe_quant_config(layer)
-    experts = HummingIndexedExperts(
+    experts = getattr(fused_humming_moe, experts_cls_name)(
         moe_config=moe_config,
         quant_config=quant_config,
     )
@@ -2046,6 +2046,7 @@ def test_humming_grouped_apply_forwards_valid_prefix(
             )
         ),
         humming_forward=Mock(),
+        _uses_post_gemm2_hook=lambda _: False,
         compute_config_str="",
         w13_tuning_config_str="",
         w2_tuning_config_str="",
@@ -2116,6 +2117,7 @@ def test_batched_marlin_activation_uses_expert_token_counts(
         activation_config=ApplyMoEActivationConfig(
             clamp_limit=3.0, alpha=1.3, beta=0.5
         ),
+        _maybe_emulate_act_quant=lambda x: x,
     )
     hidden_states = torch.empty(2, 3, 4)
     expert_num_tokens = torch.tensor([1, 2], dtype=torch.int32)
@@ -2175,7 +2177,7 @@ def test_batched_marlin_activation_uses_expert_token_counts(
 def test_humming_gated_non_gated_shape_contract(activation: MoEActivation):
     from vllm.utils import humming
 
-    experts, layer = _make_humming_indexed_experts(activation)
+    experts, layer = _make_humming_experts(activation)
     moe_config = experts.moe_config
     top_k = moe_config.experts_per_token
     num_experts = moe_config.num_experts
@@ -2214,40 +2216,31 @@ def test_humming_gated_non_gated_shape_contract(activation: MoEActivation):
     assert batched_metas["quanted_gate_up_input"]["shape"][0] == num_experts * 17 * 2
 
 
-def test_humming_indexed_writes_supplied_output_buffer():
+def _apply_humming_experts(
+    experts,
+    layer,
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run `experts.apply` into a NaN-filled output buffer."""
     from vllm.forward_context import set_forward_context
 
-    activation = MoEActivation.SILU
-    experts, layer = _make_humming_indexed_experts(activation)
     moe_config = experts.moe_config
-    num_tokens = 1
-    top_k = moe_config.experts_per_token
-    hidden_size = moe_config.hidden_dim
-    num_experts = moe_config.num_experts
+    num_tokens, top_k = topk_ids.shape
     workspace13_shape, workspace2_shape, _ = experts.workspace_shapes(
         M=num_tokens,
         N=moe_config.intermediate_size,
-        K=hidden_size,
+        K=moe_config.hidden_dim,
         topk=top_k,
-        global_num_experts=num_experts,
-        local_num_experts=num_experts,
+        global_num_experts=moe_config.num_experts,
+        local_num_experts=moe_config.num_experts,
         expert_tokens_meta=None,
-        activation=activation,
+        activation=MoEActivation.SILU,
     )
-
-    device = torch.device("cuda")
-    dtype = layer.params_dtype
-    workspace13 = torch.empty(workspace13_shape, dtype=dtype, device=device)
-    workspace2 = torch.empty(workspace2_shape, dtype=dtype, device=device)
-    hidden_states = torch.ones((num_tokens, hidden_size), dtype=dtype, device=device)
+    dtype, device = hidden_states.dtype, hidden_states.device
     output = torch.full_like(hidden_states, torch.nan)
-    topk_weights = torch.full(
-        (num_tokens, top_k),
-        1 / top_k,
-        dtype=dtype,
-        device=device,
-    )
-    topk_ids = torch.arange(top_k, dtype=torch.int32, device=device).unsqueeze(0)
     with set_forward_context(None, vllm_config, num_tokens=num_tokens):
         experts.apply(
             output=output,
@@ -2256,18 +2249,82 @@ def test_humming_indexed_writes_supplied_output_buffer():
             w2=layer.w2_weight,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
-            activation=activation,
-            global_num_experts=num_experts,
-            expert_map=None,
+            activation=MoEActivation.SILU,
+            global_num_experts=moe_config.num_experts,
+            expert_map=expert_map,
             a1q_scale=None,
             a2_scale=None,
-            workspace13=workspace13,
-            workspace2=workspace2,
+            workspace13=torch.empty(workspace13_shape, dtype=dtype, device=device),
+            workspace2=torch.empty(workspace2_shape, dtype=dtype, device=device),
             expert_tokens_meta=None,
             apply_router_weight_on_input=False,
         )
+    return output
+
+
+def test_humming_indexed_writes_supplied_output_buffer():
+    experts, layer = _make_humming_experts(MoEActivation.SILU)
+    moe_config = experts.moe_config
+    top_k = moe_config.experts_per_token
+    hidden_states = torch.ones(
+        (1, moe_config.hidden_dim), dtype=layer.params_dtype, device="cuda"
+    )
+    topk_weights = torch.full(
+        (1, top_k), 1 / top_k, dtype=layer.params_dtype, device="cuda"
+    )
+    topk_ids = torch.arange(top_k, dtype=torch.int32, device="cuda").unsqueeze(0)
+
+    output = _apply_humming_experts(
+        experts, layer, hidden_states, topk_weights, topk_ids
+    )
 
     assert torch.isfinite(output).all()
+
+
+@pytest.mark.parametrize(
+    "experts_cls_name", ["HummingIndexedExperts", "HummingGroupedExperts"]
+)
+@pytest.mark.parametrize("use_expert_map", [False, True])
+def test_humming_post_gemm2_hook_matches_topk_reduce(
+    experts_cls_name: str, use_expert_map: bool
+):
+    """The hook gets unweighted rows that it can reduce to the stock output."""
+    set_random_seed(0)
+    experts, layer = _make_humming_experts(MoEActivation.SILU, experts_cls_name)
+    num_tokens, top_k = 37, experts.moe_config.experts_per_token
+    num_experts = experts.moe_config.num_experts
+    expert_map = None
+    if use_expert_map:
+        # Every other expert is remote.
+        expert_map = torch.full((num_experts,), -1, dtype=torch.int32, device="cuda")
+        expert_map[::2] = torch.arange(num_experts // 2, dtype=torch.int32)
+    hidden_states = torch.randn(
+        num_tokens,
+        experts.moe_config.hidden_dim,
+        dtype=layer.params_dtype,
+        device="cuda",
+    )
+    topk_weights = torch.rand(num_tokens, top_k, device="cuda")
+    topk_ids = torch.rand(num_tokens, num_experts, device="cuda").argsort(dim=1)
+    topk_ids = topk_ids[:, :top_k].to(torch.int32)
+    args = (experts, layer, hidden_states, topk_weights, topk_ids, expert_map)
+
+    expected = _apply_humming_experts(*args)
+
+    def reduce_routes(unfinalized, output):
+        idx = unfinalized.expanded_idx_to_permuted_idx.long()
+        rows = unfinalized.gemm2_permuted[idx.clamp(min=0)].float()
+        weights = unfinalized.expert_weights.float() * (idx >= 0)
+        output.copy_((rows * weights.unsqueeze(-1)).sum(dim=1))
+
+    experts.post_gemm2_hook = reduce_routes
+    actual = _apply_humming_experts(*args)
+
+    assert torch.isfinite(expected).all()
+    # Humming's GEMMs differ by up to 1 bf16 ulp from run to run, so allow 2 ulp
+    # of the largest output; a misrouted row is off by the output's magnitude.
+    ulp = torch.finfo(layer.params_dtype).eps * expected.abs().max().item()
+    torch.testing.assert_close(actual, expected, atol=2 * ulp, rtol=0)
 
 
 @pytest.mark.parametrize("ep_size", [1, 2])
@@ -2661,6 +2718,8 @@ def test_deepep_v2_padded_scale_ignores_padding_tail():
     )
 
     prepare_finalize = object.__new__(DeepEPV2PrepareAndFinalize)
+    prepare_finalize.do_expand = False
+    prepare_finalize.do_cpu_sync = False
     prepare_finalize.defer_globalize = False
     prepare_finalize.rank_expert_offset = 0
     prepare_finalize.num_experts = 8
@@ -2673,13 +2732,16 @@ def test_deepep_v2_padded_scale_ignores_padding_tail():
     )
     # Per-rank prefix sums; the last entry is the received token count.
     psum_recv_per_rank = torch.tensor([3, m_valid], dtype=torch.int32, device="cuda")
+    handle = SimpleNamespace(
+        psum_num_recv_tokens_per_scaleup_rank=psum_recv_per_rank,
+    )
 
     x_q, scale, meta, topk_ids, _ = prepare_finalize._receiver(
         SimpleNamespace(event=None),
         expert_x,
         recv_topk_idx,
         recv_topk_weights,
-        psum_recv_per_rank,
+        handle,
         None,
         quant_config,
         False,

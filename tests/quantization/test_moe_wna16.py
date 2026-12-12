@@ -235,7 +235,12 @@ def test_moe_wna16_setup_forwards_selected_backend(monkeypatch):
     )
     layer = SimpleNamespace(_expert_routing_tables=lambda: (None, None, None))
     captured = {}
-    kernel = object()
+    processed_layers: list[object] = []
+    kernel = SimpleNamespace(
+        fused_experts=SimpleNamespace(
+            process_weights_after_loading=processed_layers.append
+        )
+    )
 
     def fake_make_wna16_moe_kernel(**kwargs):
         captured.update(kwargs)
@@ -247,6 +252,7 @@ def test_moe_wna16_setup_forwards_selected_backend(monkeypatch):
 
     assert method.moe_kernel is kernel
     assert captured["backend"] == WNA16MoEBackend.HUMMING
+    assert processed_layers == [layer]
 
 
 def test_moe_wna16_humming_adapter_repacks_uint8_tensors():

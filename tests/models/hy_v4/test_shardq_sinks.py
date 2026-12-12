@@ -252,7 +252,7 @@ def test_local_and_shardq_sinks_follow_checkpoint_reload(
         num_key_value_heads=num_heads,
         q_lora_rank=128,
         max_position_embeddings=8192,
-        layer_types=["deepseek_sparse_attention"],
+        layer_types=["indexed_attention"],
     )
     config.architectures = ["HYV4ForCausalLM"]
     config.save_pretrained(tmp_path)

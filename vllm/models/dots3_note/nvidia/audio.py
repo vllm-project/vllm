@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import json
 from functools import lru_cache
 
 import torch
@@ -31,9 +30,6 @@ class Dots3NoteAudioConfig:
             "whisper_adapter_out_dim", kwargs.get("adapter_out_dim", 2048)
         )
         self.sampling_rate = kwargs.get("sampling_rate", SAMPLE_RATE)
-        self.audio_comp_start = kwargs.get("audio_comp_start", "<|audio_comp_start|>")
-        self.audio_comp_span = kwargs.get("audio_comp_span", "<|audio_comp_pad|>")
-        self.audio_comp_end = kwargs.get("audio_comp_end", "<|audio_comp_end|>")
         self.merge_factor = kwargs.get("merge_factor", DEFAULT_MERGE_FACTOR)
         self.chunk_seconds = kwargs.get("chunk_seconds", DEFAULT_CHUNK_LENGTH_S)
         self.use_conv2d_stem = kwargs.get("use_conv2d_stem", True)
@@ -55,11 +51,6 @@ class Dots3NoteAudioConfig:
                 "rope_type": "default",
             },
         )
-
-    @classmethod
-    def from_json(cls, path):
-        with open(path) as f:
-            return cls(**json.load(f))
 
     @property
     def conv_temporal_stride(self) -> int:

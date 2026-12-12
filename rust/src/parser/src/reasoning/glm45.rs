@@ -5,14 +5,18 @@ use vllm_tokenizer::{DecodedText, DynTokenizer};
 use xgrammar_structural_tag::format::Format;
 
 use crate::output_grammar::{self, OutputGrammarContext};
+use crate::utils::Marker;
 
 use super::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
-    Result,
+    ReasoningParserContext, Result,
 };
 
 /// Reasoning parser for GLM-4.5/4.6 models using `<think>`/`</think>`
 /// delimiters.
+///
+/// A `<tool_call>` emitted before `</think>` ends reasoning and starts the
+/// tool call.
 pub struct Glm45ReasoningParser {
     inner: DelimitedReasoningParser,
 }
@@ -20,23 +24,22 @@ pub struct Glm45ReasoningParser {
 impl Glm45ReasoningParser {
     /// Create a GLM-4.5/4.6 parser backed by the shared delimited state machine.
     pub fn new(tokenizer: DynTokenizer) -> Result<Self> {
+        let tool_call_start = Marker::token_in(tokenizer.as_ref(), "<tool_call>");
         Ok(Self {
             inner: DelimitedReasoningParserBuilder::new(tokenizer, "<think>", "</think>")
                 .with_before_start("\n")
                 .with_after_end("\n")
+                .with_implicit_ends(tool_call_start)
                 .build()?,
         })
+    }
+
+    pub fn create(ctx: ReasoningParserContext) -> Result<Box<dyn ReasoningParser>> {
+        Ok(Box::new(Self::new(ctx.tokenizer)?))
     }
 }
 
 impl ReasoningParser for Glm45ReasoningParser {
-    fn create(tokenizer: DynTokenizer) -> Result<Box<dyn ReasoningParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tokenizer)?))
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.inner.initialize(prompt_token_ids)
     }

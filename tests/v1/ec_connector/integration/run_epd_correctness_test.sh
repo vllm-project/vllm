@@ -48,6 +48,8 @@ DEVICE_PLATFORM="${DEVICE_PLATFORM:-cuda}"
 if [[ -z "${DEVICE_AFFINITY_ENV:-}" ]]; then
     if [[ "${DEVICE_PLATFORM,,}" == "xpu" ]]; then
         DEVICE_AFFINITY_ENV="ZE_AFFINITY_MASK"
+        # Per-instance ZE_AFFINITY_MASK is incompatible with ze_ipc (see nixl_connector_usage.md).
+        export UCX_TLS="${UCX_TLS:-^ze_ipc}"
     else
         DEVICE_AFFINITY_ENV="CUDA_VISIBLE_DEVICES"
     fi

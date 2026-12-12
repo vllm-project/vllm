@@ -134,7 +134,7 @@ def test_getattr_with_cache(monkeypatch: pytest.MonkeyPatch):
 
     # Reset envs.__getattr__ back to none-cached version to
     # avoid affecting other tests
-    envs.__getattr__ = envs.__getattr__.__wrapped__
+    envs.__getattr__ = envs.__getattr__.__wrapped__  # type: ignore[attr-defined]
 
 
 def test_getattr_with_reset(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -204,13 +204,32 @@ def test_precompiled_install_flags_are_orthogonal() -> None:
         assert environment_variables["VLLM_USE_PRECOMPILED_RUST"]() is True
 
 
-def test_rust_bench_auto_path_missing_fails_fast() -> None:
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, False), ("0", False), ("1", True), ("auto", None), (" AUTO ", None)],
+)
+def test_use_rust_frontend(value: str | None, expected: bool | None) -> None:
+    env = {} if value is None else {"VLLM_USE_RUST_FRONTEND": value}
+    with patch.dict(os.environ, env, clear=True):
+        assert environment_variables["VLLM_USE_RUST_FRONTEND"]() is expected
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"VLLM_USE_RUST_FRONTEND": "1"},
+        {"VLLM_USE_RUST_FRONTEND": "auto"},
+        {"VLLM_USE_RUST_BENCH": "1"},
+    ],
+)
+def test_rust_path_missing_is_none(env: dict[str, str]) -> None:
+    """`enable_envs_cache` reads the path in every process, so a missing binary
+    is left to the consumers that need it."""
     with (
-        patch.dict(os.environ, {"VLLM_USE_RUST_BENCH": "1"}, clear=True),
+        patch.dict(os.environ, env, clear=True),
         patch("vllm.envs.os.path.isfile", return_value=False),
-        pytest.raises(FileNotFoundError, match="vllm-rs binary was not found"),
     ):
-        environment_variables["VLLM_RUST_FRONTEND_PATH"]()
+        assert environment_variables["VLLM_RUST_FRONTEND_PATH"]() is None
 
 
 class TestEnvWithChoices:
@@ -321,6 +340,21 @@ def test_gdn_decode_kernel_env(monkeypatch: pytest.MonkeyPatch):
     for value in ("fused", "invalid"):
         monkeypatch.setenv("VLLM_GDN_DECODE_KERNEL", value)
         with pytest.raises(ValueError, match="VLLM_GDN_DECODE_KERNEL"):
+            env_func()
+
+
+def test_rocm_vit_fp8_pad_head_dim_env(monkeypatch: pytest.MonkeyPatch):
+    env_func = environment_variables["VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM"]
+    monkeypatch.delenv("VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM", raising=False)
+    assert env_func() == 16
+
+    for value, expected in (("", 16), ("0", 16), ("16", 16), ("128", 128)):
+        monkeypatch.setenv("VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM", value)
+        assert env_func() == expected
+
+    for value in ("32", "100", "256", "-1", "abc"):
+        monkeypatch.setenv("VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM", value)
+        with pytest.raises(ValueError, match="VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM"):
             env_func()
 
 

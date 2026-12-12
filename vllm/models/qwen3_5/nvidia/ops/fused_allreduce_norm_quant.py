@@ -6,9 +6,9 @@ Calls FlashInfer's `kARResidualRMSNormOut{FP8,FP4}Quant` patterns directly
 (no torch.compile custom op). The kernel writes the bf16 normed activation
 (GDN's `in_proj_ba` reads it) next to the static FP8 / NVFP4 codes; its
 outputs are bitwise identical to FlashInfer AR+norm followed by
-`scaled_fp8_quant` / `scaled_fp4_quant`. Dynamic per-token FP8 has no pattern
-on vLLM's FlashInfer backends: it runs FlashInfer AR+norm, then
-`scaled_fp8_quant` as the linear would.
+`scaled_fp8_quant` / `scaled_fp4_quant`. Dynamic per-token FP8/INT8 have no
+pattern on vLLM's FlashInfer backends: they run FlashInfer AR+norm, then
+`scaled_fp8_quant` / `scaled_int8_quant` as the linear would.
 
 Returns None when the fused kernel does not apply (FlashInfer or a supported
 workspace unavailable, or a batch above the workspace budget); the caller
@@ -27,9 +27,14 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    per_token_group_quant_fp8,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
+    kInt8DynamicTokenSym,
     kNvfp4Dynamic,
 )
 from vllm.platforms import current_platform
@@ -108,10 +113,10 @@ def fused_allreduce_gemma_rms_norm_quant(
 
     `hidden_states` is the per-rank partial of a row-parallel linear;
     `scale` is the consumer's static FP8 input scale or NVFP4 global scale
-    inverse, or None for dynamic per-token FP8. Returns the quantized normed
-    activation, the normed activation in `hidden_states`' dtype, and the new
-    residual (written into the `hidden_states` buffer), or None when the
-    fused kernel does not apply.
+    inverse, or None for dynamic per-token FP8/INT8. Returns the quantized
+    normed activation, the normed activation in `hidden_states`' dtype, and
+    the new residual (written into the `hidden_states` buffer), or None when
+    the fused kernel does not apply.
     """
     tp_size = get_tensor_model_parallel_world_size()
     workspace = _get_workspace(hidden_states, tp_size)
@@ -136,7 +141,7 @@ def fused_allreduce_gemma_rms_norm_quant(
             dtype=torch.int32,
             device=hidden_states.device,
         ).view(current_platform.fp8_dtype())
-    elif key == kFp8DynamicTokenSym:
+    elif key in (kFp8DynamicTokenSym, kFp8Dynamic128Sym, kInt8DynamicTokenSym):
         # Quantized after the AR+norm below.
         pattern = patterns.kARResidualRMSNorm
         quant_out = scale_out = None
@@ -169,6 +174,15 @@ def fused_allreduce_gemma_rms_norm_quant(
     if key == kFp8DynamicTokenSym:
         quant_out, scale_out = ops.scaled_fp8_quant(
             norm_out, use_per_token_if_dynamic=True
+        )
+    elif key == kFp8Dynamic128Sym:
+        # Column-major scales, the layout the CUTLASS block-FP8 kernel reads.
+        quant_out, scale_out = per_token_group_quant_fp8(
+            norm_out, group_size=128, column_major_scales=True, use_ue8m0=False
+        )
+    elif key == kInt8DynamicTokenSym:
+        quant_out, scale_out, _ = ops.scaled_int8_quant(
+            norm_out, None, None, symmetric=True
         )
     qa = QuantizedActivation(
         data=quant_out,

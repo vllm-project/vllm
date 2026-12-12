@@ -5,8 +5,8 @@ import contextlib
 import logging
 import mmap
 import os
-import random
 import threading
+import uuid
 
 try:
     from vllm.fs_io_C import (  # pyright: ignore[reportMissingImports]
@@ -34,7 +34,7 @@ def _get_tmp_suffix() -> str:
     try:
         return _thread_local.tmp_suffix
     except AttributeError:
-        _thread_local.tmp_suffix = f"_{random.randint(0, 2**63 - 1)}.tmp"
+        _thread_local.tmp_suffix = f"_{uuid.uuid4().hex}.tmp"
         return _thread_local.tmp_suffix
 
 
@@ -112,12 +112,13 @@ def _store_block(
     # indices; the raw memoryview may be multi-dimensional with itemsize > 1.
     view_slice = buffer.cast("B")[offset : offset + block_size]
     o_direct = O_DIRECT if use_o_direct else 0
+    # Only clean up after acquiring our own temp file.
+    fd = os.open(
+        tmp_path,
+        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_TRUNC | o_direct,
+        0o644,
+    )
     try:
-        fd = os.open(
-            tmp_path,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_TRUNC | o_direct,
-            0o644,
-        )
         try:
             written = os.write(fd, view_slice)
             if written < len(view_slice):

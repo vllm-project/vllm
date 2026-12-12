@@ -9,7 +9,6 @@ from torch import nn
 
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.load import LoadConfig
-from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.tensorizer import (
     TensorizerConfig,
@@ -23,8 +22,6 @@ from vllm.model_executor.model_loader.utils import (
     get_model_architecture,
 )
 from vllm.utils.torch_utils import set_default_torch_dtype
-
-logger = init_logger(__name__)
 
 BLACKLISTED_TENSORIZER_ARGS = {
     "device",  # vLLM decides this

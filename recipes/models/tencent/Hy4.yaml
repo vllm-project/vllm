@@ -5,7 +5,7 @@ meta:
   provider: "Hunyuan (Tencent)"
   description: "Tencent HY4 flagship multimodal MoE — 774B total / 49B active, 1M context, hy_v4 tool and reasoning parsers, DFly2 speculative decoding"
   date_added: 2026-11-20
-  date_updated: 2026-11-25
+  date_updated: 2026-12-04
   tasks:
     - text
     - multimodal
@@ -82,6 +82,20 @@ variants:
     precision: bf16
     vram_minimum_gb: 1859
     description: "BF16 checkpoint (tencent/Hy4) — 1,549 GB of weights; needs an 8x B300 node"
+  mxfp4:
+    model_id: "Inferact/Hy4-MXFP4"
+    precision: mxfp4
+    vram_minimum_gb: 525
+    description: "MXFP4 W4A16 routed experts and selected block-FP8 linear layers"
+    supported_hardware: [h200, b200, b300, gb200, gb300]
+    supported_features: [tool_calling, reasoning]
+    tp: { h200: 8, b200: 8, b300: 8, gb200: 4, gb300: 4 }
+    docker_image: "vllm/vllm-openai:hy4"
+    install:
+      docker:
+        note: "Pinned HY4 CUDA 13.0 image built from vLLM commit 80d0554."
+      pip:
+        note: "Use a nightly wheel built from vLLM commit 80d0554 or later for compressed-tensors MXFP4 W4A16 MoE support."
 
 compatible_strategies:
   - single_node_tp
@@ -89,6 +103,22 @@ compatible_strategies:
 strategy_overrides:
   single_node_tp:
     tp: 8
+
+presets:
+  b200_4gpu_tp:
+    label: "4× B200 · TP4"
+    hardware: b200
+    strategy: single_node_tp
+    variants: [mxfp4]
+    tp: 4
+    env: { CUDA_VISIBLE_DEVICES: "0,1,2,3" }
+  b300_4gpu_tp:
+    label: "4× B300 · TP4"
+    hardware: b300
+    strategy: single_node_tp
+    variants: [mxfp4]
+    tp: 4
+    env: { CUDA_VISIBLE_DEVICES: "0,1,2,3" }
 
 hardware_overrides:
   amd:
@@ -113,12 +143,14 @@ guide: |
   ## Overview
 
   HY4 is the Tencent Hy Team's flagship Mixture-of-Experts model for text and
-  image understanding, with up to 1M tokens of context. Two checkpoints share
+  image understanding, with up to 1M tokens of context. Three checkpoints share
   one architecture (`HYV4VLForConditionalGeneration`):
 
   - [HY4 FP8](https://huggingface.co/tencent/Hy4-FP8) — the default variant,
     and the checkpoint the model card serves
   - [HY4 BF16](https://huggingface.co/tencent/Hy4) — the BF16 variant
+  - [HY4 MXFP4](https://huggingface.co/Inferact/Hy4-MXFP4) — Inferact's
+    mixed-precision variant
 
   The language backbone has 770B parameters, 49B of them active per token,
   across 78 layers. The first layer has a dense FFN; the other 77 use 256
@@ -133,9 +165,10 @@ guide: |
 
   ## Prerequisites
 
-  - **Hardware**: one 8-GPU node. FP8 needs about 944 GB of aggregate GPU
-    memory and BF16 about 1,859 GB (8x B300). On AMD, 8x MI355X or MI350X runs
-    the FP8 checkpoint (see the AMD section below).
+  - **Hardware**: use an 8-GPU node for FP8 or BF16. FP8 needs about 944 GB
+    of aggregate GPU memory and BF16 about 1,859 GB (8x B300). On AMD, 8x MI355X or MI350X runs
+    the FP8 checkpoint (see the AMD section below). See the MXFP4 section
+    for its GPU layouts.
   - **vLLM**: the `vllm/vllm-openai:hy4` image on NVIDIA,
     `vllm/vllm-openai-rocm:nightly` on AMD, or a nightly wheel. v0.34.0 does
     not register the architecture; 0.35.0 will be the first release with it.
@@ -150,10 +183,11 @@ guide: |
 
   - **Parsers**: HY4 pairs its tool-call and reasoning parsers (`hy_v4`). Tool
     calling sets both and adds automatic tool choice.
-  - **DFly2**: the draft ships inside both checkpoints and shares the target's
-    KV cache and sparse indices, so it needs no extra checkpoint or KV memory.
+  - **DFly2**: the draft ships inside the FP8 and BF16 checkpoints and shares
+    the target's KV cache and sparse indices, so it needs no extra checkpoint
+    or KV memory.
     It requires data, pipeline, prefill-context and decode-context parallel
-    sizes of 1, which is why the recipe offers single-node TP only. The
+    sizes of 1, which is why those variants use single-node TP. The
     checkpoints have no MTP layers (`num_nextn_predict_layers=0`), so `mtp`
     is not an alternative method.
   - **FP8**: blockwise W8A8 compressed-tensors quantization; `lm_head`, the
@@ -162,6 +196,26 @@ guide: |
     flag is needed. It is not the MXFP8 format of Hy4-preview-FP8.
   - **Multimodal**: one image per prompt, video off, as on the model card.
     Raise `--limit-mm-per-prompt` to allow more.
+
+  ## MXFP4
+
+  The [Inferact checkpoint](https://huggingface.co/Inferact/Hy4-MXFP4) stores
+  routed experts in MXFP4 W4A16 and selected linear layers in block FP8. Its
+  245 weight shards total 437.33 GB. vLLM detects the quantization from the
+  checkpoint.
+
+  The default TP layout uses eight GPUs on H200, B200 and B300, and four on
+  GB200 NVL4 and GB300 NVL4. The four-GPU B200 and B300 TP presets select
+  CUDA devices 0–3.
+
+  For TP+EP, add `--enable-expert-parallel` to the MXFP4 TP command. For
+  DP+EP, use `--data-parallel-size` in place of `--tensor-parallel-size` and
+  enable expert parallelism. When using `vllm-router`, serve vLLM on port 8100
+  and the router on port 8000. Set `--policy consistent_hash`, pass the engine's
+  DP size to `--intra-node-data-parallel-size` and point `--worker-urls` at
+  `http://localhost:8100`. On B300, TP, TP+EP and
+  DP+EP passed serving smoke tests on four and eight GPUs using the pinned
+  image. Sampled peak memory was 247.3–264.7 GiB per GPU including the KV cache.
 
   ## AMD (8x MI355X)
 
@@ -205,8 +259,8 @@ guide: |
   ## Client usage
 
   The model name is the selected checkpoint ID: `tencent/Hy4-FP8` by default,
-  `tencent/Hy4` for the BF16 variant. Tencent recommends `temperature=0.9` and
-  `top_p=1.0`.
+  `tencent/Hy4` for BF16, or `Inferact/Hy4-MXFP4` for MXFP4. Tencent recommends
+  `temperature=0.9` and `top_p=1.0`.
 
   ```python
   from openai import OpenAI
@@ -247,5 +301,7 @@ guide: |
   - [HY4 research page](https://hy.tencent.ai/research/hy4)
   - [BF16 checkpoint](https://huggingface.co/tencent/Hy4)
   - [FP8 checkpoint](https://huggingface.co/tencent/Hy4-FP8)
+  - [MXFP4 checkpoint](https://huggingface.co/Inferact/Hy4-MXFP4)
+  - [vLLM MXFP4 W4A16 MoE support](https://github.com/vllm-project/vllm/pull/71570)
   - [GitHub: Tencent-Hunyuan/Hy4](https://github.com/Tencent-Hunyuan/Hy4)
   - [AngelSpec, the DFly2 training toolkit](https://github.com/Tencent/AngelSpec)

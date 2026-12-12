@@ -369,20 +369,19 @@ fn previous_assistant_actual_index(messages: &[ChatMessage], actual_index: usize
 
 /// Render one assistant turn, including optional reasoning, DSML tool calls,
 /// and the trailing EOS marker.
+///
+/// `continue_final` marks the final turn the model continues: it is left
+/// open (no EOS), and when it holds only reasoning, the thinking block stays
+/// open too, so the model continues the reasoning.
 fn render_assistant_message(
     out: &mut String,
     after_last_user_turn: bool,
     content: &[AssistantContentBlock],
     keep_reasoning: bool,
-    prefix: bool,
+    continue_final: bool,
 ) -> Result<()> {
     let has_reasoning = keep_reasoning && content.has_reasoning();
     let has_tool_calls = content.has_tool_calls();
-
-    if !has_tool_calls && prefix {
-        write_assistant_text(out, content);
-        return Ok(());
-    }
 
     if after_last_user_turn {
         if !has_reasoning && !has_tool_calls {
@@ -394,7 +393,12 @@ fn render_assistant_message(
         if has_reasoning {
             write_assistant_reasoning(out, content);
         }
-        out.push_str(THINKING_END_TOKEN);
+        let has_text = content
+            .iter()
+            .any(|block| matches!(block, AssistantContentBlock::Text { text } if !text.is_empty()));
+        if !(continue_final && !has_text && !has_tool_calls) {
+            out.push_str(THINKING_END_TOKEN);
+        }
     }
 
     write_assistant_text(out, content);
@@ -410,7 +414,9 @@ fn render_assistant_message(
         out.push_str("\n</｜DSML｜function_calls>");
     }
 
-    out.push_str(EOS_TOKEN);
+    if !continue_final {
+        out.push_str(EOS_TOKEN);
+    }
     Ok(())
 }
 

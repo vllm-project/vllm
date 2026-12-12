@@ -1,5 +1,17 @@
 # tests
 
+- **Design before you write.** Decide what the module is for, its I/O
+  contract, what failure you are guarding against, and the cheapest level that
+  reproduces it. Assert observable outcomes through public APIs and state why
+  in the name or docstring; skip trivial wiring.
+- **Reuse and minimize.** Extend existing test files, `conftest.py` fixtures,
+  and helpers; add a new file only when no nearby suite fits. One behavior per
+  test with the smallest setup that triggers it; if the test diff dwarfs the
+  code change, cut scope.
+- **No one-off kernel benchmarks here.** Put kernel perf work in
+  `benchmarks/kernels/`; prove correctness in existing pytest suites. For
+  model-affecting changes, run evals (search `tests/evals/` or use
+  `vllm bench`) and include results in the PR.
 - **Test real objects on the lightest real path.** Construct vLLM objects with
   their real constructors; do not stand them in with `SimpleNamespace` or
   `MagicMock`, set private attributes, or patch methods to reach a state. Mock
@@ -32,6 +44,14 @@
 - **No personal-account checkpoints.** Tests must not load models from
   personal Hugging Face accounts; see `docs/contributing/model/tests.md`
   (Model loading) for moving them into the `vllm` org.
+- **Server tests go in `tests/entrypoints/e2e/`.** A test that launches an
+  API server (`RemoteOpenAIServer`) lives there; every other frontend test
+  lives in `tests/entrypoints/unit_tests/`, and the two trees mirror each
+  other. CI runs `e2e/` against both the Python and the Rust frontend. When
+  the Rust frontend does not support what a test exercises, mark the module,
+  test, or parameter `@pytest.mark.skip_rust_frontend("<what is missing>")`
+  instead of excluding it in YAML. This states a feature gap; it is not a way
+  to skip a failure.
 - **Make sure CI runs it.** A test no step in `.buildkite/test_areas/*.yaml`
   selects never runs, which looks like passing. Check that the step's
   `commands` and pytest markers (`core_model`, `slow_test`, `distributed`)

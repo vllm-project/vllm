@@ -864,7 +864,6 @@ void qwen4_exp_hc_down_silu(torch::stable::Tensor& lowrank,
                             torch::stable::Tensor& inj_out,
                             torch::stable::Tensor const& xn,
                             torch::stable::Tensor const& w_down) {
-  using Shape = HcShape<4, 2560, 320>;
   const auto bf16 = torch::headeronly::ScalarType::BFloat16;
   STD_TORCH_CHECK(lowrank.scalar_type() == bf16 &&
                   inj_out.scalar_type() == bf16 && xn.scalar_type() == bf16 &&
@@ -873,10 +872,6 @@ void qwen4_exp_hc_down_silu(torch::stable::Tensor& lowrank,
                   w_down.dim() == 2);
   const int64_t M = xn.size(0);
   STD_TORCH_CHECK(M <= std::numeric_limits<int>::max());
-  STD_TORCH_CHECK(xn.size(1) == Shape::HD && w_down.size(1) == Shape::HD &&
-                  w_down.size(0) >= Shape::DN);
-  STD_TORCH_CHECK(lowrank.size(0) == M && lowrank.size(1) == Shape::R);
-  STD_TORCH_CHECK(inj_out.size(0) == M && inj_out.size(1) == Shape::HC);
   STD_TORCH_CHECK(xn.stride(1) == 1 && (xn.stride(0) % 8 == 0));
   STD_TORCH_CHECK(w_down.is_contiguous() && lowrank.is_contiguous() &&
                   inj_out.is_contiguous());
@@ -899,16 +894,39 @@ void qwen4_exp_hc_down_silu(torch::stable::Tensor& lowrank,
                   "qwen4_exp_hc_down_silu requires SM100 (got sm_", prop->major,
                   prop->minor, ")");
 
-  //                      BM   BN   BK  SPLITK STAGES kCtas kAccStages
-  dispatch_best<DownCfg<Shape, 128, 48, 128, 16, 4, 1, 1>,
-                DownCfg<Shape, 128, 48, 128, 8, 4, 1, 1>,
-                DownCfg<Shape, 64, 112, 64, 5, 12, 2, 1>,
-                DownCfg<Shape, 64, 112, 64, 2, 12, 2, 1>,
-                DownCfg<Shape, 64, 176, 64, 2, 8, 2, 1>,
-                DownCfg<Shape, 64, 176, 64, 1, 11, 2, 1>,
-                DownCfg<Shape, 128, 112, 64, 1, 9, 2, 2>,
-                DownCfg<Shape, 128, 176, 64, 1, 8, 2, 2>>(lowrank, inj_out, xn,
-                                                          w_down, M, *prop);
+  const int64_t hd = xn.size(1);
+  const int64_t rank = lowrank.size(1);
+  STD_TORCH_CHECK(w_down.size(1) == hd && w_down.size(0) >= rank + 4);
+  STD_TORCH_CHECK(lowrank.size(0) == M && inj_out.size(0) == M &&
+                  inj_out.size(1) == 4);
+  if (hd == 4 * 2560 && rank == 320) {
+    using S = HcShape<4, 2560, 320>;
+    //                   BM   BN   BK  SPLITK STAGES kCtas kAccStages
+    dispatch_best<DownCfg<S, 128, 48, 128, 16, 4, 1, 1>,
+                  DownCfg<S, 128, 48, 128, 8, 4, 1, 1>,
+                  DownCfg<S, 64, 112, 64, 5, 12, 2, 1>,
+                  DownCfg<S, 64, 112, 64, 2, 12, 2, 1>,
+                  DownCfg<S, 64, 176, 64, 2, 8, 2, 1>,
+                  DownCfg<S, 64, 176, 64, 1, 11, 2, 1>,
+                  DownCfg<S, 128, 112, 64, 1, 9, 2, 2>,
+                  DownCfg<S, 128, 176, 64, 1, 8, 2, 2>>(lowrank, inj_out, xn,
+                                                        w_down, M, *prop);
+  } else if (hd == 4 * 2048 && rank == 256) {
+    using S = HcShape<4, 2048, 256>;
+    //                   BM   BN   BK  SPLITK STAGES kCtas kAccStages
+    dispatch_best<DownCfg<S, 128, 48, 128, 16, 4, 1, 1>,
+                  DownCfg<S, 128, 48, 128, 8, 4, 1, 1>,
+                  DownCfg<S, 64, 96, 64, 4, 12, 2, 1>,
+                  DownCfg<S, 64, 96, 64, 2, 12, 2, 1>,
+                  DownCfg<S, 64, 144, 64, 4, 9, 2, 1>,
+                  DownCfg<S, 64, 144, 64, 2, 9, 2, 1>,
+                  DownCfg<S, 64, 144, 64, 1, 11, 2, 1>,
+                  DownCfg<S, 128, 96, 64, 1, 9, 2, 2>,
+                  DownCfg<S, 128, 144, 64, 1, 8, 2, 2>>(lowrank, inj_out, xn,
+                                                        w_down, M, *prop);
+  } else {
+    STD_TORCH_CHECK(false, "unsupported HC shape: HD=", hd, " rank=", rank);
+  }
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {

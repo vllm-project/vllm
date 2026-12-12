@@ -544,6 +544,78 @@ def _convert_pil_frames(frames: HfVideoItem) -> HfVideoItem:
     ]
 
 
+def _normalize_image_array(image: np.ndarray) -> np.ndarray:
+    """Convert an in-memory image array to RGB, matching the PIL path.
+
+    MediaIO composites transparency and converts non-RGB modes before the
+    data reaches the parser; arrays skip that path, so apply the same rule
+    here. RGB arrays are returned unchanged to keep the zero-copy path.
+    """
+    if image.dtype != np.uint8 or image.ndim not in (2, 3):
+        return image
+
+    mode = None
+    if image.ndim == 3:
+        channels = image.shape[2]
+        if channels == 3:
+            return image
+        if channels == 1:
+            image = image[..., 0]
+        elif channels == 2:
+            mode = "LA"
+        elif channels == 4:
+            mode = "RGBA"
+        else:
+            return image
+
+    try:
+        pil_image = PILImage.fromarray(np.ascontiguousarray(image), mode)
+        return np.asarray(convert_image_mode(pil_image, "RGB"))
+    except (TypeError, ValueError):
+        return image
+
+
+def _normalize_torch_image(image: torch.Tensor) -> torch.Tensor:
+    """Convert a CPU uint8 image tensor to RGB, matching PIL and ndarray.
+
+    Device tensors are left alone: the parser does not move data between
+    devices, and converting them would require a D2H copy.
+    """
+    if image.device.type != "cpu" or image.dtype != torch.uint8:
+        return image
+    if image.ndim != 3 or image.shape[2] not in (1, 2, 4):
+        return image
+    return torch.from_numpy(_normalize_image_array(image.detach().numpy()))
+
+
+def _is_image_tensor(data: Any) -> bool:
+    """Whether a tensor holds image pixels rather than image embeddings.
+
+    A 3-D tensor is normally an embeddings batch. A CPU uint8 HWC tensor can
+    only be an image, so it is routed to the image path instead. Device
+    tensors keep the embeddings path because the parser does not copy data
+    between devices.
+    """
+    return (
+        isinstance(data, torch.Tensor)
+        and data.device.type == "cpu"
+        and data.dtype == torch.uint8
+        and data.ndim == 3
+        and data.shape[2] in (1, 2, 3, 4)
+    )
+
+
+def _normalize_image_item(item: Any) -> Any:
+    """Match MediaIO's RGB default for images that never went through it."""
+    if isinstance(item, PILImage.Image):
+        return convert_image_mode(normalize_image(item), "RGB")
+    if isinstance(item, torch.Tensor):
+        return _normalize_torch_image(item)
+    if isinstance(item, np.ndarray):
+        return _normalize_image_array(item)
+    return item
+
+
 class MultiModalDataParser:
     """Parses [`MultiModalDataDict`][vllm.inputs.MultiModalDataDict]
     into [`MultiModalDataItems`][vllm.multimodal.parse.MultiModalDataItems].
@@ -747,6 +819,8 @@ class MultiModalDataParser:
                 continue
 
             audio, orig_sr = self._get_audio_with_sr(data_item)
+            if isinstance(audio, np.ndarray) and any(s < 0 for s in audio.strides):
+                audio = np.ascontiguousarray(audio)
             if orig_sr is None:
                 new_audio = audio
             else:
@@ -768,7 +842,7 @@ class MultiModalDataParser:
         if data is None:
             return None
 
-        if self.is_embeddings(data):
+        if self.is_embeddings(data) and not _is_image_tensor(data):
             return ImageEmbeddingItems(data, self.expected_hidden_size)
 
         if isinstance(data, (PILImage.Image, MediaWithBytes)) or (
@@ -780,12 +854,7 @@ class MultiModalDataParser:
         else:
             data_items = data
 
-        data_items = [
-            convert_image_mode(normalize_image(item), "RGB")
-            if isinstance(item, PILImage.Image)
-            else item
-            for item in data_items
-        ]
+        data_items = [_normalize_image_item(item) for item in data_items]
 
         data_items = [
             np.ascontiguousarray(item)

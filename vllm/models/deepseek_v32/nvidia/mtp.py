@@ -186,8 +186,6 @@ class DeepseekV32MultiTokenPredictor(nn.Module):
             prefix=maybe_prefix(prefix, "embed_tokens"),
             tie_word_embeddings=getattr(config, "tie_word_embeddings", False),
         )
-        # A full on-rank table lets the eh_norm fusion fold in the embedding gather.
-        self.replicated_embed = has_full_vocab_on_rank(self.embed_tokens)
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
     def set_skip_topk(self, skip: bool):
@@ -219,9 +217,10 @@ class DeepseekV32MultiTokenPredictor(nn.Module):
     ) -> torch.Tensor:
         # With a replicated table, defer the embedding gather to fused_eh_norm
         # (folded into the enorm/hnorm/cat launch); otherwise gather it here.
+        # Check the table in use: it may be the target's.
         embed_table = None
         if inputs_embeds is None:
-            if self.replicated_embed:
+            if has_full_vocab_on_rank(self.embed_tokens):
                 embed_table = self.embed_tokens.weight
             else:
                 inputs_embeds = self.embed_tokens(input_ids)
@@ -357,6 +356,14 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # An MTP head is loaded as a standalone draft model, so it never goes
+        # through `AutoWeightsLoader`, which is where these mappers are applied.
+        if self.quant_config is not None:
+            weights = (
+                self.quant_config.get_cache_scale_mapper()
+                | self.quant_config.get_checkpoint_weight_mapper()
+            ).apply(weights)
+
         stacked_params_mapping = [
             ("gate_up_proj", "gate_proj", 0),
             ("gate_up_proj", "up_proj", 1),
@@ -407,6 +414,7 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
                 param = params_dict[name]
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(name)
                 break
             else:
                 num_chunks = 1
@@ -435,7 +443,7 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
                             return_success=True,
                         )
                         if success:
-                            name = name_mapped
+                            loaded_params.add(name_mapped)
                             break
                     else:
                         if is_expert_weight:
@@ -455,5 +463,5 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
                             param, "weight_loader", default_weight_loader
                         )
                         weight_loader(param, loaded_weight)
-            loaded_params.add(name)
+                        loaded_params.add(name)
         return loaded_params
