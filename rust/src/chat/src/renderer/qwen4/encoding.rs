@@ -210,7 +210,7 @@ pub(super) fn render_request_with_media_order(
     )?;
     for (normalized_index, item) in messages.iter().enumerate() {
         match item.message {
-            ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
+            ChatMessage::System { content, .. } | ChatMessage::Developer { content, .. } => {
                 render_system(&mut out, content, item.message_index, &[])?;
             }
             ChatMessage::User { content } => {

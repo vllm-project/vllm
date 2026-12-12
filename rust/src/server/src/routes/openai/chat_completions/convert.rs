@@ -323,10 +323,13 @@ fn assistant_content(
 /// Lower one OpenAI chat message into the `vllm-chat` message shape.
 pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, ApiError> {
     match message {
-        ChatMessage::System { content, .. } => {
+        ChatMessage::System { content, tools, .. } => {
             let mut content = convert_content(content)?;
             strip_system_billing_headers(&mut content);
-            Ok(VllmChatMessage::system(content))
+            Ok(VllmChatMessage::System {
+                content,
+                tools: convert_message_tools(tools)?,
+            })
         }
         ChatMessage::User { content, .. } => Ok(VllmChatMessage::user(convert_content(content)?)),
         ChatMessage::Assistant {
