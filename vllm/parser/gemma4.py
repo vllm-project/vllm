@@ -115,6 +115,10 @@ def _parse_gemma4_fields(
         key = args_str[key_start:i].strip()
         if key.startswith(STRING_DELIM) and key.endswith(STRING_DELIM):
             key = key[_DELIM_LEN:-_DELIM_LEN]
+        else:
+            # Key may arrive JSON-quoted (`start_line":400`) — strip plain
+            # quotes too, so the tool still sees the declared name.
+            key = key.strip('"')
         i += 1
 
         if i >= n:
