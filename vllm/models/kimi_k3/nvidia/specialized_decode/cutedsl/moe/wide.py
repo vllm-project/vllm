@@ -132,7 +132,8 @@ class WideRoute(RouteSitu):
         logits, bias, ids, weights, latent, plan, lists, workspace, scale = args
         tid, _, _, cta = thread()
         if cta < self.batch:
-            self.route(logits, bias, ids, weights, scale, cta, tid, None)
+            offsets = self.bias_offsets(bias, tid)
+            self.route(logits, offsets, ids, weights, scale, cta, tid, None)
             if tid < 16:  # this thread wrote ids[cta, tid] in ``publish``
                 expert = ids[cta, tid]
                 generation = view(workspace.iterator, self.calls, cutlass.Int32, 1)[0]
@@ -170,7 +171,8 @@ class WideRouteSharded(WideRoute):
         mailbox, bias, ids, weights, plan, lists, workspace, scale = args
         tid, _, _, cta = thread()
         if cta < self.batch:
-            self.route(None, bias, ids, weights, scale, cta, tid, mailbox)
+            offsets = self.bias_offsets(bias, tid)
+            self.route(None, offsets, ids, weights, scale, cta, tid, mailbox)
             if tid < 16:  # this thread wrote ids[cta, tid] in ``publish``
                 cute.arch.griddepcontrol_wait()  # the last experts call's counts
                 expert = ids[cta, tid]

@@ -12,7 +12,9 @@ multicast is disabled for it. Checked here:
 - `multicast_rendezvous`: the multicast address on multicast platforms, and 0 on
   every rank when one rank's binding is skipped (the ranks agree on the path);
 - the specialized decode's peer-store mailboxes (DCP partials, top-k exchange,
-  MoE tail reduce-scatter) bind no multicast object and still map every peer.
+  MoE tail reduce-scatter) bind no multicast object and still map every peer;
+- the other peer-store buffers (ShardQ row exchange, Kimi SP all-gather,
+  the exact DCP top-k merge's rescue receive buffer and flags) bind none either.
 
 Runs on 2 GPUs (`mp.spawn`), or on every rank of a `torchrun` / `srun` launch
 (e.g. TP8 across two GB300 NVL72 trays) when `RANK` and `WORLD_SIZE` are set.
@@ -107,11 +109,12 @@ def check(world: int) -> None:
         TopkExchange,
     )
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.mla.dcp import (
-        DcpMailbox,
+        DcpBox,
     )
 
-    box = DcpMailbox(group.device_group, device, world, 4, 2, "bf16")
-    assert box.peers.ne(0).all() and box.lse_peers.ne(0).all()
+    if multicast:  # (its q mailbox takes multicast stores)
+        box = DcpBox(group.device_group, device, world, rank, 2, cap=4)
+        assert box.peers.ne(0).all() and box.lse_peers.ne(0).all()
     topk = TopkExchange(group.device_group, device, world, rank, 4, 64)
     assert topk.peers.ne(0).all()
     if multicast:
@@ -124,6 +127,32 @@ def check(world: int) -> None:
         latent = OprojMailbox(*owner, (3, world, 4, 64))
         assert rs.mc == 0 and all(rs.handle.buffer_ptrs)
         assert latent.mc != 0
+
+    # Peer-store buffers outside the decode mailboxes.
+    from vllm.v1.attention.ops import shardq
+
+    buf = shardq._symm_buffer(
+        group.device_group, "multicast_budget", 1 << 10, torch.int32, device
+    )
+    assert int(buf.handle.multicast_ptr or 0) == 0 and buf.peer_ptrs.ne(0).all()
+    check_peer_stores(buf.handle, buf.storage, world, rank, 3)
+
+    from vllm.models.kimi_k3.nvidia.ops.sp_all_gather import SymmSpAllGather
+
+    gather = SymmSpAllGather(4, 64, torch.bfloat16, device)
+    assert int(gather.handle.multicast_ptr or 0) == 0
+    assert gather.peer_ptrs.ne(0).all()
+
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import (
+        DCPTopkRescueWorkspace,
+    )
+
+    rescue = DCPTopkRescueWorkspace(group.device_group, device, 4, 2048, 512)
+    assert os.environ.get(ENV, "0") == "0", os.environ.get(ENV)
+    handles = [handle for _, handle, _ in rescue._base._allocations]
+    assert len(handles) == 2 and all(int(h.multicast_ptr or 0) == 0 for h in handles)
+    assert rescue.peer_recv.ne(0).all() and rescue.peer_flags.ne(0).all()
+    os.environ.pop(ENV, None)
     torch.accelerator.synchronize()
     group.barrier()
 

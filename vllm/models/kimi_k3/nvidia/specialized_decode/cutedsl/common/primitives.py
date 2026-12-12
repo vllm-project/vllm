@@ -7,7 +7,7 @@ from functools import partial, wraps
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32, Uint64
+from cutlass import Float32, Float64, Int32, Int64, Uint8, Uint16, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.experimental import primitives as nvvm
@@ -138,6 +138,17 @@ def query_norm_rsqrt(total: Float32, eps: Float32, *, triton: bool = False):
     return code, "=f,f,f", (total, eps)
 
 
+@asm(Float64, pure=True)
+def reciprocal64(value: Float64):
+    """1 / value in FP64: rcp.approx.ftz.f64 refined by three Newton steps (IEEE FMAs).
+    The dev branch's helper of `shared_situ`, instruction for instruction.
+    """
+    step = "fma.rn.f64 e,n,r,0d3ff0000000000000; fma.rn.f64 {},r,e,r; "
+    code = "{ .reg .f64 r,e,n; neg.f64 n,$1; rcp.approx.ftz.f64 r,$1; "
+    code += step.format("r") * 2 + step.format("$0") + "}"
+    return code, "=d,d", (value,)
+
+
 @asm(Float32, pure=True)
 def attn_res_rstd(total: Float32, eps: Float32, scale=None):
     """rsqrtf(total / 7168 + eps) as attn_res_kernel.cu compiles it (--use_fast_math);
@@ -219,6 +230,36 @@ def sigmoid(value: Float32, fast_math: cutlass.Constexpr = None):
 
 
 @asm(Float32, pure=True)
+def reciprocal_fast(denominator: Float32):
+    """`div.rn.f32 1, d`'s fast path without its range check: approximate reciprocal,
+    a Newton step, then the remainder correction. Equal to div.rn where the fast path
+    applies; callers keep div.rn for d outside [1, 2^120) and NaN (`sigmoids`)."""
+    code = (
+        "{ .reg .f32 r,e,q; rcp.approx.f32 r,$1; fma.rn.f32 e,$2,r,0f3F800000; "
+        "fma.rn.f32 r,r,e,r; fma.rn.f32 q,r,0f3F800000,0f00000000; "
+        "fma.rn.f32 e,$2,q,0f3F800000; fma.rn.f32 $0,r,e,q; }"
+    )
+    return code, "=f,f,f", (denominator, -denominator)
+
+
+@cute.jit
+def sigmoids(a: Float32, b: Float32, c: Float32, d: Float32):
+    """Exact `sigmoid` of four values (bitwise equal), the reciprocals' fast paths
+    interleaved and one shared fallback branch instead of a branch per division."""
+    da = Float32(1) + cute.math.exp(-a, fastmath=False)
+    db = Float32(1) + cute.math.exp(-b, fastmath=False)
+    dc = Float32(1) + cute.math.exp(-c, fastmath=False)
+    dd = Float32(1) + cute.math.exp(-d, fastmath=False)
+    ra, rb = reciprocal_fast(da), reciprocal_fast(db)
+    rc, rd = reciprocal_fast(dc), reciprocal_fast(dd)
+    limit = Float32(2.0**120)  # NaN compares False: div.rn
+    if not ((da < limit) & (db < limit) & (dc < limit) & (dd < limit)):
+        ra, rb = div_rn(Float32(1), da), div_rn(Float32(1), db)
+        rc, rd = div_rn(Float32(1), dc), div_rn(Float32(1), dd)
+    return ra, rb, rc, rd
+
+
+@asm(Float32, pure=True)
 def routing_sigmoid(value: Float32):
     code = "{ .reg .f32 h,t; mul.ftz.f32 h,$1,0f3f000000; tanh.approx.f32 t,h; "
     code += "fma.rn.ftz.f32 $0,t,0f3f000000,0f3f000000; }"
@@ -237,18 +278,38 @@ def routing_weight(score: Float32, total: Float32, scale: Float32, *, renorm=Tru
 
 
 @asm(Float32, pure=True)
-def situ(g, u, beta, linear_beta, inv_beta, inv_linear_beta):
-    """Routed-expert SiTU as the stock trtllm-gen FC1 epilogue computes it from the
-    FP32 accumulators: (beta * tanh(g * inv_beta) * sigmoid(g)) * (linear_beta *
-    tanh(u * inv_linear_beta)), in that order, with tanh.approx and sigmoid as
-    rcp.approx(1 + ex2.approx(-g log2 e))."""
-    code = "{ .reg .f32 tg,tu,ex,rc,z; mul.rn.f32 tg,$1,$5; tanh.approx.f32 tg,tg; "
-    code += "mul.rn.f32 tu,$2,$6; tanh.approx.f32 tu,tu; mul.rn.f32 z,$1,0fbfb8aa3b; "
-    code += "ex2.approx.ftz.f32 ex,z; add.rn.f32 ex,ex,0f3f800000; "
-    code += "rcp.approx.ftz.f32 rc,ex; mul.rn.f32 z,$3,tg; mul.rn.f32 z,z,rc; "
-    code += "mul.rn.f32 tu,$4,tu; mul.rn.f32 $0,z,tu; }"
-    operands = (g, u, beta, linear_beta, inv_beta, inv_linear_beta)
-    return code, "=f,f,f,f,f,f,f", tuple(map(Float32, operands))
+def situ(g: Float32, u: Float32, beta_lb: Float32, inv_beta: Float32, inv_lb: Float32):
+    """Routed-expert SiTU from the FP32 accumulators with the three scalars (beta *
+    linear_beta, 1 / beta, 1 / linear_beta): ((beta_lb * tanh(g * inv_beta)) *
+    sigmoid(g)) * tanh(u * inv_lb), tanh.approx and sigmoid as rcp.approx(1 +
+    ex2.approx(-g log2 e)). The dev branch's form, instruction for
+    instruction, so every experts kernel's hidden activations match it bitwise."""
+    code = "{ .reg .f32 tg,tu,ex,rc,z; mul.f32 tg,$1,$4; tanh.approx.f32 tg,tg; "
+    code += "mul.f32 tu,$2,$5; tanh.approx.f32 tu,tu; mul.f32 z,$1,0fbfb8aa3b; "
+    code += "ex2.approx.ftz.f32 ex,z; add.f32 ex,ex,0f3f800000; "
+    code += "rcp.approx.ftz.f32 rc,ex; mul.f32 z,$3,tg; mul.f32 z,z,rc; "
+    code += "mul.f32 $0,z,tu; }"
+    operands = (g, u, beta_lb, inv_beta, inv_lb)
+    return code, "=f,f,f,f,f,f", tuple(map(Float32, operands))
+
+
+@cute.jit
+def shared_situ(gate, up, beta, inverse_beta, linear_beta, inverse_linear_beta):
+    """Shared-expert SiTU of the small-batch TP16 front, the dev branch's
+    form instruction for instruction: (beta * tanh(g * inverse_beta)) * sigmoid(g),
+    times linear_beta * tanh(fl32(fp64(u) * inverse_linear_beta)) (u when
+    `linear_beta` <= 0), with the exact exp, the FP64 `reciprocal64` sigmoid (0 when
+    1 + exp(-g) is inf) and the precise tanh. `inverse_linear_beta` is FP64."""
+    denominator = Float32(1) + cute.math.exp(-gate, fastmath=False)
+    sigmoid = Float32(0)
+    if denominator != Float32(float("inf")):
+        sigmoid = Float32(reciprocal64(Float64(denominator)))
+    g = (beta * cute.math.tanh(gate * inverse_beta, fastmath=False)) * sigmoid
+    u = up
+    if linear_beta > 0:
+        divided = Float32(Float64(up) * inverse_linear_beta)
+        u = linear_beta * cute.math.tanh(divided, fastmath=False)
+    return g * u
 
 
 @asm(Float32, pure=True)
@@ -444,15 +505,23 @@ def nvfp4_scale(amax: Float32):
 
 
 @cute.jit
-def mx_exponent(amax: Float32):
+def mx_exponent(amax: Float32, floor: cutlass.Constexpr[bool] = False):
     """E8M0 scale of an MXFP8 block: amax's exponent minus 8, plus one when its
     mantissa exceeds 448's (1.75), as the trtllm-gen MoE FC1 epilogue and FlashInfer's
-    mxfp8_quantize round it."""
+    mxfp8_quantize round it. `floor` (the TP8 experts, as on the dev branch
+    itself): amax's exponent minus 8 without the round-up (0 at or below 8, 254
+    for inf/NaN)."""
     bits = Uint32(float_bits(amax))
     e = Int32(bits >> 23)
     result = Int32(0)
-    if e != 0:
-        result = min(max(e - 8 + Int32(bits & 8388607 > 6291456), 0), 254)
+    if cutlass.const_expr(floor):
+        if e == 255:
+            result = 254
+        elif e > 8:
+            result = e - 8
+    else:
+        if e != 0:
+            result = min(max(e - 8 + Int32(bits & 8388607 > 6291456), 0), 254)
     return result
 
 
@@ -467,6 +536,14 @@ def warp_sum(value: Float32, lanes: cutlass.Constexpr[int] = 32):
     for shift in cutlass.range_constexpr(lanes.bit_length() - 2, -1, -1):
         value += cute.arch.shuffle_sync_bfly(value, 1 << shift)
     return value
+
+
+@asm(Float32)
+def shuffle_lanes28(value, source):
+    """``shfl.sync.idx`` among lanes 0..27 only (a warp's latent lanes while lanes
+    28..31 run other work); ``source`` must be one of those lanes."""
+    code = "shfl.sync.idx.b32 $0,$1,$2,0x1f,0x0fffffff;"
+    return code, "=f,f,r", (Float32(value), Int32(source))
 
 
 @asm(Uint32, pure=True)
@@ -589,7 +666,12 @@ def load_words(
 
 smem_words = partial(load_words, count=4, shared=True, mutable=True)
 load_volatile = partial(load_words, count=1, volatile=True, word_type="u32")
-mailbox_load = partial(load_words, count=1, scope="gpu", word_type="u32")
+# System scope: the small-batch fronts poll mailbox rows that peers fill with multicast
+# (``multimem.st.relaxed.sys``) stores (routing.gather_x's H2 slices); a gpu-scope load
+# is not morally strong with another GPU's store. Same cost on Rubin (axt ldprobe, one
+# warp, L2-resident: relaxed.gpu 169.0 ns per dependent round trip, relaxed.sys 168.2;
+# 16 in flight per thread 380.0 / 379.2 ns).
+mailbox_load = partial(load_words, count=1, scope="sys", word_type="u32")
 load_f32x4 = partial(load_words, count=4, result_type=Float32, word_type="f32")
 early_weights = partial(
     load_words, cache_policy="nc.L1::no_allocate", word_type="u32", mutable=True

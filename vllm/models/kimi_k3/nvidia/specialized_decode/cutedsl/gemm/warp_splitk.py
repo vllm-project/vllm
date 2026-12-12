@@ -12,7 +12,18 @@ The weight streams through two cp.async loader warps with an L2 evict_first hint
 warps after it; four mma.sync warps each own a K quarter of every stage and reduce
 through shared memory. Small output tiles (16 or 32 weight rows) give many CTAs that
 co-reside on an SM, which is what keeps a decode projection's weight stream at HBM
-speed."""
+speed.
+
+VR (Rubin, SM107) port: the kernel and `check_tactic`'s structural rules are
+upstream's. Shared-memory limits are read from the device (`smem_limits`: the
+opt-in per-CTA capacity and the per-SM total), never assumed from SM100; the code
+compiles for the device's architecture (`common.host.architecture`) like every VR
+CuTe kernel; `PreparedWarpSplitK` checks each tactic against the device's per-CTA
+capacity at build and raises (no runtime fallback).
+
+TODO(tune): no Rubin measurement of this kernel exists yet (UP's numbers are GB300 TP8).
+Sweep output tile / token tile / ring depth / B loader warps at the C512 TP4 shapes
+(`sp_policy`) once a VR200 node is free."""
 
 from __future__ import annotations
 
@@ -31,6 +42,8 @@ from cutlass.cute.nvgpu import warp
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
+
+from ..common.host import architecture
 
 _MMA_SHAPE = (16, 8, 16)
 _COMPUTE_WARPS = 4
@@ -51,7 +64,34 @@ _SMEM_CAPACITY = cutlass.utils.get_smem_capacity_in_bytes("sm_100")
 # Per-SM shared memory is the per-CTA maximum plus the 1 KB the driver reserves
 # for every resident CTA; residency estimates must include that reservation.
 _CTA_RESERVED_SMEM = 1024
+# SM100 / SM103 (UP's GB300 tables). Other devices (Rubin SM107): ``smem_limits``.
 _SM_SMEM_BYTES = _SMEM_CAPACITY + _CTA_RESERVED_SMEM
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class SmemLimits:
+    """A device's shared memory: the most one CTA may opt in to (`cta`) and the
+    SM's total (`sm`: resident CTAs' allocations plus `_CTA_RESERVED_SMEM` each)."""
+
+    cta: int
+    sm: int
+
+
+@functools.cache
+def smem_limits(device_index: int) -> SmemLimits:
+    """`SmemLimits` measured from the device (torch's opt-in per-block and
+    per-multiprocessor shared memory), SM107 included; raises when the device
+    reports an SM total below one opt-in CTA plus its reservation."""
+    props = _torch.cuda.get_device_properties(device_index)
+    limits = SmemLimits(
+        props.shared_memory_per_block_optin, props.shared_memory_per_multiprocessor
+    )
+    if limits.cta <= 0 or limits.sm < limits.cta + _CTA_RESERVED_SMEM:
+        raise ValueError(
+            f"warp split-K: device {device_index} ({props.name}) reports "
+            f"{limits.cta} B per CTA and {limits.sm} B per SM of shared memory"
+        )
+    return limits
 _MAILBOX_GROUP_VALUES = 32
 _MAILBOX_PADDED_GROUP_VALUES = 34
 
@@ -590,7 +630,11 @@ def _view(tensor, *, dynamic_m=False):
     return view
 
 
-def check_tactic(tactic: WarpSplitKTactic, n: int, k: int) -> None:
+def check_tactic(
+    tactic: WarpSplitKTactic, n: int, k: int, capacity: int = _SMEM_CAPACITY
+) -> None:
+    """Raises unless `tactic` can serve an [n, k] weight within `capacity` bytes
+    of shared memory per CTA (`smem_limits(device).cta` on the serving device)."""
     if tactic.output_tile not in _SUPPORTED_OUTPUT_TILES or n % tactic.output_tile:
         raise ValueError(f"output_tile {tactic.output_tile} for N={n}")
     if tactic.token_tile not in _SUPPORTED_TOKEN_TILES:
@@ -604,14 +648,16 @@ def check_tactic(tactic: WarpSplitKTactic, n: int, k: int) -> None:
         raise ValueError(f"invalid stages={tactic.stages}")
     if tactic.b_loader_warps not in _SUPPORTED_B_LOADER_WARPS:
         raise ValueError(f"unsupported b_loader_warps={tactic.b_loader_warps}")
-    if _smem_bytes(tactic) > _SMEM_CAPACITY:
+    if _smem_bytes(tactic) > capacity:
         raise ValueError(f"{tactic} needs {_smem_bytes(tactic)} B of shared memory")
 
 
 @functools.cache
 def compile_warp_splitk(device_index: int, n: int, k: int, tactic: WarpSplitKTactic):
-    """Code for an [n, k] weight with dynamic M (at most 32 rows), PDL on."""
-    check_tactic(tactic, n, k)
+    """Code for an [n, k] weight with dynamic M (at most 32 rows), PDL on, for the
+    device's architecture."""
+    check_tactic(tactic, n, k, smem_limits(device_index).cta)
+    arch = architecture(_torch.device("cuda", device_index))
     dtype = _torch.bfloat16
     with _torch.cuda.device(device_index):  # noqa: TID251 (CuTe CUDA compilation)
         shapes: tuple[tuple[tuple[int, ...], bool], ...] = (
@@ -626,8 +672,9 @@ def compile_warp_splitk(device_index: int, n: int, k: int, tactic: WarpSplitKTac
         )
         stream = _cuda.CUstream(_torch.cuda.current_stream().cuda_stream)
         return cute_ext.compile(
-            CpAsyncWarpSplitKKernel(tactic, True, False), *args, stream
-        )
+            CpAsyncWarpSplitKKernel(tactic, True, False), *args, stream,
+            options=f"--gpu-arch={arch}",
+        )  # fmt: skip
 
 
 class PreparedWarpSplitK:

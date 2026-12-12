@@ -1,0 +1,35 @@
+Subject: [PATCH 17] sm107 MegaMoE genphase: Token comm launched with PDL
+
+Feature: PDL
+Generation: genphase (flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src)
+
+The token comm router is launched as a PDL dependent of the routing stage (launch order
+only, bitwise).
+---
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
+index df3e9e8..7429d81 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
+@@ -1292,6 +1292,10 @@ class GenphaseTokenComm(KernelComponent):
+             block=[self.threads_per_cta, 1, 1],
+             min_blocks_per_mp=1,
+             stream=stream,
++            # A programmatic dependent of the route producer (route_stage triggers right after its own
++            # griddepcontrol.wait), so launch + the epoch prologue below overlap the producer's tail; the kernel
++            # waits for the producer (griddepcontrol.wait) before releasing its own dependent or reading routes.
++            use_pdl=True,
+         )
+ 
+     @cute.kernel
+@@ -1373,6 +1377,11 @@ class GenphaseTokenComm(KernelComponent):
+                 self._reset_sparse_ll_history(
+                     device_workspace, peer_rank_ptr_mapper, linear_cta_idx, thread_idx
+                 )
++        # PDL launch: the route producer (topk_indices / topk_scores / activation planes) and everything
++        # before it are complete past this wait. Waiting before the release keeps the main kernel ordered after
++        # the producer exactly as with the old plain launch (its pre-wait shared-expert work reads no route plane
++        # only by contract, so it is not relied on). The prologue above touches only this kernel's workspace.
++        cute.arch.griddepcontrol_wait()
+         cute.arch.griddepcontrol_launch_dependents()
+ 
+         if linear_cta_idx < Int32(self.world_size):

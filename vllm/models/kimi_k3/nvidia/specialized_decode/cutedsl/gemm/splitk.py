@@ -20,7 +20,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
-from cutlass import Int32
+from cutlass import Float32, Int32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import tcgen05
@@ -30,6 +30,8 @@ from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import (
     SplitKTactic,
     _store_shared_remote_v4,
 )
+
+from ..common.primitives import asm
 
 CTA_K, ATOM_K = 128, 64  # K per tile; K per 128-byte swizzle atom (one A box)
 
@@ -69,6 +71,13 @@ def _wait_cluster(mbar, phase, *, loc=None, ip=None):
     _asm(code, "r,r", [mbar.toint().ir_value(), phase.ir_value()], loc, ip)
 
 
+@asm((Float32,) * 4)
+def _load_shared_f32x4(address):
+    """Four FP32 words from shared `address` (16-byte aligned)."""
+    code = "ld.shared.v4.f32 {$0, $1, $2, $3}, [$4];"
+    return code, "=f,=f,=f,=f,r,~{memory}", (Int32(address),)
+
+
 @dsl_user_op
 def _fence_tcgen05(*, before=False, loc=None, ip=None):
     side = "before" if before else "after"
@@ -80,6 +89,23 @@ def _smem(dtype, size, alignment, layout=None):
     return cute_ext.allocate(dtype, cute.AddressSpace.smem, layout, alignment=alignment)
 
 
+def splitk_smem_bytes(tactic) -> int:
+    """Shared memory `SplitKGemm` allocates for `tactic` = (M tile, N tile, split K,
+    stages, ...): the A / B stage rings (1024-B aligned), the split-K mailbox and the
+    barriers (r1 of the step-up bench: 64.80.4.5 = 245,896 B, this gives 245,888 + the
+    alignment slack)."""
+    m, n, split, stages = (int(v) for v in tuple(tactic)[:4])
+    ring = stages * (m + n) * CTA_K * 2
+    mailbox = (split - 1) * m * n * 4
+    barriers = (2 * stages + 3) * 8 + 4
+    return ring + mailbox + barriers + 1024  # + the rings' alignment slack
+
+
+def splitk_smem_capacity() -> int:
+    """The dynamic shared memory `SplitKGemm` launches with."""
+    return utils.get_smem_capacity_in_bytes("sm_100")
+
+
 class SplitKGemm:
     """BF16 GEMM with a cluster-local split-K reduction; `a_map` is the device
     address of A's tensor map (box {64, mma_m}, 128-byte swizzle)."""
@@ -89,6 +115,14 @@ class SplitKGemm:
         self.cta_m, self.cta_n, self.cta_k = tactic.mma_m, tactic.mma_n, CTA_K
         self.num_ab_stage, self.split_k = tactic.ab_stages, tactic.split_k
         self.threads_per_cta, self.epilog_threads = 256, 128
+        # ``trigger_after_wait`` (subclasses): the PDL dependents are released by the
+        # activation warp right after its wait, instead of by the weight warp once
+        # every weight tile is requested (possibly before the wait).
+        self.trigger_after_wait = False
+        # ``launch_smem``: the dynamic shared memory the launch requests (None: the
+        # SM's capacity, one CTA per SM); ``splitk_smem_bytes(tactic)`` lets CTAs of
+        # the next kernel (PDL) be resident beside this one's.
+        self.launch_smem = None
         self.mma_tiler_mn = (tactic.mma_m, tactic.mma_n)
         self.cta_group = tcgen05.CtaGroup.ONE
         self.cluster_shape = (1, tactic.split_k, 1)
@@ -98,6 +132,12 @@ class SplitKGemm:
             (tactic.split_k - 1) * self.epilog_threads * values_per_thread
         )
         self.expected_transaction_bytes = self.mailbox_elements * 4
+
+    def launch_smem_bytes(self):
+        """Plain Python (outside the DSL's rewriting): the launch's shared memory."""
+        if self.launch_smem is None:
+            return utils.get_smem_capacity_in_bytes("sm_100")
+        return self.launch_smem
 
     @cute.experimental.jit
     def __call__(
@@ -113,7 +153,7 @@ class SplitKGemm:
             ),
             block=(self.threads_per_cta, 1, 1),
             cluster=self.cluster_shape,
-            smem=cute.Int64(utils.get_smem_capacity_in_bytes("sm_100")),
+            smem=cute.Int64(self.launch_smem_bytes()),
             stream=stream,
             use_pdl=True,
         )
@@ -231,7 +271,8 @@ class SplitKGemm:
             if stage == stages - 1:
                 empty_phase = empty_phase ^ 1
 
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(not self.trigger_after_wait):
+            cute.arch.griddepcontrol_launch_dependents()
         self.drain(bar_empty, empty_phase, k_tile_count)
 
     @cute.experimental.jit
@@ -246,6 +287,8 @@ class SplitKGemm:
             s_tile.element_type, cute.slice_(s_tile.layout, (None, None, None, 0))
         )
         cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.trigger_after_wait):
+            cute.arch.griddepcontrol_launch_dependents()
         empty_phase = cutlass.Int32(1)
         for k_tile in cutlass.range(k_tile_count, unroll=1):
             stage = k_tile % stages
@@ -359,20 +402,30 @@ class SplitKGemm:
         if cutlass.const_expr(self.split_k > 1):
             vpt = cutlass.const_expr(cute.size(rmem_layout))  # values per thread
             vpp = cutlass.const_expr(self.epilog_threads * vpt)  # values per peer
+            # Mailbox [peer][quad][thread][4]: a peer's quad i of thread t at
+            # (i / 4) x threads x 4 + 4 t, so the owner's 16-byte loads of one quad
+            # are consecutive over the warp (a [thread][values] layout puts every
+            # lane of a warp on one bank: 32-way conflicts, ~0.5 us at 64 x 64).
+            # Same adds in the same order.
+            quad = cutlass.const_expr(self.epilog_threads * 4)  # values per quad row
             if split_rank != OWNER_RANK:
                 for i in cutlass.range_constexpr(0, vpt, 4):
                     words = (rAcc[i], rAcc[i + 1], rAcc[i + 2], rAcc[i + 3])
                     slot = mailbox.iterator + (split_rank - Int32(1)) * vpp
-                    slot = slot + epi_tid * vpt + i
+                    slot = slot + (i // 4) * quad + epi_tid * 4
                     _store_shared_remote_v4(*words, slot, bar_reduce, Int32(OWNER_RANK))
             else:
                 if epi_tid == 0:
                     expected = self.expected_transaction_bytes
                     cute.arch.mbarrier_arrive_and_expect_tx(bar_reduce, expected)
                 _wait_cluster(bar_reduce, Int32(0))
+                base = Int32(mailbox.iterator.toint()) + epi_tid * 16
                 for peer in cutlass.range_constexpr(self.split_k - 1):
-                    for i in cutlass.range_constexpr(vpt):
-                        rAcc[i] = rAcc[i] + mailbox[peer * vpp + epi_tid * vpt + i]
+                    for i in cutlass.range_constexpr(0, vpt, 4):
+                        offset = (peer * vpp + (i // 4) * quad) * 4
+                        values = _load_shared_f32x4(base + offset)
+                        for e in cutlass.range_constexpr(4):
+                            rAcc[i + e] = rAcc[i + e] + values[e]
 
         if split_rank == OWNER_RANK:
             rD.store(rAcc.load().to(c_dtype))

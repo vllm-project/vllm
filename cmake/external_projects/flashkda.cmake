@@ -28,6 +28,19 @@ cuda_archs_for_compiler(FLASH_KDA_ARCHS "${CUDA_ARCHS}"
   13.0: 10.0f 12.0f # overrides 10.0a 10.3a 12.0a
 )
 
+# Opt-in (off: the loose intersection above decides, as before): compile the
+# 10.7a target as SM100 family code (10.0f), as the Kimi K3 in-tree JIT FlashKDA
+# fork (models/kimi_k3/nvidia/ops/kda_segscan.py, compute_100f) does: FlashKDA's
+# bundled CUTLASS enables setmaxnreg for the SM100 family only. E.g.
+# CMAKE_ARGS="-DFLASH_KDA_SM107_AS_SM100F=ON" for an sm_107a-only build.
+option(FLASH_KDA_SM107_AS_SM100F
+  "Build FlashKDA's 10.7a target as SM100 family code (10.0f)" OFF)
+if(FLASH_KDA_SM107_AS_SM100F AND "10.7a" IN_LIST FLASH_KDA_ARCHS)
+  list(REMOVE_ITEM FLASH_KDA_ARCHS "10.7a")
+  list(APPEND FLASH_KDA_ARCHS "10.0f")
+  list(REMOVE_DUPLICATES FLASH_KDA_ARCHS)
+endif()
+
 if(FLASH_KDA_ARCHS)
   message(STATUS "FlashKDA CUDA architectures: ${FLASH_KDA_ARCHS}")
 

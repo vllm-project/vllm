@@ -89,7 +89,8 @@ def all_slots() -> dict[str, HookSlot]:
 # they exist (empty) before any backend module is imported.
 FLASHINFER_MLA_SPARSE_PREFILL = slot(
     "flashinfer_mla_sparse.prefill",
-    "Sparse-MLA prefill attention of FlashInferMLASparseBackend.",
+    "Sparse-MLA prefill attention of FlashInferMLASparseBackend (a per-layer "
+    "binder: `impl(layer_impl, vllm_config)` returns the layer's binding or None).",
 )
 FLASHINFER_MLA_SPARSE_PREFILL_KV_INSERT = slot(
     "flashinfer_mla_sparse.prefill_kv_insert",

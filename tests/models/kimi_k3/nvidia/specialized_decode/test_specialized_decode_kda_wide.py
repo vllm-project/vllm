@@ -65,9 +65,17 @@ def kernel(request, monkeypatch):
     monkeypatch.setattr(prepared, "WS_ITEMS", dict.fromkeys(kinds, specialized))
     monkeypatch.setattr(prepared, "STREAM_HEADS", streamed)
     monkeypatch.setattr(prepared, "WS_SMALL", specialized)
+    _item_policy_only(monkeypatch)
     prepared.executable.cache_clear()
     yield request.param
     prepared.executable.cache_clear()
+
+
+def _item_policy_only(monkeypatch):
+    """Plain steps take the item thresholds' cores on any device: no tuned verify
+    table row (`wide_kind` 0) and no deferred-verify record protocol (Rubin's)."""
+    monkeypatch.setattr(prepared, "wide_kind", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(prepared, "RECORDS", False)
 
 
 def _pitch(heads):
@@ -397,17 +405,18 @@ def test_stream_matches_wide_bitwise(
         (96, 128, 8, True, "KdaWS"),
         (96, 128, 5, False, "KdaWide"),
         (96, 64, 1, False, "KdaWS"),
-        (12, 64, 1, False, "KdaSplit"),
+        # plain steps below the thresholds: the stock-math KdaSplitStock
+        (12, 64, 1, False, "KdaSplitStock"),
+        (6, 2, 8, False, "KdaSplitStock"),
     ],
 )
 def test_policy_picks_core(monkeypatch, heads, requests, q, record, expected):
     """The per-batch policy (no compile): which core a step shape gets."""
-    picked = lambda specs, h, mode, bias, device, tokens=1, record=False, fused=False: (
-        type(
-            prepared.core(specs, h, mode, bias, device, tokens, record, fused)
-        ).__name__
-    )
+    picked = lambda specs, *args, **kwargs: type(
+        prepared.pick_kernel(specs, *args, **kwargs)
+    ).__name__
     monkeypatch.setattr(prepared, "executable", picked)
+    _item_policy_only(monkeypatch)
     meta = dict(device="meta")
     records = None
     if record:
@@ -468,14 +477,17 @@ def test_lean_prologue_bitwise(
     if record:
         accepted.fill_(1)  # the commit rolled the window and the checkpoint
     base = prepared.batch_table(prepared.SPEC_SCHEDULE[heads])[requests][:4]
-    built, split = [], prepared.KdaSplit
+    # record steps: the record-form KdaSplit (`core`); plain ones: KdaSplitStock
+    name = "RecoverKdaSplit" if record else "SPLIT_STOCK"
+    built, split = [], getattr(prepared, name)
 
     def spy(*a):
         core = split(*a)
         built.append(core.lean)
         return core
 
-    monkeypatch.setattr(prepared, "KdaSplit", spy)
+    monkeypatch.setattr(prepared, name, spy)
+    _item_policy_only(monkeypatch)
     results = []
     for lean in (0, 1):
         schedule = ".".join(map(str, (*base, 0, lean)))
@@ -526,10 +538,8 @@ def test_lean_prologue_bitwise(
 def test_lean_prologue_policy(monkeypatch, heads, requests, q, lean):
     """The installed policy (no compile): KdaSplit's lean prologue at TP16 verify
     steps of one request only; never at q = 1, whatever the schedule says."""
-    picked = lambda specs, h, mode, bias, device, tokens=1, record=False, fused=False: (
-        prepared.core(specs, h, mode, bias, device, tokens, record, fused)
-    )
-    monkeypatch.setattr(prepared, "executable", picked)
+    monkeypatch.setattr(prepared, "executable", prepared.pick_kernel)
+    _item_policy_only(monkeypatch)
     meta = dict(device="meta")
     attention = _attention(heads, 0)
     slots = 1 + requests * q
@@ -541,9 +551,11 @@ def test_lean_prologue_policy(monkeypatch, heads, requests, q, lean):
     key = (requests, q) if q > 1 else requests
     kda = PreparedKda(attention, {key: (_pitch(heads), int(heads == 12))}, True)
     core = kda.prepare_caches(caches).kernels[key]
-    assert isinstance(core, prepared.KdaSplit)
+    assert isinstance(core, prepared.RecoverKdaSplit)  # KdaSplitStock
     assert core.lean is lean
-    single = prepared.KdaSplit(heads, 1, 0, False, (1, 8, 2, 8, 0, 1), tokens=1)
+    single = prepared.RecoverKdaSplit(
+        heads, 1, 0, False, (1, 8, 2, 8, 0, 1), tokens=1
+    )
     assert not single.lean
 
 

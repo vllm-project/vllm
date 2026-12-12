@@ -21,7 +21,11 @@ from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
 from vllm.triton_utils import triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-from .kernels import _defer_commit_kernel, _prepare_flush_plan_kernel
+from .kernels import (
+    _compact_eager_plan_kernel,
+    _defer_commit_kernel,
+    _prepare_flush_plan_kernel,
+)
 
 FP32_DEFERRED = "fp32_deferred"
 
@@ -64,6 +68,8 @@ class KDARecoverSSMDeferred:
     context: "KDADeferredCommitContext" = field(repr=False, compare=False)
     state_indices: torch.Tensor = field(repr=False, compare=False)
     flushed: bool = False
+    # Ascending int32 ids of the eager rows (device); None: fold the whole batch.
+    eager_rows: torch.Tensor | None = field(default=None, repr=False, compare=False)
 
     def flush(self) -> None:
         """Fold the step's pending replays into the checkpoints (every KDA layer,
@@ -122,6 +128,7 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
         record_rows: torch.Tensor | None = None,
         pending: torch.Tensor | None = None,
         eager: torch.Tensor | None = None,
+        eager_rows: torch.Tensor | None = None,
     ) -> None:
         """Fold accepted KDA and convolution inputs into every layer.
 
@@ -221,6 +228,40 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
                 num_warps=1,
             )
             if eager is None:
+                return
+            if eager_rows is not None and record_rows is not None:
+                # Only the eager rows have a commit left: fold those rows alone.
+                n = eager_rows.shape[0]
+                if n == 0:
+                    return
+                if getattr(self, "_eager_state", None) is None:
+                    cap = self.commit_lens.shape[0]
+                    self._eager_state = torch.empty(
+                        cap, dtype=state_indices.dtype, device=device
+                    )
+                    self._eager_rows_out = torch.empty(
+                        cap, dtype=record_rows.dtype, device=device
+                    )
+                _compact_eager_plan_kernel[(1,)](
+                    eager_rows,
+                    n,
+                    state_indices,
+                    record_rows,
+                    self.commit_lens,
+                    self.final_state_indices,
+                    self.boundary_state_indices,
+                    self.boundary_recovery_lens,
+                    self._eager_state,
+                    self._eager_rows_out,
+                    state_indices.stride(0),
+                    num_warps=1,
+                )
+                self._fold(
+                    self._eager_state[:n],
+                    n,
+                    block_table is not None,
+                    self._eager_rows_out[:n],
+                )
                 return
         self._fold(state_indices, batch, block_table is not None, record_rows)
 

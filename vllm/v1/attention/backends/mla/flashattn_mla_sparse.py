@@ -371,6 +371,8 @@ class FlashAttnMLASparseFA4Impl(FlashInferMLASparseImpl):
     # FA4 emits a natural-log LSE; prefill converts trtllm-gen's log2 LSE.
     lse_base_on_e: bool = True
     supports_dcp_shardq: ClassVar[bool] = False
+    # FA4 runs its own MQA kernel: no specialized prefill sparse MLA binding.
+    supports_prefill_sparse_mla: ClassVar[bool] = False
 
     def _forward_mqa_kernel(
         self,

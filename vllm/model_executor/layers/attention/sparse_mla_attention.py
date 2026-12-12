@@ -3,6 +3,7 @@
 """Shared MHA implementation and metadata builder for sparse MLA backends."""
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from shutil import which
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
@@ -947,6 +948,10 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
     # rows, the 16-bit query / value exchange) is validated, and
     # _forward_mqa_kernel takes `return_lse`.
     supports_dcp_shardq_v2: ClassVar[bool] = False
+    # Set by a selected specialized backend whose DCP decode top-k selects this
+    # rank's KV slots itself (sparse_attn_indexer.DCP_DECODE_TOPK_HOOKS): rows ->
+    # their slot counts on such a step, else None. Unset: the stock conversion.
+    dcp_local_topk_counts: Callable[[int], torch.Tensor | None] | None = None
 
     def __init__(
         self,
@@ -1142,7 +1147,18 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             ), None
         if not isinstance(index_group, HiSparseMLAIndexGroup):
             _, block_stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, block_size)
-            if self.dcp_world_size > 1 and not attn_metadata.kv_gathered:
+            # A backend's DCP decode top-k (DCP_DECODE_TOPK_HOOKS) left this
+            # rank's KV slots and their counts: nothing to convert.
+            dcp_counts = (
+                self.dcp_local_topk_counts(num_tokens)
+                if self.dcp_world_size > 1
+                and not attn_metadata.kv_gathered
+                and self.dcp_local_topk_counts is not None
+                else None
+            )
+            if dcp_counts is not None:
+                physical_topk, valid_counts = topk, dcp_counts
+            elif self.dcp_world_size > 1 and not attn_metadata.kv_gathered:
                 physical_topk, valid_counts = triton_filter_and_convert_dcp_index(
                     attn_metadata.req_id_per_token[:num_tokens],
                     attn_metadata.block_table,

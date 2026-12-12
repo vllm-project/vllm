@@ -56,6 +56,7 @@ from vllm.v1.worker.gpu.input_batch import (
     set_dummy_context,
 )
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.spec_decode.sharded_aux import SequenceShardedAux
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
 from vllm.v1.worker.utils import AttentionGroup, clear_layer_kv_caches
 
@@ -755,6 +756,14 @@ class ModelCudaGraphManager(CudaGraphManager):
                     ), "The model returned no aux hidden states."
                     hidden_states = model_output
                     aux_hidden_states = []
+                if isinstance(aux_hidden_states, SequenceShardedAux):
+                    # The eager warmup of a capture size >= sp_local_aux.MIN_TOKENS
+                    # hands the drafter sequence-shard aux states (`[shard, hidden]`
+                    # rows, not `num_tokens`); the graph itself (cudagraph mode !=
+                    # NONE) keeps the packed gather, and PIECEWISE graphs keep
+                    # their own outputs, so there is nothing to persist from this
+                    # warmup.
+                    return
                 if self.hidden_states is None:
                     self.hidden_states = sink_like("hidden_states", hidden_states)
                 store_output(self.hidden_states[:num_tokens], hidden_states)

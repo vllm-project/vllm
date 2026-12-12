@@ -23,6 +23,7 @@ import torch
 from cutlass import Float32
 
 import vllm.envs as envs
+from vllm.models.kimi_k3.nvidia.k31_spin_guard import spin_start, spin_tick
 
 from ..common.policy import batch_table
 from ..common.primitives import (
@@ -81,15 +82,56 @@ from ..mla.query import Q_SENT, tiled_from
 #   (MlaQuery front 147.0); R32 fork 169.9 / 184.7, wait 183.6 / 190.6; R48 wait
 #   207.5 / 219.4, fork 233.6 / 249.8; R64 wait 250.0, fork 295.5, front 320.1
 #   (MlaQuery front 271.8).
+# - Rubin DCP16 (GR100, 212 SMs, q8, the #63 merge with DeepGEMM logits; one GPU at
+#   a DCP16 rank's shapes, exchanges stubbed, us per layer at 75K / AgentX): front
+#   (the cluster IndexFront to 40 rows, IndexFrontMma from 41) vs fork: M8 60.8 /
+#   61.6 vs 62.6 / 62.5, M16 64.2 / 64.8 vs 65.8 / 67.1, M32 69.8 / 71.5 vs 69.6 /
+#   70.5, M64 70.5 / 70.3 vs 66.7 / 67.3: front up to 16 rows, then fork. With
+#   the DSA sparse core and the late query fork (QUERY_FORK_AT) the served C1 / C2
+#   aggregated TP16 = DCP16 hours ran front up to 48 rows.
 QUERY_OVERLAP = {
     "tp": "1-20:late_front,21-1024:fork",
     "dcp": "1-1024:front",
     "dcp_split": "1-239:fork,240-1024:wait",
     "tp1": "1-1024:fork",
+    "dcp_rubin": "1-48:front,49-320:fork",
 }
 # TP without the fused indexer (the late modes follow its select): the TP table the
 # stack ran before them.
 QUERY_OVERLAP_UNFUSED = "1:front,2-9:serial,10:front,11-1024:fork"
+# Rubin DCP16 rows whose forked MlaQuery (+ QueryWait) launches once the #63 merge's
+# logits are enqueued (IndexerStage.merge_rows ``after_logits``) instead of beside
+# QueryNorm / IndexFront: the index front (or wq_b, DsaIndex) and the scorer then run
+# without MlaQuery's one-CTA-per-SM grid, and MlaQuery runs beside DeepSelect / pack /
+# select (few CTAs) with slack until the join before the sparse decode (a step
+# without the merge forks it at the join). PreparedDsa (front and fork) and WideDsa.
+# 1-node chain (4 ranks, q8, 8250 local keys, real layer, CUDA graph of 24 layers,
+# ABBA us/layer early -> late fork; outputs bitwise equal, out_digest):
+#   a DCP16 rank's 6 query heads: M8 35.51 -> 34.93, M16 38.54 -> 37.54 (FlashInfer
+#   core at 6 heads), M32 41.88 -> 40.26, M64 46.97 -> 45.16, M128 52.56 -> 54.45,
+#   M256 75.85 -> 85.45 (MlaQuery, 16 / 35 us there, outlasts the top-k merge);
+#   24 heads, DSA sparse core: M8 35.90 -> 30.99, M16 38.16 -> 33.14.
+QUERY_FORK_AT = "1-64:logits"
+
+
+def late_fork(batch, rubin, dcp):
+    """Whether the forked query of `batch` rows launches after the logits."""
+    return bool(rubin and dcp) and batch_table(QUERY_FORK_AT).get(batch) == "logits"
+
+
+# Index priority per rows (DCP fork / front only; "chain": on, other rows: off): the
+# indexer chain, wq_b through the sparse core, on ``index_stream`` instead of the
+# main stream. The forked MlaQuery (8-CTA clusters, several waves) otherwise takes
+# the SMs as they free up and stretches the chain beside it (C512 decode trace,
+# TP4 = DCP4, AgentX: wq_b 23.8 / 45.0 us at 128 / 256 rows
+# against 14.9 / 19.2 alone), while MlaQuery has slack until the sparse core joins
+# it. The chain also starves MlaQuery through the top-k, so it pays only while
+# MlaQuery still ends before the top-k merge does. "sp" the C512 sequence-parallel
+# decode; per rows, measured (hti/p2/d512-combined, 4-node C512 decode step A/B,
+# CUDA-graph step vs none, ms): 128 rows -0.22, 208 rows -0.21; at 256 rows the
+# QueryWait end is the join (1-node SP DSA block, chain: -19..+0.3 us/layer; step,
+# wq_b through the logits only on the stream: +0.20 ms), so 209- runs without it.
+INDEX_PRIORITY = {"sp": "17-208:chain"}
 MODES = ("serial", "fork", "wait", "front", "late", "late_front")
 LATE = ("late", "late_front")  # TP with the fused indexer only (else: fork, front)
 NORM = ("fork", "late")  # QueryNorm writes the q_c rows
@@ -123,14 +165,17 @@ def query_after_front(batch, dcp):
     return batch_table(QUERY_AFTER_FRONT.get(dcp, "")).get(batch, 0) == 1
 
 
-def overlap_for(batch, policy=None, dcp=False, wide=False, split=False):
+def overlap_for(batch, policy=None, dcp=False, wide=False, split=False, rubin=False):
     """The query overlap mode of `batch` rows: `policy` is a mode or a
     "rows:mode,..." table (default QUERY_OVERLAP of the topology, `dcp`;
     `wide`: the split query of TP1, WIDE_MODES only; `split`: the split query
-    of fewer heads, under DCP its own table)."""
+    of fewer heads, under DCP its own table; `rubin`: a Rubin-class device, under
+    DCP its own table)."""
     topology = "tp1" if wide else "dcp" if dcp else "tp"
     if split and dcp and not wide:
         topology = "dcp_split"
+    elif rubin and dcp and not wide:
+        topology = "dcp_rubin"
     policy = policy or QUERY_OVERLAP[topology]
     mode = policy if policy in MODES else batch_table(policy).get(batch, "fork")
     modes = WIDE_MODES if wide else MODES
@@ -143,6 +188,16 @@ def overlap_for(batch, policy=None, dcp=False, wide=False, split=False):
 def side_stream(device_index):
     """The DSA layers' query side stream of a device."""
     return torch.cuda.Stream(device=device_index)
+
+
+@cache
+def index_stream(device_index):
+    """The DSA layers' high-priority index stream of a device: under fork / front
+    the indexer chain (wq_b, DsaIndex, logits, top-k, the sparse core) runs on it,
+    so the SMs MlaQuery's queued CTAs (side stream, default priority) would take
+    go to the indexer chain first (`INDEX_PRIORITY`)."""
+    highest = torch.cuda.Stream.priority_range()[1]
+    return torch.cuda.Stream(device=device_index, priority=highest)
 
 
 class QueryNorm:
@@ -232,13 +287,15 @@ class QueryWait:
     """DCP: poll the gathered q mailbox (`batch` tokens of `gathered` = DCP x H
     published heads in rows of `q_heads`, `q_bytes` per element) until no 16 B
     chunk is the sentinel. It first waits for the MlaQuery before it, so the KV
-    insert is complete too when the main stream joins."""
+    insert is complete too when the main stream joins. `ctas`: at most this many
+    CTAs (default 32; dsa.wide sizes it by the device's SMs), each thread polling
+    up to 8 chunks per pass."""
 
-    def __init__(self, batch, gathered, q_heads, q_bytes):
+    def __init__(self, batch, gathered, q_heads, q_bytes, ctas=32):
         self.row = 36 * q_bytes  # 16 B chunks per head row
         self.token, self.q_heads = gathered * self.row, q_heads
         self.chunks = batch * self.token
-        self.ctas = min(32, -(-self.chunks // (256 * 8)))
+        self.ctas = min(ctas, -(-self.chunks // (256 * 8)))
 
     @cute.jit
     def __call__(self, *args):
@@ -265,5 +322,7 @@ class QueryWait:
             loads = [load_volatile(source, count=4) for source in sources]
             for i in cutlass.range_constexpr(n):  # the loads above are in flight
                 words = loads[i]
+                sgn, sgt = spin_start()
                 while not published(words, sentinel=Q_SENT):
                     words = load_volatile(sources[i], count=4)
+                    sgn, sgt = spin_tick(sgn, sgt, observed=0, target=0)

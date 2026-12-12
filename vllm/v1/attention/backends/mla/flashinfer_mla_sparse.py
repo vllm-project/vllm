@@ -8,7 +8,7 @@ import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 import torch
 
@@ -54,6 +54,40 @@ from vllm.v1.specialized_backend.slots import (
 if TYPE_CHECKING:
     from vllm.model_executor.models.deepseek_v2 import Indexer
 
+
+class _PrefillSparseMla(Protocol):
+    """A layer's binding of the `register_prefill_impl` slot: a prefill sparse
+    MLA kernel for calls of `covers(rows)` query rows. Both forwards return the
+    latent [T, H, L] (no LSE) or None for inputs they do not take."""
+
+    min_rows: int
+
+    def covers(self, num_rows: int) -> bool: ...
+
+    def forward_logical(
+        self,
+        q: torch.Tensor,
+        kv_rows: torch.Tensor,
+        topk_indices: torch.Tensor,
+        req_ids: torch.Tensor,
+        block_table: torch.Tensor,
+        block_size: int,
+        block_stride_rows: int,
+        scale: float,
+        out_scale: float,
+    ) -> torch.Tensor | None: ...
+
+    def forward_physical(
+        self,
+        q: torch.Tensor,
+        kv_rows: torch.Tensor,
+        slots: torch.Tensor,
+        lengths: torch.Tensor,
+        scale: float,
+        out_scale: float,
+    ) -> torch.Tensor | None: ...
+
+
 logger = init_logger(__name__)
 
 # CUDA's gridDim.z limit; trtllm-gen MLA decode launches one z-slice per request.
@@ -67,8 +101,11 @@ class _FlashInferMLASparseBackendBase(AttentionBackend):
     # (vllm/v1/specialized_backend/slots.py). Empty: the stock prefill path.
     @staticmethod
     def register_prefill_impl(impl: Callable[..., Any], *, owner: str) -> None:
-        """Install a sparse-MLA prefill attention implementation; it returns
-        None for chunks it does not cover (the stock path runs them)."""
+        """Install a sparse-MLA prefill attention implementation. Each layer
+        calls `impl(layer_impl, vllm_config)` once at construction; it returns
+        None for a layer it does not cover (the stock path runs the layer), else
+        the layer's binding, kept as `FlashInferMLASparseImpl.prefill_sparse_mla`
+        (see `_PrefillSparseMla`)."""
         FLASHINFER_MLA_SPARSE_PREFILL.register(impl, owner=owner)
 
     @staticmethod
@@ -995,6 +1032,17 @@ def _pad_query_heads_kernel(
     )
 
 
+def _joined_query(q: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    """The MQA query [T, H, L + R] of `q` (a (latent, RoPE) pair is concatenated;
+    a NoPE pair's contiguous latent is used as is)."""
+    if not isinstance(q, tuple):
+        return q
+    ql_nope, q_pe = q
+    if q_pe.shape[-1] == 0 and ql_nope.is_contiguous():
+        return ql_nope
+    return torch.cat(q, dim=-1)
+
+
 def _pad_query_heads(query: torch.Tensor, heads: int) -> torch.Tensor:
     """`query` [T, H, D] in a new contiguous [T, `heads`, D] buffer whose
     extra heads are zero (the head count a decode kernel runs), in one kernel."""
@@ -1090,6 +1138,11 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
     sparse attention computation.
     """
 
+    # forward_mqa below only takes prefill-sized calls of a bound prefill sparse
+    # MLA; every DCP decode call goes to SparseMLACommonImpl.forward_mqa, which
+    # reads `dcp_local_topk_counts` (the Kimi K3 DCP top-k exchange checks this).
+    dcp_decode_reads_topk_counts: ClassVar[bool] = True
+
     use_prims_ts: bool = False
 
     can_return_lse_for_decode: bool = True
@@ -1102,6 +1155,11 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
     # as the TRTLLM-GEN sparse MLA kernel requires matching dtypes
     # for query and kv_cache (mixed bf16+fp8 is not supported).
     supports_quant_query_input: bool = True
+    # The layer's binding of a selected specialized backend's prefill sparse
+    # MLA (`register_prefill_impl`), set in __init__; None: the stock kernels.
+    # Subclasses with their own MQA kernel opt out.
+    supports_prefill_sparse_mla: ClassVar[bool] = True
+    prefill_sparse_mla: "_PrefillSparseMla | None" = None
 
     def __init__(
         self,
@@ -1164,12 +1222,24 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         # CUDA graph) before the DCP query all-gather.
         vllm_config = get_current_vllm_config()
         self.use_prims_ts = use_prims_ts(vllm_config, kv_cache_dtype)
+        # Query heads that callers besides this layer's decode run prims_ts at
+        # (e.g. a q mailbox padded to the 2-CTA heads); reserve_workspace plans
+        # them with the layer's own.
+        self.prims_ts_extra_heads: set[int] = set()
         if self.use_prims_ts:
             # prims_ts returns natural-log LSE; (0, -inf) for rows without
             # entries, the DCP merge identity.
             self.lse_base_on_e = True
             self.prims_ts_format = _PRIMS_TS_FORMATS[kv_cache_dtype]
             self.prims_ts_buckets = _prims_ts_row_buckets(vllm_config)
+
+        # A selected specialized backend's prefill sparse MLA
+        # (`register_prefill_impl`) binds the layers it covers; None (the
+        # default, and every layer it declines) keeps the stock kernels.
+        self.prefill_sparse_mla = None
+        bind_prefill = FLASHINFER_MLA_SPARSE_PREFILL.get()
+        if bind_prefill is not None and self.supports_prefill_sparse_mla:
+            self.prefill_sparse_mla = bind_prefill(self, vllm_config)
 
         # The DCP path's row bound (dcp_path_row_bound, ShardQ v2): the layer
         # runs steps with more MQA rows in row chunks of this many rows, and
@@ -1216,6 +1286,69 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
                 or vllm_config.scheduler_config.max_num_batched_tokens,
             )
 
+        # With a prefill sparse MLA bound, calls below its row threshold (short
+        # uncached suffixes, chunk tails) keep the trtllm-gen kernel without
+        # softmax stats at every row count up to it; warm those cubins too.
+        psm = self.prefill_sparse_mla
+        if (
+            psm is not None
+            and not self.use_prims_ts
+            and self.topk_indices_buffer is not None
+            and current_platform.is_device_capability_family(100)
+            and cubin_warmup_enabled(vllm_config)
+        ):
+            register_trtllm_gen_cubin_warmup(
+                TrtllmGenCubinShape(
+                    num_heads=trtllm_gen_query_heads(self.num_heads),
+                    dtype=(
+                        current_platform.fp8_dtype()
+                        if is_quantized_kv_cache(kv_cache_dtype)
+                        else vllm_config.model_config.dtype
+                    ),
+                    kv_lora_rank=self.kv_lora_rank,
+                    qk_nope_head_dim=self.qk_nope_head_dim,
+                    qk_rope_head_dim=self.qk_rope_head_dim,
+                    topk_capacity=self.topk_indices_buffer.shape[1],
+                    topk_lens=self.is_nope_mla,
+                    lse=False,
+                ),
+                psm.min_rows - 1,
+            )
+
+    def do_kv_cache_update(
+        self,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        kv_cache_dtype: str,
+        k_scale: torch.Tensor,
+        skip_scale: bool = False,
+    ) -> None:
+        # A selected specialized backend's KV insert (`register_prefill_kv_insert`)
+        # takes the rows it covers; the stock insert runs the rest (and always
+        # when the slot is empty, the default).
+        insert = FLASHINFER_MLA_SPARSE_PREFILL_KV_INSERT.get()
+        if insert is not None and insert(
+            self,
+            kv_c_normed,
+            k_pe,
+            kv_cache,
+            slot_mapping,
+            kv_cache_dtype,
+            skip_scale,
+        ):
+            return
+        super().do_kv_cache_update(
+            kv_c_normed,
+            k_pe,
+            kv_cache,
+            slot_mapping,
+            kv_cache_dtype,
+            k_scale,
+            skip_scale,
+        )
+
     def _prepare_mqa_kernel(
         self,
         layer: AttentionLayer,
@@ -1242,6 +1375,68 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
     def shardq_query_heads(self, num_heads: int) -> int:
         return self._decode_query_heads(num_heads)
 
+    def _runs_prefill_sparse_mla(self, num_rows: int) -> bool:
+        psm = self.prefill_sparse_mla
+        return psm is not None and psm.covers(num_rows)
+
+    def forward_mqa(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: FlashInferMLASparseMetadata,
+        layer: AttentionLayer,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # Prefill-sized calls of a bound prefill sparse MLA take the indexer's
+        # request-relative top-k (its gather does the block-table remap).
+        out = self._forward_prefill_sparse_mla_logical(
+            q, kv_c_and_k_pe_cache, attn_metadata, layer
+        )
+        if out is not None:
+            return out, None
+        return super().forward_mqa(q, kv_c_and_k_pe_cache, attn_metadata, layer)
+
+    def _forward_prefill_sparse_mla_logical(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: FlashInferMLASparseMetadata,
+        layer: AttentionLayer,
+    ) -> torch.Tensor | None:
+        psm = self.prefill_sparse_mla
+        if psm is None:
+            return None
+        num_tokens = q[0].shape[0] if isinstance(q, tuple) else q.shape[0]
+        block_size = attn_metadata.block_size
+        if (
+            not psm.covers(num_tokens)
+            or self.need_to_return_lse_for_decode
+            or self.topk_indices_buffer is None
+            or attn_metadata.topk_start != 0
+            or attn_metadata.kv_gathered
+            or getattr(attn_metadata, "dcp_context", None) is not None
+            or isinstance(self.index_group, HiSparseMLAIndexGroup)
+            or block_size & (block_size - 1)
+        ):
+            return None
+        query = _joined_query(q)
+        self._prepare_mqa_kernel(layer, query.device)
+        assert self.bmm1_scale is not None and self.bmm2_scale is not None
+        kv_rows, block_stride_rows = flat_kv_row_view(
+            kv_c_and_k_pe_cache.view(query.dtype), block_size
+        )
+        out = psm.forward_logical(
+            query,
+            kv_rows,
+            self.topk_indices_buffer[:num_tokens],
+            attn_metadata.req_id_per_token[:num_tokens],
+            attn_metadata.block_table,
+            block_size,
+            block_stride_rows,
+            self.bmm1_scale,
+            self.bmm2_scale,
+        )
+        return out
+
     def _get_prims_ts_plans(self, device: torch.device, heads: int, max_topk: int):
         return _prims_ts_plans.get(
             device,
@@ -1261,7 +1456,8 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         shardq_heads = self.num_heads * get_tensor_model_parallel_world_size()
         # Plan (and compile) every row capacity before serving starts.
         if self.topk_indices_buffer is not None:
-            for num_heads in {heads, shardq_heads} if self.use_shardq else {heads}:
+            planned = {heads, shardq_heads} if self.use_shardq else {heads}
+            for num_heads in planned | self.prims_ts_extra_heads:
                 self._get_prims_ts_plans(
                     torch.device(
                         current_platform.device_type,
@@ -1484,19 +1680,20 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         block_size: int,
         is_decode: bool,
         return_lse: bool | None = None,
+        empty_rows: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """`return_lse` None: `need_to_return_lse_for_decode` (ShardQ v2's
         token slices pass False: their output goes straight back to the head
-        owners, without a combine)."""
+        owners, without a combine).
+
+        `empty_rows` False (trtllm-gen with LSE): rows without top-k entries
+        keep whatever the decode left in their output and LSE; the caller's DCP
+        combine drops them by their per-row counts itself (`_finish_dcp_partials`
+        is not launched)."""
         want_lse = (
             self.need_to_return_lse_for_decode if return_lse is None else return_lse
         )
-        if isinstance(q, tuple):
-            ql_nope, q_pe = q
-            if q_pe.shape[-1] == 0 and ql_nope.is_contiguous():
-                q = ql_nope
-            else:
-                q = torch.cat(q, dim=-1)
+        q = _joined_query(q)
 
         if self.use_prims_ts:
             # prims_ts plans fix whether they return LSE.
@@ -1509,9 +1706,19 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         assert self.bmm1_scale is not None
         assert self.bmm2_scale is not None
 
+        kv_rows, _ = flat_kv_row_view(kv_cache.view(q.dtype), block_size)
+        if not want_lse and self._runs_prefill_sparse_mla(q.shape[0]):
+            # A bound prefill sparse MLA on physical slots (flat rows of
+            # kv_rows, block stride included).
+            assert self.prefill_sparse_mla is not None
+            out = self.prefill_sparse_mla.forward_physical(
+                q, kv_rows, topk_indices, seq_lens, self.bmm1_scale, self.bmm2_scale
+            )
+            if out is not None:
+                return out, None
+
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache_mla
 
-        kv_rows, _ = flat_kv_row_view(kv_cache.view(q.dtype), block_size)
         # Top-k indices address flat rows, so pages need not follow blocks and
         # the kernel reads rows past the last whole page.
         page_rows = math.gcd(block_size, 64)
@@ -1616,6 +1823,6 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
                 lse.masked_fill_(empty_queries[:, None], float("-inf"))
             else:
                 out.masked_fill_(empty_queries[:, None, None], 0.0)
-        elif lse is not None:
+        elif lse is not None and empty_rows:
             _finish_dcp_partials(out, lse, seq_lens)
         return out, lse

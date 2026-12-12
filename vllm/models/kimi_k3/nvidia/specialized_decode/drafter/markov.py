@@ -977,11 +977,8 @@ def _sharded(spec, model, w2, device):
     """The speculator's ShardedMarkov, or None when the sampling stays replicated:
     no drafter mailboxes (TP 1, no multicast), a head other than the plain BF16
     vocab-parallel one, a padded or uneven vocabulary, FP64 Gumbel keys, or a first
-    use under a graph capture (the mailboxes are built eagerly)."""
-    import os
-
-    if os.environ.get("VLLM_K3_SHARDED_MARKOV", "1") == "0":
-        return None
+    use under a graph capture (the mailboxes are built eagerly). (Always tried: the
+    former VLLM_K3_SHARDED_MARKOV=0 switch kept it replicated.)"""
     comm = getattr(model, "_drafter_comm", None)
     if comm is None:
         logger.info_once(

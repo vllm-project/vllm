@@ -146,10 +146,16 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
         has_row_ends: bool = False
         publish_world: int = 0
         from_packed: bool = False
+        # SSC (publish only): also store the published row into ``copy``
+        # (int32 [max_rows, _box_words(N)], this rank's own slot for the DSA
+        # sparse core's candidates).
+        copy: bool = False
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
         local_topk = compile_key.local_topk
+        copy = compile_key.copy
+        assert compile_key.publish_world > 0 or not copy
         has_row_ends = compile_key.has_row_ends
         publish_world = compile_key.publish_world
         publish = publish_world > 0
@@ -178,6 +184,7 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
             box_mc: Int64,
             dcp_rank: Int32,
             max_rows: Int32,
+            copy_addr: Int64,
         ):
             row, _, _ = cute.arch.block_idx()
             tid, _, _ = cute.arch.thread_idx()
@@ -269,6 +276,16 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
                         stage[c * Int32(4) + Int32(2)],
                         stage[c * Int32(4) + Int32(3)],
                     )
+                    if cutlass.const_expr(copy):
+                        _st_v4(
+                            copy_addr
+                            + (Int64(row) * Int64(box_words) + Int64(c) * Int64(4))
+                            * Int64(4),
+                            stage[c * Int32(4)],
+                            stage[c * Int32(4) + Int32(1)],
+                            stage[c * Int32(4) + Int32(2)],
+                            stage[c * Int32(4) + Int32(3)],
+                        )
                 cute.arch.griddepcontrol_launch_dependents()
 
         @cute.jit
@@ -281,6 +298,7 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
             box_mc: Int64,
             dcp_rank: Int32,
             max_rows: Int32,
+            copy_addr: Int64,
             stream,
         ):
             # Without has_row_ends `row_ends` is a placeholder; so are the
@@ -298,6 +316,7 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
                 box_mc,
                 dcp_rank,
                 max_rows,
+                copy_addr,
             ).launch(
                 grid=(num_rows, 1, 1),
                 block=(tb_size, 1, 1),
@@ -314,12 +333,14 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
         has_row_ends: bool = False,
         publish_world: int = 0,
         from_packed: bool = False,
+        copy: bool = False,
     ) -> CompileKey:
         return self.CompileKey(
             local_topk=local_topk,
             has_row_ends=has_row_ends,
             publish_world=publish_world,
             from_packed=from_packed,
+            copy=copy,
         )
 
     def get_warmup_keys(self, **kwargs) -> list[CompileKey]:
@@ -361,6 +382,7 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
             Int64(0),
             Int32(0),
             Int32(1),
+            Int64(0),
         )
 
     @kernel_launcher
@@ -371,9 +393,12 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
         packed: torch.Tensor | None,
         row_ends: torch.Tensor | None = None,
         mailbox: "_Mailbox | None" = None,
+        copy: torch.Tensor | None = None,
     ) -> CuTeDSLLaunchSpec[CompileKey]:
         """`mailbox`: publish (`packed` unused; or, without `local_idx`,
-        publish `packed`) instead of writing `packed`."""
+        publish `packed`) instead of writing `packed`. `copy` (with
+        `mailbox`): int32 [>= rows, _box_words(N)], the published rows (SSC)."""
+        assert copy is None or (mailbox is not None and copy.is_contiguous())
         from_packed = local_idx is None
         assert packed is not None or not from_packed
         assert mailbox is not None or (packed is not None and not from_packed)
@@ -384,6 +409,7 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
             has_row_ends=row_ends is not None,
             publish_world=0 if mailbox is None else mailbox.world_size,
             from_packed=from_packed,
+            copy=copy is not None,
         )
         idx = packed if from_packed else local_idx
         device = logits.device
@@ -405,6 +431,7 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
             packed,
             idx if row_ends is None else row_ends,
             *publish_args,
+            0 if copy is None else copy.data_ptr(),
         )
 
 
@@ -533,6 +560,17 @@ def _st_release_sys(addr: Int64, value: Int32, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
+def _st_release_gpu_u64(addr: Int64, v: Int64, *, loc=None, ip=None) -> None:
+    _asm_void(
+        [Int64(addr), Int64(v)],
+        "st.release.gpu.global.u64 [$1], $2;",
+        "l,l",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _globaltimer(*, loc=None, ip=None) -> Int64:
     return Int64(_asm(T.i64(), [], "mov.u64 $0, %globaltimer;", "=l", loc=loc, ip=ip))
 
@@ -548,6 +586,8 @@ def _trap(*, loc=None, ip=None) -> None:
 
 
 _TB_SIZE = 512
+# SSC: a row's saturation word sits _SSC_SAT words after its cut word.
+_SSC_SAT = 256
 _RADIX_BITS = 9
 _NUM_BINS = 1 << _RADIX_BITS
 # A rescue waits on peers' selects, which may run late (host stalls, a JIT
@@ -603,6 +643,8 @@ def _make_radix_select(
     block_size: int,
     table_cache: int = 0,
     fast: bool = False,
+    ssc_slots: int = -1,
+    local_topk: int = 0,
 ) -> Any:
     """Top-`topk` of the CTA's register keys `(ord16 << gid_bits) | ~gid`
     (0 = empty) under (score desc, global id asc): writes the ids and/or this
@@ -616,8 +658,16 @@ def _make_radix_select(
     loop after them; else one selection loop per pass (`num_bins` words). Same
     selected set and order. The folded select uses it; the non-folded select
     (rows > SMs) and the rescue kernel keep the per-pass loop, whose smaller
-    footprint is faster in-step at 256 rows (measured at 16 ranks)."""
+    footprint is faster in-step at 256 rows (measured at 16 ranks).
+    `ssc_slots` >= 0 (SSC, the DSA sparse core over the local candidates; `fast`
+    and the exact mailbox select only): once the cut is known, before the emission,
+    the row's cut word goes to `ssc_cut` (`_ssc_word`: the threshold key, the
+    saturation of round 1 as the exact block below derives it, `ssc_slots` the
+    rescue slots), so the core can apply the cut to its own candidates. The saturation
+    word (`_SSC_SAT` words on) is the caller's: the exact block writes it."""
     emit_rows = block_size > 0
+    ssc = ssc_slots >= 0
+    assert fast or not ssc
     # One selected-key bit per register key, in 64-bit words.
     num_sel_words = -(-keys_per_thread // 64)
     tb_size = _TB_SIZE
@@ -660,6 +710,8 @@ def _make_radix_select(
         dcp_rank: Int32,
         stride_rows: Int32,
         tab: cute.Tensor = None,
+        notsat: cute.Tensor = None,
+        ssc_cut: Int64 = None,
     ) -> Int32:
         if cutlass.const_expr(fast):
             # scalars: [committed, owned, final pass, done]
@@ -807,6 +859,19 @@ def _make_radix_select(
                             sel_bits[i // 64] = sel_bits[i // 64] | Uint64(
                                 1 << (i % 64)
                             )
+            if cutlass.const_expr(ssc):  # noqa: SIM102
+                # SSC: the row's cut word right after the passes, before the emission
+                # (the threshold key; the round-1 saturation follows in its own word,
+                # ``_SSC_SAT``, once the exact block derives it).
+                if tid == Int32(0):
+                    thr = Uint64(0)
+                    for p in cutlass.range_constexpr(num_passes):
+                        if last == Int32(p):
+                            thr = cut << Uint64(passes[p][0])
+                    _st_release_gpu_u64(
+                        ssc_cut + Int64(row) * Int64(8),
+                        recast_val(thr | Uint64(1 << 63), Int64),
+                    )
         else:
             # The per-pass select (kept where the folded select does not run:
             # rows > SMs, the rescue kernel; see `fast`).
@@ -1029,10 +1094,16 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
         hold: bool = False
         # Cut-only radix passes (`_make_radix_select`); dispatch: = fold.
         fast: bool = False
+        # SSC (folded, released select only): the PDL wait and the dependents'
+        # launch before the mailbox poll (the DSA sparse core becomes resident
+        # while the round flies), and the row's cut word to ``ssc_cut`` before the
+        # emission (``_make_radix_select``).
+        ssc: bool = False
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
         fast = compile_key.fast
+        ssc = compile_key.ssc
         emit_ids = compile_key.emit_ids
         block_size = compile_key.block_size
         exact = compile_key.exact
@@ -1047,6 +1118,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
         assert mailbox or not fold
         # Folded, the consumer's early launch is `not hold` (= release).
         assert not (fold and early)
+        assert not ssc or (fold and fast and not hold and block_size > 0)
         tb_size = _TB_SIZE
         num_bins = _NUM_BINS
         num_warps = tb_size // _WARP
@@ -1075,6 +1147,8 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             block_size=block_size,
             table_cache=table_cache,
             fast=fast,
+            ssc_slots=rescue_slots(topk, local_topk) if ssc else -1,
+            local_topk=local_topk,
         )
         num_r1 = world_size * local_topk
         rescue_keys = num_r1 + num_slots * topk
@@ -1456,6 +1530,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             max_rows: Int32,
             box: Int64,
             ordinals: cute.Tensor,
+            ssc_cut: Int64,
         ):
             row, _, _ = cute.arch.block_idx()
             tid, _, _ = cute.arch.thread_idx()
@@ -1483,10 +1558,16 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
                     cute.make_layout((world_size * box_words,))
                 )
                 ordinal = ordinals[row]
+                if cutlass.const_expr(ssc):
+                    # SSC: the core (its candidates are the pack's, complete once
+                    # this wait returns) becomes resident while the round flies.
+                    cute.arch.griddepcontrol_wait()
+                    cute.arch.griddepcontrol_launch_dependents()
                 poll_row(stage, box, ordinal, row, max_rows, tid)
                 cute.arch.sync_threads()
-                cute.arch.griddepcontrol_wait()
-                if cutlass.const_expr(early or (fold and not hold)):
+                if cutlass.const_expr(not ssc):
+                    cute.arch.griddepcontrol_wait()
+                if cutlass.const_expr((early or (fold and not hold)) and not ssc):
                     # The rescue (PDL, `early`) becomes resident now and waits
                     # for this grid; folded (no rescue), the consumer when it
                     # reads after its wait (`release`; else `hold`).
@@ -1560,6 +1641,8 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
                 dcp_rank,
                 stride_rows,
                 tab,
+                notsat,
+                ssc_cut,
             )
 
             if cutlass.const_expr(exact):
@@ -1602,6 +1685,15 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
                     mask = Int32(0)
                 if tid == Int32(0):
                     sat_word[row] = (mask << Int32(16)) | tau
+                if cutlass.const_expr(ssc):  # noqa: SIM102
+                    if tid == Int32(0):
+                        sat = Uint64(1 << 63)
+                        if mask != Int32(0):
+                            sat = sat | Uint64(1 << 62)
+                        _st_release_gpu_u64(
+                            ssc_cut + (Int64(_SSC_SAT) + Int64(row)) * Int64(8),
+                            recast_val(sat, Int64),
+                        )
                 if cutlass.const_expr(mailbox):  # noqa: SIM102
                     if mask != Int32(0):
                         # The rescue re-reads the other ranks' round-1 words.
@@ -1708,6 +1800,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             max_rows: Int32,
             box: Int64,
             ordinals: cute.Tensor,
+            ssc_cut: Int64,
             stream,
         ):
             # Unused outputs / exact-only and mailbox inputs are placeholders.
@@ -1729,6 +1822,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
                 max_rows,
                 box,
                 ordinals,
+                ssc_cut,
             ).launch(
                 grid=(gathered.shape[1], 1, 1),
                 block=(tb_size, 1, 1),
@@ -1752,6 +1846,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
         fold: bool = False,
         hold: bool = False,
         fast: bool | None = None,
+        ssc: bool = False,
     ) -> CompileKey:
         return self.CompileKey(
             topk=topk,
@@ -1765,6 +1860,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             fold=fold,
             hold=hold,
             fast=fold if fast is None else fast,
+            ssc=ssc,
         )
 
     def get_warmup_keys(self, **kwargs) -> list[CompileKey]:
@@ -1780,6 +1876,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             ),
             Int64(0),
             make_fake_tensor(Int32, (cute.sym_int(),)),
+            Int64(0),
         )
 
     @kernel_launcher
@@ -1797,7 +1894,11 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
         fold: bool = False,
         hold: bool = False,
         fast: bool | None = None,
+        ssc_cut: torch.Tensor | None = None,
     ) -> CuTeDSLLaunchSpec[CompileKey]:
+        """``ssc_cut``: int64 [2 * _SSC_SAT]: the rows' cut words, then (at _SSC_SAT)
+        their saturation words (SSC, the folded released select only)."""
+        assert ssc_cut is None or ssc_cut.numel() >= 2 * _SSC_SAT
         compile_key = self.dispatch(
             topk=topk,
             local_topk=local_topk,
@@ -1810,6 +1911,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             fold=fold,
             hold=hold,
             fast=fast,
+            ssc=ssc_cut is not None,
         )
         if mailbox is None:
             mailbox_args = (0, _dummy_i32(gathered.device))
@@ -1819,6 +1921,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             *_select_args(gathered, out, rows, 0 if exact is None else exact.rank),
             *_exact_args(exact, gathered.device),
             *mailbox_args,
+            0 if ssc_cut is None else ssc_cut.data_ptr(),
         )
 
 
@@ -2499,6 +2602,7 @@ def register_dcp_topk_merge_warmup(
     block_size: int = 0,
     exact: bool = True,
     mailbox: bool | None = None,
+    ssc: bool = False,
 ) -> None:
     """Compile the pack kernel and one select (+ rescue) variant at JIT
     warmup (with `block_size`, also the `early` select + rescue and the
@@ -2547,6 +2651,25 @@ def register_dcp_topk_merge_warmup(
                 fold=True,
                 hold=hold,
             )
+    if ssc and mailbox and exact and block_size:  # SSC: the pack's copy, its select
+        _DCP_TOPK_PACK_KERNEL.register_warmup(
+            local_topk=local_topk,
+            has_row_ends=True,
+            publish_world=world_size,
+            copy=True,
+        )
+        _DCP_TOPK_SELECT_KERNEL.register_warmup(
+            topk=topk,
+            local_topk=local_topk,
+            world_size=world_size,
+            emit_ids=emit_ids,
+            block_size=block_size,
+            exact=exact,
+            mailbox=True,
+            fold=True,
+            hold=False,
+            ssc=True,
+        )
     if exact:
         variants = ((False, False), (True, False), (True, True))
         for early, release in variants if phys else ((False, False),):
@@ -2672,6 +2795,7 @@ def dcp_topk_select(
     mailbox: _Mailbox | None = None,
     release: bool = False,
     early: bool | None = None,
+    ssc_cut: torch.Tensor | None = None,
 ) -> None:
     """Exact global top-K of the gathered `[W, T, N + N/32]` rows: the
     select, then the rescue (second round) of saturated rows. With
@@ -2709,6 +2833,8 @@ def dcp_topk_select(
         and rows is not None
         and gathered.shape[1] <= _num_sms(gathered.device)
     )
+    if ssc_cut is not None and not (fold and release):
+        raise ValueError("ssc_cut needs the folded select that releases its consumer")
     _DCP_TOPK_SELECT_KERNEL(
         gathered,
         topk_indices,
@@ -2720,6 +2846,7 @@ def dcp_topk_select(
         early=early and not fold,
         fold=fold,
         hold=fold and not release,
+        ssc_cut=ssc_cut,
     )
     if exact is not None and not fold:
         _DCP_TOPK_RESCUE_KERNEL(
@@ -2816,6 +2943,7 @@ def _publish_round1(
     exact: _ExactArgs,
     rows: _RowsOutput | None = None,
     published: bool = False,
+    copy: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Round 1 through the mailbox: this rank's local top-N (DeepSelect, or
     `packed`) published to every rank; returns the select's `gathered`.
@@ -2834,8 +2962,9 @@ def _publish_round1(
         from vllm.model_executor.layers.indexer_topk import deep_select_topk
 
         local_idx = deep_select_topk(logits, local_topk, end=row_ends)
-        _DCP_TOPK_PACK_KERNEL(logits, local_idx, None, row_ends, mailbox)
+        _DCP_TOPK_PACK_KERNEL(logits, local_idx, None, row_ends, mailbox, copy=copy)
     else:
+        assert copy is None
         _DCP_TOPK_PACK_KERNEL(logits, None, packed.contiguous(), row_ends, mailbox)
     return mailbox.gathered[:, :num_rows]
 
@@ -2929,6 +3058,7 @@ def dcp_topk_merge_rows(
     release: bool = False,
     early: bool | None = None,
     published: bool = False,
+    ssc: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Exact DCP top-K merge straight to this rank's physical KV rows.
 
@@ -2960,6 +3090,12 @@ def dcp_topk_merge_rows(
     `published`: the producer of `packed` already multicast its rows into
     the round-1 mailbox (`dcp_topk_round1_mailbox`), so no pack kernel runs.
     Collective over the DCP group (see the module docstring).
+
+    ``ssc`` = (copy, cut) (SSC, the DSA sparse core over the local candidates;
+    the mailbox, DeepSelect (no ``packed``), the folded ``release`` select only):
+    the pack also stores this rank's published rows into ``copy`` (int32 [>= T,
+    box_words(N)]) and the select writes each row's cut word into ``cut`` (int64
+    [>= T]) before its emission and launches its dependents before its poll.
     """
     if logits is None or row_ends is None:
         raise ValueError(
@@ -3005,6 +3141,8 @@ def dcp_topk_merge_rows(
         block_size=block_size,
         stride_rows=stride_rows,
     )
+    if ssc is not None and (mailbox is None or packed is not None or not release):
+        raise ValueError("ssc= needs the mailbox, DeepSelect and release=True")
     if mailbox is not None:
         dcp_topk_select(
             _publish_round1(
@@ -3016,6 +3154,7 @@ def dcp_topk_merge_rows(
                 exact=exact,
                 rows=rows,
                 published=published,
+                copy=None if ssc is None else ssc[0],
             ),
             local_topk,
             ids_out,
@@ -3025,6 +3164,7 @@ def dcp_topk_merge_rows(
             mailbox=mailbox,
             release=release,
             early=early,
+            ssc_cut=None if ssc is None else ssc[1],
         )
         return
     dcp_topk_select(

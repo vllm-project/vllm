@@ -132,6 +132,11 @@ def _gate_sigmoid_mul(attn_out: torch.Tensor, gate: torch.Tensor) -> torch.Tenso
 class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
     """Kimi-K3 Multi-head Latent Attention with optional RoPE and output gate."""
 
+    # GEMM-AR o_proj: False hands back a view of the GEMM-AR workspace (no
+    # copy; bitwise). Set by the decoder layer, which then copies the output only
+    # where it keeps it past the next GEMM-AR (model.gemm_ar_alias_out).
+    gemm_ar_copy_out = True
+
     def __init__(
         self,
         config: KimiLinearConfig,
@@ -161,6 +166,10 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         self.kv_lora_rank = kv_lora_rank
         self.use_output_gate = use_output_gate
         self.non_causal_multi_token_decode = non_causal_multi_token_decode
+        # DSpark drafter layers under the specialized decode on Rubin: the drafter's
+        # Lamport DCP attention (specialized_decode.drafter.cutedsl.attention
+        # DraftDcp), set after the draft weights load; None keeps this module's path.
+        self.draft_dcp = None
         # Latent "head" seen by the attention kernel / KV cache.
         self.head_size = kv_lora_rank + qk_rope_head_dim
         self.scale = self.qk_head_dim**-0.5
@@ -421,6 +430,8 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         # [B, H=1, N, C] -> [B, N, C]
         self.kv_cache = kv_cache.squeeze(1)
+        if self.draft_dcp is not None:
+            self.draft_dcp.bind(self._attn_read_kv_cache())
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
@@ -442,6 +453,11 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             state_content_bytes=656 if self.kv_cache_dtype == "fp8_ds_mla" else None,
         )
         return FullAttentionManager.layer_config(spec)
+
+    def dwdp_resident_linears(self) -> list[nn.Module]:
+        """`process_weights_after_loading` reads `kv_b_proj` whole: construction-
+        time non-expert DWDP keeps it resident."""
+        return [self.kv_b_proj]
 
     def process_weights_after_loading(self) -> None:
         """Absorb `kv_b_proj` into decode-time `W_UK_T` / `W_UV` bmm weights.
@@ -528,6 +544,12 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         """Expand q-LoRA output and run attention."""
         q_lora_rank = self.q_lora_rank
         assert q_lora_rank is not None
+        if self.draft_dcp is not None:
+            # The drafter's fused query kernel from the in-projection rows (None:
+            # not covered).
+            attn_out = self.draft_dcp.attend_projected(self, positions, qkv_lora)
+            if attn_out is not None:
+                return attn_out
         q_c, kv_c, k_pe = qkv_lora.split(
             [q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
         )
@@ -640,7 +662,9 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             attn_out = _gate_sigmoid_mul(attn_out, gate)
 
         if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(attn_out):
-            return self.gemm_rs_ar.apply(attn_out, self.o_proj)
+            return self.gemm_rs_ar.apply(
+                attn_out, self.o_proj, copy_out=self.gemm_ar_copy_out
+            )
 
         return self.o_proj(attn_out)[0]
 
@@ -724,6 +748,10 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 cos_sin_cache,
                 slot_mapping[:num_mqa_tokens],
             )
+            if self.draft_dcp is not None and self.draft_dcp.attend(
+                self, mqa_q, attn_metadata, attn_out[:num_mqa_tokens]
+            ):
+                return
             if self.dcp_world_size > 1:
                 assert self.dcp_manager is not None
                 assert self.dcp_manager.query_gather is not None

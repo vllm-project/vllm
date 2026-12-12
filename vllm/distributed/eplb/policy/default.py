@@ -278,7 +278,9 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         num_replicas = stats.num_replicas
         num_groups = stats.num_groups
         num_nodes = stats.num_nodes
-        num_ranks = stats.num_gpus
+        # Die packs (`stats.packs_per_gpu`) are balanced as ranks of their own:
+        # a GPU's packs are contiguous, so node grouping is unchanged.
+        num_ranks = stats.num_gpus * stats.packs_per_gpu
         weight_np = stats.global_expert_load_window.float().cpu().numpy()
         old_phy2log_np = (
             old_global_expert_indices.cpu().numpy()

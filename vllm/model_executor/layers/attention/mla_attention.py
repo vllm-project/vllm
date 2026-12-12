@@ -473,8 +473,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     def register_fused_uk_query(impl: Callable[..., Any], *, owner: str) -> None:
         """Registration point for a selected specialized backend
         (vllm/v1/specialized_backend/slots.py): a fused W_UK + RoPE (+ query
-        quantize) projection; it returns None for shapes it does not cover (the
-        stock projection runs them). Empty by default."""
+        quantize) projection, called as `impl(attn_impl, q, W_UK_T, q_scale)`
+        with the unsplit MQA query [T, H, P + R] of an FP8-cache layer; it
+        returns the FP8 query [T, H, L + R], or None for calls it does not cover
+        (the stock projection runs them). Empty by default."""
         MLA_FUSED_UK_QUERY.register(impl, owner=owner)
 
     def __init__(
@@ -1816,7 +1818,26 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             mqa_pe_padded.copy_(mqa_q_pe)
             mqa_q_pe = mqa_pe_padded
 
-        if fused_q_heads is not None:
+        # A selected specialized backend may write the FP8 query (W_UK
+        # absorption, RoPE concat and static quant) in one pass from the
+        # unsplit query (`register_fused_uk_query`); None runs the passes below.
+        uk_query = MLA_FUSED_UK_QUERY.get()
+        uk_query_fp8 = (
+            uk_query(self.impl, mqa_q, self.W_UK_T, self._q_scale)
+            if uk_query is not None
+            and fused_q_heads is None
+            and not qrep_decode
+            and fp8_attention
+            and self.impl.supports_quant_query_input
+            and self.q_pad_num_heads is None
+            and mqa_q_pe.shape[-1] > 0
+            and getattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora", None) is None
+            else None
+        )
+
+        if uk_query_fp8 is not None:
+            mqa_q = uk_query_fp8
+        elif fused_q_heads is not None:
             mqa_q = rocm_aiter_ops.fused_bf16_bmm_cat_quant_pad_mla(
                 mqa_q_nope, self.W_UK_T, mqa_q_pe, self._q_scale, fused_q_heads
             )
@@ -1889,7 +1910,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_ql_nope = mqa_q_nope.new_empty((B, N, L))
                 torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope.transpose(0, 1))
 
-        if fused_q_heads is None:
+        if fused_q_heads is None and uk_query_fp8 is None:
             self._apply_lora_projection(
                 mqa_q_nope, mqa_ql_nope[..., : self.kv_lora_rank], is_query=True
             )

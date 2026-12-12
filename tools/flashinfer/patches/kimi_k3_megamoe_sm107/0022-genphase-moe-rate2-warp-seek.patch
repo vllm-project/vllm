@@ -1,0 +1,238 @@
+Subject: [PATCH 22] sm107 MegaMoE genphase: warp-parallel phase-cursor seek
+
+Feature: WSEEK
+Generation: genphase (flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src)
+
+ImplDesc ``warp_seek`` (default off): the GenPhase decode scheduler seeks its phase cursors 32 expert slots
+per step on the scheduler warp (lane-parallel loads, warp inclusive sum of tiles, first stopping lane) with
+the walk's exact stop rule and expert_half ownership, instead of one dependent slot load per step. The cursor
+state equals the walk's field by field (bitwise). Kernel-name tag _wseek.
+---
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
+index e6ff1d3..0119e3f 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
+@@ -808,6 +808,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
+             + ("_tanhsigmoid" if self.epilogue.use_tanh_sigmoid else "")
+             + ("_exs" if getattr(self.scheduler, "exhausted_skip", False) else "")
+             + ("_rf1s" if getattr(self.token_comm, "refine_onestore", False) else "")
++            + ("_wseek" if getattr(self.scheduler, "warp_seek", False) else "")
+         )
+ 
+     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/fc12_mapping.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/fc12_mapping.py
+index 0f73d83..d3910f7 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/fc12_mapping.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/fc12_mapping.py
+@@ -1010,6 +1010,7 @@ class PhaseInterleavedFc12MappingState:
+         expert_half: bool = False,
+         expert_remap: Optional[cute.Tensor] = None,  # slot -> expert, expert_half only
+         sizes_load_sorted: bool = False,
++        warp_seek: bool = False,
+     ) -> None:
+         if type(dfc1_m_group) is not int or dfc1_m_group not in (1, 16):
+             raise ValueError("dfc1_m_group must be 1 or 16")
+@@ -1024,6 +1025,11 @@ class PhaseInterleavedFc12MappingState:
+         # Slots hold descending loads (every non-empty slot precedes every empty one): a cursor that reaches an
+         # empty slot has reached the end of its stream, so a seek stops there instead of walking the empty tail.
+         self.sizes_load_sorted = sizes_load_sorted
++        # Warp-parallel phase-cursor seek (``_seek_phase_cursor_warp``): the caller runs the mapping on a whole,
++        # converged warp with warp-uniform ids (the decode scheduler warp). Per-slot sizes only.
++        if warp_seek and expert_token_sizes is None:
++            raise ValueError("warp_seek needs the per-slot expert_token_sizes (not the prefix sum).")
++        self.warp_seek = warp_seek
+         self.expert_count = expert_count
+         self.mapping_cta_tile_shape_mnk = mapping_cta_tile_shape_mnk
+         self.mapping_cluster_shape_mn = mapping_cluster_shape_mn
+@@ -1098,6 +1104,7 @@ class PhaseInterleavedFc12MappingState:
+             expert_half=self.expert_half,
+             expert_remap=expert_remap,
+             sizes_load_sorted=self.sizes_load_sorted,
++            warp_seek=self.warp_seek,
+         )
+         if value_index != len(values):
+             raise ValueError(
+@@ -1140,8 +1147,12 @@ def create_phase_interleaved_fc12_mapping_state(
+     expert_half: bool = False,
+     expert_remap: Optional[cute.Tensor] = None,
+     sizes_load_sorted: bool = False,
++    warp_seek: bool = False,
+ ) -> PhaseInterleavedFc12MappingState:
+-    """Create independent monotonic mapping cursors for the FC1 and FC2 streams."""
++    """Create independent monotonic mapping cursors for the FC1 and FC2 streams.
++
++    ``warp_seek``: seek the cursors 32 slots per step on the calling warp (every lane must call the mapping with the
++    same id); the cursor state after a seek equals the one-slot walk's field by field."""
+     mapping_cluster_tile_n = mapping_cluster_shape_mn[1] * mapping_cta_tile_shape_mnk[1]
+     num_fc1_intermediate_blocks = (intermediate_gateup_size + mapping_cluster_tile_n - 1) // mapping_cluster_tile_n
+     num_fc2_hidden_blocks = (hidden_size + mapping_cluster_tile_n - 1) // mapping_cluster_tile_n
+@@ -1169,6 +1180,7 @@ def create_phase_interleaved_fc12_mapping_state(
+         expert_half=expert_half,
+         expert_remap=expert_remap,
+         sizes_load_sorted=sizes_load_sorted,
++        warp_seek=warp_seek,
+     )
+ 
+ 
+@@ -1234,19 +1246,122 @@ def _advance_phase_cursor(
+     return cursor
+ 
+ 
++@cute.jit
++def _seek_phase_cursor_warp(
++    linear_work_id: Int32, cursor: _PhaseFc12CursorState, mapping_state: PhaseInterleavedFc12MappingState
++) -> _PhaseFc12CursorState:
++    """``_seek_phase_cursor`` 32 slots per step on the calling warp (all lanes, warp-uniform id and cursor).
++
++    The one-slot walk advances into slot s = expert_idx + 1, + 2, ... and stops at the first s where the id lies
++    below the slot's tile end, where s is the last slot, or (``sizes_load_sorted``) where s holds no tokens. Here lane
++    l takes slot b + l of a batch starting at b = expert_idx + 1: it loads the slot's tokens (and, expert_half, its
++    owner), forms its token blocks, padded rows and tiles with the walk's formulas, and a warp inclusive sum of the
++    tiles gives every lane its slot's tile end. The first lane meeting the walk's stop rule is the slot the walk stops
++    at; the cumulatives are the batch base plus the lanes before it. A batch with no stopping lane has 32 slots below
++    expert_count (the last slot always stops), so it adds all 32 and the next batch starts 32 slots later. Every
++    field equals the walk's (integer sums in the same order of terms), so the mapping is unchanged.
++    """
++    lane_idx = Int32(cute.arch.lane_idx())
++    expert_count = Int32(mapping_state.expert_count)
++    tile_m = mapping_state.mapping_cluster_tile_m
++    blocks_per_token_block = Int32(cursor.blocks_per_token_block)
++    previous_token_count = cursor.current_expert_token_count
++    # Cumulatives at the start of the first slot to visit (the walk adds the current slot's rows when it leaves it).
++    base_data = cursor.data_cumulative + padded_expert_rows(
++        previous_token_count, Int32(mapping_state.token_padding_block)
++    )
++    base_sf = cursor.sf_cumulative + padded_expert_rows(previous_token_count, Int32(mapping_state.sf_padding_block))
++    base_token_blocks = cursor.token_block_cumulative + cursor.current_token_block_count
++    base_tile_end = cursor.expert_tile_end
++    batch_first = cursor.expert_idx + Int32(1)
++
++    selected_expert = cursor.expert_idx
++    selected_tile_start = cursor.expert_tile_start
++    selected_tile_end = cursor.expert_tile_end
++    selected_token_count = cursor.current_expert_token_count
++    selected_token_blocks = cursor.current_token_block_count
++    selected_data = cursor.data_cumulative
++    selected_sf = cursor.sf_cumulative
++    selected_token_block_cumulative = cursor.token_block_cumulative
++
++    searching = (linear_work_id >= cursor.expert_tile_end) & (batch_first < expert_count)
++    while searching:
++        slot = batch_first + lane_idx
++        valid = slot < expert_count
++        token_count = Int32(0)
++        if valid:
++            token_count = mapping_state.expert_token_sizes[slot]
++        token_blocks = (token_count + Int32(tile_m - 1)) // Int32(tile_m)
++        tile_token_blocks = token_blocks
++        if cutlass.const_expr(mapping_state.expert_half):
++            if valid:
++                if not _owner_owns_slot(mapping_state, slot):
++                    tile_token_blocks = Int32(0)
++        tiles = tile_token_blocks * blocks_per_token_block
++        data_rows = padded_expert_rows(token_count, Int32(mapping_state.token_padding_block))
++        sf_rows = padded_expert_rows(token_count, Int32(mapping_state.sf_padding_block))
++        tile_prefix = _warp_inclusive_sum(tiles, lane_idx)
++        stops = (linear_work_id < base_tile_end + tile_prefix) | (slot == expert_count - Int32(1))
++        if cutlass.const_expr(mapping_state.sizes_load_sorted):
++            stops = stops | (token_count == Int32(0))
++        selected_lane = _first_matching_lane(valid & stops)
++
++        # Rows / blocks of the slots before the selected one (all 32 when no lane stops).
++        included_data_rows = data_rows
++        included_sf_rows = sf_rows
++        included_token_blocks = token_blocks
++        if selected_lane >= Int32(0):
++            if lane_idx >= selected_lane:
++                included_data_rows = Int32(0)
++                included_sf_rows = Int32(0)
++                included_token_blocks = Int32(0)
++        batch_data_rows = Int32(cute.arch.warp_redux_sync(included_data_rows, "add"))
++        batch_sf_rows = Int32(cute.arch.warp_redux_sync(included_sf_rows, "add"))
++        batch_token_blocks = Int32(cute.arch.warp_redux_sync(included_token_blocks, "add"))
++        if selected_lane >= Int32(0):
++            selected_expert = batch_first + selected_lane
++            selected_token_count = Int32(cute.arch.shuffle_sync(token_count, selected_lane))
++            selected_token_blocks = Int32(cute.arch.shuffle_sync(token_blocks, selected_lane))
++            selected_tile_end = base_tile_end + Int32(cute.arch.shuffle_sync(tile_prefix, selected_lane))
++            selected_tile_start = selected_tile_end - Int32(cute.arch.shuffle_sync(tiles, selected_lane))
++            selected_data = base_data + batch_data_rows
++            selected_sf = base_sf + batch_sf_rows
++            selected_token_block_cumulative = base_token_blocks + batch_token_blocks
++            searching = Boolean(False)
++        else:
++            base_tile_end = base_tile_end + Int32(cute.arch.shuffle_sync(tile_prefix, Int32(31)))
++            base_data = base_data + batch_data_rows
++            base_sf = base_sf + batch_sf_rows
++            base_token_blocks = base_token_blocks + batch_token_blocks
++            batch_first = batch_first + Int32(32)
++
++    cursor.expert_idx = selected_expert
++    cursor.expert_tile_start = selected_tile_start
++    cursor.expert_tile_end = selected_tile_end
++    cursor.current_expert_token_count = selected_token_count
++    cursor.current_token_block_count = selected_token_blocks
++    cursor.data_cumulative = selected_data
++    cursor.sf_cumulative = selected_sf
++    cursor.token_block_cumulative = selected_token_block_cumulative
++    return cursor
++
++
+ @cute.jit
+ def _seek_phase_cursor(
+     linear_work_id: Int32, cursor: _PhaseFc12CursorState, mapping_state: PhaseInterleavedFc12MappingState
+ ) -> _PhaseFc12CursorState:
+-    expert_tile_end = cursor.expert_tile_end
+-    next_expert_idx = cursor.expert_idx + Int32(1)
+-    while linear_work_id >= expert_tile_end and next_expert_idx < Int32(mapping_state.expert_count):
+-        cursor = _advance_phase_cursor(cursor, mapping_state)
++    if cutlass.const_expr(mapping_state.warp_seek):
++        cursor = _seek_phase_cursor_warp(linear_work_id, cursor, mapping_state)
++    else:
+         expert_tile_end = cursor.expert_tile_end
+         next_expert_idx = cursor.expert_idx + Int32(1)
+-        if cutlass.const_expr(mapping_state.sizes_load_sorted):
+-            if cursor.current_expert_token_count == Int32(0):
+-                next_expert_idx = Int32(mapping_state.expert_count)
++        while linear_work_id >= expert_tile_end and next_expert_idx < Int32(mapping_state.expert_count):
++            cursor = _advance_phase_cursor(cursor, mapping_state)
++            expert_tile_end = cursor.expert_tile_end
++            next_expert_idx = cursor.expert_idx + Int32(1)
++            if cutlass.const_expr(mapping_state.sizes_load_sorted):
++                if cursor.current_expert_token_count == Int32(0):
++                    next_expert_idx = Int32(mapping_state.expert_count)
+     return cursor
+ 
+ 
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/genphase_decode_scheduler.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/genphase_decode_scheduler.py
+index 62290af..03d6e8e 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/genphase_decode_scheduler.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/genphase_decode_scheduler.py
+@@ -161,6 +161,7 @@ from ....common.spin_guard import red_or_relaxed_sys_b32
+ # one contended past-the-end claim per remaining source (the serial end-of-work claims of the tail).
+ _EXHAUSTED_REGION = "rubin.genphase_decode.routed_exhausted_mask"
+ 
++
+ # The policy: (side, phase) per source; side 0 = this CTA's die (die-blind: the one stream), 1 = the other die;
+ # phase 0 = FC1, 1 = FC2. Safety-critical: n_split never claims the other die's FC1 (K6 and the argument above).
+ _SOURCES = {
+@@ -310,6 +311,11 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
+         self.decode_lead = impl_desc.get("decode_lead")
+         # Lead builds share one counter across phases (an FC1 past-the-end id is not the counter's end): off there.
+         self.exhausted_skip = bool(impl_desc.get("claim_exhausted_skip", False)) and self.decode_lead is None
++        # The mapping runs on the whole scheduler warp with warp-uniform ids (gen_next_work), as the warp seek needs.
++        # vLLM-local: ImplDesc ``warp_seek`` (default off = the previous build) seeks the phase cursors
++        # 32 slots per step on the scheduler warp (fc12_mapping ``_seek_phase_cursor_warp``) instead of one dependent
++        # slot load per step. Same cursor state, same tiles (bitwise). Kernel-name tag _wseek.
++        self.warp_seek = bool(impl_desc.get("warp_seek", False))
+         self._exhausted_pointer = None
+         self._own_die = None
+         self._validate(impl_desc.get("fallback_cluster_shape_mn"))
+@@ -479,6 +485,7 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
+             expert_half=self.expert_half,
+             expert_remap=expert_remap if self.expert_half else None,
+             sizes_load_sorted=True,  # the GenPhase communication grid ranks slots by descending load
++            warp_seek=self.warp_seek,
+         )
+         self._source = Int32(0)
+         if cutlass.const_expr(self.exhausted_skip):

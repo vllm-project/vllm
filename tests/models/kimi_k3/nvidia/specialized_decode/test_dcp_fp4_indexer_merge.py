@@ -92,7 +92,7 @@ def _global_case(world, n, max_sat):
     )
     rows = REQUESTS * Q
     q_rows = torch.zeros(rows, 32, 128, dtype=torch.uint8, device="cuda")
-    packed, q_scales = fp4_query_views(q_rows, rows)
+    packed, q_scales = fp4_query_views(q_rows, rows, rows)
     packed.copy_(
         torch.randint(0, 256, packed.shape, device="cuda", generator=gen).to(
             torch.uint8
@@ -121,7 +121,7 @@ def _global_logits(cache, table, ends, q_rows, weights):
     )
 
     rows = ends.shape[0]
-    packed, q_scales = fp4_query_views(q_rows, rows)
+    packed, q_scales = fp4_query_views(q_rows, rows, rows)
     query = packed.contiguous().view(torch.int8).view(rows, 1, 32, 64)
     q_scale = q_scales.contiguous().view(rows, 1, 32)
     lens = ends.view(rows, 1).contiguous()
@@ -328,7 +328,9 @@ def run_worker(rank, world, local_rank, init_method):
                 model_config=SimpleNamespace(max_model_len=world << 17),
                 scheduler_config=config.scheduler_config,
                 compilation_config=config.compilation_config,
-                speculative_config=SimpleNamespace(num_speculative_tokens=Q - 1),
+                speculative_config=SimpleNamespace(
+                    num_speculative_tokens=Q - 1, max_num_new_slots_for_drafting=0
+                ),
                 num_speculative_tokens=Q - 1,
             )
             assert init_dcp_topk_merge(gate, TOPK), "merge disabled"

@@ -34,6 +34,15 @@ class EplbStats:
     """
     Number of GPUs.
     """
+    packs_per_gpu: int = 1
+    """
+    Balance units per GPU (the model's `eplb_packs_per_rank`, agreed across the
+    EP group): each GPU's physical slots split into this many equal contiguous
+    packs that the policy balances as separate ranks, e.g. 2 when a MoE kernel
+    runs local slots `[0, L/2)` on one die's SMs and `[L/2, L)` on the other's.
+    1 balances whole GPUs; policies that ignore it stay correct (only less
+    balanced within a GPU).
+    """
 
 
 class AbstractEplbPolicy(ABC):

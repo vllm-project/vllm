@@ -37,7 +37,7 @@ from ..common.primitives import (
     store_f32x4,
     warp_sum,
 )
-from .kernel import triton_exp, triton_sigmoid
+from .recover import triton_exp, triton_sigmoid
 
 K = 128
 THREADS = 256

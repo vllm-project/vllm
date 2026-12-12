@@ -1,0 +1,284 @@
+Subject: [PATCH 19] sm107 MegaMoE genphase: Optional per-expert token-count ring
+
+Feature: EP-BALANCE
+Generation: genphase (flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src)
+
+On one call in EPBAL_PERIOD the dedup router (global counts) and the GenPhase helper CTA
+(local counts) copy per-expert token counts into a device-memory ring whose address the host
+writes into a workspace word; 0 (the default) disables it. gpu-scope stores, no fences.
+Consumed by the optional EP-balance log on the vLLM side.
+---
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/common/ep_balance_layout.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/common/ep_balance_layout.py
+new file mode 100644
+index 0000000..1f5d49c
+--- /dev/null
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/common/ep_balance_layout.py
+@@ -0,0 +1,37 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Served EP-balance ring slot layout (int64.3 item 3), shared by the dedup router (global per-expert counts) and the
++genphase token comm (this rank's local per-expert counts); host side megamoe_rubin/ep_balance.py uses the same values.
++
++Slot (int32 words): [0] call id (1-based, written last), [1..2] t_ready %globaltimer (lo, hi), [3] entries, [4] world
++size, [5] experts per rank, [6] 0 = global record, local_rank + 1 = this rank's local experts only,
++[7] epbal_checksum(call, counts) (every record: the ring is in device memory, written with gpu-scope stores and no
++fence, and the host copies slots out while kernels run, so it checks the checksum), [8 ..] per-expert token counts. One call in EPBAL_PERIOD writes slot (call >> EPBAL_SHIFT) % EPBAL_SLOTS."""
++
++EPBAL_SHIFT = 6
++EPBAL_PERIOD = 1 << EPBAL_SHIFT
++EPBAL_SLOTS = 256
++EPBAL_HEADER_WORDS = 8
++EPBAL_MAX_EXPERTS = 512
++EPBAL_SLOT_WORDS = EPBAL_HEADER_WORDS + EPBAL_MAX_EXPERTS
++EPBAL_CHECKSUM_SALT = 0x5BD1E995
++EPBAL_CHECKSUM_MUL = 65599
++EPBAL_POS_MUL = 0x9E3779B1
++EPBAL_POS_ADD = 0x7F4A7C15
++EPBAL_POS_MUL_S32 = EPBAL_POS_MUL - (1 << 32)  # the same bits as a signed int32 constant for the device
++
++
++def epbal_position_weight(i: int) -> int:
++    """Odd pseudo-random uint32 weight of expert i: (i * POS_MUL + POS_ADD) | 1, wrapped."""
++    return ((i * EPBAL_POS_MUL + EPBAL_POS_ADD) & 0xFFFFFFFF) | 1
++
++
++def epbal_checksum(call: int, counts) -> int:
++    """Word 7 of a global record, in wrapping int32 as on the device: S = sum_i count_i * weight(i) (position
++    sensitive: two calls with the same tokens x top-k but different routing differ), then (S ^ SALT) + call * MUL
++    (bound to the call id)."""
++    acc = 0
++    for i, c in enumerate(counts):
++        acc = (acc + (c & 0xFFFFFFFF) * epbal_position_weight(i)) & 0xFFFFFFFF
++    v = ((acc ^ EPBAL_CHECKSUM_SALT) + (call & 0xFFFFFFFF) * EPBAL_CHECKSUM_MUL) & 0xFFFFFFFF
++    return v - (1 << 32) if v >= 1 << 31 else v
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/common/spin_guard.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/common/spin_guard.py
+index 0df4ef2..41ddc8b 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/common/spin_guard.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/common/spin_guard.py
+@@ -104,6 +104,35 @@ def _st_sys_s32(address: Int64, value: Int32, *, loc=None, ip=None) -> None:
+     )
+ 
+ 
++@dsl_user_op
++def _st_sys_v4_s32(address: Int64, v0: Int32, v1: Int32, v2: Int32, v3: Int32, *, loc=None, ip=None) -> None:
++    """One 16-byte relaxed system-scope store (``address`` 16-byte aligned)."""
++    llvm.inline_asm(
++        None, [address.ir_value(), v0.ir_value(), v1.ir_value(), v2.ir_value(), v3.ir_value()],
++        "st.relaxed.sys.global.v4.s32 [$0], {$1, $2, $3, $4};", "l,r,r,r,r",
++        has_side_effects=True, asm_dialect=0, loc=loc, ip=ip,
++    )
++
++
++@dsl_user_op
++def _st_gpu_s32(address: Int64, value: Int32, *, loc=None, ip=None) -> None:
++    """One 4-byte relaxed gpu-scope store (device memory: completes at L2, no system-scope wait)."""
++    llvm.inline_asm(
++        None, [address.ir_value(), value.ir_value()], "st.relaxed.gpu.global.s32 [$0], $1;", "l,r",
++        has_side_effects=True, asm_dialect=0, loc=loc, ip=ip,
++    )
++
++
++@dsl_user_op
++def _st_gpu_v4_s32(address: Int64, v0: Int32, v1: Int32, v2: Int32, v3: Int32, *, loc=None, ip=None) -> None:
++    """One 16-byte relaxed gpu-scope store (``address`` 16-byte aligned, device memory)."""
++    llvm.inline_asm(
++        None, [address.ir_value(), v0.ir_value(), v1.ir_value(), v2.ir_value(), v3.ir_value()],
++        "st.relaxed.gpu.global.v4.s32 [$0], {$1, $2, $3, $4};", "l,r,r,r,r",
++        has_side_effects=True, asm_dialect=0, loc=loc, ip=ip,
++    )
++
++
+ @dsl_user_op
+ def _cas_sys_b32(address: Int64, compare: Int32, value: Int32, *, loc=None, ip=None) -> Int32:
+     return Int32(
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm_dedup.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm_dedup.py
+index 9155fec..a98778c 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm_dedup.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm_dedup.py
+@@ -44,9 +44,15 @@ from .symmetric_buffer import SymmetricBufferDevice
+ 
+ 
+ from .token_comm import TokenBackMode, TokenBackScheduleMode, TokenCommArgs  # noqa: E402
++from ....common.spin_guard import _st_gpu_s32, _st_gpu_v4_s32, _st_sys_s32, globaltimer_ns, red_or_relaxed_sys_b32, spin_guard, spin_guard_ranks, spin_guard_value
+ from ...kernel_src.rubin.inference.mega.genphase_tail import GenphaseTail
+ 
+ 
++from ....common.ep_balance_layout import (  # noqa: E402
++    EPBAL_CHECKSUM_MUL, EPBAL_CHECKSUM_SALT, EPBAL_HEADER_WORDS, EPBAL_POS_ADD, EPBAL_POS_MUL_S32, EPBAL_MAX_EXPERTS, EPBAL_PERIOD, EPBAL_SHIFT, EPBAL_SLOT_WORDS, EPBAL_SLOTS,
++)
++
++
+ class DedupCallTail(GenphaseTail):
+     """vLLM-local: the GenPhase previous-call protocol for the dedup comm path.
+ 
+@@ -73,6 +79,9 @@ class DedupCallTail(GenphaseTail):
+     # Device-accessible address of this process's host spin-record buffer (k31_spin_guard.py), written once by the
+     # host after the workspace is carved; 0 = no records (the guards then only print and trap).
+     record_region = "nvlink.token_comm_dedup.spin_record_addr"
++    # Device-accessible address of this process's EP-balance ring (megamoe_rubin/ep_balance.py), written once by
++    # the host after the workspace is carved; 0 = no logging.
++    epbal_region = "nvlink.token_comm_dedup.epbal_ring_addr"
+ 
+     def register_device_workspace(self, workspace: DeviceWorkspace) -> None:
+         workspace.register(
+@@ -89,6 +98,10 @@ class DedupCallTail(GenphaseTail):
+             self.record_region, cutlass.Int64, (1,), buffer_space="local", byte_alignment=16,
+             reset="zero_on_first_allocate",
+         )
++        workspace.register(
++            self.epbal_region, cutlass.Int64, (1,), buffer_space="local", byte_alignment=16,
++            reset="zero_on_first_allocate",
++        )
+         workspace.register(
+             self.epoch_region, cutlass.Int32, (1,), buffer_space="local", byte_alignment=16,
+             reset="zero_on_first_allocate",
+@@ -1436,6 +1449,55 @@ class _DedupMetadataPushRouter(KernelComponent):
+                     record=device_workspace.ptr(self._call_tail.record_region))
+         cute.arch.sync_warp()
+ 
++    @cute.jit
++    def log_ep_balance(self, device_workspace: DeviceWorkspace, lane_idx: Int32, warp_idx: Int32) -> None:
++        """Served EP-balance log (int64.3 item 3): on one call in EPBAL_PERIOD, ONE warp (warp ``warp_idx == 0`` of
++        CTA 0) copies the GLOBAL per-expert token counts (every rank adds its histogram into every peer's ``sizes``,
++        so after ``sizes_ready == world_size`` they are complete on every rank) into a slot of the session's
++        DEVICE-memory ring, with a %globaltimer stamp. The caller runs it after this CTA's dispatch pulls are published.
++
++        Device memory, gpu-scope stores, no fence: pinned-host stores cost ~100 us under MegaMoE load to whatever
++        next orders at system scope (a sys fence, a sys acquire, the CTA exit). The host
++        copies the slot out at drain time on its own stream; word 7 carries ``epbal_checksum(call, counts)``, a
++        position-weighted sum bound to the call id, and the host takes a slot only when the call id and the
++        checksum agree (a slot copied while its stores are still landing is retried on the next drain)."""
++        linear_cta_idx, _, _ = cute.arch.block_idx()
++        # trace-time: a slot holds EPBAL_MAX_EXPERTS counts (more experts: no log); 16-byte stores need 4 | count
++        if cutlass.const_expr(self.expert_count_padded <= EPBAL_MAX_EXPERTS and self.expert_count_padded % 4 == 0):
++            if (linear_cta_idx == Int32(0)) & (warp_idx == Int32(0)):
++                ring = cute.arch.load(device_workspace.ptr(self._call_tail.epbal_region), Int64, sem="relaxed", scope="gpu")
++                call = self._call_tail.read_epoch(device_workspace) + Int32(1)
++                if (ring != Int64(0)) & ((call & Int32(EPBAL_PERIOD - 1)) == Int32(0)):
++                    base = ring + Int64((call >> Int32(EPBAL_SHIFT)) & Int32(EPBAL_SLOTS - 1)) * Int64(EPBAL_SLOT_WORDS * 4)
++                    sizes = device_workspace.tensor(self.sizes_region)
++                    total = Int32(0)
++                    for vector_round in cutlass.range_constexpr(ceil_div(self.expert_count_padded // 4, 32)):
++                        expert = (Int32(vector_round * 32) + lane_idx) * Int32(4)
++                        if expert < Int32(self.expert_count_padded):
++                            c0 = sizes[expert]
++                            c1 = sizes[expert + Int32(1)]
++                            c2 = sizes[expert + Int32(2)]
++                            c3 = sizes[expert + Int32(3)]
++                            _st_gpu_v4_s32(base + Int64(EPBAL_HEADER_WORDS * 4) + Int64(expert) * Int64(4), c0, c1, c2, c3)
++                            # position-weighted (odd weight (i * POS_MUL + POS_ADD) | 1 per expert), wrapping int32
++                            w0 = (expert * Int32(EPBAL_POS_MUL_S32) + Int32(EPBAL_POS_ADD)) | Int32(1)
++                            w1 = ((expert + Int32(1)) * Int32(EPBAL_POS_MUL_S32) + Int32(EPBAL_POS_ADD)) | Int32(1)
++                            w2 = ((expert + Int32(2)) * Int32(EPBAL_POS_MUL_S32) + Int32(EPBAL_POS_ADD)) | Int32(1)
++                            w3 = ((expert + Int32(3)) * Int32(EPBAL_POS_MUL_S32) + Int32(EPBAL_POS_ADD)) | Int32(1)
++                            total = total + c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3
++                    for shift in cutlass.range_constexpr(5):
++                        total = total + cute.arch.shuffle_sync_bfly(total, 16 >> shift)
++                    if lane_idx == Int32(0):
++                        t_ready = globaltimer_ns()
++                        checksum = (total ^ Int32(EPBAL_CHECKSUM_SALT)) + call * Int32(EPBAL_CHECKSUM_MUL)
++                        # words 4..7: world, experts_per_rank, 0 = global record, checksum
++                        _st_gpu_v4_s32(base + Int64(16), Int32(self.world_size), Int32(self.experts_per_rank), Int32(0), checksum)
++                        _st_gpu_s32(base + Int64(4), Int32(t_ready & cutlass.Uint64(0xFFFFFFFF)))
++                        _st_gpu_s32(base + Int64(8), Int32(t_ready >> cutlass.Uint64(32)))
++                        _st_gpu_s32(base + Int64(12), Int32(self.expert_count_padded))
++                        _st_gpu_s32(base, call)
++                    cute.arch.sync_warp()
++
+     @cute.jit
+     def wait_for_metadata_ready(self, device_workspace: DeviceWorkspace, sleep_cycles: int = 1000) -> None:
+         thread_idx, _, _ = cute.arch.thread_idx()
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/genphase_tail.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/genphase_tail.py
+index d3581da..ba75664 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/genphase_tail.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/genphase_tail.py
+@@ -33,6 +33,9 @@ class GenphaseTail:
+     done_counter_region: ClassVar[str] = "rubin.genphase_tail.done_counter"
+     epoch_region: ClassVar[str] = "rubin.genphase_tail.epoch"
+     signal_region: ClassVar[str] = "rubin.genphase_tail.signal"
++    # Device-accessible address of this session's served EP-balance ring (megamoe_rubin/ep_balance.py), written once
++    # by the host after the workspace is carved; 0 = no logging.
++    epbal_region: ClassVar[str] = "rubin.genphase_tail.epbal_ring_addr"
+ 
+     def __init__(self, *, world_size: int) -> None:
+         self.world_size = world_size
+@@ -49,6 +52,10 @@ class GenphaseTail:
+             byte_alignment=16,
+             reset="zero_on_first_allocate",
+         )
++        workspace.register(
++            self.epbal_region, cutlass.Int64, (1,), buffer_space="local", byte_alignment=16,
++            reset="zero_on_first_allocate",
++        )
+         workspace.register(
+             self.signal_region,
+             cutlass.Int32,
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
+index 7429d81..ecc0735 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
+@@ -73,6 +73,11 @@ from ......common.ptx_helpers import (
+     red_async_add_release_gpu_s32,
+     tma_load_1d,
+ )
++from ......common.ep_balance_layout import (
++    EPBAL_CHECKSUM_MUL, EPBAL_CHECKSUM_SALT, EPBAL_HEADER_WORDS, EPBAL_MAX_EXPERTS, EPBAL_PERIOD, EPBAL_POS_ADD,
++    EPBAL_POS_MUL_S32, EPBAL_SHIFT, EPBAL_SLOT_WORDS, EPBAL_SLOTS,
++)
++from ......common.spin_guard import _st_gpu_s32, globaltimer_ns
+ from ......common.utils import ceil_div, round_up
+ from .....helpers.smem_workspace import SmemWorkspace
+ from .....helpers.utils import padded_expert_rows
+@@ -1416,6 +1421,10 @@ class GenphaseTokenComm(KernelComponent):
+             )
+ 
+         self._run_refine(device_workspace, smem_base, thread_idx)
++        if linear_cta_idx == Int32(self.helper_cta_index):
++            # Served EP-balance log, after every helper duty the main kernel waits on (sizes_ready, prefix_ready,
++            # refine blocks; DCRIT r69): only this CTA's tail arrival can wait on it, on one call in EPBAL_PERIOD.
++            self._log_ep_balance(device_workspace, local_rank, thread_idx)
+         self._leave(device_workspace, thread_idx)
+ 
+         device_workspace.remove_device_members()
+@@ -2301,6 +2310,41 @@ class GenphaseTokenComm(KernelComponent):
+             red_async_add_release_gpu_s32(device_workspace.ptr(self.metadata_ready_region), Int32(1))
+         iket.range_pop()
+ 
++    @cute.jit
++    def _log_ep_balance(self, device_workspace: DeviceWorkspace, local_rank: Int32, thread_idx: Int32) -> None:
++        """Served EP-balance log (int64.3 item 3), decode: genphase only folds THIS rank's per-expert counts, so on one
++        call in EPBAL_PERIOD the helper CTA copies its local ``expert_sizes`` (after its refine share, the last work
++        the main kernel waits on) into a slot of the session's DEVICE-memory ring, marked local (word 6 =
++        local_rank + 1); the host merges the ranks' records by call id. gpu-scope stores, no fence (see the dedup
++        router's log_ep_balance): word 7 carries ``epbal_checksum(call, counts)`` and the host copies the slot out
++        and takes it only when the call id and the checksum agree."""
++        if cutlass.const_expr(self.experts_per_rank <= EPBAL_MAX_EXPERTS):
++            ring = cute.arch.load(device_workspace.ptr(self._tail.epbal_region), Int64, sem="relaxed", scope="gpu")
++            call = self._tail.read_epoch(device_workspace) + Int32(1)
++            if (ring != Int64(0)) & ((call & Int32(EPBAL_PERIOD - 1)) == Int32(0)):
++                base = ring + Int64((call >> Int32(EPBAL_SHIFT)) & Int32(EPBAL_SLOTS - 1)) * Int64(EPBAL_SLOT_WORDS * 4)
++                expert_sizes = device_workspace.tensor(self.expert_sizes_region)
++                for expert_round in cutlass.range_constexpr(ceil_div(self.experts_per_rank, self.threads_per_cta)):
++                    expert = Int32(expert_round * self.threads_per_cta) + thread_idx
++                    if expert < Int32(self.experts_per_rank):
++                        _st_gpu_s32(base + Int64(EPBAL_HEADER_WORDS * 4) + Int64(expert) * Int64(4), expert_sizes[expert])
++                cute.arch.sync_threads()
++                if thread_idx == Int32(0):
++                    # position-weighted checksum over this rank's counts (wrapping int32, as epbal_checksum)
++                    total = Int32(0)
++                    for expert in cutlass.range_constexpr(self.experts_per_rank):
++                        weight = (Int32(expert) * Int32(EPBAL_POS_MUL_S32) + Int32(EPBAL_POS_ADD)) | Int32(1)
++                        total = total + expert_sizes[Int32(expert)] * weight
++                    t_ready = globaltimer_ns()
++                    _st_gpu_s32(base + Int64(4), Int32(t_ready & cutlass.Uint64(0xFFFFFFFF)))
++                    _st_gpu_s32(base + Int64(8), Int32(t_ready >> cutlass.Uint64(32)))
++                    _st_gpu_s32(base + Int64(12), Int32(self.experts_per_rank))
++                    _st_gpu_s32(base + Int64(16), Int32(self.world_size))
++                    _st_gpu_s32(base + Int64(20), Int32(self.experts_per_rank))
++                    _st_gpu_s32(base + Int64(24), local_rank + Int32(1))  # local record
++                    _st_gpu_s32(base + Int64(28), (total ^ Int32(EPBAL_CHECKSUM_SALT)) + call * Int32(EPBAL_CHECKSUM_MUL))
++                    _st_gpu_s32(base, call)
++
+     @cute.jit
+     def _run_helper(
+         self, device_workspace: DeviceWorkspace, local_rank: Int32, smem_base: cute.Pointer, thread_idx: Int32

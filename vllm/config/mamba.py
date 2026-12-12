@@ -24,11 +24,26 @@ class _MambaBackendEnumMeta(EnumMeta):
 
 
 class MambaBackendEnum(Enum, metaclass=_MambaBackendEnumMeta):
-    """Enumeration of supported Mamba SSU (selective state update) backends."""
+    """Enumeration of supported Mamba SSU (selective state update) backends.
+
+    `CUDNN_FROST`, `KDA_PERSISTENT` and `FLASHKDA_SEGSCAN` are KDA (gated delta
+    rule) prefill cores, valid only as `MambaConfig.prefill_backend`."""
 
     TRITON = "triton"
     FLASHINFER = "flashinfer"
     CPU = "cpu"
+    CUDNN_FROST = "cudnn_frost"
+    KDA_PERSISTENT = "kda_persistent"
+    FLASHKDA_SEGSCAN = "flashkda_segscan"
+
+
+# KDA prefill cores selectable through `MambaConfig.prefill_backend`. They run on
+# the FlashKDA KDA prefill path (SM10x); Mamba2 layers keep their Triton scan.
+KDA_PREFILL_CORES = (
+    MambaBackendEnum.CUDNN_FROST,
+    MambaBackendEnum.KDA_PERSISTENT,
+    MambaBackendEnum.FLASHKDA_SEGSCAN,
+)
 
 
 MambaSSUAlgorithm = Literal["auto", "simple", "vertical", "horizontal"]
@@ -87,7 +102,15 @@ class MambaConfig:
     prefill_backend: MambaBackendEnum = MambaBackendEnum.TRITON
     """Kernel backend for the SSD scan of Mamba2 prefills. "flashinfer" runs
     FlashInfer's fused SSD scan (SM100/SM103 only); prefills that store Mamba
-    checkpoints always use "triton"."""
+    checkpoints always use "triton".
+
+    For KDA layers on the FlashKDA prefill path (SM10x) it can also name a KDA
+    prefill core: "cudnn_frost" (cuDNN frontend >= 1.33 `kda_frost`, on prefill
+    steps without a checkpoint), "kda_persistent" (persistent CuTe DSL KDA, a
+    gate lower bound in [-5, 0)) or "flashkda_segscan" (segment-parallel
+    FlashKDA for long sequences, V-split FlashKDA otherwise). Steps a core does
+    not cover run FlashKDA. Kimi K3's `sm107_specialized` prefill backend picks
+    among all three by shape on its own."""
 
     @field_validator("backend", "prefill_backend", mode="before")
     @classmethod
@@ -96,6 +119,13 @@ class MambaConfig:
         if isinstance(value, str):
             return MambaBackendEnum[value.upper()]
         return value
+
+    def validate_backend(self) -> None:
+        if self.backend in KDA_PREFILL_CORES:
+            raise ValueError(
+                f"Mamba backend '{self.backend.value}' is a KDA prefill core; "
+                f"select it with `--mamba-prefill-backend {self.backend.value}`."
+            )
 
     def validate_ssu_algorithm(self) -> None:
         if self.ssu_algorithm is None:
@@ -116,10 +146,23 @@ class MambaConfig:
 
     def validate_prefill_backend(self) -> None:
         if self.prefill_backend == MambaBackendEnum.CPU:
-            raise ValueError(
-                "Unknown Mamba prefill backend: 'cpu'. "
-                "Valid options are: triton, flashinfer"
+            valid = ", ".join(
+                b.value for b in MambaBackendEnum if b != MambaBackendEnum.CPU
             )
+            raise ValueError(
+                f"Unknown Mamba prefill backend: 'cpu'. Valid options are: {valid}"
+            )
+        if self.prefill_backend in KDA_PREFILL_CORES:
+            from vllm.platforms import current_platform
+
+            if not (
+                current_platform.is_cuda()
+                and current_platform.is_device_capability_family(100)
+            ):
+                raise ValueError(
+                    f"--mamba-prefill-backend {self.prefill_backend.value} is a "
+                    "KDA prefill core for SM10x GPUs."
+                )
         if self.prefill_backend == MambaBackendEnum.FLASHINFER:
             from vllm.platforms import current_platform
 
@@ -129,6 +172,7 @@ class MambaConfig:
                 )
 
     def __post_init__(self):
+        self.validate_backend()
         self.validate_ssu_algorithm()
         self.validate_prefill_backend()
         if self.enable_stochastic_rounding:

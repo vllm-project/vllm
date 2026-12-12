@@ -1645,6 +1645,8 @@ package_data = {
         "py.typed",
         "libs/*.so*",
         "model_executor/layers/fused_moe/configs/*.json",
+        # SM107 MegaMoE knob records (flashinfer_moe_ep_cutedsl Kimi K3 extensions)
+        "model_executor/layers/fused_moe/flashinfer_moe_ep_sm107/knobs/*.json",
         # Tuned kernel configs must be explicit: the setuptools-scm git
         # file-finder is inactive when building from a .git-less tree
         # (e.g. tarball/sdist builds), which silently drops them from
@@ -1659,6 +1661,21 @@ package_data = {
         "distributed/kv_transfer/kv_connector/v1/hf3fs/utils/*.cpp",
         # Inkling2 TRT-LLM-gen expert GEMM binding (FlashInfer JIT)
         "models/inkling2/nvidia/ops/*.cu",
+        # Kimi K3 sm107_specialized prefill: fused Q|K|V KDA conv (JIT-built at
+        # first use, vllm.utils.jit_extension)
+        "models/kimi_k3/nvidia/ops/kda_qkv_conv/*.cu",
+        # Kimi K3 KDA prefill cores: the K1 / K2-split FlashKDA build
+        # (JIT-built at first use) and the vendored code's licenses
+        "models/kimi_k3/nvidia/ops/flashkda_split/LICENSE.FlashKDA",
+        "models/kimi_k3/nvidia/ops/flashkda_split/csrc/*.cpp",
+        "models/kimi_k3/nvidia/ops/flashkda_split/csrc/*.h",
+        "models/kimi_k3/nvidia/ops/flashkda_split/csrc/smxx/*.cu",
+        "models/kimi_k3/nvidia/ops/flashkda_split/csrc/smxx/*.cuh",
+        "models/kimi_k3/nvidia/specialized_prefill/kda_persistent/*.txt",
+        # Kimi K3 sm107_specialized prefill AttnRes kernels (JIT-built at first
+        # use, vllm.utils.jit_extension)
+        "models/kimi_k3/nvidia/specialized_prefill/*.cu",
+        "models/kimi_k3/nvidia/specialized_prefill/sm107_gemm/VENDOR.md",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         # numa_utils.py execs NUMA-bound workers through this wrapper (default

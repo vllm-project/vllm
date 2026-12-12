@@ -1,0 +1,503 @@
+Subject: [PATCH 13] sm107 MegaMoE genphase: E2a: polled BF16 top-k reduce with the consumer's RMSNorm
+
+Feature: E2a
+Generation: genphase (flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src)
+
+TopkReduce._reduce_bf16_ll_rmsnorm: the polled BF16 reduce of a token row followed by the
+consumer's RMSNorm (rmsnorm_weight / rmsnorm_eps through the GenPhase kernel's __call__),
+replacing the separate rms_norm launch after the GenPhase bucket. Follow-ups folded in:
+norm_split=4 spreads a row over a (4,1,1) cluster exchanging FP32 sum-of-squares partials
+through DSMEM (st.async + mbarrier, summed in rank order); the reduce acquires per-CTA
+producer_done arrivals instead of waiting for the producer grid; every independent load is
+issued first and the norm weight is loaded before polling. Only the sum-of-squares partial
+grouping differs from the one-CTA form.
+---
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/topk_reduce.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/topk_reduce.py
+index 6a8abcf..f97d08c 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/topk_reduce.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/topk_reduce.py
+@@ -58,6 +58,41 @@ def ld_relaxed_sys_v2_b64(address):
+     return Int64(llvm.extractvalue(T.i64(), res, [0])), Int64(llvm.extractvalue(T.i64(), res, [1]))
+ 
+ 
++@cute.jit
++def st_shared_cluster_f32(address, value, peer):
++    """Store ``value`` to cluster CTA ``peer``'s copy of this CTA's shared address ``address``."""
++    llvm.inline_asm(
++        None,
++        [cutlass.Uint32(address).ir_value(), Float32(value).ir_value(), Int32(peer).ir_value()],
++        "{ .reg .b32 dst; mapa.shared::cluster.u32 dst, $0, $2; st.shared::cluster.f32 [dst], $1; }",
++        "r,f,r,~{memory}",
++        has_side_effects=True,
++        is_align_stack=False,
++        asm_dialect=0,
++    )
++
++
++@cute.jit
++def st_async_cluster_f32(address, value, mbar, peer):
++    """``value`` into cluster CTA ``peer``'s copy of this CTA's shared ``address``, completing 4 bytes of the
++    transaction on ``peer``'s copy of the mbarrier ``mbar`` (data-borne completion: no release fence)."""
++    llvm.inline_asm(
++        None,
++        [
++            cutlass.Uint32(address).ir_value(),
++            Float32(value).ir_value(),
++            cutlass.Uint32(mbar).ir_value(),
++            Int32(peer).ir_value(),
++        ],
++        "{ .reg .b32 dst, bar; mapa.shared::cluster.u32 dst, $0, $3; mapa.shared::cluster.u32 bar, $2, $3; "
++        "st.async.shared::cluster.mbarrier::complete_tx::bytes.f32 [dst], $1, [bar]; }",
++        "r,f,r,r,~{memory}",
++        has_side_effects=True,
++        is_align_stack=False,
++        asm_dialect=0,
++    )
++
++
+ @cute.jit
+ def _zero_half_mask(word):
+     """Nonzero exactly when one of the word's four 16-bit halves is zero (exact for "any")."""
+@@ -210,14 +245,27 @@ class TopkReduce:
+         internode: Optional[Tuple[int, int, int]] = None,
+         shared_term: bool = False,
+         outlive_producer: bool = False,
++        producer_arrivals: Optional[int] = None,
+         batch_invariant: bool = False,
++        norm_split: int = 1,
+     ) -> None:
+         """``internode = (experts_per_rank, ranks_per_node, remote_node_slots)`` enables the ordered reduce
+         with one BF16 node partial per remote node (design invariant I11): a token's local top-k cells
+         stay separate terms; the first top-k slot that names an expert of remote node ``n`` contributes
+         that node's returned partial once and the node's other slots contribute nothing.
+         ``outlive_producer`` keeps the polled reduce from completing before its producer grid, for producers
+-        that also write outputs the reduce does not poll."""
++        that also write outputs the reduce does not poll. With ``producer_arrivals`` the last CTA waits
++        instead for that many release-arrivals on the ``producer_done`` counter (one per producer CTA once
++        its stores are drained) and re-arms it, so the reduce does not wait out the producer's tail.
++        ``norm_split`` (fused-RMSNorm reduce only): a token row is spread over a cluster of that many CTAs
++        that exchange their sum-of-squares partials through distributed shared memory. Small CTAs fit
++        beside the producer's resident CTAs, so the reduce runs on every SM instead of waiting for whole SMs."""
++        self.norm_split = int(norm_split)
++        if self.norm_split not in (1, 2, 4, 8):
++            raise ValueError(f"norm_split must be 1, 2, 4 or 8, got {norm_split}.")
++        self.producer_arrivals = None if producer_arrivals is None else int(producer_arrivals)
++        if self.producer_arrivals is not None and not outlive_producer:
++            raise ValueError("producer_arrivals refines outlive_producer.")
+         self.batch_invariant = bool(batch_invariant)
+         self.hidden = int(hidden)
+         self.num_topk = int(num_topk)
+@@ -304,6 +352,7 @@ class TopkReduce:
+                 f"hidden_per_thread) = {align} for combine_format {combine_format}."
+             )
+         self.hidden_tiles = self.hidden // self.hidden_per_thread
++        self.norm_tiles_per_cta = (self.hidden_tiles + self.norm_split - 1) // self.norm_split
+         # tail guard only needed when the worker count per token is not a whole
+         # number of CTAs; prefetch only when topk is small enough to hoist.
+         self.require_predicate = self.hidden_tiles % self._threads != 0
+@@ -389,6 +438,9 @@ class TopkReduce:
+         topk_indices: Optional[cute.Tensor] = None,  # (token, topk) global expert ids
+         local_rank: Optional[Int32] = None,
+         shared_term: Optional[cute.Tensor] = None,  # (token, hidden) BF16, added after the top-k terms
++        rmsnorm_weight: Optional[cute.Tensor] = None,  # (hidden,) BF16: vLLM-local E2a (tools/flashinfer/README.md)
++        rmsnorm_eps: Optional[Float32] = None,
++        producer_done: Optional[cute.Tensor] = None,  # int32 x1: producer_arrivals counter (see __init__)
+     ):
+         """Launch the reduce.
+ 
+@@ -437,6 +489,8 @@ class TopkReduce:
+             if cutlass.const_expr(self.internode is not None):
+                 raise ValueError("shared_term is not supported by the internode reduce.")
+             shared_term = shared_term_view(shared_term, self.hidden)
++        if cutlass.const_expr((self.producer_arrivals is None) != (producer_done is None)):
++            raise ValueError("producer_done goes with producer_arrivals.")
+ 
+         if cutlass.const_expr(self.batch_invariant and not self.combine_format.is_quantized):
+             self._reduce_bf16_bi(combine_quant, topk_score, reduced_output, topk_indices).launch(
+@@ -444,10 +498,47 @@ class TopkReduce:
+             )
+             return
+ 
++        if cutlass.const_expr(rmsnorm_weight is not None):
++            # vLLM-local E2a: the polled reduce + the consumer's RMSNorm, one CTA per token row.
++            if cutlass.const_expr(not self.ll_encoded or self.persistent or self.internode is not None):
++                raise ValueError("the fused RMSNorm reduce takes the polled bf16 combine plane only.")
++            if cutlass.const_expr(topk_indices is None):
++                raise ValueError("The polled bf16 reduce needs topk_indices to skip dropped slots.")
++            split = self.norm_split
++            norm_threads = (self.norm_tiles_per_cta + 31) // 32 * 32
++            if cutlass.const_expr(norm_threads > 1024):
++                raise ValueError(f"fused RMSNorm reduce: hidden {self.hidden} needs more than 1024 threads.")
++            rmsnorm_weight = cute.make_tensor(rmsnorm_weight.iterator, cute.make_layout((self.hidden,)))
++            kernel = self._reduce_bf16_ll_rmsnorm(
++                combine_quant,
++                topk_score,
++                reduced_output,
++                topk_indices,
++                rmsnorm_weight,
++                rmsnorm_eps,
++                shared_term,
++                producer_done,
++            )
++            if cutlass.const_expr(split == 1):
++                kernel.launch(
++                    grid=[reduced_output.shape[0], 1, 1], block=[norm_threads, 1, 1], stream=stream, use_pdl=True
++                )
++            else:
++                kernel.launch(
++                    grid=[reduced_output.shape[0] * split, 1, 1],
++                    block=[norm_threads, 1, 1],
++                    cluster=[split, 1, 1],
++                    stream=stream,
++                    use_pdl=True,
++                )
++            return
++
+         if cutlass.const_expr(self.ll_encoded):
+             if cutlass.const_expr(topk_indices is None):
+                 raise ValueError("The polled bf16 reduce needs topk_indices to skip dropped slots.")
+-            self._reduce_bf16_ll(combine_quant, topk_score, reduced_output, topk_indices, shared_term).launch(
++            self._reduce_bf16_ll(
++                combine_quant, topk_score, reduced_output, topk_indices, shared_term, producer_done
++            ).launch(
+                 grid=grid, block=block, stream=stream, use_pdl=True
+             )
+             return
+@@ -729,6 +820,7 @@ class TopkReduce:
+         reduced_output: cute.Tensor,
+         topk_indices: cute.Tensor,
+         shared_term: Optional[cute.Tensor] = None,  # (token, hidden) BF16, or None
++        producer_done: Optional[cute.Tensor] = None,
+     ):
+         """The bf16 ``_reduce_cell`` over the self-validating plane: poll, reduce, zero.
+ 
+@@ -873,7 +965,217 @@ class TopkReduce:
+         if cutlass.const_expr(self.outlive_producer and shared_term is None):
+             # Only the last CTA waits, so the reduce completes after the producer grid without holding its earlier waves.
+             if (cute.arch.block_idx()[0] == cute.arch.grid_dim()[0] - Int32(1)) & (cute.arch.thread_idx()[0] == Int32(0)):
++                self._wait_producer(producer_done)
++
++    @cute.jit
++    def _wait_producer(self, producer_done: Optional[cute.Tensor]) -> None:
++        """One thread: order the reduce's completion after the producer's unpolled outputs.
++
++        Without ``producer_arrivals`` that is the producer grid's completion. With it, every producer CTA
++        release-adds 1 once its stores are drained; acquiring the full count orders those stores before
++        this grid's completion without waiting for the producer's tail (reset, peer signals, exit). The
++        count is re-armed here: all arrivals of this call are in, and this grid never triggers its
++        dependents early, so nothing after it in the stream (the next call's producer included) starts
++        before this CTA exits."""
++        if cutlass.const_expr(self.producer_arrivals is None):
++            cute.arch.griddepcontrol_wait()
++        else:
++            counter = producer_done.iterator
++            while cute.arch.load(counter, Int32, sem="acquire", scope="gpu") < Int32(self.producer_arrivals):
++                nanosleep(32)
++            cute.arch.store(counter, Int32(0), sem="relaxed", scope="gpu")
++            cute.arch.fence_acq_rel_gpu()
++
++    @cute.kernel
++    def _reduce_bf16_ll_rmsnorm(
++        self,
++        combine_output: cute.Tensor,
++        topk_score: Optional[cute.Tensor],
++        reduced_output: cute.Tensor,
++        topk_indices: cute.Tensor,
++        rmsnorm_weight: cute.Tensor,
++        rmsnorm_eps: Float32,
++        shared_term: Optional[cute.Tensor] = None,
++        producer_done: Optional[cute.Tensor] = None,
++    ):
++        """vLLM-local E2a on the polled plane: ``_reduce_bf16_ll`` of one token row per CTA (thread = one 8-wide
++        hidden tile; same poll, top-k order and FP32 FMA form, same cell reset), then the stock vLLM ``rms_norm`` of
++        the BF16-rounded row: FP32 sum of squares of the BF16 values, ``s = rsqrt(sum / hidden + eps)``,
++        ``out = bf16(x * s * w)``. Writes only the normalized row (its sole consumer)."""
++        hidden_per_thread = self.hidden_per_thread
++        hidden_tiles = self.hidden_tiles
++        num_topk: cutlass.Constexpr[int] = self.num_topk
++        prefetch = self.prefetch
++        out_dtype = reduced_output.element_type
++        split: cutlass.Constexpr[int] = self.norm_split
++        tiles_per_cta: cutlass.Constexpr[int] = self.norm_tiles_per_cta
++        warps: cutlass.Constexpr[int] = (tiles_per_cta + 31) // 32
++        if cutlass.const_expr(hidden_per_thread * cutlass.BFloat16.width != 128):
++            raise ValueError("The polled bf16 reduce reads one 16-byte cell per top-k slot.")
++
++        thread_idx = cute.arch.thread_idx()[0]
++        warp_idx = cute.arch.make_warp_uniform(thread_idx // Int32(32))
++        lane_idx = cute.arch.lane_idx()
++        if cutlass.const_expr(split == 1):
++            token_idx = cute.arch.block_idx()[0]
++            hidden_tile_idx = thread_idx
++            active = thread_idx < Int32(hidden_tiles)
++        else:
++            # Cluster rank = block index modulo the (split, 1, 1) cluster: rank q owns tiles [q * tiles_per_cta, ...).
++            token_idx = cute.arch.block_idx()[0] // Int32(split)
++            part = cute.arch.block_idx()[0] % Int32(split)
++            hidden_tile_idx = part * Int32(tiles_per_cta) + thread_idx
++            active = (thread_idx < Int32(tiles_per_cta)) & (hidden_tile_idx < Int32(hidden_tiles))
++
++        smem = cutlass_utils.SmemAllocator()
++        partial = smem.allocate_tensor(cutlass.Float32, cute.make_layout((32,)), 16)
++        cluster_partial = smem.allocate_tensor(cutlass.Float32, cute.make_layout((8,)), 16)
++        if cutlass.const_expr(split > 1):
++            # vLLM-local: the row's partial sums of squares travel as st.async stores that complete bytes on the
++            # receiver's mbarrier (data-borne), not behind a release/acquire cluster barrier: barrier.cluster.arrive
++            # (release) waited for every earlier global store of the arriving thread, the cell resets included.
++            # Armed at entry (one arrival + split * 4 bytes), visible to the peers before any of them can send.
++            exchange_bar = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), 8)
++            if thread_idx == Int32(0):
++                cute.arch.mbarrier_init(exchange_bar.iterator, 1)
++                cute.arch.mbarrier_init_fence()
++                cute.arch.mbarrier_arrive_and_expect_tx(exchange_bar.iterator, split * 4)
++            cute.arch.cluster_arrive_relaxed()
++            cute.arch.cluster_wait()
++        if cutlass.const_expr(self.outlive_producer):
++            # vLLM-local: this grid completes after its producer's unpolled stores, so a
++            # dependent's griddepcontrol.wait covers both; release it at entry and a PDL
++            # consumer (the sdec latent up) streams its weights while the rows are polled.
++            cute.arch.griddepcontrol_launch_dependents()
++
++        score_dtype = topk_score.dtype if cutlass.const_expr(topk_score is not None) else cutlass.Float32
++        score_reg = cute.make_rmem_tensor((num_topk,), score_dtype)
++        x = cute.make_rmem_tensor((hidden_per_thread,), out_dtype)
++        tile_bytes = hidden_per_thread * cutlass.BFloat16.width // 8
++
++        # Every load that does not depend on another issues first: the routing (slot validity), the norm weight
++        # and the first poll of every cell; only then the ballot waits for the routing. One load latency, not two.
++        index_lane = lane_idx
++        if lane_idx >= Int32(num_topk):
++            index_lane = Int32(0)
++        index = topk_indices[token_idx, index_lane]
++        sumsq = Float32(0)
++        weight = cute.make_rmem_tensor((hidden_per_thread,), rmsnorm_weight.element_type)
++        words = cute.make_rmem_tensor((num_topk * 2,), Int64)
++        terms = cute.zipped_divide(combine_output[token_idx, None, None], (num_topk, hidden_per_thread))[
++            (None, None), (0, hidden_tile_idx)
++        ]
++        if active:
++            load_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128)
++            wsrc = cute.zipped_divide(rmsnorm_weight, (hidden_per_thread,))[(None,), (hidden_tile_idx,)]
++            cute.copy(load_atom, mark_alignment(wsrc, tile_bytes), weight)
++            for k in cutlass.range_constexpr(num_topk):
++                low, high = ld_relaxed_sys_v2_b64(terms[k, None].iterator.toint())
++                words[2 * k] = low
++                words[2 * k + 1] = high
++
++        # Slot validity is a property of the row: every warp takes it from one ballot (lanes < top-k).
++        if cutlass.const_expr(topk_indices.element_type is cutlass.Int32):
++            lane_valid = cutlass.Uint32(index) < cutlass.Uint32(self.num_experts)
++        else:
++            lane_valid = cutlass.Uint64(index) < cutlass.Uint64(self.num_experts)
++        lane_valid = lane_valid & (lane_idx < Int32(num_topk))
++        valid_slots = Int32(cute.arch.vote_ballot_sync(lane_valid))
++
++        if active:
++            if cutlass.const_expr(topk_score is not None):
++                if cutlass.const_expr(prefetch):
++                    cute.autovec_copy(topk_score[token_idx, None], score_reg)
++            else:
++                for k in cutlass.range_constexpr(num_topk):
++                    score_reg[k] = score_dtype(1)
++
++            for k in cutlass.range_constexpr(num_topk):
++                if (valid_slots >> Int32(k)) & Int32(1) == Int32(0):
++                    words[2 * k] = Int64(-1)
++                    words[2 * k + 1] = Int64(-1)
++            stale = Int64(0)
++            for k in cutlass.range_constexpr(num_topk):
++                stale = stale | _zero_half_mask(words[2 * k]) | _zero_half_mask(words[2 * k + 1])
++            while stale != Int64(0):
++                nanosleep(128)
++                for k in cutlass.range_constexpr(num_topk):
++                    if (_zero_half_mask(words[2 * k]) | _zero_half_mask(words[2 * k + 1])) != Int64(0):
++                        low, high = ld_relaxed_sys_v2_b64(terms[k, None].iterator.toint())
++                        words[2 * k] = low
++                        words[2 * k + 1] = high
++                stale = Int64(0)
++                for k in cutlass.range_constexpr(num_topk):
++                    stale = stale | _zero_half_mask(words[2 * k]) | _zero_half_mask(words[2 * k + 1])
++            for i in cutlass.range_constexpr(num_topk * 2):
++                words[i] = words[i] ^ Int64(-1)
++            values = cute.recast_tensor(words, cutlass.BFloat16)
++
++            acc = cute.make_rmem_tensor((hidden_per_thread,), cutlass.Float32)
++            for k in cutlass.range_constexpr(0, num_topk, 1):
++                if cutlass.const_expr(topk_score is not None and not prefetch):
++                    score_reg[k] = topk_score[token_idx, Int32(k)]
++                if (valid_slots >> Int32(k)) & Int32(1) == Int32(0):
++                    score_reg[k] = score_dtype(0)
++                score_pair = (Float32(score_reg[k]), Float32(score_reg[k]))
++                for i in cutlass.range_constexpr(0, hidden_per_thread, 2):
++                    value_pair = (
++                        Float32(values[k * hidden_per_thread + i]),
++                        Float32(values[k * hidden_per_thread + i + 1]),
++                    )
++                    if cutlass.const_expr(k != 0):
++                        acc[i], acc[i + 1] = cute.arch.fma_packed_f32x2(value_pair, score_pair, (acc[i], acc[i + 1]))
++                    else:
++                        acc[i], acc[i + 1] = cute.arch.fma_packed_f32x2(
++                            value_pair, score_pair, (Float32(0.0), Float32(0.0))
++                        )
++            if cutlass.const_expr(shared_term is not None):
+                 cute.arch.griddepcontrol_wait()
++                add_shared_term(
++                    acc, load_shared_term(shared_term, token_idx, hidden_tile_idx, hidden_per_thread), hidden_per_thread
++                )
++            x.store(acc.load().to(out_dtype))
++            for i in cutlass.range_constexpr(hidden_per_thread):
++                xf = Float32(x[i])
++                sumsq = sumsq + xf * xf
++
++            cleared = cute.make_rmem_tensor((hidden_per_thread,), cutlass.BFloat16)
++            cleared.fill(0.0)
++            cell_store = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128)
++            for k in cutlass.range_constexpr(num_topk):
++                if (valid_slots >> Int32(k)) & Int32(1) != Int32(0):
++                    cute.copy(cell_store, cleared, mark_alignment(terms[k, None], hidden_per_thread * 2))
++
++        for shift in cutlass.range_constexpr(5):
++            sumsq = sumsq + cute.arch.shuffle_sync_bfly(sumsq, 16 >> shift)
++        if lane_idx == Int32(0):
++            partial[warp_idx] = sumsq
++        cute.arch.sync_threads()
++        total = Float32(0)
++        for w in cutlass.range_constexpr(warps):
++            total = total + partial[w]
++        if cutlass.const_expr(split > 1):
++            # Every CTA of the cluster gets every partial, then sums them in rank order: one total row-wide.
++            if thread_idx == Int32(0):
++                for peer in cutlass.range_constexpr(split):
++                    st_async_cluster_f32(
++                        (cluster_partial.iterator + part).toint(), total, exchange_bar.iterator.toint(), Int32(peer)
++                    )
++            cute.arch.mbarrier_wait(exchange_bar.iterator, 0)
++            total = Float32(0)
++            for peer in cutlass.range_constexpr(split):
++                total = total + cluster_partial[peer]
++        scale = cute.math.rsqrt(total / Float32(self.hidden) + rmsnorm_eps, fastmath=True)
++        if active:
++            out = cute.make_rmem_tensor((hidden_per_thread,), out_dtype)
++            for i in cutlass.range_constexpr(hidden_per_thread):
++                out[i] = out_dtype(Float32(x[i]) * scale * Float32(weight[i]))
++            dst = cute.zipped_divide(reduced_output[token_idx, None], (hidden_per_thread,))[(None,), (hidden_tile_idx,)]
++            store_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), out_dtype, num_bits_per_copy=128)
++            cute.copy(store_atom, out, mark_alignment(dst, hidden_per_thread * out_dtype.width // 8))
++        if cutlass.const_expr(self.outlive_producer and shared_term is None):
++            if (cute.arch.block_idx()[0] == cute.arch.grid_dim()[0] - Int32(1)) & (thread_idx == Int32(0)):
++                self._wait_producer(producer_done)
+ 
+     @cute.kernel
+     def _reduce_persistent(
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
+index 2a90842..17387ed 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
+@@ -83,7 +83,7 @@ import cutlass.pipeline as pipeline
+ import cutlass.utils as utils
+ import cutlass.utils.blockscaled_layout as blockscaled_utils
+ from cutlass.cute.nvgpu import OperandMajorMode
+-from cutlass.cutlass_dsl import Int32, Int64
++from cutlass.cutlass_dsl import Float32, Int32, Int64
+ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
+ 
+ from .....api import ImplDesc, KernelClass, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
+@@ -132,6 +132,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
+     shared_fc1_output_region: ClassVar[str] = "rubin.genphase_moe.shared_fc1_output"
+     shared_fc1_output_sf_region: ClassVar[str] = "rubin.genphase_moe.shared_fc1_output_sf"
+     shared_fc1_done_counter_region: ClassVar[str] = "rubin.genphase_moe.shared_fc1_done_counter"
++    # vLLM-local: per-CTA "stores drained" arrivals that the standalone reduce acquires (tools/flashinfer/README.md: E2a).
++    producer_done_region: ClassVar[str] = "rubin.genphase_moe.producer_done"
+ 
+     epilogue_warp_ids: ClassVar[Tuple[int, int, int, int]] = (0, 1, 2, 3)
+     mma_warp_id: ClassVar[int] = 4
+@@ -440,9 +442,29 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
+                 batch_invariant=bool(problem_desc.get("batch_invariant", False)),
+                 shared_term=self.reduce_shared_output,
+                 outlive_producer=self.shared_expert and self.epilogue.combine_ll_encoded,
++                producer_arrivals=(
++                    self.promised_launchable_sm_count if self.reduce_acquires_producer_done else None
++                ),
++                norm_split=self.reduce_norm_split,
+             )
+         )
+ 
++    # vLLM-local: CTAs per token row of the fused-RMSNorm reduce (TopkReduce ``norm_split``). One whole-row CTA
++    # (448 threads x 128 registers at hidden 3584) needs an empty SM, so it waits for this grid's CTAs to exit;
++    # quarter-row CTAs fit beside them and the reduce spreads over every SM.
++    reduce_norm_split: ClassVar[int] = 4
++
++    @property
++    def reduce_acquires_producer_done(self) -> bool:
++        """The fused shared output is the one output the standalone reduce does not poll; its completion is
++        ordered through per-CTA arrivals instead of the reduce waiting for this grid's completion."""
++        return (
++            self.shared_expert
++            and not self.reduce_topk_in_kernel
++            and self.epilogue.combine_ll_encoded
++            and not self.reduce_shared_output
++        )
++
+     # ------------------------------------------------------------------
+     # Construction-time validation
+     # ------------------------------------------------------------------
+@@ -661,6 +683,15 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
+                 byte_alignment=128,
+                 reset="zero_on_first_allocate",
+             )
++        if self.reduce_acquires_producer_done:
++            device_workspace.register(
++                self.producer_done_region,
++                cutlass.Int32,
++                (1,),
++                buffer_space="local",
++                byte_alignment=16,
++                reset="zero_on_first_allocate",
++            )
+         self.scheduler.register_device_workspace(device_workspace)
+         self.tail.register_device_workspace(device_workspace)
+         self.token_comm.register_device_workspace(device_workspace)
+@@ -908,6 +939,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
+         shared_fc2_weight: Optional[cute.Tensor] = None,  # (1, shared_intermediate_downproj, shared_output)
+         shared_fc2_weight_sf: Optional[cute.Tensor] = None,  # (1, packed)
+         shared_output: Optional[cute.Tensor] = None,  # (max_tokens_per_rank, shared_output) BF16, local
++        rmsnorm_weight: Optional[cute.Tensor] = None,  # (hidden,) BF16: vLLM-local E2a, output = rms_norm(reduce)
++        rmsnorm_eps: Optional[Float32] = None,
+     ) -> None:
+         """Launch generation-phase dispatch, fused FC12, and the optional top-k reduce."""
+         check_reduce_operand_alignment(output_activation=output_activation, shared_output=shared_output)
+@@ -1176,6 +1209,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
+                 f"promised_launchable_sm_count, got grid {grid} ({grid_cta_count} CTAs), "
+                 f"{self.launch_cluster_count} x {self.cluster_size}, {self.promised_launchable_sm_count}."
+             )
++        producer_done = None
++        if cutlass.const_expr(self.reduce_acquires_producer_done):
++            producer_done = self._device_workspace.tensor(self.producer_done_region)
+         self._device_workspace.remove_device_members()
+         self._kernel(
+             fc1_tma_a_tensor,
+@@ -1233,7 +1269,12 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
+                 stream,
+                 topk_indices=topk_indices,
+                 shared_term=shared_output if cutlass.const_expr(self.reduce_shared_output) else None,
++                rmsnorm_weight=rmsnorm_weight,
++                rmsnorm_eps=rmsnorm_eps,
++                producer_done=producer_done,
+             )
++        elif cutlass.const_expr(rmsnorm_weight is not None):
++            raise ValueError("the fused output RMSNorm needs the separate top-k reduce.")
+ 
+     @property
+     def lazy_comm_waits(self) -> bool:
+@@ -1853,6 +1894,11 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
+                 lane_idx = cute.arch.lane_idx()
+                 is_last = Int32(0)
+                 if lane_idx == Int32(0):
++                    if cutlass.const_expr(self.reduce_acquires_producer_done):
++                        # The reduce's completion orders the shared output through this arrival.
++                        cute.arch.atomic_add(
++                            self._device_workspace.ptr(self.producer_done_region), Int32(1), sem="acq_rel", scope="gpu"
++                        )
+                     if self.tail.arrive(self._device_workspace, Int32(self.promised_launchable_sm_count)):
+                         is_last = Int32(1)
+                 is_last = Int32(cute.arch.shuffle_sync(is_last, Int32(0)))

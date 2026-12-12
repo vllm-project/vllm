@@ -11,6 +11,8 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint8, Uint32, Uint64
 from cutlass.cute.arch import store_async_dsmem
 
+from vllm.models.kimi_k3.nvidia.k31_spin_guard import spin_start, spin_tick
+
 from ...common.primitives import (
     acquire_tensormap_asm,
     alloc,
@@ -252,11 +254,13 @@ class ClusterExpertsTP16(_ClusterExperts):
             for t in cutlass.range_constexpr(self.batch):
                 pointer = x.iterator + t * 3584 + 1792 * half + 256 * n + lane * 8
                 ready = False
+                sgn, sgt = spin_start()
                 while not ready:
                     words = load_volatile(pointer, count=4)
                     ready = published(words)
                     for k in cutlass.range_constexpr(4):
                         packed[t, k] = words[k]
+                    sgn, sgt = spin_tick(sgn, sgt, observed=0, target=0)
             block, k = lane // 4, lane % 4
             kc, kb = 16 * n + 2 * block + k // 2, 8 * n + block
             for t in cutlass.range_constexpr(self.batch):
@@ -512,7 +516,7 @@ class ClusterExpertsTP8(_ClusterExperts):
                 if lane == 0:
                     maxima[ew] = amax
                 cute.arch.barrier(barrier_id=1, number_of_threads=128)
-                sb = mx_exponent(max(amax, maxima[ew ^ 1]))
+                sb = mx_exponent(max(amax, maxima[ew ^ 1]), True)
                 if up:
                     byte = fp8_bits(hidden * mx_rescale(sb))
                     sm[self.off_stage + ew * 16 + local] = byte
@@ -522,8 +526,8 @@ class ClusterExpertsTP8(_ClusterExperts):
                     words = load_words(src, count=4, shared=True)
                     kc = 4 * rank + ew
                     offset = self.off_h + (kc // 8) * 1024 + (kc % 8) * 16
-                    sw = Uint32(mx_exponent(max(maxima[0], maxima[1])))
-                    sw |= Uint32(mx_exponent(max(maxima[2], maxima[3]))) << 8
+                    sw = Uint32(mx_exponent(max(maxima[0], maxima[1]), True))
+                    sw |= Uint32(mx_exponent(max(maxima[2], maxima[3]), True)) << 8
                     for peer in range(6):
                         dst = sm.iterator + cute.assume(offset, divby=16)
                         store_async_dsmem(dst, words, hbar, peer)

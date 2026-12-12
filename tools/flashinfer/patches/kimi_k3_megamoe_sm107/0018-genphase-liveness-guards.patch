@@ -1,0 +1,906 @@
+Subject: [PATCH 18] sm107 MegaMoE genphase: Bounded cross-rank waits and previous-call guards
+
+Feature: LIVENESS
+Generation: genphase (flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src)
+
+As patch 0006, on the FlashInfer main sources: S8 previous-call guards for the dedup
+(DedupCallTail) and non-dedup (CallTail) comm paths, S7 bounded spins (15 min, then trap),
+S9 missing-rank report with per-rank progress words and arrival masks. Ordering only: bitwise.
+---
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/common/call_tail.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/common/call_tail.py
+new file mode 100644
+index 0000000..3147fa5
+--- /dev/null
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/common/call_tail.py
+@@ -0,0 +1,73 @@
++"""vLLM-local: previous-call guard for the token-comm router.
++
++The router of call k+1 adds its sizes / ready counts into every peer's tail-reset
++state right after entry. Nothing ordered those remote writes after a peer's call-k
++tail had reset that state, so a router running ahead (PDL chains let the stream move
++past a still-running tail) could have its add erased and the peer then waited forever.
++Same protocol as src_gp's ``GenphaseTail`` (one done signal per rank and call into a
++sense-reversing two-slot counter keyed by a per-call epoch): ``reset_tail`` ends with
++``signal_done`` after its barrier, and the next call's router waits for every rank's
++done signal of the previous call before its first remote write. Ordering only.
++"""
++
++import cutlass
++import cutlass.cute as cute
++from cutlass.cutlass_dsl import Int32, Int64
++
++from ..sources.helpers.device_workspace import DeviceWorkspace
++from .ptx_helpers import red_add_relaxed_sys_s32
++from .spin_guard import globaltimer_ns, spin_guard
++
++
++class CallTail:
++    def __init__(self, *, world_size: int, epoch_region: str, signal_region: str) -> None:
++        self.world_size = world_size
++        self.epoch_region = epoch_region
++        self.signal_region = signal_region
++
++    def register_device_workspace(self, workspace: DeviceWorkspace) -> None:
++        workspace.register(
++            self.epoch_region, cutlass.Int32, (1,), buffer_space="local", byte_alignment=16,
++            reset="zero_on_first_allocate",
++        )
++        workspace.register(
++            self.signal_region, cutlass.Int32, (2,), buffer_space="shared", byte_alignment=16,
++            reset="zero_on_first_allocate",
++        )
++
++    @cute.jit
++    def read_epoch(self, workspace: DeviceWorkspace) -> Int32:
++        return cute.arch.load(workspace.ptr(self.epoch_region), Int32, sem="relaxed", scope="gpu")
++
++    @cute.jit
++    def signal_done(self, workspace: DeviceWorkspace, peer_rank_ptr_mapper, epoch: Int32) -> None:
++        """Single thread: this rank has reset its tail state for call ``epoch``."""
++        status = epoch & Int32(3)
++        signal_phase = status & Int32(1)
++        signal_delta = Int32(1)
++        if (status >> Int32(1)) != Int32(0):
++            signal_delta = Int32(-1)
++        cute.arch.fence_acq_rel_gpu()
++        cute.arch.store(workspace.ptr(self.epoch_region), epoch + Int32(1), sem="relaxed", scope="gpu")
++        cute.arch.fence_acq_rel_sys()
++        signal_address = workspace.ptr(self.signal_region).toint()
++        for destination_rank in cutlass.range_constexpr(self.world_size):
++            red_add_relaxed_sys_s32(
++                peer_rank_ptr_mapper.map(signal_address, Int32(destination_rank), Int64(signal_phase * Int32(4))),
++                signal_delta,
++            )
++
++    @cute.jit
++    def wait_previous_done(self, workspace: DeviceWorkspace) -> None:
++        """Single thread: spin until every rank has signaled the previous call (epoch 0:
++        the zero-initialized slot already meets the target)."""
++        previous = self.read_epoch(workspace) - Int32(1)
++        status = previous & Int32(3)
++        signal_phase = status & Int32(1)
++        signal_target = Int32(self.world_size)
++        if (status >> Int32(1)) != Int32(0):
++            signal_target = Int32(0)
++        local_signal = workspace.ptr(self.signal_region) + signal_phase
++        spin_start_ns = globaltimer_ns()
++        while cute.arch.load(local_signal, Int32, sem="acquire", scope="sys") != signal_target:
++            spin_guard(spin_start_ns, 60, local_signal, signal_target)
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/common/spin_guard.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/common/spin_guard.py
+new file mode 100644
+index 0000000..0df4ef2
+--- /dev/null
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/common/spin_guard.py
+@@ -0,0 +1,286 @@
++"""Bounded cross-rank spin waits (vLLM-local).
++
++Every cross-rank wait of the MegaMoE kernel (the NVLink barrier signal and the
++router sizes / metadata ready words) spins until peer ranks publish. If a peer never
++publishes, the kernel used to spin forever and the whole EP group hung with the host
++blocked in a stream sync. ``spin_guard`` bounds every such spin: after
++``SPIN_GUARD_NS`` without reaching the target it prints the wait site, the observed
++and target values and the SM id, then traps, so the failure surfaces as a CUDA error
++with a diagnostic instead of a silent hang. No effect on any value the kernel
++computes (the waits read the same words in the same order).
++"""
++
++import cutlass
++import cutlass.cute as cute
++from cutlass._mlir.dialects import llvm
++from cutlass.cutlass_dsl import Int32, Int64, T, dsl_user_op
++
++# 15 min: far above any legitimate wait (peers compiling or loading before their first
++# launch take minutes at most), far below a forever-hang.
++SPIN_GUARD_NS = 900 * 1000 * 1000 * 1000
++
++
++@dsl_user_op
++def globaltimer_ns(*, loc=None, ip=None) -> cutlass.Uint64:
++    return cutlass.Uint64(
++        llvm.inline_asm(
++            T.i64(), [], "mov.u64 $0, %globaltimer;", "=l", has_side_effects=True,
++            asm_dialect=0, loc=loc, ip=ip,
++        )
++    )
++
++
++@dsl_user_op
++def _smid(*, loc=None, ip=None) -> Int32:
++    return Int32(
++        llvm.inline_asm(
++            T.i32(), [], "mov.u32 $0, %smid;", "=r", has_side_effects=True,
++            asm_dialect=0, loc=loc, ip=ip,
++        )
++    )
++
++
++@dsl_user_op
++def _trap_now(*, loc=None, ip=None) -> None:
++    llvm.inline_asm(None, [], "trap;", "", has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
++
++
++# A trap from any thread kills the whole grid at once, including another thread's record stores or printf still in
++# flight (indexer prefill). Every timed-out thread therefore waits before it traps: long enough for the elected
++# printer of this site (and any other site's printer timing out in the same window) to finish its record.
++TRAP_DELAY_NS = 1000 * 1000 * 1000
++
++
++@cute.jit
++def _trap() -> None:
++    start = globaltimer_ns()
++    while globaltimer_ns() - start < cutlass.Uint64(TRAP_DELAY_NS):
++        llvm.inline_asm(None, [], "nanosleep.u32 100000;", "", has_side_effects=True, asm_dialect=0)
++    _trap_now()
++
++
++@dsl_user_op
++def _atom_or_b32(address, value: Int32, *, loc=None, ip=None) -> Int32:
++    return Int32(
++        llvm.inline_asm(
++            T.i32(), [address.toint(loc=loc, ip=ip).ir_value(), value.ir_value()], "atom.global.or.b32 $0, [$1], $2;",
++            "=r,l,r", has_side_effects=True, asm_dialect=0, loc=loc, ip=ip,
++        )
++    )
++
++
++@cute.jit
++def _elect_printer(site: int, print_flag) -> cutlass.Boolean:
++    """One printer per rank and site (the primary fix against trap-line floods; a larger printf FIFO is only
++    the backstop). With ``print_flag`` (an Int32 workspace word, never reset: a trap ends the context) the
++    first timed-out thread that sets the site's bit prints; every other spinner traps silently. Without one
++    (generic helpers that do not see the workspace), only lane 0 of CTA 0 prints."""
++    elected = cutlass.Boolean(False)
++    if cutlass.const_expr(print_flag is None):
++        bidx, _, _ = cute.arch.block_idx()
++        tidx, _, _ = cute.arch.thread_idx()
++        elected = (bidx == Int32(0)) & ((tidx % Int32(32)) == Int32(0))
++    else:
++        bit = Int32(1) << Int32(site % 32)
++        elected = (_atom_or_b32(print_flag, bit) & bit) == Int32(0)
++    return elected
++
++
++# -- host-visible records (shared contract: vllm/models/kimi_k3/nvidia/k31_spin_guard.py) ----------------------------
++# printf from a trapping kernel is only flushed if the host later synchronizes the context, so the elected printer also
++# writes a record into the process's pinned host buffer (UVA address in a workspace word), fences at system scope and
++# marks it done before the trap; the host watcher thread logs it even after the context is lost.
++RECORD_WORDS = 64
++RECORD_DONE = 0x5350494E
++RECORD_SOURCE_MEGAMOE = 1
++RECORD_MAX_ENTRIES = (RECORD_WORDS - 10) // 4
++
++
++@dsl_user_op
++def _st_sys_s32(address: Int64, value: Int32, *, loc=None, ip=None) -> None:
++    llvm.inline_asm(
++        None, [address.ir_value(), value.ir_value()], "st.relaxed.sys.global.s32 [$0], $1;", "l,r",
++        has_side_effects=True, asm_dialect=0, loc=loc, ip=ip,
++    )
++
++
++@dsl_user_op
++def _cas_sys_b32(address: Int64, compare: Int32, value: Int32, *, loc=None, ip=None) -> Int32:
++    return Int32(
++        llvm.inline_asm(
++            T.i32(), [address.ir_value(), compare.ir_value(), value.ir_value()],
++            "atom.relaxed.sys.global.cas.b32 $0, [$1], $2, $3;", "=r,l,r,r",
++            has_side_effects=True, asm_dialect=0, loc=loc, ip=ip,
++        )
++    )
++
++
++@cute.jit
++def _record_open(record, index: int) -> Int64:
++    """Claim record ``index`` of the host buffer whose address the Int64 word ``record`` holds; 0 when
++    there is no buffer or another thread already claimed it."""
++    base = Int64(0)
++    if cutlass.const_expr(record is not None):
++        host = cute.arch.load(record, Int64, sem="relaxed", scope="gpu")
++        if host != Int64(0):
++            slot = host + Int64(index * RECORD_WORDS * 4)
++            if _cas_sys_b32(slot, Int32(0), Int32(1)) == Int32(0):
++                base = slot
++    return base
++
++
++@cute.jit
++def _record_word(base: Int64, word: int, value: Int32) -> None:
++    _st_sys_s32(base + Int64(word * 4), value)
++
++
++@cute.jit
++def _record_close(base: Int64) -> None:
++    cute.arch.fence_acq_rel_sys()
++    _st_sys_s32(base, Int32(RECORD_DONE))
++    cute.arch.fence_acq_rel_sys()
++
++
++@cute.jit
++def _record_header(base: Int64, site: int, call: Int32, observed: Int32, target: Int32, aux: Int32) -> None:
++    _record_word(base, 1, Int32(RECORD_SOURCE_MEGAMOE))
++    _record_word(base, 2, Int32(site))
++    _record_word(base, 4, call)
++    _record_word(base, 5, observed)
++    _record_word(base, 6, target)
++    _record_word(base, 7, _smid())
++    _record_word(base, 8, aux)
++
++
++@cute.jit
++def spin_guard(start_ns: cutlass.Uint64, site: int, word, target: Int32, print_flag=None, record=None) -> None:
++    """Trap with a diagnostic once a spin on the Int32 ``word`` (a pointer) that started
++    at ``start_ns`` exceeds ``SPIN_GUARD_NS``; ``site`` is a constant id of the wait."""
++    if globaltimer_ns() - start_ns > cutlass.Uint64(SPIN_GUARD_NS):
++        if _elect_printer(site, print_flag):
++            observed = cute.arch.load(word, Int32, sem="relaxed", scope="sys")
++            base = _record_open(record, 1)
++            if base != Int64(0):
++                _record_header(base, site, Int32(-1), observed, Int32(target), Int32(0))
++                _record_word(base, 9, Int32(0))
++                _record_close(base)
++            cute.printf(
++                "MEGAMOE_SPIN_TIMEOUT site={} observed={} target={} smid={}",
++                Int32(site), observed, Int32(target), _smid(),
++            )
++        _trap()
++
++
++@cute.jit
++def spin_guard_value(
++    start_ns: cutlass.Uint64, site: int, observed: Int32, target: Int32, print_flag=None, record=None
++) -> None:
++    """``spin_guard`` for waits whose condition is not one Int32 word (flag sets, 64-bit tokens, polled
++    planes): the caller passes the observed and target values it compares (or a count of what is missing)."""
++    if globaltimer_ns() - start_ns > cutlass.Uint64(SPIN_GUARD_NS):
++        if _elect_printer(site, print_flag):
++            base = _record_open(record, 1)
++            if base != Int64(0):
++                _record_header(base, site, Int32(-1), Int32(observed), Int32(target), Int32(0))
++                _record_word(base, 9, Int32(0))
++                _record_close(base)
++            cute.printf(
++                "MEGAMOE_SPIN_TIMEOUT site={} observed={} target={} smid={}",
++                Int32(site), Int32(observed), Int32(target), _smid(),
++            )
++        _trap()
++
++
++# -- missing-rank report ------------------------------------------------------------------------------------
++# Per rank and session, two Int32 progress words in the symmetric arena: [issued, entered]. ``issued`` is the
++# host's count of launches it has issued (stamped by a 4-byte H2D copy on a side stream, eager launches only:
++# graph replays do not advance it), ``entered`` the call id the router kernel stamps at entry. A cross-rank wait
++# that times out reads every missing rank's words over NVLink and classifies it against this rank's call id:
++#   issued < expected            -> H1: that rank's host never issued the call (host-side stall / launch-count skew)
++#   entered < expected <= issued -> H2: issued, but its GPU never started the call (stuck in an earlier kernel)
++#   entered >= expected          -> IN: it entered the call but has not published (stuck inside the router)
++
++
++@dsl_user_op
++def red_or_relaxed_sys_b32(address: Int64, value: Int32, *, loc=None, ip=None) -> None:
++    llvm.inline_asm(
++        None, [address.ir_value(), value.ir_value()], "red.relaxed.sys.global.or.b32 [$0], $1;", "l,r",
++        has_side_effects=True, asm_dialect=0, loc=loc, ip=ip,
++    )
++
++
++@dsl_user_op
++def ld_relaxed_sys_s32(address: Int64, *, loc=None, ip=None) -> Int32:
++    return Int32(
++        llvm.inline_asm(
++            T.i32(), [address.ir_value()], "ld.relaxed.sys.global.s32 $0, [$1];", "=r,l",
++            has_side_effects=True, asm_dialect=0, loc=loc, ip=ip,
++        )
++    )
++
++
++@cute.jit
++def spin_guard_ranks(
++    start_ns: cutlass.Uint64,
++    site: int,
++    word,
++    target: Int32,
++    arrived_mask,
++    progress,
++    peer_rank_ptr_mapper,
++    world_size: cutlass.Constexpr[int],
++    expected: Int32,
++    print_flag=None,
++    record=None,
++) -> None:
++    """``spin_guard`` for a wait on one arrival per rank: on timeout, besides the count, print one line per
++    rank whose bit is missing in ``arrived_mask`` (Int32 pointer, local) with its progress words read
++    remotely (``progress``: this rank's local [issued, entered] pointer; the peer mapper gives the peer's)."""
++    if globaltimer_ns() - start_ns > cutlass.Uint64(SPIN_GUARD_NS):
++        if _elect_printer(site, print_flag):
++            mask = cute.arch.load(arrived_mask, Int32, sem="relaxed", scope="sys")
++            observed = cute.arch.load(word, Int32, sem="relaxed", scope="sys")
++            base_rec = _record_open(record, 0)
++            if base_rec != Int64(0):
++                _record_header(base_rec, site, Int32(expected), observed, Int32(target), mask)
++            entries = Int32(0)
++            cute.printf(
++                "MEGAMOE_SPIN_TIMEOUT site={} observed={} target={} arrived_mask={} expected_call={} smid={}",
++                Int32(site), observed, Int32(target), mask, Int32(expected), _smid(),
++            )
++            base = progress.toint()
++            for rank in cutlass.range_constexpr(world_size):
++                if ((mask >> Int32(rank)) & Int32(1)) == Int32(0):
++                    issued = ld_relaxed_sys_s32(peer_rank_ptr_mapper.map(base, Int32(rank), Int64(0)))
++                    entered = ld_relaxed_sys_s32(peer_rank_ptr_mapper.map(base, Int32(rank), Int64(4)))
++                    verdict = Int32(3)
++                    if issued < expected:
++                        verdict = Int32(1)
++                    elif entered < expected:
++                        verdict = Int32(2)
++                    if (base_rec != Int64(0)) & (entries < Int32(RECORD_MAX_ENTRIES)):
++                        entry = base_rec + Int64(40) + Int64(entries) * Int64(16)
++                        _st_sys_s32(entry, Int32(rank))
++                        _st_sys_s32(entry + Int64(4), issued)
++                        _st_sys_s32(entry + Int64(8), entered)
++                        _st_sys_s32(entry + Int64(12), verdict)
++                    entries = entries + Int32(1)
++                    if issued < expected:
++                        cute.printf(
++                            "MEGAMOE_SPIN_MISSING site={} rank={} issued={} entered={} expected={} verdict=H1_host_never_issued",
++                            Int32(site), Int32(rank), issued, entered, Int32(expected),
++                        )
++                    elif entered < expected:
++                        cute.printf(
++                            "MEGAMOE_SPIN_MISSING site={} rank={} issued={} entered={} expected={} verdict=H2_gpu_stuck_before_call",
++                            Int32(site), Int32(rank), issued, entered, Int32(expected),
++                        )
++                    else:
++                        cute.printf(
++                            "MEGAMOE_SPIN_MISSING site={} rank={} issued={} entered={} expected={} verdict=IN_call_not_published",
++                            Int32(site), Int32(rank), issued, entered, Int32(expected),
++                        )
++            if base_rec != Int64(0):
++                _record_word(base_rec, 9, cutlass.min(entries, Int32(RECORD_MAX_ENTRIES)))
++                _record_close(base_rec)
++        _trap()
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm.py
+index a107c87..3b5fc7c 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm.py
+@@ -37,6 +37,8 @@ from ...helpers.smem_workspace import SmemWorkspace
+ from ...quant_def import CombineFormat, QuantKind
+ from ..token_protocol import TokenSrcMetadata
+ from .symmetric_buffer import SymmetricBufferDevice
++from ....common.spin_guard import globaltimer_ns, spin_guard
++from ....common.call_tail import CallTail
+ 
+ 
+ TokenBackMode = Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps", "hybrid_warps"]
+@@ -535,6 +537,11 @@ class _MetadataPushRouter(KernelComponent):
+         self._router_lane_idx = lane_idx
+         self._router_activation_scales = activation_scales
+ 
++        # vLLM-local: no remote write before every rank has finished (reset) the previous call.
++        if thread_idx == Int32(0):
++            self._call_tail.wait_previous_done(device_workspace)
++        cute.arch.sync_threads()
++
+         if cutlass.const_expr(self.router_data_cta_count == 1):
+             self._router_single_cta(topk_indices, topk_scores, smem_base)
+         else:
+@@ -996,8 +1003,10 @@ class _MetadataPushRouter(KernelComponent):
+         sizes_ready = self._device_workspace.ptr(self.sizes_ready_region)
+         iket.range_push("router.wait_sizes_ready")
+         if self._router_thread_idx == Int32(0):
++            spin_start_ns = globaltimer_ns()
+             while cute.arch.load(sizes_ready, Int32, sem="acquire", scope="sys") != Int32(self.ranks_per_node):
+                 nanosleep(150)
++                spin_guard(spin_start_ns, 30, sizes_ready, Int32(self.ranks_per_node))
+             # The acquire made the peers' rows visible to this thread's generic proxy; the bulk
+             # copy below reads them through the async proxy (fence.proxy.async.global orders the two).
+             cute.arch.fence_proxy("async.global")
+@@ -1289,8 +1298,10 @@ class _MetadataPushRouter(KernelComponent):
+         lane_idx = thread_idx % Int32(32)
+         if lane_idx == Int32(0):
+             sizes_ready = device_workspace.ptr(self.sizes_ready_region)
++            spin_start_ns = globaltimer_ns()
+             while cute.arch.load(sizes_ready, Int32, sem="acquire", scope="sys") != Int32(self.ranks_per_node):
+                 nanosleep(sleep_cycles)
++                spin_guard(spin_start_ns, 31, sizes_ready, Int32(self.ranks_per_node))
+         cute.arch.sync_warp()
+ 
+     @cute.jit
+@@ -1299,10 +1310,12 @@ class _MetadataPushRouter(KernelComponent):
+         lane_idx = thread_idx % Int32(32)
+         if lane_idx == Int32(0):
+             metadata_ready = device_workspace.ptr(self.metadata_ready_region)
++            spin_start_ns = globaltimer_ns()
+             while cute.arch.load(metadata_ready, Int32, sem="acquire", scope="sys") != Int32(
+                 self.metadata_ready_target
+             ):
+                 nanosleep(sleep_cycles)
++                spin_guard(spin_start_ns, 32, metadata_ready, Int32(self.metadata_ready_target))
+         cute.arch.sync_warp()
+ 
+     @cute.jit
+@@ -1466,6 +1479,12 @@ class TokenCommNonDeterministic(KernelComponent):
+         self._validate_configuration()
+         self._router = _MetadataPushRouter(problem_desc, impl_desc)
+         self._nvlink_barrier = NvlinkBarrier(world_size=self.world_size, barrier_id=self.grid_sync_barrier_id)
++        self._call_tail = CallTail(
++            world_size=self.world_size,
++            epoch_region="nvlink.token_comm.call_epoch",
++            signal_region="nvlink.token_comm.call_done_signal",
++        )
++        self._router._call_tail = self._call_tail
+         self._device_workspace = None
+         self._token_comm_args = None
+         self._local_rank = None
+@@ -1693,6 +1712,7 @@ class TokenCommNonDeterministic(KernelComponent):
+         self._router.register_device_workspace(workspace)
+         self._register_main_workspace(workspace)
+         self._nvlink_barrier.register_device_workspace(workspace)
++        self._call_tail.register_device_workspace(workspace)
+ 
+     @cute.jit
+     def launch_router(
+@@ -3453,6 +3473,13 @@ class TokenCommNonDeterministic(KernelComponent):
+             epilogue_grid_sync=False,
+         )
+         iket.range_pop()
++        # vLLM-local: this rank's tail state is reset and every rank passed the barrier: release the next routers.
++        if self._linear_cta_idx == Int32(0):
++            if transfer_thread_idx == Int32(0):
++                epoch = self._call_tail.read_epoch(self._device_workspace)
++                self._call_tail.signal_done(
++                    self._device_workspace, self._token_comm_args.peer_rank_ptr_mapper, epoch
++                )
+         if cutlass.const_expr(os.environ.get("MEGA_USE_NCU", "0") == "1"):
+             iket.range_push("tail.ncu_finalize")
+             self._nvlink_barrier.finalize(
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm_dedup.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm_dedup.py
+index 7ac68c0..9155fec 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm_dedup.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm_dedup.py
+@@ -44,6 +44,59 @@ from .symmetric_buffer import SymmetricBufferDevice
+ 
+ 
+ from .token_comm import TokenBackMode, TokenBackScheduleMode, TokenCommArgs  # noqa: E402
++from ...kernel_src.rubin.inference.mega.genphase_tail import GenphaseTail
++
++
++class DedupCallTail(GenphaseTail):
++    """vLLM-local: the GenPhase previous-call protocol for the dedup comm path.
++
++    The next call's router adds this call's sizes / sizes_ready / metadata_ready into every peer's
++    ``tail_reset`` counters right after entry. Without a guard, a router that starts while a peer is
++    still in the previous call's tail (before ``reset_tail_space``) has its adds erased by that reset,
++    and the peer's router then waits forever for ``sizes_ready == world_size`` (the EP group hangs).
++    Each call's tail now ends with ``signal_done`` (epoch + one done signal into every rank, after
++    the reset); the next call's router waits for every rank's done signal of the previous call
++    (``wait_previous_done``) before its first remote write. Ordering only: no computed value changes.
++    Own region names, so it never aliases the GenPhase kernel's tail state.
++    """
++
++    epoch_region = "nvlink.token_comm_dedup.call_epoch"
++    signal_region = "nvlink.token_comm_dedup.call_done_signal"
++    # Diagnostics (common/spin_guard.spin_guard_ranks): this rank's [issued, entered]
++    # call ids (host / kernel entry stamps), and one bit per rank whose sizes / metadata reached this rank.
++    progress_region = "nvlink.token_comm_dedup.call_progress"
++    sizes_mask_region = "nvlink.token_comm_dedup.sizes_arrived_mask"
++    metadata_mask_region = "nvlink.token_comm_dedup.metadata_arrived_mask"
++    # One bit per guard site: the first timed-out thread of this rank that sets it prints, the rest trap
++    # silently (spin_guard._elect_printer). Never reset: a trap ends the context.
++    printed_region = "nvlink.token_comm_dedup.guard_printed"
++    # Device-accessible address of this process's host spin-record buffer (k31_spin_guard.py), written once by the
++    # host after the workspace is carved; 0 = no records (the guards then only print and trap).
++    record_region = "nvlink.token_comm_dedup.spin_record_addr"
++
++    def register_device_workspace(self, workspace: DeviceWorkspace) -> None:
++        workspace.register(
++            self.progress_region, cutlass.Int32, (2,), buffer_space="shared", byte_alignment=16,
++            reset="zero_on_first_allocate",
++        )
++        workspace.register(self.sizes_mask_region, cutlass.Int32, (1,), buffer_space="shared", reset="tail_reset")
++        workspace.register(self.metadata_mask_region, cutlass.Int32, (1,), buffer_space="shared", reset="tail_reset")
++        workspace.register(
++            self.printed_region, cutlass.Int32, (1,), buffer_space="local", byte_alignment=16,
++            reset="zero_on_first_allocate",
++        )
++        workspace.register(
++            self.record_region, cutlass.Int64, (1,), buffer_space="local", byte_alignment=16,
++            reset="zero_on_first_allocate",
++        )
++        workspace.register(
++            self.epoch_region, cutlass.Int32, (1,), buffer_space="local", byte_alignment=16,
++            reset="zero_on_first_allocate",
++        )
++        workspace.register(
++            self.signal_region, cutlass.Int32, (2,), buffer_space="shared", byte_alignment=16,
++            reset="zero_on_first_allocate",
++        )
+ 
+ 
+ @dataclasses.dataclass(frozen=True)
+@@ -542,6 +595,18 @@ class _DedupMetadataPushRouter(KernelComponent):
+         self._router_lane_idx = lane_idx
+         self._router_smem_base = smem_base
+ 
++        # Entry stamp: this call's id (1-based) in this rank's progress word, before anything can wait.
++        if (thread_idx == Int32(0)) & (linear_cta_idx == Int32(0)):
++            cute.arch.store(
++                device_workspace.ptr(self._call_tail.progress_region) + Int32(1),
++                self._call_tail.read_epoch(device_workspace) + Int32(1), sem="relaxed", scope="sys",
++            )
++        # vLLM-local: no remote write before every rank has finished (reset) the previous call.
++        if thread_idx == Int32(0):
++            previous_done = self._call_tail.previous_done_observation(device_workspace)
++            self._call_tail.wait_previous_done(device_workspace, previous_done)
++        cute.arch.sync_threads()
++
+         if cutlass.const_expr(self.router_data_cta_count == 1):
+             self._router_single_cta(topk_indices, topk_scores, smem_base)
+         else:
+@@ -692,8 +757,11 @@ class _DedupMetadataPushRouter(KernelComponent):
+             iket.range_push("router.wait_source_base")
+             source_base_ready = self._device_workspace.ptr(self.source_base_ready_region)
+             if self._router_thread_idx == Int32(0):
++                spin_start_ns = globaltimer_ns()
+                 while cute.arch.load(source_base_ready, Int32, sem="acquire", scope="gpu") != Int32(1):
+                     nanosleep(150)
++                    spin_guard(spin_start_ns, 23, source_base_ready, Int32(1), print_flag=self._device_workspace.ptr(self._call_tail.printed_region),
++                    record=self._device_workspace.ptr(self._call_tail.record_region))
+             cute.arch.sync_threads()
+             iket.range_pop()
+ 
+@@ -733,10 +801,13 @@ class _DedupMetadataPushRouter(KernelComponent):
+         histogram_done = self._device_workspace.ptr(self.router_histogram_done_region)
+         iket.range_push("router.wait_histogram")
+         if self._router_thread_idx == Int32(0):
++            spin_start_ns = globaltimer_ns()
+             while cute.arch.load(histogram_done, Int32, sem="acquire", scope="gpu") != Int32(
+                 self.router_data_cta_count
+             ):
+                 nanosleep(150)
++                spin_guard(spin_start_ns, 24, histogram_done, Int32(self.router_data_cta_count), print_flag=self._device_workspace.ptr(self._call_tail.printed_region),
++                    record=self._device_workspace.ptr(self._call_tail.record_region))
+         cute.arch.sync_threads()
+         iket.range_pop()
+ 
+@@ -782,12 +853,18 @@ class _DedupMetadataPushRouter(KernelComponent):
+         sorted_metadata_ready = self._device_workspace.ptr(self.sorted_metadata_ready_region)
+         push_table_ready = self._device_workspace.ptr(self.push_table_ready_region)
+         if self._router_thread_idx == Int32(0):
++            spin_start_ns = globaltimer_ns()
+             while cute.arch.load(sorted_metadata_ready, Int32, sem="acquire", scope="gpu") != Int32(
+                 self.router_data_cta_count
+             ):
+                 nanosleep(150)
++                spin_guard(spin_start_ns, 25, sorted_metadata_ready, Int32(self.router_data_cta_count), print_flag=self._device_workspace.ptr(self._call_tail.printed_region),
++                    record=self._device_workspace.ptr(self._call_tail.record_region))
++            spin_start_ns = globaltimer_ns()
+             while cute.arch.load(push_table_ready, Int32, sem="acquire", scope="gpu") != Int32(1):
+                 nanosleep(150)
++                spin_guard(spin_start_ns, 26, push_table_ready, Int32(1), print_flag=self._device_workspace.ptr(self._call_tail.printed_region),
++                    record=self._device_workspace.ptr(self._call_tail.record_region))
+         cute.arch.sync_threads()
+ 
+         source_expert_base = self._device_workspace.tensor(self.source_expert_base_region)
+@@ -871,10 +948,15 @@ class _DedupMetadataPushRouter(KernelComponent):
+         # Keep notifier threads behind the leader's system fence.
+         cute.arch.sync_threads()
+         metadata_ready_address = self._device_workspace.ptr(self.metadata_ready_region).toint()
++        metadata_mask_address = self._device_workspace.ptr(self._call_tail.metadata_mask_region).toint()
+         rank_round_count = ceil_div(self.world_size, block_thread_count)
+         for rank_round in cutlass.range_constexpr(rank_round_count):
+             destination_rank = Int32(rank_round * block_thread_count) + self._router_thread_idx
+             if destination_rank < Int32(self.world_size):
++                red_or_relaxed_sys_b32(
++                    self._peer_rank_ptr_mapper.map(metadata_mask_address, destination_rank, Int64(0)),
++                    Int32(1) << Int32(self._router_local_rank),
++                )
+                 red_add_relaxed_sys_s32(
+                     self._peer_rank_ptr_mapper.map(metadata_ready_address, destination_rank, Int64(0)), Int32(1)
+                 )
+@@ -913,10 +995,15 @@ class _DedupMetadataPushRouter(KernelComponent):
+                 cute.arch.fence_acq_rel_sys()
+             cute.arch.sync_threads()
+             ready_address = self._device_workspace.ptr(self.sizes_ready_region).toint()
++            mask_address = self._device_workspace.ptr(self._call_tail.sizes_mask_region).toint()
+             ready_round_count = ceil_div(self.world_size, block_thread_count)
+             for ready_round in cutlass.range_constexpr(ready_round_count):
+                 destination_rank = Int32(ready_round * block_thread_count) + self._router_thread_idx
+                 if destination_rank < Int32(self.world_size):
++                    red_or_relaxed_sys_b32(
++                        self._peer_rank_ptr_mapper.map(mask_address, destination_rank, Int64(0)),
++                        Int32(1) << Int32(self._router_local_rank),
++                    )
+                     red_add_relaxed_sys_s32(
+                         self._peer_rank_ptr_mapper.map(ready_address, destination_rank, Int64(0)), Int32(1)
+                     )
+@@ -942,8 +1029,18 @@ class _DedupMetadataPushRouter(KernelComponent):
+         sizes_ready = self._device_workspace.ptr(self.sizes_ready_region)
+         iket.range_push("router.wait_sizes_ready")
+         if self._router_thread_idx == Int32(0):
++            spin_start_ns = globaltimer_ns()
+             while cute.arch.load(sizes_ready, Int32, sem="acquire", scope="sys") != Int32(self.world_size):
+                 nanosleep(150)
++                spin_guard_ranks(
++                    spin_start_ns, 20, sizes_ready, Int32(self.world_size),
++                    self._device_workspace.ptr(self._call_tail.sizes_mask_region),
++                    self._device_workspace.ptr(self._call_tail.progress_region),
++                    self._peer_rank_ptr_mapper, self.world_size,
++                    self._call_tail.read_epoch(self._device_workspace) + Int32(1),
++                    print_flag=self._device_workspace.ptr(self._call_tail.printed_region),
++                    record=self._device_workspace.ptr(self._call_tail.record_region),
++                )
+         cute.arch.mbarrier_init_fence()
+         cute.arch.sync_threads()
+         iket.range_pop()
+@@ -1332,8 +1429,11 @@ class _DedupMetadataPushRouter(KernelComponent):
+         lane_idx = thread_idx % Int32(32)
+         if lane_idx == Int32(0):
+             sizes_ready = device_workspace.ptr(self.sizes_ready_region)
++            spin_start_ns = globaltimer_ns()
+             while cute.arch.load(sizes_ready, Int32, sem="acquire", scope="sys") != Int32(self.world_size):
+                 nanosleep(sleep_cycles)
++                spin_guard(spin_start_ns, 21, sizes_ready, Int32(self.world_size), print_flag=device_workspace.ptr(self._call_tail.printed_region),
++                    record=device_workspace.ptr(self._call_tail.record_region))
+         cute.arch.sync_warp()
+ 
+     @cute.jit
+@@ -1342,10 +1442,13 @@ class _DedupMetadataPushRouter(KernelComponent):
+         lane_idx = thread_idx % Int32(32)
+         if lane_idx == Int32(0):
+             metadata_ready = device_workspace.ptr(self.metadata_ready_region)
++            spin_start_ns = globaltimer_ns()
+             while cute.arch.load(metadata_ready, Int32, sem="acquire", scope="sys") != Int32(
+                 self.metadata_ready_target
+             ):
+                 nanosleep(sleep_cycles)
++                spin_guard(spin_start_ns, 22, metadata_ready, Int32(self.metadata_ready_target), print_flag=device_workspace.ptr(self._call_tail.printed_region),
++                    record=device_workspace.ptr(self._call_tail.record_region))
+         cute.arch.sync_warp()
+ 
+     @cute.jit
+@@ -1463,6 +1566,8 @@ class TokenCommDedup(KernelComponent):
+         self._validate_configuration()
+         self._router = _DedupMetadataPushRouter(problem_desc, impl_desc)
+         self._nvlink_barrier = NvlinkBarrier(world_size=self.world_size, barrier_id=self.grid_sync_barrier_id)
++        self._call_tail = DedupCallTail(world_size=self.world_size)
++        self._router._call_tail = self._call_tail
+         self._device_workspace = None
+         self._token_comm_args = None
+         self._local_rank = None
+@@ -1694,6 +1799,7 @@ class TokenCommDedup(KernelComponent):
+         self._router.register_device_workspace(workspace)
+         self._register_main_workspace(workspace)
+         self._nvlink_barrier.register_device_workspace(workspace)
++        self._call_tail.register_device_workspace(workspace)
+ 
+     @cute.jit
+     def launch_router(
+@@ -2322,6 +2428,7 @@ class TokenCommDedup(KernelComponent):
+                 if (metadata.is_last_copy != Int32(0)) and (metadata.dst_token_cnt > Int32(1)):
+                     iket.range_push("token_back.wait_fc2_warp_prefix")
+                     wait_sleep_ns = Int32(self.fc2_done_wait_sleep_ns)
++                    spin_start_ns = globaltimer_ns()
+                     while completed_expert_prefix <= local_expert:
+                         prefix_base = (completed_expert_prefix // Int32(32)) * Int32(32)
+                         checked_expert = prefix_base + Int32(31) - lane_idx
+@@ -2338,6 +2445,11 @@ class TokenCommDedup(KernelComponent):
+                         if completed_expert_prefix <= local_expert:
+                             nanosleep(wait_sleep_ns)
+                             wait_sleep_ns = cutlass.min(wait_sleep_ns * Int32(2), Int32(self.fc2_done_wait_sleep_max_ns))
++                            spin_guard_value(
++                                spin_start_ns, 27, completed_expert_prefix, local_expert + Int32(1),
++                                print_flag=self._device_workspace.ptr(self._call_tail.printed_region),
++                    record=self._device_workspace.ptr(self._call_tail.record_region),
++                            )
+                     # Order every lane's fc2_done acquire before the TMA that reads the completed copies.
+                     cute.arch.sync_warp()
+                     iket.range_pop()
+@@ -2560,6 +2672,13 @@ class TokenCommDedup(KernelComponent):
+             epilogue_grid_sync=False,
+         )
+         iket.range_pop()
++        # vLLM-local: every rank has reset its tail span (barrier above): release the next call's routers.
++        if self._linear_cta_idx == Int32(0):
++            if transfer_thread_idx == Int32(0):
++                epoch = self._call_tail.read_epoch(self._device_workspace)
++                self._call_tail.signal_done(
++                    self._device_workspace, self._token_comm_args.peer_rank_ptr_mapper, epoch
++                )
+         if cutlass.const_expr(os.environ.get("MEGA_USE_NCU", "0") == "1"):
+             iket.range_push("tail.ncu_finalize")
+             self._nvlink_barrier.finalize(
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/dsl_helpers.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/dsl_helpers.py
+index bca9990..33d6f65 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/dsl_helpers.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/dsl_helpers.py
+@@ -10,6 +10,7 @@ import cutlass
+ import cutlass.cute as cute
+ from cutlass.cute.typing import Pointer
+ from cutlass.cutlass_dsl import Boolean, Int16, Int32
++from ...common.spin_guard import globaltimer_ns, spin_guard_value
+ 
+ 
+ @cute.jit
+@@ -102,9 +103,11 @@ def spin_wait(
+ 
+     if wait_required:
+         value = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
++        spin_start_ns = globaltimer_ns()
+         while not condition(value):
+             nanosleep(sleep_cycles)
+             value = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
++            spin_guard_value(spin_start_ns, 70, Int32(value), Int32(-1))
+ 
+ 
+ class ReadyFlag:
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/software_sync.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/software_sync.py
+index 50bf08e..2543027 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/software_sync.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/software_sync.py
+@@ -6,6 +6,7 @@ from cutlass._mlir.dialects import llvm
+ from cutlass.cutlass_dsl import Int32, Int64
+ 
+ from .device_workspace import DeviceWorkspace
++from ...common.spin_guard import globaltimer_ns, spin_guard
+ from ...common.ptx_helpers import red_add_relaxed_sys_s32
+ 
+ 
+@@ -195,13 +196,14 @@ class NvlinkBarrier(SoftwareGridSync):
+                     scope="gpu",
+                 )
+                 local_signal = self._signal + signal_phase
++                spin_start_ns = globaltimer_ns()
+                 while cute.arch.load(
+                     local_signal,
+                     Int32,
+                     sem="acquire",
+                     scope="sys",
+                 ) != signal_target:
+-                    pass
++                    spin_guard(spin_start_ns, 10, local_signal, signal_target)
+ 
+         if cutlass.const_expr(epilogue_grid_sync):
+             self.sync(
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/topk_reduce.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/topk_reduce.py
+index f97d08c..65c0a83 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/topk_reduce.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/helpers/topk_reduce.py
+@@ -35,6 +35,7 @@ from flashinfer.moe_ep.batch_invariant.nvfp4_device import PackedF32
+ from ...common.megamoe_constants import Nvfp4E2M1RcpLimit
+ from ...common.dsl_helpers import mark_alignment
+ from ...common.ptx_helpers import cvt_e2m1_to_fp32_cvt_ptx, cvt_e2m1_to_fp32_optimal_ptx, nanosleep
++from ...common.spin_guard import globaltimer_ns, spin_guard, spin_guard_value
+ 
+ 
+ 
+@@ -904,11 +905,13 @@ class TopkReduce:
+             stale = Int64(0)
+             for k in cutlass.range_constexpr(num_topk):
+                 stale = stale | _zero_half_mask(words[2 * k]) | _zero_half_mask(words[2 * k + 1])
++            spin_start_ns = globaltimer_ns()
+             while stale != Int64(0):
+                 # Launched while the producer's last tiles still stream: one short sleep
+                 # per round, then every stale slot is reloaded at once (never one sleep
+                 # per slot, which would serialize the latency over the top-k).
+                 nanosleep(128)
++                spin_guard_value(spin_start_ns, 72, Int32(stale & Int64(0xFFFFFFFF)), Int32(0))
+                 for k in cutlass.range_constexpr(num_topk):
+                     if (_zero_half_mask(words[2 * k]) | _zero_half_mask(words[2 * k + 1])) != Int64(0):
+                         low, high = ld_relaxed_sys_v2_b64(terms[k, None].iterator.toint())
+@@ -981,8 +984,10 @@ class TopkReduce:
+             cute.arch.griddepcontrol_wait()
+         else:
+             counter = producer_done.iterator
++            spin_start_ns = globaltimer_ns()
+             while cute.arch.load(counter, Int32, sem="acquire", scope="gpu") < Int32(self.producer_arrivals):
+                 nanosleep(32)
++                spin_guard(spin_start_ns, 74, counter, Int32(self.producer_arrivals))
+             cute.arch.store(counter, Int32(0), sem="relaxed", scope="gpu")
+             cute.arch.fence_acq_rel_gpu()
+ 
+@@ -1097,8 +1102,10 @@ class TopkReduce:
+             stale = Int64(0)
+             for k in cutlass.range_constexpr(num_topk):
+                 stale = stale | _zero_half_mask(words[2 * k]) | _zero_half_mask(words[2 * k + 1])
++            spin_start_ns = globaltimer_ns()
+             while stale != Int64(0):
+                 nanosleep(128)
++                spin_guard_value(spin_start_ns, 73, Int32(stale & Int64(0xFFFFFFFF)), Int32(0))
+                 for k in cutlass.range_constexpr(num_topk):
+                     if (_zero_half_mask(words[2 * k]) | _zero_half_mask(words[2 * k + 1])) != Int64(0):
+                         low, high = ld_relaxed_sys_v2_b64(terms[k, None].iterator.toint())
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/genphase_tail.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/genphase_tail.py
+index a4db559..d3581da 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/genphase_tail.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/genphase_tail.py
+@@ -26,6 +26,7 @@ from cutlass.cutlass_dsl import Int32, Int64
+ 
+ from .....helpers.device_workspace import DeviceWorkspace
+ from ......common.ptx_helpers import red_add_relaxed_sys_s32
++from ......common.spin_guard import globaltimer_ns, spin_guard
+ 
+ 
+ class GenphaseTail:
+@@ -92,8 +93,9 @@ class GenphaseTail:
+             )
+         cute.arch.store(workspace.ptr(self.epoch_region), epoch + Int32(1), sem="relaxed", scope="gpu")
+         local_signal = workspace.ptr(self.signal_region) + signal_phase
++        spin_start_ns = globaltimer_ns()
+         while cute.arch.load(local_signal, Int32, sem="acquire", scope="sys") != signal_target:
+-            pass
++            spin_guard(spin_start_ns, 50, local_signal, signal_target)
+ 
+     @cute.jit
+     def signal_done(self, workspace: DeviceWorkspace, peer_rank_ptr_mapper, epoch: Int32) -> None:
+@@ -153,5 +155,7 @@ class GenphaseTail:
+         if (status >> Int32(1)) != Int32(0):
+             signal_target = Int32(0)
+         local_signal = workspace.ptr(self.signal_region) + signal_phase
++        spin_start_ns = globaltimer_ns()
+         while observed != signal_target:
+             observed = cute.arch.load(local_signal, Int32, sem="acquire", scope="sys")
++            spin_guard(spin_start_ns, 51, local_signal, signal_target)
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/work_id_claim.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/work_id_claim.py
+index 7d95415..13e3245 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/work_id_claim.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/work_id_claim.py
+@@ -11,6 +11,7 @@ from cutlass._mlir.dialects import nvvm as _nvvm
+ from cutlass.cutlass_dsl import Boolean, Int32, Int64, extract_mlir_values, new_from_mlir_values
+ 
+ from ....common.ptx_helpers import mbarrier_arrive_expect_tx_on_peer, nanosleep, store_i32_to_peer_cluster_smem_async
++from ....common.spin_guard import globaltimer_ns, spin_guard_value
+ 
+ 
+ class GridStrideWorkIdState:
+@@ -659,6 +660,7 @@ def _claim_fixed_group_fallback_work_id(
+ 
+         if work_id_state.in_group_idx == Int32(0):
+             all_members_consumed = Boolean(False)
++            spin_start_ns = globaltimer_ns()
+             while not all_members_consumed:
+                 observed_token = work_id_state.previous_token
+                 if lane_idx < Int32(work_id_state.split_factor):
+@@ -670,6 +672,7 @@ def _claim_fixed_group_fallback_work_id(
+                 all_members_consumed = ready_mask == Int32(-1)
+                 if not all_members_consumed:
+                     nanosleep(500)
++                    spin_guard_value(spin_start_ns, 80, ready_mask, Int32(-1))
+ 
+             claimed_work_id = Int32(0)
+             if lane_idx == Int32(0):
+@@ -685,6 +688,7 @@ def _claim_fixed_group_fallback_work_id(
+             work_id_state.next_generation = work_id_state.next_generation + Int32(1)
+         else:
+             token = work_id_state.previous_token
++            spin_start_ns = globaltimer_ns()
+             while token == work_id_state.previous_token:
+                 token_high = Int32(0)
+                 token_low = Int32(0)
+@@ -697,6 +701,7 @@ def _claim_fixed_group_fallback_work_id(
+                 token = (Int64(token_high) << Int64(32)) | (Int64(token_low) & Int64(0xFFFFFFFF))
+                 if token == work_id_state.previous_token:
+                     nanosleep(500)
++                    spin_guard_value(spin_start_ns, 81, Int32(token & Int64(0xFFFFFFFF)), Int32(-1))
+             claimed_payload = Int32(token & Int64(0xFFFFFFFF))
+             if lane_idx == Int32(0):
+                 cute.arch.store(group_token_pointer + work_id_state.in_group_idx, token, sem="relaxed", scope="gpu")

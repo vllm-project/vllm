@@ -1567,7 +1567,8 @@ def finalize_model_weights(
     after all of its submodules. Every load and update path finishes here.
 
     Quantization methods and the submodules of quantized layers are skipped:
-    their quant method processes them, in the loader's per-layer pass.
+    their quant method processes them, in the loader's per-layer pass. So are
+    modules marked `defer_weight_processing`: their model runs the hook itself.
     """
     from vllm.model_executor.layers.attention import is_deferred_attention_layer
     from vllm.model_executor.layers.quantization.base_config import (
@@ -1591,6 +1592,8 @@ def finalize_model_weights(
     for module in children_first(model):
         if isinstance(module, QuantizeMethodBase):
             continue
+        if getattr(module, "defer_weight_processing", False):
+            continue  # the model processes it itself (e.g. dense DWDP load windows)
         hook = getattr(module, "process_weights_after_loading", None)
         if callable(hook):
             # only attention hooks need offloaded weights on the device

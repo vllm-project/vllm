@@ -186,11 +186,20 @@ def _mega_moe_may_use_deep_gemm(
     kimi = sys.modules.get("vllm.models.kimi_k3.nvidia.model")
     minimax = sys.modules.get("vllm.models.minimax_m3.nvidia.model")
     glm = sys.modules.get("vllm.models.glm5next.common.model")
-    return (
+    if not (
         (kimi is not None and isinstance(module, kimi.KimiMoE))
         or (minimax is not None and isinstance(module, minimax.MiniMaxM3MoE))
         or (glm is not None and isinstance(module, glm.Glm5NextMoE))
-    ) and module.use_mega_moe
+    ) or not module.use_mega_moe:
+        return False
+    # The SM107 MegaMoE experts of flashinfer_moe_ep_cutedsl run their own kernels
+    # (compiled and warmed at load), not DeepGEMM.
+    sm107 = sys.modules.get(
+        "vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_sm107.experts"
+    )
+    return sm107 is None or not isinstance(
+        getattr(module, "experts", None), sm107.Sm107MegaMoEExperts
+    )
 
 
 FP8_GEMM_NT_WARMUP_CACHE: set[torch.Size] = set()

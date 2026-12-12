@@ -1,0 +1,73 @@
+Subject: [PATCH 21] sm107 MegaMoE genphase: one-store SF-refine item
+
+Feature: RF1S
+Generation: genphase (flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src)
+
+ImplDesc ``refine_onestore`` (default off; LL scale-factor transport only): each token_comm SF-refine item
+(128 rows x one column part) builds its part's atoms in the group's staging tile and leaves as one bulk store
+instead of refine_item_runs serial (permute, fence, barrier, 2 KB store, read wait, barrier) runs. Same bytes
+at the same canonical addresses (bitwise). Kernel-name tag _rf1s.
+---
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
+index 1f79705..e6ff1d3 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
+@@ -807,6 +807,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
+             )
+             + ("_tanhsigmoid" if self.epilogue.use_tanh_sigmoid else "")
+             + ("_exs" if getattr(self.scheduler, "exhausted_skip", False) else "")
++            + ("_rf1s" if getattr(self.token_comm, "refine_onestore", False) else "")
+         )
+ 
+     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
+index f717170..a6e46eb 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
+@@ -406,6 +406,12 @@ class GenphaseTokenComm(KernelComponent):
+         # dependent LL round trip off the sort -> metadata -> refine chain that gates the main kernel's routed
+         # stream. ImplDesc ``sort_score_preload`` (default off = the previous build); kernel-name tag _sspre.
+         self.sort_score_preload = self.apply_topk_at_fc1 and bool(impl_desc.get("sort_score_preload", False))
++        # vLLM-local: ImplDesc ``refine_onestore`` (default off = the refine_item_runs serial runs):
++        # on the LL scale-factor transport each refine item (one 128-row block, one column part) builds all of its
++        # atoms in the group's staging tile and leaves as ONE bulk store (the part's atoms are contiguous in the
++        # canonical pool). Same bytes at the same addresses (bitwise); kernel-name tag _rf1s. Needs the LL
++        # transport (ignored with sf_plain_transport).
++        self.refine_onestore = bool(impl_desc.get("refine_onestore", False)) and not self.sf_plain_transport
+ 
+         self._validate_configuration()
+         # The exchange stages the caller's whole top-k plane (and scores) in SMEM next
+@@ -3219,7 +3225,32 @@ class GenphaseTokenComm(KernelComponent):
+                             value = poll_ll_word(row_address + Int64(w * 8), sf_tag)
+                             words[w] = (Int64(sf_tag) << Int64(32)) | (Int64(value) & Int64(0xFFFFFFFF))
+ 
+-        for part_run in cutlass.range_constexpr(item_runs):
++        if cutlass.const_expr(self.refine_onestore):
++            # One-store item: every thread holds its words, so the staging tile is free. Word t of the part's atom w
++            # goes to int32 t + 128 w of the tile: the part's atoms, in pool order, contiguous.
++            cute.arch.barrier(barrier_id=group_barrier, number_of_threads=group_threads)
++            part_atoms_flat = cute.make_tensor(
++                cute.recast_ptr(staging[group_idx, 0, None].iterator, dtype=cutlass.Int32),
++                cute.make_layout((128 * item_words,)),
++            )
++            for ow in cutlass.range_constexpr(item_words):
++                part_atoms_flat[thread_in_group + Int32(ow * 128)] = Int32(words[ow] & Int64(0xFFFFFFFF))
++            cute.arch.fence_proxy("async.shared", space="cta")
++            cute.arch.barrier(barrier_id=group_barrier, number_of_threads=group_threads)
++            first_run = part * Int32(self.refine_item_runs)
++            part_live_atoms = cutlass.min(
++                Int32(item_words), Int32(self.refine_total_atoms) - first_run * Int32(self.refine_atoms_per_stage)
++            )
++            onestore_destination = cute.domain_offset(
++                (sf_row_begin, first_run * Int32(columns_per_run * sf_vec_size)), canonical
++            )
++            if thread_in_group // Int32(32) == Int32(0):
++                with cute.arch.elect_one():
++                    cp_async_bulk_s2g(
++                        onestore_destination.iterator, staging[group_idx, 0, None].iterator, part_live_atoms * Int32(512)
++                    )
++            cute.arch.cp_async_bulk_commit_group()
++        for part_run in cutlass.range_constexpr(0 if self.refine_onestore else item_runs):
+             run = part * Int32(self.refine_item_runs) + Int32(part_run)
+             # Group-uniform: the whole group works on one item.
+             if run < Int32(self.refine_run_count):

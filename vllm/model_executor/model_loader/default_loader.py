@@ -21,6 +21,7 @@ from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.ep_weight_filter import (
+    LayerExpertIds,
     compute_eplb_local_expert_ids,
     compute_local_expert_ids,
 )
@@ -93,7 +94,7 @@ class DefaultModelLoader(BaseModelLoader):
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
-        self.local_expert_ids: set[int] | None = None
+        self.local_expert_ids: set[int] | LayerExpertIds | None = None
         self.ep_filter_enabled = False
         # Set in load_weights when --mm-encoder-only; used to drop LM-only shards.
         self._encoder_only_lm_prefixes: tuple[str, ...] | None = None
@@ -573,6 +574,12 @@ class DefaultModelLoader(BaseModelLoader):
                 self.load_config.safetensors_load_strategy = "torchao"
 
         self._init_ep_weight_filter(model, model_config)
+        # A model may hold a different expert subset than its EP slice (e.g. the
+        # SM107 MegaMoE's redundant slots, or expert DWDP keeping half of the
+        # EP-local experts per layer): it narrows the filter.
+        restrict = getattr(model, "restrict_local_expert_ids", None)
+        if self.local_expert_ids is not None and callable(restrict):
+            self.local_expert_ids = restrict(self.local_expert_ids)
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))

@@ -35,7 +35,7 @@ from ..common.primitives import (
     warp_sum,
     zeros,
 )
-from .kernel import mul_rn, reciprocal, record_row, sqrt_approx, triton_sigmoid
+from .recover import mul_rn, reciprocal, record_row, sqrt_approx, triton_sigmoid
 from .wide import (
     ACCUMULATORS,
     CTAS_PER_SM,

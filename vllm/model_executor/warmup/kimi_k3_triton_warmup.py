@@ -236,3 +236,25 @@ def kimi_k3_triton_warmup(worker: Worker) -> None:
 
     _warm_attn_res(worker)
     _warm_recurrent_kda(layer, worker.model_config.dtype)
+    if getattr(layer, "specialized_prefill", False):
+        # sm107_specialized prefill selected: its KDA prefill kernels (JIT
+        # extensions and Triton variants the dummy runs never reach).
+        from vllm.models.kimi_k3.nvidia.specialized_prefill.warmup import (
+            warm_prefill_glue,
+        )
+
+        try:
+            warm_prefill_glue(worker, layer)
+        except Exception:  # never block startup; the JIT monitor flags misses
+            logger.warning("Kimi-K3 specialized prefill warmup failed.", exc_info=True)
+    if getattr(layer, "_segscan_bufs", None) is not None:
+        # KDA prefill cores (sm107_specialized, or MambaConfig.prefill_backend
+        # flashkda_segscan): the segment scan's Triton kernel.
+        from vllm.models.kimi_k3.nvidia.specialized_prefill.warmup import (
+            warm_kda_prefill_cores,
+        )
+
+        try:
+            warm_kda_prefill_cores(layer)
+        except Exception:  # never block startup; the JIT monitor flags misses
+            logger.warning("Kimi-K3 KDA prefill core warmup failed.", exc_info=True)

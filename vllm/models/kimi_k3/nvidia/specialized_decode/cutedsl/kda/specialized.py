@@ -53,7 +53,7 @@ from ..common.primitives import (
     warp_sum,
     zeros,
 )
-from .kernel import (
+from .recover import (
     div_full,
     mul_rn,
     reciprocal,

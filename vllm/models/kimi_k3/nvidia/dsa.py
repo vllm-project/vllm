@@ -12,13 +12,21 @@ and `weights_proj` into the merged `wkv_index`.
 """
 
 import math
+from collections.abc import Callable
+from functools import partial
 from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    CUDAGraphMode,
+    VllmConfig,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -55,6 +63,13 @@ from vllm.models.kimi_k3.nvidia.mla import (
     _GATE_MULTI_STREAM_TOKEN_THRESHOLD,
     _gate_sigmoid_mul,
 )
+from vllm.models.kimi_k3.nvidia.mxfp8 import (
+    PackedMxfp8Linear,
+    can_pack_mxfp8,
+    takes_mxfp8_activation,
+)
+from vllm.models.kimi_k3.nvidia.mxfp8 import selected as mxfp8_selected
+from vllm.models.kimi_k3.nvidia.ops import mxfp8_act, prefill_glue
 from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
     init_dcp_topk_merge,
     register_one_round_exchange,
@@ -473,6 +488,11 @@ class KimiK3DSAAttention(nn.Module):
     backend consumes the top-k indices.
     """
 
+    # GEMM-AR o_proj: False hands back a view of the GEMM-AR workspace (no
+    # copy; bitwise). Set by the decoder layer, which then copies the output only
+    # where it keeps it past the next GEMM-AR (model.gemm_ar_alias_out).
+    gemm_ar_copy_out = True
+
     def __init__(
         self,
         config: KimiLinearConfig,
@@ -489,6 +509,7 @@ class KimiK3DSAAttention(nn.Module):
         reduce_results: bool = True,
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream: torch.cuda.Stream | None = None,
+        run_gemm_rs_ar: bool = False,
     ) -> None:
         super().__init__()
         if config.dsa_config is None:
@@ -521,6 +542,14 @@ class KimiK3DSAAttention(nn.Module):
         self.scaling = self.qk_head_dim**-0.5
         self.max_position_embeddings = config.max_position_embeddings
 
+        # sm107_specialized prefill: the q_a / kv_a norms and the output gate run
+        # their bitwise row-parallel twins on prefill-sized batches.
+        self.specialized_prefill = prefill_glue.selected(
+            get_current_vllm_config_or_none()
+        )
+        norm_cls = (
+            prefill_glue.KimiRowsRMSNorm if self.specialized_prefill else RMSNorm
+        )
         if self.q_lora_rank is not None:
             self.fused_qkv_a_proj = MergedColumnParallelLinear(
                 self.hidden_size,
@@ -530,7 +559,7 @@ class KimiK3DSAAttention(nn.Module):
                 prefix=f"{prefix}.fused_qkv_a_proj",
                 disable_tp=True,
             )
-            self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
+            self.q_a_layernorm = norm_cls(self.q_lora_rank, eps=config.rms_norm_eps)
             self.q_b_proj = ColumnParallelLinear(
                 self.q_lora_rank,
                 self.num_heads * self.qk_head_dim,
@@ -553,7 +582,7 @@ class KimiK3DSAAttention(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.q_proj",
             )
-        self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
+        self.kv_a_layernorm = norm_cls(self.kv_lora_rank, eps=config.rms_norm_eps)
         self.kv_b_proj = ColumnParallelLinear(
             self.kv_lora_rank,
             self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
@@ -569,6 +598,20 @@ class KimiK3DSAAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        # The fused GEMM-RS/AR o_proj (as the dense Kimi-K3 MLA and KDA layers),
+        # when the model binds it for this layer (`model.dsa_runs_gemm_rs_ar`:
+        # the sm107_specialized prefill without a specialized decode).
+        self.gemm_rs_ar = None
+        if run_gemm_rs_ar:
+            from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
+                get_gemm_rs_ar,
+            )
+
+            gemm_rs_ar = get_gemm_rs_ar()
+            if gemm_rs_ar.can_run(self.o_proj):
+                self.gemm_rs_ar = gemm_rs_ar
+            else:
+                gemm_rs_ar.warn_incompatible_projection()
 
         # Full-attention layers are NoPE; the rope path below only runs for
         # checkpoints whose MLA uses positional encoding (GPT-J interleaved
@@ -697,6 +740,9 @@ class KimiK3DSAAttention(nn.Module):
             q_b_proj=self.q_b_proj if self.q_lora_rank is not None else None,
             q_proj=self.q_proj if self.q_lora_rank is None else None,
             g_proj=self.g_proj if (hasattr(self, "g_proj")) else None,
+            gate_sigmoid_mul=prefill_glue.eager_gate_sigmoid_mul
+            if self.specialized_prefill
+            else None,
             indexer=self.dsa_indexer,
             indexer_rotary_emb=self.rotary_emb,
             is_sparse=True,
@@ -741,8 +787,27 @@ class KimiK3DSAAttention(nn.Module):
         )
         self.aux_stream = aux_stream
         self._gate_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
-        # Set by pack_projections(): the packed input and query weights.
-        self._packed: list[torch.Tensor] | None = None
+        # Set by pack_projections(): the packed input and query projections.
+        self._packed: list[Callable[[torch.Tensor], torch.Tensor]] | None = None
+        # sm107_specialized (prefill or decode): online-MXFP8 projections pack
+        # into MXFP8 GEMMs and take producer-fused MXFP8 activations.
+        self._mxfp8_producers = mxfp8_selected(vllm_config)
+        # (input shared by the packed projection and g_proj, fused output gate)
+        self._mxfp8_acts: tuple[bool, bool] | None = None
+
+    def dwdp_resident_linears(self) -> list[nn.Module]:
+        """The linears post-load processing reads whole (`pack_projections`'
+        groups, MLA's `kv_b_proj` absorption): construction-time non-expert DWDP
+        keeps them resident (`dense_dwdp.install` shards them after packing)."""
+        indexer = cast(Any, self.dsa_indexer)
+        linears = (
+            getattr(self, "fused_qkv_a_proj", None),
+            indexer.wkv_index,
+            getattr(self, "q_b_proj", None),
+            indexer.wq_index,
+            self.kv_b_proj,
+        )
+        return [linear for linear in linears if linear is not None]
 
     def pack_projections(self) -> None:
         """Enable the fused forward (as DeepseekV32Attention): pack
@@ -774,23 +839,38 @@ class KimiK3DSAAttention(nn.Module):
             (self.fused_qkv_a_proj, indexer.wkv_index),
             (self.q_b_proj, indexer.wq_index),
         )
-        if not all(
+        unquantized = all(
             isinstance(linear.quant_method, UnquantizedLinearMethod)
             for linears in groups
             for linear in linears
-        ):
+        )
+        # sm107_specialized: online-MXFP8 projections pack their FP8 rows and
+        # E8M0 scale rows into one MXFP8 GEMM per group (bitwise the per-linear
+        # GEMMs, nvidia/mxfp8.PackedMxfp8Linear).
+        mxfp8 = (
+            not unquantized
+            and self._mxfp8_producers
+            and all(can_pack_mxfp8(group) for group in groups)
+        )
+        if not (unquantized or mxfp8):
             return
         self._packed = []
         for linears in groups:
+            if mxfp8:
+                self._packed.append(PackedMxfp8Linear(linears))
+                continue
             packed = torch.cat([linear.weight.data for linear in linears])
             rows = [linear.weight.shape[0] for linear in linears]
             for linear, view in zip(linears, packed.split(rows)):
                 linear.weight.data = view
             request_low_latency_warmup(packed)
-            self._packed.append(packed)
+            self._packed.append(partial(low_latency_linear, weight=packed))
         if self.aux_stream is not None:
             self._gate_events = (torch.cuda.Event(), torch.cuda.Event())
-        logger.info_once("Kimi K3.1 DSA layers use the fused forward.")
+        logger.info_once(
+            "Kimi K3.1 DSA layers use the fused forward (%s projections).",
+            "MXFP8" if mxfp8 else "BF16",
+        )
 
     def forward(
         self,
@@ -798,7 +878,22 @@ class KimiK3DSAAttention(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         if self._packed is None:
-            return self.mla_attn(positions, hidden_states)
+            if self.gemm_rs_ar is None:
+                return self.mla_attn(positions, hidden_states)
+            return self._o_proj(
+                self.mla_attn(positions, hidden_states, skip_o_proj=True)
+            )
+        # Online MXFP8 (sm107_specialized): the packed input projection and
+        # g_proj share one quantization of the layer input, and the output gate
+        # writes o_proj's MXFP8 input (ops/mxfp8_act.py).
+        if self._mxfp8_acts is None:
+            self._mxfp8_acts = (
+                isinstance(self._packed[0], PackedMxfp8Linear)
+                and takes_mxfp8_activation(self.g_proj),
+                self._mxfp8_producers and takes_mxfp8_activation(self.o_proj),
+            )
+        shared_input, fused_gate = self._mxfp8_acts
+        x = mxfp8_act.quantize(hidden_states) if shared_input else hidden_states
         # As in the dense Kimi-K3 MLA: the output-gate GEMM overlaps the
         # attention front-end on the aux stream for small batches.
         if (
@@ -806,24 +901,47 @@ class KimiK3DSAAttention(nn.Module):
             and hidden_states.shape[0] < _GATE_MULTI_STREAM_TOKEN_THRESHOLD
         ):
             attn_out, gate = maybe_execute_in_parallel(
-                lambda: self._fused_attention(hidden_states),
-                lambda: self.g_proj(hidden_states)[0],
+                lambda: self._fused_attention(hidden_states, x),
+                lambda: self.g_proj(x)[0],
                 *self._gate_events,
                 self.aux_stream,
             )
         else:
-            attn_out = self._fused_attention(hidden_states)
-            gate = self.g_proj(hidden_states)[0]
-        return self.o_proj(_gate_sigmoid_mul(attn_out, gate))[0]
+            attn_out = self._fused_attention(hidden_states, x)
+            gate = self.g_proj(x)[0]
+        # The fused GEMM-RS/AR takes a BF16 tensor (an MXFP8 o_proj's input is
+        # quantized inside it with the stock mxfp8_e4m3_quantize, as the stock
+        # layer does): the MXFP8 fused gate only feeds an o_proj call that runs
+        # unfused (per call, as GEMM-RS/AR's should_run).
+        if fused_gate and not self._fused_o_proj(attn_out):
+            return self.o_proj(mxfp8_act.gate_sigmoid_mul_quantize(attn_out, gate))[0]
+        return self._o_proj(_gate_sigmoid_mul(attn_out, gate))
 
-    def _fused_attention(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _fused_o_proj(self, attn_out: torch.Tensor) -> bool:
+        return self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(attn_out)
+
+    def _o_proj(self, attn_out: torch.Tensor) -> torch.Tensor:
+        if self._fused_o_proj(attn_out):
+            # GEMM-RS returns this rank's sequence shard; GEMM-AR hands back the
+            # workspace view when the decoder layer asks (`gemm_ar_copy_out`),
+            # as for the MLA and KDA o_proj.
+            return self.gemm_rs_ar.apply(
+                attn_out, self.o_proj, copy_out=self.gemm_ar_copy_out
+            )
+        return self.o_proj(attn_out)[0]
+
+    def _fused_attention(
+        self,
+        hidden_states: torch.Tensor,
+        x: "torch.Tensor | Any",
+    ) -> torch.Tensor:
+        """`x`: the layer input of the packed input projection (`hidden_states`,
+        or its MXFP8 quantization shared with g_proj)."""
         assert self.q_lora_rank is not None and self._packed is not None
         indexer = self.dsa_indexer
         attn = cast(Any, self.mla_attn.mla_attn)
-        input_weight, query_weight = self._packed
-        q_c, kv_c, k_pe, index_k, index_weights = low_latency_linear(
-            hidden_states, input_weight
-        ).split(
+        input_proj, query_proj = self._packed
+        q_c, kv_c, k_pe, index_k, index_weights = input_proj(x).split(
             [
                 self.q_lora_rank,
                 self.kv_lora_rank,
@@ -870,7 +988,7 @@ class KimiK3DSAAttention(nn.Module):
             *caches,
         )
 
-        q, index_q = low_latency_linear(q_c, query_weight).split(
+        q, index_q = query_proj(q_c).split(
             [
                 self.num_local_heads * self.qk_head_dim,
                 indexer.index_num_heads * indexer.index_head_dim,

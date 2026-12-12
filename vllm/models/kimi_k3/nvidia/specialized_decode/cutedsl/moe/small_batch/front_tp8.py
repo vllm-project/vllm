@@ -7,11 +7,14 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Uint8, Uint32, Uint64
 
+from vllm.models.kimi_k3.nvidia.k31_spin_guard import spin_start, spin_tick
+
 from ...common.primitives import (
     alloc,
     bf16,
     copy_bulk,
     copy_g2s,
+    div_rn,
     early_weights,
     fma,
     gate_bf16_bits,
@@ -21,15 +24,13 @@ from ...common.primitives import (
     mailbox_load,
     mailbox_store,
     mma_into,
-    mul_rn,
     multicast_words,
     named_barrier,
     published,
     routing_add,
     routing_sigmoid,
     routing_weight,
-    situ_gate,
-    situ_up,
+    sigmoid,
     smem_words,
     split,
     store_gate_mailbox,
@@ -124,16 +125,18 @@ class MoeSharedTP8:
             column = 2 * tid
             gate = up = (Uint32(0), Uint32(0))
             valid = False
+            sgn, sgt = spin_start()
             while not valid:
                 gate = mailbox_load(hg.iterator + par * 2 * 1536 + column, count=2)
                 up = mailbox_load(hg.iterator + par * 2 * 1536 + 768 + column, count=2)
                 valid = ((gate[0] & gate[1] & up[0] & up[1]) & Uint32(1)) != 0
+                sgn, sgt = spin_tick(sgn, sgt, observed=0, target=0)
             ga0 = table_load(tables.iterator + (gate[0] >> 16))
             ua0 = table_load(tables.iterator + 65536 + (up[0] >> 16))
             ga1 = table_load(tables.iterator + (gate[1] >> 16))
             ua1 = table_load(tables.iterator + 65536 + (up[1] >> 16))
-            hsm[column] = Float32(BFloat16(mul_rn(ga0, ua0)))
-            hsm[column + 1] = Float32(BFloat16(mul_rn(ga1, ua1)))
+            hsm[column] = Float32(BFloat16(ga0 * ua0))
+            hsm[column + 1] = Float32(BFloat16(ga1 * ua1))
         cute.arch.sync_threads()
         out = (hsm, output, par3, lane)
         if lsu_count > 0:
@@ -166,9 +169,13 @@ class SharedSituTables:
         tid, _, _, cta = thread()
         index = 256 * cta + tid
         value = bf16(Uint32(index))
-        # situ_and_mul(gate, up) == mul_rn(tables[gate], tables[65536 + up]).
-        tables[index] = situ_gate(value, beta)
-        up = situ_up(value, linear_beta)
+        gate = div_rn(value, beta)
+        probability = sigmoid(value)
+        tables[index] = (beta * cute.math.tanh(gate, fastmath=False)) * probability
+        up = value
+        if linear_beta > 0:
+            scaled = div_rn(value, linear_beta)
+            up = linear_beta * cute.math.tanh(scaled, fastmath=False)
         tables[65536 + index] = up
 
 
@@ -264,8 +271,10 @@ class MoeFrontTP8:
             if cta == 0:
                 mailbox_store(epoch.iterator + (par ^ 1) * 32, (Uint32(0),))
             observed = mailbox_load(epoch.iterator + par * 32)[0]
+            sgn, sgt = spin_start()
             while observed < 28:
                 observed = mailbox_load(epoch.iterator + par * 32)[0]
+                sgn, sgt = spin_tick(sgn, sgt, observed=observed, target=0, rank=rank)
         else:
             for i in range(tid - 1, 2 * router_rows, 511):
                 token, row = i // router_rows, i % router_rows
@@ -341,9 +350,11 @@ class MoeFrontTP8:
                     pointer = latent.iterator + par * 8 * 3584 + vector * 8
                     words = mailbox_load(pointer, count=4, scope="sys")
                     ready = published(words)
+                    sgn, sgt = spin_start()
                     while not ready:
                         words = mailbox_load(pointer, count=4, scope="sys")
                         ready = published(words)
+                        sgn, sgt = spin_tick(sgn, sgt, observed=0, target=0, rank=rank)
                     mailbox_store(latent_out.iterator + vector * 8, words)
                     store_relaxed(pointer, (Uint32(0x80000000),) * 4)
             cute.arch.griddepcontrol_wait()

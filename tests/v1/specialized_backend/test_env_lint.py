@@ -22,12 +22,7 @@ pytestmark = pytest.mark.cpu_test
 PACKAGES: dict[str, dict[str, str]] = {
     # The hook layer itself reads nothing.
     "vllm/v1/specialized_backend": {},
-    "vllm/models/kimi_k3/nvidia": {
-        # Upstream reads already on main, not declared in vllm/envs.py; to be
-        # folded into the specialized decode's config by the decode backend port.
-        "VLLM_KIMI_K3_DSA_LL64": "upstream (specialized_decode/cutedsl/dsa)",
-        "VLLM_K3_SHARDED_MARKOV": "upstream (specialized_decode/drafter)",
-    },
+    "vllm/models/kimi_k3/nvidia": {},
 }
 
 

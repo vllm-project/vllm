@@ -226,6 +226,44 @@ def _defer_commit_kernel(
 
 
 @triton.jit
+def _compact_eager_plan_kernel(
+    eager_rows_ptr,
+    num_eager,
+    state_indices_ptr,
+    record_rows_ptr,
+    commit_lens_ptr,
+    final_state_indices_ptr,
+    boundary_state_indices_ptr,
+    boundary_recovery_lens_ptr,
+    out_state_indices_ptr,
+    out_record_rows_ptr,
+    stride_state_indices,
+):
+    """Gather the eager rows' plan (ascending row ids
+    ``eager_rows``) into slots 0..n-1, so the fold runs over the near-boundary rows
+    only instead of the whole batch (whose other rows have commit length 0 after the
+    deferral and do nothing). One program, ascending: slot j < row r_j is written
+    after row r_j is read, and no later row reads a written slot (r_k > j for k > j),
+    so the plan arrays compact in place. State indices and record rows (shared
+    inputs) go to separate outputs."""
+    for j in range(0, num_eager):
+        r = tl.load(eager_rows_ptr + j)
+        tl.store(
+            out_state_indices_ptr + j,
+            tl.load(state_indices_ptr + r * stride_state_indices),
+        )
+        tl.store(out_record_rows_ptr + j, tl.load(record_rows_ptr + r))
+        c = tl.load(commit_lens_ptr + r)
+        f = tl.load(final_state_indices_ptr + r)
+        b = tl.load(boundary_state_indices_ptr + r)
+        bl = tl.load(boundary_recovery_lens_ptr + r)
+        tl.store(commit_lens_ptr + j, c)
+        tl.store(final_state_indices_ptr + j, f)
+        tl.store(boundary_state_indices_ptr + j, b)
+        tl.store(boundary_recovery_lens_ptr + j, bl)
+
+
+@triton.jit
 def _prepare_flush_plan_kernel(
     state_indices_ptr,
     record_rows_ptr,

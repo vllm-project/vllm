@@ -23,7 +23,11 @@ Decode values:
   `--monokernel`, so models that only know the generic switch are unaffected; a
   model that implements it opts in through `specialized_decode_backend()`.
 
-Prefill values: `"auto"` (default) and `"sm107_specialized"`.
+Prefill values: `"auto"` (default) and `"sm107_specialized"` (the Kimi K3
+specialized prefill: its kernels are chosen by the model per shape, and its plugin
+fills the prefill attention slots: FlashInferMLASparseBackend's prefill KV insert
+and sparse MLA, MLAAttention's fused W_UK query and SparseAttnIndexer's prefill
+step).
 
 A named backend's hook plugin (scheduler and connector policies, start-up hooks,
 attention registrations; see `plugin.SpecializedBackendPlugin`) is imported by its
@@ -54,7 +58,13 @@ PREFILL_BACKENDS: tuple[str, ...] = (AUTO, SM107_SPECIALIZED)
 # Named backend -> side -> module path of its `SpecializedBackendPlugin` (the module
 # exposes `PLUGIN`). Resolved lazily and only for the selected backends. A side
 # without an entry has no core hooks to install (the model implements it alone).
-_PLUGIN_MODULES: dict[str, dict[str, str]] = {}
+_PLUGIN_MODULES: dict[str, dict[str, str]] = {
+    SM107_SPECIALIZED: {
+        # Kimi K3 specialized prefill: the prefill attention slots (a module
+        # path, not an import: loaded only when selected).
+        "prefill": "vllm.models.kimi_k3.nvidia.specialized_prefill.plugin",
+    },
+}
 
 
 def _extra(additional_config: Any) -> Mapping[str, Any]:

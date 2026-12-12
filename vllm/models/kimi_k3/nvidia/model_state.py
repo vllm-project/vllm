@@ -88,6 +88,9 @@ class KimiK3ModelState(MambaHybridModelState):
         # The runner's (InputBuffers, RequestState), seen at any step: the fused step
         # prep compiles against them as soon as it is built (_compile_step_prep).
         self._io = None
+        # The drafter's staged context rows, taken as the captured steps' aux
+        # outputs (`set_graph_output_sinks`).
+        self._aux_sink: torch.Tensor | None = None
 
     def prefetch_step_inputs(self) -> bool:
         """The runner's PrefetchedH2D (the step's small input arrays copied on a
@@ -98,6 +101,54 @@ class KimiK3ModelState(MambaHybridModelState):
             and current_platform.is_cuda()
             and current_platform.get_device_capability() == (10, 7)
         )
+
+    def set_graph_output_sinks(self, sinks: dict[str, torch.Tensor]) -> bool:
+        """Take the drafter's staged context rows (`"aux_hidden_states"`,
+        `[R, len(aux layers) * hidden]`) as the aux outputs of the specialized
+        decode's captured steps (`graph_output_buffers`). False without the
+        specialized decode or for a buffer it cannot write in place."""
+        decode = self.language_model.specialized_decode
+        aux = sinks.get("aux_hidden_states")
+        if decode is None or aux is None:
+            return False
+        if (
+            aux.dim() != 2
+            or aux.stride(1) != 1
+            or aux.shape[1] != len(decode.aux_layers) * 7168
+            or not decode.aux_layers
+        ):
+            return False
+        self._aux_sink = aux
+        return True
+
+    def graph_output_buffers(self) -> dict[str, torch.Tensor]:
+        """(`"hidden_states"`, `"aux_hidden_states.<i>"`: a column view of the aux
+        sink) the CUDA graph runner keeps as its persistent outputs, when the
+        captured specialized-decode steps write them in place
+        (`SpecializedDecode.bind_output_sinks`); empty otherwise."""
+        decode = self.language_model.specialized_decode
+        aux = self._aux_sink
+        if decode is None or aux is None:
+            return {}
+        width = 7168
+        if decode.output_sinks is None:
+            hidden = aux.new_empty((aux.shape[0], width))
+            if not decode.bind_output_sinks(hidden, aux):
+                logger.warning_once(
+                    "Kimi K3 decode: the drafter's staged context rows %s cannot be "
+                    "the captured steps' outputs; the graph outputs are copied",
+                    tuple(aux.shape),
+                )
+                return {}
+            logger.info_once(
+                "Kimi K3 decode: captured steps write their outputs in place (%d rows)",
+                aux.shape[0],
+            )
+        hidden, aux = decode.output_sinks
+        buffers = {"hidden_states": hidden}
+        for i in range(aux.shape[1] // width):
+            buffers[f"aux_hidden_states.{i}"] = aux[:, i * width : (i + 1) * width]
+        return buffers
 
     def initialize_kv_cache(self, kv_cache_config, block_tables):
         super().initialize_kv_cache(kv_cache_config, block_tables)

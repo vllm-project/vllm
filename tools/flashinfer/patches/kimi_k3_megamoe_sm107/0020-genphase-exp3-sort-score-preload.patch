@@ -1,0 +1,104 @@
+Subject: [PATCH 20] sm107 MegaMoE genphase: sort-score preload in the token_comm count pass
+
+Feature: SSPRE
+Generation: genphase (flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src)
+
+ImplDesc ``sort_score_preload`` (default off): the genphase token_comm exchange sort loads and polls its
+top-k score words in the count pass, under the wait for the helper's prefix, instead of after it in the
+scatter. Same words, same stores (bitwise); one dependent LL round trip off the sort -> row sources -> SF
+refine chain that gates the main kernel's routed stream. Kernel-name tag _sspre. vLLM sets it on the
+GenPhase decode buckets (config.DECODE_IMPL_KEYS).
+---
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
+index 73bdbbf..1f79705 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
+@@ -795,6 +795,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
+             f"abstages{self._mainloop.num_weight_ab_stages}x{self._mainloop.num_token_ab_stages}"
+             + ("_dlb_v1" if self.helper_expert_count > 0 else "")
+             + "_llparity"
++            + ("_sspre" if getattr(self.token_comm, "sort_score_preload", False) else "")
+             + bi_suffix
+             + self._shared_name_suffix()
+             # The shared epilogue bakes the SiTU betas and the tanh sigmoid in at codegen time, so they must key the
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
+index ecc0735..f717170 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
+@@ -401,6 +401,11 @@ class GenphaseTokenComm(KernelComponent):
+         self.refine_output_stages = impl_desc["refine_output_stages"]
+         self.smem_limit_bytes = impl_desc.get("smem_limit_bytes", self.default_smem_limit_bytes)
+         self.sf_plain_transport = impl_desc.get("sf_plain_transport", False)
++        # vLLM-local (EXP-3): load and poll the sort's top-k score words in the count pass, before the wait for
++        # the helper's prefix, instead of after it in the scatter. Same words, same stores (bitwise); it takes one
++        # dependent LL round trip off the sort -> metadata -> refine chain that gates the main kernel's routed
++        # stream. ImplDesc ``sort_score_preload`` (default off = the previous build); kernel-name tag _sspre.
++        self.sort_score_preload = self.apply_topk_at_fc1 and bool(impl_desc.get("sort_score_preload", False))
+ 
+         self._validate_configuration()
+         # The exchange stages the caller's whole top-k plane (and scores) in SMEM next
+@@ -2217,6 +2222,12 @@ class GenphaseTokenComm(KernelComponent):
+             device_workspace.tensor(self.topk_index_inbox_region)[parity, source_rank, None].iterator.toint()
+         )
+         local_expert_begin = local_rank * Int32(self.experts_per_rank)
++        if cutlass.const_expr(self.sort_score_preload):
++            pre_scores = cute.make_rmem_tensor((route_rounds,), Int64)
++            pre_score_slab_address = (
++                device_workspace.tensor(self.topk_score_inbox_region)[parity, source_rank, None].iterator.toint()
++            )
++            pre_present_zero = Int64(call_tag) << Int64(32)
+ 
+         # All of a chunk's route words are loaded before any tag is tested: polling them
+         # one at a time costs one dependent round trip per route round (8 for 2048
+@@ -2242,6 +2253,20 @@ class GenphaseTokenComm(KernelComponent):
+                 if route_word != Int32(self.route_word_invalid):
+                     buckets[chunk_begin + j] = route_word >> Int32(16)
+                     offsets[chunk_begin + j] = route_word & Int32(0xFFFF)
++            if cutlass.const_expr(self.sort_score_preload):
++                # EXP-3: the scores travel right behind their route words, so they are loaded here, under the
++                # wait for the helper's prefix, with the scatter's exact load / poll rule (valid routes only).
++                pre_addresses = cute.make_rmem_tensor((chunk_rounds,), Int64)
++                pre_words = cute.make_rmem_tensor((chunk_rounds,), Int64)
++                for j in cutlass.range_constexpr(chunk_rounds):
++                    route = Int32((chunk_begin + j) * self.threads_per_cta) + thread_idx
++                    pre_addresses[j] = pre_score_slab_address + Int64(route) * Int64(8)
++                    pre_words[j] = pre_present_zero
++                    if buckets[chunk_begin + j] != Int32(self.trash_bucket_index):
++                        pre_words[j] = load_ll_word(pre_addresses[j])
++                poll_ll_words(pre_words, pre_addresses, chunk_rounds, call_tag)
++                for j in cutlass.range_constexpr(chunk_rounds):
++                    pre_scores[chunk_begin + j] = pre_words[j]
+         iket.range_pop()
+ 
+         iket.range_push("sort.wait_prefix")
+@@ -2265,7 +2290,7 @@ class GenphaseTokenComm(KernelComponent):
+             row_source_ll_address = self._ll_half_address(device_workspace, self.refine_row_source_ll_region, call_tag)
+         token_metadata = device_workspace.tensor(self.token_src_metadata_region)
+         routed_scores = self.fc1_topk_scores_tensor(device_workspace)
+-        if cutlass.const_expr(self.apply_topk_at_fc1):
++        if cutlass.const_expr(self.apply_topk_at_fc1 and not self.sort_score_preload):
+             score_slab_address = (
+                 device_workspace.tensor(self.topk_score_inbox_region)[parity, source_rank, None].iterator.toint()
+             )
+@@ -2274,7 +2299,7 @@ class GenphaseTokenComm(KernelComponent):
+         present_zero = Int64(call_tag) << Int64(32)
+         for chunk_begin in cutlass.range_constexpr(0, route_rounds, self.sort_poll_chunk):
+             chunk_rounds = min(self.sort_poll_chunk, route_rounds - chunk_begin)
+-            if cutlass.const_expr(self.apply_topk_at_fc1):
++            if cutlass.const_expr(self.apply_topk_at_fc1 and not self.sort_score_preload):
+                 # The scores travel right behind their route words; load the chunk's
+                 # together, as for the routes.
+                 score_words = cute.make_rmem_tensor((chunk_rounds,), Int64)
+@@ -2302,7 +2327,11 @@ class GenphaseTokenComm(KernelComponent):
+                     token_metadata[pool_row] = TokenSrcMetadata(
+                         src_rank=source_rank, src_token=source_token, src_topk=source_slot
+                     ).pack()
+-                    if cutlass.const_expr(self.apply_topk_at_fc1):
++                    if cutlass.const_expr(self.apply_topk_at_fc1 and self.sort_score_preload):
++                        routed_scores[pool_row] = _int32_bits_to_float32(
++                            Int32(pre_scores[route_round] & Int64(0xFFFFFFFF))
++                        )
++                    elif cutlass.const_expr(self.apply_topk_at_fc1):
+                         routed_scores[pool_row] = _int32_bits_to_float32(Int32(score_words[j] & Int64(0xFFFFFFFF)))
+ 
+         cute.arch.sync_threads()

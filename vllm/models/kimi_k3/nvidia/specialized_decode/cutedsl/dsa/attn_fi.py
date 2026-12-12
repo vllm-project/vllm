@@ -96,13 +96,19 @@ def dsa_on_flashinfer(attention) -> bool:
 
 def fi_kernels(kv_cache_dtype) -> tuple[str, ...]:
     """The sparse MLA kernels the specialized decode picks from per batch (FI_KERNEL):
-    trtllm-gen and prims_ts on a per-tensor FP8 cache, prims_ts alone on an
-    nvfp4_ds_mla one (no trtllm-gen kernel reads it); under DCP on a per-tensor
-    FP8 cache also the specialized sparse decode ("sparse", attn_sparse) at the
-    batches attn_sparse.SPARSE_DCP gives it."""
+    trtllm-gen and prims_ts on a per-tensor FP8 cache (trtllm-gen alone where
+    FlashInfer cannot plan prims_ts: SM107, where FlashInfer 0.7.2 has no prims_ts
+    sparse MLA and 0.7.3 accepts SM100 / SM103 only, as the stock decode there),
+    prims_ts alone on an nvfp4_ds_mla one (no trtllm-gen kernel reads it). (The
+    specialized sparse decode, attn_sparse, is not offered: its pushed rows target
+    the partials mailboxes that dsa.r1.DsaBox now owns.)"""
     if kv_cache_dtype == "nvfp4_ds_mla":
         return ("prims_ts",)
-    return (*KERNELS, "sparse")
+    from vllm.utils.flashinfer import prims_ts_sparse_mla_format_error
+
+    if prims_ts_sparse_mla_format_error("native") is not None:
+        return ("trtllm",)
+    return KERNELS
 
 
 def kernel_for(rows, dcp, kernels, heads=None):
@@ -112,7 +118,11 @@ def kernel_for(rows, dcp, kernels, heads=None):
     head-padded (fi_heads): the stock decode's kernel, trtllm-gen on a per-tensor
     FP8 cache (its split-KV schedule; GB300 128K q5, 5 / 20 / 80 / 160 / 320 rows:
     17.7 / 26.0 / 51.0 / 73.1 / 113.6 us, prims_ts 21.2 / 27.4 / 50.7 / 72.4 /
-    112.6), prims_ts on nvfp4_ds_mla."""
+    112.6), prims_ts on nvfp4_ds_mla. `kernels` may also be a "rows:kernel" batch
+    table string (the SP decode's, which names the Rubin kernels "km" / "ts"): its
+    entry for `rows`, trtllm-gen elsewhere."""
+    if isinstance(kernels, str):
+        return batch_table(kernels).get(rows, "trtllm")
     kernels = tuple(k for k in kernels if k in KERNELS)  # FlashInfer's only
     if heads is not None and 64 < heads < 128:
         kernels = tuple(k for k in kernels if k != "trtllm") or kernels
@@ -132,6 +142,7 @@ def plan_rows_for(rows, capacities=None):
     capacity = bisect.bisect_left(capacities, rows)
     assert capacity < len(capacities), (rows, capacities)
     return capacities[capacity]
+
 
 
 class _Plans:
@@ -217,6 +228,16 @@ class FlashInferCore:
         self.fmt = getattr(impl, "prims_ts_format", "native")
         self.topk = self.slots.shape[1]
         self.device = self.slots.device
+        # trtllm-gen carves the LSE of a DCP launch from the shared workspace's
+        # softmax-stats slab unchecked, and ``trtllm`` launches a batch at once.
+        slab_rows = getattr(impl, "lse_slab_rows", None)
+        widest = max((m for m, k in kernels.items() if k == "trtllm"), default=0)
+        if dcp > 1 and slab_rows is not None and widest > slab_rows:
+            raise ValueError(
+                f"Kimi K3.1 DSA FlashInfer core: a {widest}-row trtllm-gen batch "
+                f"exceeds the {slab_rows} rows of the sparse MLA workspace's "
+                "softmax-stats slab (trtllm_gen_lse_slab_rows)"
+            )
         batches = [m for m, k in kernels.items() if k == "prims_ts"]
         plan_rows = {m: plan_rows_for(m, capacities) for m in batches}
         # {rows: (plan rows, packed-query offsets)}
@@ -224,6 +245,13 @@ class FlashInferCore:
             m: (plan_rows[m], _offsets(plan_rows[m], m, self.device)) for m in batches
         }
         shapes = {(r, heads, dcp > 1) for r, _ in self.plan_rows.values()}
+        if dcp > 1:
+            # RowPipe: the DCP exchange's top-k publishes its rows to sparse_mla_ts here
+            from vllm.models.kimi_k3.nvidia.dsa_kernels.dcp_exchange.decode import (
+                rowpipe_register,
+            )
+
+            rowpipe_register(m for m, k in kernels.items() if k == "ts")
         self.widths = sorted({self.topk, *widths})
         for width in self.widths if shapes else ():
             PLANS.plan(self.device, sorted(shapes), self.fmt, width)
@@ -286,9 +314,71 @@ class FlashInferCore:
             lse = self.lse[: rows * heads].view(rows, heads)
         if self.kernels[rows] == "prims_ts":
             self.prims_ts(query, kv, slots, valid, latent, lse)
+        elif self.kernels[rows] == "km":
+            self.keys_on_m(query, kv, slots, valid, latent, lse)
+        elif self.kernels[rows] == "ts":
+            self.latent_q_tmem(query, kv, slots, valid, latent, lse)
         else:
             self.trtllm(query, kv, stride_rows, slots, valid, latent, lse, block_size)
         return latent, lse
+
+    def keys_on_m(self, query, kv, slots, valid, latent, lse):
+        """sparse_mla_km: the Rubin keys-on-M sparse MLA over the 96 real heads (the
+        trtllm-gen arithmetic: E4M3 P at 448 of the running max, FP32 sums, one
+        unsplit pass per row as trtllm-gen at these row counts; base-2 LSE)."""
+        from .sparse_mla_km import H, sparse_mla_decode_km
+
+        impl = self.impl
+        if lse is None or self.fmt != "native" or self.heads < H:
+            raise ValueError(
+                f"Kimi K3.1 DSA keys-on-M sparse MLA: DCP LSE, a per-tensor FP8 cache "
+                f"and >= {H} query heads (got heads {self.heads}, {self.fmt})"
+            )
+        impl._prepare_mqa_kernel(self.layer, query.device)
+        sparse_mla_decode_km(
+            query.view(torch.uint8),
+            kv.view(torch.uint8),
+            slots,
+            valid,
+            latent,
+            lse,
+            impl.bmm1_scale,
+            impl.bmm2_scale,
+        )
+
+    def latent_q_tmem(self, query, kv, slots, valid, latent, lse):
+        """sparse_mla_ts: the Rubin latent-Q-in-TMEM sparse MLA over the 96 real heads
+        (the trtllm-gen arithmetic as `km`: E4M3 P at 448 of the running max per
+        128-key tile, FP32 sums, one unsplit pass per row; base-2 LSE)."""
+        # (sparse_mla_ts arrives with the specialized prefill's sparse MLA forms,
+        # which it builds on; only the SP decode's "ts" rows reach it)
+        from .sparse_mla_ts import HS, sparse_mla_decode_ts
+
+        impl = self.impl
+        if lse is None or self.fmt != "native" or self.heads != HS:
+            raise ValueError(
+                f"Kimi K3.1 DSA latent-Q sparse MLA: DCP LSE, a per-tensor FP8 cache "
+                f"and {HS} mailbox heads (got heads {self.heads}, {self.fmt})"
+            )
+        impl._prepare_mqa_kernel(self.layer, query.device)
+        # RowPipe: claim rows as the top-k finishes them (PDL behind topk_v2)
+        from vllm.models.kimi_k3.nvidia.dsa_kernels.dcp_exchange.decode import (
+            rowpipe_take,
+        )
+
+        rp_words = rowpipe_take(valid, query.shape[0])
+        sparse_mla_decode_ts(
+            query.view(torch.uint8),
+            kv.view(torch.uint8),
+            slots,
+            valid,
+            latent,
+            lse,
+            impl.bmm1_scale,
+            impl.bmm2_scale,
+            knobs=(0,) * 14 + (1,) if rp_words else (),
+            rp_words=rp_words,
+        )
 
     def prims_ts(self, query, kv, slots, valid, latent, lse):
         layer = self.layer

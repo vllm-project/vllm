@@ -130,6 +130,7 @@ class _DeferredStepCommit:
             record_rows=deferred.record_rows,
             pending=deferred.pending,
             eager=deferred.eager,
+            eager_rows=deferred.eager_rows,
         )
 
 
@@ -253,6 +254,7 @@ def _build_deferred(
         rows[:live].copy_(slots[:live], non_blocking=True)
     rows[live : max(m.num_reqs, num_spec_decodes)].fill_(-1)
     eager = None
+    eager_rows = None
     if builder.vllm_config.cache_config.enable_prefix_caching:
         assert isinstance(builder.kv_cache_spec, MambaSpec)
         block = builder.kv_cache_spec.block_size
@@ -270,12 +272,19 @@ def _build_deferred(
             near = (low < 0) | (low.clamp(min=0) // block != high // block)
         if bool(near.any()):
             eager = async_tensor_h2d(near.to(torch.int32), device=state_indices.device)
+            # The eager fold then runs over these rows only (exact: the other
+            # rows have no commit left after the deferral).
+            eager_rows = async_tensor_h2d(
+                near.nonzero(as_tuple=True)[0].to(torch.int32),
+                device=state_indices.device,
+            )
     return KDARecoverSSMDeferred(
         record_rows=rows,
         pending=pending,
         eager=eager,
         context=context,
         state_indices=state_indices[:num_spec_decodes],
+        eager_rows=eager_rows,
     )
 
 

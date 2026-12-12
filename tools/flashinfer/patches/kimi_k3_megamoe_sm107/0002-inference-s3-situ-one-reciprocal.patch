@@ -1,0 +1,121 @@
+Subject: [PATCH 02] sm107 MegaMoE inference: S3: one-reciprocal SiTU core in the FC1 epilogue
+
+Feature: S3
+Generation: inference (flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src_a368/sources)
+
+With A = e^-g, B = e^(-2g/beta), C = e^(-2u/linear_beta):
+out = beta*linear_beta*(1-B)(1-C) / ((1+A)(1+B)(1+C)), using the same ex2.approx / rcp.approx
+primitives in another order, and A = B^(beta/2) by multiplies when beta/2 is an integer 1..4
+(Kimi K3 beta 4: 2 ex2 + 1 rcp instead of 3 + 3). B and C are clamped at 1e9 so the
+denominator stays finite. Every non-batch-invariant launch with SiTU betas; SwiGLU and the
+batch-invariant branch are unchanged.
+VR200, EP4 standing in for EP16, one 8192-token NVFP4 launch: all-local 1054 -> 941 us,
+random routing 1059 -> 1006 us. Not bitwise: rel-L2 vs the FP32 oracle 1.73e-3 -> 1.83e-3
+(a Q3 lossy-approximation item).
+---
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src_a368/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_epilogue.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src_a368/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_epilogue.py
+index 13da1a2..1c9428b 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src_a368/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_epilogue.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src_a368/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_epilogue.py
+@@ -1817,10 +1817,9 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
+                 d = cute.arch.add_packed_f32x2(e, one_pair)
+                 return (cute.arch.rcp_approx(d[0]), cute.arch.rcp_approx(d[1]))
+ 
+-            sigmoid_pair = _sigmoid(g0, g1)
+-
+             if cutlass.const_expr(self.situ_beta is None):
+                 # SwiGLU: out = up * gate * sigmoid(gate)
++                sigmoid_pair = _sigmoid(g0, g1)
+                 ug = cute.arch.mul_packed_f32x2((u0, u1), (g0, g1))
+                 out_pair = cute.arch.mul_packed_f32x2(ug, sigmoid_pair)
+             else:
+@@ -1829,30 +1828,67 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
+                 #     situ_up   = linear_beta * tanh(up   / linear_beta)
+                 #     out       = situ_gate * situ_up
+                 #
+-                # ``tanh(z) = 2 * sigmoid(2z) - 1`` keeps the whole core on the packed f32x2 path --
+-                # there is no packed tanh, so calling one would force this loop back to scalar.
+-                #
+-                # beta * tanh(x/beta) = beta * (2*sigmoid(2x/beta) - 1) = 2*beta*sigmoid(2x/beta) - beta
+-                # so the reciprocals and the 2*beta factors fold at trace time.
+-                inv_2beta = cutlass.Float32(2.0 / self.situ_beta)
+-                two_beta = cutlass.Float32(2.0 * self.situ_beta)
+-                neg_beta = cutlass.Float32(-self.situ_beta)
+-                inv_2lbeta = cutlass.Float32(2.0 / self.situ_linear_beta)
+-                two_lbeta = cutlass.Float32(2.0 * self.situ_linear_beta)
+-                neg_lbeta = cutlass.Float32(-self.situ_linear_beta)
+-
+-                gs = _sigmoid(*cute.arch.mul_packed_f32x2((g0, g1), (inv_2beta, inv_2beta)))
+-                tanh_g = cute.arch.add_packed_f32x2(
+-                    cute.arch.mul_packed_f32x2(gs, (two_beta, two_beta)), (neg_beta, neg_beta)
+-                )
++                # vLLM-local S3 (tools/flashinfer/README.md): one reciprocal per element instead of three.
++                # With A = e^-g, B = e^(-2g/beta), C = e^(-2u/linear_beta):
++                #     sigmoid(g) = 1/(1+A),  tanh(g/beta) = (1-B)/(1+B),  tanh(u/lbeta) = (1-C)/(1+C)
++                #     out = beta*lbeta * (1-B)(1-C) / ((1+A)(1+B)(1+C))
++                # Same MUFU primitives as the three-sigmoid form (ex2.approx, rcp.approx), in another
++                # order: 3 ex2 + 1 rcp, and when beta/2 is a small integer n, A = B^n on the FMA pipe
++                # (Kimi K3: beta 4 -> 2 ex2 + 1 rcp; the stock form issues 3 ex2 + 3 rcp). B and C
++                # are clamped at 1e9 so the denominator stays finite (|g| > 41 or |u|/lbeta > 10 are
++                # already saturated: sigmoid(g) < 1e-18, tanh = -1 in fp32).
++                beta_f = float(self.situ_beta)
++                k_b = cutlass.Float32(-2.0 * log2_e / beta_f)
++                k_c = cutlass.Float32(-2.0 * log2_e / float(self.situ_linear_beta))
++                bb = cutlass.Float32(beta_f * float(self.situ_linear_beta))
++                sat = cutlass.Float32(1.0e9)
++                neg_one_pair = (cutlass.Float32(-1.0), cutlass.Float32(-1.0))
++
++                def _min_sat(v):
++                    return cutlass.Float32(
++                        llvm.inline_asm(
++                            cutlass.Float32.mlir_type,
++                            [v.ir_value(), sat.ir_value()],
++                            "min.f32 $0, $1, $2;",
++                            "=f,f,f",
++                            has_side_effects=False,
++                            is_align_stack=False,
++                            asm_dialect=llvm.AsmDialect.AD_ATT,
++                        )
++                    )
+ 
+-                us = _sigmoid(*cute.arch.mul_packed_f32x2((u0, u1), (inv_2lbeta, inv_2lbeta)))
+-                tanh_u = cute.arch.add_packed_f32x2(
+-                    cute.arch.mul_packed_f32x2(us, (two_lbeta, two_lbeta)), (neg_lbeta, neg_lbeta)
+-                )
++                def _exp2_sat(p0, p1, k):
++                    x = cute.arch.mul_packed_f32x2((p0, p1), (k, k))
++                    return (
++                        _min_sat(cute.math.exp2(x[0], fastmath=True)),
++                        _min_sat(cute.math.exp2(x[1], fastmath=True)),
++                    )
+ 
+-                situ_gate = cute.arch.mul_packed_f32x2(tanh_g, sigmoid_pair)
+-                out_pair = cute.arch.mul_packed_f32x2(situ_gate, tanh_u)
++                eb = _exp2_sat(g0, g1, k_b)
++                ec = _exp2_sat(u0, u1, k_c)
++                a_pow = beta_f / 2.0
++                if cutlass.const_expr(a_pow == int(a_pow) and 1 <= a_pow <= 4):
++                    ea = eb
++                    for _ in cutlass.range_constexpr(int(a_pow) - 1):
++                        ea = cute.arch.mul_packed_f32x2(ea, eb)
++                else:
++                    ka = cutlass.Float32(-log2_e)
++                    xa = cute.arch.mul_packed_f32x2((g0, g1), (ka, ka))
++                    ea = (cute.math.exp2(xa[0], fastmath=True), cute.math.exp2(xa[1], fastmath=True))
++                num = cute.arch.mul_packed_f32x2(
++                    cute.arch.mul_packed_f32x2(
++                        cute.arch.fma_packed_f32x2(eb, neg_one_pair, one_pair),
++                        cute.arch.fma_packed_f32x2(ec, neg_one_pair, one_pair),
++                    ),
++                    (bb, bb),
++                )
++                den = cute.arch.mul_packed_f32x2(
++                    cute.arch.mul_packed_f32x2(
++                        cute.arch.add_packed_f32x2(ea, one_pair), cute.arch.add_packed_f32x2(eb, one_pair)
++                    ),
++                    cute.arch.add_packed_f32x2(ec, one_pair),
++                )
++                out_pair = cute.arch.mul_packed_f32x2(num, (cute.arch.rcp_approx(den[0]), cute.arch.rcp_approx(den[1])))
+ 
+             out[i] = out_pair[0]
+             out[i + 1] = out_pair[1]

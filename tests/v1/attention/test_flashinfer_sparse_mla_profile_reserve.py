@@ -40,6 +40,9 @@ def _impl(use_shardq: bool, dcp: int, num_heads: int = _HEADS):
         use_shardq=use_shardq,
         # Set by __init__: this layer's planner is not ShardQ v2.
         dcp_shardq_v2=False,
+        dcp_path_max_rows=None,
+        # Set by __init__: query heads other callers run prims_ts at.
+        prims_ts_extra_heads=set(),
         num_heads=num_heads,
         dcp_world_size=dcp,
         kv_lora_rank=512,

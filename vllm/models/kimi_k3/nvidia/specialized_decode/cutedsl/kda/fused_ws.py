@@ -39,7 +39,7 @@ from ..common.primitives import (
     zeros,
 )
 from .fused import a_index, b_index, pair_count
-from .kernel import (
+from .recover import (
     div_full,
     mul_rn,
     reciprocal,

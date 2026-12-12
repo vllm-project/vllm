@@ -49,7 +49,6 @@ store call n + 1's words while a peer still reads call n's.
 """
 
 import functools
-import os
 
 import cutlass
 import cutlass.cute as cute
@@ -71,9 +70,9 @@ from ..common.primitives import asm, load_words, smem_words, store_words
 
 TB = 512  # the merge's threads (the #63 select's, kernels._TB_SIZE)
 _WARP = 32
-# Each LL half one 64-bit access (see the module docstring); "0": the 32-bit
+# Each LL half one 64-bit access (see the module docstring); False: the 32-bit
 # form. The same bytes either way.
-LL64 = os.environ.get("VLLM_KIMI_K3_DSA_LL64", "1") != "0"
+LL64 = True
 # The merge's first round per DCP world size and rows: "digits" (see the module
 # docstring) or "radix" (the #63 select, every other shape). Set where "digits"
 # shortened the merge's tail after the push in a one-GPU A/B of the LocalTopk
@@ -92,7 +91,10 @@ TABLE_CAP = 1024  # block-table columns staged in shared memory
 # "digits" round 1, batch tables per DCP size (1: on): a lane's bit-plane pair and B'
 # pairs are re-polled together (every pass reloads all of them) instead of one pair
 # after another, so pairs landing late cost one reload round, not one each. The same
-# words (bit for bit). DCP16: set by a 16-rank decode-step A/B.
+# words (bit for bit). DCP16: set by a 16-rank decode-step A/B. Not on Rubin
+# (compute capability 10.7): its served DCP16 decode keeps the one-pair-at-a-time
+# settle of the K3.1 reference stack, which this table was not measured
+# against there.
 MERGE_SETTLE_ALL = {16: "1-8:1"}
 # VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: the "digits" round 1 (with the re-poll of all
 # pairs) also where the DCP world is half the CTA's warps (DCP8): warp w < W owns source
@@ -109,10 +111,12 @@ def digits_half(world) -> bool:
     return DIGITS_HALF and 2 * world == TB // _WARP
 
 
-def merge_settle_all(rows, world, digits) -> bool:
+def merge_settle_all(rows, world, digits, device=None) -> bool:
     """Whether the "digits" merge of `rows` rows over `world` ranks re-polls its
-    pairs together (MERGE_SETTLE_ALL)."""
+    pairs together (MERGE_SETTLE_ALL; never on a Rubin `device`)."""
     if not digits:
+        return False
+    if device is not None and torch.cuda.get_device_capability(device) == (10, 7):
         return False
     if digits_half(world) and rows <= DIGITS_HALF_ROWS:
         return True
@@ -1125,8 +1129,13 @@ def build_merge(
                 for m in cutlass.range_constexpr(groups):
                     for e in cutlass.range_constexpr(2):
                         flat = warp * Int32(n) + Int32(64 * m + e) + Int32(2) * lane
-                        if warp < Int32(world):
+                        # Every warp is a source rank where world == num_warps
+                        # (DCP16): store unpredicated, as the reference stack does.
+                        if cutlass.const_expr(world == num_warps):
                             ties[flat] = Uint32(keys[2 * m + e] >> Uint64(32 * h))
+                        else:
+                            if warp < Int32(world):
+                                ties[flat] = Uint32(keys[2 * m + e] >> Uint64(32 * h))
                 cute.arch.sync_threads()
                 for u in cutlass.range_constexpr(kpt):
                     flat = tid + Int32(u * tb)
@@ -1229,7 +1238,8 @@ class ExchangeMerge:
         args = rows, topk, exchange.local_topk, exchange.world, block_size, emit_ids
         self.select = merge_select(*args[:4], emit_ids)
         digits = self.select == "digits"
-        settle_all = merge_settle_all(rows, exchange.world, digits)
+        device = exchange.recv.device
+        settle_all = merge_settle_all(rows, exchange.world, digits, device)
         self.kernel = compile_merge(
             *args, exchange.recv.device.index, digits, settle_all
         )

@@ -17,10 +17,13 @@ K quarter (384 columns) in shared memory, bulk-loaded before the PDL wait. After
   power-of-two scale, folded into the BF16 head weight;
 - CTA head * 4 + part (< B) also inserts that row's indexer key (DsaIndex's code)."""
 
+
 import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Uint32
 
+from ...tuning import device_rows
+from ..common.policy import batch_table
 from ..common.primitives import (
     alloc,
     at,
@@ -50,6 +53,7 @@ from .index import (
     DIM,
     FP4_WEIGHT,
     HEADS,
+    fp4_query_rows,
     insert_key,
     is_fp4_cache,
     quantize_fp4_query,
@@ -59,17 +63,37 @@ CLUSTER = 4
 KQ = 1536 // CLUSTER  # K columns per CTA
 KS = KQ + 32  # padded shared row (elements): 832 B, conflict-free 16 B fragments
 CHUNKS = KQ // 8  # 16 B chunks per row quarter
+# FRONT_EARLY (rows table of bits): 1, the q_a RMSNorm weight
+# quarter goes to shared memory before the PDL wait and the owned rows' head weights
+# are read right after it, off the end of the kernel; 2, where a CTA owns fewer than 8
+# rows, the last warp (idle in the owned-rows loop) inserts the indexer key while the
+# partial sums are exchanged, instead of warp 0 at the end. Same values, same
+# arithmetic (bitwise). Per compute capability: the Rubin rows are the served Rubin
+# tuning (`tuning.VERSION`, formerly K31DSC_FRONT_EARLY; the table the served C2
+# aggregated TP16 = DCP16 hour ran); other devices keep the stock order.
+FRONT_EARLY: dict[tuple[int, int], str] = {(10, 7): "8-24:3,32-48:1"}
+
+
+def front_early(batch: int, device) -> int:
+    """`FRONT_EARLY` bits of `batch` rows on `device` (0: the stock order)."""
+    return int(batch_table(device_rows(FRONT_EARLY, device)).get(batch, 0))
 
 
 class IndexFront:
     """`batch` rows; `key`/`weight`: the wk and wv column offsets in the
     packed projection row; `mx`: key scales as packed UE8M0 (MX) bytes."""
 
-    def __init__(self, batch: int, key: int, weight: int, mx: bool = False):
+    def __init__(
+        self, batch: int, key: int, weight: int, mx: bool = False, early: int = 0
+    ):
+        """`early`: the `FRONT_EARLY` bits (`front_early`; 0: the stock order)."""
         self.batch, self.key, self.weight, self.mx = batch, key, weight, mx
         self.mt = -(-batch // 16)  # M16 tiles
         self.rows = 16 * self.mt
         self.owned = -(-batch // CLUSTER)  # most rows a CTA owns
+        bits = int(early)
+        self.early = bool(bits & 1)
+        self.side_key = bool(bits & 2) and self.owned < 8
 
     @cute.jit
     def __call__(self, *args):
@@ -91,6 +115,9 @@ class IndexFront:
         red = alloc(smem, Float32, (CLUSTER, OW, 128), 128)
         ss = alloc(smem, Float32, (CLUSTER, RP))
         rrs = alloc(smem, Float32, RP)
+        if cutlass.const_expr(self.early):
+            gamma_q = alloc(smem, BFloat16, KQ, 16)  # this CTA's RMSNorm weights
+            head_w = alloc(smem, Float32, OW)  # the owned rows' head weights
         bars = [smem.allocate(cutlass.Uint64, 8) for _ in range(4)]
         bar_w, bar_x, bar_ss, bar_red = bars
         # The partial sums, after the MMAs, in place of x: [RP, 128] FP32.
@@ -110,10 +137,17 @@ class IndexFront:
         if tid < 128:  # this head's rows, their K quarter (bulk copies)
             source = at(wq, head * 128 + tid, k0)
             copy_evict(w.iterator + tid * KS, source, KQ * 2, bar_w)
+        if cutlass.const_expr(self.early):  # noqa: SIM102
+            if tid < CHUNKS:  # a model weight: read before the wait
+                words = load_words(w_qa.iterator + k0 + tid * 8, count=4)
+                store_shared_words(gamma_q.iterator + tid * 8, words)
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
         if tid < B:
             copy_g2s(x.iterator + tid * KS, at(projected, tid, k0), KQ * 2, bar_x)
+        if cutlass.const_expr(self.early):  # noqa: SIM102
+            if tid < own:  # (read after the x copies are issued; used at the end)
+                head_w[tid] = Float32(projected[part * OW + tid, self.weight + head])
         for c in range(tid, (RP - B) * CHUNKS, 256):  # the M tile's padding rows
             b, j = B + c // CHUNKS, c % CHUNKS
             store_shared_words(x.iterator + b * KS + j * 8, (Uint32(0),) * 4)
@@ -142,7 +176,10 @@ class IndexFront:
         for c in range(tid, B * CHUNKS, 256):  # the RMSNorm in place
             b, j = c // CHUNKS, c % CHUNKS
             rr = rrs[b]
-            gamma = load_bf16x8(w_qa.iterator + k0 + j * 8)
+            if cutlass.const_expr(self.early):
+                gamma = load_bf16x8(gamma_q.iterator + j * 8, shared=True)
+            else:
+                gamma = load_bf16x8(w_qa.iterator + k0 + j * 8)
             source = x.iterator + b * KS + j * 8
             values: list = []
             for word in smem_words(source):
@@ -199,6 +236,11 @@ class IndexFront:
                         r,
                         size=rows * 512,
                     )
+        token = head * CLUSTER + part
+        if cutlass.const_expr(self.side_key):  # noqa: SIM102
+            if (warp == 7) & (token < B):  # (no owned row: idle until the exit)
+                key = projected, self.key, norm_w, norm_b, cache, slots, token, key_eps
+                insert_key(*key, self.mx, lane)
         wait(bar_red)
         cute.arch.cluster_arrive_relaxed()  # the copies into this CTA have landed
         # The owned rows: one per warp, 4 columns per lane (the head's 128).
@@ -219,20 +261,28 @@ class IndexFront:
                 for i in range(4)
             ]
             if cutlass.const_expr(is_fp4_cache(cache)):  # MXFP4 (index.py)
-                quantize_fp4_query(values, 4, at(q_out, b, 0, 0), head, lane, lane)
+                codes, scales = fp4_query_rows(q_out, b)
+                quantize_fp4_query(values, 4, codes, scales, head, lane, lane)
                 if lane == 0:
-                    wv = Float32(projected[b, self.weight + head])
+                    if cutlass.const_expr(self.early):
+                        wv = head_w[local]
+                    else:
+                        wv = Float32(projected[b, self.weight + head])
                     w_out[b, head] = BFloat16(wv * Float32(FP4_WEIGHT))
+            elif cutlass.const_expr(self.early):
+                self.fp8_head(
+                    values, projected, q_out, w_out, b, head, lane, head_w[local]
+                )
             else:
                 self.fp8_head(values, projected, q_out, w_out, b, head, lane)
-        token = head * CLUSTER + part
-        if (warp == 0) & (token < B):
-            key = projected, self.key, norm_w, norm_b, cache, slots, token, key_eps
-            insert_key(*key, self.mx, lane)
+        if cutlass.const_expr(not self.side_key):  # noqa: SIM102
+            if (warp == 0) & (token < B):
+                key = projected, self.key, norm_w, norm_b, cache, slots, token, key_eps
+                insert_key(*key, self.mx, lane)
         cute.arch.cluster_wait()  # no CTA exits while a peer may read or write it
 
     @cute.jit
-    def fp8_head(self, values, projected, q_out, w_out, b, head, lane):
+    def fp8_head(self, values, projected, q_out, w_out, b, head, lane, wv=None):
         """FP8 of one head's 4 columns per lane (a power-of-two head scale) and its
         folded head weight."""
         amax = Float32(1e-10)
@@ -245,6 +295,11 @@ class IndexFront:
         word = pack_fp8(tuple(values[i] * inverse for i in range(4)))
         store_words(at(q_out, b, head, 4 * lane), (word,))
         if lane == 0:
-            wv = Float32(projected[b, self.weight + head])
-            fold = (wv * scale) * Float32((HEADS * DIM) ** -0.5)
+            # One name per type: rebinding the None default `wv` to a Float32 inside
+            # the dynamic `lane == 0` branch is a TYPE_UNSTABLE_JOIN in CuTe DSL.
+            if cutlass.const_expr(wv is None):
+                weight = Float32(projected[b, self.weight + head])
+            else:
+                weight = wv
+            fold = (weight * scale) * Float32((HEADS * DIM) ** -0.5)
             w_out[b, head] = BFloat16(fold)

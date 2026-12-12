@@ -38,6 +38,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
 )
+from vllm.model_executor.warmup.autotune_hooks import register_autotune_hook
 from vllm.platforms import current_platform
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 
@@ -892,6 +893,11 @@ def autotune_kda_qkvg(model: nn.Module) -> None:
             )
     for child in children:
         child._projection_overlap_max_tokens = KDA_PROJECTION_OVERLAP_MAX_TOKENS
+
+
+# Run by the FlashInfer autotune warmup (kernel_warmup.flashinfer_autotune) of any
+# process that imported this module, i.e. built a Kimi K3 model.
+register_autotune_hook(autotune_kda_qkvg)
 
 
 def _run_residual_plan(

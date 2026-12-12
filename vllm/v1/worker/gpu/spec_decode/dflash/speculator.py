@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import copy
 import inspect
 from typing import Any
@@ -36,6 +37,14 @@ from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     get_eagle3_aux_layers_from_config,
 )
+from vllm.v1.worker.gpu.spec_decode.sharded_aux import (
+    SequenceShardedAux,
+    combine_kept_rows,
+)
+from vllm.v1.worker.gpu.spec_decode.sharded_aux import (
+    combine_rows as sharded_combine_rows,
+)
+from vllm.v1.worker.gpu.spec_decode.sharded_aux import head_rows as sharded_head_rows
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
 from vllm.v1.worker.utils import AttentionGroup
@@ -129,6 +138,8 @@ class DFlashSpeculator(DraftModelSpeculator):
         # hidden states and, for an anchor that reads them, the rejected counts.
         self._aux_staging: torch.Tensor | None = None
         self._num_rejected: torch.Tensor | None = None
+        # The FULL graph's context step on a side stream (`_context_stream`).
+        self._context_side_stream: torch.cuda.Stream | None = None
         aux_layers = get_eagle3_aux_layers_from_config(speculative_config)
         cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
         if (
@@ -251,26 +262,54 @@ class DFlashSpeculator(DraftModelSpeculator):
         """The FULL graph's context step: combine the staged target hidden
         states, publish the context anchor and store the context K/V."""
         num_context = self._num_graph_context_tokens(num_reqs)
-        if self._aux_staging is not None and self._combine_in_place:
-            # The combined rows land in place: no copy node in the graph.
-            # (.to is a no-op when the draft runs in the target's dtype.)
-            self.model.combine_hidden_states(
-                self._aux_staging[:num_context].to(self.dtype),
-                out=self.hidden_states[:num_context],
-            )
-        elif self._aux_staging is not None:
-            self.hidden_states[:num_context].copy_(
+        side = self._context_stream(num_reqs)
+        with torch.cuda.stream(side) if side is not None else contextlib.nullcontext():
+            if self._aux_staging is not None and self._combine_in_place:
+                # The combined rows land in place: no copy node in the graph.
+                # (.to is a no-op when the draft runs in the target's dtype.)
                 self.model.combine_hidden_states(
-                    self._aux_staging[:num_context].to(self.dtype)
+                    self._aux_staging[:num_context].to(self.dtype),
+                    out=self.hidden_states[:num_context],
                 )
+            elif self._aux_staging is not None:
+                self.hidden_states[:num_context].copy_(
+                    self._combine_target(self._aux_staging[:num_context])
+                )
+            self.prepare_context_anchor(
+                num_reqs, self.target_input_buffers.query_start_loc, self._num_rejected
             )
-        self.prepare_context_anchor(
-            num_reqs, self.target_input_buffers.query_start_loc, self._num_rejected
-        )
-        self._precompute_context_kv(0, num_context)
+            self._precompute_context_kv(0, num_context)
+        if side is not None:
+            ready = torch.cuda.Event()
+            ready.record(side)
+            self.model.defer_context_join(ready)
         # Recorded in the FULL graph so replays skip the eager metadata build.
         if attn_metadata is not None and self.supports_decode_metadata_update:
             self._update_draft_decode_metadata(attn_metadata, num_reqs)
+
+    def _context_stream(self, num_reqs: int) -> torch.cuda.Stream | None:
+        """A side stream for the FULL graph's context step, when the draft model
+        takes the join (its optional `context_overlap(num_reqs)` hook): the draft
+        forward then overlaps the context step until its first attention core,
+        which waits for the step's event (passed to the model's
+        `defer_context_join(ready)`). Invariant: before that join the forward reads
+        nothing the context step writes (only the attention reads the context
+        K/V), so only speculators whose context anchor publishes nothing (this
+        class's no-op `prepare_context_anchor`) overlap. Models without the hook
+        (every stock drafter) keep the serial context step."""
+        overlap = getattr(self.model, "context_overlap", None)
+        if (
+            overlap is None
+            or type(self).prepare_context_anchor
+            is not DFlashSpeculator.prepare_context_anchor
+            or not torch.cuda.is_current_stream_capturing()
+            or not overlap(num_reqs)
+        ):
+            return None
+        if self._context_side_stream is None:
+            self._context_side_stream = torch.cuda.Stream(device=self.device)
+        self._context_side_stream.wait_stream(torch.cuda.current_stream())
+        return self._context_side_stream
 
     def _prepare_graph_replay(
         self,
@@ -344,6 +383,12 @@ class DFlashSpeculator(DraftModelSpeculator):
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
+        # A target that can hand over its aux states as sequence shards
+        # (`sharded_aux.SequenceShardedAux`) may now do so: the context steps
+        # below combine them shard by shard.
+        enable = getattr(target_model, "enable_sp_local_aux", None)
+        if enable is not None and hasattr(self.model, "combine_hidden_states"):
+            enable()
         # The FULL graph's context step writes the combined rows in place when
         # the draft model's combine_hidden_states takes `out`.
         combine = getattr(self.model, "combine_hidden_states", None)
@@ -561,7 +606,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_graph_tokens and self._aux_staging is not None:
             assert aux_hidden_states
             start = min(num_tokens, num_graph_tokens)
-            if not (
+            if isinstance(aux_hidden_states, SequenceShardedAux):
+                sharded_head_rows(aux_hidden_states, start, self._aux_staging)
+            elif not (
                 self._aux_in_place
                 and _staged_in_place(aux_hidden_states, self._aux_staging)
             ):
@@ -572,6 +619,16 @@ class DFlashSpeculator(DraftModelSpeculator):
                 )
             # Else the target's captured step wrote them into the staged rows.
         if start == num_tokens:
+            return
+        if isinstance(aux_hidden_states, SequenceShardedAux):
+            # Sequence-shard aux states: each rank combines its shard's rows.
+            sharded_combine_rows(
+                self._combine_target,
+                aux_hidden_states,
+                start,
+                num_tokens,
+                self.hidden_states[start:num_tokens],
+            )
             return
         combine_aux_rows = self._combine_aux_rows()
         if aux_hidden_states and combine_aux_rows is not None:
@@ -615,6 +672,11 @@ class DFlashSpeculator(DraftModelSpeculator):
             if isinstance(u, int) and u > 0
         ]
         return min(units) if units else 1
+
+    def _combine_target(self, aux: torch.Tensor) -> torch.Tensor:
+        """combine_hidden_states over target-dtype rows, cast to the draft's
+        dtype first (a no-op when they match)."""
+        return self.model.combine_hidden_states(aux.to(self.dtype))
 
     def _combine_aux_rows(self):
         """The draft model's in-place `combine_aux_rows`, or None. It reads the
@@ -713,16 +775,23 @@ class DFlashSpeculator(DraftModelSpeculator):
         assert aux_hidden_states
         index = self._stage_context_rows(rows)
         n = int(rows.size)
-        kept = gather_aux_rows(aux_hidden_states, index)
-        combine_aux_rows = self._combine_aux_rows()
-        if combine_aux_rows is not None:
-            combine_aux_rows(kept, 0, n, self.hidden_states[:n])
-        else:
-            self.hidden_states[:n].copy_(
-                self.model.combine_hidden_states(
-                    torch.cat(kept, dim=-1).to(self.dtype)
-                )
+        if isinstance(aux_hidden_states, SequenceShardedAux):
+            # Sequence-shard aux states: each rank combines its kept rows.
+            combine_kept_rows(
+                self._combine_target,
+                aux_hidden_states,
+                rows,
+                self.hidden_states,
             )
+        else:
+            kept = gather_aux_rows(aux_hidden_states, index)
+            combine_aux_rows = self._combine_aux_rows()
+            if combine_aux_rows is not None:
+                combine_aux_rows(kept, 0, n, self.hidden_states[:n])
+            else:
+                self.hidden_states[:n].copy_(
+                    self._combine_target(torch.cat(kept, dim=-1))
+                )
         self.context_positions[:n].copy_(self.context_positions[index])
         for i in range(self._context_slot_mappings.shape[0]):
             self._context_slot_mappings[i, :n].copy_(

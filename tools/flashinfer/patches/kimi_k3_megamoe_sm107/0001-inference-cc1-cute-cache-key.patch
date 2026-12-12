@@ -1,0 +1,27 @@
+Subject: [PATCH 01] sm107 MegaMoE inference: CC1: SymmetricBufferHost declares its CuTe cache key
+
+Feature: CC1
+Generation: inference (flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src_a368/sources)
+
+SymmetricBufferHost.__cute_cache_key__() returns (max_ranks, peer count). Base address,
+offsets and rank are runtime launch values, so a caller that keys compiled kernels on the
+argument (vLLM's CuTe compile cache) stops recompiling the MegaMoE kernels at every engine
+build. No kernel or numerics change.
+---
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src_a368/sources/communication/nvlink_domain/symmetric_buffer.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src_a368/sources/communication/nvlink_domain/symmetric_buffer.py
+index 42c8a7b..5ba4787 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src_a368/sources/communication/nvlink_domain/symmetric_buffer.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src_a368/sources/communication/nvlink_domain/symmetric_buffer.py
+@@ -99,6 +99,12 @@ class SymmetricBufferHost:
+     rank: Int32
+     max_ranks: cutlass.Constexpr[int]
+ 
++    def __cute_cache_key__(self):
++        """Kimi K3 CuTe cache key: base_address, offsets and rank are launch values
++        (the adapter passes them as runtime Int64 / Int32 fields); only the rank
++        count shapes the trace."""
++        return int(self.max_ranks), len(tuple(self.offsets))
++
+     @staticmethod
+     def _as_int64(value) -> Int64:
+         return value if isinstance(value, Int64) else Int64(int(value))

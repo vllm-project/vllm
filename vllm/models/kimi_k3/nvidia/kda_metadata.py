@@ -176,6 +176,9 @@ class KimiK3KDAMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
     non_spec_token_start: int | None = None
     flashinfer_prefill_query_start_loc: torch.Tensor | None = None
     flashinfer_prefill_seq_order: torch.Tensor | None = None
+    # Host copy of non_spec_query_start_loc on prefill steps: the KDA prefill
+    # cores plan on the host (segment plan, persistent chain schedule).
+    non_spec_query_start_loc_cpu: torch.Tensor | None = None
     recoverssm_commit: KDARecoverSSMCommitMetadata | None = None
     recoverssm_context: "KDARecoverSSMCommitContext | None" = field(
         default=None, repr=False, compare=False
@@ -659,6 +662,9 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
             token_chunk_offset_ptr=token_chunk_offset_ptr,
             checkpoint=checkpoint,
             flashinfer_checkpoint_plan=flashinfer_checkpoint_plan,
+            non_spec_query_start_loc_cpu=(
+                non_spec_query_start_loc_cpu if num_prefills > 0 else None
+            ),
         )
 
 

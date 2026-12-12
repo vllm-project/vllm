@@ -13,6 +13,35 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+# Compute capability of the GPUs on which `flashinfer_moe_ep_cutedsl` runs the SM107
+# MegaMoE (a persistent launch over the whole grid). Its stock path refuses EPLB
+# there, so with EPLB on that backend on this capability, the experts are the
+# SM107 MegaMoE.
+_SM107_MEGA_MOE_CAPABILITY = (10, 7)
+
+
+def _uses_persistent_mega_moe(moe_backend: str | None) -> bool:
+    """Whether `moe_backend` runs a MegaMoE that occupies (nearly) every SM per
+    launch: DeepGEMM MegaMoE (cooperative launch), or the SM107 MegaMoE of
+    `flashinfer_moe_ep_cutedsl` (alias `kimi_k3_mega_moe`) on an SM107 GPU."""
+    from vllm.config.kernel import (
+        FLASHINFER_MOE_EP_CUTEDSL,
+        MOE_BACKEND_ALIASES,
+        NATIVE_MEGA_MOE_BACKENDS,
+    )
+
+    if moe_backend is None:
+        return False
+    if moe_backend in NATIVE_MEGA_MOE_BACKENDS:
+        return True
+    if MOE_BACKEND_ALIASES.get(moe_backend, moe_backend) != FLASHINFER_MOE_EP_CUTEDSL:
+        return False
+    from vllm.platforms import current_platform
+
+    return current_platform.is_cuda() and current_platform.is_device_capability(
+        _SM107_MEGA_MOE_CAPABILITY
+    )
+
 
 @contextlib.contextmanager
 def device_stream(stream: torch.Stream | None):
@@ -93,12 +122,13 @@ def override_envs_for_eplb(
 
     Args:
         parallel_config: The parallel configuration object.
-        moe_backend: The configured MoE backend (e.g. `deep_gemm_mega_moe`).
+        moe_backend: The configured MoE backend (e.g. `deep_gemm_mega_moe`, or
+            `flashinfer_moe_ep_cutedsl` on SM107, the SM107 MegaMoE).
 
     """
     is_data_parallel = parallel_config.data_parallel_size > 1
     is_eplb_enabled = parallel_config.enable_eplb
-    is_mega_moe = moe_backend == "deep_gemm_mega_moe"
+    is_mega_moe = _uses_persistent_mega_moe(moe_backend)
     is_nccl_based_eplb_communicator = parallel_config.eplb_config.communicator in (
         "torch_nccl",
         "pynccl",
@@ -108,10 +138,11 @@ def override_envs_for_eplb(
     # contends with MoE backend's cooperative-launch on GPU SMs.
     #
     # DeepGEMM Mega MoE uses cooperative launch, which tries to reserve a
-    # large fraction of the GPU's SMs. If those SMs are occupied by NCCL,
-    # the cooperative launch blocks until enough SMs are freed, causing a
-    # deadlock. Limiting NCCL occupancy via NCCL_MAX_CTAS leaves space for
-    # the cooperative kernel to launch and complete.
+    # large fraction of the GPU's SMs; the SM107 MegaMoE's persistent grid
+    # likewise spans every SM. If those SMs are occupied by NCCL, the launch
+    # blocks until enough SMs are freed, causing a deadlock. Limiting NCCL
+    # occupancy via NCCL_MAX_CTAS leaves space for the MegaMoE kernel to launch
+    # and complete.
     if (
         is_data_parallel
         and is_eplb_enabled
@@ -128,6 +159,6 @@ def override_envs_for_eplb(
         logger.info_once(
             f"EPLB: Setting NCCL_MAX_CTAS={override_value} "
             f"for expert parallel with NCCL-based EPLB communicator and "
-            f"cooperative MoE backend (deep_gemm_mega_moe)",
+            f"cooperative MoE backend ({moe_backend})",
             scope="global",
         )

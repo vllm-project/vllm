@@ -191,10 +191,12 @@ def test_attn_res_runs_the_bound_variants(monkeypatch):
     prepared.code, prepared.views, prepared.eps = "code", ("v",), ("e0", "e1")
     prepared.ring = ("ring", "ring_view", (2, CAP))
     prepared.aux = ("aux", "aux_ring")
-    prepared.stats = None
+    prepared.stats = prepared.shard = prepared.xrearm = None
     compiled = []
 
-    def compile_variant(slots, cap, aux=False, stats=0):
+    def compile_variant(slots, cap, aux=False, stats=0, ring=False):
+        # the ring codes compile as ring codes (their carve-out)
+        assert ring == (slots > 0)
         compiled.append((slots, cap, aux, stats))
         return f"pre{len(compiled) - 1}"
 
@@ -240,12 +242,12 @@ def test_attn_res_unbound_variants_stay_empty(monkeypatch):
     prepared = attn_res_prepared.PreparedAttnRes.__new__(
         attn_res_prepared.PreparedAttnRes
     )
-    prepared.ring = prepared.aux = None
-    monkeypatch.setattr(prepared, "_compile", lambda *a: a)
+    prepared.ring = prepared.aux = prepared.xrearm = None
+    monkeypatch.setattr(prepared, "_compile", lambda *a, **k: (*a, k))
     monkeypatch.setattr(attn_res_prepared, "to_cute", lambda t: t)
     prepared.bind_statistics(torch.zeros(8, HID), torch.zeros(8, 2), (5,))
     _, codes, _ = prepared.stats
-    assert codes == [(0, 0, False, 8), None, None, None]
+    assert codes == [(0, 0, {"stats": 8}), None, None, None]
 
 
 @pytest.mark.parametrize("nb", [0, 3])
@@ -254,13 +256,18 @@ def test_oproj_bind_ahead(nb, monkeypatch):
     it serves (up to the statistics rows' capacity, saved blocks present) and runs it
     with the next layer's weights, statistics rows and eps after its own arguments."""
     op = oproj_prepared.PreparedOproj.__new__(oproj_prepared.PreparedOproj)
+    # (fused, k, b, tp, nb, delta, mla, front, cap, twoshot, x_shared, polled_x,
+    # drain, batched, reduced, resident, xmc, vote)
     shape = lambda b: (KO, b, TP, nb, True, False, False)  # noqa: E731
-    op.shapes = {b: shape(b) for b in range(1, 9)}
+    tail = (64, False, False, False, False, False, False, False, 1, False)
+    op.fused_args = {b: (("fused", *shape(b), *tail), {}) for b in range(1, 9)}
     op.ahead, op.ahead_views = {}, ()
+    op.after_head, op.polled, op.head_polled = {}, {}, {}
+    op.lamport, op.lamport_storage = {}, None
     compiled = []
 
-    def compile_oproj(*args):
-        compiled.append(args)
+    def compile_oproj(*args, **options):
+        compiled.append((args, options))
         return lambda *call: launched.append(("ahead", call))
 
     monkeypatch.setattr(oproj_prepared, "compile_oproj", compile_oproj)
@@ -276,7 +283,7 @@ def test_oproj_bind_ahead(nb, monkeypatch):
         assert bound == () and compiled == []
         return
     assert bound == (5, 6)  # 8: past the 6 statistics rows; 9: no fused kernel
-    assert compiled == [("fused", *shape(b), 64, False, 6) for b in (5, 6)]
+    assert compiled == [(("fused", *shape(b), *tail), {"ahead": 6}) for b in (5, 6)]
     assert len(op.ahead_views) == 5
     assert op.ahead_views[:4] == (
         ("cute", (HID,)),
@@ -286,6 +293,7 @@ def test_oproj_bind_ahead(nb, monkeypatch):
     )
     # run: the bound row takes the statistics kernel, another row its own code.
     op.device, op.front, op.twoshots = torch.device("cpu"), None, set()
+    op.wide, op.xmaps = {}, {}
     op.views, op.eps, op.head, op.wview = ("w",) * 3, ("e0", "e1"), ("h",) * 3, "wv"
     op.codes = {
         b: (lambda *call, b=b: launched.append(("default", b, call)),) for b in (4, 5)
@@ -399,8 +407,11 @@ class _Arm:
                 before={target.layer_idx: self.attn},
             )
             SpecializedDecode.bind_statistics_ahead(decode, [host, target])
-            assert tuple(sorted(self.oproj.ahead)) == ROWS
-            assert tuple(sorted(self.attn.stats[0])) == ROWS
+            # Rows that may run behind KdaHead (`after_head`: oproj PREFER_L1, Rubin
+            # TP16 B8) are left out (`PreparedOproj.bind_ahead`).
+            bound = tuple(b for b in ROWS if b not in self.oproj.after_head)
+            assert bound and tuple(sorted(self.oproj.ahead)) == bound
+            assert tuple(sorted(self.attn.stats[0])) == bound
         else:
             assert self.oproj.ahead == {} and self.attn.stats is None
         empty = lambda *s: torch.zeros(*s, dtype=torch.bfloat16, device="cuda")  # noqa: E731
@@ -498,6 +509,9 @@ def _clear_oproj_cache():
         oproj_prepared._compile_producer,
         oproj_prepared._compile_consumer,
         oproj_prepared._compile_fused,
+        oproj_prepared._compile_wide_producer,
+        oproj_prepared._compile_owners_producer,
+        oproj_prepared._compile_owners_consumer,
     ):
         compile_kind.cache_clear()
 

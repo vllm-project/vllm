@@ -180,6 +180,23 @@ def validate_moe_backend(moe_backend: str) -> None:
 FLASHINFER_MOE_EP_CUTEDSL = "flashinfer_moe_ep_cutedsl"
 FLASHINFER_MOE_EP_DEEP_GEMM = "flashinfer_moe_ep_mega_deep_gemm"
 
+# Other names of MoE backends, mapped when the config is parsed. The Kimi K3
+# Rubin (SM107) MegaMoE is the FlashInfer MoE-EP CuTe DSL backend with its Kimi
+# K3 extensions (they need the patched FlashInfer, tools/flashinfer/README.md).
+MOE_BACKEND_ALIASES: Final = {"kimi_k3_mega_moe": FLASHINFER_MOE_EP_CUTEDSL}
+
+
+def normalize_moe_backend(value: str) -> str:
+    """Lower-case `value`, use underscores and map an alias
+    (MOE_BACKEND_ALIASES) to the backend it names."""
+    value = value.lower().replace("-", "_")
+    backend = MOE_BACKEND_ALIASES.get(value)
+    if backend is None:
+        return value
+    logger.info_once("moe_backend=%r is an alias of %r.", value, backend)
+    return backend
+
+
 # Backends implemented by the shared FlashInfer MoE-EP adapter.
 FLASHINFER_MOE_EP_BACKENDS = frozenset(
     {
@@ -547,7 +564,9 @@ class KernelConfig:
       mega-kernel with NVFP4 or MXFP4 weights on Blackwell (SM100/SM103,
       where MXFP4 checkpoints are requantized to NVFP4 at load, or SM107,
       where MXFP4 runs with MXFP8 activations), or with block-FP8 (128x128)
-      or MXFP4 weights on Hopper; requires expert parallelism and NVSHMEM
+      or MXFP4 weights on Hopper; requires expert parallelism and NVSHMEM.
+      "kimi_k3_mega_moe" is an alias (the Kimi K3 SM107 MegaMoE extensions
+      need the patched FlashInfer described in tools/flashinfer/README.md)
     - "flashinfer_b12x": Use FlashInfer CuteDSL fused MoE for SM12x
       (RTX Pro 6000 / DGX Spark)
     - "b12x": Use b12x FP4 MoE kernels on SM12x
@@ -773,7 +792,7 @@ class KernelConfig:
     @classmethod
     def _normalize_moe_backend(cls, value: Any) -> Any:
         if isinstance(value, str):
-            return value.lower().replace("-", "_")
+            return normalize_moe_backend(value)
         return value
 
     @field_validator("moe_backend")

@@ -1,0 +1,604 @@
+Subject: [PATCH 15] sm107 MegaMoE genphase: Prefill dedup: pipelined dispatch pulls and tight order buffer
+
+Feature: PREFILL-DEDUP
+Generation: genphase (flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src)
+
+The dedup dispatch (TokenCommDedup.token_in) keeps token_in_pull_depth = 4 pulls in flight
+per warp through a ring of SMEM stages (S6 for the dedup path), sharing one SMEM overlay with
+the standalone combine warps' stage ring. The combine-dedup order buffer stores each copy at
+the row size rounded to the 256 B FC2 hidden tile instead of whole chunks (EP16 sub-call 8192:
+16.0 -> 14.0 GiB/GPU). Same rows, order and reduction order: bitwise.
+---
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm_dedup.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm_dedup.py
+index b3b6719..7ac68c0 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm_dedup.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/communication/nvlink_domain/token_comm_dedup.py
+@@ -1368,6 +1368,9 @@ class TokenCommDedup(KernelComponent):
+ 
+     transfer_warp_count: ClassVar[int] = 4
+     transfer_thread_count: ClassVar[int] = transfer_warp_count * 32
++    # Dispatch pulls in flight per transfer warp (one SMEM stage + mbarrier each). With one, every row waits a
++    # full NVLink round trip before the next is issued and the dispatch is latency-bound.
++    token_in_pull_depth: ClassVar[int] = 4
+     standalone_chunk_bytes: ClassVar[int] = 2048
+     reduction_round_group: ClassVar[int] = 4
+     # Last-copy reduce: two copies per 1-D TMA through two buffers, so per-warp SMEM is 2 x 2 x chunk.
+@@ -1382,6 +1385,8 @@ class TokenCommDedup(KernelComponent):
+     grid_sync_barrier_id: ClassVar[int] = 10
+     standalone_size_barrier_id: ClassVar[int] = 11
+     token_in_size_barrier_id: ClassVar[int] = 12
++    # standalone_warps: the combine warps reuse the dispatch ring's SMEM once every dispatch warp is done.
++    token_in_done_barrier_id: ClassVar[int] = 14
+ 
+     fc1_ready_region = "nvlink.token_comm_dedup.fc1_ready"
+     fc1_activation_region = "nvlink.token_comm_dedup.fc1_activation"
+@@ -1502,6 +1507,8 @@ class TokenCommDedup(KernelComponent):
+             )
+         if not 1 <= self.token_in_flag_batch <= 32:
+             raise ValueError(f"token_in_flag_batch must be in [1, 32], got {self.token_in_flag_batch}.")
++        if self.token_in_pull_depth not in (1, 2, 4, 8, 16):
++            raise ValueError(f"token_in_pull_depth must be a power of two <= 16, got {self.token_in_pull_depth}.")
+         if self.tokens_per_fc1_ready_slot % self.token_padding_block != 0:
+             raise ValueError("tokens_per_fc1_ready_slot must be divisible by token_padding_block.")
+         if self.token_back_enabled and self.fc2_done_signals_per_token_tile <= 0:
+@@ -1611,10 +1618,17 @@ class TokenCommDedup(KernelComponent):
+     def order_chunks_per_row(self) -> int:
+         return ceil_div(self.output_token_bytes, self.order_chunk_bytes)
+ 
++    @property
++    def order_row_bytes(self) -> int:
++        """Bytes of one copy in the order buffer: the output row rounded up to the 256 B granule only (the row's last
++        chunk is stored at its own size, not padded to a whole chunk)."""
++        return round_up(self.output_token_bytes, self.order_chunk_granule_bytes)
++
+     @property
+     def order_block_bytes(self) -> int:
+-        """Bytes of one (src_token, src_rank) block: chunks_per_row x K x chunk."""
+-        return self.order_chunks_per_row * self.topk * self.order_chunk_bytes
++        """Bytes of one (src_token, src_rank) block: K copies of ``order_row_bytes``. Chunk c of copy k sits at
++        ``c * K * chunk + k * chunk_size(c)`` with ``chunk_size(c) = min(chunk, order_row_bytes - c * chunk)``."""
++        return self.topk * self.order_row_bytes
+ 
+     @property
+     def token_back_push_sf(self) -> bool:
+@@ -1803,7 +1817,8 @@ class TokenCommDedup(KernelComponent):
+         workspace.register(
+             self.fc2_done_region, cutlass.Int32, (self.experts_per_rank,), buffer_space="local", reset="tail_reset"
+         )
+-        # Order buffer [T, R, chunks_per_row, K, chunk]; never cleared (every byte read was written this launch).
++        # Order buffer [T, R, chunks_per_row, K, chunk_size(c)] (tight: the partial last chunk is not padded); never
++        # cleared (every byte read was written this launch).
+         order_bytes = self.max_tokens_per_rank * self.world_size * self.order_block_bytes
+         workspace.register(
+             self.fc2_order_output_region,
+@@ -1829,7 +1844,8 @@ class TokenCommDedup(KernelComponent):
+             )
+ 
+     def register_smem_regions(self, workspace: SmemWorkspace) -> None:
+-        workspace.register_mbarrier(self.token_in_mbarrier_region, self.transfer_warp_count)
++        token_in_stages = self.transfer_warp_count * self.token_in_pull_depth
++        workspace.register_mbarrier(self.token_in_mbarrier_region, token_in_stages)
+         if self.token_back_enabled:
+             workspace.register_mbarrier(
+                 self.token_back_mbarrier_region,
+@@ -1843,20 +1859,23 @@ class TokenCommDedup(KernelComponent):
+         token_in_lifetime.register_tensor(
+             self.token_in_activation_smem_region,
+             self.activation_dtype,
+-            (self.transfer_warp_count, self.hidden_size),
++            (token_in_stages, self.hidden_size),
+             byte_alignment=16,
+         )
+         token_in_lifetime.register_tensor(
+             self.token_in_sf_smem_region,
+             self.activation_sf_dtype,
+-            (self.transfer_warp_count, (self.activation_sf_vector_size, self.activation_sf_hidden_padded)),
++            (token_in_stages, (self.activation_sf_vector_size, self.activation_sf_hidden_padded)),
+             stride=(self.activation_sf_hidden_padded, (0, 1)),
+             byte_alignment=16,
+         )
+         if not self.token_back_enabled:
+             return
+ 
+-        if self.token_back_mode in ("standalone_warps", "hybrid_warps"):
++        if self.token_back_mode == "standalone_warps":
++            # Time-disjoint with the dispatch ring: the combine warps wait on token_in_done_barrier_id first.
++            token_back_lifetime = transfer_overlay.add_lifetime("token_back")
++        elif self.token_back_mode == "hybrid_warps":
+             token_back_lifetime = workspace.create_overlay(
+                 "nvlink.token_comm_dedup.main_smem.standalone_token_back"
+             ).add_lifetime("token_back")
+@@ -1921,7 +1940,7 @@ class TokenCommDedup(KernelComponent):
+     def fc2_activation_tensor(self, device_workspace: DeviceWorkspace) -> Optional[cute.Tensor]:
+         """Base of the order buffer as a (T*R*K, 1, hidden) tensor. Only the base pointer and the hidden extent
+         (shape[2]) are meaningful: the epilogue addresses rows through the chunked layout
+-        [T, R, chunks_per_row, K, chunk] (``dedup_chunk_bytes`` / ``dedup_chunks_per_row`` in its impl_desc)."""
++        [T, R, chunks_per_row, K, chunk_size(c)] (``dedup_chunk_bytes`` / ``dedup_row_bytes`` in its impl_desc)."""
+         rows = self.max_tokens_per_rank * self.world_size * self.topk
+         return cute.make_tensor(
+             device_workspace.ptr(self.fc2_order_output_region),
+@@ -2013,11 +2032,14 @@ class TokenCommDedup(KernelComponent):
+         token_in_mbarriers = smem_workspace.ptr(self.token_in_mbarrier_region, smem_base)
+         token_in_activation = smem_workspace.tensor(self.token_in_activation_smem_region, smem_base)
+         token_in_sf = smem_workspace.tensor(self.token_in_sf_smem_region, smem_base)
+-        warp_mbarrier = token_in_mbarriers + transfer_warp_idx
+-        warp_activation_stage = token_in_activation[transfer_warp_idx, None]
+-        warp_sf_stage = token_in_sf[transfer_warp_idx, (None, None)]
++        pull_depth: cutlass.Constexpr[int] = self.token_in_pull_depth
++        stage_base = transfer_warp_idx * Int32(pull_depth)
++        warp_mbarrier = token_in_mbarriers + stage_base
++        warp_activation_stage = token_in_activation[stage_base, None]
++        warp_sf_stage = token_in_sf[stage_base, (None, None)]
+         if lane_idx == Int32(0):
+-            cute.arch.mbarrier_init(warp_mbarrier, 1)
++            for init_stage in cutlass.range_constexpr(pull_depth):
++                cute.arch.mbarrier_init(warp_mbarrier + Int32(init_stage), 1)
+         cute.arch.sync_warp()
+ 
+         fc1_activation_pointer = self._device_workspace.ptr(self.fc1_activation_region)
+@@ -2025,16 +2047,7 @@ class TokenCommDedup(KernelComponent):
+         fc1_ready_counter = self._device_workspace.ptr(self.fc1_ready_region)
+         activation_bytes = cute.cosize(warp_activation_stage) * int(self.activation_dtype.width) // 8
+         activation_sf_bytes = cute.cosize(warp_sf_stage) * int(self.activation_sf_dtype.width) // 8
+-        sf_copy_elements = 4
+-        source_sf_values = cute.slice_(warp_sf_stage, (0, None))
+-        source_sf_vectors = cute.zipped_divide(source_sf_values, (sf_copy_elements,))
+-        sf_copy_atom = _copy_atom(self.activation_sf_dtype, sf_copy_elements * int(self.activation_sf_dtype.width))
+-
+-        next_dense_token = global_warp_idx
+-        expert_valid_begin = Int32(0)
+-        expert_sf_begin = Int32(0)
+-        expert_ready_slot_begin = Int32(0)
+-        pull_phase = Int32(0)
++        sf_copy_atom = _copy_atom(self.activation_sf_dtype, 4 * int(self.activation_sf_dtype.width))
+         flag_tracker = make_flag_batch_tracker(
+             use_async=self.token_in_flag_batch == 1,
+             flag_address=Int64(0),
+@@ -2042,24 +2055,102 @@ class TokenCommDedup(KernelComponent):
+             phase=Int32(0),
+             thread_idx=lane_idx,
+         )
++        flag_tracker = self._token_in_pull_pipelined(
++            owned_sizes,
++            pool_expert_bases,
++            token_metadata_pointer,
++            token_in_activation,
++            token_in_sf,
++            warp_mbarrier,
++            stage_base,
++            fc1_activation_pointer,
++            fc1_activation_sf,
++            fc1_ready_counter,
++            Int32(activation_bytes),
++            Int32(activation_sf_bytes),
++            sf_copy_atom,
++            global_warp_idx,
++            global_warp_count,
++            lane_idx,
++            flag_tracker,
++        )
+ 
+-        local_expert = Int32(0)
+-        while local_expert < Int32(self.experts_per_rank):
+-            expert_token_count = owned_sizes[local_expert]
+-            expert_valid_end = expert_valid_begin + expert_token_count
+-            pull_count = Int32(0)
+-            if next_dense_token < expert_valid_end:
+-                pull_count = (expert_valid_end - next_dense_token + global_warp_count - Int32(1)) // global_warp_count
+-
+-            for pull_round in cutlass.range(pull_count, unroll=1):
+-                dense_token_idx = next_dense_token + Int32(pull_round) * global_warp_count
+-                token_in_expert = dense_token_idx - expert_valid_begin
+-                pool_token_idx = pool_expert_bases[local_expert] + token_in_expert
+-                sf_token_idx = expert_sf_begin + token_in_expert
+-                ready_slot_idx = expert_ready_slot_begin + token_in_expert // Int32(self.tokens_per_fc1_ready_slot)
++        # The tail flush publishes a batch that never filled.
++        if cutlass.const_expr(self.token_in_flag_batch > 1):
++            cute.arch.cp_async_bulk_wait_group(0)
++            cute.arch.sync_warp()
++        flag_tracker.fire()
++        cute.arch.sync_warp()
++        # EP-balance log after this CTA's pulls are published: off the dispatch critical path (int64.3 item 3).
++        self._router.log_ep_balance(self._device_workspace, lane_idx, transfer_warp_idx)
++        if cutlass.const_expr(self.token_back_enabled and self.token_back_mode == "standalone_warps"):
++            # Every pull has landed and every bulk store has read its stage: hand the ring to the combine warps.
++            cute.arch.cp_async_bulk_wait_group(0, read=True)
++            cute.arch.sync_warp()
++            pipeline.NamedBarrier(
++                barrier_id=self.token_in_done_barrier_id, num_threads=2 * self.transfer_thread_count
++            ).arrive()
++        iket.range_pop()
++        if cutlass.const_expr(
++            self.token_back_enabled and self.token_back_mode in ("reuse_dispatch_warps", "hybrid_warps")
++        ):
++            iket.range_push("token_in.transfer_barrier")
++            transfer_lifetime_barrier = pipeline.NamedBarrier(
++                barrier_id=self.transfer_lifetime_barrier_id, num_threads=self.transfer_thread_count
++            )
++            transfer_lifetime_barrier.arrive_and_wait()
++            iket.range_pop()
+ 
++    @cute.jit
++    def _token_in_pull_pipelined(
++        self,
++        owned_sizes: cute.Tensor,
++        pool_expert_bases: cute.Tensor,
++        token_metadata_pointer: cute.Pointer,
++        token_in_activation: cute.Tensor,
++        token_in_sf: cute.Tensor,
++        warp_mbarrier: cute.Pointer,
++        stage_base: Int32,
++        fc1_activation_pointer: cute.Pointer,
++        fc1_activation_sf: cute.Tensor,
++        fc1_ready_counter: cute.Pointer,
++        activation_bytes: Int32,
++        activation_sf_bytes: Int32,
++        sf_copy_atom: cute.CopyAtom,
++        global_warp_idx: Int32,
++        global_warp_count: Int32,
++        lane_idx: Int32,
++        flag_tracker,
++    ):
++        """Pull this warp's dispatch rows (dense rows ``global_warp_idx + k * global_warp_count`` of the experts'
++        concatenated pools) with ``token_in_pull_depth`` remote reads in flight; rows are stored and their ready
++        flags published in row order."""
++        depth: cutlass.Constexpr[int] = self.token_in_pull_depth
++        sf_copy_elements = 4
++        total_rows = Int32(0)
++        for count_expert in cutlass.range(Int32(self.experts_per_rank), unroll=1):
++            total_rows = total_rows + owned_sizes[count_expert]
++
++        issue_row = global_warp_idx
++        issued = Int32(0)
++        issue_expert = Int32(0)
++        issue_expert_begin = Int32(0)
++        done_row = global_warp_idx
++        done_count = Int32(0)
++        done_expert = Int32(0)
++        done_expert_begin = Int32(0)
++        done_sf_begin = Int32(0)
++        done_ready_slot_begin = Int32(0)
++        pull_phase_mask = Int32(0)
++        while done_row < total_rows:
++            while (issued - done_count < Int32(depth)) and (issue_row < total_rows):
++                while issue_row >= issue_expert_begin + owned_sizes[issue_expert]:
++                    issue_expert_begin = issue_expert_begin + owned_sizes[issue_expert]
++                    issue_expert = issue_expert + Int32(1)
++                issue_slot = issued & Int32(depth - 1)
++                issue_pool_token = pool_expert_bases[issue_expert] + (issue_row - issue_expert_begin)
+                 metadata = TokenSrcMetadata.load(
+-                    token_metadata_pointer.toint() + Int64(pool_token_idx) * Int64(TokenSrcMetadata.nbytes)
++                    token_metadata_pointer.toint() + Int64(issue_pool_token) * Int64(TokenSrcMetadata.nbytes)
+                 )
+                 peer_offset = self._token_comm_args.peer_rank_ptr_mapper.map(Int64(0), metadata.src_rank, Int64(0))
+                 remote_activation_address = (
+@@ -2077,88 +2168,85 @@ class TokenCommDedup(KernelComponent):
+                     self._token_comm_args.activation_sf.layout,
+                 )
+                 remote_sf_row = remote_sf[Int64(metadata.src_token), None]
+-
++                issue_barrier = warp_mbarrier + issue_slot
+                 with cute.arch.elect_one():
+-                    cute.arch.mbarrier_arrive_and_expect_tx(
+-                        warp_mbarrier, Int32(activation_bytes + activation_sf_bytes)
+-                    )
++                    cute.arch.mbarrier_arrive_and_expect_tx(issue_barrier, activation_bytes + activation_sf_bytes)
+                     tma_load_1d(
+-                        warp_activation_stage.iterator,
++                        token_in_activation[stage_base + issue_slot, None].iterator,
+                         Int64(remote_activation_address),
+-                        warp_mbarrier,
+-                        Int32(activation_bytes),
++                        issue_barrier,
++                        activation_bytes,
+                     )
+                     tma_load_1d(
+-                        warp_sf_stage.iterator, remote_sf_row.iterator, warp_mbarrier, Int32(activation_sf_bytes)
++                        token_in_sf[stage_base + issue_slot, (None, None)].iterator,
++                        remote_sf_row.iterator,
++                        issue_barrier,
++                        activation_sf_bytes,
+                     )
+                 cute.arch.sync_warp()
+-                cute.arch.mbarrier_wait(warp_mbarrier, pull_phase)
+-
+-                destination_activation = cute.make_ptr(
+-                    self.activation_dtype,
+-                    fc1_activation_pointer.toint() + Int64(pool_token_idx) * Int64(self.bytes_per_token),
+-                    AddressSpace.gmem,
+-                    assumed_align=16,
++                issue_row = issue_row + global_warp_count
++                issued = issued + Int32(1)
++
++            while done_row >= done_expert_begin + owned_sizes[done_expert]:
++                expert_token_count = owned_sizes[done_expert]
++                done_expert_begin = done_expert_begin + expert_token_count
++                done_sf_begin = done_sf_begin + (
++                    (expert_token_count + Int32(self.sf_padding_block - 1)) // Int32(self.sf_padding_block)
++                ) * Int32(self.sf_padding_block)
++                done_ready_slot_begin = done_ready_slot_begin + (
++                    (expert_token_count + Int32(self.tokens_per_fc1_ready_slot - 1))
++                    // Int32(self.tokens_per_fc1_ready_slot)
+                 )
+-                with cute.arch.elect_one():
+-                    cp_async_bulk_s2g(destination_activation, warp_activation_stage.iterator, Int32(activation_bytes))
+-                cute.arch.sync_warp()
+-                cute.arch.cp_async_bulk_commit_group()
+-
+-                destination_sf_row = fc1_activation_sf[Int64(sf_token_idx), ((None, None), None)]
+-                destination_sf_values = cute.slice_(destination_sf_row, (0, None, None))
+-                destination_sf_values = cute.group_modes(destination_sf_values, 0, 2)
+-                destination_sf_vectors = cute.zipped_divide(destination_sf_values, (sf_copy_elements,))
+-                sf_vector_count = cute.size(destination_sf_vectors, mode=[1])
+-                for sf_round in cutlass.range_constexpr(ceil_div(sf_vector_count, 32)):
+-                    sf_vector_idx = Int32(sf_round * 32) + lane_idx
+-                    if sf_vector_idx < Int32(sf_vector_count):
+-                        cute.copy(
+-                            sf_copy_atom,
+-                            source_sf_vectors[None, sf_vector_idx],
+-                            destination_sf_vectors[None, sf_vector_idx],
+-                        )
+-
+-                # The FC1 GEMM TMA-loads a row once a flag covering it is visible. .read only means the
+-                # bulk store has read the stage, so a row whose accumulate() publishes waits for the
+-                # stores to complete, which also completes the batch's earlier rows.
+-                if flag_tracker.publishes_on_accumulate(Int32(0), self.token_in_flag_batch):
+-                    cute.arch.cp_async_bulk_wait_group(0)
+-                else:
+-                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+-                cute.arch.sync_warp()
+-                ready_address = (fc1_ready_counter + ready_slot_idx).toint()
+-                flag_tracker = flag_tracker.accumulate(Int32(0), self.token_in_flag_batch, ready_address)
+-                cute.arch.sync_warp()
+-                pull_phase = pull_phase ^ Int32(1)
+-
+-            next_dense_token = next_dense_token + pull_count * global_warp_count
+-            expert_valid_begin = expert_valid_end
+-            expert_sf_begin = expert_sf_begin + (
+-                (expert_token_count + Int32(self.sf_padding_block - 1)) // Int32(self.sf_padding_block)
+-            ) * Int32(self.sf_padding_block)
+-            expert_ready_slot_begin = expert_ready_slot_begin + (
+-                (expert_token_count + Int32(self.tokens_per_fc1_ready_slot - 1))
+-                // Int32(self.tokens_per_fc1_ready_slot)
++                done_expert = done_expert + Int32(1)
++            done_slot = done_count & Int32(depth - 1)
++            token_in_expert = done_row - done_expert_begin
++            pool_token_idx = pool_expert_bases[done_expert] + token_in_expert
++            sf_token_idx = done_sf_begin + token_in_expert
++            ready_slot_idx = done_ready_slot_begin + token_in_expert // Int32(self.tokens_per_fc1_ready_slot)
++            cute.arch.mbarrier_wait(warp_mbarrier + done_slot, (pull_phase_mask >> done_slot) & Int32(1))
++            pull_phase_mask = pull_phase_mask ^ (Int32(1) << done_slot)
++
++            destination_activation = cute.make_ptr(
++                self.activation_dtype,
++                fc1_activation_pointer.toint() + Int64(pool_token_idx) * Int64(self.bytes_per_token),
++                AddressSpace.gmem,
++                assumed_align=16,
+             )
+-            local_expert = local_expert + Int32(1)
++            with cute.arch.elect_one():
++                cp_async_bulk_s2g(
++                    destination_activation, token_in_activation[stage_base + done_slot, None].iterator, activation_bytes
++                )
++            cute.arch.sync_warp()
++            cute.arch.cp_async_bulk_commit_group()
++
++            stage_sf_values = cute.slice_(token_in_sf[stage_base + done_slot, (None, None)], (0, None))
++            stage_sf_vectors = cute.zipped_divide(stage_sf_values, (sf_copy_elements,))
++            destination_sf_row = fc1_activation_sf[Int64(sf_token_idx), ((None, None), None)]
++            destination_sf_values = cute.slice_(destination_sf_row, (0, None, None))
++            destination_sf_values = cute.group_modes(destination_sf_values, 0, 2)
++            destination_sf_vectors = cute.zipped_divide(destination_sf_values, (sf_copy_elements,))
++            sf_vector_count = cute.size(destination_sf_vectors, mode=[1])
++            for sf_round in cutlass.range_constexpr(ceil_div(sf_vector_count, 32)):
++                sf_vector_idx = Int32(sf_round * 32) + lane_idx
++                if sf_vector_idx < Int32(sf_vector_count):
++                    cute.copy(
++                        sf_copy_atom,
++                        stage_sf_vectors[None, sf_vector_idx],
++                        destination_sf_vectors[None, sf_vector_idx],
++                    )
+ 
+-        # The tail flush publishes a batch that never filled.
+-        if cutlass.const_expr(self.token_in_flag_batch > 1):
+-            cute.arch.cp_async_bulk_wait_group(0)
++            # Same publication rule as the one-deep loop: a publishing row waits for its stores to complete.
++            if flag_tracker.publishes_on_accumulate(Int32(0), self.token_in_flag_batch):
++                cute.arch.cp_async_bulk_wait_group(0)
++            else:
++                cute.arch.cp_async_bulk_wait_group(0, read=True)
+             cute.arch.sync_warp()
+-        flag_tracker.fire()
+-        cute.arch.sync_warp()
+-        iket.range_pop()
+-        if cutlass.const_expr(
+-            self.token_back_enabled and self.token_back_mode in ("reuse_dispatch_warps", "hybrid_warps")
+-        ):
+-            iket.range_push("token_in.transfer_barrier")
+-            transfer_lifetime_barrier = pipeline.NamedBarrier(
+-                barrier_id=self.transfer_lifetime_barrier_id, num_threads=self.transfer_thread_count
+-            )
+-            transfer_lifetime_barrier.arrive_and_wait()
+-            iket.range_pop()
++            ready_address = (fc1_ready_counter + ready_slot_idx).toint()
++            flag_tracker = flag_tracker.accumulate(Int32(0), self.token_in_flag_batch, ready_address)
++            cute.arch.sync_warp()
++            done_row = done_row + global_warp_count
++            done_count = done_count + Int32(1)
++        return flag_tracker
+ 
+     @cute.jit
+     def token_back(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> None:
+@@ -2199,6 +2287,11 @@ class TokenCommDedup(KernelComponent):
+                     barrier_id=self.standalone_size_barrier_id, num_threads=2 * self.transfer_thread_count
+                 )
+                 sizes_ready_barrier.arrive_and_wait()
++        if cutlass.const_expr(self.token_back_mode == "standalone_warps"):
++            # The stage ring overlays the dispatch ring (register_smem_regions).
++            pipeline.NamedBarrier(
++                barrier_id=self.token_in_done_barrier_id, num_threads=2 * self.transfer_thread_count
++            ).arrive_and_wait()
+ 
+         pool_expert_bases = self._router.pool_expert_base_tensor(self._device_workspace)
+         token_metadata_pointer = self._router.token_src_metadata_pointer(self._device_workspace)
+@@ -2283,6 +2376,8 @@ class TokenCommDedup(KernelComponent):
+         chunk_idx = fill_idx // fills_per_chunk
+         first_copy = (fill_idx - chunk_idx * fills_per_chunk) * Int32(self.token_back_copies_per_fill)
+         copies = cutlass.min(Int32(self.token_back_copies_per_fill), copy_count - first_copy)
++        # Tight order layout: the row's last chunk is stored (and loaded) at its own size, copies packed at that stride.
++        chunk_size = cutlass.min(Int32(chunk_bytes), Int32(self.order_row_bytes) - chunk_idx * Int32(chunk_bytes))
+         buffer_idx = sequence % Int32(self.token_back_fill_buffers)
+         mbarrier = worker_mbarriers + buffer_idx
+         destination = cute.make_ptr(
+@@ -2291,9 +2386,10 @@ class TokenCommDedup(KernelComponent):
+             AddressSpace.smem,
+             assumed_align=16,
+         )
+-        source = block_address + (Int64(chunk_idx) * Int64(self.topk) + Int64(first_copy)) * Int64(chunk_bytes)
+-        cute.arch.mbarrier_arrive_and_expect_tx(mbarrier, copies * Int32(chunk_bytes))
+-        tma_load_1d(destination, source, mbarrier, copies * Int32(chunk_bytes))
++        source = (block_address + Int64(chunk_idx) * Int64(self.topk * chunk_bytes)
++                  + Int64(first_copy) * Int64(chunk_size))
++        cute.arch.mbarrier_arrive_and_expect_tx(mbarrier, copies * chunk_size)
++        tma_load_1d(destination, source, mbarrier, copies * chunk_size)
+ 
+     @cute.jit
+     def _reduce_and_push(
+@@ -2350,6 +2446,8 @@ class TokenCommDedup(KernelComponent):
+             sequence = fill_sequence + fill_idx
+             buffer_base = stage_base + (sequence % Int32(self.token_back_fill_buffers)) * Int32(copies_per_fill * chunk_bytes)
+             current_vectors = cutlass.min(Int32(chunk_bytes), Int32(output_token_bytes) - chunk_idx * Int32(chunk_bytes)) // Int32(16)
++            # SMEM stride of the copies in this fill = the chunk's stored size (see _issue_fill).
++            chunk_size = cutlass.min(Int32(chunk_bytes), Int32(self.order_row_bytes) - chunk_idx * Int32(chunk_bytes))
+             # Prefetch fill i+1 into the other buffer. If that buffer just fed a bulk copy, wait for its READ only.
+             if fill_idx + Int32(1) < fill_count:
+                 cute.arch.cp_async_bulk_wait_group(0, read=True)
+@@ -2372,7 +2470,7 @@ class TokenCommDedup(KernelComponent):
+                         vector_idx = Int32(group * 32) + lane_idx
+                         if vector_idx < current_vectors:
+                             slot_vector = cute.make_tensor(
+-                                cute.make_ptr(cutlass.Int32, buffer_base + Int32(copy_in_fill * chunk_bytes) + vector_idx * Int32(16),
++                                cute.make_ptr(cutlass.Int32, buffer_base + Int32(copy_in_fill) * chunk_size + vector_idx * Int32(16),
+                                               AddressSpace.smem, assumed_align=16),
+                                 vector_layout,
+                             )
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_epilogue_dedup.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_epilogue_dedup.py
+index 7550c7c..961bdd8 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_epilogue_dedup.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_epilogue_dedup.py
+@@ -1,6 +1,6 @@
+ """Dedup FC2 epilogue: SMEM-staged subtiles pushed with one ``cp.async.bulk`` per token. ``dst_token_cnt == 1``
+ rows go straight to the source rank's ``pre_reduced[src_token][my_rank]``, others into the local order buffer
+-``[T, R, chunks_per_row, K, chunk]`` for the combine warps. Top-k scores are applied at FC1 only."""
++``[T, R, chunks_per_row, K, chunk_size(c)]`` for the combine warps. Top-k scores are applied at FC1 only."""
+ 
+ from __future__ import annotations
+ 
+@@ -39,7 +39,8 @@ class GatedActEpilogueArgsDedup(GatedActEpilogueArgs):
+ @dataclasses.dataclass(frozen=True)
+ class Fc2DedupBulkRouter:
+     """Per work tile: the bulk-copy destination of every token this thread owns. Order-buffer slot =
+-    ``(((src_token * R + src_rank) * chunks_per_row + hidden_chunk) * K + dst_order_id) * chunk``; single-copy
++    ``(src_token * R + src_rank) * K * row_bytes + hidden_chunk * K * chunk + dst_order_id * chunk_size(hidden_chunk)``
++    with ``chunk_size(c) = min(chunk, row_bytes - c * chunk)`` (tight: the partial last chunk is not padded); single-copy
+     tokens map to ``pre_reduced[src_token][slot][hidden_base]`` (slot = my rank, 0 under in-kernel REDG)."""
+ 
+     metadata: cute.Tensor  # domain-offset to the tile's first pool row
+@@ -54,6 +55,7 @@ class Fc2DedupBulkRouter:
+     topk: int
+     chunk_bytes: int
+     chunks_per_row: int
++    row_bytes: int
+     element_bytes: int
+     reduce_topk_in_kernel: bool
+     mapping: FunctionMapping  # per-issue (epi_tid, iter_idx) -> token_in_cta_tile
+@@ -70,6 +72,7 @@ class Fc2DedupBulkRouter:
+         hidden_base_bytes = Int64(self.hidden_base) * Int64(self.element_bytes)
+         chunk_index = hidden_base_bytes // Int64(self.chunk_bytes)
+         byte_in_chunk = hidden_base_bytes - chunk_index * Int64(self.chunk_bytes)
++        chunk_size = cutlass.min(Int64(self.chunk_bytes), Int64(self.row_bytes) - chunk_index * Int64(self.chunk_bytes))
+         remote_slot = Int32(0) if cutlass.const_expr(self.reduce_topk_in_kernel) else self.local_rank
+         for iter_idx in cutlass.range_constexpr(copy_iters):
+             token_in_tile = Int32(self.mapping.evaluate(epi_tid=self.epi_tid, iter_idx=iter_idx)["token_in_cta_tile"])
+@@ -88,10 +91,13 @@ class Fc2DedupBulkRouter:
+                     valid[iter_idx] = Int32(2) if cutlass.const_expr(self.reduce_topk_in_kernel) else Int32(1)
+                 else:
+                     block_index = Int64(md.src_token) * Int64(self.world_size) + Int64(md.src_rank)
+-                    slot_index = (block_index * Int64(self.chunks_per_row) + chunk_index) * Int64(self.topk) + Int64(
+-                        md.dst_order_id
++                    dst_ptrs[iter_idx] = (
++                        self.order_base
++                        + block_index * Int64(self.topk * self.row_bytes)
++                        + chunk_index * Int64(self.topk * self.chunk_bytes)
++                        + Int64(md.dst_order_id) * chunk_size
++                        + byte_in_chunk
+                     )
+-                    dst_ptrs[iter_idx] = self.order_base + slot_index * Int64(self.chunk_bytes) + byte_in_chunk
+                     valid[iter_idx] = Int32(1)
+         return dataclasses.replace(self, dst_ptrs=dst_ptrs, valid=valid, copy_iters=copy_iters)
+ 
+@@ -256,6 +262,7 @@ class SwapABFc2EpilogueDedup(SwapABFc2Epilogue):
+             topk=self.dedup_topk,
+             chunk_bytes=self.dedup_chunk_bytes,
+             chunks_per_row=self.dedup_chunks_per_row,
++            row_bytes=self.dedup_row_bytes,
+             element_bytes=self.combine_format.act_dtype.width // 8,
+             reduce_topk_in_kernel=self.reduce_topk_in_kernel,
+             mapping=self.process_pipeline.store_out_mapping,
+@@ -315,9 +322,11 @@ class SwapABGatedActEpilogueDedup(SwapABGatedActEpilogue):
+             **super().impl_desc_require(),
+             "dedup_world_size": int,
+             "dedup_topk": int,
+-            # Order buffer layout [T, R, chunks_per_row, K, chunk_bytes] (from TokenCommDedup).
++            # Order buffer layout [T, R, chunks_per_row, K, chunk_size(c)] (from TokenCommDedup).
+             "dedup_chunk_bytes": int,
+             "dedup_chunks_per_row": int,
++            # Bytes of one stored copy (the output row rounded up to the hidden tile; no whole-chunk padding).
++            "dedup_row_bytes": int,
+         }
+ 
+     def _make_fc2_epilogue(self, *args, **kwargs) -> SwapABFc2EpilogueDedup:
+@@ -329,6 +338,7 @@ class SwapABGatedActEpilogueDedup(SwapABGatedActEpilogue):
+         self.dedup_topk = int(impl_desc["dedup_topk"])
+         self.dedup_chunk_bytes = int(impl_desc["dedup_chunk_bytes"])
+         self.dedup_chunks_per_row = int(impl_desc["dedup_chunks_per_row"])
++        self.dedup_row_bytes = int(impl_desc["dedup_row_bytes"])
+         self.apply_topk_at_fc1 = bool(problem_desc["apply_topk_at_fc1"])
+         if not self.apply_topk_at_fc1:
+             raise ValueError("Combine dedup applies top-k scores at FC1 only (pre_fc1_quant); post_fc2 is not supported.")
+@@ -352,6 +362,15 @@ class SwapABGatedActEpilogueDedup(SwapABGatedActEpilogue):
+                 f"Combine dedup needs dedup_chunk_bytes as a multiple of the {tile_bytes} B hidden tile, got "
+                 f"{self.dedup_chunk_bytes}."
+             )
++        if self.dedup_row_bytes <= 0 or self.dedup_row_bytes % tile_bytes != 0 or not (
++            (self.dedup_chunks_per_row - 1) * self.dedup_chunk_bytes
++            < self.dedup_row_bytes
++            <= self.dedup_chunks_per_row * self.dedup_chunk_bytes
++        ):
++            raise ValueError(
++                f"Combine dedup needs dedup_row_bytes as a multiple of the {tile_bytes} B hidden tile within the last "
++                f"of {self.dedup_chunks_per_row} chunks of {self.dedup_chunk_bytes} B, got {self.dedup_row_bytes}."
++            )
+         # The base resolved fc2_use_bulk + local output as the TMA tile store; dedup stores per token with UBLK.
+         self.fc2_use_tma = False
+         self.fc2_use_ublk = True
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel.py
+index 15cf6c5..c467154 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel.py
+@@ -385,13 +385,14 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
+                     else {}
+                 ),
+                 # Combine dedup: the dedup FC2 epilogue scatters rows into the local order buffer
+-                # [T, R, chunks_per_row, K, chunk] whose geometry TokenCommDedup owns.
++                # [T, R, chunks_per_row, K, chunk_size(c)] whose geometry TokenCommDedup owns.
+                 **(
+                     {
+                         "dedup_world_size": self.world_size,
+                         "dedup_topk": self.topk,
+                         "dedup_chunk_bytes": self.token_comm.order_chunk_bytes,
+                         "dedup_chunks_per_row": self.token_comm.order_chunks_per_row,
++                        "dedup_row_bytes": self.token_comm.order_row_bytes,
+                     }
+                     if self.combine_dedup
+                     else {}

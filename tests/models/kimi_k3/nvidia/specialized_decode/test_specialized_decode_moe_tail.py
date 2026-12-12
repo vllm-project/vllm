@@ -83,8 +83,10 @@ def test_prepared_tail_compiles_the_policy(tp, dcp, monkeypatch):
         want = "twoshot" if b in twoshots else "publish" if published else "front"
         assert mode == want, (tp, b, mode)
         on = policy_on(tp, dcp, b)
-        assert kwargs["gate"] is on, (tp, dcp, b, kwargs)
-        assert kwargs["poll_ns"] == (0 if on else None), (tp, dcp, b, kwargs)
+        # Only front batches pass gate / poll_ns; the others take compile_tail's
+        # defaults (gate=False, poll_ns=None).
+        assert kwargs.get("gate", False) is on, (tp, dcp, b, kwargs)
+        assert kwargs.get("poll_ns") == (0 if on else None), (tp, dcp, b, kwargs)
 
 
 def tail_ptx(batch, kwargs, dump, monkeypatch):
@@ -134,6 +136,12 @@ def test_tail_policy_kernel_changes_only_the_poll_start(batch, monkeypatch, tmp_
     """Every instruction count of the default kernel is kept but one more CTA
     barrier, no poll sleep and at most one register move per removed sleep (its
     operand)."""
+    device = torch.accelerator.current_device_index()
+    if tail_runtime.rubin(device):
+        pytest.skip(
+            "Rubin front tails take RUBIN_GATE / RUBIN_POLL_NS (compile_tail), not "
+            "the gate / poll_ns arguments"
+        )
     default = opcodes(tail_ptx(batch, {}, tmp_path / "default", monkeypatch))
     policy = dict(gate=True, poll_ns=0)
     gated = opcodes(tail_ptx(batch, policy, tmp_path / "policy", monkeypatch))

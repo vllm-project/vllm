@@ -3,6 +3,7 @@
 """Kimi-K3 multimodal model implementation for vLLM."""
 
 import math
+import sys
 from collections.abc import Hashable, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -10,12 +11,14 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
-from vllm.config import ParallelConfig, VllmConfig
+from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config_or_none
 from vllm.config.kernel import gemm_comm_fusion_enabled
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
+    get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
@@ -26,16 +29,20 @@ from vllm.model_executor.layers.fused_moe import (
 )
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_MXFP4,
+    MEGA_MOE_NVFP4,
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
+    MegaMoEWeightFormat,
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     fused_grouped_topk,
 )
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
+    LinearBase,
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
@@ -86,6 +93,7 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
     WeightsMapper,
+    extract_layer_index,
     init_vllm_registered_model,
     is_pp_missing_parameter,
     make_layers,
@@ -109,7 +117,15 @@ from vllm.models.kimi_k3.nvidia.low_latency_gemm import (
     enable_kimi_k3_low_latency_gemm,
 )
 from vllm.models.kimi_k3.nvidia.mla import MultiHeadLatentAttention
-from vllm.models.kimi_k3.nvidia.ops import attn_res
+from vllm.models.kimi_k3.nvidia.mxfp8 import selected as mxfp8_selected
+from vllm.models.kimi_k3.nvidia.mxfp8 import takes_mxfp8_activation
+from vllm.models.kimi_k3.nvidia.ops import (
+    attn_res,
+    mxfp8_act,
+    prefill_glue,
+)
+from vllm.models.kimi_k3.nvidia.ops import sp_all_gather as sp_ag
+from vllm.models.kimi_k3.nvidia.ops import sp_local_aux
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import NestedTensors
 from vllm.platforms import current_platform
@@ -119,6 +135,12 @@ from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream, is_meta_module
+from vllm.v1.specialized_backend.selection import (
+    SM107_SPECIALIZED,
+    specialized_decode_backend,
+    specialized_prefill_backend,
+)
+from vllm.v1.worker.gpu.spec_decode.verifier import SpecDecodeVerifier
 
 from ..common.mm_preprocess import (
     KimiK3DummyInputsBuilder,
@@ -128,6 +150,9 @@ from ..common.mm_preprocess import (
 from .specialized_decode.runtime import specialized_decode_config
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_sm107.subcalls import (
+        PrefillSubcallExperts,
+    )
     from vllm.v1.worker.gpu.model_states.interface import ModelState
 
     from .specialized_decode.runtime.decode import SpecializedDecode
@@ -140,6 +165,11 @@ logger = init_logger(__name__)
 # it the GEMMs saturate the device and the cross-stream sync is pure overhead,
 # so it falls back to sequential.
 _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD = 256
+# sm107_specialized prefill: MegaMoE chunks from this many tokens overlap again.
+# The router GEMM (N = 896, a few waves) and its latency-bound top-k fill the
+# latent down GEMM's last waves instead of running alone, and the shared experts
+# run on their own stream beside that routing front (`KimiMoE._prefill_shared_stream`).
+_ROUTED_DOWN_PROJ_STREAM_PREFILL_TOKENS = 4096
 
 # KimiMoE._hybrid_ep before the layer's first forward has built it (or not).
 _HYBRID_EP_UNBUILT = object()
@@ -153,15 +183,19 @@ def use_kimi_k3_sequence_parallel(vllm_config: VllmConfig) -> bool:
     only for DP without PP.
     """
     parallel_config = vllm_config.parallel_config
-    use_mega_moe = vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+    deep_gemm_mega_moe = vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+    # Without PP: any native MegaMoE (DeepGEMM or SM107) or DP, unless the routed
+    # MoE runs on token shards instead (`use_moe_token_shard`, P workers).
+    use_mega_moe = kimi_native_mega_moe(vllm_config)
     return (
         parallel_config.enable_expert_parallel
         and parallel_config.tensor_parallel_size > 1
+        and not use_moe_token_shard(vllm_config)
         and (
-            use_mega_moe
+            deep_gemm_mega_moe
             or (
                 parallel_config.pipeline_parallel_size == 1
-                and parallel_config.data_parallel_size > 1
+                and (use_mega_moe or parallel_config.data_parallel_size > 1)
             )
         )
     )
@@ -196,21 +230,140 @@ def can_shard_sequence_parallel_shared_expert(vllm_config: VllmConfig) -> bool:
     all-gather/partial-GEMM/reduce-scatter implementation.
     """
     return (
-        vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        kimi_native_mega_moe(vllm_config)
         or vllm_config.parallel_config.all2all_backend == "deepep_v2"
     )
+
+
+def uses_sm107_mega_moe(vllm_config: VllmConfig) -> bool:
+    """Whether Kimi K3's routed experts run the SM107 MegaMoE extensions of
+    `--moe-backend flashinfer_moe_ep_cutedsl` (alias `kimi_k3_mega_moe`): that
+    backend on an SM107 (VR200) GPU. Elsewhere the backend keeps its stock path."""
+    from vllm.config.kernel import FLASHINFER_MOE_EP_CUTEDSL
+
+    if vllm_config.kernel_config.moe_backend != FLASHINFER_MOE_EP_CUTEDSL:
+        return False
+    from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_sm107.experts import (
+        is_sm107_device,
+    )
+
+    return is_sm107_device()
+
+
+def configure_sm107_mega_moe(vllm_config: VllmConfig) -> bool:
+    """Set up the SM107 MegaMoE path of this process before the MoE layers are built
+    (`uses_sm107_mega_moe`): register Kimi K3's die topology (the die-local expert
+    streams and the DWDP die homing read it) and read the DWDP layout
+    (`ParallelConfig.dwdp`). DWDP needs that path. Returns whether it runs."""
+    parallel_config = vllm_config.parallel_config
+    dwdp_mode = getattr(parallel_config, "dwdp", "off")
+    if not uses_sm107_mega_moe(vllm_config):
+        if dwdp_mode != "off":
+            raise NotImplementedError(
+                f"dwdp={dwdp_mode!r}: Kimi K3 implements DWDP on the SM107 MegaMoE "
+                "only (--moe-backend flashinfer_moe_ep_cutedsl on an SM107 GPU)."
+            )
+        return False
+    from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_sm107 import (
+        die_local,
+        dwdp,
+    )
+
+    if torch.cuda.is_available():
+        from .specialized_decode.cutedsl.common import dies
+
+        die_local.register_die_topology(dies)
+    dwdp.configure(parallel_config)
+    return True
+
+
+def _dense_dwdp():
+    """The SM107 MegaMoE non-expert DWDP module."""
+    from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_sm107 import (
+        dense_dwdp,
+    )
+
+    return dense_dwdp
+
+
+def kimi_native_mega_moe(vllm_config: VllmConfig) -> bool:
+    """Whether Kimi K3's MoE blocks run a native MegaMoE experts module (the router,
+    latent projections and shared expert in the block): DeepGEMM MegaMoE, or the
+    SM107 MegaMoE (`uses_sm107_mega_moe`)."""
+    return vllm_config.kernel_config.moe_backend == (
+        "deep_gemm_mega_moe"
+    ) or uses_sm107_mega_moe(vllm_config)
+
+
+def decode_weights_on_dies(vllm_config: VllmConfig) -> bool:
+    """The SP specialized decode (`specialized_decode.runtime.sp_topology`) on a
+    two-die part (VR200): its die-local GEMMs' BF16 weights are placed on the dies
+    as each decoder layer is built."""
+    if specialized_decode_backend(vllm_config) is None:
+        return False
+    from .specialized_decode.cutedsl.gemm.die_local import two_dies
+    from .specialized_decode.runtime import sp_topology
+
+    return sp_topology(vllm_config) and two_dies(torch.cuda.current_device())
+
+
+# Smallest step (tokens, after CUDA-graph padding) whose token-shard MoE finishes with
+# the fused GEMM-AR (`KimiMoE._token_shard_gemm_ar`). Smaller steps keep the
+# separate all-reduce, which is faster there: on a TP8 prefill worker the fused path
+# cost ~+2 ms per 128-token step and saved ~1 ms per 384-token step.
+TOKEN_SHARD_GEMM_AR_MIN_TOKENS = 288
+
+# P/D prefill workers at this decode-context-parallel size or wider run full sequence
+# parallelism, not the MoE token shard (see `use_moe_token_shard`).
+TOKEN_SHARD_MAX_DCP = 8
+
+
+def use_moe_token_shard(vllm_config: VllmConfig) -> bool:
+    """Whether the routed MoE runs on token shards over a replicated stream.
+
+    On by policy on the prefill workers of a P/D deployment
+    (`flashinfer_moe_ep_sm107.experts.pd_prefill_worker`, where it was measured;
+    decode instances and unified serving keep their layout) with the SM107 MegaMoE
+    (`uses_sm107_mega_moe`) at TP > 1, DP 1, PP 1. It replaces full sequence
+    parallelism: attention, AttnRes and the shared experts stay as under plain TP
+    (shared weights TP-sharded), and only the routed experts see one 1/TP token
+    slice per rank (`KimiMoE._token_shard_forward`), whose shared down-projection's
+    GEMM-AR adds them in its epilogue from TOKEN_SHARD_GEMM_AR_MIN_TOKENS tokens on.
+
+    P workers with decode context parallelism of `TOKEN_SHARD_MAX_DCP` or more (the
+    DCP8 low-latency prefill) keep full sequence parallelism instead: one GEMM-RS +
+    SP all-gather per layer in place of two GEMM-ARs (half the link bytes) and
+    AttnRes on the 1/TP shard. Measured on a TP8/DCP8 P worker (L130k, 4K-32K-token
+    steps): -14..-15 % step vs the token shard.
+    """
+    parallel_config = vllm_config.parallel_config
+    if (
+        getattr(parallel_config, "decode_context_parallel_size", 1) or 1
+    ) >= TOKEN_SHARD_MAX_DCP:
+        return False
+    if not (
+        parallel_config.enable_expert_parallel
+        and parallel_config.pipeline_parallel_size == 1
+        and parallel_config.data_parallel_size == 1
+        and parallel_config.tensor_parallel_size > 1
+        and uses_sm107_mega_moe(vllm_config)
+    ):
+        return False
+    from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_sm107.experts import (
+        pd_prefill_worker,
+    )
+
+    return pd_prefill_worker(vllm_config)
 
 
 def _selects_sm107_specialized_prefill(vllm_config: VllmConfig) -> bool:
     """Whether this deployment selects the Kimi K3 `sm107_specialized` prefill
     backend (`--additional-config '{"prefill_backend": "sm107_specialized"}'`)
     without a specialized decode on the same instance."""
-    extra = vllm_config.additional_config
-    if not isinstance(extra, dict) or vllm_config.kernel_config.monokernel:
-        return False
-    return extra.get("prefill_backend") == "sm107_specialized" and extra.get(
-        "decode_backend", "auto"
-    ) in (None, "auto")
+    return (
+        specialized_prefill_backend(vllm_config) == SM107_SPECIALIZED
+        and specialized_decode_backend(vllm_config) is None
+    )
 
 
 def gemm_rs_ar_model_default(vllm_config: VllmConfig, all_reduce: bool) -> bool:
@@ -256,6 +409,82 @@ def maybe_init_gemm_rs_ar(vllm_config: VllmConfig, use_sequence_parallel: bool) 
         mode,
     )
     return True
+
+
+def dsa_runs_gemm_rs_ar(vllm_config: VllmConfig, run_gemm_rs_ar: bool) -> bool:
+    """Whether the DSA o_proj binds the fused GEMM-RS/AR: on the `sm107_specialized`
+    prefill backend without a specialized decode on the same instance (as the KDA
+    and MLA o_proj). A specialized-decode instance keeps the DSA o_proj unfused: its
+    DSA layers reproduce the stock GEMM + all-reduce o_proj (TP16 non-SP decode),
+    so the binding must not change that role's math or timing. Without either
+    backend the stock DSA o_proj is unchanged."""
+    return (
+        run_gemm_rs_ar
+        and prefill_glue.selected(vllm_config)
+        and specialized_decode_backend(vllm_config) is None
+    )
+
+
+def gemm_ar_alias_out(vllm_config: VllmConfig | None) -> bool:
+    """Whether the GEMM-AR o_proj hands its reduced output back as a view of the
+    GEMM-AR workspace (`GemmRsAr.apply(copy_out=False)`, bitwise; no copy) on this
+    instance: the `sm107_specialized` backend (prefill or decode side). The decoder
+    layer consumes that output before the next GEMM-AR and copies it only where it
+    keeps it longer (`_gemm_ar_owns`). Stock instances keep the copy."""
+    return mxfp8_selected(vllm_config)
+
+
+_GEMM_RS_AR_MODULE = "vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar"
+
+
+def _gemm_ar_owns(t: torch.Tensor) -> bool:
+    """Whether `t` is a view of the GEMM-AR workspace: the GEMM-AR o_proj and the
+    token-shard MoE hand their reduced output back as such a view (no copy;
+    bitwise), and a layer that keeps it past the next GEMM-AR copies it. Never
+    imports the kernel module: without it nothing owns `t`."""
+    gemm_rs_ar = sys.modules.get(_GEMM_RS_AR_MODULE)
+    if gemm_rs_ar is None:
+        return False
+    op = gemm_rs_ar._gemm_rs_ar
+    return op is not None and op.all_reduce and op.owns(t)
+
+
+def _aux_copy_keeps_prefix(
+    prefix: torch.Tensor, delta: torch.Tensor | None, blocks: torch.Tensor
+) -> bool:
+    """For an AttnRes call that writes the DSpark aux capture (an explicit
+    `prefix_out`): whether the capture is a copy and the die-local prefix stays
+    the prefix. True under prefill dataflow C (no delta: the producers already
+    added the previous outputs into the die-local prefix in place): the call
+    writes the unchanged prefix to the capture as a side output and the next
+    producers keep adding into the die-local prefix (they never touch the
+    capture). Otherwise (a delta) the updated prefix moves to the capture and the
+    call after it moves it back."""
+    if delta is not None:
+        return False
+    from .specialized_prefill import attn_res_dielocal
+
+    return attn_res_dielocal.is_prefix(prefix, blocks)
+
+
+def _resid_step(prefix_sum: torch.Tensor | None, residual: torch.Tensor | None) -> bool:
+    """The step part of prefill dataflow C (specialized_prefill.attn_res_resid):
+    `prefix_sum` is the die-local prefix buffer of an attn_res_lp forward of at
+    least `attn_res_resid.MIN_ROWS` rows (`use_for`: shorter steps keep the GEMM +
+    AttnRes with a delta, which is faster there)."""
+    if prefix_sum is None or residual is None:
+        return False
+    from .specialized_prefill import (
+        attn_res_dielocal,
+        attn_res_lp,
+        attn_res_resid,
+    )
+
+    return (
+        attn_res_resid.use_for(prefix_sum.shape[0])
+        and attn_res_lp.active(residual, prefix_sum)
+        and attn_res_dielocal.is_prefix(prefix_sum, residual)
+    )
 
 
 class KimiMLP(nn.Module):
@@ -332,8 +561,23 @@ class KimiMLP(nn.Module):
                 self.gemm_rs_ar = gemm_rs_ar
             else:
                 gemm_rs_ar.warn_incompatible_projection()
+        vllm_config = get_current_vllm_config_or_none()
+        # sm107_specialized (prefill or decode): the activation kernel writes
+        # down_proj's MXFP8 input (online-MXFP8 down_proj, ops/mxfp8_act.py).
+        self._mxfp8_producers = mxfp8_selected(vllm_config)
         if hidden_act == "silu":
             self.act_fn = SiluAndMul()
+        elif hidden_act == "situ" and prefill_glue.selected(vllm_config):
+            # sm107_specialized prefill: prefill-sized inputs on the vectorized
+            # kernel (bitwise the CUDA op), the rest on the stock module.
+            from vllm.models.kimi_k3.nvidia.ops.situ_and_mul import (
+                KimiVecSituAndMul,
+            )
+
+            self.act_fn = KimiVecSituAndMul(
+                beta=activation_situ_beta or 1.0,
+                linear_beta=activation_situ_linear_beta,
+            )
         elif hidden_act == "situ":
             self.act_fn = SituAndMul(
                 beta=activation_situ_beta or 1.0,
@@ -345,6 +589,105 @@ class KimiMLP(nn.Module):
                 "Only silu and situ are supported."
             )
 
+    # specialized_prefill.shared_situ.PrefillSharedSitu (sm107_specialized
+    # prefill workers only, set after weight loading).
+    _prefill_situ = None
+    # gate_up_proj's weight rows are in the Rubin MegaMoE fused shared expert's
+    # 16-row gate/up stripes: the SP specialized decode
+    # (`specialized_decode.runtime.sp_mlp.stripe_shared_gate_up`) stripes the
+    # weight in place so that its fused FC1 views this one copy. The stock
+    # forwards (eager / PIECEWISE steps of that decode) de-stripe the GEMM output
+    # in `_gate_up`. False everywhere else.
+    gate_up_striped = False
+
+    def _gate_up(self, x) -> torch.Tensor:
+        """`[gate | up]` = gate_up_proj(x), de-striped when the weight is striped
+        (`gate_up_striped`)."""
+        gate_up, _ = self.gate_up_proj(x)
+        if self.gate_up_striped:
+            from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_sm107.weights import (  # noqa: E501
+                deinterleave_gate_up_cols_16,
+            )
+
+            gate_up = deinterleave_gate_up_cols_16(gate_up)
+        return gate_up
+
+    def mxfp8_input(self) -> bool:
+        """gate_up_proj takes an MXFP8 activation (QuantizedActivation)."""
+        return (
+            self._mxfp8_producers
+            and not self.shard_sequence_parallel
+            and takes_mxfp8_activation(self.gate_up_proj)
+        )
+
+    def _act_mxfp8_ok(self) -> bool:
+        """The activation kernel can write down_proj's MXFP8 input."""
+        fused = getattr(self, "_fused_act_quant", None)
+        if fused is None:
+            from vllm.models.kimi_k3.nvidia.ops.situ_and_mul import (
+                KimiVecSituAndMul,
+            )
+
+            fused = (
+                self._mxfp8_producers
+                and self.gemm_rs_ar is None
+                and not self.shard_sequence_parallel
+                and isinstance(self.act_fn, (SiluAndMul, SituAndMul, KimiVecSituAndMul))
+                and takes_mxfp8_activation(self.down_proj)
+            )
+            self._fused_act_quant = fused
+        return fused
+
+    def act_mxfp8_into(self, gate_up: torch.Tensor, out, col: int = 0) -> None:
+        """Write `act_fn(gate_up)` as MXFP8 into columns `[col, col + d)` of
+        `out` (an `mxfp8_act.Mxfp8Buffer`)."""
+        if isinstance(self.act_fn, SiluAndMul):
+            mxfp8_act.silu_and_mul_quantize(gate_up, out=out, col=col)
+        else:
+            act = cast(Any, self.act_fn)
+            mxfp8_act.situ_and_mul_quantize_auto(
+                gate_up, act.beta, act.linear_beta, out=out, col=col
+            )
+
+    def _act_mxfp8(self, gate_up: torch.Tensor):
+        """The activation written as down_proj's MXFP8 input, or None."""
+        if not self._act_mxfp8_ok():
+            return None
+        if isinstance(self.act_fn, SiluAndMul):
+            return mxfp8_act.silu_and_mul_quantize(gate_up)
+        act = cast(Any, self.act_fn)
+        return mxfp8_act.situ_and_mul_quantize_auto(gate_up, act.beta, act.linear_beta)
+
+    def resid_capable(self) -> bool:
+        """`forward_resid` can run: the MXFP8 activation and an attn_res_resid
+        GEMM for down_proj (sm107_specialized prefill AttnRes dataflow C)."""
+        if self.shard_sequence_parallel or not self._act_mxfp8_ok():
+            return False
+        from .specialized_prefill import attn_res_resid
+
+        return attn_res_resid.supported(self.down_proj)
+
+    def forward_resid(self, x, prefix: torch.Tensor) -> torch.Tensor:
+        """`prefix <- bf16(prefix + forward(x))` in place, the down_proj adding
+        its BF16 output into `prefix` in its GEMM store
+        (specialized_prefill.attn_res_resid). Returns `prefix`."""
+        from .specialized_prefill import attn_res_resid
+
+        situ = self._prefill_situ
+        qa = situ.fused(x) if situ is not None else None
+        if qa is None:
+            gate_up = self._gate_up(x)
+            if situ is not None:
+                gate_up = situ.deinterleave(gate_up)
+            qa = self._act_mxfp8(gate_up)
+        gemm = attn_res_resid.gemm_for(self.down_proj)
+        if qa is None or gemm is None:
+            raise RuntimeError(
+                "Kimi K3 shared expert: no MXFP8 down_proj input / attn_res_resid "
+                "GEMM for the AttnRes prefix"
+            )
+        return gemm.add_into(qa, prefix)
+
     def forward(self, x):
         if self.shard_sequence_parallel:
             # Each rank holds a weight shard but only its own tokens, so it
@@ -352,7 +695,20 @@ class KimiMLP(nn.Module):
             # compute this rank's partial for all of them, then reduce-scatter,
             # which sums across TP and restores the sequence sharding.
             x = sp_all_gather(x)
-        gate_up, _ = self.gate_up_proj(x)
+        situ = self._prefill_situ
+        if situ is not None:
+            # Prefill shared expert: the gate_up GEMM writes the MXFP8 SiTU
+            # (specialized_prefill.shared_situ) at prefill-sized batches.
+            qa = situ.fused(x)
+            if qa is not None:
+                return self.down_proj(qa)[0]
+        gate_up = self._gate_up(x)
+        if situ is not None:
+            gate_up = situ.deinterleave(gate_up)
+        # Online-MXFP8 down_proj: the activation kernel writes its MXFP8 input.
+        qa = self._act_mxfp8(gate_up)
+        if qa is not None:
+            return self.down_proj(qa)[0]
         x = self.act_fn(gate_up)
 
         if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(x):
@@ -373,6 +729,24 @@ class KimiRoutedOutputTransform(nn.Module):
         super().__init__()
         self.norm = norm
         self.up_proj = up_proj
+        # sm107_specialized (prefill or decode): the latent norm writes the
+        # online-MXFP8 up_proj's input (ops/mxfp8_act.py).
+        self._mxfp8_producers = mxfp8_selected(get_current_vllm_config_or_none())
+        self._fused_norm_quant: bool | None = None
+
+    def _norm_mxfp8(self) -> bool:
+        if self._fused_norm_quant is None:
+            norm = self.norm
+            self._fused_norm_quant = (
+                self._mxfp8_producers
+                and norm is not None
+                and getattr(norm, "has_weight", True)
+                and norm.variance_size_override is None
+                and norm.weight.shape[0] % 256 == 0
+                and norm.weight.shape[0] <= 8192
+                and takes_mxfp8_activation(self.up_proj)
+            )
+        return self._fused_norm_quant
 
     def forward(
         self,
@@ -389,6 +763,13 @@ class KimiRoutedOutputTransform(nn.Module):
 
         """
         if self.norm is not None:
+            if self._norm_mxfp8():
+                # Online-MXFP8 up_proj: the latent norm writes its MXFP8 input.
+                qa = mxfp8_act.rms_norm_quantize(
+                    hidden_states, self.norm.weight, self.norm.variance_epsilon
+                )
+                out, _ = self.up_proj(qa)
+                return out if residual is None else residual.add_(out)
             hidden_states = self.norm(hidden_states)
         if residual is not None and isinstance(
             self.up_proj.quant_method, UnquantizedLinearMethod
@@ -400,15 +781,78 @@ class KimiRoutedOutputTransform(nn.Module):
         return hidden_states
 
 
+def kimi_k3_mega_moe_weight_format(
+    quant_config: QuantizationConfig | None, prefix: str
+) -> MegaMoEWeightFormat:
+    """Routed-expert checkpoint format of the SM107 MegaMoE block at `prefix`.
+
+    ModelOpt checkpoints name it per layer (the MIXED_PRECISION quantized_layers
+    entry of `{prefix}.experts`, or a whole-model NVFP4 export): NVFP4 runs the
+    native NVFP4 kernel. Every other checkpoint is the canonical MXFP4 one. Raises
+    for ModelOpt expert formats the kernel cannot load.
+    """
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptMixedPrecisionConfig,
+        ModelOptNvFp4Config,
+    )
+
+    if isinstance(quant_config, ModelOptMixedPrecisionConfig):
+        algo = quant_config._resolve_quant_algo(f"{prefix}.experts")
+    elif isinstance(quant_config, ModelOptNvFp4Config):
+        algo = quant_config.quant_method.upper()
+    else:
+        return MEGA_MOE_MXFP4
+    if algo == "NVFP4":
+        return MEGA_MOE_NVFP4
+    raise NotImplementedError(
+        f"{prefix}.experts: the SM107 MegaMoE has no path for ModelOpt {algo} experts."
+    )
+
+
+# Checkpoint suffix -> parameter suffix of the MegaMoE experts, per format.
+_MEGA_MOE_EXPERT_SUFFIXES = {
+    MEGA_MOE_MXFP4.name: (
+        ("weight_packed", "weight"),
+        ("weight_scale", "weight_scale"),
+    ),
+    MEGA_MOE_NVFP4.name: (
+        ("weight_scale_2", "weight_scale_2"),
+        ("weight_scale", "weight_scale"),
+        ("input_scale", "input_scale"),
+        ("weight", "weight"),
+    ),
+}
+
+
+def _sm107_physical_experts(
+    vllm_config: VllmConfig, num_experts: int, ep_size: int
+) -> int:
+    """Physical routed experts per layer on the SM107 MegaMoE: the logical count
+    plus redundant slots: `eplb_config.num_redundant_experts` under EPLB, else just
+    enough to make the count divisible by the EP size (e.g. 896 + 4 at EP12).
+    Config-only, so every rank agrees. Other backends keep the logical count."""
+    if not uses_sm107_mega_moe(vllm_config):
+        return num_experts
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.enable_eplb:
+        return num_experts + parallel_config.eplb_config.num_redundant_experts
+    return num_experts + (-num_experts) % ep_size
+
+
 def make_kimi_k3_mega_moe_expert_params_mapping(
     num_experts: int,
+    weight_format: MegaMoEWeightFormat = MEGA_MOE_MXFP4,
 ) -> list[tuple[str, str, int, str]]:
+    suffixes = _MEGA_MOE_EXPERT_SUFFIXES.get(weight_format.name)
+    if suffixes is None:
+        raise NotImplementedError(
+            f"No Kimi K3 MegaMoE expert mapping for {weight_format.name!r} weights."
+        )
     mapping = []
     for expert_id in range(num_experts):
         for shard_id in ("w1", "w2", "w3"):
             param_prefix = "w13" if shard_id in ("w1", "w3") else "w2"
-            for suffix in ("weight_packed", "weight_scale"):
-                param_suffix = "weight" if suffix == "weight_packed" else suffix
+            for suffix, param_suffix in suffixes:
                 mapping.append(
                     (
                         f"experts.{param_prefix}_{param_suffix}",
@@ -486,9 +930,17 @@ class KimiMoE(nn.Module):
         self.moe_router_activation_func = config.moe_router_activation_func
         self.num_shared_experts = config.num_shared_experts
         self.layer_idx = layer_idx
-        self.use_mega_moe = (
-            vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        self.use_mega_moe = kimi_native_mega_moe(vllm_config)
+        self.use_sm107_mega_moe = uses_sm107_mega_moe(vllm_config)
+        # SM107 MegaMoE prefill workers: the routed MoE on 1/TP token shards over a
+        # replicated stream (exclusive with sequence parallelism).
+        self.moe_token_shard = self.use_sm107_mega_moe and use_moe_token_shard(
+            vllm_config
         )
+        assert not (self.moe_token_shard and use_sequence_parallel)
+        # sm107_specialized prefill: prefill-sized batches run the bitwise
+        # row-parallel twins of the routing glue (ops/prefill_glue.py).
+        self.specialized_prefill = prefill_glue.selected(vllm_config)
         if self.use_mega_moe and not vllm_config.parallel_config.enable_expert_parallel:
             raise NotImplementedError(
                 "Kimi K3 MegaMoE requires expert parallel. Enable it with "
@@ -542,8 +994,13 @@ class KimiMoE(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 # MegaMoE adds the shared output locally, so without sequence
-                # parallelism (PP > 1) the TP-sharded partials must be reduced.
-                reduce_results=self.use_mega_moe and not use_sequence_parallel,
+                # parallelism (PP > 1) the TP-sharded partials must be reduced; the
+                # token shard reduces the partial with the routed rows itself.
+                reduce_results=(
+                    self.use_mega_moe
+                    and not use_sequence_parallel
+                    and not self.moe_token_shard
+                ),
                 use_sequence_parallel=use_sequence_parallel,
                 # MegaMoE calls the shared expert directly. DeepEP v2 hands it
                 # to MoERunner, but preserves the local SP output layout needed
@@ -559,6 +1016,28 @@ class KimiMoE(nn.Module):
         else:
             self.shared_experts = None
 
+        # MoE token shard: the shared down-projection's GEMM-AR kernel adds this
+        # rank's routed rows in its epilogue, so the one reduction per MoE layer
+        # runs on the fused multimem path instead of a separate all-reduce.
+        self._token_shard_gemm_ar = None
+        if self.moe_token_shard and run_gemm_rs_ar and self.shared_experts is not None:
+            from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
+                get_gemm_rs_ar,
+            )
+
+            gemm_rs_ar = get_gemm_rs_ar()
+            if gemm_rs_ar.all_reduce and gemm_rs_ar.can_run(
+                self.shared_experts.down_proj
+            ):
+                gemm_rs_ar.enable_residual()
+                self._token_shard_gemm_ar = gemm_rs_ar
+            else:
+                gemm_rs_ar.warn_incompatible_projection()
+        # The layer output may stay a view of the GEMM-AR workspace (no copy) when
+        # its only consumer is the next AttnRes, which reads it before that layer's
+        # o_proj GEMM-AR reuses the workspace (Kimi K3's AttnRes stack).
+        self._token_shard_alias_out = config.attn_res_block_size is not None
+
         self.routed_expert_down_proj: ReplicatedLinear | None
         self.routed_expert_norm: RMSNorm | None
         self.routed_expert_up_proj: ReplicatedLinear | None
@@ -572,7 +1051,11 @@ class KimiMoE(nn.Module):
                 prefix=f"{prefix}.routed_expert_down_proj",
             )
             self.routed_expert_norm = (
-                RMSNorm(self.moe_hidden_size, eps=config.rms_norm_eps)
+                (
+                    prefill_glue.KimiRowsRMSNorm
+                    if self.specialized_prefill
+                    else RMSNorm
+                )(self.moe_hidden_size, eps=config.rms_norm_eps)
                 if self.latent_moe_use_norm
                 else None
             )
@@ -597,6 +1080,14 @@ class KimiMoE(nn.Module):
             # _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD).
             self._down_proj_stream: torch.cuda.Stream | None = aux_stream()
             self._down_proj_events = (torch.cuda.Event(), torch.cuda.Event())
+            # sm107_specialized prefill: the shared experts beside the routing
+            # front of MegaMoE prefill chunks (`_prefill_shared_stream`).
+            if self.specialized_prefill and self.use_mega_moe:
+                self._prefill_shared_side_stream = torch.cuda.Stream()
+                self._prefill_shared_events = (
+                    torch.cuda.Event(),
+                    torch.cuda.Event(),
+                )
         else:
             self.routed_expert_down_proj = None
             self.routed_expert_norm = None
@@ -612,6 +1103,12 @@ class KimiMoE(nn.Module):
         # has decided (_hybrid_ep_layer).
         self._hybrid_ep: Any = _HYBRID_EP_UNBUILT
 
+        # SM107 MegaMoE only: EP-uniform sub-calls of prefill-sized batches, and
+        # the shared expert on a side stream beside the (SM-capped) launch.
+        self._prefill_subcalls: "PrefillSubcallExperts | None" = None
+        self._shared_overlap = False
+        # Set by pack_projections(): (pack along N, pack along K, latent, inter).
+        self._packed_moe: tuple | None = None
         if self.use_mega_moe:
             ep_group = get_ep_group()
             ep_size = ep_group.world_size
@@ -619,39 +1116,72 @@ class KimiMoE(nn.Module):
             self.n_routed_experts = num_experts
             self.n_logical_experts = num_experts
             self.n_shared_experts = self.num_shared_experts or 0
-            (
-                self.n_redundant_experts,
-                self.n_physical_experts,
-                num_local_experts,
-            ) = mega_moe_expert_counts(
-                num_experts,
-                ep_size,
-                vllm_config.parallel_config,
-                self.registers_with_eplb,
-            )
+            if self.use_sm107_mega_moe:
+                # SM107 MegaMoE: redundant slots under EPLB, else padded to a
+                # multiple of the EP size (_sm107_physical_experts).
+                num_physical_experts = _sm107_physical_experts(
+                    vllm_config, num_experts, ep_size
+                )
+                if num_physical_experts % ep_size != 0:
+                    raise ValueError(
+                        f"Kimi K3 num_experts={num_experts} must be divisible by "
+                        f"EP size {ep_size}."
+                    )
+                num_local_experts = num_physical_experts // ep_size
+                self.n_redundant_experts = num_physical_experts - num_experts
+                self.n_physical_experts = num_physical_experts
+            else:
+                (
+                    self.n_redundant_experts,
+                    self.n_physical_experts,
+                    num_local_experts,
+                ) = mega_moe_expert_counts(
+                    num_experts,
+                    ep_size,
+                    vllm_config.parallel_config,
+                    self.registers_with_eplb,
+                )
+                num_physical_experts = self.n_physical_experts
             self.n_local_physical_experts = num_local_experts
             max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-            if use_sequence_parallel:
-                # The layer only sees this rank's shard of the batch.
+            if use_sequence_parallel or self.moe_token_shard:
+                # The layer only sees this rank's shard of the batch (divided once:
+                # sp_shard pads to a multiple of the TP size).
                 max_num_tokens = cdiv(max_num_tokens, self.tp_size)
-            self.experts = DeepGemmMegaMoEExperts(
-                vllm_config,
-                max_num_tokens=max_num_tokens,
-                num_experts=self.n_physical_experts,
-                num_local_experts=num_local_experts,
-                experts_start_idx=ep_rank * num_local_experts,
-                num_logical_experts=num_experts,
-                top_k=num_experts_per_token,
-                hidden_size=self.moe_hidden_size,
-                intermediate_size=self.padded_moe_intermediate_size,
-                activation=MegaMoEActivation(
-                    "situ",
-                    alpha=activation_situ_beta or 1.0,
-                    beta=activation_situ_linear_beta or 0.0,
-                ),
-                weight_format=MEGA_MOE_MXFP4,
-                prefix=f"{prefix}.experts",
+            activation = MegaMoEActivation(
+                "situ",
+                alpha=activation_situ_beta or 1.0,
+                beta=activation_situ_linear_beta or 0.0,
             )
+            if self.use_sm107_mega_moe:
+                self.experts = self._make_sm107_experts(
+                    vllm_config,
+                    quant_config,
+                    max_num_tokens=max_num_tokens,
+                    num_physical_experts=num_physical_experts,
+                    num_experts=num_experts,
+                    num_local_experts=num_local_experts,
+                    experts_start_idx=ep_rank * num_local_experts,
+                    top_k=num_experts_per_token,
+                    activation=activation,
+                    use_sequence_parallel=use_sequence_parallel,
+                    prefix=prefix,
+                )
+            else:
+                self.experts = DeepGemmMegaMoEExperts(
+                    vllm_config,
+                    max_num_tokens=max_num_tokens,
+                    num_experts=self.n_physical_experts,
+                    num_local_experts=num_local_experts,
+                    experts_start_idx=ep_rank * num_local_experts,
+                    num_logical_experts=num_experts,
+                    top_k=num_experts_per_token,
+                    hidden_size=self.moe_hidden_size,
+                    intermediate_size=self.padded_moe_intermediate_size,
+                    activation=activation,
+                    weight_format=MEGA_MOE_MXFP4,
+                    prefix=f"{prefix}.experts",
+                )
         else:
             self.experts = FusedMoEFactory(
                 shared_experts=self.shared_experts,
@@ -689,8 +1219,263 @@ class KimiMoE(nn.Module):
                 if getattr(param, "fill_on_reload", False):
                     param.data.zero_()
 
-    def _maybe_overlap_router_and_down_proj(
+    def _make_sm107_experts(
+        self,
+        vllm_config: VllmConfig,
+        quant_config: QuantizationConfig | None,
+        *,
+        max_num_tokens: int,
+        num_physical_experts: int,
+        num_experts: int,
+        num_local_experts: int,
+        experts_start_idx: int,
+        top_k: int,
+        activation: MegaMoEActivation,
+        use_sequence_parallel: bool,
+        prefix: str,
+    ) -> nn.Module:
+        """The routed experts on the SM107 MegaMoE (`uses_sm107_mega_moe`), with the
+        prefill sub-call policy (TP1 wide EP) and, under sequence parallelism, the
+        replicated shared expert overlapped on a side stream."""
+        from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_sm107.experts import (  # noqa: E501
+            Sm107MegaMoEExperts,
+        )
+        from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_sm107.subcalls import (  # noqa: E501
+            PrefillSubcallExperts,
+            prefill_moe_policy,
+        )
+
+        policy = prefill_moe_policy(
+            tp_size=self.tp_size,
+            sequence_parallel=use_sequence_parallel,
+            token_shard=self.moe_token_shard,
+            max_num_tokens=max_num_tokens,
+        )
+        experts = Sm107MegaMoEExperts(
+            vllm_config,
+            max_num_tokens=max_num_tokens if policy is None else policy.capacity,
+            num_experts=num_physical_experts,
+            num_logical_experts=num_experts,
+            num_local_experts=num_local_experts,
+            experts_start_idx=experts_start_idx,
+            top_k=top_k,
+            hidden_size=self.moe_hidden_size,
+            intermediate_size=self.padded_moe_intermediate_size,
+            activation=activation,
+            weight_format=kimi_k3_mega_moe_weight_format(quant_config, prefix),
+            routed_scaling_factor=self.routed_scaling_factor,
+            prefix=f"{prefix}.experts",
+        )
+        if policy is not None and policy.subcalls:
+            self._prefill_subcalls = PrefillSubcallExperts(
+                experts,
+                policy.capacity,
+                vllm_config.parallel_config.data_parallel_size,
+            )
+        # Sequence parallelism: the replicated shared expert (no collective) runs on
+        # a side stream concurrently with the MegaMoE launch, whose persistent grid
+        # is capped to leave it SMs; joined before the up-projection adds it. Same
+        # kernels and math, only concurrent.
+        self._shared_overlap = (
+            use_sequence_parallel
+            and isinstance(self.shared_experts, KimiMLP)
+            and not self.shared_experts.shard_sequence_parallel
+        )
+        if self._shared_overlap:
+            experts.reserve_sms_for_shared_expert()
+            self._shared_stream = aux_stream()
+            self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
+        return experts
+
+    def _routed_experts(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """MegaMoE routed experts; SM107 prefill-sized batches run as EP-uniform
+        capacity sub-calls (`flashinfer_moe_ep_sm107.subcalls`)."""
+        subcalls = self._prefill_subcalls
+        if subcalls is None:
+            return self.experts(hidden_states, topk_weights, topk_ids)
+        return subcalls(hidden_states, topk_weights, topk_ids)
+
+    def _router(
         self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The gate logits; for MegaMoE the grouped top-k `(weights, ids)`."""
+        router_logits, _ = self.gate(hidden_states)
+        if not self.use_mega_moe:
+            return router_logits, None
+        bias = self.gate.e_score_correction_bias.data
+        if self.specialized_prefill and prefill_glue.use_router_topk(
+            router_logits,
+            bias,
+            self.experts.top_k,
+            self.num_expert_group,
+            self.topk_group,
+            self.moe_router_activation_func,
+        ):
+            # Bitwise `fused_grouped_topk` (sigmoid, one group), one warp
+            # per token instead of one block.
+            return prefill_glue.router_topk(
+                router_logits,
+                bias,
+                self.experts.top_k,
+                self.moe_renormalize,
+                self.routed_scaling_factor,
+            )
+        return fused_grouped_topk(
+            hidden_states=hidden_states,
+            gating_output=router_logits,
+            topk=self.experts.top_k,
+            renormalize=self.moe_renormalize,
+            e_score_correction_bias=bias,
+            num_expert_group=self.num_expert_group,
+            topk_group=self.topk_group,
+            scoring_func=self.moe_router_activation_func,
+            routed_scaling_factor=self.routed_scaling_factor,
+        )
+
+    def _down_proj_stream_for(self, num_tokens: int) -> torch.cuda.Stream | None:
+        """The aux stream that overlaps the router with the routed down projection:
+        decode-sized batches, and on the sm107_specialized prefill MegaMoE chunks
+        of at least `_ROUTED_DOWN_PROJ_STREAM_PREFILL_TOKENS` tokens."""
+        if num_tokens <= _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD:
+            return self._down_proj_stream
+        if (
+            self.specialized_prefill
+            and self.use_mega_moe
+            and num_tokens >= _ROUTED_DOWN_PROJ_STREAM_PREFILL_TOKENS
+        ):
+            return self._down_proj_stream
+        return None
+
+    def _shared_mxfp8_input(self) -> bool:
+        """The latent down_proj and the shared experts' gate_up_proj both read the
+        layer input as online MXFP8 (sm107_specialized producers): quantize it
+        once for both."""
+        fused = getattr(self, "_fused_input_quant", None)
+        if fused is None:
+            shared = self.shared_experts
+            fused = (
+                not self.moe_token_shard
+                and self.use_mega_moe
+                and self.routed_expert_down_proj is not None
+                and isinstance(shared, KimiMLP)
+                and shared.mxfp8_input()
+                and takes_mxfp8_activation(self.routed_expert_down_proj)
+            )
+            self._fused_input_quant = fused
+        return fused
+
+    def pack_projections(self) -> None:
+        """TP1 latent MegaMoE with online-MXFP8 shared experts (wide-EP DEP,
+        sm107_specialized producers): pack the four dense MoE GEMMs into two.
+
+        * along N: `[routed latent down ; shared gate_up]` on the layer input
+          (one MXFP8 quantization, one weight stream);
+        * along K: `[shared down | routed latent up]` on
+          `[act(shared gate_up) | norm(MegaMoE output)]`, which is the layer
+          output `shared + routed` in one GEMM (FP32 accumulation; replaces the
+          up projection's BF16 beta-add of the shared output)."""
+        # Rebuilt on every call: after a reload the packed scales are stale.
+        self._packed_moe = None
+        shared = self.shared_experts
+        transform = self.routed_output_transform
+        if (
+            self.moe_token_shard
+            or not self.use_mega_moe
+            or self.tp_size != 1
+            or transform is None
+            or self.routed_expert_down_proj is None
+            or not isinstance(shared, KimiMLP)
+            or not shared.mxfp8_input()
+            or not shared._act_mxfp8_ok()
+            or not transform._norm_mxfp8()
+            or not takes_mxfp8_activation(
+                self.routed_expert_down_proj, shared.down_proj
+            )
+        ):
+            return
+        from .mxfp8 import PackedMxfp8Linear, can_pack_mxfp8
+
+        down, gate_up = self.routed_expert_down_proj, shared.gate_up_proj
+        if not (
+            can_pack_mxfp8([down, gate_up])
+            and can_pack_mxfp8([shared.down_proj, transform.up_proj], along_k=True)
+        ):
+            return
+        latent = down.output_size_per_partition
+        inter = shared.down_proj.input_size_per_partition
+        self._packed_moe = (
+            PackedMxfp8Linear([down, gate_up]),
+            PackedMxfp8Linear([shared.down_proj, transform.up_proj], along_k=True),
+            latent,
+            inter,
+        )
+
+    def _packed_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The MoE layer on the packed GEMMs of `pack_projections`."""
+        assert self._packed_moe is not None
+        assert self.routed_output_transform is not None
+        assert self.routed_output_transform.norm is not None
+        shared = cast(KimiMLP, self.shared_experts)
+        pack_n, pack_k, latent, inter = self._packed_moe
+        num_tokens = hidden_states.shape[0]
+        x = mxfp8_act.quantize(hidden_states)
+        (router_output, topk_ids), y = maybe_execute_in_parallel(
+            lambda: self._router(hidden_states),
+            lambda: pack_n(x),
+            self._down_proj_events[0],
+            self._down_proj_events[1],
+            self._down_proj_stream
+            if num_tokens <= _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD
+            else None,
+        )
+        assert topk_ids is not None
+        # [act(shared gate_up) | norm(routed latent out)]: the packed down/up
+        # GEMM input; the shared half is written before MegaMoE runs.
+        act = mxfp8_act.Mxfp8Buffer(
+            num_tokens, inter + latent, hidden_states.device, hidden_states.dtype
+        )
+        shared.act_mxfp8_into(y[:, latent:], act, 0)
+        routed = self._routed_experts(y[:, :latent], router_output, topk_ids)
+        norm = self.routed_output_transform.norm
+        mxfp8_act.rms_norm_quantize(
+            routed, norm.weight, norm.variance_epsilon, out=act, col=inter
+        )
+        return pack_k(act.activation())
+
+    def _prefill_shared_stream(self, num_tokens: int) -> torch.cuda.Stream | None:
+        """sm107_specialized prefill: the stream that overlaps the shared experts
+        with the routing front of a MegaMoE prefill chunk (from
+        `_ROUTED_DOWN_PROJ_STREAM_PREFILL_TOKENS` tokens), else None. Shared
+        experts that issue a collective (TP-sharded with a reduction, GEMM-AR,
+        sequence-parallel sharding) stay on the main stream."""
+        stream = getattr(self, "_prefill_shared_side_stream", None)
+        shared = self.shared_experts
+        if (
+            stream is None
+            or self._shared_overlap
+            or not isinstance(shared, KimiMLP)
+            or self.routed_expert_down_proj is None
+            or num_tokens < _ROUTED_DOWN_PROJ_STREAM_PREFILL_TOKENS
+            or shared.shard_sequence_parallel
+            or shared.gemm_rs_ar is not None
+            or (shared.down_proj.tp_size > 1 and shared.down_proj.reduce_results)
+        ):
+            return None
+        from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+        if BreakableCUDAGraphCapture.is_active():
+            return None
+        return stream
+
+    def _maybe_overlap_router_and_down_proj(
+        self,
+        hidden_states: torch.Tensor,
+        down_proj_input: "torch.Tensor | QuantizedActivation | None" = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Compute the routed-expert down projection alongside the router,
         overlapping them on separate CUDA streams when latent MoE is enabled.
@@ -700,6 +1485,8 @@ class KimiMoE(nn.Module):
         stream, joined via `maybe_execute_in_parallel`. For MegaMoE the
         grouped top-k selection consumes only the gate logits, so it also runs
         on the default stream and overlaps the down projection.
+        `down_proj_input`: the down projection's input when it differs from
+        `hidden_states` (the layer input's shared MXFP8 quantization).
 
         Returns:
             `(routed_hidden_states, router_output, topk_ids)`.
@@ -710,39 +1497,19 @@ class KimiMoE(nn.Module):
             logits and `topk_ids` is `None`.
 
         """
-
-        def _router(
-            hidden_states: torch.Tensor,
-        ) -> tuple[torch.Tensor, torch.Tensor | None]:
-            router_logits, _ = self.gate(hidden_states)
-            if not self.use_mega_moe:
-                return router_logits, None
-            return fused_grouped_topk(
-                hidden_states=hidden_states,
-                gating_output=router_logits,
-                topk=self.experts.top_k,
-                renormalize=self.moe_renormalize,
-                e_score_correction_bias=self.gate.e_score_correction_bias.data,
-                num_expert_group=self.num_expert_group,
-                topk_group=self.topk_group,
-                scoring_func=self.moe_router_activation_func,
-                routed_scaling_factor=self.routed_scaling_factor,
-            )
-
         down_proj = self.routed_expert_down_proj
         if down_proj is None:
-            router_output, topk_ids = _router(hidden_states)
+            router_output, topk_ids = self._router(hidden_states)
             return hidden_states, router_output, topk_ids
         num_tokens = hidden_states.shape[0]
+        proj_input = hidden_states if down_proj_input is None else down_proj_input
         (router_output, topk_ids), (routed_hidden_states, _) = (
             maybe_execute_in_parallel(
-                lambda: _router(hidden_states),
-                lambda: down_proj(hidden_states),
+                lambda: self._router(hidden_states),
+                lambda: down_proj(proj_input),
                 self._down_proj_events[0],
                 self._down_proj_events[1],
-                self._down_proj_stream
-                if num_tokens <= _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD
-                else None,
+                self._down_proj_stream_for(num_tokens),
             )
         )
         return routed_hidden_states, router_output, topk_ids
@@ -791,33 +1558,228 @@ class KimiMoE(nn.Module):
         self._hybrid_ep = ep
         return ep
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        num_tokens, hidden_size = hidden_states.shape
-        hidden_states = hidden_states.view(-1, hidden_size)
-        ep = self._hybrid_ep_layer() if self.use_mega_moe else None
-        if ep is not None and ep.serves(num_tokens):
-            return ep.run(hidden_states)
-        # Overlap the gate with the routed down projection; the returned hidden
-        # states are already down-projected. Keep the original ``hidden_states``
-        # for the shared experts.
-        routed_hidden_states, router_output, topk_ids = (
-            self._maybe_overlap_router_and_down_proj(hidden_states)
-        )
-        if self.use_mega_moe:
-            assert self.routed_output_transform is not None
-            assert topk_ids is not None
-            # The shared expert reads the un-projected hidden states, so it
-            # stays outside the latent-space MegaMoE launch.
-            final_hidden_states = self.experts(
-                routed_hidden_states, router_output, topk_ids
-            )
-            # The shared output is folded into the up-projection GEMM's beta-add
-            # epilogue, so combining the two branches costs no extra kernel.
-            shared_output = (
-                self.shared_experts(hidden_states)
-                if self.shared_experts is not None
+    def _token_shard_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """MegaMoE on this rank's 1/TP token slice; `hidden_states` replicated.
+
+        The routed path (router, latent down-projection, MegaMoE dispatch / FC1 /
+        FC2 / combine, latent norm + up-projection) runs on rows
+        `[rank * chunk, rank * chunk + chunk)` only, while the TP-sharded shared
+        experts produce their partial for every row. The routed output is
+        accumulated into this rank's rows of that partial, so a single all-reduce
+        sums the shared partials and places every rank's routed rows: one
+        collective per MoE layer instead of the plain TP path's latent and hidden
+        all-reduces, and no replicated routed-side work.
+        """
+        assert self.routed_output_transform is not None
+        assert self.shared_experts is not None
+        num_tokens = hidden_states.shape[0]
+        local = sp_shard(hidden_states)
+        chunk = local.shape[0]
+        is_padding = None
+        if envs.VLLM_MOE_SKIP_PADDING:
+            ctx_padding = (
+                get_forward_context().is_padding
+                if is_forward_context_available()
                 else None
             )
+            if ctx_padding is not None:
+                ctx_padding = ctx_padding[:num_tokens]
+            is_padding = sp_padding_mask(ctx_padding, hidden_states)
+        routed_hidden_states, router_output, topk_ids = (
+            self._maybe_overlap_router_and_down_proj(local)
+        )
+        assert topk_ids is not None
+        routed = self.experts(
+            routed_hidden_states, router_output, topk_ids, is_padding=is_padding
+        )
+        start = get_tensor_model_parallel_rank() * chunk
+        rows = max(0, min(chunk, num_tokens - start))
+        gemm_ar = self._token_shard_gemm_ar
+        if (
+            gemm_ar is not None
+            and num_tokens >= TOKEN_SHARD_GEMM_AR_MIN_TOKENS
+            and gemm_ar.should_run(hidden_states)
+        ):
+            # Shared gate/up + activation, then the shared down-projection's
+            # GEMM-AR adds this rank's routed rows (latent norm + up-projection)
+            # in its epilogue and all-reduces in the same kernel.
+            shared = self.shared_experts
+            gate_up = shared._gate_up(hidden_states)
+            act = shared.act_fn(gate_up)
+            routed_rows = (
+                self.routed_output_transform(routed[:rows]) if rows > 0 else None
+            )
+            return gemm_ar.apply(
+                act,
+                shared.down_proj,
+                residual=routed_rows,
+                residual_row0=start,
+                copy_out=not self._token_shard_alias_out,
+            )
+        # TP-sharded shared experts (reduce_results=False): this rank's partial.
+        output = self.shared_experts(hidden_states)
+        if rows > 0:
+            # Latent norm + up-projection accumulated into this rank's rows in the
+            # GEMM's beta-add epilogue.
+            self.routed_output_transform(
+                routed[:rows], residual=output[start : start + rows]
+            )
+        return tensor_model_parallel_all_reduce(output)
+
+    def takes_shared_mxfp8_input(self) -> bool:
+        """forward() can take the shared experts' gate_up input as MXFP8 from the
+        producer of the layer input (`shared_mxfp8_input`, the sm107_specialized
+        prefill post-attention AttnRes): the MegaMoE path with online-MXFP8
+        shared experts that quantizes nothing else from the layer input (BF16
+        router and latent down_proj)."""
+        return (
+            not self.moe_token_shard
+            and self.use_mega_moe
+            and self._packed_moe is None
+            and isinstance(self.shared_experts, KimiMLP)
+            and self.shared_experts.mxfp8_input()
+            and not self._shared_mxfp8_input()
+        )
+
+    def resid_capable(self) -> bool:
+        """`forward(resid_prefix=...)` can run (sm107_specialized prefill AttnRes
+        dataflow C): MegaMoE with the shared expert's down_proj on an
+        attn_res_resid GEMM and the BF16 latent up-projection's beta-add
+        epilogue."""
+        cap = getattr(self, "_resid_capable", None)
+        if cap is None:
+            t = self.routed_output_transform
+            cap = self._resid_capable = bool(
+                self.specialized_prefill
+                and not self.moe_token_shard
+                and self.use_mega_moe
+                and self._packed_moe is None
+                and isinstance(self.shared_experts, KimiMLP)
+                and self.shared_experts.resid_capable()
+                and t is not None
+                and not t._norm_mxfp8()
+                and isinstance(t.up_proj.quant_method, UnquantizedLinearMethod)
+            )
+        return cap
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        shared_mxfp8_input: QuantizedActivation | None = None,
+        resid_prefix: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """`shared_mxfp8_input`: the shared experts' gate_up input as MXFP8
+        (`takes_shared_mxfp8_input`). `resid_prefix` (prefill AttnRes dataflow
+        C, `resid_capable`): the AttnRes prefix the layer output is added into.
+        The shared expert's down_proj adds its output into it in its GEMM store
+        and the latent up-projection beta-adds the routed output (the stock
+        P + (S + R) reassociated as (P + S) + R: the same roundings); returns the
+        prefix."""
+        num_tokens, hidden_size = hidden_states.shape
+        hidden_states = hidden_states.view(-1, hidden_size)
+        if self.moe_token_shard:
+            return self._token_shard_forward(hidden_states).view(
+                num_tokens, hidden_size
+            )
+        # Upstream's hybrid DEP MoE schedule (VLLM_KIMI_K3_HYBRID_EP_MOE, off by
+        # default; None unless eligible), for calls without the prefill dataflow
+        # inputs (it returns the layer output, not an AttnRes prefix).
+        ep = self._hybrid_ep_layer() if self.use_mega_moe else None
+        if (
+            ep is not None
+            and shared_mxfp8_input is None
+            and resid_prefix is None
+            and ep.serves(num_tokens)
+        ):
+            return ep.run(hidden_states)
+        if self._packed_moe is not None:
+            return self._packed_forward(hidden_states).view(num_tokens, hidden_size)
+        # Online MXFP8: one quantization of the layer input for the latent
+        # down_proj and the shared gate_up_proj (each would quantize its own).
+        mxfp8_input = (
+            mxfp8_act.quantize(hidden_states) if self._shared_mxfp8_input() else None
+        )
+        if shared_mxfp8_input is not None:
+            assert mxfp8_input is None and self.use_mega_moe
+        # The shared expert reads the un-projected hidden states, so it stays
+        # outside the latent-space MegaMoE launch.
+        shared_input: torch.Tensor | QuantizedActivation = (
+            shared_mxfp8_input
+            if shared_mxfp8_input is not None
+            else hidden_states
+            if mxfp8_input is None
+            else mxfp8_input
+        )
+        shared_experts = self.shared_experts
+        prefill_shared = self._prefill_shared_stream(num_tokens)
+        shared_output: torch.Tensor | None = None
+        if prefill_shared is not None:
+            # The shared experts run beside the router, its top-k and the latent
+            # down GEMM and join before MegaMoE (whose persistent grid takes
+            # every SM): same kernels and math, only concurrent.
+            assert isinstance(shared_experts, KimiMLP)
+            start, done = self._prefill_shared_events
+            start.record()
+            with torch.cuda.stream(prefill_shared):
+                start.wait()
+                if resid_prefix is not None:
+                    shared_output = shared_experts.forward_resid(
+                        shared_input, resid_prefix
+                    )
+                else:
+                    shared_output = shared_experts(shared_input)
+                done.record()
+        # Overlap the gate with the routed down projection; the returned hidden
+        # states are already down-projected.
+        routed_hidden_states, router_output, topk_ids = (
+            self._maybe_overlap_router_and_down_proj(hidden_states, mxfp8_input)
+        )
+        if prefill_shared is not None:
+            done.wait()
+            assert self.routed_output_transform is not None
+            assert topk_ids is not None
+            final_hidden_states = self._routed_experts(
+                routed_hidden_states, router_output, topk_ids
+            )
+            final_hidden_states = self.routed_output_transform(
+                final_hidden_states, residual=shared_output
+            )
+        elif self.use_mega_moe and resid_prefix is not None:
+            assert self.routed_output_transform is not None
+            assert topk_ids is not None
+            assert isinstance(shared_experts, KimiMLP)
+            final_hidden_states = self._routed_experts(
+                routed_hidden_states, router_output, topk_ids
+            )
+            shared_output = shared_experts.forward_resid(shared_input, resid_prefix)
+            final_hidden_states = self.routed_output_transform(
+                final_hidden_states, residual=shared_output
+            )
+        elif self.use_mega_moe:
+            assert self.routed_output_transform is not None
+            assert topk_ids is not None
+            if self._shared_overlap:
+                assert shared_experts is not None
+                final_hidden_states, shared_output = maybe_execute_in_parallel(
+                    lambda: self._routed_experts(
+                        routed_hidden_states, router_output, topk_ids
+                    ),
+                    lambda: shared_experts(shared_input),
+                    self._shared_events[0],
+                    self._shared_events[1],
+                    self._shared_stream,
+                )
+            else:
+                final_hidden_states = self._routed_experts(
+                    routed_hidden_states, router_output, topk_ids
+                )
+                shared_output = (
+                    shared_experts(shared_input)
+                    if shared_experts is not None
+                    else None
+                )
+            # The shared output is folded into the up-projection GEMM's beta-add
+            # epilogue, so combining the two branches costs no extra kernel.
             final_hidden_states = self.routed_output_transform(
                 final_hidden_states, residual=shared_output
             )
@@ -860,6 +1822,9 @@ class KimiDecoderLayer(nn.Module):
         )
 
         self.use_sequence_parallel = use_kimi_k3_sequence_parallel(vllm_config)
+        # sm107_specialized prefill: the prefill AttnRes kernels
+        # (specialized_prefill.attn_res_*), chosen per call by shape.
+        self.specialized_prefill = prefill_glue.selected(vllm_config)
         if config.is_kda_layer(layer_idx):
             kda_config = config.linear_attn_config
             assert kda_config is not None
@@ -905,6 +1870,7 @@ class KimiDecoderLayer(nn.Module):
                     prefix=f"{prefix}.self_attn",
                     topk_indices_buffer=topk_indices_buffer,
                     aux_stream=aux_stream,
+                    run_gemm_rs_ar=dsa_runs_gemm_rs_ar(vllm_config, run_gemm_rs_ar),
                 )
             # q_lora_rank may be None (Kimi-Linear): the MLA layer then uses an
             # uncompressed q_proj instead of the fused q-LoRA front-end.
@@ -928,6 +1894,13 @@ class KimiDecoderLayer(nn.Module):
 
         if self.use_sequence_parallel:
             self.self_attn.o_proj.reduce_results = False
+        # sm107_specialized: the GEMM-AR o_proj hands back a view of the GEMM-AR
+        # workspace (no copy); this layer copies it only where it keeps it past
+        # the next GEMM-AR (`_gemm_ar_owns`, AttnRes block-write layers).
+        if gemm_ar_alias_out(vllm_config) and hasattr(
+            self.self_attn, "gemm_ar_copy_out"
+        ):
+            self.self_attn.gemm_ar_copy_out = False
 
         if self.is_moe_layer:
             self.block_sparse_moe = KimiMoE(
@@ -967,6 +1940,12 @@ class KimiDecoderLayer(nn.Module):
             self.is_block_write_layer = layer_idx % self.attn_res_block_size == 0
             self.block_write_idx = layer_idx // self.attn_res_block_size
             self.prev_valid_blocks = cdiv(layer_idx, self.attn_res_block_size)
+            # sm107_specialized prefill: set by the model for one forward when
+            # the previous layer is a DSpark aux layer; the pre-attention
+            # AttnRes writes its updated prefix (= the aux state, one BF16 add)
+            # there (`KimiLinearModel._aux_from_next_attn_res`).
+            self._aux_prefix_out: torch.Tensor | None = None
+            self._aux_prefix_used = False
             self.self_attention_res_norm = RMSNorm(
                 config.hidden_size, eps=config.rms_norm_eps
             )
@@ -985,16 +1964,284 @@ class KimiDecoderLayer(nn.Module):
                 quant_config=None,
                 prefix=f"{prefix}.mlp_res_proj",
             )
+        if decode_weights_on_dies(vllm_config):
+            from .specialized_decode.cutedsl.gemm.die_local import place_layer_on_dies
+
+            place_layer_on_dies(self)
 
     def _run_self_attn(
         self,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor,
+        hidden_states: "torch.Tensor | QuantizedActivation",
+        resid_prefix: tuple[torch.Tensor, bool] | None = None,
     ) -> torch.Tensor:
+        if resid_prefix is not None:
+            return self.self_attn(
+                hidden_states=hidden_states,
+                positions=positions,
+                resid_prefix=resid_prefix,
+            )
         return self.self_attn(
             hidden_states=hidden_states,
             positions=positions,
         )
+
+    def _attn_res(
+        self,
+        prefix: torch.Tensor,
+        delta: torch.Tensor | None,
+        blocks: torch.Tensor,
+        *args,
+        call: int,
+        prefix_out: torch.Tensor | None = None,
+        **kwargs,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """AttnRes with a BF16 output -> (output, updated prefix). On a prefill
+        forward planned by `attn_res_lp.begin` (sm107_specialized prefill) the
+        precomputed-logit kernel runs AttnRes call `call`; the prefix moves to
+        `prefix_out` when given (the DSpark aux capture), else to the die-local
+        prefix buffer on VR200. Under dataflow C (no delta, the prefix is the
+        die-local buffer) the aux capture is a copy and the prefix stays
+        (`_aux_copy_keeps_prefix`). The native kernel otherwise."""
+        if self.specialized_prefill:
+            from .specialized_prefill import attn_res_dielocal, attn_res_lp
+
+            if attn_res_lp.active(blocks, prefix):
+                keep = prefix_out is not None and _aux_copy_keeps_prefix(
+                    prefix, delta, blocks
+                )
+                if prefix_out is None:
+                    prefix_out = attn_res_dielocal.prefix_out(prefix, blocks)
+                out, _ = attn_res_lp.attn_res(
+                    prefix,
+                    delta,
+                    blocks,
+                    call,
+                    kwargs["num_blocks"],
+                    kwargs["block_write_idx"],
+                    args[2],
+                    kwargs["output_norm_eps"],
+                    bf16_out=True,
+                    quant_out=False,
+                    prefix_out=prefix_out,
+                )
+                assert out is not None
+                return out, prefix if prefix_out is None or keep else prefix_out
+        if prefix_out is not None:
+            raise RuntimeError(
+                "Kimi K3 AttnRes: an explicit prefix_out needs the planned "
+                "prefill (attn_res_lp) kernel"
+            )
+        return attn_res(prefix, delta, blocks, *args, **kwargs), prefix
+
+    def _take_aux_prefix_out(self) -> torch.Tensor | None:
+        """The aux capture buffer this forward's pre-attention AttnRes writes
+        its updated prefix to (consumed once), or None."""
+        dst = getattr(self, "_aux_prefix_out", None)
+        if dst is not None:
+            self._aux_prefix_out = None
+            self._aux_prefix_used = True
+        return dst
+
+    def _attn_res_mxfp8_capabilities(self) -> tuple[bool, bool]:
+        """(pre, post): the pre-attention / post-attention AttnRes output feeds
+        an online-MXFP8 projection that can take it as MXFP8 from the AttnRes
+        epilogue (specialized_prefill.attn_res_mxfp8 / attn_res_lp): the KDA
+        in_proj (the pre-attention AttnRes' only consumer) and the MegaMoE
+        shared experts' gate_up (`KimiMoE.takes_shared_mxfp8_input`; the router
+        and latent down_proj read the BF16 output)."""
+        caps = getattr(self, "_attn_res_mxfp8_caps", None)
+        if caps is None:
+            base = (
+                self.specialized_prefill
+                and self.use_attn_res
+                and not self.use_sequence_parallel
+            )
+            pre = bool(
+                base
+                and isinstance(self.self_attn, KimiK3DeltaAttention)
+                and takes_mxfp8_activation(self.self_attn.in_proj_qkvgfab)
+            )
+            post = bool(
+                base
+                and isinstance(self.mlp, KimiMoE)
+                and self.mlp.takes_shared_mxfp8_input()
+            )
+            caps = self._attn_res_mxfp8_caps = (pre, post)
+        return caps
+
+    def _attn_res_mxfp8_capability(self) -> bool:
+        """Any AttnRes of this layer takes the MXFP8 epilogue (the prefill AttnRes
+        MXFP8 kernels are built at load when one does)."""
+        return any(KimiDecoderLayer._attn_res_mxfp8_capabilities(self))
+
+    def _attn_res_mxfp8_consumers(
+        self, prefix_sum: torch.Tensor | None
+    ) -> tuple[bool, bool]:
+        """The capabilities, for this step's shape (prefill chunks only)."""
+        caps = self._attn_res_mxfp8_capabilities()
+        if not (caps[0] or caps[1]) or prefix_sum is None:
+            return False, False
+        from .specialized_prefill import attn_res_mxfp8
+
+        if not attn_res_mxfp8.use_for(prefix_sum):
+            return False, False
+        return caps
+
+    def _pre_attn_mxfp8(self, prefix_sum: torch.Tensor | None) -> bool:
+        """The pre-attention capability, for this step's shape."""
+        return self._attn_res_mxfp8_consumers(prefix_sum)[0]
+
+    def _pre_attn_res_mxfp8(
+        self,
+        prefix_sum: torch.Tensor,
+        hidden_states: torch.Tensor | None,
+        residual: torch.Tensor,
+    ) -> tuple["QuantizedActivation", torch.Tensor]:
+        """`_pre_attn_norm` AttnRes with the MXFP8 output (the KDA in_proj
+        input) -> (activation, updated prefix)."""
+        from .specialized_prefill import (
+            attn_res_dielocal,
+            attn_res_lp,
+            attn_res_mxfp8,
+        )
+
+        widx = self.block_write_idx if self.is_block_write_layer else -1
+        if attn_res_lp.active(residual, prefix_sum):
+            prefix_out = self._take_aux_prefix_out()
+            keep = prefix_out is not None and _aux_copy_keeps_prefix(
+                prefix_sum, hidden_states, residual
+            )
+            if prefix_out is None:
+                prefix_out = attn_res_dielocal.prefix_out(prefix_sum, residual)
+            _, qa = attn_res_lp.attn_res(
+                prefix_sum,
+                hidden_states,
+                residual,
+                2 * self.layer_idx,
+                self.prev_valid_blocks,
+                widx,
+                self.input_layernorm.weight,
+                self.input_layernorm.variance_epsilon,
+                bf16_out=False,
+                quant_out=True,
+                prefix_out=prefix_out,
+            )
+            assert qa is not None
+            return qa, prefix_sum if prefix_out is None or keep else prefix_out
+        _, qa = attn_res_mxfp8.attn_res_mxfp8(
+            prefix_sum,
+            hidden_states,
+            residual,
+            self.self_attention_res_norm.weight,
+            self.self_attention_res_proj.weight.squeeze(0),
+            self.input_layernorm.weight,
+            num_blocks=self.prev_valid_blocks,
+            block_write_idx=widx,
+            eps=self.self_attention_res_norm.variance_epsilon,
+            output_norm_eps=self.input_layernorm.variance_epsilon,
+            bf16_out=False,
+        )
+        return qa, prefix_sum
+
+    def _post_attn_res_mxfp8(
+        self,
+        prefix_sum: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        attn_resid: bool,
+    ) -> tuple[torch.Tensor, "QuantizedActivation", torch.Tensor]:
+        """`_post_attn_norm` AttnRes with the BF16 output (the router and the
+        latent down_proj) and the MXFP8 one (the shared experts' gate_up) ->
+        (output, activation, updated prefix). `attn_resid`: the attention
+        output is already in the prefix (dataflow C)."""
+        from .specialized_prefill import (
+            attn_res_dielocal,
+            attn_res_lp,
+            attn_res_mxfp8,
+        )
+
+        if self.is_block_write_layer and not attn_resid:
+            # The prefix sum lives across later layers' GEMM-ARs: never keep a
+            # view of the GEMM-AR workspace (`_gemm_ar_owns`).
+            if _gemm_ar_owns(hidden_states):
+                hidden_states = hidden_states.clone()
+            prefix_sum = hidden_states
+        delta = None if self.is_block_write_layer or attn_resid else hidden_states
+        num_blocks = self.prev_valid_blocks + self.is_block_write_layer
+        if attn_res_lp.active(residual, prefix_sum):
+            prefix_out = attn_res_dielocal.prefix_out(prefix_sum, residual)
+            out, qa = attn_res_lp.attn_res(
+                prefix_sum,
+                delta,
+                residual,
+                2 * self.layer_idx + 1,
+                num_blocks,
+                -1,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+                bf16_out=True,
+                quant_out=True,
+                prefix_out=prefix_out,
+            )
+            assert out is not None and qa is not None
+            return out, qa, prefix_sum if prefix_out is None else prefix_out
+        out, qa = attn_res_mxfp8.attn_res_mxfp8(
+            prefix_sum,
+            delta,
+            residual,
+            self.mlp_res_norm.weight,
+            self.mlp_res_proj.weight.squeeze(0),
+            self.post_attention_layernorm.weight,
+            num_blocks=num_blocks,
+            block_write_idx=-1,
+            eps=self.mlp_res_norm.variance_epsilon,
+            output_norm_eps=self.post_attention_layernorm.variance_epsilon,
+            bf16_out=True,
+        )
+        assert out is not None
+        return out, qa, prefix_sum
+
+    def _resid_attention(
+        self, prefix_sum: torch.Tensor | None, residual: torch.Tensor | None
+    ) -> bool:
+        """Whether the attention output producer (the KDA o_proj) adds into the
+        die-local AttnRes prefix in its GEMM store (prefill dataflow C,
+        specialized_prefill.attn_res_resid): only while `prefix_sum` is the
+        die-local prefix buffer of an attn_res_lp forward of at least
+        `attn_res_resid.MIN_ROWS` rows (`_resid_step`: shorter steps keep the
+        GEMM + AttnRes with a delta, which is faster there)."""
+        if not self.specialized_prefill or prefix_sum is None or residual is None:
+            return False
+        cap = getattr(self, "_resid_attn_cap", None)
+        if cap is None:
+            cap = self._resid_attn_cap = (
+                self.use_attn_res
+                and not self.use_sequence_parallel
+                and isinstance(self.self_attn, KimiK3DeltaAttention)
+                and self.self_attn.resid_capable()
+            )
+        return bool(cap) and _resid_step(prefix_sum, residual)
+
+    def _resid_mlp(
+        self, prefix_sum: torch.Tensor | None, residual: torch.Tensor | None
+    ) -> bool:
+        """Whether the MoE output producers (the shared expert's down_proj, then
+        the latent up-projection's beta-add) add into the die-local AttnRes
+        prefix (prefill dataflow C, `KimiMoE.resid_capable`), on the same step
+        policy as the attention side (`_resid_step`). Only with the
+        post-attention MXFP8 AttnRes (`forward`)."""
+        if not self.specialized_prefill or prefix_sum is None or residual is None:
+            return False
+        cap = getattr(self, "_resid_mlp_cap", None)
+        if cap is None:
+            cap = self._resid_mlp_cap = (
+                self.use_attn_res
+                and not self.use_sequence_parallel
+                and isinstance(self.mlp, KimiMoE)
+                and self.mlp.resid_capable()
+            )
+        return bool(cap) and _resid_step(prefix_sum, residual)
 
     def _pre_attn_norm(
         self,
@@ -1013,7 +2260,7 @@ class KimiDecoderLayer(nn.Module):
 
         assert prefix_sum is not None
         assert residual is not None
-        hidden_states = attn_res(
+        hidden_states, prefix_sum = self._attn_res(
             prefix_sum,
             hidden_states,
             residual,
@@ -1024,6 +2271,8 @@ class KimiDecoderLayer(nn.Module):
             block_write_idx=(self.block_write_idx if self.is_block_write_layer else -1),
             eps=self.self_attention_res_norm.variance_epsilon,
             output_norm_eps=self.input_layernorm.variance_epsilon,
+            call=2 * self.layer_idx,
+            prefix_out=self._take_aux_prefix_out(),
         )
         return hidden_states, prefix_sum, residual
 
@@ -1032,7 +2281,11 @@ class KimiDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor,
         prefix_sum: torch.Tensor | None,
+        attn_resid: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """`attn_resid`: the attention output is already in the prefix (prefill
+        dataflow C: `hidden_states` is the prefix buffer itself), so the AttnRes
+        reads the prefix alone."""
         if not self.use_attn_res:
             hidden_states, residual = self.post_attention_layernorm(
                 hidden_states, residual
@@ -1040,13 +2293,19 @@ class KimiDecoderLayer(nn.Module):
             return hidden_states, prefix_sum, residual
 
         assert prefix_sum is not None
-        if self.is_block_write_layer:
+        if attn_resid:
+            prefix_delta = None
+        elif self.is_block_write_layer:
+            # The prefix sum lives across later layers' GEMM-ARs: never keep a
+            # view of the GEMM-AR workspace (`_gemm_ar_owns`).
+            if _gemm_ar_owns(hidden_states):
+                hidden_states = hidden_states.clone()
             prefix_sum = hidden_states
             prefix_delta = None
         else:
             prefix_delta = hidden_states
         mlp_valid_blocks = self.prev_valid_blocks + self.is_block_write_layer
-        hidden_states = attn_res(
+        hidden_states, prefix_sum = self._attn_res(
             prefix_sum,
             prefix_delta,
             residual,
@@ -1057,6 +2316,7 @@ class KimiDecoderLayer(nn.Module):
             block_write_idx=-1,
             eps=self.mlp_res_norm.variance_epsilon,
             output_norm_eps=self.post_attention_layernorm.variance_epsilon,
+            call=2 * self.layer_idx + 1,
         )
         return hidden_states, prefix_sum, residual
 
@@ -1067,29 +2327,75 @@ class KimiDecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         prefix_sum: torch.Tensor | None = None,
         **kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-        hidden_states, prefix_sum, residual = self._pre_attn_norm(
-            hidden_states, residual, prefix_sum
-        )
-        assert hidden_states is not None
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
+        """Returns `(hidden_states, prefix_sum, residual)`. `hidden_states` is
+        None when the MoE output producers already added the layer output into
+        the AttnRes prefix (sm107_specialized prefill dataflow C)."""
+        attn_input: torch.Tensor | QuantizedActivation
+        pre_mxfp8, post_mxfp8 = self._attn_res_mxfp8_consumers(prefix_sum)
+        if pre_mxfp8:
+            # sm107_specialized prefill: the AttnRes writes the KDA in_proj's
+            # MXFP8 input (its only consumer) instead of BF16.
+            assert prefix_sum is not None and residual is not None
+            attn_input, prefix_sum = self._pre_attn_res_mxfp8(
+                prefix_sum, hidden_states, residual
+            )
+        else:
+            hidden_states, prefix_sum, residual = self._pre_attn_norm(
+                hidden_states, residual, prefix_sum
+            )
+            assert hidden_states is not None
+            attn_input = hidden_states
 
         M = None
         if self.use_sequence_parallel:
-            hidden_states = sp_all_gather(hidden_states)
+            assert isinstance(attn_input, torch.Tensor)
+            attn_input = sp_ag.kimi_sp_all_gather(attn_input)
             # Remove SP padding before attention.
-            hidden_states = hidden_states[: positions.shape[0]]
-            M = hidden_states.shape[0]
+            attn_input = attn_input[: positions.shape[0]]
+            M = attn_input.shape[0]
+
+        # Prefill dataflow C (sm107_specialized): the KDA o_proj and the MoE
+        # shared down_proj / latent up-projection add their outputs into the
+        # die-local AttnRes prefix (attn_res_resid), and the AttnRes calls after
+        # them read the prefix alone.
+        resid_attn = self._resid_attention(prefix_sum, residual)
+        resid_mlp = post_mxfp8 and self._resid_mlp(prefix_sum, residual)
 
         # Attention.
-        hidden_states = self._run_self_attn(positions, hidden_states)
+        hidden_states = self._run_self_attn(
+            positions,
+            attn_input,
+            (prefix_sum, not self.is_block_write_layer) if resid_attn else None,
+        )
 
         # GEMM-RS returns the local sequence shard; standard O-proj preserves M.
         if self.use_sequence_parallel and hidden_states.shape[0] == M:
             # Add SP padding if needed, and then perform reduce scatter.
             hidden_states = sp_reduce_scatter(hidden_states)
 
+        assert residual is not None
+        if post_mxfp8:
+            # sm107_specialized prefill: the AttnRes also writes the shared
+            # experts' MXFP8 gate_up input (the router / latent down_proj read
+            # the BF16 output).
+            assert prefix_sum is not None
+            hidden_states, shared_mxfp8, prefix_sum = self._post_attn_res_mxfp8(
+                prefix_sum, hidden_states, residual, attn_resid=resid_attn
+            )
+            if resid_mlp:
+                assert prefix_sum is not None
+                self.mlp(
+                    hidden_states,
+                    shared_mxfp8_input=shared_mxfp8,
+                    resid_prefix=prefix_sum,
+                )
+                return None, prefix_sum, residual
+            hidden_states = self.mlp(hidden_states, shared_mxfp8_input=shared_mxfp8)
+            return hidden_states, prefix_sum, residual
+
         hidden_states, prefix_sum, residual = self._post_attn_norm(
-            hidden_states, residual, prefix_sum
+            hidden_states, residual, prefix_sum, attn_resid=resid_attn
         )
 
         # MoE/MLP.
@@ -1114,6 +2420,9 @@ _DSA_RENAME_PARAMS_MAPPING = [
 
 
 class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
+    # Set by a drafter that takes sequence-shard aux states (ops/sp_local_aux.py).
+    drafter_takes_local_aux = False
+
     packed_modules_mapping = {
         "gate_up_proj": ["gate_proj", "up_proj"],
         "in_proj_qkvgfab": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj"],
@@ -1132,12 +2441,16 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         self.attn_res_block_size: int | None = config.attn_res_block_size
         self.use_attn_res = self.attn_res_block_size is not None
         parallel_config = vllm_config.parallel_config
+        # Die topology and DWDP layout before the MegaMoE experts are built.
+        self.use_sm107_mega_moe = configure_sm107_mega_moe(vllm_config)
         self.use_sequence_parallel = use_kimi_k3_sequence_parallel(vllm_config)
         if self.use_sequence_parallel:
             logger.info_once(
                 "Kimi K3 model-level sequence parallelism is enabled.",
                 scope="global",
             )
+        # sm107_specialized prefill: the prefill AttnRes kernels.
+        self.specialized_prefill = prefill_glue.selected(vllm_config)
 
         self.vocab_size = config.vocab_size
 
@@ -1146,6 +2459,13 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         self.run_gemm_rs_ar = maybe_init_gemm_rs_ar(
             vllm_config, self.use_sequence_parallel
         )
+        # sm107_specialized prefill: the decoder layers' SP all-gather pushes
+        # into a symmetric-memory buffer of the largest step above the custom
+        # all-gather's size (ops/sp_all_gather.py); stock otherwise.
+        if self.use_sequence_parallel and prefill_glue.selected(vllm_config):
+            sp_ag.init_sp_all_gather(
+                vllm_config, config.hidden_size, vllm_config.model_config.dtype
+            )
 
         if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
@@ -1153,6 +2473,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 config.hidden_size,
                 prefix=f"{prefix}.embed_tokens",
             )
+            if self.use_sm107_mega_moe:
+                _dense_dwdp().shard_table(self.embed_tokens.weight)
         else:
             self.embed_tokens = PPMissingLayer()
 
@@ -1187,7 +2509,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             )
 
         def get_layer(prefix: str):
-            return KimiDecoderLayer(
+            layer = KimiDecoderLayer(
                 config,
                 vllm_config,
                 prefix,
@@ -1196,6 +2518,10 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 topk_indices_buffer=self.topk_indices_buffer,
                 register_with_eplb=vllm_config.parallel_config.enable_eplb,
             )
+            if self.use_sm107_mega_moe:
+                # Non-expert DWDP shards each layer's weights once it exists.
+                _dense_dwdp().shard_layer(layer, extract_layer_index(prefix))
+            return layer
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
@@ -1298,6 +2624,35 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
     def _aux_attn_res_stream(self) -> bool:
         return envs.VLLM_KIMI_K3_AUX_ATTN_RES_STREAM
 
+    def _aux_from_next_attn_res(
+        self,
+        layer_idx: int,
+        prefix_sum: torch.Tensor | None,
+        block_residual: torch.Tensor | None,
+    ) -> bool:
+        """Whether the aux state after `layer_idx` (prefix_sum + the pending
+        MLP output) is captured as the updated prefix the next AttnRes call of
+        this rank writes anyway: sm107_specialized prefill forwards on the
+        attn_res_lp plan with the die-local buffers (no call updates a foreign
+        prefix in place, and the call after it moves the prefix back to the
+        die-local buffer, so the capture is never written again). Saves one
+        [tokens, hidden] BF16 add per aux layer; the values are the same."""
+        if not (
+            self.specialized_prefill
+            and self.use_attn_res
+            and not self._aux_attn_res_stream
+            and prefix_sum is not None
+            and block_residual is not None
+            and (layer_idx + 1 < self.end_layer or get_pp_group().is_last_rank)
+        ):
+            return False
+        from .specialized_prefill import attn_res_dielocal, attn_res_lp
+
+        return (
+            attn_res_lp.active(block_residual, prefix_sum)
+            and attn_res_dielocal.kernel_args(block_residual)[0] is not None
+        )
+
     def _capture_aux_hidden_stream(
         self,
         layer_idx: int,
@@ -1308,7 +2663,9 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         """Return the AttnRes stream after `layer_idx`."""
         prefix = prefix_sum if pending_mlp_out is None else prefix_sum + pending_mlp_out
         if not (self._aux_attn_res_stream and self.use_attn_res):
-            return prefix
+            # Dataflow C (no pending output): the prefix buffer itself is
+            # updated in place by the next layers' producers.
+            return prefix.clone() if pending_mlp_out is None else prefix
 
         if layer_idx + 1 < self.end_layer:
             consumer = self.layers[layer_idx + 1]
@@ -1332,6 +2689,89 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             num_blocks=num_blocks,
             block_write_idx=-1,
             eps=score_norm.variance_epsilon,
+            output_norm_eps=0.0,
+        )
+
+    def _prefill_attn_res_rows(self, hidden_states: torch.Tensor) -> bool:
+        """sm107_specialized prefill and a prefill-sized forward: the prefill
+        AttnRes kernels (specialized_prefill.attn_res_*) take its calls."""
+        if not self.specialized_prefill:
+            return False
+        from .specialized_prefill import attn_res_mxfp8
+
+        return attn_res_mxfp8.use_for(hidden_states)
+
+    def _attn_res_lp_plan(self) -> Any:
+        """Per-call AttnRes queries of the whole forward (layer l: 2 l
+        pre-attention, 2 l + 1 post-attention; the final AttnRes last) for the
+        precomputed-logit prefill kernel (attn_res_lp), built once from the
+        loaded weights."""
+        plan = getattr(self, "_attn_res_lp_plan_cache", None)
+        if plan is None:
+            from .specialized_prefill import attn_res_lp
+
+            norms = []
+            for layer in self.layers[self.start_layer : self.end_layer]:
+                layer = cast(KimiDecoderLayer, layer)
+                norms.append(
+                    (layer.self_attention_res_norm, layer.self_attention_res_proj)
+                )
+                norms.append((layer.mlp_res_norm, layer.mlp_res_proj))
+            norms.append((self.output_attn_res_norm, self.output_attn_res_proj))
+            assert self.attn_res_block_size is not None
+            plan = self._attn_res_lp_plan_cache = attn_res_lp.Plan(
+                [(nm.weight, pj.weight.squeeze(0)) for nm, pj in norms],
+                [nm.variance_epsilon for nm, _ in norms],
+                self.attn_res_block_size,
+                self.num_attn_res_blocks,
+            )
+        return plan
+
+    def _final_attn_res(
+        self,
+        prefix_sum: torch.Tensor,
+        hidden_states: torch.Tensor | None,
+        residual: torch.Tensor,
+        prefix_out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """The final AttnRes (no output norm). On a planned prefill forward
+        (attn_res_lp) it is the plan's last call, which releases the plan
+        state; `prefix_out` (the last layer's DSpark aux capture) receives its
+        updated prefix."""
+        if self.specialized_prefill:
+            from .specialized_prefill import attn_res_lp
+
+            if attn_res_lp.active(residual, prefix_sum):
+                out, _ = attn_res_lp.attn_res(
+                    prefix_sum,
+                    hidden_states,
+                    residual,
+                    2 * self.end_layer,
+                    self.num_attn_res_blocks,
+                    -1,
+                    None,
+                    0.0,
+                    bf16_out=True,
+                    quant_out=False,
+                    prefix_out=prefix_out,
+                )
+                assert out is not None
+                return out
+        if prefix_out is not None:
+            raise RuntimeError(
+                "Kimi K3 AttnRes: an explicit prefix_out needs the planned "
+                "prefill (attn_res_lp) kernel"
+            )
+        return attn_res(
+            prefix_sum,
+            hidden_states,
+            residual,
+            self.output_attn_res_norm.weight,
+            self.output_attn_res_proj.weight.squeeze(0),
+            None,
+            num_blocks=self.num_attn_res_blocks,
+            block_write_idx=-1,
+            eps=self.output_attn_res_norm.variance_epsilon,
             output_norm_eps=0.0,
         )
 
@@ -1360,6 +2800,9 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
 
         full_num_tokens = positions.shape[0]
         if self.use_sequence_parallel:
+            # One decoder-layer SP all-gather per layer: their buffer slots
+            # (ops/sp_all_gather.py).
+            sp_ag.begin_forward(self.end_layer - self.start_layer)
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(
@@ -1382,28 +2825,74 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
 
         prefix_sum = None
         if self.use_attn_res:
-            block_residual = hidden_states.new_empty(
-                hidden_states.size(0),
-                self.num_attn_res_blocks,
-                hidden_states.size(1),
-            )
+            block_residual = None
+            if residual is None and self._prefill_attn_res_rows(hidden_states):
+                # sm107_specialized prefill on VR200: block rows homed per die
+                # for die-local AttnRes reads (None on a single-die device).
+                from .specialized_prefill import attn_res_dielocal
+
+                block_residual = attn_res_dielocal.block_residual(
+                    hidden_states, self.num_attn_res_blocks
+                )
+            if block_residual is None:
+                block_residual = hidden_states.new_empty(
+                    hidden_states.size(0),
+                    self.num_attn_res_blocks,
+                    hidden_states.size(1),
+                )
             if residual is not None:
                 block_residual[:, : residual.size(1), :].copy_(residual)
+            elif (
+                self._prefill_attn_res_rows(hidden_states)
+                and self.start_layer == 0
+                and get_pp_group().is_last_rank
+            ):
+                # sm107_specialized prefill: block logits precomputed per block
+                # write (attn_res_lp), for every AttnRes call of this forward.
+                from .specialized_prefill import attn_res_lp
+
+                attn_res_lp.begin(self._attn_res_lp_plan(), block_residual)
             prefix_sum = hidden_states
             hidden_states = None
             residual = block_residual
 
+        dense = _dense_dwdp().get() if self.use_sm107_mega_moe else None
+        # sm107_specialized prefill (attn_res_lp plan): the aux state after layer
+        # i is the prefix the next AttnRes call (layer i + 1's pre-attention
+        # one, or the final one) writes anyway (prefix + MLP output, one BF16
+        # add); that call writes it to a fresh buffer instead of the die-local
+        # prefix buffer (`_aux_from_next_attn_res`).
+        aux_dst: torch.Tensor | None = None
         for layer_idx, layer in enumerate(
             self.layers[self.start_layer : self.end_layer],
             start=self.start_layer,
         ):
+            if dense is not None:
+                dense.layer_start(layer_idx)
+            if aux_dst is not None:
+                layer._aux_prefix_out = aux_dst
+                layer._aux_prefix_used = False
             hidden_states, prefix_sum, residual = layer(
                 positions=positions,
                 hidden_states=hidden_states,
                 prefix_sum=prefix_sum,
                 residual=residual,
             )
+            if aux_dst is not None:
+                layer._aux_prefix_out = None
+                if not layer._aux_prefix_used:
+                    raise RuntimeError(
+                        f"Kimi K3 aux capture: layer {layer_idx} did not write the "
+                        "aux state (its pre-attention AttnRes left the LP kernel)"
+                    )
+                aux_hidden_states.append(aux_dst)
+                aux_dst = None
             if (layer_idx + 1) in self.aux_hidden_state_layers:
+                if self._aux_from_next_attn_res(layer_idx, prefix_sum, residual):
+                    # Appended once the next AttnRes call has written it.
+                    assert prefix_sum is not None
+                    aux_dst = torch.empty_like(prefix_sum)
+                    continue
                 if self.use_attn_res:
                     assert prefix_sum is not None
                     assert residual is not None
@@ -1416,11 +2905,17 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
 
                 aux_hidden_states.append(aux_hidden_state)
 
-        assert hidden_states is not None
+        # hidden_states is None when the last layer's MoE added its output into
+        # the AttnRes prefix (sm107_specialized prefill dataflow C).
+        assert hidden_states is not None or prefix_sum is not None
         assert residual is not None
         if not get_pp_group().is_last_rank:
             if prefix_sum is not None:
-                hidden_states = hidden_states + prefix_sum
+                hidden_states = (
+                    prefix_sum.clone()
+                    if hidden_states is None
+                    else hidden_states + prefix_sum
+                )
             if self.use_sequence_parallel and aux_hidden_states:
                 # The runner hands earlier stages' aux hidden states to the
                 # speculator as received, so they cross stages unsharded.
@@ -1438,22 +2933,30 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
 
         if self.use_attn_res:
             assert prefix_sum is not None
-            hidden_states = attn_res(
-                prefix_sum,
-                hidden_states,
-                residual,
-                self.output_attn_res_norm.weight,
-                self.output_attn_res_proj.weight.squeeze(0),
-                None,
-                num_blocks=self.num_attn_res_blocks,
-                block_write_idx=-1,
-                eps=self.output_attn_res_norm.variance_epsilon,
-                output_norm_eps=0.0,
+            hidden_states = self._final_attn_res(
+                prefix_sum, hidden_states, residual, prefix_out=aux_dst
             )
+            if aux_dst is not None:  # the last layer is an aux layer
+                aux_hidden_states.append(aux_dst)
+                aux_dst = None
         else:
+            assert hidden_states is not None
             hidden_states = hidden_states + residual
 
-        if self.use_sequence_parallel:
+        local_aux = (
+            bool(aux_hidden_states)
+            and self.use_sequence_parallel
+            and self.drafter_takes_local_aux
+            and sp_local_aux.use_local_aux(full_num_tokens)
+        )
+        if local_aux:
+            # The drafter projects the aux states on their sequence shards
+            # (ops/sp_local_aux.py): gather the final hidden states only.
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+            aux_hidden_states = sp_local_aux.SequenceShardedAux(
+                aux_hidden_states, full_num_tokens
+            )
+        elif self.use_sequence_parallel:
             if aux_hidden_states:
                 hidden_size = hidden_states.shape[-1]
                 packed_hidden_states = torch.cat(
@@ -1526,9 +3029,20 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             for module in self.modules()
             if isinstance(module, KimiMoE)
         )
+        mega_moe_formats = {
+            module.experts.weight_format
+            for module in self.modules()
+            if isinstance(module, KimiMoE) and module.use_sm107_mega_moe
+        }
+        if len(mega_moe_formats) > 1:
+            raise NotImplementedError(
+                "Kimi K3 SM107 MegaMoE layers with different expert formats: "
+                f"{sorted(f.name for f in mega_moe_formats)}."
+            )
         if self.config.is_moe and use_mega_moe:
             expert_params_mapping = make_kimi_k3_mega_moe_expert_params_mapping(
-                self.config.num_experts
+                self.config.num_experts,
+                next(iter(mega_moe_formats), MEGA_MOE_MXFP4),
             )
         elif self.config.is_moe:
             # Params for weights, fp8 weight scales, fp8 activation scales
@@ -1643,6 +3157,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                     )
                     weight_loader(param, loaded_weight, **kwargs)
             loaded_params.add(name)
+        if self.use_sm107_mega_moe:
+            _dense_dwdp().loaded()
         return loaded_params
 
 
@@ -1654,7 +3170,12 @@ class KimiLinearForCausalLM(
     IsHybrid,
     SupportsEagle3,
     SupportsReplaySSM,
+    SpecDecodeVerifier,
 ):
+    """Opts in to `SpecDecodeVerifier`: `verify_greedy` / `verify_sampled` return
+    None (the stock logits + rejection sampler) unless the specialized decode built
+    its vocabulary-sharded verification (`build_specialized_decode`: Rubin, DSpark)."""
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.model_config = vllm_config.model_config
@@ -1672,8 +3193,12 @@ class KimiLinearForCausalLM(
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
+            if self.model.use_sm107_mega_moe:
+                _dense_dwdp().shard_table(self.lm_head.weight)
         else:
             self.lm_head = PPMissingLayer()
+        if self.model.use_sm107_mega_moe:
+            _dense_dwdp().log_construction()
         enable_kimi_k3_low_latency_gemm(self, self.model_config.dtype)
         logit_scale = getattr(self.config, "logit_scale", 1.0)
         self.logits_processor = LogitsProcessor(
@@ -1682,17 +3207,44 @@ class KimiLinearForCausalLM(
         # decode_backend=latency_specialized: a specialized decode executor over
         # self.model, built by the model state once the weights are loaded.
         self.specialized_decode_config = specialized_decode_config(vllm_config)
+        if self.specialized_decode_config is not None:
+            # Before any kernel with a poll loop is traced (debug option, off by
+            # default: the served steps run unguarded).
+            from .k31_spin_guard import set_spin_guard
+
+            set_spin_guard(self.specialized_decode_config.spin_guard)
         self.specialized_decode: SpecializedDecode | None = None
+        # K3.1 DSA under DCP (build_specialized_decode): DcpExchange and the DSA
+        # sparse core, None where they do not run.
+        self.dcpx: Any = None
+        self.dsa_core: Any = None
+        # The vocabulary-sharded logits and verification of verify_greedy /
+        # verify_sampled (runtime.verify, runtime.sampled_verify; built with the
+        # specialized decode on Rubin when speculating).
+        self.verify_logits: Any = None
+        self.sampled_verify: Any = None
         # The final norm is applied in compute_logits unless the specialized decode
         # applies it in forward.
         self.needs_norm_in_logits = True
-        self.set_moe_parameters(vllm_config)
+        # prefill_backend=sm107_specialized on a single-rank (DCP 1) sm_107
+        # instance: the selective prefill indexer's layout copies are enqueued at
+        # the start of each step's forward (indexer_step.prefetch_host).
+        self.prefill_indexer_prefetch = (
+            prefill_glue.selected(vllm_config)
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+            and current_platform.is_device_capability(107)
+        )
+        if self.model.use_sm107_mega_moe:
+            self._init_moe_metadata()
+        else:
+            self.set_moe_parameters(vllm_config)
 
     def set_moe_parameters(self, vllm_config: VllmConfig) -> None:
         """Register the MegaMoE layers with EPLB (`MixtureOfExperts`).
 
         Only with `--enable-eplb`: without it the model reports no MoE layers, as
-        before, so nothing else treats it as an EPLB model.
+        before, so nothing else treats it as an EPLB model. (The SM107 MegaMoE
+        registers through `_init_moe_metadata` instead.)
         """
         parallel_config = vllm_config.parallel_config
         self.num_expert_groups = 1
@@ -1732,20 +3284,66 @@ class KimiLinearForCausalLM(
         self.num_shared_experts = example.n_shared_experts
         self.num_redundant_experts = example.n_redundant_experts
 
+    def _init_moe_metadata(self) -> None:
+        """MixtureOfExperts attributes for EPLB over the SM107 MegaMoE routed experts
+        (`Sm107MegaMoEExperts`: EPLB moves their kernel-layout rows in place). Other
+        MoE backends of this model register through `set_moe_parameters`."""
+        from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_sm107.experts import (  # noqa: E501
+            Sm107MegaMoEExperts,
+        )
+
+        self.moe_layers = [
+            m for m in self.model.modules() if isinstance(m, Sm107MegaMoEExperts)
+        ]
+        self.num_moe_layers = len(self.moe_layers)
+        self.expert_weights = []
+        self.num_expert_groups = getattr(self.config, "num_expert_group", 1) or 1
+        self.num_shared_experts = getattr(self.config, "num_shared_experts", 0) or 0
+        if not self.moe_layers:
+            self.num_logical_experts = self.num_physical_experts = 0
+            self.num_local_physical_experts = self.num_routed_experts = 0
+            self.num_redundant_experts = 0
+            return
+        first = self.moe_layers[0]
+        self.num_logical_experts = first.num_logical_experts
+        self.num_physical_experts = first.num_experts
+        self.num_local_physical_experts = first.num_local_experts
+        self.num_routed_experts = first.num_logical_experts
+        self.num_redundant_experts = first.num_redundant_experts
+
+    @property
+    def eplb_packs_per_rank(self) -> int:
+        """EPLB balance units per GPU (this rank's view; EPLB agrees the MIN over the
+        EP group): 2 when every SM107 MegaMoE layer splits its local experts by die
+        (`die_streams`: local slots `[0, L/2)` run by die 0's SMs, `[L/2, L)` by die
+        1's, whether or not the weights were homed die-locally), so that a
+        rank-balanced placement cannot still overload one die; else 1."""
+        layers = getattr(self, "moe_layers", None) or []
+        if layers and all(getattr(m, "die_streams", False) for m in layers):
+            return 2
+        return 1
+
     def update_physical_experts_metadata(
-        self,
-        num_physical_experts: int,
-        num_local_physical_experts: int,
+        self, num_physical_experts: int, num_local_physical_experts: int
     ) -> None:
-        # Only elastic EP changes the physical expert count, and set_moe_parameters
-        # rejects it.
+        # Only elastic EP changes the physical expert count; neither MegaMoE
+        # (DeepGEMM: rejected by set_moe_parameters; SM107) supports it.
         raise NotImplementedError(
             "Kimi K3 MegaMoE layers cannot change their physical expert count."
         )
 
     def build_specialized_decode(self) -> None:
+        from .dsa_kernels.dcp_exchange.decode import build as build_dcpx
+        from .dsa_kernels.dsa_core.decode import build as build_dsa_core
         from .specialized_decode.runtime.decode import SpecializedDecode
 
+        # K3.1 DSA decode under DCP (each on by policy where it can run, logged
+        # otherwise): DcpExchange, the NCCL-free DCP top-k that also hooks the
+        # stock indexer op and sparse MLA layer (collective: every rank builds it
+        # here, in the same order), then the DSA sparse core, which the DSA
+        # layers' PreparedDsa picks up from their indexers.
+        self.dcpx = build_dcpx(self.model, self.vllm_config)
+        self.dsa_core = build_dsa_core(self.model, self.specialized_decode_config)
         self.specialized_decode = SpecializedDecode(
             self.model, self.specialized_decode_config
         )
@@ -1754,6 +3352,17 @@ class KimiLinearForCausalLM(
         # to each step that falls back to the stock forward (prefills, larger batches,
         # PIECEWISE steps).
         self.needs_norm_in_logits = False
+        from .specialized_decode.runtime.verify import VerifyArgmax
+
+        self.verify_logits = VerifyArgmax.build(self.vllm_config, self)
+        if self.verify_logits is not None:  # Rubin, speculating
+            from .specialized_decode.runtime.sampled_verify import SampledVerify
+            from .specialized_decode.runtime.warmup import warm_sampling
+
+            self.sampled_verify = SampledVerify.build(self.vllm_config, self)
+            # Compile the verification kernels now (every rank together), not at
+            # the first decode step.
+            warm_sampling(self.vllm_config, self)
 
     def get_model_state_cls(self) -> "type[ModelState]":
         from .model_state import KimiK3ModelState
@@ -1786,6 +3395,10 @@ class KimiLinearForCausalLM(
             step = decode.plan(positions, intermediate_tensors)
             if step is not None:
                 return decode.run(step, input_ids, inputs_embeds)
+        if self.prefill_indexer_prefetch and is_forward_context_available():
+            from .specialized_prefill import indexer_step
+
+            indexer_step.prefetch_host(get_forward_context().attn_metadata)
         hidden_states = self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
         )
@@ -1831,6 +3444,16 @@ class KimiLinearForCausalLM(
     ) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.kda_state_copy_func()
 
+    def enable_sp_local_aux(self) -> None:
+        """Hand an aux-state drafter its aux states as sequence shards on large
+        eager SP steps (ops/sp_local_aux.py; the speculator opts in at load). The
+        sm107_specialized prefill only; stock keeps the packed gather."""
+        if not prefill_glue.selected(self.vllm_config):
+            return
+        self.model.drafter_takes_local_aux = True
+        if self.model.use_sequence_parallel:
+            logger.info_once("The drafter projects sequence-shard aux states.")
+
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
@@ -1841,20 +3464,255 @@ class KimiLinearForCausalLM(
             hidden_states = self.model.norm(hidden_states, None)
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def verify_greedy(
+        self, hidden_states: torch.Tensor, **kwargs: Any
+    ) -> torch.Tensor | None:
+        """`compute_logits(hidden_states).argmax(-1)` exactly (the lowest index among
+        equal maxima) without gathering the full-vocabulary logits; every TP rank
+        calls it together. None: no fast path for this call (nothing launched)."""
+        if self.verify_logits is None:
+            return None
+        if self.needs_norm_in_logits:
+            hidden_states = self.model.norm(hidden_states, None)
+        return self.verify_logits.top_tokens(
+            self.logits_processor, self.lm_head, hidden_states
+        )
+
+    def verify_sampled(
+        self, hidden_states: torch.Tensor, num_speculative_steps: int, **kwargs: Any
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """`RejectionSampler.rejection_sample`'s result for a decode batch of greedy
+        and temperature-1 requests with `num_speculative_steps` drafts each, from
+        this rank's shard of the target logits (`runtime.sampled_verify`); every TP
+        rank calls it together. None: no fast path for this call (nothing
+        launched)."""
+        verify = self.sampled_verify
+        if (
+            verify is None
+            or self.verify_logits is None
+            or not verify.takes(hidden_states.shape[0])
+        ):
+            return None
+        if self.needs_norm_in_logits:
+            hidden_states = self.model.norm(hidden_states, None)
+        logits = self.verify_logits.shard_logits(
+            self.logits_processor, self.lm_head, hidden_states
+        )
+        return verify.run(logits, num_speculative_steps, **kwargs)
+
+    def restrict_local_expert_ids(self, local_expert_ids: Any) -> Any:
+        """Loader hook: skip the expert weights this rank does not hold."""
+        return _restrict_local_expert_ids(self, local_expert_ids)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights)
 
+    def _prepare_sm107_megamoe(self) -> None:
+        from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_sm107.experts import (  # noqa: E501
+            prepare_sm107_megamoe,
+        )
+
+        # Kernel-layout experts (each layer converted itself already, except under
+        # expert DWDP) and the EP group's collective warmup, before any forward
+        # (profile run, CUDA graph capture).
+        prepare_sm107_megamoe(self.model)
+
     def process_weights_after_loading(self) -> None:
         """The specialized decode is built after the first load and keeps copies
         derived from the weights; refresh them after a reload."""
+        self._sm107_weight_transforms()
         # The specialized decode packs the DSA projections its own way.
-        if self.specialized_decode_config is None:
-            for module in self.model.modules():
+        pack_dsa = self.specialized_decode_config is None
+        prefill_worker = prefill_glue.prefill_worker(self.vllm_config)
+        counts = {"packed_moe": 0, "fused_situ": 0, "fused_conv": 0}
+
+        def prepare_layer(layer: nn.Module) -> None:
+            """One decoder layer's weight transforms (under the non-expert DWDP, in
+            the layer's load window: dense_dwdp.install): the DSA projections'
+            packing (under the non-expert DWDP only; otherwise packed up front),
+            the TP1 MegaMoE's packed MXFP8 GEMMs, then the prefill-worker fused
+            GEMMs of the MoE layers that did not pack."""
+            # The MXFP8 producer / consumer decisions read the processed linears
+            # (deferred to this window under the non-expert DWDP) and the MoE
+            # packing: decide them again from here.
+            _reset_mxfp8_decisions(layer)
+            for module in layer.modules():
+                if pack_dsa and dense_window and isinstance(module, KimiK3DSAAttention):
+                    module.pack_projections()
+                if isinstance(module, KimiMoE):
+                    module.pack_projections()
+                    counts["packed_moe"] += module._packed_moe is not None
+            _reset_mxfp8_decisions(layer)
+            if prefill_worker:
+                self._sm107_prefill_layer_transforms(layer, counts)
+
+        sm107 = any(
+            isinstance(module, KimiMoE) and module.use_sm107_mega_moe
+            for module in self.model.modules()
+        )
+        dense = _dense_dwdp() if sm107 else None
+        dense_window = dense is not None and dense.edwdp.dense_enabled()
+        if not dense_window:
+            for module in self.model.modules() if pack_dsa else ():
                 if isinstance(module, KimiK3DSAAttention):
                     module.pack_projections()
+        # Expert DWDP (two engines): the non-expert DWDP goes first, so no die holds
+        # the full non-expert copy and every expert half at once.
+        experts_late = dense is not None and dense.edwdp.get() is not None
+        if sm107 and not experts_late:
+            self._prepare_sm107_megamoe()
+        # The per-layer transforms, under the non-expert DWDP each in its layer's
+        # load window (every layer's weights are whole there).
+        if dense is not None:
+            dense.install(
+                self.model.layers,
+                self.model.start_layer,
+                self.model.end_layer,
+                prepare_layer,
+            )
+        else:
+            for layer in self.model.layers[
+                self.model.start_layer : self.model.end_layer
+            ]:
+                prepare_layer(layer)
+        if counts["packed_moe"]:
+            logger.info_once(
+                "Kimi K3: %d MoE layers run the packed MXFP8 shared/latent GEMMs.",
+                counts["packed_moe"],
+            )
+        if counts["fused_situ"] or counts["fused_conv"]:
+            logger.info_once(
+                "Kimi K3 prefill: %d shared experts on the SiTU + MXFP8 gate_up "
+                "GEMM, %d KDA layers on the in_proj conv GEMM.",
+                counts["fused_situ"],
+                counts["fused_conv"],
+            )
+        if experts_late:
+            self._prepare_sm107_megamoe()
         if self.specialized_decode is not None:
             self.specialized_decode.process_weights_after_loading()
+
+    def _sm107_weight_transforms(self) -> None:
+        """sm107_specialized (prefill or decode): the online-MXFP8 linears'
+        per-call kernel dispatch on SM107, the prefill BF16 GEMMs' pinned
+        cuBLASLt tactics, and the fused MXFP8 activation producers' builds.
+        Nothing changes without the backend."""
+        if not mxfp8_selected(self.vllm_config):
+            return
+        from .mxfp8 import enable_kimi_k3_mxfp8_dispatch
+
+        if switched := enable_kimi_k3_mxfp8_dispatch(self):
+            logger.info_once(
+                "Kimi K3: %d online MXFP8 linears use the CuTe DSL (<= 16 rows) / "
+                "cuBLASLt MXFP8 dispatch.",
+                switched,
+            )
+        if prefill_glue.selected(self.vllm_config):
+            from .specialized_prefill import gemm_tactics
+
+            if pinned := gemm_tactics.enable(self):
+                logger.info_once(
+                    "Kimi K3: %d BF16 linears use pinned cuBLASLt tactics at "
+                    ">= %d rows.",
+                    pinned,
+                    gemm_tactics.MIN_ROWS,
+                )
+        if any(
+            takes_mxfp8_activation(m)
+            for m in self.modules()
+            if isinstance(m, LinearBase)
+        ):
+            # Build the fused MXFP8 activation producers at load, not mid-step.
+            mxfp8_act.warmup()
+            if any(
+                cast(KimiDecoderLayer, layer)._attn_res_mxfp8_capability()
+                for layer in self.model.layers
+                if isinstance(layer, KimiDecoderLayer)
+            ):
+                from .specialized_prefill import attn_res_lp, attn_res_mxfp8
+
+                attn_res_mxfp8.warmup()
+                attn_res_lp.warmup()
+            logger.info_once(
+                "Kimi K3: online-MXFP8 projections take fused MXFP8 activations."
+            )
+
+    def _sm107_prefill_layer_transforms(
+        self, layer: nn.Module, counts: dict[str, int]
+    ) -> None:
+        """sm107_specialized prefill workers (KV producers), one decoder layer (in
+        its load window under the non-expert DWDP): the shared expert's gate_up
+        GEMM with the SiTU + MXFP8 epilogue (not on the GEMM-RS/AR, sequence-
+        parallel or token-shard paths, which read the un-interleaved gate_up rows;
+        not beside a concurrent SM-capped MegaMoE (`_shared_overlap`: the
+        persistent full-grid GEMM is not capped to the reserved SMs); not on a
+        packed MoE), and the KDA q|k|v in_proj GEMM with the conv + SiLU in its
+        epilogue, at every layout whose shape the kernel supports
+        (kda_conv_in_proj.unsupported_reason)."""
+        from .specialized_prefill import kda_conv_in_proj, shared_situ
+
+        for module in layer.modules():
+            if (
+                isinstance(module, KimiMoE)
+                and not module._shared_overlap
+                and not module.moe_token_shard
+                and module._packed_moe is None
+                and isinstance(module.shared_experts, KimiMLP)
+                and not module.shared_experts.shard_sequence_parallel
+                and module.shared_experts.gemm_rs_ar is None
+                and shared_situ.supported(module.shared_experts)
+            ):
+                situ = shared_situ.PrefillSharedSitu(module.shared_experts)
+                situ.prepare()
+                module.shared_experts._prefill_situ = situ
+                counts["fused_situ"] += 1
+            if isinstance(module, KimiK3DeltaAttention):
+                reason = kda_conv_in_proj.unsupported_reason(module)
+                if reason is not None:
+                    logger.info_once(
+                        "Kimi K3: prefill KDA in_proj keeps the separate conv: %s",
+                        reason,
+                    )
+                    continue
+                conv_in_proj = kda_conv_in_proj.PrefillKdaConvInProj(module)
+                conv_in_proj.prepare(self.vllm_config.scheduler_config.max_num_seqs)
+                module._prefill_conv_in_proj = conv_in_proj
+                counts["fused_conv"] += 1
+
+
+def _reset_mxfp8_decisions(layer: nn.Module) -> None:
+    """Drop the cached per-module MXFP8 producer / consumer decisions of one
+    decoder layer (`KimiMLP._fused_act_quant`, `KimiMoE._fused_input_quant` /
+    `_resid_capable`, the routed output norm's `_fused_norm_quant`, the decoder
+    layer's AttnRes MXFP8 and dataflow-C capabilities): they are decided again
+    on first use."""
+    for module in layer.modules():
+        if isinstance(module, KimiMLP):
+            module.__dict__.pop("_fused_act_quant", None)
+        elif isinstance(module, KimiMoE):
+            module.__dict__.pop("_fused_input_quant", None)
+            module.__dict__.pop("_resid_capable", None)
+        elif isinstance(module, KimiRoutedOutputTransform):
+            module._fused_norm_quant = None
+        elif isinstance(module, KimiDecoderLayer):
+            for name in ("_attn_res_mxfp8_caps", "_resid_attn_cap", "_resid_mlp_cap"):
+                module.__dict__.pop(name, None)
+
+
+def _restrict_local_expert_ids(model: nn.Module, local_expert_ids: Any) -> Any:
+    """Loader hook (`DefaultModelLoader`): the EP expert filter narrowed to what the
+    SM107 MegaMoE layers hold (redundant slots, expert DWDP halves); unchanged on
+    every other path."""
+    if not any(
+        isinstance(m, KimiMoE) and m.use_sm107_mega_moe for m in model.modules()
+    ):
+        return local_expert_ids
+    from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_sm107.experts import (
+        restrict_local_expert_ids,
+    )
+
+    return restrict_local_expert_ids(model, local_expert_ids)
 
 
 def get_spec_layer_idx_from_weight_name(
@@ -1890,6 +3748,7 @@ class KimiK3ForConditionalGeneration(
     IsHybrid,
     SupportsReplaySSM,
     GQADraftKVCacheGrouping,
+    SpecDecodeVerifier,
 ):
     """Kimi-K3 model with Kimi-K2.5 vision and KimiLinear text."""
 
@@ -2270,6 +4129,18 @@ class KimiK3ForConditionalGeneration(
     def compute_logits(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
         return self.language_model.compute_logits(hidden_states)
 
+    def verify_greedy(
+        self, hidden_states: torch.Tensor, **kwargs: Any
+    ) -> torch.Tensor | None:
+        return self.language_model.verify_greedy(hidden_states, **kwargs)
+
+    def verify_sampled(
+        self, hidden_states: torch.Tensor, num_speculative_steps: int, **kwargs: Any
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        return self.language_model.verify_sampled(
+            hidden_states, num_speculative_steps, **kwargs
+        )
+
     def get_model_state_cls(self) -> "type[ModelState]":
         return self.language_model.get_model_state_cls()
 
@@ -2289,6 +4160,11 @@ class KimiK3ForConditionalGeneration(
     def get_mamba_state_copy_func(cls):
         return KimiLinearForCausalLM.get_mamba_state_copy_func()
 
+    def enable_sp_local_aux(self) -> None:
+        enable = getattr(self.language_model, "enable_sp_local_aux", None)
+        if enable is not None:
+            enable()
+
     @classmethod
     def get_packed_hybrid_block_size(
         cls,
@@ -2300,6 +4176,10 @@ class KimiK3ForConditionalGeneration(
         return packed_dsa_block_size(
             vllm_config, attn_page_size_1_token, mamba_page_size, alignment
         )
+
+    def restrict_local_expert_ids(self, local_expert_ids: Any) -> Any:
+        """Loader hook: skip the expert weights this rank does not hold."""
+        return _restrict_local_expert_ids(self, local_expert_ids)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         loader = AutoWeightsLoader(self)

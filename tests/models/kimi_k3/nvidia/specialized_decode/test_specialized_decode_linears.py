@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The specialized decode's attention input projection (`DecodeProjection`: warp
+"""The TP steps' attention input projection (`tp_projection`: warp
 split-K, cluster split-K or cuBLAS per row count) against an FP32 matmul of the same
 BF16 operands, at the TP8 K3.1 shapes and every engine's row range, eager and
 replayed from a CUDA graph."""
@@ -45,7 +45,7 @@ def test_decode_projection_rows(shape):
     n, k = shape
     gen = torch.Generator(device="cuda").manual_seed(n)
     weight = (torch.randn(n, k, device="cuda", generator=gen) / k**0.5).bfloat16()
-    projection = decode.DecodeProjection(weight, ROWS, projection_policies(8, n, ROWS))
+    projection = decode.tp_projection(weight, ROWS, projection_policies(8, n, ROWS))
     engines = {}
     for rows in ROWS:
         x = torch.randn(rows, k, device="cuda", generator=gen).bfloat16()
@@ -66,7 +66,7 @@ def test_decode_projection_graph_and_pitch():
     n, k, cap = 3808, 7168, 320
     weight = (torch.randn(n, k, device="cuda") / k**0.5).bfloat16()
     rows = [5, 32, 160]
-    projection = decode.DecodeProjection(weight, rows, projection_policies(8, n, rows))
+    projection = decode.tp_projection(weight, rows, projection_policies(8, n, rows))
     assert [projection.engine(b) for b in rows] == ["warp", "split_k", "cublas"]
     buffers = {
         b: torch.zeros(cap, n, device="cuda", dtype=torch.bfloat16) for b in rows
@@ -109,7 +109,7 @@ def test_decode_projection_strided_operands():
     offset not 32 B aligned) fall back to cuBLAS with the same result."""
     n, k, b = 3808, 7168, 5
     weight = (torch.randn(n, k, device="cuda") / k**0.5).bfloat16()
-    projection = decode.DecodeProjection(weight, [b], projection_policies(8, n, [b]))
+    projection = decode.tp_projection(weight, [b], projection_policies(8, n, [b]))
     assert projection.engine(b) == "warp"
     wide = torch.randn(b, k + 64, device="cuda").bfloat16()
     for x in (wide[:, :k], wide.view(-1)[8 : 8 + b * k].view(b, k)):

@@ -883,7 +883,7 @@ class DraftDcp:
 
         self.size, self.rank, self.heads, self.cap = size, rank, heads, cap
         self.device = device
-        self.box = DcpBox(group, device, size, rank, heads, cap=cap, partials="bf16")
+        self.box = DcpBox(group, device, size, rank, heads, cap=cap)
         inf = torch.full((cap, heads * 128), float("inf"), dtype=torch.bfloat16)
         self.gate = inf.to(device)
         self.sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -1103,7 +1103,7 @@ class DraftDcp:
         assert lse is not None
         w_uv = self.uv[id(attn)]
         value = self.value(n, k, w_uv)
-        mail = box.mailbox(n)
+        mail = box  # the BF16 partial / LSE mailboxes (mla.dcp.DcpBox)
         value(
             to_cute(o.view(n, 1, self.size * H, 512)),
             to_cute(lse.view(n, 1, self.size * H), 4),
@@ -1141,7 +1141,9 @@ def _compile_value(heads, size, batch, cap, w_uv, device, sms, q):
     from ..cutedsl.mla.dcp import DcpValue
 
     f32, i32, width = torch.float32, torch.int32, heads * 128
-    value = DcpValue(heads, size, batch, sms, q, 36, 0, LOG2E, False, "bf16")
+    value = DcpValue(
+        heads, size, batch, sms, q, q_chunks=36, q_heads=0, lse_scale=LOG2E
+    )
     args: tuple = (
         fake((batch, 1, size * heads, 512)),
         fake((batch, 1, size * heads), None, f32, 4),

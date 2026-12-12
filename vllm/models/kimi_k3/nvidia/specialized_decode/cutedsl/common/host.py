@@ -98,10 +98,10 @@ def resolve_kernel(compiled, device):
     return executor, function
 
 
-def check_residency(compiled, device_index: int, grid: int, threads: int, what: str):
-    """Persistent grids whose CTAs wait on one another (not only within a cluster) must
-    all be resident at once: raise when the device cannot hold `grid` CTAs of
-    `compiled` (`threads` per CTA, its dynamic shared memory) at the same time."""
+def occupancy(compiled, device_index: int, threads: int) -> tuple[int, int]:
+    """(CTAs per SM, SMs): cuOccupancyMaxActiveBlocksPerMultiprocessor of the one
+    kernel in `compiled` (`threads` per CTA, its dynamic shared memory) and the
+    device's SM count."""
     _, function = resolve_kernel(compiled, device_index)
     attribute = cuda.CUfunction_attribute
     max_dynamic = attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
@@ -110,10 +110,70 @@ def check_residency(compiled, device_index: int, grid: int, threads: int, what: 
         cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(function, threads, smem)
     )
     sms = torch.cuda.get_device_properties(device_index).multi_processor_count
+    return per_sm, sms
+
+
+def resident_ctas(compiled, device_index: int, threads: int) -> int:
+    """How many CTAs of `compiled` (`threads` each) the device holds at once."""
+    per_sm, sms = occupancy(compiled, device_index, threads)
+    return per_sm * sms
+
+
+def check_residency(compiled, device_index: int, grid: int, threads: int, what: str):
+    """Persistent grids whose CTAs wait on one another (not only within a cluster) must
+    all be resident at once: raise when the device cannot hold `grid` CTAs of
+    `compiled` (`threads` per CTA, its dynamic shared memory) at the same time."""
+    per_sm, sms = occupancy(compiled, device_index, threads)
     if grid > per_sm * sms:
         raise RuntimeError(
             f"{what}: {grid} CTAs cannot be co-resident ({per_sm} per SM x {sms} SMs)"
         )
+
+
+def max_active_clusters(
+    compiled, device_index: int, grid, threads: int, cluster: int, carveout=None
+) -> int:
+    """The cuOccupancyMaxActiveClusters of the one kernel in `compiled`: how many
+    `cluster`-CTA clusters of `threads` per CTA (its dynamic shared memory, and the
+    preferred shared memory `carveout` if given) the device holds at once."""
+    _, function = resolve_kernel(compiled, device_index)
+    attribute = cuda.CUfunction_attribute
+    max_dynamic = attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+    (smem,) = _checked(cuda.cuFuncGetAttribute(max_dynamic, function))
+    if carveout is not None:
+        preferred = attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT
+        _checked(cuda.cuFuncSetAttribute(function, preferred, carveout))
+    ids = cuda.CUlaunchAttributeID
+    dims = cuda.CUlaunchAttribute()
+    dims.id = ids.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+    dims.value.clusterDim.x, dims.value.clusterDim.y = cluster, 1
+    dims.value.clusterDim.z = 1
+    config = cuda.CUlaunchConfig()
+    config.gridDimX, config.gridDimY, config.gridDimZ = grid
+    config.blockDimX, config.blockDimY, config.blockDimZ = threads, 1, 1
+    config.sharedMemBytes, config.attrs, config.numAttrs = smem, [dims], 1
+    with torch.accelerator.device_index(device_index):
+        (count,) = _checked(
+            cuda.cuOccupancyMaxActiveClusters(function, config),
+            "cuOccupancyMaxActiveClusters",
+        )
+    return count
+
+
+def kernel_registers(compiled, device) -> int:
+    """Registers per thread of the one kernel in `compiled` on `device`."""
+    _, function = resolve_kernel(compiled, device)
+    count = cuda.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NUM_REGS
+    (registers,) = _checked(cuda.cuFuncGetAttribute(count, function))
+    return registers
+
+
+def check_registers(compiled, device, limit: int, what: str):
+    """Raise when `compiled` uses more than `limit` registers per thread (a budget
+    that keeps a kernel's register allocation, and so its co-residency, fixed)."""
+    registers = kernel_registers(compiled, device)
+    if registers > limit:
+        raise RuntimeError(f"{what} uses {registers} registers per thread (> {limit})")
 
 
 def prepare_shared_carveout(compiled, device_index: int, value: int):

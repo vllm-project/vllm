@@ -1,0 +1,3 @@
+# Patch files keep the whitespace of the sources they patch (context lines of
+# blank source lines are a single space).
+*.patch -whitespace

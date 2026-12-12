@@ -21,6 +21,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.warmup.attention_warmup import (
     mixed_batch_attention_warmup,
 )
+from vllm.model_executor.warmup.autotune_hooks import run_autotune_hooks
 from vllm.model_executor.warmup.b12x_warmup import b12x_warmup
 from vllm.model_executor.warmup.cutedsl_warmup import cutedsl_warmup
 from vllm.model_executor.warmup.deep_gemm_warmup import deep_gemm_warmup
@@ -239,12 +240,6 @@ def _warmup_gemm_rs_ar() -> None:
     compiled = module.warmup_gemm_rs_ar()
     if compiled:
         logger.info_once("Warmed up %d GEMM-RS/AR variants.", compiled)
-
-
-def _autotune_kimi_k3_kda_qkvg(model: torch.nn.Module) -> None:
-    module = sys.modules.get("vllm.models.kimi_k3.nvidia.low_latency_gemm")
-    if module is not None:
-        module.autotune_kda_qkvg(model)
 
 
 def _aiter_gemm_m_buckets(max_m: int) -> list[int]:
@@ -796,7 +791,9 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
                 _run_flashinfer_autotune_dummy_runs(runner, skip_attn=skip_attn)
                 _run_flashinfer_autotune_mm_encoder(runner)
             replayssm_autotune_warmup(runner)
-            _autotune_kimi_k3_kda_qkvg(runner.get_model())
+            # Model-owned tuning (e.g. Kimi K3's KDA QKVG GEMM), registered by
+            # the model's modules (autotune_hooks).
+            run_autotune_hooks(runner.get_model())
     finally:
         set_autotune_process_group(None)
 

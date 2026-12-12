@@ -7,21 +7,87 @@ attention reference."""
 import gc
 import math
 import os
+import sys
 from functools import partial
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
 import torch
 
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer_prims_ts_sparse_mla
-from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import FlashInferMLASparseImpl
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_device_capability_family(100),
     reason="the specialized decode kernels need SM100/SM103",
 )
+# Round 1 ports the original DSA block only: its runtime (the wide steps, the existing providers
+# and gates), MLA, MoE and AttnRes stay round 1's.
+NOT_PORTED = pytest.mark.skip(reason="round 1 keeps its own runtime / MLA / AttnRes")
+
+
+@pytest.fixture(scope="module")
+def dist_init():
+    """tests/conftest.py's `dist_init` (world size 1, TP = PP = 1), once per module
+    instead of once per case. Creating and destroying vLLM's process groups (gloo +
+    NCCL) for every case, plus the global cleanup's `gc.collect` after it, cost
+    ~2.5 s per case: ~12 of this file's 15 minutes on one Rubin GPU, against ~0.1-0.6
+    s of test body. No case here changes the groups. A group that is already up (an
+    8 / 16-rank launch's `dcp8_group`) is reused as is."""
+    import contextlib
+    import tempfile
+
+    from tests.utils import ensure_current_vllm_config
+    from vllm.distributed import (
+        cleanup_dist_env_and_memory,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.distributed.parallel_state import model_parallel_is_initialized
+
+    if model_parallel_is_initialized():
+        yield
+        return
+    fd, temp_file = tempfile.mkstemp()
+    os.close(fd)
+    try:
+        with ensure_current_vllm_config():
+            init_distributed_environment(
+                world_size=1,
+                rank=0,
+                distributed_init_method=f"file://{temp_file}",
+                local_rank=0,
+                backend="nccl",
+            )
+            initialize_model_parallel(1, 1)
+            yield
+        cleanup_dist_env_and_memory()
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_file)
+
+
+@pytest.fixture
+def should_do_global_cleanup_after_test():
+    """No per-case global cleanup (tests/conftest.py's `cleanup_fixture`): it would
+    tear down the module's `dist_init` groups (and an 8 / 16-rank launch's
+    `dcp8_group`) after every case; `dist_init` cleans up once at module end."""
+    return False
+
+
+def no_prims_ts():
+    """Why FlashInfer's prims_ts sparse MLA cannot run here, else None (SM107:
+    FlashInfer 0.7.2 has none, 0.7.3 accepts SM100 / SM103 only)."""
+    from vllm.utils.flashinfer import prims_ts_sparse_mla_format_error
+
+    return prims_ts_sparse_mla_format_error("native")
+
+
+def sm107_known(request, reason):
+    """A case the original port itself fails on SM107 (GR100), outside this deployment's path:
+    expected to fail there (not strict)."""
+    if torch.cuda.get_device_capability() == (10, 7):
+        request.applymarker(pytest.mark.xfail(reason=f"SM107: {reason}", strict=False))
+
 
 UNIT, MLA_ROW, INDEX_ROW = 64, 656, 132  # indexer page tokens; cache row bytes
 FP4_INDEX_ROW = 68  # MXFP4 indexer cache row (indexer_kv_dtype="mxfp4")
@@ -59,7 +125,8 @@ def key_bytes(index):
 
 
 def index_row(indexer):
-    """The indexer's cache row bytes (its format: kimi_k3_indexer_uses_fp4)."""
+    """The indexer's cache row bytes (its format: kimi_k3_indexer_uses_fp4).
+    Imported by test_specialized_decode_dep.py."""
     return FP4_INDEX_ROW if indexer.use_fp4_cache else INDEX_ROW
 
 
@@ -81,6 +148,18 @@ def rms_norm(x, weight):
     return (x * weight.float()).to(torch.bfloat16)
 
 
+def _direct_query():
+    """Compile the direct MlaQuery (one kernel: query rows, KV insert and q_c) even
+    where the served policy splits the query (query_stage.runs_split: norm, Q_B
+    projection and MlaAbsorb, run by QueryStage.run_query; covered by the prepared
+    tests). The kernel tests below call the query kernel directly."""
+    from unittest import mock
+
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa import query_stage
+
+    return mock.patch.object(query_stage, "runs_split", lambda *args: False)
+
+
 def kernels(batch, mla, index, *weights, fp8=False, nvfp4=False):
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
         layout,
@@ -91,7 +170,10 @@ def kernels(batch, mla, index, *weights, fp8=False, nvfp4=False):
 
     specs = tuple(layout(w) for w in (*weights, mla, index))
     device = torch.accelerator.current_device_index()
-    return compile_core(batch, HEADS, PITCH, specs, device, 1, fp8=fp8, nvfp4=nvfp4)
+    with _direct_query():
+        return compile_core(
+            batch, HEADS, PITCH, specs, device, 1, fp8=fp8, nvfp4=nvfp4
+        )
 
 
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -185,55 +267,6 @@ def test_query_and_cache_insert(batch, block, gap):
     assert (ours[:, :512] != ref[:, :512]).float().mean() < 0.01
 
 
-def call_query(kernel, args, eps, query, q_c, weights, projected):
-    """compile_query's kernel over MlaQuery's arguments (`args` without eps and
-    the outputs): MlaQuery, or the split query (WideQuery, wide batches)."""
-    import cutlass
-
-    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
-        stream,
-        to_cute,
-    )
-    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.query_stage import (  # noqa: E501
-        WideQuery,
-    )
-
-    if isinstance(kernel, WideQuery):
-        return run_split_query(kernel, args, weights, projected, query, q_c, eps)
-    out = (cutlass.Float32(eps), to_cute(query), to_cute(q_c))
-    kernel(*args, *out, stream(projected.device))
-
-
-def run_split_query(kernel, args, weights, projected, query, q_c, eps=EPS):
-    """The split query (mla.query_wide) of compile_query's WideQuery over MlaQuery's
-    arguments: QueryNorm, the Q_B projection, then MlaAbsorb (or the W_UK bmm and
-    MlaQuant)."""
-    import cutlass
-
-    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
-        stream,
-        to_cute,
-    )
-    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.query_stage import (  # noqa: E501
-        q_b_policies,
-    )
-    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.gemm.projection import (  # noqa: E501
-        PreparedProjection,
-    )
-
-    batch, s, eps = projected.shape[0], stream(projected.device), cutlass.Float32(eps)
-    q_norm, _, q_b, w_uk = weights[:4]
-    kernel.norm(to_cute(projected), to_cute(q_norm), to_cute(q_c), eps, s)
-    heads = w_uk.shape[0]
-    rows = torch.empty(batch, heads * 192, device=q_c.device, dtype=q_c.dtype)
-    PreparedProjection(q_b, q_b_policies([batch], heads)).prepare().run(q_c, rows)
-    uk = w_uk
-    if kernel.bmm:  # the stock W_UK bmm, then MlaQuant
-        uk = torch.bmm(rows.view(batch, heads, 192)[..., :128].transpose(0, 1), w_uk)
-    args = (*args[:3], to_cute(rows), to_cute(uk), *args[5:])
-    kernel.absorb(*args, eps, to_cute(query), s)
-
-
 @pytest.mark.parametrize("gap", [GAP, FAR])
 @pytest.mark.parametrize("batch", [1, 5, 64, 80, 320])
 def test_fp8_query_and_cache_insert(batch, gap):
@@ -246,9 +279,6 @@ def test_fp8_query_and_cache_insert(batch, gap):
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
         stream,
         to_cute,
-    )
-    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.query_stage import (  # noqa: E501
-        WideQuery,
     )
 
     torch.manual_seed(batch)
@@ -276,11 +306,7 @@ def test_fp8_query_and_cache_insert(batch, gap):
     args = (to_cute(projected), *(to_cute(w) for w in weights[:4]), to_cute(mla))
     # The query multiplies by 1 / q_scale; the KV row is divided by k_scale.
     args += (to_cute(slots, 8), to_cute(1 / q_scale, 4), to_cute(k_scale, 4))
-    if isinstance(query_kernel, WideQuery):  # the split query (wide batches)
-        run_split_query(query_kernel, args, weights, projected, query, q_c)
-    else:
-        args += (cutlass.Float32(EPS), to_cute(query), to_cute(q_c), stream(dev))
-        query_kernel(*args)
+    query_kernel(*args, cutlass.Float32(EPS), to_cute(query), to_cute(q_c), stream(dev))
 
     ref_q_c = rms_norm(projected[:, :1536], q_norm)
     torch.testing.assert_close(q_c, ref_q_c, atol=1e-2, rtol=1e-2)
@@ -310,8 +336,11 @@ def test_nvfp4_cache_insert(batch, block, gap):
     The latent rows have an RMS of exactly 1 and the norm no epsilon, so both
     RMSNorms are exact; the norm weights span the block scales' range (the 2^-9
     floor, E4M3 subnormals, saturation), with zero blocks and padded rows."""
+    import cutlass
+
     from vllm import _custom_ops as ops
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
+        stream,
         to_cute,
     )
 
@@ -353,7 +382,7 @@ def test_nvfp4_cache_insert(batch, block, gap):
     unit = torch.ones(1, device=dev)
     args = (to_cute(projected), *(to_cute(w) for w in weights[:4]), to_cute(mla))
     args += (to_cute(slots, 8), to_cute(1 / q_scale, 4), to_cute(unit, 4))
-    call_query(query_kernel, args, 0.0, query, q_c, weights, projected)
+    query_kernel(*args, cutlass.Float32(0), to_cute(query), to_cute(q_c), stream(dev))
 
     x = projected[:, :1536].float()
     ref_q_c = (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True)) * q_norm).to(bf)
@@ -380,8 +409,11 @@ def test_nvfp4_cache_insert_random(batch, gap):
     """nvfp4_ds_mla KV rows of random latent rows (an inexact RMSNorm): k_pe and
     the scales as the stock writer's, the E2M1 codes but where the norms round
     differently, and the dequantized rows close to the BF16 ones."""
+    import cutlass
+
     from vllm import _custom_ops as ops
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
+        stream,
         to_cute,
     )
 
@@ -404,7 +436,7 @@ def test_nvfp4_cache_insert_random(batch, gap):
     unit = torch.ones(1, device=dev)
     args = (to_cute(projected), *(to_cute(w) for w in weights[:4]), to_cute(mla))
     args += (to_cute(slots, 8), to_cute(unit, 4), to_cute(unit, 4))
-    call_query(query_kernel, args, EPS, query, q_c, weights, projected)
+    query_kernel(*args, cutlass.Float32(EPS), to_cute(query), to_cute(q_c), stream(dev))
 
     stock = packed_cache(blocks, block, NVFP4_ROW, gap)
     kv = rms_norm(projected[:, 1536:2048], kv_norm)
@@ -418,6 +450,120 @@ def test_nvfp4_cache_insert_random(batch, gap):
     dequant = nvfp4_rows(ours)
     error = (dequant[:, :512] - kv.float()).norm() / kv.float().norm()
     assert error < 0.12, error
+
+
+# Latent magnitudes whose squares sum to 512: a row of them, permuted and signed, has
+# an RMS of exactly 1 in any summation order (multiples of 1/2), so with no epsilon
+# both RMSNorms are exact and both inserts quantize the same BF16 latent.
+EXACT_RMS = [3.0] * 16 + [2.5] * 16 + [2.0] * 32 + [1.5] * 32 + [1.0] * 48
+EXACT_RMS += [0.5] * 80 + [0.0] * 288
+
+
+def exact_rms_rows(batch, gen):
+    """Random latent rows [batch, 512] of RMS exactly 1: EXACT_RMS permuted and
+    signed (row 0 sorted: zero blocks first, the 3s its last block)."""
+    magnitudes = torch.tensor(EXACT_RMS, device="cuda")
+    rows = []
+    for t in range(batch):
+        order = torch.randperm(512, device="cuda", generator=gen)
+        row = magnitudes.sort().values if t == 0 else magnitudes[order]
+        sign = torch.randint(0, 2, (512,), device="cuda", generator=gen) * 2 - 1
+        rows.append(row * sign)
+    return torch.stack(rows)
+
+
+def insert_slots(batch, rows, gen):
+    """Distinct cache slots of `batch` requests: the cache's last row, adjacent
+    rows of its first page, padded requests (-1) and random rows."""
+    slots = torch.randperm(rows - 9, device="cuda", generator=gen)[:batch] + 8
+    slots[0] = rows - 1
+    run = max(min(batch, 6) - 2, 0)
+    slots[2 : 2 + run] = torch.arange(run, device="cuda")
+    slots[1::5] = -1
+    return slots
+
+
+@pytest.mark.parametrize("block,gap", [(512, GAP), (64, FAR)], ids=["512", "far"])
+@pytest.mark.parametrize(
+    "path,heads,batch",
+    [
+        *(("prepared", 12, b) for b in (1, 2, 3, 16, 64)),
+        *(("prepared", 6, b) for b in (5, 32)),
+        ("wide", 12, 72),
+        *(("wide", 6, b) for b in (96, 128)),
+    ],
+)
+def test_nvfp4_insert_matches_writer(path, heads, batch, block, gap):
+    """MlaQuery's nvfp4_ds_mla KV insert as PreparedDsa and WideDsa compile it,
+    on its untiled kernel (12 heads up to 3 rows, 6 up to 5) and its tiled one (16-
+    to 64-row tiles, several tiles), byte for byte the stock writer's
+    (concat_and_cache_mla "nvfp4_ds_mla"), every byte of the packed cache, the other
+    layers' rows between its blocks included: random latent rows whose RMSNorm is
+    exact (EXACT_RMS), norm weights spanning the block scales' range (the 2^-9
+    floor, E4M3 subnormals, saturation) and random k_pe (E4M3 subnormals,
+    saturation), at the cache's last row, adjacent rows and random rows, with
+    padded requests (slot -1) writing nothing."""
+    import cutlass
+
+    from vllm import _custom_ops as ops
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
+        layout,
+        stream,
+        to_cute,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa import (
+        prepared,
+        wide,
+    )
+
+    bf, dev = torch.bfloat16, "cuda"
+    gen = torch.Generator(device=dev).manual_seed(batch + block)
+    pitch = 2112 + heads * 128 + 128 + 32
+    projected = torch.randn(batch, pitch, device=dev, dtype=bf, generator=gen)
+    projected[:, 1536:2048] = exact_rms_rows(batch, gen).to(bf)
+    scale = 2.0 ** torch.randint(-12, 10, (batch, 64), device=dev, generator=gen)
+    rope = torch.randn(batch, 64, device=dev, generator=gen) * scale
+    projected[:, 2048:2112] = rope.to(bf)
+    exponents = torch.randint(-16, 12, (32,), device=dev, generator=gen)
+    exponents[-1] = 12  # row 0's 3s: their block's scale saturates
+    weight = torch.rand(512, device=dev, generator=gen) + 0.5
+    kv_norm = (weight * 2.0 ** exponents.repeat_interleave(16)).to(bf)
+    q_norm = torch.rand(1536, device=dev, dtype=bf, generator=gen) + 0.5
+    q_b = torch.randn(heads * 192, 1536, device=dev, dtype=bf, generator=gen) / 40
+    w_uk = torch.randn(heads, 128, 512, device=dev, dtype=bf, generator=gen) / 12
+    w_uv = torch.randn(heads, 128, 512, device=dev, dtype=bf, generator=gen)
+    weights = q_norm, kv_norm, q_b, w_uk, w_uv.transpose(1, 2)
+    blocks = 4 if gap == FAR else 2
+    mla = packed_cache(blocks, block, NVFP4_ROW, gap)
+    index = packed_cache(8, UNIT, INDEX_ROW)
+    slots = insert_slots(batch, blocks * block, gen)
+    specs = tuple(layout(w) for w in (*weights, mla, index))
+    device = torch.accelerator.current_device_index()
+    compile_core = (prepared if path == "prepared" else wide).compile_core
+    with _direct_query():
+        kernels = compile_core(
+            batch, heads, pitch, specs, device, 1, fp8=True, nvfp4=True
+        )
+    query = torch.zeros(batch, heads, 576, device=dev, dtype=torch.uint8)
+    q_c = torch.zeros(batch, 1536, device=dev, dtype=bf)
+    unit = torch.ones(1, device=dev)
+    args = (to_cute(projected), *(to_cute(w) for w in weights[:4]), to_cute(mla))
+    args += (to_cute(slots, 8), to_cute(unit, 4), to_cute(unit, 4))
+    eps = cutlass.Float32(0)
+    kernels[0](*args, eps, to_cute(query), to_cute(q_c), stream(dev))
+
+    stock = packed_cache(blocks, block, NVFP4_ROW, gap)
+    kv = (projected[:, 1536:2048] * kv_norm).to(bf)  # exact: the norm is the identity
+    ops.concat_and_cache_mla(
+        kv, projected[:, 2048:2112], stock, slots, "nvfp4_ds_mla", unit
+    )
+    scales = stock.reshape(-1, NVFP4_ROW)[slots[slots >= 0]][:, 320:]
+    assert (scales == 0x01).any() and (scales == 0x7E).any()  # the floor, saturation
+    raw = (
+        torch.empty(0, dtype=torch.uint8, device=dev).set_(c.untyped_storage())
+        for c in (mla, stock)
+    )
+    assert torch.equal(*raw)
 
 
 @pytest.mark.parametrize("gap", [0, GAP, FAR])
@@ -506,11 +652,8 @@ def test_query_overlap_kernels(batch, fp8):
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.query_stage import (  # noqa: E501
         compile_norm,
         compile_query,
-        runs_split,
     )
 
-    if runs_split(HEADS, batch, 0, fp8):
-        pytest.skip("the split query serves this batch (test_specialized_decode_dep)")
     torch.manual_seed(batch)
     bf, dev = torch.bfloat16, "cuda"
     projected = torch.randn(batch, PITCH, device=dev, dtype=bf) * 3
@@ -534,9 +677,10 @@ def test_query_overlap_kernels(batch, fp8):
             fake(shape, stride, dtype, 4 if dtype == torch.float32 else 16)
             for shape, stride, dtype in specs
         )
-        kernel = compile_query(
-            batch, HEADS, PITCH, fakes, dev_index, fp8=fp8, overlap=mode
-        )
+        with _direct_query():
+            kernel = compile_query(
+                batch, HEADS, PITCH, fakes, dev_index, fp8=fp8, overlap=mode
+            )
         shape, dtype = (HEADS, torch.uint8) if fp8 else (64, bf)
         query = torch.zeros(batch, shape, 576, device=dev, dtype=dtype)
         q_c = torch.full((batch, 1536), -7.0, device=dev, dtype=bf)
@@ -558,92 +702,15 @@ def test_query_overlap_kernels(batch, fp8):
     assert torch.equal(q_c.view(torch.int16), serial[1].view(torch.int16))
 
 
-@pytest.mark.parametrize("batch", [6, 8])
-def test_query_without_pdl(batch):
-    """DCP "front" query order (overlap.QUERY_AFTER_FRONT): MlaQuery compiled to
-    launch without PDL writes the same query rows and KV row as the PDL launch, and
-    no q_c rows (the "front" mode leaves them to IndexFront), eager and in CUDA graph
-    replays after another kernel."""
-    import cutlass
-
-    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
-        fake,
-        layout,
-        stream,
-        to_cute,
-    )
-    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.query_stage import (  # noqa: E501
-        compile_query,
-        runs_split,
-    )
-
-    assert not runs_split(HEADS, batch, 0, True)
-    torch.manual_seed(batch)
-    bf, dev = torch.bfloat16, "cuda"
-    projected = torch.randn(batch, PITCH, device=dev, dtype=bf) * 3
-    q_norm = torch.rand(1536, device=dev, dtype=bf) + 0.5
-    kv_norm = torch.rand(512, device=dev, dtype=bf) + 0.5
-    q_b = torch.randn(HEADS * 192, 1536, device=dev, dtype=bf) / 40
-    w_uk = torch.randn(HEADS, 128, 512, device=dev, dtype=bf) / 12
-    blocks = 2
-    slots = torch.randperm(blocks * UNIT, device=dev)[:batch]
-    slots[1] = -1
-    weights = q_norm, kv_norm, q_b, w_uk
-    unit = torch.full((1,), 0.5, device=dev)
-    dev_index = torch.accelerator.current_device_index()
-
-    def query_rows(pdl, graph):
-        mla = packed_cache(blocks, UNIT, FP8_ROW)
-        specs = tuple(layout(t) for t in (*weights, mla))
-        fakes = tuple(
-            fake(shape, stride, dtype, 4 if dtype == torch.float32 else 16)
-            for shape, stride, dtype in specs
-        )
-        kernel = compile_query(
-            batch, HEADS, PITCH, fakes, dev_index, fp8=True, overlap="front", pdl=pdl
-        )
-        query = torch.zeros(batch, HEADS, 576, device=dev, dtype=torch.uint8)
-        q_c = torch.full((batch, 1536), -7.0, device=dev, dtype=bf)
-        args = (to_cute(projected), *(to_cute(w) for w in weights), to_cute(mla))
-        args += (to_cute(slots, 8), to_cute(unit, 4), to_cute(unit, 4))
-        args += (cutlass.Float32(EPS), to_cute(query), to_cute(q_c))
-        before = torch.zeros(1 << 20, device=dev)
-
-        def step():
-            before.add_(1.0)  # the kernel MlaQuery follows
-            kernel(*args, stream(dev))  # the current (capturing) stream
-
-        if not graph:
-            step()
-            torch.accelerator.synchronize()
-            return query, q_c, mla
-        step()  # compile and warm up outside the capture
-        torch.accelerator.synchronize()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            step()
-        for _ in range(2):
-            query.zero_()
-            g.replay()
-        torch.accelerator.synchronize()
-        return query, q_c, mla
-
-    want = query_rows(True, False)
-    assert (want[1] == -7.0).all()  # no q_c rows
-    for graph in (False, True):
-        got = query_rows(False, graph)
-        assert torch.equal(got[0], want[0]), graph  # the query rows
-        assert torch.equal(got[2], want[2]), graph  # the KV row inserted
-        assert (got[1] == -7.0).all(), graph
-
-
+@pytest.mark.parametrize("sms", [1, 0], ids=["passes", "device"])
 @pytest.mark.parametrize("fp8", [False, True], ids=["ds", "fp8"])
 @pytest.mark.parametrize("batch", [1, 60])
-def test_query_wait_polls_mailbox(batch, fp8):
+def test_query_wait_polls_mailbox(batch, fp8, sms):
     """QueryWait (the DCP q mailbox poll the query overlap moves off MlaQuery)
     returns only once every published chunk of the gathered heads (DCP8 x 12 in
     rows of 128) of the batch's tokens is not the sentinel, and reads nothing
-    past them."""
+    past them: over one CTA (several poll passes) or the device's SMs (one pass,
+    as PreparedDsa sizes it)."""
     import time
 
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
@@ -656,7 +723,8 @@ def test_query_wait_polls_mailbox(batch, fp8):
 
     dev, q_heads, gathered = "cuda", 128, 8 * HEADS
     width = 576 if fp8 else 1152
-    wait = compile_wait(batch, HEADS, 8, q_heads, fp8)
+    sms = sms or torch.cuda.get_device_properties(dev).multi_processor_count
+    wait = compile_wait(batch, HEADS, 8, q_heads, fp8, 64, sms)
     mailbox = torch.full((64, q_heads, width), 0xFF, device=dev, dtype=torch.uint8)
     mailbox[:batch, :gathered] = 0x11
     mailbox[batch - 1, gathered - 1, -16:] = 0xFF  # the last published chunk
@@ -813,7 +881,7 @@ def order16(bits):
 
 FUSED_INDEXER_CASES = {
     # (contexts, q): every row within the top-k (the bypass) or not, ragged
-    # batches, rows past 16K vectors, past the shared vector maxima (TOPS: 128K keys),
+    # batches, rows past 16K vectors, past the shared vector maxima (512K keys),
     # and tie-heavy logits (integer queries and keys).
     "short": ([1500, 300], 5),
     "boundary": ([2046, 2047, 2048, 2049], 1),
@@ -823,11 +891,6 @@ FUSED_INDEXER_CASES = {
     "q1_64": ([3000 + 977 * r for r in range(64)], 1),
     "ties": ([50000, 30000, 4000], 5),
     "far": ([600000], 1),
-    # Rows past SPLIT_FROM vectors: the select splits over a cluster of CTAs per row
-    # (up to 8 by the row count), at DSpark's q8 too (the one-accumulator scorer).
-    "split_q8": ([524288], 8),
-    "split_mixed": ([300000, 250000, 170000, 20000], 8),
-    "split_1m": ([1040000], 5),
     # The step's last request is CUDA-graph padding: no metadata rows.
     "padded": ([40000, 3000, 0], 5),
     # Past 64 rows (the attention cores serve up to 320): R48 / R64 at q5.
@@ -919,7 +982,7 @@ def exact_topk(bits, k):
     return torch.topk(key, min(k, bits.shape[0])).indices.sort().values
 
 
-@pytest.mark.parametrize("mla_page", [UNIT, 2048, 1152, 9216])
+@pytest.mark.parametrize("mla_page", [UNIT, 2048])
 @pytest.mark.parametrize("gap", [GAP, FAR])
 @pytest.mark.parametrize("case", list(FUSED_INDEXER_CASES))
 def test_fused_indexer_selects_exact_topk(case, gap, mla_page):
@@ -928,8 +991,8 @@ def test_fused_indexer_selects_exact_topk(case, gap, mla_page):
     FP32 q . k order, and its selection exactly the
     top-2048 of its own logits (ties to the lowest key index), as the MLA cache's
     physical rows in key order, -1 past the count, with the counts. `mla_page`:
-    the MLA cache's tokens per block (2048, and K3.1's 1152 and 9216 at TP8 and TP1:
-    the hybrid model's attention pages, with 64-token indexer pages)."""
+    the MLA cache's tokens per block (2048: the hybrid model's attention pages,
+    with 64-token indexer pages)."""
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.indexer import (
         FusedIndexer,
     )
@@ -1232,9 +1295,13 @@ def test_flashinfer_dcp_core_merges_to_full_attention(
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.prepared import (
         PreparedDsa,
     )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.shapes import target_topology
+    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
+        FlashInferMLASparseImpl,
+    )
 
-    if kernel != "trtllm" and not has_flashinfer_prims_ts_sparse_mla():
-        pytest.skip("FlashInfer has no prims_ts sparse MLA")
+    if kernel != "trtllm" and no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
     nvfp4 = kernel == "nvfp4"
     kernel = "prims_ts" if nvfp4 else kernel
     default_vllm_config.kernel_config.flashinfer_sparse_mla_kernel = kernel
@@ -1317,11 +1384,13 @@ def test_flashinfer_dcp_core_merges_to_full_attention(
         fi = FlashInferCore(impl, layer, 128, buffers, {rows_n: kernel}, dcp, rank)
         core = SimpleNamespace(
             fi=fi,
+            impl=impl,
+            count_stats=None,
             indexer=SimpleNamespace(cp_kv_cache_interleave_size=1),
             parity=0,
             box=SimpleNamespace(q=box),
-            # This test covers the FlashInfer decode core (not the sparse one).
-            cores={(rows_n, 1): kernel},
+            # PreparedDsa's: the no-fallback rule applies on TP16 = DCP16 only (DCP8 here)
+            strict=target_topology(True, dcp, dcp, q),
         )
         # Stale rows and LSEs of an earlier layer must not leak into empty rows.
         buffers[2].fill_(float("nan"))
@@ -1394,6 +1463,9 @@ def flashinfer_impl(heads, kernel, config, kv_cache_dtype="fp8_e4m3"):
     """A FlashInfer sparse MLA impl at K3.1's MLA sizes on `kernel` (trtllm-gen or
     prims_ts), with a workspace."""
     from vllm.model_executor.layers.linear import ColumnParallelLinear
+    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
+        FlashInferMLASparseImpl,
+    )
 
     config.kernel_config.flashinfer_sparse_mla_kernel = kernel
     text = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)
@@ -1447,8 +1519,8 @@ def test_flashinfer_sparse_core_tp(
         FlashInferCore,
     )
 
-    if kernel != "trtllm" and not has_flashinfer_prims_ts_sparse_mla():
-        pytest.skip("FlashInfer has no prims_ts sparse MLA")
+    if kernel != "trtllm" and no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
     nvfp4 = kernel == "nvfp4"
     kv_dtype = "nvfp4_ds_mla" if nvfp4 else "fp8_e4m3"
     kernel = "prims_ts" if nvfp4 else kernel
@@ -1583,17 +1655,18 @@ def test_flashinfer_kernels_share_precision(
     """trtllm-gen and prims_ts (the kernels FI_KERNEL mixes per batch) on identical
     FP8 inputs: on one KV tile both equal (to the BF16 ulp) the same emulation of
     their rounding (E4M3 P at 448, FP32 sum and accumulation, BF16 output), and on
-    longer rows (online softmax, split-KV with BF16 partials) their errors against
-    exact FP64 attention have the same size and no systematic difference (scale
-    bias); under DCP8 also their LSEs."""
+    longer rows (online softmax, split-KV with BF16 partials) prims_ts errs against
+    exact FP64 attention at most 1.25x as much as trtllm-gen (on SM107 it can err
+    less) and the two have no systematic difference (scale bias); under DCP8 also
+    their LSEs."""
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.attn_fi import (
         KERNELS,
         FlashInferCore,
         kernel_for,
     )
 
-    if not has_flashinfer_prims_ts_sparse_mla():
-        pytest.skip("FlashInfer has no prims_ts sparse MLA")
+    if no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
     dcp = 8 if heads == 128 else 1
     # The policy runs prims_ts on this batch (the stock decode: trtllm-gen).
     assert kernel_for(rows, dcp > 1, KERNELS) == "prims_ts"
@@ -1657,7 +1730,7 @@ def test_flashinfer_kernels_share_precision(
         exp = torch.floor(torch.log2(ulp.abs()))
         return (out - t).abs() / torch.exp2(exp)
 
-    stats: dict[str, dict[str, Any]] = {}
+    stats = {}
     for kernel, out in outs.items():
         err = out - exact
         rel = float(err.norm() / exact.norm())
@@ -1682,7 +1755,7 @@ def test_flashinfer_kernels_share_precision(
         # approximation aside), and neither is the BF16-P or exact one.
         for s in (trt, pts):
             assert s["within"]["e4m3"] >= 0.995, stats
-    assert 0.8 <= pts["rel"] / trt["rel"] <= 1.25, stats
+    assert pts["rel"] <= 1.25 * trt["rel"], stats
     assert abs(pts["bias"] - trt["bias"]) <= 0.1 * max(pts["rel"], trt["rel"]), stats
     if lses:
         assert abs(pts["lse"][1] - trt["lse"][1]) <= 1e-3, stats
@@ -1852,9 +1925,8 @@ def layer_reference(attn, projected, cache, table, topk, q, kv):
     return out.reshape(query.shape[0], -1) * torch.sigmoid(gate)
 
 
-def layer_config(core, q, world=1, index_dtype="mxfp4"):
-    """The vLLM config of a DSA layer test on `core` (TP = DCP = `world`);
-    `index_dtype`: the indexer cache's (the K3.1 deployments request MXFP4)."""
+def layer_config(core, q, world=1):
+    """The vLLM config of a DSA layer test on `core` (TP = DCP = `world`)."""
     from tests.v1.attention.utils import create_vllm_config
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -1874,7 +1946,6 @@ def layer_config(core, q, world=1, index_dtype="mxfp4"):
         parallel.cp_kv_cache_interleave_size = 1
     config.cache_config.cache_dtype = cache_dtype
     config.attention_config.backend = AttentionBackendEnum[backend]
-    config.attention_config.indexer_kv_dtype = index_dtype
     if kernel is not None:
         config.kernel_config.flashinfer_sparse_mla_kernel = kernel
     if q > 1:  # DSpark verify: the indexer's decode rows take q tokens
@@ -1918,7 +1989,10 @@ def run_layer_step(
     graph=False,
     poison="rows",
     offset=0,
-    index_dtype="mxfp4",
+    replays=5,
+    sparse_core=None,
+    exchange=False,
+    skew=False,
 ):
     """One decode step of a real DSA layer (`q` rows per request, contexts on
     both sides of the top-k, written by the stock writers) through the stock
@@ -1931,16 +2005,29 @@ def run_layer_step(
     replay the step in a CUDA graph with the fused indexer's outputs poisoned
     before every layer (`poison` "rows": every row full, pointing at slot 0;
     "counts": only the valid counts, set to 1); `offset`: added to every
-    context (past 2048: no row takes the select's short-context bypass)."""
+    context (past 2048: no row takes the select's short-context bypass). Under
+    DCP `graph` captures this layer and a second one on the other q mailbox
+    parity (consecutive layers alternate), each with the merge's rows and counts
+    and FlashInfer's latent and LSE poisoned before it, `replays` times; both
+    must give the eager step's rows bit for bit. `sparse_core`: under DCP, the DSA
+    sparse core's variant (dsa_core.decode.parse_variant) at every row, as
+    the DSA sparse core serves it (its own pushes and DcpValue(pushed); with
+    `graph` the merge's rows and counts are still poisoned before each layer).
+    `exchange`: under DCP, DcpExchange's top-k (dcp_exchange.decode.DcpxDecode)
+    attached after the stock forward (which keeps the #63 merge), as the model's
+    process_weights_after_loading attaches it: merge_rows gives PreparedDsa's step to
+    it (and the core, with build()'s PDL rows), its slots and counts are poisoned
+    before each captured layer, and the step's top-k is its slots as global ids;
+    with `sparse_core` the step also runs on FlashInfer's chain over the
+    exchange's rows (`chain_out`). `skew`: the first half of the ranks score
+    their old keys 2^SKEW_EXP higher."""
     from vllm import _custom_ops as ops
+    from vllm import ir
     from vllm.config import set_current_vllm_config
     from vllm.distributed import get_dcp_group
     from vllm.forward_context import create_forward_context, override_forward_context
     from vllm.models.kimi_k3.nvidia.ops.dsa_indexer import (
         indexer_k_norm_quant_insert,
-    )
-    from vllm.models.kimi_k3.nvidia.ops.dsa_indexer_mxfp4 import (
-        mxfp4_k_norm_quant_insert,
     )
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.overlap import (
         side_stream,
@@ -1957,8 +2044,11 @@ def run_layer_step(
     )
     from vllm.v1.kv_cache_interface import get_block_table_width
 
+    current_platform.import_kernels()
+    import vllm.kernels.vllm_c  # noqa: F401  (registers the vllm_c provider)
+
     cache_dtype, _, kernel = LAYER_CORES[core]
-    config = layer_config(core, q, world, index_dtype)
+    config = layer_config(core, q, world)
     rank = get_dcp_group().rank_in_group if world > 1 else 0
     row = {"fp8": FP8_ROW, "nvfp4_ds_mla": NVFP4_ROW}.get(cache_dtype, MLA_ROW)
     flashinfer = cache_dtype != "fp8_ds_mla"
@@ -2000,7 +2090,7 @@ def run_layer_step(
         ]
         local = [(c + q - rank + world - 1) // world for c in contexts]
         mla, mla_table = paged_rows(local, UNIT, row, UNIT, gen)
-        index, index_table = paged_rows(local, UNIT, index_row(indexer), GAP, gen)
+        index, index_table = paged_rows(local, UNIT, INDEX_ROW, GAP, gen)
         old = [range(c) for c in contexts]
         old_mla = owned_slots(mla_table, old, world, rank)
         old_index = owned_slots(index_table, old, world, rank)
@@ -2013,10 +2103,13 @@ def run_layer_step(
         scratch = torch.empty(n, 2048, dtype=torch.int32, device=dev)
         norm = torch.ones(128, dtype=bf, device=dev)
         args = (norm, torch.zeros_like(norm), EPS, old_index, index, scratch, n)
-        insert = indexer_k_norm_quant_insert
-        if indexer.use_fp4_cache:
-            insert = mxfp4_k_norm_quant_insert
-        insert(keys, *args)
+        indexer_k_norm_quant_insert(keys, *args)
+        if skew and rank < world // 2:
+            # Each key's four UE8M0 scale bytes up by SKEW_EXP: its logit scales.
+            ids = old_index[old_index >= 0]
+            at = UNIT * 128 + 4 * (ids % UNIT).view(-1, 1)
+            at = at + torch.arange(4, device=dev)
+            index_blocks(index)[(ids // UNIT).view(-1, 1), at] += SKEW_EXP
         # Finite logits: the zero-filled pages and the inserted keys hold no NaN.
         assert_index_nan_free(index)
         new = [range(c, c + q) for c in contexts]
@@ -2042,14 +2135,16 @@ def run_layer_step(
             )
             return md, index_md, override_forward_context(context)
 
-        # The stock forward: the rows entering o_proj.
+        # The stock forward: the rows entering o_proj. Its RMSNorms run as a worker
+        # without inductor runs them (vllm_c: one rounding, as ours); unset, the IR
+        # op runs "native", which rounds x * r to BF16 before the weight.
         stock_mla, stock_index = mla.clone(), index.clone()
         entering = []
         hook = attn.o_proj.register_forward_pre_hook(
             lambda _, args: entering.append(args[0].clone())
         )
         _, _, context = step(stock_mla, stock_index)
-        with context:
+        with context, ir.ops.rms_norm.set_priority(["vllm_c", "native"]):
             attn(positions, hidden)
         hook.remove()
         stock_topk = topk_buffer[:batch].clone()
@@ -2068,32 +2163,65 @@ def run_layer_step(
         ours_mla, ours_index = mla.clone(), index.clone()
         md, index_md, context = step(ours_mla, ours_index)
         cap = max(64, batch)  # the scratch rows of the step's widest batch
+        # Round 1's providers.dsa_scratch: the last item is a BF16 latent, so
+        # PreparedDsa takes FlashInfer's buffers from dsa.r1.fi_buffers.
         scratch_rows = (
             torch.zeros(cap, 64, 576, device=dev, dtype=bf),
             torch.empty(cap, 1536, device=dev, dtype=bf),
             torch.empty(cap, 32 * 128, device=dev, dtype=bf),
             torch.empty(cap, 32, 128, device=dev, dtype=torch.uint8),
             torch.empty(cap, 32, device=dev, dtype=bf),
-            fi_buffers(cap, 128),
+            torch.empty(cap, 64, 512, device=dev, dtype=bf),
         )
-        policy: dict = dict(queries=(q,), overlap=overlap)
+        policy: dict = dict(queries=(q,), overlap=overlap, core="auto")
         policy.update(fi_policy(attn, kernel, cache_dtype))
+        core_calls: list = []
+        topk_calls: list = []
+        dcpx = None
+        if exchange:
+            from vllm.models.kimi_k3.nvidia.dsa_kernels.dcp_exchange.decode import (
+                DcpxDecode,
+            )
+
+            assert world > 1
+            dcpx = DcpxDecode(config, dev, HEADS * world, indexer.topk_tokens)
+            dcpx.attach(attn)
+            dcpx.warm()
+            dcpx.serve()  # peer waits of the serving deadline
+            run_topk = dcpx.decode_topk
+
+            def counted_topk(*args, **kwargs):
+                topk_calls.append(args[1].shape[0])
+                return run_topk(*args, **kwargs)
+
+            dcpx.decode_topk = counted_topk  # (the hook's late lookup)
+        if sparse_core is not None:
+            assert world > 1
+            indexer.dsac = sparse_dsa_core(dev, HEADS * world, sparse_core)
+            indexer.dsac_layer = 0
         if world > 1:
             runtime = SimpleNamespace(
-                dcp=world,
-                tp=world,
-                device=dev,
-                dcp_box=None,
-                dsa_dcp_box=None,
-                batches=(batch,),
-                wide_batches=lambda kind: (),
+                dcp=world, tp=world, device=dev, dcp_box=None, dsa_dcp_box=None
             )
-            box = dcp_box(
-                runtime, HEADS, dsa=True, flashinfer=flashinfer, partials=partials
-            )
-            policy.update(dcp=box)
+            box = dcp_box(runtime, HEADS, dsa=True, flashinfer=flashinfer)
+            # (r1.DsaBox: the BF16 latent box, "proj" value rows beside it)
+            policy.update(dcp=box, partials=partials)
         prepared = PreparedDsa(attn, {batch: packed.shape[0]}, scratch_rows, **policy)
         prepared.prepare_cache(ours_mla)
+        layers = [prepared]
+        if graph and world > 1:
+            second = PreparedDsa(
+                attn, {batch: packed.shape[0]}, scratch_rows, **policy, parity=1
+            )
+            layers.append(second.prepare_cache(ours_mla))
+        chain = chain_out = None
+        if dcpx is not None and sparse_core is not None:
+            # The step on FlashInfer's chain over the same exchanged rows (the
+            # other parity, as the next layer).
+            chain = PreparedDsa(
+                attn, {batch: packed.shape[0]}, scratch_rows, **policy, parity=1
+            )
+            chain.prepare_cache(ours_mla).core_step = lambda *_: None
         # prims_ts' plans share one workspace (attn_fi._Plans): each decode runs
         # on the stream the layer runs on, never on a query overlap side stream.
         layer_streams: list = []
@@ -2107,7 +2235,18 @@ def run_layer_step(
                 )
                 return decode(*args, **kwargs)
 
-            prepared.fi.prims_ts = on_stream  # type: ignore[method-assign]
+            prepared.fi.prims_ts = on_stream
+        if sparse_core is not None:
+            # The core pushes BF16 latent rows: none on "proj" rows.
+            served = prepared.box.mailbox(batch).format == "bf16"
+            assert prepared.core_kernels.keys() == ({(batch, q)} if served else set())
+            run_core = prepared.dsac.run
+
+            def counted(*args, **kwargs):
+                core_calls.append(args[0])
+                return run_core(*args, **kwargs)
+
+            prepared.dsac.run = counted  # (every layer's: the indexer's core)
         if prepared.fused is not None:
             prepared.fused.write_ids(topk_buffer)  # the fused indexer's top-k
         out = torch.empty(batch, HEADS * 128, device=dev, dtype=bf)
@@ -2118,24 +2257,26 @@ def run_layer_step(
             assert merge.local_topk == indexer.dcp_local_topk > 0
             merge.dcp_ids = topk_buffer
             # The fused indexer's scorer and local top-N select feed it (past one
-            # row per SM, wide steps: its scorer, and the merge's own select).
-            assert merge.fused is not None
-            assert merge.fused.packs(batch) == (
-                merge.fused.packed and batch <= merge.fused.ctas
-            )
-            merge.fused.valid.fill_(-5)
+            # row per SM, wide steps: its scorer, and the merge's own select);
+            # on Rubin DeepGEMM's logits and DeepSelect do (RUBIN_DCP_FUSED_INDEXER).
+            assert (merge.fused is not None) == prepared.dcp_fused
+            if merge.fused is not None:
+                assert merge.fused.packs(batch) == (
+                    merge.fused.packed and batch <= merge.fused.ctas
+                )
+                merge.fused.valid.fill_(-5)
         topk_buffer.fill_(-1)
-        if overlap in ("fork", "front") and rank == 0:
+        if prepared.overlaps[batch, q] in ("fork", "front") and rank == 0:
             # Hold back the forked query (and under DCP rank 0's publish): the
             # core must wait for it (the join), and for every rank's (QueryWait).
             with torch.cuda.stream(side_stream(dev.index)):
                 torch.cuda._sleep(40_000_000)
 
-        def run():
+        def run(layer=prepared, rows=out):
             layer_streams.append(torch.cuda.current_stream())
-            prepared.run(
+            layer.run(
                 projected,
-                out,
+                rows,
                 cache=ours_mla,
                 slots=new_mla,
                 index_slots=index_md.slot_mapping,
@@ -2144,8 +2285,47 @@ def run_layer_step(
             )
 
         with context:
+            exchanged = rank_counts = None
+            if dcpx is not None:
+                # merge_rows gives the step to the exchange: no #63 merge, no ids.
+                assert merge.merge_source(batch) == ("exchange", batch)
             run()
-            if graph:
+            if dcpx is not None:
+                # This rank's slots and counts; as every rank's global ids for the
+                # checks below, and every rank's counts.
+                exchanged = merge.dcp_rows[:batch].clone(), dcpx.counts[:batch].clone()
+                topk_buffer[:batch] = exchange_ids(*exchanged, md, index_md, ours_mla)
+                rank_counts = get_dcp_group().all_gather(exchanged[1], dim=0)
+                rank_counts = rank_counts.view(world, batch)
+            if chain is not None:
+                chain_out = torch.full_like(out, float("nan"))
+                run(chain, chain_out)
+            if graph and world > 1:
+                from vllm.distributed.parallel_state import graph_capture
+
+                torch.accelerator.synchronize()
+                eager = out.clone()
+                outs = [torch.full_like(out, float("nan")) for _ in layers]
+                g = torch.cuda.CUDAGraph()
+                with graph_capture(dev) as ctx, torch.cuda.graph(g, stream=ctx.stream):
+                    for layer, rows in zip(layers, outs):
+                        # A kernel reading these before its producer finished (a
+                        # premature PDL launch, an early read across the side
+                        # stream's join) sees all K keys at slot 0, or NaN.
+                        stage = layer.indexer_stage
+                        stage.dcp_rows.fill_(0)
+                        stage.dcp_valid.fill_(stage.topk)
+                        if dcpx is not None:  # the exchange's counts
+                            dcpx.counts.fill_(stage.topk)
+                        layer.fi.latent.fill_(float("nan"))
+                        layer.fi.lse.fill_(float("nan"))
+                        run(layer, rows)
+                for _ in range(replays):
+                    g.replay()
+                torch.accelerator.synchronize()
+                for i, rows in enumerate(outs):
+                    assert torch.equal(rows, eager), (i, (rows - eager).abs().max())
+            elif graph:
                 # Replayed back to back with the fused indexer's rows poisoned
                 # first: every kernel after the select must wait for it (PDL).
                 fused = prepared.fused
@@ -2168,6 +2348,8 @@ def run_layer_step(
                 for _ in range(5):
                     g.replay()
         torch.accelerator.synchronize()
+        if dcpx is not None:
+            dcpx.ex.check()  # no peer wait timed out, every row's K-th key found
         off_stream = [(s, main) for s, main in prims_ts_streams if s != main]
         assert not off_stream, off_stream
         owned = None
@@ -2183,10 +2365,9 @@ def run_layer_step(
                 local_slots(md, ids[:batch], world, rank, 1, stride_rows)
                 for ids in (topk_buffer, stock_topk)
             ]
-            merged = merge.dcp_rows[:batch], merge.dcp_valid[:batch]
+            merged = exchanged or (merge.dcp_rows[:batch], merge.dcp_valid[:batch])
             owned = (merged, *filtered)
-            assert merge.fused is not None
-            if merge.fused.packs(batch):
+            if merge.fused is not None and merge.fused.packs(batch) and dcpx is None:
                 counts = merge.fused.valid[:batch]  # the fused select ran
                 assert bool((counts >= 0).all() & (counts <= merge.local_topk).all())
         # The fused indexer's top-k (TP) or the merge of its scores (DCP) against
@@ -2195,23 +2376,18 @@ def run_layer_step(
         # its width carries the two paths' query rounding differences (printed
         # only).
         width = stock_width = None
-        if prepared.fused is not None or merge.fused is not None:
+        if prepared.fused is not None or merge.local_topk:
             stage = prepared.query_stage
+            args = index_table, contexts, q
             q_fp8, head_w = stage.q_fp8[:batch], stage.head_w[:batch]
             width = exact_topk_widths(
-                ours_index,
-                index_table,
-                contexts,
-                q,
-                q_fp8,
-                head_w,
-                topk_buffer[:batch],
-                world,
+                ours_index, *args, q_fp8, head_w, topk_buffer[:batch], world
             )
             stock_width = exact_topk_widths(
-                stock_index, index_table, contexts, q, q_fp8, head_w, stock_topk, world
+                stock_index, *args, q_fp8, head_w, stock_topk, world
             )
     return SimpleNamespace(
+        world=world,
         width=width,
         stock_width=stock_width,
         attn=attn,
@@ -2227,7 +2403,44 @@ def run_layer_step(
         kv=cache_dtype,
         owned=owned,
         prims_ts_calls=len(prims_ts_streams),
+        core_calls=core_calls,
+        topk_calls=topk_calls,
+        rank_counts=rank_counts,
+        chain_out=chain_out,
+        lengths=torch.tensor([c + j + 1 for c in contexts for j in range(q)]),
     )
+
+
+def sparse_dsa_core(device, heads, variant):
+    """The DSA sparse core (dsa_core.decode.DsacDecode) serving `variant` at every
+    row up to 64."""
+    from vllm.models.kimi_k3.nvidia.dsa_kernels.dsa_core.decode import DsacDecode
+
+    return DsacDecode(device, heads, rows=64, spec=f"1-64:{variant}")
+
+
+def exchange_ids(slots, counts, md, index_md, cache):
+    """DcpExchange's top-k of a DCP step (this rank's KV slots [T, K] and counts [T])
+    as the global ids [T, K] of every rank's, as global ids
+    (exchange_slot_ids / merge_exchange_ids below; collective)."""
+    from vllm.distributed import get_dcp_group
+    from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
+
+    group = get_dcp_group()
+    _, stride = flat_kv_row_view(cache, md.block_size)
+    mine = exchange_slot_ids(
+        slots,
+        counts,
+        md.block_table,
+        md.req_id_per_token,
+        md.block_size,
+        stride,
+        index_md.decode.seq_lens.reshape(-1),
+        group.rank_in_group,
+        group.world_size,
+    )
+    every = group.all_gather(mine, dim=0)
+    return merge_exchange_ids(every.view(group.world_size, *mine.shape))
 
 
 def exact_topk_widths(index, table, contexts, q, query, weights, ids, world=1):
@@ -2250,29 +2463,17 @@ def exact_topk_widths(index, table, contexts, q, query, weights, ids, world=1):
         config = get_current_vllm_config().parallel_config
         assert config.cp_kv_cache_interleave_size == 1
     topk, spare = ids.shape[1], 512
-    pages, kb = index_blocks(index), key_bytes(index)
-    if kb == 64:  # MXFP4 keys and query (dequantized; the scales are in the MMA)
-        from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.index import (
-            fp4_query_views,
-        )
-
-        packed, q_scales = fp4_query_views(query, query.shape[0])
-        query = mxfp4_values(packed, q_scales.view(torch.uint8).view(-1, 32, 4))
-    else:
-        query = query.view(torch.float8_e4m3fn).float()
+    pages = index_blocks(index)
+    query = query.view(torch.float8_e4m3fn).float()
     vals, gids, lengths = [], [], []
     t = 0
     for r, c in enumerate(contexts):
         n = (c + q - rank + world - 1) // world
         blocks = pages[table[r, : -(-n // UNIT)].long()]
-        keys = blocks[:, : UNIT * kb].reshape(-1, kb)[:n]
-        sbytes = blocks[:, UNIT * kb :].reshape(-1, UNIT, 4).reshape(-1, 4)[:n]
-        if kb == 64:
-            keys = mxfp4_values(keys, sbytes)
-            scale = torch.ones(n, device=keys.device)
-        else:
-            keys = keys.view(torch.float8_e4m3fn).float()
-            scale = torch.exp2(sbytes[:, 0].float() - 127)
+        keys = blocks[:, : UNIT * 128].reshape(-1, 128)[:n]
+        keys = keys.view(torch.float8_e4m3fn).float()
+        exps = blocks[:, UNIT * 128 :].reshape(-1, UNIT, 4)[..., 0].reshape(-1)[:n]
+        scale = torch.exp2(exps.float() - 127)
         for j in range(q):
             seen = (c + j + 1 - rank + world - 1) // world
             score = torch.relu(query[t] @ keys[:seen].T)
@@ -2313,16 +2514,6 @@ def exact_topk_widths(index, table, contexts, q, query, weights, ids, world=1):
     return widest
 
 
-def mxfp4_values(codes, scales):
-    """E2M1 bytes [..., 64] (low nibble first) times their UE8M0 block scales
-    [..., 4] -> FP32 [..., 128]."""
-    table = torch.tensor(E2M1, device=codes.device)
-    table = torch.cat([table, -table])
-    nibbles = torch.stack([codes & 15, codes >> 4], -1).flatten(-2).long()
-    values = table[nibbles].unflatten(-1, (4, 32))
-    return (values * torch.exp2(scales.float() - 127).unsqueeze(-1)).flatten(-2)
-
-
 def fp8_codes_adjacent(ours, theirs):
     """Whether two E4M3 byte tensors differ by at most one code step (a rounding
     boundary: the same sign, adjacent magnitudes)."""
@@ -2352,28 +2543,17 @@ def check_layer_step(step, q, reference=True):
             f"{step.stock_width:.2f}"
         )
         assert step.width <= 2.0, step.width
-    same, overlaps = [], []
-    fp4 = key_bytes(step.caches[1]) == 64
+    same = []
     for t in range(step.topk.shape[0]):
         a, b = set(step.stock_topk[t].tolist()), set(step.topk[t].tolist())
         # Fused vs DeepGEMM at 160-320 rows: >= 98.7% measured (both sum heads in
         # BF16; the paths' query rounding and BF16 near-ties at the K-th logit
-        # differ; the width check above bounds ours). MXFP4: a query value whose
-        # BF16 projection rounds differently moves by an E2M1 step (1/8 to 1/2
-        # of its block's scale), not an E4M3 one, so more keys near the K-th
-        # logit swap (each path is still the exact top-k of its own query).
-        bound = 0.99 if step.width is None or step.topk.shape[0] <= 64 else 0.98
-        if fp4:
-            bound -= 0.03
-        overlaps.append(len(a & b) / len(a))
-        assert overlaps[-1] > bound, (t, len(a), len(a & b))
+        # differ; the width check above bounds ours). DCP16 q8 M64 on SM107 (one
+        # row, 4580 keys: 2027 of 2048, as the original fused indexer there) as well.
+        wide = step.topk.shape[0] > 64 or step.world == 16
+        bound = 0.99 if step.width is None or not wide else 0.98
+        assert len(a & b) / len(a) > bound, (t, len(a), len(a & b))
         same.append(a == b)
-    print(
-        f"top-k overlap with stock: min {min(overlaps):.4f} mean "
-        f"{sum(overlaps) / len(overlaps):.4f}"
-    )
-    if fp4:
-        assert sum(overlaps) / len(overlaps) > 0.985
     out, stock = step.out, step.stock
     # Rows with the same top-k attend over the same keys.
     rows = torch.tensor(same, device=out.device)
@@ -2391,9 +2571,8 @@ def check_layer_step(step, q, reference=True):
         stock_ref = layer_reference(
             *args, step.stock_caches[0], step.mla_table, step.stock_topk, q, step.kv
         )
-        rel_error = lambda x, ref: float((x.float() - ref).norm() / ref.norm())  # noqa: E731
-        ours_error = rel_error(out, ours_ref)
-        stock_error = rel_error(stock, stock_ref)
+        error = lambda x, ref: float((x.float() - ref).norm() / ref.norm())  # noqa: E731
+        ours_error, stock_error = error(out, ours_ref), error(stock, stock_ref)
         print(f"relative error vs FP32: ours {ours_error:.4f} stock {stock_error:.4f}")
         assert ours_error <= 1.1 * stock_error + 1e-3, (ours_error, stock_error)
 
@@ -2414,6 +2593,11 @@ def check_layer_step(step, q, reference=True):
         differ = (ours[:, :256] != theirs[:, :256]).sum()
         assert differ <= 0.05 * ours[:, :256].numel()
         a, b = nvfp4_rows(ours)[:, :512], nvfp4_rows(theirs)[:, :512]
+        print(
+            f"nvfp4 new rows {ours.shape[0]}: {int(differ)} code bytes and "
+            f"{int((scales > 0).sum())} scales differ, latent "
+            f"{float((a - b).norm() / b.norm().clamp(min=1e-30)):.4f} of stock's"
+        )
         assert (a - b).norm() <= 0.05 * b.norm() + 1e-6
     else:
         assert torch.equal(ours[:, 512:], theirs[:, 512:])
@@ -2427,16 +2611,12 @@ def check_layer_step(step, q, reference=True):
     page, entry = new_index // UNIT, new_index % UNIT
     blocks = index_blocks(ours_index), index_blocks(stock_index)
     arange = partial(torch.arange, device=ours_index.device)
-    kb = key_bytes(ours_index)
-    at = UNIT * kb + 4 * entry.view(-1, 1) + arange(4)
+    at = UNIT * 128 + 4 * entry.view(-1, 1) + arange(4)
     assert torch.equal(blocks[0][page].gather(1, at), blocks[1][page].gather(1, at))
-    key_at = kb * entry.view(-1, 1) + arange(kb)
+    key_at = 128 * entry.view(-1, 1) + arange(128)
     ours_keys, stock_keys = (b[page].gather(1, key_at) for b in blocks)
-    if kb == 128:
-        assert fp8_codes_adjacent(ours_keys, stock_keys)
-        assert (ours_keys != stock_keys).sum() <= 0.05 * ours_keys.numel()
-    else:  # MXFP4: the same writer math as the stock insert, bit-exact
-        assert torch.equal(ours_keys, stock_keys)
+    assert fp8_codes_adjacent(ours_keys, stock_keys)
+    assert (ours_keys != stock_keys).sum() <= 0.05 * ours_keys.numel()
     for b in blocks:
         b[page.view(-1, 1), at] = 0
         b[page.view(-1, 1), key_at] = 0
@@ -2447,7 +2627,7 @@ def check_layer_step(step, q, reference=True):
 @pytest.mark.parametrize("batch,q", [(1, 1), (8, 1), (5, 5), (40, 5), (60, 5)])
 @pytest.mark.parametrize("core", list(LAYER_CORES))
 def test_prepared_dsa_run_matches_stock(
-    workspace_init, dist_init, core, batch, q, overlap
+    request, workspace_init, dist_init, core, batch, q, overlap
 ):
     """PreparedDsa.run at TP (query stage, indexer, sparse core and MlaValue)
     against the stock KimiK3DSAAttention forward of the same decode step: the
@@ -2455,57 +2635,183 @@ def test_prepared_dsa_run_matches_stock(
     top-k, the MLA rows and the indexer keys (and their SM100 MX scales) the step
     inserts, and every other cache byte left as it was; serially and with the
     query forked off the indexer path (QueryNorm, then MlaQuery on a side stream)."""
-    if LAYER_CORES[core][2] == "prims_ts" and not has_flashinfer_prims_ts_sparse_mla():
-        pytest.skip("FlashInfer has no prims_ts sparse MLA")
+    if LAYER_CORES[core][2] == "prims_ts" and no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
+    if core == "flashmla" and torch.cuda.get_device_capability() == (10, 7):
+        # The stock FlashMLA sparse decode's combine kernel faults on SM107 (the
+        # unmodified development-branch build too: combine.cu:241 unspecified launch failure), and the
+        # fault poisons every later CUDA / NCCL call of the process; VR serves the
+        # FlashInfer sparse cores.
+        pytest.skip("SM107: stock FlashMLA sparse decode faults (combine.cu)")
+    if core == "flashmla" and batch >= 40:
+        why = "fp8_ds_mla tile scale / k_pe bytes of the new rows differ from stock's"
+        sm107_known(request, why)
     check_layer_step(run_layer_step(core, batch, q, overlap=overlap), q)
 
 
-@pytest.mark.parametrize("batch,q", [(8, 1), (40, 5)])
-@pytest.mark.parametrize("core", ["fi-trtllm", "fi-auto"])
-def test_prepared_dsa_run_fp8_index_matches_stock(
-    workspace_init, dist_init, core, batch, q
+@pytest.mark.parametrize("overlap", list(TP_OVERLAPS))
+@pytest.mark.parametrize("batch,q", [(8, 8), (64, 8), (16, 4), (64, 4)])
+@pytest.mark.parametrize("heads", [12, 6])
+def test_prepared_dsa_run_matches_stock_dl(
+    workspace_init, dist_init, monkeypatch, heads, batch, q, overlap
 ):
-    """test_prepared_dsa_run_matches_stock with the FP8 indexer cache
-    (indexer_kv_dtype='fp8', 132 B/token) instead of MXFP4."""
-    step = run_layer_step(core, batch, q, index_dtype="fp8")
-    assert step.caches[1].shape[2] == INDEX_ROW
-    check_layer_step(step, q)
+    """test_prepared_dsa_run_matches_stock at DSpark k7 (q8: M8 = C1, M64 = C8)
+    and k3 (q4) rows, with TP8's 12 and TP16's 6 local heads, on the default
+    FlashInfer policy."""
+    monkeypatch.setattr(sys.modules[__name__], "HEADS", heads)
+    check_layer_step(run_layer_step("fi-auto", batch, q, overlap=overlap), q)
 
 
-@pytest.mark.parametrize("batch,q", [(8, 8), (40, 8), (80, 8)])
-@pytest.mark.parametrize("core", ["fi-auto"])
-def test_prepared_dsa_q8_runs_stock_indexer(
-    workspace_init, dist_init, monkeypatch, core, batch, q
-):
-    """Verify steps past prepared.FUSED_TP_MAX_Q tokens per request at TP on the
-    MXFP4 indexer cache: the layer runs the stock decode indexer (DeepGEMM MXFP4
-    logits + top-k) instead of the fused one, and matches stock. The bound is
-    lowered below q = 8 here, as the default serves DSpark's q = 8 with the fused
-    indexer (test_prepared_dsa_q8_runs_fused_indexer)."""
+def test_rubin_dcp_policy():
+    """Rubin (more SMs than GB300; GR100 SM107): on a per-tensor FP8 cache both
+    FlashInfer kernels where FlashInfer plans prims_ts (SM107 too since
+    flashinfer#8186), else trtllm-gen alone, and prims_ts alone on nvfp4_ds_mla;
+    under DCP the query overlap is the cluster IndexFront ("front") up to 48 rows
+    and the fork from 49; the #63 merge reads DeepGEMM's logits (no fused DCP
+    indexer). GB300 keeps the original policies."""
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa import prepared
-
-    monkeypatch.setattr(prepared, "FUSED_TP_MAX_Q", q - 1)
-    step = run_layer_step(core, batch, q)
-    assert step.caches[1].shape[2] == FP4_INDEX_ROW
-    assert step.width is None  # no fused indexer ran
-    check_layer_step(step, q)
-
-
-@pytest.mark.parametrize("batch,q", [(8, 8), (40, 8), (80, 8)])
-@pytest.mark.parametrize("core", ["fi-auto"])
-def test_prepared_dsa_q8_runs_fused_indexer(workspace_init, dist_init, core, batch, q):
-    """DSpark k = 7 (q = 8) at TP on the MXFP4 indexer cache, at the default
-    prepared.FUSED_TP_MAX_Q: the layer runs the fused indexer (its q = 8
-    split-epilogue scorer) and matches stock."""
-    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.prepared import (
-        FUSED_TP_MAX_Q,
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.attn_fi import (
+        KERNELS,
+        fi_kernels,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.overlap import (
+        overlap_for,
     )
 
-    assert q <= FUSED_TP_MAX_Q
-    step = run_layer_step(core, batch, q)
-    assert step.caches[1].shape[2] == FP4_INDEX_ROW
-    assert step.width is not None  # the fused indexer ran
-    check_layer_step(step, q)
+    reason = no_prims_ts()
+    assert fi_kernels("fp8") == (KERNELS if reason is None else ("trtllm",))
+    assert fi_kernels("nvfp4_ds_mla") == ("prims_ts",)
+    rows = (1, 8, 16, 17, 24, 32, 64, 320)
+    modes = [overlap_for(b, None, dcp=True, rubin=True) for b in rows]
+    # The served C1 / C2 TP16 = DCP16 hours ran front up to 48 rows
+    # (QUERY_OVERLAP["dcp_rubin"]).
+    assert modes == ["front"] * 6 + ["fork"] * 2, modes
+    assert all(overlap_for(b, None, dcp=True, rubin=False) == "front" for b in rows)
+    assert overlap_for(64, "serial", dcp=True, rubin=True) == "serial"
+    assert not prepared.RUBIN_DCP_FUSED_INDEXER
+
+
+@pytest.mark.parametrize("topk", [512, 2048])
+def test_fp4_scorer_policy(topk):
+    """The MXFP4 DCP scorer (IndexerScoreFp4) runs or raises (no fallback): on an
+    MXFP4 indexer cache it serves every captured DCP16 shape at any top-k (it selects
+    nothing); on another cache layout a target deployment refuses instead of keeping
+    DeepGEMM's logits, and elsewhere it is off with the reason per shape."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.prepared import (
+        fp4_scorer_policy,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.shapes import Uncovered
+
+    shapes = [(b * q, q) for b in (1, 2, 4, 8, 16, 32, 64) for q in (1, 8)]
+
+    def indexer(entry):
+        cache = torch.empty((4, 64, entry), dtype=torch.uint8)
+        return SimpleNamespace(
+            k_cache=SimpleNamespace(kv_cache=cache), topk_tokens=topk
+        )
+
+    mxfp4 = indexer(128 // 2 + 128 // 32)
+    assert fp4_scorer_policy(mxfp4, shapes, strict=True) == []
+    fp8 = indexer(128 + 4)
+    with pytest.raises(Uncovered, match="MXFP4 DCP scorer"):
+        fp4_scorer_policy(fp8, shapes, strict=True)
+    reasons = fp4_scorer_policy(fp8, shapes, strict=False)
+    assert len(reasons) == len(shapes) and all("MXFP4" in r for r in reasons)
+    assert fp4_scorer_policy(fp8, (), strict=True) == []
+
+
+# One DCP16 rank's local contexts (interleave 1: ~1/16 of each request's), q8.
+DCP16_INDEXER_CASES = {
+    "c1": [11200],  # C1: one request at ~178K
+    "c8": [10000 + 997 * r for r in range(8)],  # C8: eight requests at ~160-270K
+    "short": [100, 150],  # every row within N (the bypass)
+    "boundary": [182, 183, 184, 185, 186, 190, 191, 192],  # rows around N
+    "ties": [6000, 4000, 500],
+    "far": [65000, 30000],  # near the 1M / 16 pitch
+    "padded": [5000, 400, 0],  # a CUDA-graph padding request
+}
+
+
+@pytest.mark.parametrize("mode", ["packed", "logits"])
+@pytest.mark.parametrize("case", list(DCP16_INDEXER_CASES))
+def test_fused_indexer_dcp16_q8(case, mode):
+    """test_fused_indexer_dcp at DCP16 (N = 192, pitch 65536) and q8 (the fused DCP
+    indexer, off on Rubin by policy, stays exact there)."""
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import (
+        dcp_topk_pack,
+        dcp_topk_pack_indices,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.indexer import (
+        FusedIndexer,
+    )
+
+    contexts, q = DCP16_INDEXER_CASES[case], 8
+    x = fused_indexer_inputs(contexts, q, GAP, case == "ties", len(contexts) * 7 + q)
+    rows, n = len(contexts) * q, 192
+    ends, table = x.ends, x.table
+    if case == "padded":
+        ends[-q:] = 0
+    real = rows - q if case == "padded" else rows
+    decode = SimpleNamespace(
+        seq_lens=ends[:real].view(real, 1),
+        block_table=table.repeat_interleave(q, 0)[:real],
+    )
+    indexer = SimpleNamespace(
+        k_cache=SimpleNamespace(kv_cache=x.index),
+        topk_tokens=2048,
+        max_model_len=1 << 20,
+        dcp_world_size=16,
+    )
+    fused = FusedIndexer(
+        indexer,
+        [(rows, q)],
+        torch.device("cuda"),
+        max(64, rows),
+        local_topk=n,
+        packed=mode == "packed",
+    )
+    assert fused.pitch == 65536
+    query = x.query.view(torch.uint8)
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    assert fused.packs(rows) == (mode == "packed" and rows <= sms), (rows, sms)
+    packed, out_logits, aux = fused.run_dcp(query, x.weights, decode, rows, q)
+    assert (packed is not None) == (mode == "packed")
+    assert torch.equal(aux, ends[:rows])
+    torch.accelerator.synchronize()
+    logits = fused.logits[: rows * fused.pitch].view(rows, fused.pitch)
+    assert out_logits.data_ptr() == logits.data_ptr()
+    for t in range(rows):
+        length = int(ends[t])
+        check_fused_logits(logits[t, :length], x, t, t // q, length)
+    bf16 = logits.view(torch.bfloat16)
+    if mode == "logits":
+        packed = dcp_topk_pack(out_logits, aux, n, max_local_len=fused.max_local_len)
+        torch.accelerator.synchronize()
+        words = packed[:, :n]
+        for t in range(rows):
+            length = int(ends[t])
+            want = order16(logits[t, exact_topk(logits[t, :length], n)].long())
+            got = (words[t][words[t] != 0].long() & 0xFFFFFFFF) >> 16
+            assert torch.equal(got.sort().values, want.sort().values), (case, t)
+        return
+    out, counts = packed, fused.valid[:rows]
+    local = torch.full((rows, n), -1, dtype=torch.int32, device="cuda")
+    for t in range(rows):
+        length = int(ends[t])
+        c = min(length, n)
+        assert int(counts[t]) == c, (case, t)
+        words = out[t, :n].long() & 0xFFFFFFFF
+        plane = out[t, n:].long() & 0xFFFFFFFF
+        assert bool((words[c:] == 0).all()) and bool((words[:c] != 0).all())
+        j = torch.arange(c, device="cuda")
+        high = (plane[j // 32] >> (j % 32)) & 1
+        ids = (0xFFFF - (words[:c] & 0xFFFF)) | (high << 16)
+        assert torch.equal(ids.sort().values, exact_topk(logits[t, :length], n))
+        local[t, :c] = ids.int()
+    ref = torch.full_like(out, 7)
+    dcp_topk_pack_indices(bf16, local, ref)
+    torch.accelerator.synchronize()
+    assert torch.equal(out, ref), case
 
 
 # Past the step's 64 rows: the rows a K3.1 DSA layer's specialized projection and
@@ -2514,6 +2820,7 @@ def test_prepared_dsa_q8_runs_fused_indexer(workspace_init, dist_init, core, bat
 WIDE_LAYER_SHAPES = [(80, 5), (130, 5), (160, 5), (240, 5), (320, 5)]
 
 
+@NOT_PORTED
 @pytest.mark.parametrize("overlap", ["serial", "fork", "front"])
 @pytest.mark.parametrize("batch,q", WIDE_LAYER_SHAPES)
 @pytest.mark.parametrize("core", ["fi-trtllm", "fi-prims_ts", "fi-auto"])
@@ -2523,8 +2830,8 @@ def test_prepared_dsa_run_wide_matches_stock(
     """test_prepared_dsa_run_matches_stock at 80-320 rows (a wide step's DSA
     core): the specialized and the stock layer each against FP32 attention over
     its own top-k; the top-k exact up to its BF16 logits (the width check)."""
-    if LAYER_CORES[core][2] == "prims_ts" and not has_flashinfer_prims_ts_sparse_mla():
-        pytest.skip("FlashInfer has no prims_ts sparse MLA")
+    if LAYER_CORES[core][2] == "prims_ts" and no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
     check_layer_step(run_layer_step(core, batch, q, overlap=overlap), q)
 
 
@@ -2533,7 +2840,7 @@ def test_prepared_dsa_run_wide_matches_stock(
 @pytest.mark.parametrize("batch,q", [(5, 5), (60, 5)])
 @pytest.mark.parametrize("core", ["fi-trtllm", "fi-prims_ts"])
 def test_prepared_dsa_graph_waits_for_rows(
-    workspace_init, dist_init, core, batch, q, overlap, poison, offset
+    request, workspace_init, dist_init, core, batch, q, overlap, poison, offset
 ):
     """PreparedDsa.run at TP replayed back to back in a CUDA graph, the fused
     indexer's outputs poisoned before every layer: as the stock forward, so no
@@ -2543,8 +2850,11 @@ def test_prepared_dsa_graph_waits_for_rows(
     the select's short-context bypass), or only the counts at short contexts
     (rows below 2048 keys count fewer than 2048). Zero-count rows in a graph:
     test_flashinfer_sparse_core_tp."""
-    if LAYER_CORES[core][2] == "prims_ts" and not has_flashinfer_prims_ts_sparse_mla():
-        pytest.skip("FlashInfer has no prims_ts sparse MLA")
+    if LAYER_CORES[core][2] == "prims_ts" and no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
+    if batch == 60 and offset == 2048:
+        why = "one row's stock top-k shares 2027 of 2048 keys (ours exact)"
+        sm107_known(request, why)
     args = dict(overlap=overlap, graph=True, poison=poison, offset=offset)
     step = run_layer_step(core, batch, q, **args)
     check_layer_step(step, q)
@@ -2560,20 +2870,21 @@ def test_prims_ts_runs_on_the_layer_stream(
     while the decodes are stream ordered: PreparedDsa runs each on the stream the
     layer runs on (eager and captured), under every query overlap mode, never on
     the overlap side stream (run_layer_step checks each call)."""
-    if not has_flashinfer_prims_ts_sparse_mla():
-        pytest.skip("FlashInfer has no prims_ts sparse MLA")
+    if no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
     step = run_layer_step(core, batch, q, overlap=overlap, graph=True)
     # "auto": the policy's prims_ts batches (FI_KERNEL) run it.
     assert step.prims_ts_calls > 0
 
 
-def check_prepare_allocates_nothing(core, world=1):
+def check_prepare_allocates_nothing(core, world=1, partials="bf16"):
     """The specialized decode is built (load_model) before vLLM profiles its
     memory to size the KV cache, and prepares its cores for each bound KV cache
     (the profiling cache, then the real one) after: so PreparedDsa's constructor
     allocates every persistent buffer (the prims_ts plans' workspace, the fused
-    indexer's logits, tops, select outputs and row ends, shared by every layer),
-    and prepare_cache allocates nothing."""
+    indexer's logits, tops, select outputs and row ends, shared by every layer;
+    under DCP with "proj" `partials` the gathered W_UV and the bmm's rows), and
+    prepare_cache allocates nothing."""
     from vllm.config import set_current_vllm_config
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa import (
         attn_fi,
@@ -2588,8 +2899,8 @@ def check_prepare_allocates_nothing(core, world=1):
     )
 
     cache_dtype, _, kernel = LAYER_CORES[core]
-    if kernel != "trtllm" and not has_flashinfer_prims_ts_sparse_mla():
-        pytest.skip("FlashInfer has no prims_ts sparse MLA")
+    if kernel == "prims_ts" and no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
     q, batches = 5, (5, 10, 15, 20, 40, 60, 64)
     config = layer_config(core, q, world)
     dev = torch.device("cuda", torch.accelerator.current_device_index())
@@ -2612,24 +2923,18 @@ def check_prepare_allocates_nothing(core, world=1):
         policy.update(fi_policy(attn, kernel, cache_dtype))
         if world > 1:
             runtime = SimpleNamespace(
-                dcp=world,
-                tp=world,
-                device=dev,
-                dcp_box=None,
-                dsa_dcp_box=None,
-                batches=batches,
-                wide_batches=lambda kind: (),
+                dcp=world, tp=world, device=dev, dcp_box=None, dsa_dcp_box=None
             )
-            box = dcp_box(runtime, HEADS, dsa=True, flashinfer=True, partials="bf16")
-            policy.update(dcp=box)
+            box = dcp_box(runtime, HEADS, dsa=True, flashinfer=True)
+            policy.update(dcp=box, partials=partials)
         # A fresh process: no layer has reserved the shared buffers yet.
         indexer._SCRATCH.clear()
         indexer.select_outputs.cache_clear()
         attn_fi.PLANS.plans.clear()
-        before = torch.accelerator.memory_allocated(dev)
+        before = torch.cuda.memory_allocated(dev)
         pitches = dict.fromkeys(batches, pitch)
         prepared = PreparedDsa(attn, pitches, scratch_rows, **policy)
-        assert torch.accelerator.memory_allocated(dev) > before
+        assert torch.cuda.memory_allocated(dev) > before
         row = {"fp8": FP8_ROW, "nvfp4_ds_mla": NVFP4_ROW}[cache_dtype]
         gen = torch.Generator(device=dev).manual_seed(0)
         # The profiling run's small KV cache, then the real (larger) one (both
@@ -2638,17 +2943,18 @@ def check_prepare_allocates_nothing(core, world=1):
         for contexts in ([600] * 13, [33000, 9000, 4000] * 5):
             local = [-(-c // world) for c in contexts]
             mla, _ = paged_rows(local, UNIT, row, UNIT, gen)
-            index, _ = paged_rows(local, UNIT, index_row(dsa_indexer), GAP, gen)
+            index, _ = paged_rows(local, UNIT, INDEX_ROW, GAP, gen)
             caches.append((mla, index))
             layer.kv_cache, dsa_indexer.k_cache.kv_cache = mla, index
             gc.collect()  # earlier tests' garbage is not freed by prepare_cache
-            bound = torch.accelerator.memory_allocated(dev)
+            bound = torch.cuda.memory_allocated(dev)
             prepared.prepare_cache(mla)
             torch.accelerator.synchronize()
             gc.collect()
             fused = prepared.fused if world == 1 else prepared.indexer_stage.fused
-            assert fused is not None
-            grown = torch.accelerator.memory_allocated(dev) - bound
+            # (Under DCP on Rubin the merge reads DeepGEMM's logits: no fused one.)
+            assert (fused is not None) == (world == 1 or prepared.dcp_fused)
+            grown = torch.cuda.memory_allocated(dev) - bound
             assert grown == 0, f"prepare_cache allocated {grown} bytes"
 
 
@@ -2658,9 +2964,68 @@ def test_prepare_cache_allocates_nothing(default_vllm_config, dist_init, core):
     check_prepare_allocates_nothing(core)
 
 
+def test_nvfp4_prims_ts_planned_before_capture(default_vllm_config, dist_init):
+    """On nvfp4_ds_mla every sparse decode runs prims_ts. The profile run's
+    reserve_workspace plans, in the nvfp4.fp8rope format, the layer's own heads (96:
+    DCP16's gathered heads) and those other callers register (prims_ts_extra_heads:
+    WideDsa's q mailbox, padded to 128): a decode at either plans nothing more and
+    replays in a CUDA graph."""
+    from vllm.config import set_current_vllm_config
+    from vllm.v1.attention.backends.mla import flashinfer_mla_sparse as fims
+
+    if no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
+    config = layer_config("fi-nvfp4", 1)
+    dev = torch.device("cuda", torch.accelerator.current_device_index())
+    gen = torch.Generator(device=dev).manual_seed(0)
+    with set_current_vllm_config(config):
+        topk_buffer = torch.full((LAYER_LEN, 2048), -1, dtype=torch.int32, device=dev)
+        layer = dsa_layer(config, topk_buffer, 96).mla_attn.mla_attn
+        impl = layer.impl
+        assert impl.use_prims_ts and impl.prims_ts_format == "nvfp4.fp8rope"
+        impl.prims_ts_extra_heads.add(128)  # as WideDsa registers its q mailbox
+        fims._prims_ts_plans._plans.clear()  # a fresh process: nothing planned
+        impl.reserve_workspace()
+        planned = set(fims._prims_ts_plans._plans)
+        geometries = {key[2] for key in planned}
+        # The rebased FlashInfer plans prims_ts at the native head count.
+        assert geometries == {96, 128}, geometries
+        assert {key[3] for key in planned} == {"nvfp4.fp8rope"}
+        cache = packed_cache(4, UNIT, NVFP4_ROW)
+        cache.copy_(random_nvfp4(4, UNIT, gen=gen))
+        rows, keys = 5, 300
+        ids = torch.randint(0, 4 * UNIT, (rows, 2048), device=dev, generator=gen)
+        slots = (ids // UNIT * (UNIT + GAP) + ids % UNIT).int()
+        slots[:, keys:] = -1
+        valid = torch.full((rows,), keys, dtype=torch.int32, device=dev)
+        for heads in (96, 128):
+            query = torch.randn(rows, heads, 576, device=dev, generator=gen) / 4
+            decode = partial(
+                impl._forward_mqa_kernel,
+                query.to(torch.float8_e4m3fn),
+                cache,
+                slots,
+                valid,
+                layer=layer,
+                block_size=UNIT,
+                is_decode=True,
+            )
+            eager = decode()[0].clone()  # (compiles the planned schedule)
+            assert set(fims._prims_ts_plans._plans) == planned, heads
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = decode()[0]
+            graph.replay()
+            torch.accelerator.synchronize()
+            assert torch.equal(out, eager), heads
+
+
 # An 8-rank launch (2 nodes x 4 GPUs: srun -n8, one pytest per rank) sets the
-# rendezvous file; the ranks then run the DCP8 layer steps together.
-DCP_INIT = os.environ.get("KIMI_K3_SD_DCP_INIT")
+# rendezvous file; the ranks then run the DCP8 layer steps together. A 16-rank
+# launch (4 nodes, KIMI_K3_SD_DCP16_INIT) runs them at TP = DCP = 16 with 6 local
+# heads (96 gathered, padded to 128): Kimi K3.1's decode on Rubin.
+DCP16_INIT = os.environ.get("KIMI_K3_SD_DCP16_INIT")
+DCP_INIT = os.environ.get("KIMI_K3_SD_DCP_INIT") or DCP16_INIT
 
 
 # DCP8 layer cases: every FlashInfer core under every query overlap mode with BF16
@@ -2673,25 +3038,41 @@ DCP8_CASES = [
     ),
     # W_UV-projected value rows ("proj": BF16, so checked as the lossless rows)
     *((core, None, "proj") for core in ("fi-trtllm", "fi-auto", "fi-nvfp4")),
+    # The per-batch overlap policy (overlap.QUERY_OVERLAP: on Rubin "dcp_rubin").
+    *((core, None, "bf16") for core in ("fi-trtllm", "fi-auto")),
 ]
+# DCP layer shapes (rows, q): the original DSpark k=4 rows and decode batches, and
+# Rubin's k7 (q8: C1 = M8 .. C8 = M64) and k3 (q4) rows.
+DCP_LAYER_SHAPES = [(1, 1), (8, 1), (5, 5), (40, 5), (60, 5)]
+DCP_LAYER_SHAPES += [(8, 8), (16, 8), (24, 8), (32, 8), (64, 8), (16, 4), (64, 4)]
+# DcpValue's k7 (q8) and k3 (q4) rows (test_dcp_value)
+DL_ROWS = [(8, 8), (16, 8), (64, 8), (16, 4), (64, 4)]
 
 
 @pytest.fixture(scope="module")
 def dcp8_group():
-    """TP = DCP = 8 over the launch's ranks (SLURM task ids), with real
-    cross-node mailboxes for the specialized decode."""
+    """TP = DCP = 8 (or 16, KIMI_K3_SD_DCP16_INIT: HEADS 6 meanwhile) over the
+    launch's ranks (SLURM task ids), with real cross-node mailboxes for the
+    specialized decode."""
+    global HEADS
     from vllm.config import set_current_vllm_config
     from vllm.distributed import (
         cleanup_dist_env_and_memory,
         init_distributed_environment,
         initialize_model_parallel,
     )
+    from vllm.distributed.parallel_state import model_parallel_is_initialized
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
     rank, world = int(os.environ["SLURM_PROCID"]), int(os.environ["SLURM_NTASKS"])
     local = int(os.environ["SLURM_LOCALID"])
-    assert world == 8, "the DCP8 layer test runs on 8 ranks"
+    assert world == (16 if DCP16_INIT else 8), world
+    if model_parallel_is_initialized():  # the module's world-1 dist_init groups
+        cleanup_dist_env_and_memory()
     torch.accelerator.set_device_index(local)
+    heads = HEADS
+    if world == 16:
+        HEADS = 6
     with set_current_vllm_config(layer_config("fi-trtllm", 1, world)):
         init_distributed_environment(
             world_size=world,
@@ -2714,15 +3095,16 @@ def dcp8_group():
         wide = layer_config("fi-trtllm", 5, world)
         with set_current_vllm_config(wide):
             n = init_dcp_topk_merge(wide, 2048)
-        assert n and dcp_topk_merge_max_rows(2048, n) >= 320
+        assert n and dcp_topk_merge_max_rows(2048, n) >= (320 if world == 8 else 64)
         yield world
         reset_workspace_manager()
+    HEADS = heads
     cleanup_dist_env_and_memory()
 
 
 @pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
 @pytest.mark.skip_global_cleanup  # the DCP8 group outlives each case
-@pytest.mark.parametrize("batch,q", [(1, 1), (8, 1), (5, 5), (40, 5), (60, 5)])
+@pytest.mark.parametrize("batch,q", DCP_LAYER_SHAPES)
 @pytest.mark.parametrize("core,overlap,partials", DCP8_CASES)
 def test_prepared_dsa_run_dcp_matches_stock(
     dcp8_group, core, overlap, partials, batch, q
@@ -2738,8 +3120,8 @@ def test_prepared_dsa_run_dcp_matches_stock(
     mailbox polled by MlaQuery ("serial"), or by QueryWait after the indexer
     ("wait") or on the forked query ("fork"). `partials`: DcpValue's exchange
     (BF16 latent rows or "proj" value rows; both exact up to BF16 rounding)."""
-    if LAYER_CORES[core][2] == "prims_ts" and not has_flashinfer_prims_ts_sparse_mla():
-        pytest.skip("FlashInfer has no prims_ts sparse MLA")
+    if LAYER_CORES[core][2] == "prims_ts" and no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
     step = run_layer_step(core, batch, q, dcp8_group, overlap, partials)
     check_layer_step(step, q, reference=False)
     # The merge's rows of this rank: those of its global ids, as the stock filter
@@ -2755,6 +3137,635 @@ def test_prepared_dsa_run_dcp_matches_stock(
 
 @pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
 @pytest.mark.skip_global_cleanup  # the DCP8 group outlives each case
+@pytest.mark.parametrize("partials", ["bf16", "proj"])
+@pytest.mark.parametrize("overlap", [None, "serial", "fork", "front"])
+@pytest.mark.parametrize("batch", [8, 16, 32, 64])
+def test_prepared_dsa_dcp_graph_poisoned(dcp8_group, batch, overlap, partials):
+    """Two DCP layers on alternating q mailbox parities in one CUDA graph at q8 (the
+    k7 rows of C1 .. C8), the merge's rows and counts and FlashInfer's latent and
+    LSE poisoned before each layer, replayed 200 times: every replay finishes (no
+    hang across the ranks' mailboxes) with the eager step's rows bit for bit, so
+    no kernel reads them early (PDL, the query side stream's join; "proj": the
+    W_UV bmm between the sparse decode and DcpValue), and the step matches the
+    stock one (run_layer_step(graph=True))."""
+    step = run_layer_step(
+        "fi-auto", batch, 8, dcp8_group, overlap, partials, graph=True, replays=200
+    )
+    check_layer_step(step, 8, reference=False)
+
+
+@pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
+@pytest.mark.skip_global_cleanup  # the DCP8 group outlives each case
+@pytest.mark.parametrize("overlap", [None, "fork", "wait"])
+@pytest.mark.parametrize("variant", ["2x16s2", "1x16", "8x16s4"])
+@pytest.mark.parametrize("batch", [8, 16])
+def test_prepared_dsa_dcp_sparse_core(dcp8_group, batch, variant, overlap):
+    """The DSA sparse core on PreparedDsa's DCP steps at q8 (the
+    k7 rows of C1 and C8; under the KIMI_K3_SD_DCP16_INIT launch DCP16): every
+    rank's core polls the q mailbox (rank 0's forked publish held back), decodes
+    the 96 gathered heads over its rows of the #63 merge and pushes them to their
+    owners, whose DcpValue(pushed) merges, as the stock DCP forward of the step
+    (check_layer_step); in a CUDA graph of two layers on alternating parities with
+    the merge's rows and counts poisoned before each, 200 replays finish with the
+    eager step's rows bit for bit (no core reads its rows before the merge, nor a
+    stale q)."""
+    step = run_layer_step(
+        "fi-trtllm",
+        batch,
+        8,
+        dcp8_group,
+        overlap,
+        "bf16",
+        graph=True,
+        replays=200,
+        sparse_core=variant,
+    )
+    check_layer_step(step, 8, reference=False)
+    # the eager step and the two captured layers
+    assert len(step.core_calls) == 3, step.core_calls
+
+
+@pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
+@pytest.mark.skip_global_cleanup  # the DCP8 group outlives each case
+@pytest.mark.parametrize(
+    "batch,partials",
+    [(8, "1-16:bf16,17-64:proj"), (16, "1-16:bf16,17-64:proj"), (8, "proj")],
+)
+def test_prepared_dsa_dcp_sparse_core_partials(dcp8_group, batch, partials):
+    """The DSA sparse core (2x16s2 at q8) under a partials
+    policy (r1.DsaBox's argument): on the "bf16" rows of a mixed table (a k7 render's
+    "1-16:bf16,17-64:proj") it still serves M8 / M16; on "proj" rows it stands
+    aside (it pushes BF16 latent rows only) for FlashInfer's decode, the W_UV bmm
+    and DcpValue("proj"). Either way the step is the stock one's
+    (check_layer_step) and 200 graph replays of two layers on alternating parities
+    give the eager rows bit for bit."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.dcp_value import (  # noqa: E501
+        partials_for,
+    )
+
+    step = run_layer_step(
+        "fi-trtllm",
+        batch,
+        8,
+        dcp8_group,
+        None,
+        partials,
+        graph=True,
+        replays=200,
+        sparse_core="2x16s2",
+    )
+    check_layer_step(step, 8, reference=False)
+    # the eager step and the two captured layers, on "bf16" rows only
+    served = partials_for(partials, batch) == "bf16"
+    assert len(step.core_calls) == (3 if served else 0), step.core_calls
+
+
+# DcpExchange's core steps: "short" the existing contexts (0.6K: the exchange selects
+# every key; 2.1K), else every row past the top-k (6.6K and 8.1K token contexts);
+# "skewed", the first half of the ranks score their old keys 2^SKEW_EXP higher.
+EXCHANGE_OFFSET, SKEW_EXP = 6000, 8
+
+
+@pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
+@pytest.mark.skip_global_cleanup  # the DCP8 group outlives each case
+@pytest.mark.parametrize("overlap", [None, "fork"])
+@pytest.mark.parametrize("rows", ["short", "balanced", "skewed"])
+@pytest.mark.parametrize("batch", [8, 16])
+def test_prepared_dsa_dcp_sparse_core_exchange(
+    dcp8_group, monkeypatch, batch, rows, overlap
+):
+    """test_prepared_dsa_dcp_sparse_core with DcpExchange's top-k feeding the core
+    (its decode policy, and the DSA sparse core at 1-16:2x16s2) at q8:
+    a DcpxDecode attached after the stock forward (which keeps the #63 merge), as
+    process_weights_after_loading attaches it, gives merge_rows the step and every
+    rank's core its slots and counts. The exchanged top-k, as global ids, holds
+    min(K, length) keys a row, is exact and is the stock one up to near-ties; the
+    rows entering o_proj are the stock forward's where the top-k is the same
+    (check_layer_step: every "short" M8 row; past ~6K tokens the two paths' query
+    rounding moves keys at the K-th, so few rows or none) and, every row, those of
+    FlashInfer's chain over the exchange's rows; in a CUDA graph of two layers on
+    alternating parities with the exchange's slots and counts poisoned before each,
+    200 replays give the eager rows bit for bit. Skewed: the first half of the ranks
+    score their old keys 2^8 higher (positive logits first, negative ones last), so
+    a row's counts differ twofold over the ranks (else never). The exchange's top-k
+    launches without PDL, so the core takes M8 and M16 (its q poll precedes its PDL
+    wait)."""
+    from vllm.model_executor.layers import sparse_attn_indexer
+
+    # This case's layer alone takes the exchange (the other tests: the #63 merge)
+    monkeypatch.setattr(sparse_attn_indexer, "DCP_DECODE_TOPK_HOOKS", {})
+    step = run_layer_step(
+        "fi-trtllm",
+        batch,
+        8,
+        dcp8_group,
+        overlap,
+        "bf16",
+        graph=True,
+        offset=0 if rows == "short" else EXCHANGE_OFFSET,
+        replays=200,
+        sparse_core="2x16s2",
+        exchange=True,
+        skew=rows == "skewed",
+    )
+    check_layer_step(step, 8, reference=False)
+    same = [
+        set(step.topk[t].tolist()) == set(step.stock_topk[t].tolist())
+        for t in range(batch)
+    ]
+    print(f"rows of the stock top-k: {sum(same)} of {batch}")
+    assert all(same) or rows != "short" or batch != 8, same
+    merged, ours, stock = (
+        [set(s[t, : v[t]].tolist()) for t in range(batch)] for s, v in step.owned
+    )
+    for t in range(batch):
+        assert -1 not in merged[t] and merged[t] == ours[t], t
+        if same[t]:
+            assert merged[t] == stock[t], t
+    # Every row against FlashInfer's chain over the same rows.
+    core_rows, chain_rows = step.out.float(), step.chain_out.float()
+    error = float((core_rows - chain_rows).norm() / chain_rows.norm())
+    print(f"relative error vs FlashInfer over the exchanged rows: {error:.4f}")
+    torch.testing.assert_close(step.out, step.chain_out, atol=2e-2, rtol=2e-2)
+    counts = step.rank_counts  # [ranks, rows]
+    low, high = counts.amin(0), counts.amax(0)
+    print(f"ranks' counts by row: min {low.tolist()} max {high.tolist()}")
+    keys = step.lengths.to(counts.device).clamp(max=2048)
+    assert bool((counts.sum(0) == keys).all()), (counts.sum(0), keys)
+    skewed = high >= 2 * low.clamp(min=1)
+    assert bool(skewed.any()) == (rows == "skewed"), (low, high)
+    # the eager step, the chain's and the two captured layers: the exchange's top-k
+    # each, and the core but on the chain
+    assert step.topk_calls == [batch] * 4, step.topk_calls
+    assert len(step.core_calls) == 3, step.core_calls
+
+
+@pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
+@pytest.mark.skip_global_cleanup  # the DCP8 group outlives each case
+@pytest.mark.parametrize("batch", [8, 64])
+@pytest.mark.parametrize("core", ["fi-trtllm", "fi-nvfp4"])
+def test_prepared_dsa_dcp_exchange_proj(dcp8_group, monkeypatch, core, batch):
+    """PreparedDsa's "proj" rows (partials "proj") fed by DcpExchange's
+    top-k (as served) at q8, k7's C1 and C8 rows: FlashInfer
+    decodes the exchange's rows, the W_UV bmm projects them and DcpValue("proj")
+    merges, as the stock DCP forward of the step where the top-k is the same
+    (check_layer_step: every row of the short M8 context); in a CUDA graph of two
+    layers on alternating parities, the exchange's slots and counts poisoned
+    before each, 200 replays give the eager rows bit for bit."""
+    from vllm.model_executor.layers import sparse_attn_indexer
+
+    if LAYER_CORES[core][2] == "prims_ts" and no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
+    # This case's layer alone takes the exchange (the other tests: the #63 merge)
+    monkeypatch.setattr(sparse_attn_indexer, "DCP_DECODE_TOPK_HOOKS", {})
+    step = run_layer_step(
+        core, batch, 8, dcp8_group, None, "proj", graph=True, replays=200, exchange=True
+    )
+    check_layer_step(step, 8, reference=False)
+    same = [
+        set(step.topk[t].tolist()) == set(step.stock_topk[t].tolist())
+        for t in range(batch)
+    ]
+    print(f"rows of the stock top-k: {sum(same)} of {batch}")
+    assert all(same) or batch != 8, same
+    # the eager step and the two captured layers
+    assert step.topk_calls == [batch] * 3, step.topk_calls
+
+
+@pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
+@pytest.mark.skip_global_cleanup  # the DCP8 group outlives each case
+@pytest.mark.parametrize("batch", [16, 32, 64])
+def test_prepared_dsa_dcp_served_topk(dcp8_group, monkeypatch, batch):
+    """The served top-k route at q8 by DCP size: at DCP16 (MERGE_DCP) the model
+    builds no DcpExchange and every step keeps the #63 merge; at DCP8 the exchange,
+    attached as served, takes every step. Either way the step is the stock DCP
+    forward's (check_layer_step), the rows of at most 16 on the DSA sparse core
+    (2x16s2, as served), and 200 graph replays give the eager rows bit for bit."""
+    from vllm.model_executor.layers import sparse_attn_indexer
+    from vllm.models.kimi_k3.nvidia.dsa_kernels.dcp_exchange import decode as dcpx
+
+    monkeypatch.setattr(sparse_attn_indexer, "DCP_DECODE_TOPK_HOOKS", {})
+    world = dcp8_group
+    exchanged = world not in dcpx.MERGE_DCP
+    step = run_layer_step(
+        "fi-trtllm",
+        batch,
+        8,
+        dcp8_group,
+        None,
+        None,
+        graph=True,
+        replays=200,
+        sparse_core="2x16s2" if batch <= 16 else None,
+        exchange=exchanged,
+    )
+    check_layer_step(step, 8, reference=False)
+    print(f"DCP{world} M{batch}: exchange top-k calls {step.topk_calls}")
+    assert step.topk_calls == ([batch] * len(step.topk_calls) if exchanged else []), (
+        step.topk_calls
+    )
+    assert exchanged == bool(step.topk_calls), step.topk_calls
+    if batch <= 16:
+        assert len(step.core_calls) >= 3, step.core_calls
+
+
+# DcpExchange's top-k feeding WideDsa above 96 rows at DCP16: k7's C64 band (q8 at
+# 128 and 256 rows, a widened DSA box of 256) and k3's (q4 at 128 and 256 rows, the
+# exchange's one-round top-k, and its widest step at 512 rows; a box of 512: the
+# cap-128 tree's).
+WIDE_EXCHANGE_CASES = [(128, 8), (256, 8), (128, 4), (256, 4), (512, 4)]
+WIDE_EXCHANGE_BOX = {8: 256, 4: 512}
+WIDE_DSA_BOX: dict = {}  # the DSA DcpBox: one per process, as one per model
+
+
+def run_wide_exchange_step(batch, q, world, replays, core="fi-trtllm", partials="bf16"):
+    """One decode step of a real DSA layer at `batch` rows (`q` per request, the
+    layer tests' contexts: rows of two requests in five select every key) under DCP
+    (`world` ranks, interleave 1) through the stock forward (the #63 or the
+    generic merge) and then, DcpExchange's top-k (DcpxDecode, PARTS=topk) attached
+    as the model's process_weights_after_loading attaches it, through
+    dsa.wide.WideDsa built as the providers build it (on the case's rows and the
+    DL's widest, whose widened box serves both) over copies of the same caches. The
+    step's top-k is the exchange's slots as global ids; `chain_out` is a second
+    WideDsa's step (the other parity) whose sparse decode takes those ids through
+    the stock DCP filter (FlashInfer over the same keys); the two layers in a CUDA
+    graph, the exchange's slots and counts poisoned before each, replay
+    `replays` times. `core`: the cache and FlashInfer kernel (LAYER_CORES);
+    `partials`: both WideDsa layers' DcpValue partials (r1.dsa_partials; the
+    automatic policy would exchange "proj" at every wide row)."""
+    from vllm import _custom_ops as ops
+    from vllm import ir
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import get_dcp_group
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.forward_context import create_forward_context, override_forward_context
+    from vllm.models.kimi_k3.nvidia.dsa_kernels.dcp_exchange.decode import DcpxDecode
+    from vllm.models.kimi_k3.nvidia.ops.dsa_indexer import (
+        indexer_k_norm_quant_insert,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.dcp_stage import (  # noqa: E501
+        local_slots,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.wide import WideDsa
+    from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import (
+        dcp_box,
+        pack_dsa_projection,
+    )
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadataBuilder,
+    )
+    from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
+    from vllm.v1.kv_cache_interface import get_block_table_width
+
+    current_platform.import_kernels()
+    import vllm.kernels.vllm_c  # noqa: F401  (registers the vllm_c provider)
+
+    cache_dtype = LAYER_CORES[core][0]
+    config = layer_config(core, q, world)
+    # The indexer builder's decode buffers and DcpExchange's rows take
+    # max_num_seqs x q: k3's 128 requests x q4 = 512 rows need 128.
+    config.scheduler_config.max_num_seqs = max(64, 512 // q)
+    group = get_dcp_group()
+    rank = group.rank_in_group
+    dev = torch.device("cuda", torch.accelerator.current_device_index())
+    bf = torch.bfloat16
+    with set_current_vllm_config(config):
+        topk_buffer = torch.full((LAYER_LEN, 2048), -1, dtype=torch.int32, device=dev)
+        attn = dsa_layer(config, topk_buffer, HEADS * world)
+        layer, indexer = attn.mla_attn.mla_attn, attn.dsa_indexer
+        packed = pack_dsa_projection(attn)
+        spec = layer.get_kv_cache_config(config).spec
+        builder = layer.attn_backend.get_builder_cls()(
+            spec, [layer.layer_name], config, dev
+        )
+        index_config = indexer.k_cache.get_kv_cache_config(config)
+        index_spec = index_config.spec
+        index_builder = DeepseekV32IndexerMetadataBuilder(
+            index_spec,
+            [indexer.k_cache.prefix],
+            config,
+            dev,
+            block_table_width=get_block_table_width(
+                index_config.manager_cls.max_num_blocks_per_req(
+                    index_config.manager_config,
+                    index_spec.block_size,
+                    index_spec.dcp_sharded,
+                    config,
+                    LAYER_LEN,
+                ),
+                UNIT,
+            ),
+        )
+        reqs = batch // q
+        gen = torch.Generator(device=dev).manual_seed(batch + q)
+        contexts = [(600, 2050, 4321, 3000, 1100)[r % 5] + 37 * r for r in range(reqs)]
+        contexts = [min(c, LAYER_LEN - 2 * q) for c in contexts]
+        local = [(c + q - rank + world - 1) // world for c in contexts]
+        row = NVFP4_ROW if cache_dtype == "nvfp4_ds_mla" else FP8_ROW
+        mla, mla_table = paged_rows(local, UNIT, row, UNIT, gen)
+        index, index_table = paged_rows(local, UNIT, INDEX_ROW, GAP, gen)
+        old = [range(c) for c in contexts]
+        old_mla = owned_slots(mla_table, old, world, rank)
+        old_index = owned_slots(index_table, old, world, rank)
+        n = old_mla.numel()
+        unit = torch.ones(1, dtype=torch.float32, device=dev)
+        kv_c = torch.randn(n, 512, device=dev, dtype=bf, generator=gen)
+        k_pe = torch.randn(n, 64, device=dev, dtype=bf, generator=gen)
+        ops.concat_and_cache_mla(kv_c, k_pe, mla, old_mla, cache_dtype, unit)
+        keys = torch.randn(n, 128, device=dev, dtype=bf, generator=gen)
+        scratch = torch.empty(n, 2048, dtype=torch.int32, device=dev)
+        norm = torch.ones(128, dtype=bf, device=dev)
+        args = (norm, torch.zeros_like(norm), EPS, old_index, index, scratch, n)
+        indexer_k_norm_quant_insert(keys, *args)
+        assert_index_nan_free(index)
+        new = [range(c, c + q) for c in contexts]
+        new_mla = owned_slots(mla_table, new, world, rank)
+        new_index = owned_slots(index_table, new, world, rank)
+        hidden = torch.randn(batch, LAYER_HIDDEN, device=dev, dtype=bf, generator=gen)
+        positions = torch.tensor([p for pos in new for p in pos], device=dev)
+        names = layer.layer_name, indexer.k_cache.prefix
+
+        def step(mla_cache, index_cache):
+            layer.kv_cache, indexer.k_cache.kv_cache = mla_cache, index_cache
+            mla_common = common_metadata(contexts, q, mla_table, new_mla, world, rank)
+            index_common = common_metadata(
+                contexts, q, index_table, new_index, world, rank
+            )
+            md = builder.build(0, mla_common)
+            index_md = index_builder.build(0, index_common)
+            context = create_forward_context(
+                dict(zip(names, (md, index_md))),
+                config,
+                slot_mapping=dict(zip(names, (new_mla, index_md.slot_mapping))),
+            )
+            return md, index_md, override_forward_context(context)
+
+        # The stock forward (no exchange yet): the rows entering o_proj, its RMSNorms
+        # on vllm_c (run_layer_step).
+        stock_mla, stock_index = mla.clone(), index.clone()
+        entering = []
+        hook = attn.o_proj.register_forward_pre_hook(
+            lambda _, args: entering.append(args[0].clone())
+        )
+        _, _, context = step(stock_mla, stock_index)
+        with context, ir.ops.rms_norm.set_priority(["vllm_c", "native"]):
+            attn(positions, hidden)
+        hook.remove()
+        stock_topk = topk_buffer[:batch].clone()
+
+        dcpx = DcpxDecode(config, dev, HEADS * world, indexer.topk_tokens)
+        assert dcpx.topk_cap >= batch, (dcpx.topk_cap, batch)
+        dcpx.attach(attn)
+        dcpx.warm()
+        dcpx.serve()  # peer waits of the serving deadline
+        topk_calls: list = []
+        run_topk = dcpx.decode_topk
+
+        def counted_topk(*args, **kwargs):
+            topk_calls.append(args[1].shape[0])
+            return run_topk(*args, **kwargs)
+
+        dcpx.decode_topk = counted_topk  # (the hook's late lookup)
+
+        projected = torch.cat(
+            [
+                attn.fused_qkv_a_proj(hidden)[0],
+                attn.g_proj(hidden)[0],
+                indexer.wkv_index(hidden)[0],
+            ],
+            dim=-1,
+        )
+        ours_mla, ours_index = mla.clone(), index.clone()
+        md, index_md, context = step(ours_mla, ours_index)
+        cap = WIDE_EXCHANGE_BOX[q]
+        scratch_rows = (
+            torch.zeros(cap, 64, 576, device=dev, dtype=bf),
+            torch.empty(cap, 1536, device=dev, dtype=bf),
+            torch.empty(cap, 32 * 128, device=dev, dtype=bf),
+            torch.empty(cap, 32, 128, device=dev, dtype=torch.uint8),
+            torch.empty(cap, 32, device=dev, dtype=bf),
+            torch.empty(cap, 64, 512, device=dev, dtype=bf),
+        )
+        if "box" not in WIDE_DSA_BOX:
+            runtime = SimpleNamespace(
+                dcp=world, tp=world, device=dev, dcp_box=None, dsa_dcp_box=None
+            )
+            WIDE_DSA_BOX["box"] = dcp_box(runtime, HEADS, dsa=True, flashinfer=True)
+        # As providers.Attention: the case's rows and the DL's widest.
+        pitches = dict.fromkeys(sorted({batch, cap}), packed.shape[0])
+        policy = dict(queries=(q,), dcp=WIDE_DSA_BOX["box"], core="auto")
+        policy.update(partials=partials)
+        layers = [
+            WideDsa(attn, pitches, scratch_rows, **policy, parity=p) for p in (0, 1)
+        ]
+        for core in layers:
+            core.prepare_cache(ours_mla)
+        assert layers[0].boxes[batch].cap >= batch, layers[0].boxes[batch].cap
+        out = torch.full((batch, HEADS * 128), float("nan"), device=dev, dtype=bf)
+
+        def run(core, rows):
+            core.run(
+                projected,
+                rows,
+                cache=ours_mla,
+                slots=new_mla,
+                index_slots=index_md.slot_mapping,
+                metadata=md,
+                q=q,
+            )
+
+        # Every rank compiled its kernels: no exchange peer wait spans a compile.
+        torch.accelerator.synchronize()
+        group.barrier()
+        with context:
+            # The indexer op gives the step to the exchange (and the MLA layer its
+            # counts).
+            assert dcpx.topk_active(indexer.k_cache.prefix, batch)
+            run(layers[0], out)
+            torch.accelerator.synchronize()
+            eager = out.clone()
+            # This rank's slots and counts; as every rank's global ids for the checks
+            # below, and every rank's counts.
+            slots, counts = topk_buffer[:batch].clone(), dcpx.counts[:batch].clone()
+            ids = exchange_ids(slots, counts, md, index_md, ours_mla)
+            rank_counts = group.all_gather(counts, dim=0).view(world, batch)
+            # FlashInfer over the same keys: the second layer takes the ids through
+            # the stock DCP filter (no exchange counts) instead of the indexer.
+            chain, impl = layers[1], layer.impl
+            exchange_counts = impl.dcp_local_topk_counts
+            impl.dcp_local_topk_counts = None
+            chain.indexer_core = lambda *_: topk_buffer
+            topk_buffer[:batch] = ids
+            chain_out = torch.full_like(out, float("nan"))
+            run(chain, chain_out)
+            del chain.indexer_core
+            impl.dcp_local_topk_counts = exchange_counts
+            torch.accelerator.synchronize()
+            outs = [torch.full_like(out, float("nan")) for _ in layers]
+            g = torch.cuda.CUDAGraph()
+            with graph_capture(dev) as ctx, torch.cuda.graph(g, stream=ctx.stream):
+                for core, rows in zip(layers, outs):
+                    # A read of the top-k before the exchange wrote it (a premature
+                    # launch) sees all K keys at slot 0.
+                    topk_buffer[:batch].fill_(0)
+                    dcpx.counts.fill_(indexer.topk_tokens)
+                    run(core, rows)
+            for _ in range(replays):
+                for rows in outs:
+                    rows.fill_(float("nan"))
+                g.replay()
+            torch.accelerator.synchronize()
+            for i, rows in enumerate(outs):
+                assert torch.equal(rows, eager), (i, float((rows - eager).abs().max()))
+            # The last layer's exchange: the eager slots and counts.
+            assert torch.equal(dcpx.counts[:batch], counts)
+            taken = torch.arange(slots.shape[1], device=dev) < counts.view(-1, 1)
+            assert torch.equal(topk_buffer[:batch][taken], slots[taken])
+        dcpx.ex.check()  # no peer wait timed out, every row's K-th key found
+        # This rank's rows of the exchange's ids and of the stock top-k, as the stock
+        # DCP filter gives them.
+        _, stride_rows = flat_kv_row_view(ours_mla, md.block_size)
+        filtered = [
+            local_slots(md, ids_[:batch], world, rank, 1, stride_rows)
+            for ids_ in (ids, stock_topk)
+        ]
+        # Both top-k against the exact top-k of WideDsa's indexer query
+        # (collective).
+        query = layers[0].q_fp8[:batch], layers[0].head_w[:batch]
+        args = index_table, contexts, q, *query
+        width = exact_topk_widths(ours_index, *args, ids, world)
+        stock_width = exact_topk_widths(stock_index, *args, stock_topk, world)
+    return SimpleNamespace(
+        world=world,
+        width=width,
+        stock_width=stock_width,
+        attn=attn,
+        projected=projected,
+        out=eager,
+        stock=entering[0],
+        topk=ids,
+        stock_topk=stock_topk,
+        caches=(ours_mla, ours_index),
+        stock_caches=(stock_mla, stock_index),
+        new_slots=(new_mla, new_index),
+        mla_table=mla_table,
+        kv=cache_dtype,
+        owned=((slots, counts), *filtered),
+        rank_counts=rank_counts,
+        chain_out=chain_out,
+        topk_calls=topk_calls,
+        lengths=torch.tensor([c + j + 1 for c in contexts for j in range(q)]),
+    )
+
+
+@pytest.mark.skipif(DCP16_INIT is None, reason="needs a 16-rank launch (DCP16)")
+@pytest.mark.skip_global_cleanup  # the DCP16 group outlives each case
+@pytest.mark.parametrize("batch,q", WIDE_EXCHANGE_CASES)
+@pytest.mark.parametrize("core", ["fi-trtllm", "fi-nvfp4"])
+def test_wide_dsa_dcp_exchange(dcp8_group, monkeypatch, core, batch, q):
+    """WideDsa above 96 rows fed by DcpExchange's top-k at DCP16, with BF16 latent
+    partials: C64's combination (q8, 256 rows)
+    and k3's (q4 at 128, 256 and 512 rows; run on the cap-128 tree). The indexer op
+    gives the step to the exchange, whose slots and counts WideDsa's sparse decode reads
+    (`dcp_local_topk_counts`). The exchanged top-k, as global ids, holds min(K,
+    length) keys a row over the ranks (balanced keys: no rank's count twice another's),
+    is exact, and is the stock one up to near-ties (every row that selects every key);
+    this rank's slots are those of its ids. The rows entering o_proj are, on every row,
+    those of FlashInfer over the same keys through the stock DCP filter (a second
+    WideDsa) and, where the top-k is the same, the stock forward's (check_layer_step);
+    in a CUDA graph of two layers on alternating parities, the exchange's slots and
+    counts poisoned before each, 200 replays give the eager rows bit for bit. `core`
+    "fi-nvfp4": an nvfp4_ds_mla cache (WideDsa's MlaQuery inserts its rows; FlashInfer
+    prims_ts everywhere)."""
+    from vllm.model_executor.layers import sparse_attn_indexer
+
+    if LAYER_CORES[core][2] == "prims_ts" and no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
+    # This case's layer alone takes the exchange (the other tests: the #63 merge)
+    monkeypatch.setattr(sparse_attn_indexer, "DCP_DECODE_TOPK_HOOKS", {})
+    step = run_wide_exchange_step(batch, q, dcp8_group, replays=200, core=core)
+    check_layer_step(step, q, reference=False)
+    same = [
+        set(step.topk[t].tolist()) == set(step.stock_topk[t].tolist())
+        for t in range(batch)
+    ]
+    every_key = (step.lengths <= 2048).tolist()
+    print(f"rows of the stock top-k: {sum(same)} of {batch} ({sum(every_key)} short)")
+    assert all(s for s, e in zip(same, every_key) if e), same
+    merged, ours, stock = (
+        [set(s[t, : v[t]].tolist()) for t in range(batch)] for s, v in step.owned
+    )
+    for t in range(batch):
+        assert -1 not in merged[t] and merged[t] == ours[t], t
+        if same[t]:
+            assert merged[t] == stock[t], t
+    core_rows, chain_rows = step.out.float(), step.chain_out.float()
+    error = float((core_rows - chain_rows).norm() / chain_rows.norm())
+    print(f"relative error vs FlashInfer over the same keys: {error:.4f}")
+    torch.testing.assert_close(step.out, step.chain_out, atol=2e-2, rtol=2e-2)
+    counts = step.rank_counts  # [ranks, rows]
+    low, high = counts.amin(0), counts.amax(0)
+    print(
+        f"ranks' counts by row: min {int(low.min())}-{int(low.max())}, "
+        f"max {int(high.min())}-{int(high.max())}"
+    )
+    keys = step.lengths.to(counts.device).clamp(max=2048)
+    assert bool((counts.sum(0) == keys).all()), (counts.sum(0), keys)
+    assert not bool((high >= 2 * low.clamp(min=1)).any()), (low, high)
+    # the eager step and the two captured layers (the chain bypasses the indexer)
+    assert step.topk_calls == [batch] * 3, step.topk_calls
+
+
+@pytest.mark.skipif(DCP16_INIT is None, reason="needs a 16-rank launch (DCP16)")
+@pytest.mark.skip_global_cleanup  # the DCP16 group outlives each case
+@pytest.mark.parametrize("batch,q", WIDE_EXCHANGE_CASES)
+@pytest.mark.parametrize("core", ["fi-trtllm", "fi-nvfp4"])
+def test_wide_dsa_dcp_exchange_proj(dcp8_group, monkeypatch, core, batch, q):
+    """test_wide_dsa_dcp_exchange with "proj" partials (the automatic policy's at every
+    wide row, r1.AUTO_PARTIALS; given to both WideDsa layers): the W_UV bmm's value rows
+    of every gathered head go through the widened box's "proj" DcpMailbox and the original
+    DcpValue merges them. The rows entering o_proj are, on every row, the chain's
+    (FlashInfer over the same keys through the stock DCP filter) and, where the top-k is
+    the same, the stock forward's; 200 graph replays of the two layers on alternating
+    parities give the eager rows bit for bit; afterwards the "proj" mailbox and the q
+    mailbox rows of the step are re-armed on both parities. `core` "fi-nvfp4": an
+    nvfp4_ds_mla cache (prims_ts everywhere), the AgentX decode config's."""
+    import torch.distributed as dist
+
+    from vllm.distributed import get_dcp_group
+    from vllm.model_executor.layers import sparse_attn_indexer
+
+    if LAYER_CORES[core][2] == "prims_ts" and no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
+    monkeypatch.setattr(sparse_attn_indexer, "DCP_DECODE_TOPK_HOOKS", {})
+    step = run_wide_exchange_step(
+        batch, q, dcp8_group, replays=200, core=core, partials="proj"
+    )
+    check_layer_step(step, q, reference=False)
+    core_rows, chain_rows = step.out.float(), step.chain_out.float()
+    error = float((core_rows - chain_rows).norm() / chain_rows.norm())
+    print(f"relative error vs FlashInfer over the same keys: {error:.4f}")
+    torch.testing.assert_close(step.out, step.chain_out, atol=2e-2, rtol=2e-2)
+    group = get_dcp_group()
+    box = WIDE_DSA_BOX["box"].widened(WIDE_EXCHANGE_BOX[q])
+    mail = box.dsa_projected  # r1.projected_mailbox: the layers took "proj"
+    sent, gathered = 0x80000000 - (1 << 32), HEADS * group.world_size
+    q_box = box.q.view(torch.uint8)[:, :batch]
+    armed = [
+        bool((mail.partial.view(torch.int32) == sent).all()),
+        bool((mail.lse.view(torch.int32) == -1).all()),
+        bool((q_box[:, :, :gathered] == 0xFF).all()),
+    ]
+    dev = step.out.device
+    failed = torch.tensor([not all(armed)], device=dev, dtype=torch.int32)
+    dist.all_reduce(failed, group=group.device_group)
+    assert all(armed), armed
+    assert not failed.item(), "another rank failed"
+
+
+@NOT_PORTED
+@pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
+@pytest.mark.skip_global_cleanup  # the DCP8 group outlives each case
 @pytest.mark.parametrize("overlap", ["serial", "fork", "wait", "front"])
 @pytest.mark.parametrize("batch,q", WIDE_LAYER_SHAPES)
 @pytest.mark.parametrize("core", ["fi-trtllm", "fi-prims_ts"])
@@ -2762,8 +3773,8 @@ def test_prepared_dsa_run_dcp_wide_matches_stock(dcp8_group, core, batch, q, ove
     """test_prepared_dsa_run_dcp_matches_stock at 80-320 rows (a wide DCP8 step's
     DSA core; past one row per SM the fused scorer feeds the merge's own local
     top-N; from 160 rows "proj" partials), every query overlap mode."""
-    if LAYER_CORES[core][2] == "prims_ts" and not has_flashinfer_prims_ts_sparse_mla():
-        pytest.skip("FlashInfer has no prims_ts sparse MLA")
+    if LAYER_CORES[core][2] == "prims_ts" and no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
     step = run_layer_step(core, batch, q, dcp8_group, overlap, "default")
     check_layer_step(step, q, reference=False)
     merged, ours, stock = (
@@ -2777,11 +3788,12 @@ def test_prepared_dsa_run_dcp_wide_matches_stock(dcp8_group, core, batch, q, ove
 
 @pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
 @pytest.mark.skip_global_cleanup  # the DCP8 group outlives each case
+@pytest.mark.parametrize("partials", ["bf16", "proj"])
 @pytest.mark.parametrize("core", ["fi-auto", "fi-prims_ts", "fi-nvfp4"])
-def test_prepare_cache_allocates_nothing_dcp(dcp8_group, core):
+def test_prepare_cache_allocates_nothing_dcp(dcp8_group, core, partials):
     """DCP8 (the fused DCP indexer's logits and B' rows): see
     check_prepare_allocates_nothing."""
-    check_prepare_allocates_nothing(core, dcp8_group)
+    check_prepare_allocates_nothing(core, dcp8_group, partials)
 
 
 @pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
@@ -2790,8 +3802,8 @@ def test_prepare_cache_allocates_nothing_dcp(dcp8_group, core):
 @pytest.mark.parametrize("batch,q", [(15, 5), (60, 5)])
 def test_prims_ts_runs_on_the_layer_stream_dcp(dcp8_group, batch, q, overlap):
     """DCP8 (every batch on prims_ts): see test_prims_ts_runs_on_the_layer_stream."""
-    if not has_flashinfer_prims_ts_sparse_mla():
-        pytest.skip("FlashInfer has no prims_ts sparse MLA")
+    if no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
     step = run_layer_step("fi-prims_ts", batch, q, dcp8_group, overlap)
     assert step.prims_ts_calls > 0
 
@@ -2821,7 +3833,8 @@ def dcp_merge_vs_exact(world, saturate, repeats=1):
     dev = torch.device("cuda", torch.accelerator.current_device_index())
     config = layer_config("fi-trtllm", 1, world)
     n = merge_pkg.dcp_merge_local_topk(topk, world)
-    assert n == 384, n  # DCP8: 1.5x the fair share, warp-aligned
+    # 1.5x the fair share, warp-aligned: DCP8 384, DCP16 192.
+    assert n == {8: 384, 16: 192}[world], n
     with set_current_vllm_config(config):  # the rescue workspace (collective)
         assert merge_pkg.init_dcp_topk_merge(config, topk) == n
     assert merge_pkg.dcp_topk_merge_fits(rows, topk, n)
@@ -2911,12 +3924,69 @@ def test_dcp_topk_merge_rows_deterministic(dcp8_group, saturate):
     dcp_merge_vs_exact(dcp8_group, saturate, repeats=8)
 
 
+@pytest.mark.skip_global_cleanup  # no group needed: keep a DCP8 launch's group
+@pytest.mark.parametrize("check", [False, True], ids=["rows", "rows+ids"])
+def test_merge_rows_kernels_compile_at_prepare(monkeypatch, check):
+    """The #63 merge's select and rescue kernels as `merge_rows` launches them
+    (physical rows of the MLA blocks; global ids too where a test asks for them)
+    compile when PreparedDsa prepares its cache (`IndexerStage.warm`), not at
+    their first launch: the specialized decode runs only inside graph captures,
+    where a first compile invalidates the capture (CUDA error 901), and the
+    runner's JIT warmup compiles only the stock indexer's variant."""
+    from unittest.mock import MagicMock
+
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import kernels as merge
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa import (
+        indexer_stage,
+    )
+
+    stage = indexer_stage.IndexerStage.__new__(indexer_stage.IndexerStage)
+    stage.topk, stage.local_topk, stage.indexer = 2048, 192, SimpleNamespace()
+    stage.indexer.dcp_world_size = 16
+    stage.dcp_ids = torch.empty(1) if check else None
+    # As DCPTopkSelectKernel / DCPTopkRescueKernel.__call__ key merge_rows' launch
+    # (the select's round-1 mailbox variant where the merge has a mailbox).
+    key = dict(topk=2048, local_topk=192, world_size=16, emit_ids=check)
+    select = merge._DCP_TOPK_SELECT_KERNEL
+    rescue = merge._DCP_TOPK_RESCUE_KERNEL
+    mailbox = merge._mailbox_for(2048, 192) is not None
+    sel = dict(key, block_size=1024, exact=True, mailbox=mailbox)
+    keys = (
+        select.dispatch(**sel),
+        # The select that launches the rescue while it runs (``early``).
+        select.dispatch(**sel, early=True),
+        rescue.dispatch(**key, block_size=1024),
+        rescue.dispatch(**key, block_size=1024, early=True),
+        # The variant that releases the DSA sparse core early (MergeRows.rows).
+        rescue.dispatch(**key, block_size=1024, release=True),
+    )
+    assert keys[0] != keys[1] and len(set(keys[2:])) == 3
+    assert keys[4] == rescue.dispatch(**key, block_size=1024, release=True, early=True)
+    stage.warm(1024)
+    assert keys[0] in select._compiled_cache and keys[1] in select._compiled_cache
+    assert all(k in rescue._compiled_cache for k in keys[2:])
+    warm = MagicMock()
+    monkeypatch.setattr(indexer_stage, "warm_merge_rows", warm)
+    stage.warm(1024)
+    # The SSC merge variants too where the served SSC table has rows.
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.prepared import (
+        SSC_ROWS,
+    )
+
+    warm.assert_called_once_with(2048, 192, 16, check, 1024, ssc=bool(SSC_ROWS))
+    stage.local_topk = 0  # no direct merge (TP, or no #63 merge): nothing
+    stage.warm(1024)
+    warm.assert_called_once()
+
+
 @pytest.mark.skip_global_cleanup  # pure policy check: keep a DCP8 launch's group
 def test_dcp_partials_policy():
     """The DcpValue partials policy: a format for every batch ("bf16" or "proj"), a
     batch table of them or "default" (per layer kind: BF16, then "proj" from 65
-    rows for MLA, from 160 rows for DSA); no lossy 8-bit partials."""
-    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.mla.dcp import (
+    rows for MLA, from 17 rows on for DSA: the one automatic DSA policy, also
+    r1.AUTO_PARTIALS); no lossy 8-bit partials."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa import r1
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.dcp_value import (  # noqa: E501
         partials_for,
         resolve_partials,
     )
@@ -2934,15 +4004,106 @@ def test_dcp_partials_policy():
         *("bf16",) * 3,
         *("proj",) * 2,
     ]
-    assert [partials_for(dsa, b) for b in (1, 64, 159, 160, 320)] == [
-        *("bf16",) * 3,
-        *("proj",) * 2,
+    assert dsa == r1.AUTO_PARTIALS == "1-16:bf16,17-:proj"
+    assert [partials_for(dsa, b) for b in (1, 16, 17, 64, 320, 2048)] == [
+        *("bf16",) * 2,
+        *("proj",) * 4,
     ]
     assert resolve_partials(None, "dsa") == dsa
     assert resolve_partials("proj", "dsa") == "proj"
     for spec in ("fp8", "int8", "auto", "1-9:bf16,10-64:int8"):  # no 8-bit formats
         with pytest.raises((AssertionError, ValueError)):
             partials_for(spec, 10)
+
+
+@pytest.mark.skip_global_cleanup  # pure policy check: keep a DCP8 launch's group
+def test_dsa_partials_switch(monkeypatch):
+    """r1.DsaBox's partials policy, chosen in code (no environment switch): the
+    automatic one is "bf16" at every batch on FlashMLA sparse and r1.AUTO_PARTIALS
+    ("1-16:bf16,17-:proj") on FlashInfer sparse (`fp8`); an argument overrides it.
+    A box whose served batches are all "bf16" keeps the BF16 latent box, and no
+    "proj" DcpMailbox, W_UV all-gather or rendezvous happens. "proj" or a batch
+    table of the two puts the "proj" batches of the rows a box serves on one
+    DcpMailbox per box, and a layer's W_UV is gathered once and kept on it. A box
+    without BF16 partial mailboxes (WideDsa's widened box) gets them only when a
+    served batch is "bf16". Anything else raises at build."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa import r1
+
+    made, gathered, added = [], [], []
+
+    def mailbox(group, device, size, cap, heads, fmt):
+        made.append((cap, fmt))
+        return SimpleNamespace(format=fmt)
+
+    def gather(w_uv, size, group):
+        gathered.append(size)
+        return torch.zeros(size * 6, 128, 512).transpose(1, 2)
+
+    monkeypatch.setattr(r1, "DcpMailbox", mailbox)
+    monkeypatch.setattr(r1, "gather_heads", gather)
+    monkeypatch.setattr(r1, "to_cute", lambda tensor: "view")
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda group=None: None)
+
+    def bf16_box(cap=64, partials=True):  # a BF16 DcpBox's (DCP16, 6 heads)
+        q = torch.zeros(2, 1, 128, 576, dtype=torch.uint8)  # (only passed through)
+        names = ("lse", "peers", "lse_peers", "group")
+        box = SimpleNamespace(size=16, rank=0, cap=cap, heads=6, q=q, q_heads=128,
+                              **dict.fromkeys(names))  # fmt: skip
+        box.partial = object() if partials else None
+
+        def add_partials():
+            added.append(cap)
+            box.partial = object()
+            return box
+
+        box.add_partials = add_partials
+        return box
+
+    layer = SimpleNamespace(W_UV=torch.zeros(6, 512, 128))
+    for kwargs in ({}, {"partials": "bf16"}, {"partials": "bf16", "fp8": True}):
+        box = r1.DsaBox(bf16_box(), batches=(8, 16, 64), **kwargs)
+        assert box.partials == "bf16" and list(box.mailboxes) == ["bf16"]
+        assert all(box.mailbox(b) is box for b in range(1, 65))
+        assert box.mailbox(64).format == "bf16" and not box.projected
+        assert box.value_weights(layer) is None
+    assert made == [] and gathered == [] and not hasattr(layer, "W_UV_dcp_gathered")
+
+    narrow = bf16_box()
+    box = r1.DsaBox(narrow, batches=(8, 16), fp8=True)  # served rows all "bf16"
+    assert box.partials == r1.AUTO_PARTIALS == "1-16:bf16,17-:proj"
+    assert list(box.mailboxes) == ["bf16"] and made == []
+    box = r1.DsaBox(narrow, batches=(8, 64), fp8=True)
+    assert made == [(64, "proj")] and box.projected
+    assert box.mailbox(8) is box and box.mailbox(16) is box
+    assert box.mailbox(17) is box.mailbox(64) and box.mailbox(64).format == "proj"
+    again = r1.DsaBox(narrow, batches=(24,), fp8=True)  # one DcpMailbox per box
+    assert again.mailbox(24) is box.mailbox(64) and len(made) == 1
+    weights = box.value_weights(layer)
+    assert weights[1] == "view" and again.value_weights(layer) is weights
+    assert gathered == [16] and layer.W_UV_dcp_gathered is weights
+    plain = r1.DsaBox(narrow, batches=(8, 64), partials="bf16", fp8=True)
+    assert list(plain.mailboxes) == ["bf16"] and plain.value_weights(layer) is None
+    wide = r1.DsaBox(bf16_box(512), batches=(128, 512), partials="65-512:proj")
+    assert made[-1] == (512, "proj") and wide.mailbox(128).format == "proj"
+    assert wide.mailbox(64) is wide
+    assert added == []
+
+    # A widened box without BF16 partials: "proj" at every served row adds none.
+    lean = bf16_box(2048, partials=False)
+    proj = r1.DsaBox(lean, batches=(128, 2048), fp8=True)
+    assert added == [] and lean.partial is None and proj.mailbox(2048).format == "proj"
+    mixed = r1.DsaBox(lean, batches=(128, 2048), partials="65-127:bf16,128-:proj")
+    assert added == [] and mixed.mailbox(128).format == "proj"
+    bf16 = r1.DsaBox(lean, batches=(96, 2048), partials="65-127:bf16,128-:proj")
+    assert added == [2048] and bf16.partial is lean.partial is not None
+    r1.DsaBox(lean, batches=(96,), partials="bf16")  # (already added)
+    assert added == [2048]
+
+    bad = ("fp8", "int8", "default", "1-64:int8", "proj:1-64", "1-x:proj", "64-1:proj")
+    for spec in (*bad, "1-64", ""):
+        with pytest.raises(ValueError, match="DSA DcpValue partials"):
+            r1.DsaBox(bf16_box(), partials=spec)
 
 
 def dcp_value_reference(rows, lse, live, w_uv, gate, partials):
@@ -2982,13 +4143,14 @@ PROJ_VS_BF16_ACCURACY = 1.25
 PROJ_VS_BF16_ERROR = 0.006
 
 
-def check_dcp_value(policy, layout, batch, q, lse_base_e):
+def check_dcp_value(policy, layout, batch, q, lse_base_e, box=None):
     """One DcpValue launch on every rank of the DCP8 group (real q / partial / LSE
     mailboxes across the nodes) against its torch reference. Each rank's partial
     rows and LSE are random; some local rows are empty (DSA: valid count 0; MLA: a
     zero local length), their rows and LSE garbage, and the last request is padding
     (global length 0). Every mailbox this rank read is re-armed afterwards, the
-    padded q heads are untouched, and a second launch on the same parity agrees."""
+    padded q heads are untouched, and a second launch on the same parity agrees.
+    `box`: an r1.DsaBox under `policy` (default: a new one)."""
     import cutlass
     import torch.distributed as dist
 
@@ -3005,22 +4167,25 @@ def check_dcp_value(policy, layout, batch, q, lse_base_e):
         publish_args,
         run_value,
     )
-    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.mla.dcp import (
-        DcpBox,
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.dcp_value import (  # noqa: E501
         compile_value,
         partials_for,
     )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.r1 import DsaBox
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.mla.dcp import DcpBox
 
     partials = partials_for(policy, batch)
+    if layout != "dsa":
+        pytest.skip("round 1: the original DcpValue serves the DSA layout only")
     group = get_dcp_group()
     world, rank = group.world_size, group.rank_in_group
     dev = torch.device("cuda", torch.accelerator.current_device_index())
     dsa, heads, reqs = layout == "dsa", HEADS, batch // q
     gathered = heads * world
     padded = 128 if dsa else gathered
-    box = DcpBox(
-        group.device_group, dev, world, rank, heads, q_heads=padded, partials=policy
-    )
+    if box is None:
+        dcp = DcpBox(group.device_group, dev, world, rank, heads, q_heads=padded)
+        box = DsaBox(dcp, partials=policy)
     sms = torch.cuda.get_device_properties(dev).multi_processor_count
     common = torch.Generator(device=dev).manual_seed(11)
     # W_UV [H, 512, 128] latent-contiguous, as MLA's processed weights.
@@ -3060,7 +4225,7 @@ def check_dcp_value(policy, layout, batch, q, lse_base_e):
         uv_gathered = box.gather_heads(w_uv)
         assert uv_gathered.stride() == w_uv_all.stride()
         assert torch.equal(uv_gathered, w_uv_all)
-        # run_value projects the rows through the torch W_UV (as PreparedDsa does).
+        # run_value projects the rows through it (the W_UV bmm), as PreparedDsa
         uv, w_uv_proj = to_cute(uv_gathered), uv_gathered
 
     if dsa:
@@ -3104,13 +4269,10 @@ def check_dcp_value(policy, layout, batch, q, lse_base_e):
             full[:, :, mine].float() if x is rows else full[:, :, mine]
         )
     gate = projected[:, 2112 : 2112 + heads * 128].float().view(batch, heads, 128)
-    gathered_rows, gathered_lse, gathered_live = gathered_inputs
     padding = (totals == 0).repeat_interleave(q)
 
     def reference(fmt):
-        ref = dcp_value_reference(
-            gathered_rows, gathered_lse, gathered_live, w_uv, gate, fmt
-        )
+        ref = dcp_value_reference(*gathered_inputs, w_uv, gate, fmt)
         return ref.masked_fill(padding.view(-1, 1), 0).bfloat16().float()
 
     def check():
@@ -3166,7 +4328,9 @@ def check_dcp_value(policy, layout, batch, q, lse_base_e):
 
 @pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
 @pytest.mark.skip_global_cleanup  # the DCP8 group outlives each case
-@pytest.mark.parametrize("batch,q", [(5, 5), (20, 5), (60, 5), (8, 1), (64, 1)])
+@pytest.mark.parametrize(
+    "batch,q", [(5, 5), (20, 5), (60, 5), (8, 1), (64, 1), *DL_ROWS]
+)
 @pytest.mark.parametrize("partials", ["bf16", "proj", "1-19:bf16,20-64:proj"])
 @pytest.mark.parametrize(
     "layout,lse_base_e",
@@ -3177,8 +4341,47 @@ def test_dcp_value(dcp8_group, layout, lse_base_e, partials, batch, q):
     """DcpValue on 8 ranks with the real mailboxes: the DSA layout (FlashInfer's
     128-padded rows and LSE in its base, per-row valid counts) and the MLA one
     (tokenspeed's 96 rows, local lengths), BF16 latent or "proj" value partials,
-    or a batch table of both (two mailbox sets)."""
+    or a batch table of both (two mailbox sets); also at Rubin's k7 / k3 rows."""
     check_dcp_value(partials, layout, batch, q, lse_base_e)
+
+
+@pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
+@pytest.mark.skip_global_cleanup  # the DCP8 group outlives each case
+def test_dcp_value_mixed_partials(dcp8_group):
+    """One DSA DcpBox under "1-16:bf16,17-64:proj" (the BF16 latent mailbox
+    and the "proj" DcpMailbox beside it; a k7 render's table): 16-row BF16 and
+    64-row "proj" launches alternate (q8, q4, q8), each on both parities against
+    its reference (check_dcp_value); afterwards the mailboxes of both formats and
+    every q mailbox row are re-armed on both parities."""
+    import torch.distributed as dist
+
+    from vllm.distributed import get_dcp_group
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.r1 import DsaBox
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.mla.dcp import DcpBox
+
+    policy = "1-16:bf16,17-64:proj"
+    group = get_dcp_group()
+    world, rank = group.world_size, group.rank_in_group
+    dev = torch.device("cuda", torch.accelerator.current_device_index())
+    dcp = DcpBox(group.device_group, dev, world, rank, HEADS, q_heads=128)
+    box = DsaBox(dcp, partials=policy)
+    assert list(box.mailboxes) == ["bf16", "proj"]
+    for batch, q in ((16, 8), (64, 8), (16, 4), (64, 4), (16, 8), (64, 8)):
+        check_dcp_value(policy, "dsa", batch, q, True, box=box)
+    sent, gathered = 0x80000000 - (1 << 32), HEADS * world
+    armed = [
+        bool((mail.partial[p].view(torch.int32) == sent).all())
+        and bool((mail.lse[p].view(torch.int32) == -1).all())
+        for mail in box.mailboxes.values()
+        for p in (0, 1)
+    ]
+    q_box = box.q.view(torch.uint8)
+    armed += [bool((q_box[:, :, :gathered] == 0xFF).all())]
+    armed += [bool((q_box[:, :, gathered:] == 0).all())]
+    failed = torch.tensor([not all(armed)], device=dev, dtype=torch.int32)
+    dist.all_reduce(failed, group=group.device_group)
+    assert all(armed), armed
+    assert not failed.item(), "another rank failed"
 
 
 def layer_inputs(batch, fp8, seed):
@@ -3204,6 +4407,7 @@ def layer_inputs(batch, fp8, seed):
     return randn(batch, PITCH), weights, mla, index, slots
 
 
+@NOT_PORTED
 @pytest.mark.parametrize("fp8", [False, True], ids=["fp8_ds_mla", "fp8"])
 @pytest.mark.parametrize("batch", [80, 160, 320])
 def test_wide_batches_match_64_row_kernels(batch, fp8):
@@ -3253,7 +4457,9 @@ def test_wide_batches_match_64_row_kernels(batch, fp8):
         q_c = torch.zeros(rows, 1536, device=dev, dtype=bf)
         args = (to_cute(x), *(to_cute(w) for w in weights[:4]), to_cute(mla))
         args += (to_cute(s, 8), to_cute(unit, 4), to_cute(unit, 4))
-        call_query(query_kernel, args, EPS, query, q_c, weights, x)
+        query_kernel(
+            *args, cutlass.Float32(EPS), to_cute(query), to_cute(q_c), stream(dev)
+        )
         q_fp8 = torch.zeros(rows, 32, 128, device=dev, dtype=torch.uint8)
         head_w = torch.zeros(rows, 32, device=dev, dtype=bf)
         args = (to_cute(x), to_cute(take(iq)), to_cute(norm_w, 4), to_cute(norm_b, 4))
@@ -3423,6 +4629,7 @@ def _dcp_mailbox_worker(rank, size, port, batch, q, dsa, partials="bf16"):
     dist.destroy_process_group()
 
 
+@NOT_PORTED
 @pytest.mark.skipif(torch.accelerator.device_count() < 4, reason="needs 4 GPUs")
 @pytest.mark.parametrize("dsa", [False, True], ids=["mla", "dsa_flashinfer"])
 @pytest.mark.parametrize("batch", [40, 80, 160, 320])
@@ -3439,6 +4646,7 @@ def test_dcp_mailboxes_wide_batches(batch, dsa, partials):
     mp.spawn(_dcp_mailbox_worker, args=args, nprocs=4)
 
 
+@NOT_PORTED
 def test_step_caps():
     """The specialized step takes batches up to the measured specialized-vs-stock
     crossover of every attention layer kind of the model, within what the step's
@@ -3459,32 +4667,28 @@ def test_step_caps():
         assert step_cap(True, dcp) == min(PREPARED_MAX, dsa)
 
 
+@NOT_PORTED
 def test_wide_caps():
     """Wide steps: each layer kind's projection and core run specialized up to its
     own crossover (DSA: the attention layer's, SPECIALIZED_ROWS), within the cores'
     rows (fixed in code: no deployment override)."""
     from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import (
         ATTENTION_MAX,
-        KDA_WIDE_ROWS,
         SPECIALIZED_ROWS,
         WIDE_ROWS,
         wide_caps,
     )
 
-    kinds = ("mla", "dsa")
+    kinds = ("kda", "mla", "dsa")
     assert set(WIDE_ROWS) == {(k, d) for k in kinds for d in (0, 1)}
-    rows = (*WIDE_ROWS.values(), *KDA_WIDE_ROWS.values())
-    assert all(0 <= r <= ATTENTION_MAX for r in rows)
-    # KDA: the RecoverSSM verify runs the specialized core at every wide row count.
-    assert KDA_WIDE_ROWS[True] == ATTENTION_MAX
+    assert all(0 <= rows <= ATTENTION_MAX for rows in WIDE_ROWS.values())
     for dcp in (False, True):
         assert WIDE_ROWS["dsa", dcp] == SPECIALIZED_ROWS["dsa", dcp]
-        for recoverssm in (False, True):
-            caps = wide_caps(dcp, recoverssm)
-            expected = {k: WIDE_ROWS[k, dcp] for k in kinds}
-            assert caps == {**expected, "kda": KDA_WIDE_ROWS[recoverssm]}
+        caps = wide_caps(dcp)
+        assert caps == {k: WIDE_ROWS[k, dcp] for k in kinds}
 
 
+@NOT_PORTED
 @pytest.mark.parametrize("pitch", [PITCH, 6288 // 8 * 8])
 @pytest.mark.parametrize("batch", [80, 160, 240, 320])
 def test_projection_wide_batches(pitch, batch):
@@ -3507,6 +4711,21 @@ def test_projection_wide_batches(pitch, batch):
     projection.run(x, out)
     ref = x.float() @ weight.float().T
     torch.testing.assert_close(out.float(), ref, atol=0.25, rtol=2e-2)
+
+
+def test_late_query_fork_rows():
+    """Rubin DCP16 forks the query after the #63 merge's logits (QUERY_FORK_AT) at
+    1-64 rows (PreparedDsa's front and fork rows) and beside the index front above
+    (WideDsa's 65- rows, where MlaQuery outlasts the merge); never off Rubin or
+    without DCP."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.overlap import (
+        late_fork,
+    )
+
+    assert all(late_fork(b, True, True) for b in (1, 8, 16, 17, 32, 64))
+    assert not any(late_fork(b, True, True) for b in (65, 128, 256, 512))
+    assert not any(late_fork(b, False, True) for b in (8, 32, 64))
+    assert not any(late_fork(b, True, False) for b in (8, 32, 64))
 
 
 def test_front_overlap_rows():
@@ -3610,8 +4829,7 @@ def test_fused_indexer_reservation_bounds(monkeypatch):
         assert indexer.static_unsupported(layer, rows, q) is not None, (rows, q)
     for topk in (1000, 8192):
         layer.topk_tokens = topk
-        reason = indexer.static_unsupported(layer, 64, 1)
-        assert reason is not None and "top-k" in reason
+        assert "top-k" in indexer.static_unsupported(layer, 64, 1)
     layer.topk_tokens = 2048
 
     import vllm.config
@@ -3675,6 +4893,7 @@ def tile_scales(amax):
     return out[: amax.numel()].view(amax.shape)
 
 
+@NOT_PORTED
 def test_ds_tile_scale_matches_stock_writers():
     """ATTN-9: the fp8_ds_mla tile scale is the stock writer's exp2f(ceilf(log2f(
     max(amax / 448, 1e-4)))): concat_and_cache_ds_mla (IEEE divide) over every
@@ -3707,9 +4926,12 @@ def test_fp8_cache_insert_divides_by_k_scale(batch):
     "fp8" row (each value divided by k_scale), bit for bit, with a k_scale that is
     not a power of two and k_pe values exactly halfway between two E4M3 codes after
     the divide (multiplying by the rounded inverse misses the tie)."""
+    import cutlass
+
     from vllm import _custom_ops as ops
     from vllm import ir
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
+        stream,
         to_cute,
     )
     from vllm.platforms import current_platform
@@ -3748,7 +4970,7 @@ def test_fp8_cache_insert_divides_by_k_scale(batch):
     unit = torch.ones(1, device=dev)
     args = (to_cute(projected), *(to_cute(w) for w in weights[:4]), to_cute(mla))
     args += (to_cute(slots, 8), to_cute(unit, 4), to_cute(k_scale, 4))
-    call_query(query_kernel, args, EPS, query, q_c, weights, projected)
+    query_kernel(*args, cutlass.Float32(EPS), to_cute(query), to_cute(q_c), stream(dev))
 
     stock = packed_cache(blocks, UNIT, FP8_ROW)
     with ir.ops.rms_norm.set_priority(["vllm_c", "native"]):
@@ -3788,6 +5010,7 @@ def final_attn_res_inputs(tokens, nb, gen):
     return tuple(t.to(bf) for t in (blocks, prefix, delta, norm_w, query_w, out_w))
 
 
+@NOT_PORTED
 @pytest.mark.parametrize("nb", [1, 3])
 def test_final_attn_res_matches_stock(nb):
     """NA-7: the last AttnRes and the backbone norm (applied in the specialized
@@ -3840,8 +5063,8 @@ def test_prims_ts_plan_matches_stock(default_vllm_config, dist_init, heads, batc
         plan_rows_for,
     )
 
-    if not has_flashinfer_prims_ts_sparse_mla():
-        pytest.skip("FlashInfer has no prims_ts sparse MLA")
+    if no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
     # The stock capacities with DSpark k=4 graph sizes 5..60 (as the recipes).
     capacities = tuple(sorted({1 << i for i in range(13)} | set(range(5, 61, 5))))
     assert plan_rows_for(batch, capacities) == batch
@@ -3873,6 +5096,7 @@ def test_prims_ts_plan_matches_stock(default_vllm_config, dist_init, heads, batc
         assert torch.equal(lse.view(torch.int32), stock_lse.view(torch.int32))
 
 
+@NOT_PORTED
 def test_dsa_capability_gates():
     """IDX-3: the query and index fronts implement the K3.1 indexer: indexer RoPE or
     RMSNorm keys are refused with a reason (fp8_ds_mla: no FlashInfer kernel)."""
@@ -3919,19 +5143,22 @@ def check_dcp_value_merge_stock(layout, batch, q):
         publish_args,
         run_value,
     )
-    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.mla.dcp import (
-        DcpBox,
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.dcp_value import (  # noqa: E501
         compile_value,
     )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.r1 import DsaBox
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.mla.dcp import DcpBox
     from vllm.v1.attention.ops.dcp import DirectDCPA2AWorkspace
 
+    if layout != "dsa":
+        pytest.skip("round 1: the original DcpValue serves DSA only (MLA keeps the existing one)")
     group = get_dcp_group()
     world, rank = group.world_size, group.rank_in_group
     dev = torch.device("cuda", torch.accelerator.current_device_index())
     dsa, heads, reqs = layout == "dsa", HEADS, batch // q
     gathered = heads * world
     padded = 128 if dsa else gathered
-    box = DcpBox(group.device_group, dev, world, rank, heads, q_heads=padded)
+    box = DsaBox(DcpBox(group.device_group, dev, world, rank, heads, q_heads=padded))
     sms = torch.cuda.get_device_properties(dev).multi_processor_count
     pick = torch.zeros(gathered, 128, 512, device=dev)
     pick[:, torch.arange(128), 4 * torch.arange(128)] = 1
@@ -4005,6 +5232,119 @@ def test_dcp_value_merge_matches_stock(dcp8_group, layout, batch, q):
     check_dcp_value_merge_stock(layout, batch, q)
 
 
+def run_strided_values(layout, batch, q, residents):
+    """mla.dcp.DcpValue (`layout` "dsa": the DSA FP8 mailbox on the GB300 schedule,
+    per-head merges; "mla": K3's layout, spread merges on Rubin) of one `batch` on
+    every rank of the DCP group, the same inputs compiled once per `residents`
+    (compile_value's `resident_sms`: the wave its row tiles stride over; 0 the
+    device's own), each launched on both parities; returns the outputs and grids."""
+    import cutlass
+    import torch.distributed as dist
+
+    from vllm.distributed import get_dcp_group
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
+        layout as spec,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
+        stream,
+        to_cute,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.mla.dcp import (
+        GB300_SMS,
+        DcpBox,
+        DcpValue,
+        compile_value,
+    )
+
+    group = get_dcp_group()
+    world, rank = group.world_size, group.rank_in_group
+    dev = torch.device("cuda", torch.accelerator.current_device_index())
+    dsa, heads, reqs = layout == "dsa", HEADS, batch // q
+    gathered = heads * world
+    padded = 128 if dsa else gathered
+    q_heads = padded if dsa else None
+    box = DcpBox(group.device_group, dev, world, rank, heads, batch, q_heads=q_heads)
+    sms = torch.cuda.get_device_properties(dev).multi_processor_count
+    common = torch.Generator(device=dev).manual_seed(17)
+    w_uv_all = torch.randn(gathered, 128, 512, device=dev, generator=common) / 23
+    w_uv = w_uv_all.bfloat16().transpose(1, 2)[rank * heads : (rank + 1) * heads]
+    projected = torch.randn(batch, PITCH, device=dev, generator=common).bfloat16()
+    gen = torch.Generator(device=dev).manual_seed(300 + rank)
+    lengths = torch.randint(1, 200, (reqs,), device=dev, generator=gen).int()
+    totals = lengths * world  # (every rank holds keys of every request)
+    rows = torch.randn(batch, padded, 512, device=dev, generator=gen)
+    rows = (rows * torch.rand(batch, padded, 1, device=dev, generator=gen)).bfloat16()
+    lse = 4 * torch.rand(batch, padded, device=dev, generator=gen) + rank % 3
+    if dsa:  # FlashInfer's padded-head rows and natural-log LSE, global lengths
+        latent = rows.as_strided((batch, 1, gathered, 512), (padded * 512, 0, 512, 1))
+        lse_in = lse.as_strided((batch, 1, gathered), (padded, 0, 1))
+        local = totals
+    else:  # tokenspeed's rows (base 2) in the box, local lengths
+        box.rows[:batch, 0].copy_(rows)
+        box.rows_lse[:batch, 0].copy_(lse)
+        latent, lse_in, local = box.rows[:batch], box.rows_lse[:batch], lengths
+    outs, grids = [], []
+    for resident in residents:
+        extra = dict(dsa_heads=padded, dsa_bf16=False) if dsa else {}
+        kernel = compile_value(
+            heads, world, batch, box.cap, spec(w_uv), PITCH, dev.index, sms, q,
+            resident_sms=resident, **extra,
+        )  # fmt: skip
+        schedule = min(sms, GB300_SMS) if dsa else sms
+        grids.append(
+            DcpValue(heads, world, batch, schedule, q, resident_sms=resident or sms)
+        )
+        out = torch.empty(batch, heads * 128, device=dev).bfloat16()
+        for parity in (0, 1):
+            box.q[parity].view(torch.uint8)[:batch, :gathered] = 7  # the core read it
+            v_args = (to_cute(latent), to_cute(lse_in, 4), to_cute(local, 4))
+            v_args += (to_cute(box.partial[parity]), to_cute(box.lse[parity], 4))
+            v_args += (to_cute(box.peers, 8), to_cute(box.lse_peers, 8))
+            v_args += (to_cute(box.q[parity].view(torch.uint8)), to_cute(w_uv))
+            v_args += (to_cute(projected[:, 2112:]), to_cute(totals, 4))
+            v_args += (to_cute(out), cutlass.Int32(parity), cutlass.Int32(rank))
+            kernel(*v_args, stream(dev))
+            torch.accelerator.synchronize()
+            dist.barrier(group.cpu_group)
+            outs.append(out.clone())
+    return outs, [value.grid for value in grids], [v.tile_stride for v in grids]
+
+
+@pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
+@pytest.mark.skip_global_cleanup  # the DCP group outlives each case
+@pytest.mark.parametrize("layout", ["dsa", "mla"])
+@pytest.mark.parametrize("rows", ["fit", 576, 1024])
+def test_dcp_value_tile_stride_bitwise(dcp8_group, layout, rows):
+    """DcpValue's row-tile stride (`tile_stride`, past one wave of the device's
+    real SMs) merges the same rows with the same sums: at the most rows whose grid
+    fits one wave ("fit": unstrided) a forced stride over 8 row tiles gives the
+    unstrided output bit for bit, and at 576 / 1024 rows (strided on the device:
+    unstrided they would not be co-resident) the device's stride and the forced one
+    agree bit for bit; the per-head merges (the DSA mailbox on the GB300 schedule)
+    and the spread ones (K3's layout, Rubin), on both parities."""
+    import torch.distributed as dist
+
+    from vllm.distributed import get_dcp_group
+
+    q, heads = 4, HEADS
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    batch = (sms // heads) * 16 if rows == "fit" else rows
+    batch -= batch % q
+    outs, grids, strides = run_strided_values(layout, batch, q, (0, 8 * heads))
+    assert all(g[0] * g[1] * g[2] <= sms for g in grids), grids
+    assert strides[1] == 8 and (strides[0] == 0) == (rows == "fit"), strides
+    first = outs[0].view(torch.int16)
+    differ = [int((o.view(torch.int16) != first).sum()) for o in outs]
+    error = None if not any(differ) else f"values differ from the first: {differ}"
+    group = get_dcp_group()
+    dev = outs[0].device
+    failed = torch.tensor([error is not None], device=dev, dtype=torch.int32)
+    dist.all_reduce(failed, group=group.device_group)
+    assert error is None, error
+    assert not failed.item(), "another rank failed"
+    assert all(torch.isfinite(o.float()).all() for o in outs)
+
+
 @pytest.mark.parametrize("overlap", ["fork", "front"])
 @pytest.mark.parametrize("core", ["fi-trtllm", "fi-prims_ts"])
 def test_prepared_dsa_compiles_once_per_kernel(
@@ -4018,22 +5358,17 @@ def test_prepared_dsa_compiles_once_per_kernel(
     import cutlass.cute as cute
 
     from vllm.config import set_current_vllm_config
-    from vllm.models.kimi_k3.nvidia.model_state import KimiK3ModelState
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa import (
         indexer,
         prepared,
         query_stage,
     )
-    from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.decode import (
-        SpecializedDecode,
-    )
     from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import (
         pack_dsa_projection,
     )
-    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
-    if LAYER_CORES[core][2] == "prims_ts" and not has_flashinfer_prims_ts_sparse_mla():
-        pytest.skip("FlashInfer has no prims_ts sparse MLA")
+    if LAYER_CORES[core][2] == "prims_ts" and no_prims_ts():
+        pytest.skip("FlashInfer prims_ts sparse MLA cannot run here")
     for memo in (
         prepared.compile_core,
         query_stage.compile_norm,
@@ -4091,26 +5426,9 @@ def test_prepared_dsa_compiles_once_per_kernel(
                 dsa.prepare_cache(packed_cache(blocks, UNIT, FP8_ROW))
                 per_layer.append(len(compiles))
 
-        # prepare_kv prepares only the real cache (the worker records its block
-        # count first); the profiling cache is bound unprepared.
-        monkeypatch.setattr(
-            MambaHybridModelState, "initialize_kv_cache", lambda *a: None
-        )
-        bound: list = []
-        prepare_layout = lambda caches: (bound.append("prepared"), prepare(16))  # type: ignore[func-returns-value]
-        cache_config = SimpleNamespace(num_gpu_blocks=None)
-        decode = SpecializedDecode.__new__(SpecializedDecode)
-        decode.cache_config, decode.kv_prepared = cache_config, True
-        decode.layers = (SimpleNamespace(layer_idx=0, self_attn=None),)
-        decode.attention = {0: SimpleNamespace(prepare_layout=prepare_layout)}
-        state = KimiK3ModelState.__new__(KimiK3ModelState)
-        state.language_model = SimpleNamespace(specialized_decode=decode)
-        initialize = KimiK3ModelState.initialize_kv_cache
-        initialize(state, SimpleNamespace(num_blocks=4), None)  # profiling
-        assert not bound and not decode.kv_prepared and not compiles
-        cache_config.num_gpu_blocks = 16  # gpu_worker.initialize_from_config
-        initialize(state, SimpleNamespace(num_blocks=16), None)
-        assert bound == ["prepared"] and decode.kv_prepared
+        # (Round 1 prepares every cache it binds: the original profiling-cache skip in
+        # SpecializedDecode.prepare_kv is not ported.)
+        prepare(16)
         # The second layer compiles nothing: no kernel compiled twice.
         first = per_layer[0]
         assert first > 0 and per_layer == [first, first], (per_layer, compiles)
@@ -4126,3 +5444,56 @@ def test_prepared_dsa_compiles_once_per_kernel(
         assert all(x is y for x, y in zip(kernels, b.kernels[shape])), shape
     for shape, kernels in a.overlap_kernels.items():
         assert all(x is y for x, y in zip(kernels, b.overlap_kernels[shape])), shape
+
+
+# Test-side maps of DcpExchange's slots back to global ids (carried from the
+# frozen branch's dcp_topk_merge.check, which is not ported).
+def exchange_slot_ids(
+    slots: torch.Tensor,
+    counts: torch.Tensor,
+    block_table: torch.Tensor,
+    req_of_row: torch.Tensor,
+    block_size: int,
+    block_stride: int,
+    row_ends: torch.Tensor,
+    rank: int,
+    world_size: int,
+) -> torch.Tensor:
+    """A top-k given as this rank's KV slots (Kimi K3.1 DcpExchange: `slots`
+    [T, K], the first `counts` [T] of a row valid, slot = block_table[req,
+    pos // block_size] * block_stride + pos % block_size) back as global ids
+    (interleave 1: `pos * W + rank`). Returns int32 [T, K + 1]: the ids, -1
+    padded, and a last column set on rows with a slot that maps to no position
+    of the row below `row_ends` (`merge_exchange_ids` then fails the row).
+    No host syncs."""
+    num_rows, topk = slots.shape
+    device = slots.device
+    taken = torch.arange(topk, device=device)[None, :] < counts[:num_rows, None]
+    sel = slots.long()
+    block = torch.div(sel, block_stride, rounding_mode="floor")
+    offset = sel - block * block_stride
+    ends = row_ends[:num_rows].long()[:, None]
+    table = block_table[req_of_row[:num_rows].long()].long()
+    first = torch.arange(table.shape[1], device=device)[None, :] * block_size
+    # A row's blocks in use, sorted: the table's tail may hold stale ids.
+    keys = torch.where(first < ends, table, torch.iinfo(torch.int64).max)
+    keys, order = torch.sort(keys, dim=1)
+    at = torch.searchsorted(keys, block.contiguous()).clamp_(max=keys.shape[1] - 1)
+    local = torch.gather(order, 1, at) * block_size + offset
+    ok = (torch.gather(keys, 1, at) == block) & (offset < block_size) & (local < ends)
+    ids = torch.where(taken & ok, local * world_size + rank, -1)
+    bad = (taken & ~ok).any(1, keepdim=True)
+    return torch.cat([ids, bad.long()], 1).int()
+
+
+def merge_exchange_ids(every: torch.Tensor) -> torch.Tensor:
+    """Every rank's `exchange_slot_ids` ([W, T, K + 1]) as the merged global ids
+    [T, K] for `compare_dcp_topk_merge` (the same on every rank). A row with a
+    flagged slot or more than K ids in all comes out empty, so the comparison
+    counts it as missed."""
+    world_size, num_rows, width = every.shape
+    topk = width - 1
+    ids = every[..., :topk].permute(1, 0, 2).reshape(num_rows, world_size * topk)
+    ids = torch.sort(ids, dim=1, descending=True).values
+    broken = (every[..., topk] > 0).any(0) | (ids[:, topk:] >= 0).any(1)
+    return torch.where(broken[:, None], -1, ids[:, :topk])

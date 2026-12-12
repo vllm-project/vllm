@@ -96,6 +96,17 @@ from vllm.v1.specialized_backend.slots import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
+# A selected specialized backend's per-layer DCP decode top-k, keyed by the
+# indexer's k_cache prefix: `(active(rows) -> bool, run(logits, decode_metadata,
+# out) -> bool)`. `run` writes this rank's selected KV slots (not global ids)
+# into `out` and keeps their counts, which the layer's sparse MLA impl reads
+# through `SparseMLACommonImpl.dcp_local_topk_counts`; `active` decides from the
+# step metadata alone, so the indexer and the attention always agree. Empty
+# (no backend selected): the stock paths.
+DCP_DECODE_TOPK_HOOKS: dict[
+    str, tuple[Callable[[int], bool], Callable[..., bool]]
+] = {}
+
 if TYPE_CHECKING:
     from vllm.model_executor.kernels.attention.dsa.dcp_topk_direct import (
         DirectDCPTopKWorkspace,
@@ -874,6 +885,20 @@ def sparse_attn_indexer(
             * round_up(decode_width, row_align)
             * (logits_dtype.itemsize + decode_copy_bytes),
         )
+        prefill_step = SPARSE_INDEXER_PREFILL_STEP.get()
+        step_reserved_bytes = getattr(prefill_step, "reserved_bytes", None)
+        if step_reserved_bytes is not None:
+            # A selected specialized backend's prefill indexer step: its
+            # per-layer scratch.
+            max_logits_bytes = max(
+                max_logits_bytes,
+                step_reserved_bytes(
+                    use_fp4_cache=use_fp4_cache,
+                    topk_tokens=topk_tokens,
+                    dcp_world_size=dcp_world_size,
+                    logits_dtype=logits_dtype,
+                ),
+            )
         _ = torch.empty(
             max_logits_bytes, dtype=torch.uint8, device=hidden_states.device
         )
@@ -1048,6 +1073,31 @@ def sparse_attn_indexer(
             prefill_q, prefill_weights = q_quant[indices], weights[indices]
             if q_scale is not None:
                 prefill_q_scale = q_scale[indices]
+        # A selected specialized backend's prefill indexer step
+        # (`register_prefill_indexer_step`) may write the top-k of every
+        # prefill row of a single-rank layer at once; None runs the chunk loop.
+        prefill_step = SPARSE_INDEXER_PREFILL_STEP.get()
+        if (
+            prefill_step is not None
+            and dcp_world_size == 1
+            and indices is None
+            and candidate_blocks is None
+            and prefill_step(
+                prefill_chunks,
+                prefill_kv_cache,
+                prefill_q,
+                prefill_q_scale,
+                prefill_weights,
+                topk_indices_buffer,
+                topk_tokens=topk_tokens,
+                use_fp4_cache=use_fp4_cache,
+                dcp_world_size=dcp_world_size,
+                has_shardq=indices is not None,
+                has_candidate_blocks=candidate_blocks is not None,
+                logits_dtype=logits_dtype,
+            )
+        ):
+            chunk_caches = iter(())
         # Under DCP ShardQ the iteration runs the context gathers (collective):
         # exhaust it.
         for chunk, prefill_kv_cache in chunk_caches:
@@ -1331,6 +1381,17 @@ def sparse_attn_indexer(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
+        # A backend's per-layer DCP decode top-k (DCP_DECODE_TOPK_HOOKS) that
+        # admits the step replaces the local top-k and the DCP merge.
+        dcp_hook = DCP_DECODE_TOPK_HOOKS.get(k_cache_prefix)
+        if dcp_hook is not None and not dcp_hook[0](num_padded_tokens):
+            dcp_hook = None
+        # `active` is the one predicate both sides use (the attention layer
+        # reads slots whenever it holds): it must exclude these steps itself.
+        if dcp_hook is not None and (needs_padded_path or candidate_blocks is not None):
+            raise RuntimeError(
+                "DCP decode top-k hook admitted a padded or candidate-block step"
+            )
         if chunk_decode:
             assert decode_metadata.indices is not None
             assert decode_metadata.global_seq_lens is None
@@ -1410,12 +1471,21 @@ def sparse_attn_indexer(
                 logits_dtype=logits_dtype,
                 indices=decode_metadata.indices,
             )
+            if dcp_hook is not None:
+                decode_topk_done = bool(
+                    dcp_hook[1](
+                        logits,
+                        decode_metadata,
+                        topk_indices_buffer[:num_padded_tokens],
+                    )
+                )
             # A registered DCP top-k exchange (the one-round merge) takes the
             # step's local top-k and merge from the logits as DeepGEMM emitted
             # them, and returns None for steps it does not cover.
             dcp_topk_exchange = SPARSE_INDEXER_DCP_TOPK_EXCHANGE.get()
             if (
-                dcp_topk_exchange is not None
+                not decode_topk_done
+                and dcp_topk_exchange is not None
                 and decode_metadata.global_seq_lens is not None
                 and candidate_blocks is None
             ):
@@ -1592,9 +1662,26 @@ class SparseAttnIndexer(CustomOp):
     def register_prefill_indexer_step(
         impl: Callable[..., Any], *, owner: str
     ) -> None:
-        """Install a prefill indexer step (scores + top-k); it returns None for
-        chunks it does not cover (the stock indexer runs them)."""
+        """Install a prefill indexer step (scores + top-k). A single-rank layer
+        (no DCP, ShardQ or candidate blocks) calls `impl(chunks, kv_cache,
+        q_quant, q_scale, weights, topk_indices_buffer, *, topk_tokens,
+        use_fp4_cache, dcp_world_size, has_shardq, has_candidate_blocks,
+        logits_dtype)` before its prefill chunk loop; a truthy result means the
+        top-k of every prefill row is written, None runs the stock loop. An
+        optional `impl.reserved_bytes(*, use_fp4_cache, topk_tokens,
+        dcp_world_size, logits_dtype)` adds its scratch to the memory profile."""
         SPARSE_INDEXER_PREFILL_STEP.register(impl, owner=owner)
+
+    @staticmethod
+    def register_dcp_decode_topk_hook(
+        prefix: str,
+        active: Callable[[int], bool],
+        run: Callable[..., bool],
+    ) -> None:
+        """Install a per-layer DCP decode top-k for the indexer whose k_cache
+        prefix is `prefix` (DCP_DECODE_TOPK_HOOKS); the layer's sparse MLA impl
+        must read the slot counts it keeps (`dcp_local_topk_counts`)."""
+        DCP_DECODE_TOPK_HOOKS[prefix] = (active, run)
 
     @staticmethod
     def register_dcp_topk_exchange(impl: Callable[..., Any], *, owner: str) -> None:

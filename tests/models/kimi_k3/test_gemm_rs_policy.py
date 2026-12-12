@@ -146,3 +146,62 @@ def test_capability_fallback_reported(monkeypatch):
     assert not model.maybe_init_gemm_rs_ar(
         _config(mode="rs_ar"), use_sequence_parallel=True
     )
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_dsa_binding_needs_the_prefill_backend(bound):
+    """The DSA o_proj takes the fused GEMM-RS/AR only on the sm107_specialized
+    prefill backend without a specialized decode: stock instances keep their DSA
+    o_proj, and a specialized-decode role (the C1 aggregated TP16 instance, the
+    C768 decode) keeps its stock GEMM + all-reduce DSA o_proj."""
+    assert model.dsa_runs_gemm_rs_ar(_config(), bound) is False
+    config = _config(additional_config=_SM107_PREFILL)
+    assert model.dsa_runs_gemm_rs_ar(config, bound) is bound
+    for decode in (
+        {"decode_backend": "sm107_specialized"},
+        {"decode_backend": "latency_specialized"},
+    ):
+        config = _config(additional_config={**_SM107_PREFILL, **decode})
+        assert model.dsa_runs_gemm_rs_ar(config, bound) is False
+    config = _config(additional_config=_SM107_PREFILL, monokernel=True)
+    assert model.dsa_runs_gemm_rs_ar(config, bound) is False
+
+
+def test_gemm_ar_alias_needs_the_backend():
+    """The GEMM-AR o_proj returns the workspace view (no copy) only on the
+    sm107_specialized backend (either side); stock instances keep the copy."""
+    assert not model.gemm_ar_alias_out(None)
+    assert not model.gemm_ar_alias_out(_config())
+    assert not model.gemm_ar_alias_out(
+        _config(additional_config={"decode_backend": "latency_specialized"})
+    )
+    assert model.gemm_ar_alias_out(_config(additional_config=_SM107_PREFILL))
+    assert model.gemm_ar_alias_out(
+        _config(additional_config={"decode_backend": "sm107_specialized"})
+    )
+
+
+def test_gemm_ar_owns_reads_the_live_workspace(monkeypatch):
+    """`_gemm_ar_owns`: only a view of the GEMM-AR (all-reduce) workspace counts;
+    GEMM-RS outputs and an uninitialized kernel own nothing."""
+    import torch
+
+    workspace = torch.zeros(8, 4)
+    view, other = workspace[:2], torch.zeros(2, 4)
+
+    class Op:
+        def __init__(self, all_reduce):
+            self.all_reduce = all_reduce
+
+        def owns(self, t):
+            return t.untyped_storage().data_ptr() == (
+                workspace.untyped_storage().data_ptr()
+            )
+
+    monkeypatch.setattr(gemm_rs_ar, "_gemm_rs_ar", None)
+    assert not model._gemm_ar_owns(view)
+    monkeypatch.setattr(gemm_rs_ar, "_gemm_rs_ar", Op(all_reduce=False))
+    assert not model._gemm_ar_owns(view)
+    monkeypatch.setattr(gemm_rs_ar, "_gemm_rs_ar", Op(all_reduce=True))
+    assert model._gemm_ar_owns(view)
+    assert not model._gemm_ar_owns(other)

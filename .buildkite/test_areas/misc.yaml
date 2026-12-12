@@ -938,6 +938,8 @@ steps:
   - tools/pre_commit/check_github_actions_pins.py
   - tools/use_existing_torch.py
   - tests/tools/test_dependency_pins.py
+  - tools/flashinfer
+  - tests/tools/test_kimi_k3_megamoe_flashinfer_patches.py
   - docs/mkdocs/gen_files/generate_argparse.py
   - .buildkite/scripts/check-hybrid-test-deps.py
   - tools/build_hybrid_test_wheels.sh
@@ -962,6 +964,7 @@ steps:
   - pytest -v -s tests/tools/test_check_e2e_server_tests.py
   - pytest -v -s tests/tools/test_check_dead_code.py
   - pytest -v -s tests/tools/test_dependency_pins.py
+  - pytest -v -s tests/tools/test_kimi_k3_megamoe_flashinfer_patches.py
 
 - label: ":computer: (CPU) Reasoning + Renderers"
   key: cpu-reasoning-renderers

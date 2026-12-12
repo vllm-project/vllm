@@ -15,6 +15,52 @@ import regex as re
 # (no numeric id) — those are intentionally left unfiltered so the full
 # tensor is loaded and sliced later by RoutedExperts.weight_loader.
 _EXPERT_ID_RE = re.compile(r"\.experts\.(\d+)\.")
+# The decoder layer of a weight name (".layers.12.").
+_LAYER_ID_RE = re.compile(r"\.layers\.(\d+)\.")
+# NVFP4 per-expert global scales (one value per expert).
+_GLOBAL_SCALE_SUFFIXES = ("weight_scale_2", "input_scale")
+
+
+class LayerExpertIds:
+    """Local expert ids that differ per decoder layer: `layers[L]` for the expert
+    weights of layer `L`, `default` for every other layer.
+
+    A model whose ranks hold a different expert subset per layer (e.g. expert DWDP
+    on the SM107 MegaMoE, where each layer keeps half of the EP-local experts)
+    returns one from its `restrict_local_expert_ids` hook so the loader skips the
+    rest before reading them."""
+
+    skip_expert_scales = False
+
+    def __init__(self, default: set[int], layers: dict[int, set[int]]):
+        self.default = default
+        self.layers = layers
+
+    def __len__(self) -> int:
+        return len(self.default)
+
+    def contains(self, weight_name: str, expert_id: int) -> bool:
+        m = _LAYER_ID_RE.search(weight_name)
+        ids = self.layers.get(int(m.group(1)), self.default) if m else self.default
+        return expert_id in ids
+
+
+class ExpertIdSet(set):
+    """A plain local-expert-id set that also skips non-local expert scales."""
+
+    skip_expert_scales = True
+
+
+def with_expert_scales_skipped(
+    local_expert_ids: "set[int] | LayerExpertIds",
+) -> "ExpertIdSet | LayerExpertIds":
+    """The same filter, marked so non-local expert scale tensors are skipped too.
+    Only for models whose expert weight loader ignores every non-local expert
+    tensor (bit-identical loaded weights)."""
+    if isinstance(local_expert_ids, LayerExpertIds):
+        local_expert_ids.skip_expert_scales = True
+        return local_expert_ids
+    return ExpertIdSet(local_expert_ids)
 
 
 def parse_expert_id(weight_name: str) -> int | None:
@@ -101,7 +147,7 @@ def compute_eplb_local_expert_ids(
 
 def should_skip_weight(
     weight_name: str,
-    local_expert_ids: set[int] | None,
+    local_expert_ids: "set[int] | LayerExpertIds | None",
 ) -> bool:
     """Return `True` if *weight_name* is an expert weight that does not
     belong to the local rank and should be skipped during loading."""
@@ -114,6 +160,19 @@ def should_skip_weight(
     # Only skip heavy weight tensors, never scale/metadata tensors.
     # Scale tensors are tiny and some backends need them from ALL experts
     # (e.g. FlashInfer NVFP4 computes a global max of activation scales).
-    if not weight_name.endswith((".weight", ".weight_packed")):
+    # A model whose expert loader drops every non-local expert tensor marks its
+    # filter with `skip_expert_scales` (see ExpertIdSet): then the scales of
+    # non-local experts are skipped too (NVFP4 block scales are ~1/8 of the
+    # expert bytes).
+    if not weight_name.endswith((".weight", ".weight_packed")) and not getattr(
+        local_expert_ids, "skip_expert_scales", False
+    ):
         return False
+    if isinstance(local_expert_ids, LayerExpertIds):
+        if weight_name.endswith(_GLOBAL_SCALE_SUFFIXES):
+            # Per-expert global scales stay whole under per-layer narrowing (expert
+            # DWDP keeps every EP-local expert's alphas, not just the resident
+            # half's), so they are filtered by the un-narrowed EP-local set.
+            return eid not in local_expert_ids.default
+        return not local_expert_ids.contains(weight_name, eid)
     return eid not in local_expert_ids

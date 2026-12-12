@@ -138,7 +138,7 @@ class MlaAbsorb(MlaQuery):
             dcp=dcp,
             q_heads=q_heads,
             store_qc=False,
-            poll=False,
+            gather=False,
             release=release,
         )
         self.box_arg = 11  # the q mailbox follows the query rows
@@ -174,7 +174,7 @@ class MlaAbsorb(MlaQuery):
             multicast_words(address, words)
 
     @cute.jit
-    def rope(self, q_rows, output, qsi, tok0, part, head, tid, args=()):
+    def rope_columns(self, q_rows, output, qsi, tok0, part, head, tid, args=()):
         """The rope columns of the tile's tokens (8 per 16 B chunk, the PARTS CTAs
         of a head take every PARTS-th chunk): every load issued before the
         stores."""
@@ -290,7 +290,7 @@ class MlaAbsorb(MlaQuery):
             cute.arch.sync_threads()  # qn consumed, staged complete
             if tile + S < self.tiles:  # the next tile's rows load during the stores
                 self.stage_rows(q_rows, qn, tok0 + S * T, head, tid)
-            self.rope(q_rows, output, qsi, tok0, part, head, tid, args)
+            self.rope_columns(q_rows, output, qsi, tok0, part, head, tid, args)
             for c in range(tid, T * chunks, 128):
                 t, k = c // chunks, c % chunks
                 if self.live(tok0 + t):

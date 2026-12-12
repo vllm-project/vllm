@@ -1,0 +1,15 @@
+{
+ "flashinfer_base": {
+  "repository": "https://github.com/flashinfer-ai/flashinfer.git",
+  "commit": "ebf047a43bf84a2d0a635d25c697b51f4addded9",
+  "tag": "v0.7.6",
+  "note": "FlashInfer v0.7.6, the release vLLM main pins (requirements/cuda.txt flashinfer-python==0.7.6); includes #9426 (refresh SM107 MegaMoE sources). Its next_cutedsl_megamoe tree is identical to the previous base (main 855eece4e9), so the genphase patches apply to its next_cutedsl_megamoe/src unchanged."
+ },
+ "inference_source": {
+  "repository": "https://github.com/wzhao18/flashinfer.git",
+  "commit": "a368c5f66d2976abec8c9beb652fb681098ba416",
+  "tag": "wzhao/kimi-k3-megamoe-sm107-ep32-20261118",
+  "path": "flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources",
+  "note": "The EP4/28/32 SM107 inference kernel generation served for non-dedup inference buckets. Copied next to the base sources as next_cutedsl_megamoe/src_a368/sources before the series is applied."
+ }
+}

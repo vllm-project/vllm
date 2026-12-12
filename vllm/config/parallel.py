@@ -190,6 +190,11 @@ class EPLBConfig:
     committed all layers.
     """
 
+    first_step: int | None = Field(default=None, gt=0)
+    """Steps before the FIRST rearrangement (``None``: ``step_interval // 4``, the
+    stock 3/4 initial progress). Lets a long ``step_interval`` (rare rearrangements)
+    still rebalance early in a run. Must not exceed ``step_interval``."""
+
     num_redundant_experts: int = Field(default=None, ge=0)  # type: ignore[assignment]
     """Number of redundant experts to use for expert parallelism.
     If None (default), the minimum valid value will be computed automatically
@@ -252,11 +257,65 @@ class EPLBConfig:
     False keeps the initial placement for the whole run (a static placement):
     no load is recorded and no expert moves."""
 
+    load_metric: Literal["routes", "blocks"] = "routes"
+    """What the policy balances. `routes`: routes per expert summed over the
+    window (stock). `blocks`: per step, the EP-summed route count `c` of each
+    logical expert becomes `ceil(c / block_tokens)` weight passes (an expert-
+    parallel MoE that streams one weight pass per `block_tokens`-token block on
+    the expert's home die), summed over the window; the placement is a global LPT
+    into `EP x packs` equal bins (die bins when the MoE streams by die), node and
+    expert-group hierarchy ignored. Every recorded step (dummy steps included, as
+    zeros) keeps the same window slot on all EP ranks, and the per-step window is
+    all-reduced (`window_size x layers x experts` int32) once per rearrangement.
+    Each rearrangement logs the busiest-die weight passes of the linear, current
+    and new placement on the window."""
+
+    block_tokens: int = Field(default=128, gt=0)
+    """Tokens per expert block for `load_metric="blocks"`."""
+
+    die_split: Literal["global", "rank_then_die"] = "global"
+    """`load_metric="blocks"` placement shape. `global`: one LPT of weight passes
+    into `EP x packs` die bins (balances dies; ranks only through their dies).
+    `rank_then_die`: the policy balances ranks on routes (`EP` bins), then each
+    rank's local experts are split into its `packs` die halves by an LPT of weight
+    passes, so both the busiest rank and the busiest die are balanced. Sync EPLB
+    only."""
+
+    load_dump_dir: str | None = None
+    """Rank 0 writes each rearrangement's window summary (per-layer per-logical
+    expert blocks and routes, the old / new maps, the die-pass scores) as
+    `eplb_window_<n>.npz` into this directory (`blocks` metric only; diagnostics,
+    off by default)."""
+
+    ab_schedule: str | None = None
+    """In-server A/B instrument (not for scored runs): comma list, one arm per
+    rearrangement in order, `B` = the policy's placement, `A` = the linear
+    placement (physical slot = logical id). The server starts linear (A); after
+    the list is used up no further rearrangement runs. Sync EPLB only, no
+    redundant experts. Example `B,B,A` gives blocks A | B | B (refit) | A."""
+
     enable_migration_batching: bool = False
     """Schedule expert migrations in batches where each rank communicates with
     at most one peer. This reduces per-rank network contention at the cost of
     additional sequential communication steps. This option only applies to
     async EPLB and is disabled by default."""
+
+    @model_validator(mode="after")
+    def _validate_load_metric(self) -> Self:
+        if self.ab_schedule is not None:
+            arms = [a.strip() for a in self.ab_schedule.split(",")]
+            if not arms or any(a not in ("A", "B") for a in arms):
+                raise ValueError("ab_schedule: a comma list of A / B.")
+            if self.use_async:
+                raise ValueError("ab_schedule needs sync EPLB (use_async false).")
+            if self.num_redundant_experts:
+                raise ValueError("ab_schedule needs num_redundant_experts 0.")
+        if self.die_split != "global":
+            if self.load_metric != "blocks":
+                raise ValueError("die_split rank_then_die needs load_metric blocks.")
+            if self.use_async:
+                raise ValueError("die_split rank_then_die needs sync EPLB.")
+        return self
 
     @property
     def migration_batching_enabled(self) -> bool:
@@ -626,6 +685,24 @@ class ParallelConfig:
     collective, at the cost of computing the projection redundantly on every rank 
     in the group.
     """
+
+    dwdp: Literal["off", "dense", "expert"] = "off"
+    """Distributed weight data parallelism (DWDP) of a DEP prefill engine (attention
+    TP1, expert parallel; implemented by the SM107 MegaMoE of
+    `--moe-backend flashinfer_moe_ep_cutedsl` for Kimi K3). A layout choice, never
+    for a decode engine:
+
+    - "off": every rank holds its full non-expert weights.
+    - "dense": the non-expert weights are split over the engine's ranks and each
+      layer's are copied to every rank (copy engine) ahead of the layer, e.g. a
+      DEP8 engine that holds the full model on 8 GPUs.
+    - "expert": "dense" plus expert DWDP across two engines with the same EP layout
+      (e.g. two DEP4 engines of one 8-GPU prefill unit, EP4 x DWDP2); they pair
+      through `dwdp_dir`. Incompatible with EPLB."""
+
+    dwdp_dir: str | None = None
+    """`dwdp="expert"`: a directory shared by the two paired engines (fresh per
+    run), through which they pair and exchange memory handles."""
 
     cp_kv_cache_interleave_size: int = 1
     """Interleave size of kv_cache storage while using DCP.
@@ -1264,6 +1341,8 @@ class ParallelConfig:
             "numa_bind_nodes",
             "numa_bind_cpus",
             "assigned_physical_gpu_ids",
+            # DWDP pairing rendezvous path (per run; the mode itself is hashed).
+            "dwdp_dir",
         }
 
         return get_compile_factors(self, ignored_factors)
@@ -1451,6 +1530,19 @@ class ParallelConfig:
                 "values are 'ray', 'mp' 'uni', 'external_launcher', "
                 " custom Executor subclass or its import path."
             )
+        if self.dwdp != "off":
+            if self.tensor_parallel_size != 1 or self.data_parallel_size < 2:
+                raise ValueError(
+                    f"dwdp={self.dwdp!r} needs a DEP engine (tensor_parallel_size=1, "
+                    "data_parallel_size >= 2)."
+                )
+            if self.dwdp == "expert":
+                if not self.dwdp_dir:
+                    raise ValueError('dwdp="expert" needs dwdp_dir.')
+                if self.enable_eplb:
+                    raise ValueError('dwdp="expert" does not support EPLB.')
+        elif self.dwdp_dir:
+            raise ValueError('dwdp_dir is only used with dwdp="expert".')
         if self.use_ray:
             from vllm.v1.executor import ray_utils
 

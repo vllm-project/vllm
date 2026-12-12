@@ -211,7 +211,7 @@ def _check_value(dcp, rank, world, device):
         out = torch.empty(rows, heads * 128, dtype=torch.bfloat16, device=device)
         w_uv_d = dcp.latent_major(w_uv.to(device))
         value = dcp.value(rows, q, w_uv_d)
-        mail, parity = dcp.box.mailbox(rows), rows % 2
+        mail, parity = dcp.box, rows % 2  # the BF16 partial / LSE mailboxes
         totals = lens.to(device)
         value(
             to_cute(rows_d),

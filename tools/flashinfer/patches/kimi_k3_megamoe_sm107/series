@@ -1,0 +1,23 @@
+# Applied in order with `git apply` at the FlashInfer repository root.
+0001-inference-cc1-cute-cache-key.patch
+0002-inference-s3-situ-one-reciprocal.patch
+0003-inference-e2a-topk-reduce-rmsnorm.patch
+0004-inference-e4a-slim-decode-size-exchange.patch
+0005-inference-s6-token-in-ring.patch
+0006-inference-liveness-guards.patch
+0007-genphase-cc1-cute-cache-key.patch
+0008-genphase-s-die-smid-die-mask.patch
+0009-genphase-s3-situ-one-reciprocal.patch
+0010-genphase-s-sh-fused-shared-die-aware.patch
+0011-genphase-w2-two-epilogue-warpgroups-dedup.patch
+0012-genphase-w2s-standalone-token-back.patch
+0013-genphase-e2a-polled-reduce-rmsnorm.patch
+0014-genphase-decode-claim-cache-gather.patch
+0015-genphase-prefill-dedup-pipelined-dispatch.patch
+0016-genphase-s-cl-decode-claim-policy.patch
+0017-genphase-pdl-token-comm-launch.patch
+0018-genphase-liveness-guards.patch
+0019-genphase-ep-balance-ring.patch
+0020-genphase-exp3-sort-score-preload.patch
+0021-genphase-moe-struct3-refine-onestore.patch
+0022-genphase-moe-rate2-warp-seek.patch

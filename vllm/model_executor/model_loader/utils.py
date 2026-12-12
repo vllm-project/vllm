@@ -167,6 +167,8 @@ def process_weights_after_loading(
 
     ckpt_modules = model.__dict__.get("_ckpt_modules")
     for name, module in ckpt_modules.items() if ckpt_modules else model.named_modules():
+        if getattr(module, "defer_weight_processing", False):
+            continue  # the model processes it itself (e.g. dense DWDP load windows)
         quant_method = getattr(module, "quant_method", None)
         if isinstance(quant_method, QuantizeMethodBase):
             if (

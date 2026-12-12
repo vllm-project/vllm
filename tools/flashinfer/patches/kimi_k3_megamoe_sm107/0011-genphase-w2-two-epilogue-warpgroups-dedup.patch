@@ -1,0 +1,118 @@
+Subject: [PATCH 11] sm107 MegaMoE genphase: W2: two epilogue warpgroups on the dedup combine
+
+Feature: W2
+Generation: genphase (flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src)
+
+Upstream allows epilogue_warpgroups=2 only with epi_warps token back (no dedup). Each
+warpgroup now stages and pushes its own token half of every FC2 subtile (split_token_halves
+store mapping, per-warpgroup barrier) and the 2-warpgroup check admits the dedup combine with
+reuse_dispatch_warps (16 warps). Same per-row math and output bits.
+---
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_epilogue_dedup.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_epilogue_dedup.py
+index f888b39..7550c7c 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_epilogue_dedup.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_epilogue_dedup.py
+@@ -117,17 +117,26 @@ def fc2_dedup_bulk_store_function(
+     data_subtile = subtile
+     if cutlass.const_expr(data_subtile.element_type is not cutlass.BFloat16):
+         raise ValueError("The dedup FC2 store expects a BF16 payload.")
+-    if cutlass.const_expr(cute.size(data_subtile) != epi._EpilogueTokenTileSize):
+-        raise ValueError("BF16 bulk staging requires one register per token in the 64-token subtile.")
++    # One register per staged token row: all 64 rows of the subtile, or with two warpgroups (vLLM-local W2)
++    # this warpgroup's rows [32 * warpgroup_idx, +32).
++    if cutlass.const_expr(epi.two_epilogue_warpgroups):
++        staged_token_rows = epi._EpilogueTokenTileSize // 2
++        token_row_base = epi.warpgroup_idx * Int32(staged_token_rows)
++        smem_read_write_bar = epi._warpgroup_sync_barrier(epi.warpgroup_idx)
++    else:
++        staged_token_rows = epi._EpilogueTokenTileSize
++        token_row_base = 0
++        smem_read_write_bar = SwapABGatedActEpilogue.epilogue_sync_barrier()
++    if cutlass.const_expr(cute.size(data_subtile) != staged_token_rows):
++        raise ValueError("BF16 bulk staging requires one register per staged token row.")
+     warp_idx = epi.warp_idx
+     lane_idx = epi.lane_idx
+-    smem_read_write_bar = SwapABGatedActEpilogue.epilogue_sync_barrier()
+     stage_idx = epilogue_iter_idx % Int32(epi.fc2_tma_stages)
+     smem_stage = smem_tensor[None, None, stage_idx]
+ 
+     warp_hidden_base = Int32(warp_idx * 32)
+-    for token_idx in cutlass.range_constexpr(epi._EpilogueTokenTileSize):
+-        smem_stage[token_idx, warp_hidden_base + lane_idx] = data_subtile[token_idx]
++    for token_idx in cutlass.range_constexpr(staged_token_rows):
++        smem_stage[token_row_base + token_idx, warp_hidden_base + lane_idx] = data_subtile[token_idx]
+ 
+     cute.arch.fence_proxy("async.shared", space="cta")
+     smem_read_write_bar.arrive_and_wait()
+@@ -136,10 +145,18 @@ def fc2_dedup_bulk_store_function(
+     if cutlass.const_expr(epi.fc2_hidden_needs_predicate):
+         copy_elems = fc2_output_router.valid_hidden_this_cta_tile
+     copy_bytes = copy_elems * Int32(epi.combine_format.act_dtype.width // 8)
+-    scratch_row = warp_idx * Int32(16) + lane_idx % Int32(16)
++    if cutlass.const_expr(epi.two_epilogue_warpgroups):
++        scratch_row = (
++            epi.warpgroup_idx * Int32(epi._EpilogueTokenTileSize // 2) + warp_idx * Int32(8) + lane_idx % Int32(8)
++        )
++    else:
++        scratch_row = warp_idx * Int32(16) + lane_idx % Int32(16)
+     copy_iters: cutlass.Constexpr[int] = fc2_output_router.mapping.domain.axis_size("iter_idx")
+     for ublk_iter_idx in cutlass.range_constexpr(copy_iters):
+-        owned_subtile = Int32(ublk_iter_idx * 2) + lane_idx // Int32(16)
++        if cutlass.const_expr(epi.two_epilogue_warpgroups):
++            owned_subtile = lane_idx // Int32(8)
++        else:
++            owned_subtile = Int32(ublk_iter_idx * 2) + lane_idx // Int32(16)
+         if owned_subtile == subtile_idx:
+             dst_ptr, kind = fc2_output_router.get_data_dst(ublk_iter_idx)
+             if kind != Int32(0):
+@@ -178,6 +195,10 @@ class SwapABFc2EpilogueDedup(SwapABFc2Epilogue):
+         # Not super().__init__(): the base picks its store pipeline and freezes; dedup installs its own.
+         self.base = base
+         self.tidx = tidx % (base._EpilogueWarpCnt * 32)
++        # vLLM-local W2: the epilogue warpgroup of this thread; a constant 0 with one warpgroup.
++        self.warpgroup_idx = (
++            tidx // (base._EpilogueWarpCnt * 32) if base.two_epilogue_warpgroups else Int32(0)
++        )
+         self.warp_idx = self.tidx // 32
+         self.lane_idx = self.tidx % 32
+         self.tma_atom_fc2_output = None
+@@ -198,6 +219,7 @@ class SwapABFc2EpilogueDedup(SwapABFc2Epilogue):
+                 combine_format=base.combine_format,
+                 cta_token_tile_size=base.cta_tile_n,
+                 cta_hidden_tile_size=base.cta_tile_m,
++                split_token_halves=base.two_epilogue_warpgroups,
+             ),
+             store_function=fc2_dedup_bulk_store_function,
+         )
+@@ -237,7 +259,12 @@ class SwapABFc2EpilogueDedup(SwapABFc2Epilogue):
+             element_bytes=self.combine_format.act_dtype.width // 8,
+             reduce_topk_in_kernel=self.reduce_topk_in_kernel,
+             mapping=self.process_pipeline.store_out_mapping,
+-            epi_tid=self.tidx,
++            # With two warpgroups the store mapping spans both (0-255).
++            epi_tid=(
++                self.tidx + self.warpgroup_idx * Int32(self._EpilogueWarpCnt * 32)
++                if self.two_epilogue_warpgroups
++                else self.tidx
++            ),
+         )
+ 
+     @cute.jit
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel.py
+index 5021588..cd97ee6 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel.py
+@@ -235,8 +235,12 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
+         if type(self.epilogue_warpgroups) is not int or self.epilogue_warpgroups not in (1, 2):
+             raise ValueError(f"epilogue_warpgroups must be 1 or 2, got {self.epilogue_warpgroups!r}.")
+         self.two_epilogue_warpgroups = self.epilogue_warpgroups == 2
++        # vLLM-local W2: the dedup combine also runs two epilogue warpgroups when its rank rows go back
++        # through the dispatch warps (the 16-warp layout below; standalone warps would need 20).
+         if self.two_epilogue_warpgroups and (
+-            self.token_back_mode != "epi_warps" or self.combine_dedup or self.comm_clusters > 0
++            (self.token_back_mode != "epi_warps" and not self.combine_dedup)
++            or (self.combine_dedup and self.token_back_mode not in ("reuse_dispatch_warps", "standalone_warps"))
++            or self.comm_clusters > 0
+         ):
+             raise ValueError(
+                 "epilogue_warpgroups=2 requires token_back_mode epi_warps, no combine dedup and no communication "

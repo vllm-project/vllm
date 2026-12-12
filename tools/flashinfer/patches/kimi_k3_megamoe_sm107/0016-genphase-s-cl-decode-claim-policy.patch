@@ -1,0 +1,244 @@
+Subject: [PATCH 16] sm107 MegaMoE genphase: S-CL: claim_exhausted_skip and shared_fc2_no_park
+
+Feature: S-CL
+Generation: genphase (flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src)
+
+Two bitwise decode claim-policy impl fields of GenphaseDecodeFc12Scheduler, set by the knob
+record's decode_impl: claim_exhausted_skip (a cluster that draws a routed counter past its end
+sets the counter's bit in a tail-reset mask and skips every exhausted source with one
+cluster-uniform probe; off with a lead) and shared_fc2_no_park (early shared FC2 is claimed
+only once shared FC1 is done, routed work otherwise). Kernel name tags _exs / _fc2nopark.
+Claim order only: same tiles, same math.
+---
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
+index dc67635..73bdbbf 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
+@@ -393,6 +393,12 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
+                 **({"die_aware": self.die_aware} if self.die_aware != "off" else {}),
+                 # The scheduler owns the shared tile stream and the wait for the published expert sizes.
+                 **self._shared_scheduler_impl_fields(),
++                # vLLM-local: the no-park shared FC2 policy probes the shared fc1_done counter.
++                **(
++                    {"shared_fc1_done_region": self.shared_fc1_done_counter_region}
++                    if impl_desc.get("shared_fc2_no_park", False)
++                    else {}
++                ),
+                 "expert_sizes_ready_region": self.token_comm.sizes_ready_region,
+                 "expert_sizes_ready_target": self.token_comm.sizes_ready_target,
+             }
+@@ -799,6 +805,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
+                 else ""
+             )
+             + ("_tanhsigmoid" if self.epilogue.use_tanh_sigmoid else "")
++            + ("_exs" if getattr(self.scheduler, "exhausted_skip", False) else "")
+         )
+ 
+     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/shared_expert_helper.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/shared_expert_helper.py
+index 2f9bd5b..7fda6a4 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/shared_expert_helper.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/shared_expert_helper.py
+@@ -42,6 +42,8 @@ def shared_kernel_impl_requirements() -> dict:
+         # Shared FC1 L2 swizzle: walk the tiles G feature blocks at a time so fewer weight bytes are live (0: off,
+         # unset: the kernel's default).
+         "shared_fc1_swizzle": OptionalRequirement(Optional[int]),
++        # vLLM-local: early shared FC2 only once shared FC1 is done, routed work otherwise (bitwise).
++        "shared_fc2_no_park": OptionalRequirement(bool),
+     }
+ 
+ 
+@@ -281,6 +283,7 @@ class SharedExpertKernelMixin:
+             + f"_l2{self.shared_l2_position}"
+             + (f"_fc1sw{self.scheduler._shared_fc1_swizzle}" if self.scheduler._shared_fc1_swizzle else "")
+             + ("_reduced" if self.reduce_shared_output else "")
++            + ("_fc2nopark" if getattr(self.scheduler, "shared_fc2_no_park", False) else "")
+         )
+ 
+     def _shared_fake_arguments(self, fake_tensor, tokens: int) -> dict:
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/fc12_scheduler.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/fc12_scheduler.py
+index 2e597cd..60a57e5 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/fc12_scheduler.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/fc12_scheduler.py
+@@ -90,6 +90,10 @@ def shared_expert_impl_requirements() -> dict:
+         "shared_l2_position": OptionalRequirement(Optional[str]),
+         "shared_work_id_mode": OptionalRequirement(Optional[str]),
+         "shared_fc1_swizzle": OptionalRequirement(Optional[int]),
++        # vLLM-local: early shared FC2 claimed only once the shared FC1 tiles are done (cluster-uniform probe of the
++        # shared fc1_done counter, ``shared_fc1_done_region``), routed work otherwise; never parks.
++        "shared_fc2_no_park": OptionalRequirement(bool),
++        "shared_fc1_done_region": OptionalRequirement(str),
+         "expert_sizes_ready_region": OptionalRequirement(str),
+         "expert_sizes_ready_target": OptionalRequirement(int),
+         "expert_sizes_ready_scope": OptionalRequirement(str),
+@@ -127,7 +131,13 @@ class SharedExpertStreamMixin:
+         self._routed_done = None
+         self.shared_fc2_position = None
+         self._shared_fc1_swizzle = 0
++        self.shared_fc2_no_park = False
++        self._shared_fc1_done_region = None
++        self._shared_fc1_done_pointer = None
++        self._shared_fc1_done_target = 0
+         if not (impl_desc.get("shared_expert_stream", False) and problem_desc.get("shared_expert", False)):
++            if impl_desc.get("shared_fc2_no_park", False):
++                raise ValueError("shared_fc2_no_park needs the fused shared expert stream.")
+             return
+         if not self.is_swap_ab:
+             raise ValueError("shared_expert tiles need the swap-AB work tile layout.")
+@@ -172,6 +182,27 @@ class SharedExpertStreamMixin:
+         if mixed_atomic and not self.shared_ids_atomic:
+             # Fallback CTAs take their M slot from the registered group, which a block_idx-strided shared id ignores.
+             raise ValueError("shared_work_id_mode='grid_stride' is unsupported on a mixed-cluster atomic launch.")
++        # vLLM-local no-park early shared FC2: an early FC2 claim waits on all shared FC1 tiles (the fc1_done spin,
++        # K3); parked there past the routing gate, a cluster idles ~4 us while routed tiles queue. With the flag a
++        # cluster that has drawn FC1 past its end probes (leader load + cluster broadcast, uniform) the shared
++        # fc1_done counter before each claim: done -> FC2 (no wait), else routed work; once the routed sources are
++        # exhausted it claims the remaining FC2 tiles as "tail" does. Liveness: FC2 tiles depend only on FC1 tiles,
++        # which wait for nothing (K2), and every cluster claims FC2 before Done. The probe only steers which counter
++        # is drawn; the FC2 TMA-B spin stays the synchronisation (same tiles, same math: bitwise).
++        if impl_desc.get("shared_fc2_no_park", False):
++            if position != "early":
++                raise ValueError("shared_fc2_no_park applies to shared_l2_position='early' only.")
++            if not self.shared_ids_atomic or self.non_clc_mixed_cga_config.is_mixed:
++                raise ValueError("shared_fc2_no_park needs atomic shared ids on a single-shape cluster launch.")
++            if self.shared_token_blocks != 1:
++                raise ValueError("shared_fc2_no_park probes one fc1_done slot: one shared token block.")
++            region = impl_desc.get("shared_fc1_done_region")
++            if not region:
++                raise ValueError("shared_fc2_no_park needs shared_fc1_done_region (the kernel forwards it).")
++            self.shared_fc2_no_park = True
++            self._shared_fc1_done_region = region
++            # The FC2 TMA-B spin target (shared_expert_helper.shared_fc2_spin_threshold): one count per CTA tile.
++            self._shared_fc1_done_target = ceil_div(gateup, cta_tile_m)
+ 
+     @property
+     def shared_stream_count(self) -> int:
+@@ -183,6 +214,8 @@ class SharedExpertStreamMixin:
+         if cutlass.const_expr(self._expert_sizes_ready_region is not None):
+             self._expert_sizes_ready_pointer = device_workspace.ptr(self._expert_sizes_ready_region)
+             self._expert_sizes_ready = Boolean(False)
++        if cutlass.const_expr(self.shared_fc2_no_park):
++            self._shared_fc1_done_pointer = device_workspace.ptr(self._shared_fc1_done_region)
+         if cutlass.const_expr(self.shared_fc2_position is not None):
+             self._shared_stage = Int32(_SHARED_FC1)
+             # Grid-stride only: this cluster's next shared id in the current stage.
+@@ -268,9 +301,22 @@ class SharedExpertStreamMixin:
+         work_tile = make_fc12_done_tile(True)
+         if stage == Int32(_SHARED_FC1):
+             work_tile, stage, next_id, work_id_worker = self._claim_shared_tile(work_id_worker, stage, next_id, 0)
+-        if cutlass.const_expr(self.shared_fc2_position == "early"):
++        if cutlass.const_expr(self.shared_fc2_position == "early" and not self.shared_fc2_no_park):
+             if stage == Int32(_SHARED_FC2):
+                 work_tile, stage, next_id, work_id_worker = self._claim_shared_tile(work_id_worker, stage, next_id, 1)
++        if cutlass.const_expr(self.shared_fc2_no_park):
++            # stage FC2 here means FC1 was drawn past its end (this call or earlier): work_tile is Done. stage and
++            # routed_done come from cluster broadcasts, so every CTA of the cluster takes the same probe sequence.
++            if stage == Int32(_SHARED_FC2):
++                if not routed_done:
++                    fc1_ready = work_id_worker.cluster_uniform_counter_ready(
++                        self._shared_fc1_done_pointer, Int32(self._shared_fc1_done_target)
++                    )
++                    work_id_worker = work_id_worker  # the probe advanced the broadcast channel state: carry it out
++                    if fc1_ready:
++                        work_tile, stage, next_id, work_id_worker = self._claim_shared_tile(
++                            work_id_worker, stage, next_id, 1
++                        )
+         if not work_tile.is_valid_tile:
+             if not routed_done:
+                 # Stores on ``self`` make the DSL carry the state touched by the routed call out of this branch.
+@@ -281,7 +327,7 @@ class SharedExpertStreamMixin:
+                 work_id_worker = self._work_id_worker
+                 if not work_tile.is_valid_tile:
+                     routed_done = Boolean(True)
+-            if cutlass.const_expr(self.shared_fc2_position == "tail"):
++            if cutlass.const_expr(self.shared_fc2_position == "tail" or self.shared_fc2_no_park):
+                 if routed_done & (stage == Int32(_SHARED_FC2)):
+                     work_tile, stage, next_id, work_id_worker = self._claim_shared_tile(
+                         work_id_worker, stage, next_id, 1
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/genphase_decode_scheduler.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/genphase_decode_scheduler.py
+index 5e23093..62290af 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/genphase_decode_scheduler.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/genphase_decode_scheduler.py
+@@ -153,6 +153,13 @@ from .fc12_scheduler import (
+     shared_expert_problem_requirements,
+ )
+ from .non_clc_mixed_cga import NonClcMixedCgaConfig, NonClcMixedCgaSchedulerWorker
++from ....common.spin_guard import red_or_relaxed_sys_b32
++
++# vLLM-local ``claim_exhausted_skip``: one tail-reset word whose bit c is set (red.or) by any cluster that
++# drew a past-the-end id from routed counter c. A cluster that ends a source probes the word once (one leader load,
++# cluster broadcast) and returns Done at once when every remaining source's counter is already exhausted, instead of
++# one contended past-the-end claim per remaining source (the serial end-of-work claims of the tail).
++_EXHAUSTED_REGION = "rubin.genphase_decode.routed_exhausted_mask"
+ 
+ # The policy: (side, phase) per source; side 0 = this CTA's die (die-blind: the one stream), 1 = the other die;
+ # phase 0 = FC1, 1 = FC2. Safety-critical: n_split never claims the other die's FC1 (K6 and the argument above).
+@@ -287,6 +294,7 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
+             "fallback_cluster_shape_mn": OptionalRequirement(Optional[tuple]),
+             "die_aware": OptionalRequirement(str),
+             "decode_lead": OptionalRequirement(Optional[int]),
++            "claim_exhausted_skip": OptionalRequirement(bool),
+             **shared_expert_impl_requirements(),
+         }
+ 
+@@ -300,6 +308,10 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
+             setattr(self, name, impl_desc[name])
+         self.die_aware = impl_desc.get("die_aware") or "off"
+         self.decode_lead = impl_desc.get("decode_lead")
++        # Lead builds share one counter across phases (an FC1 past-the-end id is not the counter's end): off there.
++        self.exhausted_skip = bool(impl_desc.get("claim_exhausted_skip", False)) and self.decode_lead is None
++        self._exhausted_pointer = None
++        self._own_die = None
+         self._validate(impl_desc.get("fallback_cluster_shape_mn"))
+ 
+         self.n_split = self.die_aware == "on"
+@@ -401,6 +413,10 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
+     def register_device_workspace(self, device_workspace: DeviceWorkspace) -> None:
+         """Register the 2 * die_count claim counters (tail_reset)."""
+         self._work_id_worker.register_device_workspace(device_workspace)
++        if self.exhausted_skip:
++            device_workspace.register(
++                _EXHAUSTED_REGION, cutlass.Int32, (1,), buffer_space="local", reset="tail_reset"
++            )
+ 
+     def get_grid_shape(self, *, max_active_clusters: Optional[int] = None, problem_desc=None) -> Tuple[int, int, int]:
+         """The persistent grid: launch_cluster_count clusters (the kernel's tail counts promised_launchable_sm_count
+@@ -465,6 +481,9 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
+             sizes_load_sorted=True,  # the GenPhase communication grid ranks slots by descending load
+         )
+         self._source = Int32(0)
++        if cutlass.const_expr(self.exhausted_skip):
++            self._exhausted_pointer = device_workspace.ptr(_EXHAUSTED_REGION)
++            self._own_die = Int32(owner_index)
+         self._assign_shared_expert_stream(block_idx, device_workspace)
+         if cutlass.const_expr(self.decode_lead is not None):
+             # placeholder: K per owner comes from the scheduler warp's compute_stream_token_blocks (mandatory)
+@@ -571,6 +590,28 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
+                 if has_work:
+                     resolved = Boolean(True)
+                 elif ends_source:
++                    if cutlass.const_expr(self.exhausted_skip):
++                        # This counter is drawn past its end: publish it, then skip every remaining source whose
++                        # counter another cluster has already exhausted (one cluster-uniform probe).
++                        counter = Int32(mapping.owner_index) * Int32(2) + is_fc2
++                        if cute.arch.lane_idx() == Int32(0):
++                            red_or_relaxed_sys_b32(self._exhausted_pointer.toint(), Int32(1) << counter)
++                        remaining = Int32(0)
++                        for index in cutlass.range_constexpr(len(self.sources)):
++                            side, phase = self.sources[index]
++                            die = self._own_die
++                            if cutlass.const_expr(side == 1):
++                                die = Int32(1) - self._own_die
++                            bit = Int32(1) << (die * Int32(2) + Int32(phase))
++                            if source >= Int32(index):
++                                bit = Int32(0)
++                            remaining = remaining | bit
++                        if remaining != Int32(0):
++                            all_exhausted = worker.cluster_uniform_counter_ready(
++                                self._exhausted_pointer, remaining, ready_is_mask=True
++                            )
++                            if all_exhausted:
++                                source = Int32(len(self.sources)) - Int32(1)
+                     source = source + Int32(1)
+                     if cutlass.const_expr(self._first_other_side_source is not None):
+                         if source == Int32(self._first_other_side_source):

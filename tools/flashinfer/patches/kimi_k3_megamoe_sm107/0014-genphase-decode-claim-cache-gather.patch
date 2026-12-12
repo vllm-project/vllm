@@ -1,0 +1,398 @@
+Subject: [PATCH 14] sm107 MegaMoE genphase: GenPhase decode: cache hints, dynamic B gather, comm grid, claim order
+
+Feature: DECODE
+Generation: genphase (flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src)
+
+Bitwise decode-path changes present in the served kernel (not in the named S/E/W list):
+- L2 evict_first for the once-read weight stream, evict_last for token-side loads (cache
+  policy only);
+- the dynamic B gather of the N64 tile enabled for the N128 tile and two-CTA clusters (padding
+  rows are never read; in-step -26..-41 us/step);
+- token comm: 43 pusher CTAs and a 4-deep per-warp staging ring;
+- the phase cursor seek stops at the first empty slot (sizes_load_sorted; EP1 224 slots
+  117.9 -> 53.6 us);
+- expert_half claims FC1 own, FC2 own, FC2 other (never the other die's FC1; 51.2 -> 48.6 us).
+---
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/custom_mix_cga_helpers.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/custom_mix_cga_helpers.py
+index f998167..2bbb6d6 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/custom_mix_cga_helpers.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/custom_mix_cga_helpers.py
+@@ -20,12 +20,49 @@ from cutlass.cute.nvgpu.cpasync.copy import (
+     TMA_MBAR_PTR_FIELD_NAME,
+     TMA_MCAST_MASK_FIELD_NAME,
+ )
+-from cutlass.cutlass_dsl import Boolean, Int16, Int32
++from cutlass._mlir.dialects import llvm
++from cutlass.cutlass_dsl import Boolean, Int16, Int32, Int64
+ 
+ 
+ TmaAtomOrPair = Union[cute.CopyAtom, Tuple[cute.CopyAtom, cute.CopyAtom]]
+ 
+ 
++@cute.jit
++def make_l2_evict_first_policy() -> Int64:
++    """``createpolicy`` L2 evict_first (fraction 1.0) for operands streamed once per launch.
++
++    A runtime instruction on purpose: a constant policy makes ptxas emit an
++    invalid encoding on some toolchains.
++    """
++    return Int64(
++        llvm.inline_asm(
++            Int64.mlir_type,
++            [],
++            "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;",
++            "=l",
++            has_side_effects=False,
++            is_align_stack=False,
++            asm_dialect=llvm.AsmDialect.AD_ATT,
++        )
++    )
++
++
++@cute.jit
++def make_l2_evict_last_policy() -> Int64:
++    """``createpolicy`` L2 evict_last (fraction 1.0) for operands many units re-read in one launch."""
++    return Int64(
++        llvm.inline_asm(
++            Int64.mlir_type,
++            [],
++            "createpolicy.fractional.L2::evict_last.b64 $0, 1.0;",
++            "=l",
++            has_side_effects=False,
++            is_align_stack=False,
++            asm_dialect=llvm.AsmDialect.AD_ATT,
++        )
++    )
++
++
+ @cute.jit
+ def make_executable_tma_atom(atom: cute.CopyAtom) -> cute.CopyAtom:
+     """Materialize a bare executable TMA atom without per-issue fields."""
+@@ -61,10 +98,21 @@ def select_tma_atom_for_cluster(atom_or_pair: TmaAtomOrPair, is_fallback_cluster
+ 
+ @cute.jit
+ def bind_executable_tma_load_fields(
+-    atom: cute.CopyAtom, *, tma_bar_ptr: cute.Pointer, tma_desc_ptr: Optional[cute.Pointer], mcast_mask: Optional[Int32]
++    atom: cute.CopyAtom,
++    *,
++    tma_bar_ptr: cute.Pointer,
++    tma_desc_ptr: Optional[cute.Pointer],
++    mcast_mask: Optional[Int32],
++    cache_policy: Optional[Int64] = None,
+ ) -> cute.CopyAtom:
+-    """Bind per-issue fields to an already executable TMA load atom."""
++    """Bind per-issue fields to an already executable TMA load atom.
++
++    ``cache_policy`` is an L2 eviction policy from ``make_l2_evict_first_policy``.
++    """
+     executable_value = atom._trait.value
++    if cutlass.const_expr(cache_policy is not None):
++        policy_attr = ir.Attribute.parse("#cute_nvgpu.atom_copy_field_tmaload<cache_policy>")
++        executable_value = _cute_nvgpu_ir.atom_set_value(executable_value, policy_attr, cache_policy.ir_value())
+     if cutlass.const_expr(mcast_mask is not None):
+         mcast_attr = ir.Attribute.parse(f"#cute_nvgpu.atom_copy_field_tmaload<{TMA_MCAST_MASK_FIELD_NAME}>")
+         executable_value = _cute_nvgpu_ir.atom_set_value(executable_value, mcast_attr, Int16(mcast_mask).ir_value())
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_mainloop_gen_specialized.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_mainloop_gen_specialized.py
+index 998e9aa..58660db 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_mainloop_gen_specialized.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_mainloop_gen_specialized.py
+@@ -61,14 +61,23 @@ from . import dynamic_mainloop
+ from .block_scaled_swap_ab_fc12_extension import BlockScaledSwapAbFc12Extension
+ from .shared_expert_mainloop import SharedKindMainloopMixin
+ from .tma_gather import sm107_tma_gather4_load
+-from ...custom_mix_cga_helpers import bind_executable_tma_load_fields, make_executable_tma_atom_or_pair
++from ...custom_mix_cga_helpers import (
++    bind_executable_tma_load_fields,
++    make_executable_tma_atom_or_pair,
++    make_l2_evict_first_policy,
++    make_l2_evict_last_policy,
++)
+ 
+ 
+-def _bind_tma_issue(exec_atom: cute.CopyAtom, tma_barrier: cute.Pointer, mcast_mask) -> cute.CopyAtom:
++def _bind_tma_issue(
++    exec_atom: cute.CopyAtom, tma_barrier: cute.Pointer, mcast_mask, cache_policy=None
++) -> cute.CopyAtom:
+     """Bind one stage's barrier (and, on multicast atoms, the mask) to an executable TMA load atom."""
+     if not isinstance(exec_atom._trait, CopyBulkTensorTileG2SMulticastTrait):
+         mcast_mask = None
+-    return bind_executable_tma_load_fields(exec_atom, tma_bar_ptr=tma_barrier, tma_desc_ptr=None, mcast_mask=mcast_mask)
++    return bind_executable_tma_load_fields(
++        exec_atom, tma_bar_ptr=tma_barrier, tma_desc_ptr=None, mcast_mask=mcast_mask, cache_policy=cache_policy
++    )
+ 
+ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, KernelComponent):
+     """Own all Rubin load, MMA, pipeline, SMEM, and TMEM mainloop state."""
+@@ -227,10 +236,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
+         self.uses_asymmetric_ab_stages = self.cta_tile_n == self.asymmetric_token_tile
+         # Decode MMA reads only a 16-row-aligned valid token window. Keep the
+         # allocated layout, but omit padding-row B transfers in the qualified
+-        # N64 geometry and register their exact completion bytes per stage.
++        # N64 / N128 geometries and register their exact completion bytes per stage.
+         self.dynamic_gather = (
+-            self.mma_tiler_mnk == self.n64_decode_tile
+-            and self.cluster_shape_mn == (4, 1)
++            self.mma_tiler_mnk in (self.n64_decode_tile, self.n128_decode_tile)
++            and self.cluster_shape_mn in ((4, 1), (2, 1))
+             and self.use_2cta_instrs
+             and not self.uses_asymmetric_ab_stages
+         )
+@@ -421,6 +430,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
+         """The one tile-N-64 geometry: K sized so one token row is a 128-byte swizzle atom."""
+         return (256, 64, 128 * 8 // int(self.b_dtype.width))
+ 
++    @property
++    def n128_decode_tile(self) -> Tuple[int, int, int]:
++        return (256, 128, 128 * 8 // int(self.b_dtype.width))
++
+     def _select_ab_stage_plan(self) -> None:
+         stage_one_regions = make_smem_layouts(
+             self.mma_instruction, self.mma_tiler_mnk, 1, (self.a_major_mode, self.b_major_mode), self.architecture
+@@ -1172,6 +1185,9 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
+         global_a_slice = partitioned_global_a[(None, mma_tile_m, None, 0)]
+         global_sfa_slice = partitioned_global_sfa[(None, mma_tile_m, None, 0)]
+ 
++        # Every weight byte is read once per launch: evict_first keeps the weight stream from
++        # evicting the token payload, scale factors and FC1 outputs that later units re-read.
++        weight_policy = make_l2_evict_first_policy()
+         empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
+         for k_tile_idx in cutlass.range(k_tile_count, unroll=1):
+             ab_pipeline.producer_acquire(ab_pipeline_state, empty_status, expected_tx=expected_tx)
+@@ -1181,12 +1197,12 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
+             if k_tile_idx + 1 < k_tile_count:
+                 empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
+             cute.copy(
+-                _bind_tma_issue(a_exec_atom, tma_barrier, multicast_mask),
++                _bind_tma_issue(a_exec_atom, tma_barrier, multicast_mask, weight_policy),
+                 global_a_slice[(None, k_tile_idx)],
+                 partitioned_smem_a[(None, stage_index)],
+             )
+             cute.copy(
+-                _bind_tma_issue(sfa_exec_atom, tma_barrier, multicast_mask),
++                _bind_tma_issue(sfa_exec_atom, tma_barrier, multicast_mask, weight_policy),
+                 global_sfa_slice[(None, k_tile_idx)],
+                 partitioned_smem_sfa[(None, stage_index)],
+             )
+@@ -1416,6 +1432,8 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
+                 omitted_rows = Int32(self.cta_tile_n) - round_up(work_tile.valid_tokens_in_cta_tile, 16)
+                 expected_tx = expected_tx - omitted_rows * Int32(self.mma_tile_k * int(self.b_dtype.width) // 8)
+ 
++        # Token-side operands (FC2 B = FC1 outputs, SFB) are re-read by every unit of their block.
++        token_policy = make_l2_evict_last_policy()
+         empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
+         for k_tile_idx in cutlass.range(k_tile_count, unroll=1):
+             ab_pipeline.producer_acquire(ab_pipeline_state, empty_status, expected_tx=expected_tx)
+@@ -1430,19 +1448,19 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
+                 empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
+             if cutlass.const_expr(is_fc1 is None):
+                 cute.copy(
+-                    _bind_tma_issue(b_exec_atom, tma_barrier, b_multicast_mask),
++                    _bind_tma_issue(b_exec_atom, tma_barrier, b_multicast_mask, token_policy),
+                     global_b_slice[(None, k_tile_idx)],
+                     partitioned_smem_b[(None, stage_index)],
+                 )
+             else:
+                 if not is_fc1:
+                     cute.copy(
+-                        _bind_tma_issue(b_exec_atom, tma_barrier, b_multicast_mask),
++                        _bind_tma_issue(b_exec_atom, tma_barrier, b_multicast_mask, token_policy),
+                         global_b_slice[(None, k_tile_idx)],
+                         partitioned_smem_b[(None, stage_index)],
+                     )
+             cute.copy(
+-                _bind_tma_issue(sfb_exec_atom, tma_barrier, sfb_multicast_mask),
++                _bind_tma_issue(sfb_exec_atom, tma_barrier, sfb_multicast_mask, token_policy),
+                 global_sfb_slice[(None, k_tile_idx)],
+                 partitioned_smem_sfb[(None, stage_index)],
+             )
+@@ -1757,6 +1775,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
+                                     group_in_run * self.gather4_width * self.mma_tile_k
+                                 )
+                                 row_start = local_run * self.gather_index_load_rows + group_in_run * self.gather4_width
++                                token_policy = make_l2_evict_last_policy()
+                                 with cute.arch.elect_one():
+                                     sm107_tma_gather4_load(
+                                         fc1_tma_b_atom,
+@@ -1769,6 +1788,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
+                                         row_ids[row_start + 3],
+                                         use_cta_group_2=self.use_2cta_instrs,
+                                         mcast_mask=gather_b_multicast_mask,
++                                        cache_policy=token_policy,
+                                     )
+                     ab_pipeline_state.advance()
+                 iket.range_pop()
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
+index 17387ed..dc67635 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py
+@@ -148,7 +148,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
+     largest_die_sm_count: ClassVar[int] = 112  # upper bound on the SM count of one die
+ 
+     # Reserve resident capacity for the communication grid beside compute clusters.
+-    pusher_cta_count: ClassVar[int] = 27
++    pusher_cta_count: ClassVar[int] = 43
+     refine_participant_groups: ClassVar[int] = 2
+     refine_output_stages: ClassVar[int] = 4
+ 
+@@ -324,16 +324,12 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
+         self._resolve_shared_expert(problem_desc, impl_desc)
+ 
+         if self.die_aware != "off" and self.promised_launchable_sm_count <= self.largest_die_sm_count:
+-            # Requiring more CTAs than one die can hold guarantees both dies only under K6's full-residency premise.
+-            # n_split needs this for liveness; expert_half imposes the same guard for locality.
+-            needs = (
+-                "n_split needs more than {count} resident CTAs (K6: a cluster on each die)"
+-                if self.n_split
+-                else "expert_half is only supported with more than {count} resident CTAs (a cluster on each die; "
+-                "liveness does not need it, the die-aware placement does)"
+-            )
++            # Requiring more CTAs than one die can hold guarantees both dies only under K6's full-residency premise,
++            # which both die-aware forms need for liveness (no cluster steals the other die's FC1).
++            needs = "{form} needs more than {count} resident CTAs (K6: a cluster on each die)"
+             raise ValueError(
+-                f"{needs.format(count=self.largest_die_sm_count)}, got {self.launch_cluster_count} x "
++                f"{needs.format(form=self.die_aware, count=self.largest_die_sm_count)}, "
++                f"got {self.launch_cluster_count} x "
+                 f"{self.cluster_size}."
+             )
+ 
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/tma_gather.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/tma_gather.py
+index b968697..1c1c1ad 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/tma_gather.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/tma_gather.py
+@@ -24,6 +24,7 @@ def sm107_tma_gather4_load(
+     *,
+     use_cta_group_2: bool = False,
+     mcast_mask=None,
++    cache_policy=None,
+     loc=None,
+     ip=None,
+ ):
+@@ -51,7 +52,7 @@ def sm107_tma_gather4_load(
+     r1_i32 = cutlass.Int32(r1).ir_value(loc=loc, ip=ip)
+     r2_i32 = cutlass.Int32(r2).ir_value(loc=loc, ip=ip)
+     r3_i32 = cutlass.Int32(r3).ir_value(loc=loc, ip=ip)
+-    cache_hint_i64 = cutlass.Int64(0).ir_value(loc=loc, ip=ip)
++    cache_hint_i64 = cutlass.Int64(0 if cache_policy is None else cache_policy).ir_value(loc=loc, ip=ip)
+ 
+     use_mcast = mcast_mask is not None
+     if use_mcast:
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
+index 8c3ced5..df3e9e8 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py
+@@ -248,7 +248,7 @@ class GenphaseTokenComm(KernelComponent):
+     # the first is being read out of SMEM, which matters because the wire is the
+     # long pole; the slot index and mbarrier phase stay compile-time constants
+     # because the token loop is fully unrolled.
+-    pusher_pipeline_depth: ClassVar[int] = 2
++    pusher_pipeline_depth: ClassVar[int] = 4
+     # Named barrier ids the refine groups synchronize on. Barrier 0 belongs to the
+     # block-wide `sync_threads`, so the groups start at 1.
+     refine_barrier_base: ClassVar[int] = 1
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/fc12_mapping.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/fc12_mapping.py
+index 133da43..0f73d83 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/fc12_mapping.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/fc12_mapping.py
+@@ -1009,6 +1009,7 @@ class PhaseInterleavedFc12MappingState:
+         owner_count: int = 1,  # die-aware owners (dies)
+         expert_half: bool = False,
+         expert_remap: Optional[cute.Tensor] = None,  # slot -> expert, expert_half only
++        sizes_load_sorted: bool = False,
+     ) -> None:
+         if type(dfc1_m_group) is not int or dfc1_m_group not in (1, 16):
+             raise ValueError("dfc1_m_group must be 1 or 16")
+@@ -1020,6 +1021,9 @@ class PhaseInterleavedFc12MappingState:
+         self.owner_count = owner_count
+         self.expert_half = expert_half
+         self.expert_remap = expert_remap
++        # Slots hold descending loads (every non-empty slot precedes every empty one): a cursor that reaches an
++        # empty slot has reached the end of its stream, so a seek stops there instead of walking the empty tail.
++        self.sizes_load_sorted = sizes_load_sorted
+         self.expert_count = expert_count
+         self.mapping_cta_tile_shape_mnk = mapping_cta_tile_shape_mnk
+         self.mapping_cluster_shape_mn = mapping_cluster_shape_mn
+@@ -1093,6 +1097,7 @@ class PhaseInterleavedFc12MappingState:
+             owner_count=self.owner_count,
+             expert_half=self.expert_half,
+             expert_remap=expert_remap,
++            sizes_load_sorted=self.sizes_load_sorted,
+         )
+         if value_index != len(values):
+             raise ValueError(
+@@ -1134,6 +1139,7 @@ def create_phase_interleaved_fc12_mapping_state(
+     owner_count: int = 1,
+     expert_half: bool = False,
+     expert_remap: Optional[cute.Tensor] = None,
++    sizes_load_sorted: bool = False,
+ ) -> PhaseInterleavedFc12MappingState:
+     """Create independent monotonic mapping cursors for the FC1 and FC2 streams."""
+     mapping_cluster_tile_n = mapping_cluster_shape_mn[1] * mapping_cta_tile_shape_mnk[1]
+@@ -1162,6 +1168,7 @@ def create_phase_interleaved_fc12_mapping_state(
+         owner_count=owner_count,
+         expert_half=expert_half,
+         expert_remap=expert_remap,
++        sizes_load_sorted=sizes_load_sorted,
+     )
+ 
+ 
+@@ -1237,6 +1244,9 @@ def _seek_phase_cursor(
+         cursor = _advance_phase_cursor(cursor, mapping_state)
+         expert_tile_end = cursor.expert_tile_end
+         next_expert_idx = cursor.expert_idx + Int32(1)
++        if cutlass.const_expr(mapping_state.sizes_load_sorted):
++            if cursor.current_expert_token_count == Int32(0):
++                next_expert_idx = Int32(mapping_state.expert_count)
+     return cursor
+ 
+ 
+diff --git a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/genphase_decode_scheduler.py b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/genphase_decode_scheduler.py
+index 9f23b9b..5e23093 100644
+--- a/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/genphase_decode_scheduler.py
++++ b/flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/sources/kernel_src/schedulers/genphase_decode_scheduler.py
+@@ -9,7 +9,7 @@ past the last source the scheduler returns Done. A source is (side, phase): "own
+ (``%locality_domain_id``), "other" the other die; the counter of (side, phase) is die(side) * 2 + phase, die(own) =
+ this CTA's die, die(other) = 1 - die (die-blind: die 0, counters 0 / 1).
+     off            FC1, FC2
+-    expert_half    FC1 own, FC2 own, FC1 other, FC2 other
++    expert_half    FC1 own, FC2 own, FC2 other                  (never FC1 other; with a lead no steal pass)
+     on (n_split)   FC1 own, FC2 own, FC2 other                  (never FC1 other; with a lead no steal pass)
+ The steal pass (the other die's sources) starts with fresh forward-only cursors.
+ 
+@@ -79,14 +79,15 @@ Liveness relies on these kernel invariants; changing any of them needs a new arg
+       fully before its increment.)
+   K5  The fc1_done slot of FC2 (owner, token block k) is completed by the FC1 tiles of token block k of: the single
+       stream (off), the same owner (expert_half), both owners (n_split).
+-  K6  n_split only: each die runs at least one cluster that stays until that die's FC1 counter is exhausted (an
+-      n_split cluster claims its own die's FC1 first and leaves only at Done). Premise, which the kernel's host guard
++  K6  die-aware forms: each die runs at least one cluster that stays until that die's FC1 counter is exhausted (a
++      die-aware cluster claims its own die's FC1 first and leaves only at Done; no cluster claims the other die's
++      FC1, so a die's FC1 stream is drained only by its own clusters). Premise, which the kernel's host guard
+       assumes and nothing checks at run time (green contexts, MPS): more CTAs than the larger die has SMs are resident
+       at once, and a cluster lies within one die. It holds when this grid and the communication grid fit on the GPU
+       and everything that can hold SMs when the launch starts (the previous
+       call's tail stragglers and top-k reduce, the communication grid) finishes without waiting for this launch, so
+-      the whole grid becomes resident. off / expert_half do not need it: a die without clusters is drained by the
+-      other die's later sources.
++      the whole grid becomes resident. off does not need it. expert_half took the other die's FC1 in its steal pass
++      before (no premise), at one claim round trip per cluster at the end of every call (~3 us/call at EP1, measured).
+   K7  TMA-A arrives on the W5 mbarrier once per unit it takes (Done included), right after ``consume_work`` and before
+       any load of that unit; it never waits on it.
+ Liveness. K1 orders each cluster's consumers by claim order. FC1 has no tile dependency (K2), and its delayed/batched
+@@ -157,7 +158,7 @@ from .non_clc_mixed_cga import NonClcMixedCgaConfig, NonClcMixedCgaSchedulerWork
+ # phase 0 = FC1, 1 = FC2. Safety-critical: n_split never claims the other die's FC1 (K6 and the argument above).
+ _SOURCES = {
+     "off": ((0, 0), (0, 1)),
+-    "expert_half": ((0, 0), (0, 1), (1, 0), (1, 1)),
++    "expert_half": ((0, 0), (0, 1), (1, 1)),
+     "on": ((0, 0), (0, 1), (1, 1)),
+ }
+ 
+@@ -461,6 +462,7 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
+             owner_count=self.die_count,
+             expert_half=self.expert_half,
+             expert_remap=expert_remap if self.expert_half else None,
++            sizes_load_sorted=True,  # the GenPhase communication grid ranks slots by descending load
+         )
+         self._source = Int32(0)
+         self._assign_shared_expert_stream(block_idx, device_workspace)

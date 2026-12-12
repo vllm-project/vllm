@@ -89,6 +89,9 @@ def test_bind_installs_only_on_recoverssm_kda_builders() -> None:
 
 def _fake_base_init(use_recoverssm: bool):
     def init(self, vllm_config, model, encoder_cache, device):
+        self.vllm_config = vllm_config or SimpleNamespace(
+            parallel_config=SimpleNamespace()
+        )
         self.max_num_reqs = 8
         self.device = device
         self.recoverssm = RecoverSSMState() if use_recoverssm else None

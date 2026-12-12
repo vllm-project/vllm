@@ -40,15 +40,20 @@ def test_run_dcp_query_order(after, monkeypatch):
     dsa.kernels = {(batch, q): ("query", "index", "value")}
     dsa.query_stage = SimpleNamespace(views=(None, None, None, None, "uv"))
     dsa.after_front = {(batch, q)} if after else set()
+    # No DSA sparse core, local query or index-stream priority on this step.
+    dsa.dsac, dsa.local, dsa.prioritized = None, None, set()
+    monkeypatch.setattr(dsa, "launch_local", lambda: None, raising=False)
 
     def run_index(kernel, projected, index_slots, q):
         calls.append(("index", kernel, index_slots))
 
-    def run_query(projected, cache, slots, q, publish=()):
+    def run_query(projected, cache, slots, q, publish=(), poll=True):
+        assert poll  # QueryWait polls: no sparse core on this step
         calls.append(("query", slots, publish))
         return "join"
 
-    def dcp_core(cache, topk, metadata, batch, projected, join, q):
+    def dcp_core(cache, topk, metadata, batch, projected, join, q, query=None):
+        assert query is None  # the gathered q mailbox
         calls.append(("core", join))
         return "core"
 
