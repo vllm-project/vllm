@@ -19,15 +19,22 @@ from transformers.image_transforms import to_pil_image
 from vllm.tokenizers import TokenizerLike
 
 MAX_IMAGE_SIZE: int = 3024
+STEP3_IMAGE_MEAN: list[float] = [0.48145466, 0.4578275, 0.40821073]
+STEP3_IMAGE_STD: list[float] = [0.26862954, 0.26130258, 0.27577711]
 
 ImageWithPatches = tuple[Image.Image, list[Image.Image], list[bool]]
 
 
 class Step3VisionProcessor:
     def __init__(self, size, interpolation_mode="bicubic", patch_size=None):
-        mean = [0.48145466, 0.4578275, 0.40821073]
-        std = [0.26862954, 0.26130258, 0.27577711]
+        mean = STEP3_IMAGE_MEAN
+        std = STEP3_IMAGE_STD
         patch_size = patch_size if patch_size is not None else size
+        interpolation = (
+            InterpolationMode.BICUBIC
+            if interpolation_mode == "bicubic"
+            else InterpolationMode.BILINEAR
+        )
 
         self.transform = transforms.Compose(
             [
@@ -35,9 +42,17 @@ class Step3VisionProcessor:
                 transforms.Normalize(mean, std),
                 transforms.Resize(
                     (size, size),
-                    interpolation=InterpolationMode.BICUBIC
-                    if interpolation_mode == "bicubic"
-                    else InterpolationMode.BILINEAR,
+                    interpolation=interpolation,
+                    antialias=True,
+                ),
+            ]
+        )
+        self.raw_transform = transforms.Compose(
+            [
+                transforms.PILToTensor(),
+                transforms.Resize(
+                    (size, size),
+                    interpolation=interpolation,
                     antialias=True,
                 ),
             ]
@@ -50,9 +65,21 @@ class Step3VisionProcessor:
                     transforms.Normalize(mean, std),
                     transforms.Resize(
                         (patch_size, patch_size),
-                        interpolation=InterpolationMode.BICUBIC
-                        if interpolation_mode == "bicubic"
-                        else InterpolationMode.BILINEAR,
+                        interpolation=interpolation,
+                        antialias=True,
+                    ),
+                ]
+            )
+            if patch_size is not None
+            else None
+        )
+        self.raw_patch_transform = (
+            transforms.Compose(
+                [
+                    transforms.PILToTensor(),
+                    transforms.Resize(
+                        (patch_size, patch_size),
+                        interpolation=interpolation,
                         antialias=True,
                     ),
                 ]
@@ -61,12 +88,16 @@ class Step3VisionProcessor:
             else None
         )
 
-    def __call__(self, image, is_patch=False):
+    def __call__(self, image, is_patch=False, do_normalize: bool = True):
         if is_patch:
-            assert self.patch_transform is not None
-            return {"pixel_values": self.patch_transform(image).unsqueeze(0)}
+            transform = (
+                self.patch_transform if do_normalize else self.raw_patch_transform
+            )
+            assert transform is not None
+            return {"pixel_values": transform(image).unsqueeze(0)}
 
-        return {"pixel_values": self.transform(image).unsqueeze(0)}
+        transform = self.transform if do_normalize else self.raw_transform
+        return {"pixel_values": transform(image).unsqueeze(0)}
 
 
 class ImagePatcher:
@@ -284,9 +315,12 @@ class Step3VLImageProcessor(ImageProcessingMixin):
         self,
         images: list[Image.Image],
         is_patch: bool = False,
+        do_normalize: bool = True,
     ) -> list[torch.Tensor]:
         return [
-            self.image_preprocessor(img, is_patch=is_patch)["pixel_values"]
+            self.image_preprocessor(img, is_patch=is_patch, do_normalize=do_normalize)[
+                "pixel_values"
+            ]
             for img in images
         ]
 
@@ -294,7 +328,13 @@ class Step3VLImageProcessor(ImageProcessingMixin):
         self,
         images: Image.Image | list[Image.Image],
         return_tensors: str | TensorType | None = None,
+        do_rescale: bool = True,
+        do_normalize: bool = True,
     ) -> BatchFeature:
+        if do_rescale != do_normalize:
+            raise ValueError(
+                "Step3-VL requires do_rescale and do_normalize to have the same value"
+            )
         if not isinstance(images, list):
             images = [images]
         images = [to_pil_image(img) for img in images]
@@ -305,10 +345,16 @@ class Step3VLImageProcessor(ImageProcessingMixin):
         patch_newline_mask_lst = []
         num_patches = []
         for raw_img, img_patches, patch_newline_mask in split_images_data:
-            pixel_values_lst.extend(self._convert_images_to_pixel_values([raw_img]))
+            pixel_values_lst.extend(
+                self._convert_images_to_pixel_values(
+                    [raw_img], do_normalize=do_normalize
+                )
+            )
             num_patches.append(len(img_patches))
             patch_pixel_values_lst.extend(
-                self._convert_images_to_pixel_values(img_patches, is_patch=True)
+                self._convert_images_to_pixel_values(
+                    img_patches, is_patch=True, do_normalize=do_normalize
+                )
             )
             patch_newline_mask_lst.extend(patch_newline_mask)
 
@@ -472,11 +518,16 @@ class Step3VLProcessor(ProcessorMixin):
         text: str | list[str] | None = None,
         images: Image.Image | list[Image.Image] | None = None,
         return_tensors: str | TensorType | None = None,
+        do_rescale: bool = True,
+        do_normalize: bool = True,
+        **kwargs,
     ) -> BatchFeature:
         if images is not None:
             image_inputs = self.image_processor(
                 images=images,
                 return_tensors=return_tensors,
+                do_rescale=do_rescale,
+                do_normalize=do_normalize,
             )
             num_patches = image_inputs["num_patches"]
             patch_newline_mask = image_inputs["patch_newline_mask"]
