@@ -3341,6 +3341,14 @@ class EngineArgs:
                 usage_context.value if usage_context else None,
             )
 
+        if envs.VLLM_BATCH_INVARIANT:
+            from vllm.models.kimi_k3.nvidia.kda_batch_invariant import limit_kda_slots
+
+            default = orig_max_num_seqs is None
+            self.max_num_seqs = limit_kda_slots(
+                model_config.hf_text_config, parallel_config, self.max_num_seqs, default
+            )
+
 
 @dataclass
 class AsyncEngineArgs(EngineArgs):

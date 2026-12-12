@@ -189,7 +189,9 @@ class LatentMoERunner(MoERunner):
         # all-reduce, so it needs actual TP parallelism, a shared expert (to
         # concat), an un-reduced combine output, and no sequence parallelism.
         return (
-            self.moe_config.tp_size > 1
+            # Tail tiers change the reduction order with the token count.
+            not envs.VLLM_BATCH_INVARIANT
+            and self.moe_config.tp_size > 1
             and self._shared_experts is not None
             and not self._fused_output_is_reduced
             and not self.moe_config.is_sequence_parallel
