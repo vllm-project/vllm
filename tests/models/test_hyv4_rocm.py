@@ -272,10 +272,11 @@ class _E2ECase:
     model: str
     hf_overrides: Callable[[PreTrainedConfig], PreTrainedConfig]
     prompts: tuple[tuple[int, ...], ...]
-    # Chosen-token logprob drift allowed while two greedy runs agree: ROCm
-    # sparse attention is not bitwise reproducible (observed max 0.011 BF16).
-    # FP8 adds run-to-run drift from the AITER block-scale FP8 GEMM, which is
-    # not deterministic for small-M batches (observed max 0.59).
+    # Logprob drift allowed between two runs that must agree: ROCm sparse
+    # attention is not bitwise reproducible (observed max 0.011 BF16). FP8 adds
+    # run-to-run drift from the AITER block-scale FP8 GEMM, which is not
+    # deterministic for small-M batches (observed max 0.59). The same bound
+    # gates chosen-token drift and top-k reordering within a near tie.
     logprob_atol: float
     engine_kwargs: dict
 
@@ -435,6 +436,7 @@ def _assert_greedy_close(
         name_0=name_0,
         name_1=name_1,
         warn_on_mismatch=False,
+        near_tie_tol=atol,
     )
     for (tokens_0, _, logprobs_0), (tokens_1, _, logprobs_1) in zip(expected, actual):
         for step, (token_0, token_1) in enumerate(zip(tokens_0, tokens_1)):
