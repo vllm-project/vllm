@@ -315,6 +315,9 @@ def test_pcp_replay_keeps_global_tail_after_prefix_hit(state, monkeypatch):
 
     def all_gather(tensor, dim):
         ncclDataTypeEnum.from_torch(tensor.dtype)
+        if dim == 1 and tensor.shape[dim] == 1:
+            # Match the strided result of a dim-1 gather of single columns.
+            return torch.stack([tensor[:, 0]] * 2).T
         return torch.cat([tensor] * 2, dim=dim)
 
     # A decode and a 513-token prefill from a 1024-token prefix hit.
@@ -359,10 +362,25 @@ def test_pcp_replay_keeps_global_tail_after_prefix_hit(state, monkeypatch):
         )
         assert (local_slots[:, len(expected_rows) :] == -1).all()
         assert replay.forward_context.is_padding.sum() == 2 * (129 - len(expected_rows))
+        assert replay.forward_context.slot_mapping["swa"].is_contiguous()
     # No request trims: every rank keeps the whole batch.
     state._keeps_rows_np[1] = True
     state.prepare_attn(batch, CUDAGraphMode.NONE, BLOCK_TABLES, slots, [], GROUPS)
     assert state.decoder_replay_layers.replay_batch is None
+
+    # A short replica can enter replay with one token when a DP peer trims.
+    single_token = _input_batch([1], [400], [False])
+    slots = _slot_mappings(2)
+    _, gathered_slots = state._kept_input_batch(
+        single_token,
+        slots,
+        torch.zeros(1, dtype=torch.int32, device=DEVICE),
+        np.ones(1, dtype=np.int32),
+        np.zeros(1, dtype=np.int32),
+        num_padded=1,
+    )
+    torch.testing.assert_close(gathered_slots, slots[:, 1:].expand(-1, 2))
+    assert all(group_slots.is_contiguous() for group_slots in gathered_slots)
 
 
 @pytest.mark.parametrize("cg_mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])

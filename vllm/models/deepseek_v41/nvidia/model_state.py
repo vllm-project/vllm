@@ -780,6 +780,8 @@ class DeepseekV41ModelState(DefaultModelState):
             kept_slot_mappings = get_pcp_group().all_gather(
                 kept_slot_mappings.contiguous(), dim=1
             )
+            # A one-token gather can return a strided view, which KV insertion rejects.
+            kept_slot_mappings = kept_slot_mappings.contiguous()
             if not self.vllm_config.parallel_config.enable_expert_parallel:
                 is_padding = (
                     get_pcp_group().all_gather(is_padding.to(torch.uint8), dim=0).bool()
