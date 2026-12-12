@@ -627,7 +627,14 @@ class FusedMoEExperts(ABC):
     # Experts that run MXFP4 weights must define `prepare_mxfp4_weights(layer,
     # w13, w2, w13_scale, w2_scale, w13_bias, w2_bias, activation_key) ->
     # Mxfp4MoEWeights`. `activation_key` is the activation the experts run.
-    # Anything else they need comes from `layer.moe_config`.
+    # Anything else they need comes from `layer.moe_config`. Registered
+    # experts also define `prepare_gpt_oss_mxfp4_weights(layer, w13, w2,
+    # w13_scale, w2_scale, w13_bias, w2_bias, activation_key, w13_input_scale,
+    # w2_input_scale) -> Mxfp4MoEWeights` for gpt-oss checkpoints, and may
+    # define `round_up_mxfp4_sizes(hidden_size, intermediate_size, activation)
+    # -> (hidden_size, intermediate_size)` and `make_mxfp4_quant_config(layer,
+    # *, w1_scale, w2_scale, w1_bias, w2_bias, a1_scale, a2_scale, gemm1_alpha,
+    # gemm1_beta, swiglu_limit) -> FusedMoEQuantConfig`.
 
     # Tensors this object allocates that its kernels read.
     kept_constants: tuple[str, ...] = ()

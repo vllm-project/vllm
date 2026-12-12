@@ -1676,7 +1676,10 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         if self.mxfp4_backend is not None:
             hidden_size, intermediate_size_per_partition = (
                 mxfp4_round_up_hidden_size_and_intermediate_size(
-                    self.mxfp4_backend, hidden_size, intermediate_size_per_partition
+                    self.mxfp4_backend,
+                    hidden_size,
+                    intermediate_size_per_partition,
+                    experts_cls=self.experts_cls,
                 )
             )
         return hidden_size, intermediate_size_per_partition
@@ -1811,6 +1814,11 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         w13_bias = getattr(layer, "w13_bias", None)
         w2_bias = getattr(layer, "w2_bias", None)
 
+        activation_quant_key = (
+            self.activation_quant_key
+            if self.mxfp4_backend == Mxfp4MoeBackend.OOT
+            else self.moe_activation_override
+        )
         if self.model_type == "gpt_oss":
             converted_weights = convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
                 mxfp4_backend=self.mxfp4_backend,
@@ -1824,7 +1832,8 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 w13_input_scale=layer.w13_input_scale,
                 w2_input_scale=layer.w2_input_scale,
                 activation=self.moe.activation,
-                activation_quant_key=self.moe_activation_override,
+                activation_quant_key=activation_quant_key,
+                experts_cls=self.experts_cls,
             )
         else:
             converted_weights = convert_weight_to_mxfp4_moe_kernel_format(
@@ -1837,7 +1846,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 w2_weight_scale=layer.w2_weight_scale,
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
-                activation_quant_key=self.moe_activation_override,
+                activation_quant_key=activation_quant_key,
             )
         w13, w2, w13_scale, w2_scale, w13_bias, w2_bias = converted_weights
 
@@ -1906,6 +1915,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 layer=layer,
                 moe_config=self.moe,
                 activation_key=self.activation_quant_key,
+                experts_cls=self.experts_cls,
             )
 
         # Emulation and other schemes
