@@ -23,13 +23,18 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-try:
+if TYPE_CHECKING:
     import torch.distributed._symmetric_memory as symm_mem
 
     symm_mem_available = True
-except ImportError:
-    symm_mem = None  # type: ignore[assignment]
-    symm_mem_available = False
+else:
+    try:
+        import torch.distributed._symmetric_memory as symm_mem
+
+        symm_mem_available = True
+    except ImportError:
+        symm_mem = None
+        symm_mem_available = False
 
 
 @functools.cache
