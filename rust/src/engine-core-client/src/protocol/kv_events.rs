@@ -18,7 +18,8 @@ use thiserror_ext::AsReport as _;
 use super::serde_utils::AllowTrailingFields;
 use crate::error::{Error, Result};
 
-/// One scheduler step's KV cache events (`KVEventBatch`).
+/// One scheduler step's KV cache events (`KVEventBatch` / `IdentifiedKVEventBatch`).
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Serialize_tuple, Deserialize_tuple)]
 pub struct KvEventBatch {
     /// Engine wall-clock time, in seconds since the Unix epoch.
@@ -26,6 +27,10 @@ pub struct KvEventBatch {
     pub events: Vec<KvCacheEvent>,
     #[serde(default)]
     pub data_parallel_rank: Option<u32>,
+    /// 16-byte publisher identity appended when snapshots are enabled.
+    #[serde(default)]
+    #[serde_as(as = "Option<serde_with::Bytes>")]
+    pub publisher_id: Option<Vec<u8>>,
 }
 
 impl KvEventBatch {
@@ -248,9 +253,29 @@ mod tests {
         ];
         let batch = KvEventBatch::decode(&hex::decode(&vector.msgpack_hex).unwrap()).unwrap();
         assert_eq!(
-            (batch.ts, batch.events, batch.data_parallel_rank),
-            (1.5, events, Some(0))
+            (
+                batch.ts,
+                batch.events,
+                batch.data_parallel_rank,
+                batch.publisher_id
+            ),
+            (1.5, events, Some(0), None)
         );
+    }
+
+    #[test]
+    fn decodes_identified_batch_with_publisher_id() {
+        let publisher_id = vec![0x42; 16];
+        let identified = KvEventBatch {
+            ts: 2.5,
+            events: vec![KvCacheEvent::AllBlocksCleared],
+            data_parallel_rank: Some(1),
+            publisher_id: Some(publisher_id.clone()),
+        };
+        let encoded = rmp_serde::to_vec_named(&identified).unwrap();
+        let decoded = KvEventBatch::decode(&encoded).unwrap();
+        assert_eq!(decoded, identified);
+        assert_eq!(decoded.publisher_id, Some(publisher_id));
     }
 
     #[test]

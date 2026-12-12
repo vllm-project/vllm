@@ -12,7 +12,9 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 use tracing::warn;
 use vllm_engine_core_client::Error as EngineCoreError;
-use vllm_engine_core_client::kv_events::SequencedKvEventBatch;
+use vllm_engine_core_client::kv_events::{
+    KvSnapshot, KvSnapshotSubscription, SequencedKvEventBatch,
+};
 use vllm_engine_core_client::protocol::kv_events::{
     BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent, KvEventBatch,
 };
@@ -22,8 +24,10 @@ use crate::state::AppState;
 
 pub(crate) type KvEventsGrpcService = KvEventsServer<KvEventsServiceImpl>;
 
+type StreamItem = pb::subscribe_kv_events_response::Item;
+
 /// gRPC KV event service: re-publishes each engine's ZMQ KV events as typed
-/// streams.
+/// streams and forwards snapshot requests to the engine's snapshot recorder.
 pub struct KvEventsServiceImpl {
     state: Arc<AppState>,
     /// Ends the streams, which would otherwise hold up a graceful shutdown.
@@ -39,25 +43,48 @@ impl KvEventsServiceImpl {
 #[tonic::async_trait]
 impl pb::kv_events_server::KvEvents for KvEventsServiceImpl {
     type SubscribeKvEventsStream =
-        Pin<Box<dyn Stream<Item = Result<pb::KvEventBatch, Status>> + Send>>;
+        Pin<Box<dyn Stream<Item = Result<pb::SubscribeKvEventsResponse, Status>> + Send>>;
 
     async fn subscribe_kv_events(
         &self,
         request: Request<pb::SubscribeKvEventsRequest>,
     ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
-        let rank = request.into_inner().data_parallel_rank;
-        let live = (self.state.engine_core_client().subscribe_kv_events(rank).await)
-            .map_err(|error| subscribe_status(rank, error))?;
+        use pb::subscribe_kv_events_request::Start;
+
+        let request = request.into_inner();
+        let rank = request.data_parallel_rank;
+        let client = self.state.engine_core_client();
+        let (live, snapshot) = match request.start {
+            None => {
+                let live = client
+                    .subscribe_kv_events(rank)
+                    .await
+                    .map_err(|error| kv_events_status(rank, error))?;
+                (live, None)
+            }
+            Some(Start::Snapshot(pb::KvSnapshotStart {})) => {
+                let KvSnapshotSubscription {
+                    snapshot,
+                    buffered,
+                    live,
+                } = client
+                    .subscribe_kv_events_with_snapshot(rank, &self.shutdown)
+                    .await
+                    .map_err(|error| kv_events_status(rank, error))?;
+                (live, Some((snapshot, buffered)))
+            }
+        };
 
         Ok(Response::new(Box::pin(kv_event_responses(
             live,
+            snapshot,
             rank,
             self.shutdown.clone(),
         ))))
     }
 }
 
-fn subscribe_status(rank: u32, error: EngineCoreError) -> Status {
+fn kv_events_status(rank: u32, error: EngineCoreError) -> Status {
     match error {
         EngineCoreError::InvalidDataParallelRank { .. } => {
             Status::invalid_argument(error.to_report_string())
@@ -66,9 +93,16 @@ fn subscribe_status(rank: u32, error: EngineCoreError) -> Status {
             "{}; enable them with --kv-events-config",
             error.as_report()
         )),
-        // A failed connect is retried by the next subscriber.
+        EngineCoreError::KvSnapshotsNotEnabled { .. } => Status::failed_precondition(format!(
+            "{}; set snapshot_endpoint in --kv-events-config",
+            error.as_report()
+        )),
+        EngineCoreError::KvSnapshotDataLoss { .. } => Status::data_loss(error.to_report_string()),
+        EngineCoreError::KvSnapshotUnavailable { .. } => {
+            Status::unavailable(error.to_report_string())
+        }
         error => Status::unavailable(format!(
-            "failed to connect to the KV event publisher of rank {rank}: {}",
+            "KV events unavailable for rank {rank}: {}",
             error.as_report()
         )),
     }
@@ -77,10 +111,52 @@ fn subscribe_status(rank: u32, error: EngineCoreError) -> Status {
 #[try_stream]
 async fn kv_event_responses(
     mut live: broadcast::Receiver<Arc<SequencedKvEventBatch>>,
+    snapshot: Option<(KvSnapshot, Vec<SequencedKvEventBatch>)>,
     data_parallel_rank: u32,
     shutdown: CancellationToken,
-    mut y: TryYielder<pb::KvEventBatch, Status>,
+    mut y: TryYielder<pb::SubscribeKvEventsResponse, Status>,
 ) -> Result<(), Status> {
+    let mut strict = if let Some((snapshot, buffered)) = snapshot {
+        let mut expected_seq = snapshot.next_sequence_number;
+        for chunk in snapshot.chunks {
+            if shutdown.is_cancelled() {
+                return Err(Status::unavailable("the server is shutting down"));
+            }
+            y.yield_ok(pb::SubscribeKvEventsResponse {
+                item: Some(StreamItem::SnapshotBlocks(pb::KvSnapshotBlocks {
+                    events: chunk.events.into_iter().map(event_to_proto).collect(),
+                })),
+            })
+            .await;
+        }
+        if shutdown.is_cancelled() {
+            return Err(Status::unavailable("the server is shutting down"));
+        }
+        y.yield_ok(pb::SubscribeKvEventsResponse {
+            item: Some(StreamItem::SnapshotEnd(pb::KvSnapshotEnd {
+                next_sequence_number: expected_seq,
+                complete: true,
+            })),
+        })
+        .await;
+        for sequenced in buffered {
+            if shutdown.is_cancelled() {
+                return Err(Status::unavailable("the server is shutting down"));
+            }
+            expected_seq = sequenced.sequence_number.saturating_add(1);
+            y.yield_ok(pb::SubscribeKvEventsResponse {
+                item: Some(StreamItem::Batch(batch_to_proto(
+                    sequenced.sequence_number,
+                    sequenced.batch,
+                ))),
+            })
+            .await;
+        }
+        Some((snapshot.publisher_id, expected_seq))
+    } else {
+        None
+    };
+
     loop {
         let batch = tokio::select! {
             _ = shutdown.cancelled() => {
@@ -93,7 +169,10 @@ async fn kv_event_responses(
             batch,
         } = match batch {
             Ok(batch) => Arc::unwrap_or_clone(batch),
-            // The subscriber sees the skipped batches as a gap in sequence numbers.
+            Err(RecvError::Lagged(_)) if strict.is_some() => {
+                return Err(Status::data_loss("the KV event subscriber fell behind"));
+            }
+            // Live-only subscribers see skipped batches as a gap in sequence numbers.
             Err(RecvError::Lagged(skipped)) => {
                 warn!(data_parallel_rank, skipped, "KV event subscriber lagged");
                 continue;
@@ -102,7 +181,26 @@ async fn kv_event_responses(
                 return Err(Status::unavailable("the KV event relay stopped"));
             }
         };
-        y.yield_ok(batch_to_proto(sequence_number, batch)).await;
+        if let Some((publisher_id, expected_seq)) = &mut strict {
+            if batch.publisher_id.as_deref() != Some(&publisher_id[..]) {
+                return Err(Status::data_loss(
+                    "the KV event publisher identity was missing or changed",
+                ));
+            }
+            if sequence_number < *expected_seq {
+                continue;
+            }
+            if sequence_number > *expected_seq {
+                return Err(Status::data_loss(format!(
+                    "KV event sequence gap: expected {expected_seq}, got {sequence_number}"
+                )));
+            }
+            *expected_seq = sequence_number.saturating_add(1);
+        }
+        y.yield_ok(pb::SubscribeKvEventsResponse {
+            item: Some(StreamItem::Batch(batch_to_proto(sequence_number, batch))),
+        })
+        .await;
     }
 }
 

@@ -3608,6 +3608,7 @@ fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
         publisher: "null".to_string(),
         endpoint: "tcp://*:5559".to_string(),
         replay_endpoint: Some("tcp://*:5560".to_string()),
+        snapshot_endpoint: None,
         buffer_steps: 10_000,
         hwm: 100_000,
         max_queue_size: 100_000,
@@ -3646,6 +3647,19 @@ fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
             ..Default::default()
         }
     );
+
+    let config = ready.kv_events_config.as_mut().unwrap();
+    config.snapshot_endpoint = Some("tcp://10.0.0.2:5561".to_string());
+    let [zmq, grpc] = kv_event_sources(&ready).try_into().expect("both sources");
+    assert_eq!(zmq.snapshot_endpoint, "tcp://10.0.0.2:5561");
+    assert!(!zmq.grpc_snapshot);
+    assert!(grpc.grpc_snapshot);
+
+    // `inproc://` cannot cross processes, so gRPC snapshots must stay disabled.
+    let config = ready.kv_events_config.as_mut().unwrap();
+    config.snapshot_endpoint = Some("inproc://kv-snap".to_string());
+    let [_, grpc] = kv_event_sources(&ready).try_into().expect("both sources");
+    assert!(!grpc.grpc_snapshot);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4009,12 +4023,17 @@ async fn subscribe_kv_events(service: &KvEventsServiceImpl) -> Result<KvEventStr
 
     let request = pb::SubscribeKvEventsRequest {
         data_parallel_rank: 0,
+        start: None,
     };
     Ok(service.subscribe_kv_events(Request::new(request)).await?.into_inner())
 }
 
 async fn next_kv_event_batch(stream: &mut KvEventStream) -> Result<pb::KvEventBatch, Status> {
-    stream.next().await.expect("the stream never ends on its own")
+    let response = stream.next().await.expect("the stream never ends on its own")?;
+    match response.item {
+        Some(pb::subscribe_kv_events_response::Item::Batch(batch)) => Ok(batch),
+        other => panic!("expected live batch item, got {other:?}"),
+    }
 }
 
 fn kv_event_batch(events: Vec<KvCacheEvent>) -> KvEventBatch {
@@ -4022,6 +4041,7 @@ fn kv_event_batch(events: Vec<KvCacheEvent>) -> KvEventBatch {
         ts: 1.5,
         events,
         data_parallel_rank: Some(0),
+        publisher_id: None,
     }
 }
 
@@ -4032,7 +4052,7 @@ fn kv_event_batch_with_every_field() -> (KvEventBatch, pb::KvEventBatch) {
     use pb::extra_key_value::Value as Key;
     use pb::kv_cache_event::Event;
 
-    let published = kv_event_batch(vec![
+    let mut published = kv_event_batch(vec![
         KvCacheEvent::BlockStored(BlockStored {
             block_hashes: vec![
                 ExternalBlockHash::Unsigned(1),
@@ -4072,6 +4092,7 @@ fn kv_event_batch_with_every_field() -> (KvEventBatch, pb::KvEventBatch) {
         }),
         KvCacheEvent::AllBlocksCleared,
     ]);
+    published.publisher_id = Some(vec![0x55; 16]);
 
     let hash = |value| pb::BlockHash { value: Some(value) };
     let key = |value| pb::ExtraKeyValue { value: Some(value) };
@@ -4172,4 +4193,136 @@ async fn kv_events_require_an_engine_that_publishes_them() {
     let (service, _engine_task) = kv_events_service(None).await;
     let status = subscribe_kv_events(&service).await.err().unwrap();
     assert_eq!(status.code(), Code::FailedPrecondition);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_snapshot_streams_blocks_end_and_splices_live_batches() {
+    use pb::kv_events_server::KvEvents as _;
+    use pb::subscribe_kv_events_request::Start;
+    use pb::subscribe_kv_events_response::Item;
+    use vllm_engine_core_client::test_utils::MockKvSnapshotRouter;
+
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let mut publisher = MockKvEventPublisher::bind(&ipc).await;
+    let mut snapshot_router = MockKvSnapshotRouter::bind(&ipc).await;
+    let mut config = publisher.config.clone();
+    config.snapshot_endpoint = Some(snapshot_router.endpoint.clone());
+    let (service, _engine_task) = kv_events_service(Some(config)).await;
+
+    // Establish the relay's SUB socket before starting the snapshot subscription.
+    let mut warmup = subscribe_kv_events(&service).await.unwrap();
+    publish_kv_events_until_received(&mut publisher, 0, &mut warmup).await;
+    drop(warmup);
+
+    let (mut chunk_published, chunk_streamed) = kv_event_batch_with_every_field();
+    let publisher_id = [0x3c; 16];
+    chunk_published.publisher_id = None;
+
+    let identified = |pub_id: [u8; 16]| {
+        let mut batch = kv_event_batch(vec![]);
+        batch.publisher_id = Some(pub_id.to_vec());
+        batch
+    };
+    let hb = identified(publisher_id);
+
+    let snapshot_req = || {
+        Request::new(pb::SubscribeKvEventsRequest {
+            data_parallel_rank: 0,
+            start: Some(Start::Snapshot(pb::KvSnapshotStart {})),
+        })
+    };
+
+    // Serve snapshot covering up through seq 5, then a `-2` unavailable reply.
+    let snap_server = tokio::spawn(async move {
+        snapshot_router.serve_once(5, publisher_id, &[chunk_published]).await;
+        snapshot_router.serve_once(-2, publisher_id, &[]).await;
+    });
+
+    // Subscribe while publishing seq 5 so the bootstrap live-message wait completes deterministically.
+    let mut stream = {
+        let subscribe = service.subscribe_kv_events(snapshot_req());
+        tokio::pin!(subscribe);
+        loop {
+            tokio::select! {
+                res = &mut subscribe => break res.unwrap().into_inner(),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                    publisher.publish(5, &hb).await;
+                }
+            }
+        }
+    };
+
+    assert_eq!(
+        stream.next().await.unwrap().unwrap().item.unwrap(),
+        Item::SnapshotBlocks(pb::KvSnapshotBlocks {
+            events: chunk_streamed.events,
+        })
+    );
+    assert_eq!(
+        stream.next().await.unwrap().unwrap().item.unwrap(),
+        Item::SnapshotEnd(pb::KvSnapshotEnd {
+            next_sequence_number: 6,
+            complete: true,
+        })
+    );
+
+    // Publish a covered batch (seq 5, dropped), next batch (seq 6, delivered), and a gap (seq 8 -> DATA_LOSS).
+    publisher.publish(5, &hb).await;
+    publisher.publish(6, &hb).await;
+    publisher.publish(8, &hb).await;
+
+    let next = stream.next().await.unwrap().unwrap().item.unwrap();
+    let Item::Batch(batch6) = next else {
+        panic!("expected live batch 6, got {next:?}");
+    };
+    assert_eq!(batch6.sequence_number, 6);
+
+    let gap = stream.next().await.unwrap().err().unwrap();
+    assert_eq!(gap.code(), Code::DataLoss);
+
+    // `-2` from EngineCore maps to UNAVAILABLE.
+    let unavailable = {
+        let subscribe = service.subscribe_kv_events(snapshot_req());
+        tokio::pin!(subscribe);
+        loop {
+            tokio::select! {
+                res = &mut subscribe => break res.err().unwrap(),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                    publisher.publish(8, &hb).await;
+                }
+            }
+        }
+    };
+    assert_eq!(unavailable.code(), Code::Unavailable);
+    snap_server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_snapshot_rejects_disabled_endpoint_and_unknown_rank() {
+    use pb::kv_events_server::KvEvents as _;
+    use pb::subscribe_kv_events_request::Start;
+
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let publisher = MockKvEventPublisher::bind(&ipc).await;
+    let (service, _engine_task) = kv_events_service(Some(publisher.config.clone())).await;
+
+    let disabled = service
+        .subscribe_kv_events(Request::new(pb::SubscribeKvEventsRequest {
+            data_parallel_rank: 0,
+            start: Some(Start::Snapshot(pb::KvSnapshotStart {})),
+        }))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(disabled.code(), Code::FailedPrecondition);
+
+    let unknown = service
+        .subscribe_kv_events(Request::new(pb::SubscribeKvEventsRequest {
+            data_parallel_rank: 7,
+            start: Some(Start::Snapshot(pb::KvSnapshotStart {})),
+        }))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(unknown.code(), Code::InvalidArgument);
 }
