@@ -2466,7 +2466,7 @@ class rocm_aiter_ops:
         VLLM_ROCM_USE_AITER_TRITON_ROPE: Controls Triton rotary embeddings.
         VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: Controls Triton sparse MLA (gfx950).
         VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA: Routes the fp8_ds_mla sparse MLA
-            calls the FlyDSL kernel supports to it (gfx950).
+            calls the FlyDSL kernel supports to it (gfx942, gfx950).
         VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: Controls shared expert fusion.
         VLLM_ROCM_USE_AITER_MOE_SITUV2: SiTUv2 FlyDSL MoE activation
             dtype (a16w4 | a8w4 | a4w4).
@@ -2540,7 +2540,10 @@ class rocm_aiter_ops:
     _TRITON_ROTARY_EMBED = envs.VLLM_ROCM_USE_AITER_TRITON_ROPE
     _TRITON_SPARSE_MLA = envs.VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA
     _FLYDSL_SPARSE_MLA = envs.VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA
-    _FLYDSL_SPARSE_MLA_MIN_TOKENS = envs.VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS
+    # None: the FlyDSL module's per-arch default; see _flydsl_sparse_mla_ops.
+    _FLYDSL_SPARSE_MLA_MIN_TOKENS: int | None = (
+        envs.VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS
+    )
     # FlyDSL sparse MLA configs (heads, has_invalid, return_lse) that already
     # ran eagerly, i.e. are compiled and loaded; see _flydsl_sparse_mla_fwd.
     _FLYDSL_SPARSE_MLA_COMPILED: set[tuple[int, bool, bool]] = set()
@@ -4453,13 +4456,17 @@ class rocm_aiter_ops:
 
     @staticmethod
     @functools.cache
-    def _flydsl_sparse_mla_ops() -> tuple[Callable, Callable] | None:
-        """Return the FlyDSL sparse MLA (supported, fwd), or None if absent.
+    def _flydsl_sparse_mla_ops() -> tuple[Callable, Callable, int] | None:
+        """Return the FlyDSL sparse MLA (supported, fwd, default min tokens),
+        or None if absent.
 
         The in-tree kernel comes first so a stock aiter build gets it; an aiter
         that carries its own copy serves as the fallback. Both need FlyDSL
-        itself, so a box without it keeps the Triton kernel.
+        itself, so a box without it keeps the Triton kernel. The min tokens
+        default is the module's MIN_TOKENS entry for this arch.
         """
+        from vllm.platforms.rocm import get_cdna_version
+
         error: Exception | None = None
         for module in (
             "vllm.models.kimi_k3.amd.ops.flydsl_sparse_mla",
@@ -4467,9 +4474,12 @@ class rocm_aiter_ops:
         ):
             try:
                 flydsl = importlib.import_module(module)
+                # aiter's copy has no table; it carries the gfx950 kernel only.
+                min_tokens = getattr(flydsl, "MIN_TOKENS", {4: 160})
                 return (
                     flydsl.flydsl_sparse_mla_fp8ds_supported,
                     flydsl.flydsl_sparse_mla_fp8ds_fwd,
+                    min_tokens.get(get_cdna_version(), 0),
                 )
             except Exception as e:
                 error = e
@@ -4510,12 +4520,14 @@ class rocm_aiter_ops:
         """
         if not cls._FLYDSL_SPARSE_MLA or not cls._AITER_ENABLED:
             return False, None
-        if q.shape[0] < cls._FLYDSL_SPARSE_MLA_MIN_TOKENS:
-            return False, None
         flydsl_ops = cls._flydsl_sparse_mla_ops()
         if flydsl_ops is None:
             return False, None
-        supported, fwd = flydsl_ops
+        supported, fwd, min_tokens = flydsl_ops
+        if cls._FLYDSL_SPARSE_MLA_MIN_TOKENS is not None:
+            min_tokens = cls._FLYDSL_SPARSE_MLA_MIN_TOKENS
+        if q.shape[0] < min_tokens:
+            return False, None
         if not supported(
             q,
             kv_buffer,
