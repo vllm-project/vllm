@@ -15,15 +15,15 @@ import pytest
 import torch
 from transformers import DeepseekV3Config
 from transformers import DeepseekV3ForCausalLM as HFDeepseekV3
-from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
-from vllm.platforms import current_platform
-from vllm.utils.torch_utils import set_default_torch_dtype
 
+from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.distributed import cleanup_dist_env_and_memory, initialize_model_parallel
 from vllm.distributed.parallel_state import init_distributed_environment
 from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV3ForCausalLM as VllmDeepseekV3,
 )
+from vllm.platforms import current_platform
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="DeepSeek model construction needs CUDA"
@@ -72,6 +72,8 @@ def _load(weights: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         enforce_eager=True,
     )
     model_config.hf_config = cfg
+    model_config.quantization = None
+    model_config.quantization_config = None
     model_config.hf_text_config = cfg
     vllm_config = VllmConfig(model_config=model_config)
     vllm_config.parallel_config.enable_expert_parallel = False

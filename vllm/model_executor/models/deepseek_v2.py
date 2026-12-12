@@ -1714,6 +1714,15 @@ class DeepseekV2Model(nn.Module):
                         param_name, weight_name, expert_id, expert_shard_id = mapping
                         if weight_name not in chunk_name:
                             continue
+                        if weight_name in fused_weight_names and not (
+                            chunk_name.startswith(weight_name)
+                            or f".{weight_name}" in chunk_name
+                        ):
+                            # Fused names must match a whole name segment:
+                            # "experts.down_proj" is also a substring of
+                            # "shared_experts.down_proj.weight", which is a
+                            # plain MLP weight, not a fused expert tensor.
+                            continue
 
                         # Anyway, this is an expert weight and should not be
                         # attempted to load as other weights later
