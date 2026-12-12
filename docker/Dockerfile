@@ -527,10 +527,14 @@ COPY tools/ep_kernels/patches /tmp/patches
 ARG DEEPEP_COMMIT_HASH=a56d6156febcd9976e55adc85b5155bfac9f28f8
 ARG NVSHMEM_VER
 ARG NCCL_VERSION
+# torch nightly requires a newer NCCL than NCCL_VERSION (it calls symbols such
+# as ncclSetEncryption), so downgrading NCCL makes `import torch` fail. Its
+# NCCL also meets DeepEPv2's minimum, so skip the override for nightly builds.
+ARG PYTORCH_NIGHTLY
 RUN --mount=type=cache,target=/opt/uv/cache \
     mkdir -p /tmp/ep_kernels_workspace/dist && \
     CUDA_MAJOR=$(echo $CUDA_VERSION | cut -d. -f1) && \
-    if [ -n "$NCCL_VERSION" ]; then \
+    if [ -n "$NCCL_VERSION" ] && [ "${PYTORCH_NIGHTLY}" != "1" ]; then \
         echo "nvidia-nccl-cu${CUDA_MAJOR}==${NCCL_VERSION}" \
             > /tmp/nccl-override.txt && \
         export UV_OVERRIDE=/tmp/nccl-override.txt; \
@@ -834,9 +838,12 @@ RUN mkdir -p "${UV_PYTHON_INSTALL_DIR}" "${UV_CACHE_DIR}" \
 
 # DeepEPv2 GIN requires NCCL >= 2.30.4 at both compile and runtime. torch pins
 # an older version as a transitive dep; this override forces uv to use our
-# pinned version whenever nvidia-nccl-cu* is resolved.
+# pinned version whenever nvidia-nccl-cu* is resolved. torch nightly is the
+# exception: it requires a newer NCCL than NCCL_VERSION, so nightly builds keep
+# the NCCL that torch pins.
+ARG PYTORCH_NIGHTLY
 RUN CUDA_MAJOR=$(echo $CUDA_VERSION | cut -d. -f1) && \
-    if [ -n "$NCCL_VERSION" ]; then \
+    if [ -n "$NCCL_VERSION" ] && [ "${PYTORCH_NIGHTLY}" != "1" ]; then \
         echo "nvidia-nccl-cu${CUDA_MAJOR}==${NCCL_VERSION}" \
             > /etc/uv-overrides.txt; \
     else \
