@@ -93,6 +93,7 @@ once every transfer has drained.
 | `packed_buffer_size_bytes` | 1 GiB | Packed buffer size |
 | `packed_num_buffers` | 2 | Number of rotating buffers (double/triple buffering) |
 | `use_load_plan` | `False` | Use a pre-recorded load plan for direct reload (requires direct reload and refuses online quantization; see [Direct Weight Reload](../direct_reload.md#known-limitations)) |
+| `stall_timeout_s` | 300 | Seconds without transfer progress before a send or receive raises; see [Stall detection](#stall-detection) |
 
 `packed` defaults to `True` here. The worker-side default is `False`, but it only
 applies when no trainer ships a value — which, on this path, never happens.
@@ -121,6 +122,25 @@ decodes with exactly the values the trainer encoded with. They are not per-round
     headroom. CPU-resident sources work but are copied synchronously, which is
     slower. A non-contiguous tensor split across chunks also needs a contiguous
     copy of its full size on the trainer while it is sent.
+
+### Stall detection
+
+Every wait in a packed send or receive is bounded by the time since the last
+buffer slot completed. If no slot completes for `stall_timeout_s`, the waiting
+side raises `WeightTransferStallError`: `send_weights` on the trainer,
+`update_weights` on the workers. A slot covers the trainer-side gather of its
+bytes, the broadcast and the worker-side load, so the limit does not grow with
+model size; lower it if you know your per-slot time (the longest wait between
+slots is logged at debug level each round). On the sender, a failed
+`update_weights` call ends the wait at once instead of after the limit.
+
+`stall_timeout_s` is set on `NCCLTrainerInitInfo` and shipped to the workers at
+`trainer_init`. Unpacked transfers only enqueue their broadcasts, so they get
+one stall window for their final drain instead of one per slot.
+
+A stall error does not cancel device work already enqueued for the transfer,
+so the communicator is unusable afterwards. Restart the process, rebuild the
+transfer group and resend a complete model before serving from it.
 
 ### Metadata and `iter_full()` must agree
 
@@ -219,6 +239,7 @@ rank 0. Reference: [`rlhf_http_nccl_no_vllm.py`](../../../../examples/rl/rlhf_ht
 | `packed` | `false` | Packed broadcasting |
 | `packed_buffer_size_bytes` | 1 GiB | Must match the trainer's chunking |
 | `packed_num_buffers` | 2 | Worker-side receive buffers |
+| `stall_timeout_s` | 300 | Seconds without progress before `update_weights` fails; see [Stall detection](#stall-detection) |
 
 - Worker rank = `rank_offset + dp_index * (TP * PP) + rank`.
 - `/init_weight_transfer_engine` returns only after all ranks join: send it in

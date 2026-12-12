@@ -88,6 +88,7 @@ from vllm.distributed.weight_transfer.sparse_nccl_engine import (
     SparseNCCLWeightTransferUpdateInfo,
     SparseWeightPatch,
 )
+from vllm.distributed.weight_transfer.stall import WeightTransferStallError
 from vllm.platforms import current_platform
 from vllm.utils.nccl import _nccl_has_no_cache
 from vllm.utils.network_utils import get_open_port, get_open_ports_list
@@ -3991,3 +3992,125 @@ def test_inproc_receive_weights_clones_only_on_layerwise_fallback(monkeypatch):
     ):
         assert got_name == exp_name
         assert got_tensor.data_ptr() == exp_tensor.data_ptr()
+
+
+# --- Stall detection on the dense NCCL engines ---
+
+_NEVER_DONE = SimpleNamespace(query=lambda: False)
+
+
+def _stalled_packed_transfer(*, stall, **kwargs):
+    """A packed send or receive whose peer never completes a slot."""
+    stall.wait(_NEVER_DONE, "slot 0 to be reused")
+
+
+def test_nccl_trainer_init_ships_stall_timeout(monkeypatch):
+    import vllm.distributed.weight_transfer.nccl_engine as nccl_engine_mod
+
+    monkeypatch.setattr(
+        nccl_engine_mod, "open_trainer_endpoint", lambda info, rank: object()
+    )
+    client = RecordingClient()
+    engine = WeightTransferTrainerFactory.trainer_init(
+        init_info=NCCLTrainerInitInfo(
+            master_address="127.0.0.1",
+            master_port=29500,
+            world_size=2,
+            rank=0,
+            stall_timeout_s=12.5,
+        ),
+        client=client,
+        source=ModuleSource(_module_with(("w", torch.zeros(4)))),
+    )
+    assert engine.stall_timeout_s == 12.5
+    assert client.last_init_info is not None
+    assert client.last_init_info["stall_timeout_s"] == 12.5
+    worker_info = NCCLWeightTransferInitInfo(**client.last_init_info)
+    assert worker_info.stall_timeout_s == 12.5
+
+
+@pytest.mark.parametrize("timeout", [0, -1, math.inf, math.nan])
+def test_nccl_init_infos_reject_unbounded_stall_timeouts(timeout):
+    with pytest.raises(ValueError, match="stall_timeout_s"):
+        NCCLTrainerInitInfo(
+            master_address="127.0.0.1",
+            master_port=29500,
+            world_size=2,
+            rank=0,
+            stall_timeout_s=timeout,
+        )
+    with pytest.raises(ValueError, match="stall_timeout_s"):
+        NCCLWeightTransferInitInfo(
+            master_address="127.0.0.1",
+            master_port=29500,
+            rank_offset=1,
+            world_size=2,
+            stall_timeout_s=timeout,
+        )
+
+
+def test_nccl_worker_update_raises_when_the_trainer_stalls(monkeypatch):
+    """A stalled receive raises out of `update_weights` within the init info's
+    stall timeout instead of blocking the worker's RPC queue."""
+    import vllm.distributed.weight_transfer.nccl_engine as nccl_engine_mod
+
+    monkeypatch.setattr(
+        nccl_engine_mod, "worker_init_process_group", lambda info, pc: MagicMock()
+    )
+    monkeypatch.setattr(
+        nccl_engine_mod, "packed_nccl_broadcast_consumer", _stalled_packed_transfer
+    )
+    model = _module_with(("w", torch.zeros(4)))
+    model.load_weights = lambda weights: None
+    engine = NCCLWeightTransferEngine(
+        WeightTransferConfig(backend="nccl"),
+        create_mock_vllm_config(),
+        torch.device("cpu"),
+        model,
+    )
+    engine.init_transfer_engine(
+        NCCLWeightTransferInitInfo(
+            master_address="127.0.0.1",
+            master_port=29500,
+            rank_offset=1,
+            world_size=2,
+            packed=True,
+            stall_timeout_s=0.3,
+        )
+    )
+    started = time.perf_counter()
+    with pytest.raises(WeightTransferStallError, match="stall_timeout_s=0.3"):
+        engine.update_weights(
+            {"names": ["w"], "dtype_names": ["float32"], "shapes": [[4]]}
+        )
+    assert time.perf_counter() - started < 5.0
+
+
+def test_nccl_trainer_send_ends_when_update_weights_fails(monkeypatch):
+    """A worker that fails mid-update unblocks the sender's packed waits at
+    once with the worker's error, well before the stall timeout."""
+    import vllm.distributed.weight_transfer.nccl_engine as nccl_engine_mod
+
+    error = RuntimeError("update_weights failed on the worker")
+
+    class _FailingClient(RecordingClient):
+        def update_weights(self, update_info):
+            super().update_weights(update_info)
+            time.sleep(0.1)  # after the sender has entered its waits
+            raise error
+
+    monkeypatch.setattr(
+        nccl_engine_mod, "packed_nccl_broadcast_producer", _stalled_packed_transfer
+    )
+    engine = NCCLTrainerWeightTransferEngine(
+        client=_FailingClient(),
+        source=ModuleSource(_module_with(("w", torch.zeros(4)))),
+        stall_timeout_s=60.0,
+    )
+    engine.model_update_group = MagicMock(rank=0)
+    started = time.perf_counter()
+    with pytest.raises(RuntimeError) as exc_info:
+        engine.send_weights()
+    assert exc_info.value is error
+    assert time.perf_counter() - started < 5.0
+    assert engine.client.order == ["start", "update"]
