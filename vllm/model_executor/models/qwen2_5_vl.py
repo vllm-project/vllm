@@ -112,6 +112,7 @@ from .qwen2_vl import (
     Qwen2VLMultiModalDataParser,
     Qwen2VLMultiModalProcessor,
     Qwen2VLProcessingInfo,
+    resize_and_patchify,
 )
 from .utils import (
     AutoWeightsLoader,
@@ -1272,6 +1273,7 @@ class Qwen2_5_VLForConditionalGeneration(
 
     supports_encoder_tp_data = True
     supports_mm_device_do_normalize = True
+    supports_mm_device_do_resize = True
     supports_tower_connector_lora = True
 
     def iter_mm_grid_thw(
@@ -1406,6 +1408,16 @@ class Qwen2_5_VLForConditionalGeneration(
         pixel_values = kwargs.pop("pixel_values", None)
         image_embeds = kwargs.pop("image_embeds", None)
         image_grid_thw = kwargs.pop("image_grid_thw", None)
+
+        if (pixel_values_raw := kwargs.pop("pixel_values_raw", None)) is not None:
+            assert isinstance(pixel_values_raw, (list, torch.Tensor))
+            pixel_values = resize_and_patchify(
+                pixel_values_raw,
+                image_grid_thw,
+                self.visual.patch_size,
+                self.visual.spatial_merge_size,
+                self.config.vision_config.temporal_patch_size,
+            )
 
         if pixel_values is None and image_embeds is None:
             return None
@@ -1669,7 +1681,7 @@ class Qwen2_5_VLForConditionalGeneration(
         # from the order of kwargs.
         for input_key in kwargs:
             if (
-                input_key in ("pixel_values", "image_embeds")
+                input_key in ("pixel_values", "pixel_values_raw", "image_embeds")
                 and "image" not in mm_input_by_modality
             ):
                 mm_input_by_modality["image"] = self._parse_and_validate_image_input(

@@ -307,10 +307,14 @@ class EncoderCudaGraphManager:
         Precomputed embeddings (`<modality>_embeds`) do not run the encoder,
         so the caller must send them to `embed_multimodal` instead. A batch
         never mixes them with pixel inputs: `group_and_batch_mm_kwargs` only
-        batches items that have the same keys.
+        batches items that have the same keys. Raw pixels sent with
+        `mm_device_do_resize` are resized in `embed_multimodal`, so they take
+        the same path.
         """
         return (
-            self.supports_modality(modality) and f"{modality}_embeds" not in mm_kwargs
+            self.supports_modality(modality)
+            and f"{modality}_embeds" not in mm_kwargs
+            and "pixel_values_raw" not in mm_kwargs
         )
 
     def is_captured(self) -> bool:
