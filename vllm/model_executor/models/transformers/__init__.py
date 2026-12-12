@@ -79,22 +79,22 @@ def vllm_attention_forward(
 ):
     self_attn = getattr(module, VLLM_ATTN_ATTR)
     check_sinks(module, self_attn, kwargs.get("s_aux"))
-    hidden = query.shape[-2]
-    head_dim_qk = query.shape[-1]
+    _, num_heads, num_tokens, head_dim_qk = query.shape
     head_dim_v = value.shape[-1]
     query, key, value = (x.transpose(1, 2) for x in (query, key, value))
-    query, key, value = (x.reshape(hidden, -1) for x in (query, key, value))
+    query, key, value = (x.reshape(num_tokens, -1) for x in (query, key, value))
     # Pad `value` up to the query/key head size when it is smaller (expanded
     # MLA). A larger last dim just means `value` isn't split per head, e.g.
     # packed grouped/multi-query projections, and needs no padding.
     pad_value = head_dim_v < head_dim_qk
     if pad_value:
         value = F.pad(value.view(-1, head_dim_v), (0, head_dim_qk - head_dim_v))
-        value = value.reshape(hidden, -1)
+        value = value.reshape(num_tokens, -1)
     attn_output = self_attn.forward(query, key, value)
+    # [batch=1, num_tokens, heads, head_dim], as the eager interface returns
+    attn_output = attn_output.view(1, num_tokens, num_heads, head_dim_qk)
     if pad_value:
-        attn_output = attn_output.view(-1, head_dim_qk)[..., :head_dim_v]
-        attn_output = attn_output.reshape(hidden, -1)
+        attn_output = attn_output[..., :head_dim_v].contiguous()
     return attn_output, None
 
 
@@ -122,7 +122,8 @@ def vllm_mla_attention_forward(
         k_pe,
         output_shape=(num_tokens, num_heads * self_attn.v_head_dim),
     )
-    return attn_output, None
+    # [batch=1, num_tokens, heads, v_head_dim], as the eager interface returns
+    return attn_output.view(1, num_tokens, num_heads, self_attn.v_head_dim), None
 
 
 ALL_ATTENTION_FUNCTIONS.register("vllm", vllm_attention_forward)
