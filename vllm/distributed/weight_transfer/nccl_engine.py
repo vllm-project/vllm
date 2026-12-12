@@ -84,8 +84,8 @@ class NCCLTrainerInitInfo(TrainerInitInfo):
     world_size: int
     """Transfer group size: rank 0 and each distinct `ParamMeta.owners[0]`, plus
     the inference workers (`1 + num_workers` for a single sender)."""
-    transfer_timeout_s: float = field(default=300.0, kw_only=True)
-    """Maximum wall time per init/send operation; timeout exits the process."""
+    transfer_timeout_s: float | None = field(default=None, kw_only=True)
+    """Opt-in wall-clock limit per init/send; expiry exits the process."""
     packed: bool = True
     packed_buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES
     packed_num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS
@@ -196,7 +196,7 @@ class NCCLWeightTransferEngine(
         self.model_update_group: PyNcclCommunicator | None = None
         # Set from the trainer-supplied init info at the handshake; defaults are
         # only for the (unreachable) receive-before-init case.
-        self.transfer_timeout_s = 300.0
+        self.transfer_timeout_s: float | None = None
         self.rank_offset = 1
         self.packed = False
         self.packed_buffer_size_bytes = DEFAULT_PACKED_BUFFER_SIZE_BYTES
@@ -360,10 +360,10 @@ class NCCLWeightTransferEngine(
         if self.packed:
             # Build iterator of (name, (shape, dtype)) from update_info
             def state_dict_info_iterator():
-                for name, dtype_name, shape in zip(
+                for name, tensor_dtype_name, shape in zip(
                     update_info.names, update_info.dtype_names, update_info.shapes
                 ):
-                    dtype = getattr(torch, dtype_name)
+                    dtype = getattr(torch, tensor_dtype_name)
                     yield (name, (shape, dtype))
 
             packed_nccl_broadcast_consumer(
@@ -422,7 +422,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
         packed_num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
     ) -> None:
         super().__init__(client=client, source=source, is_sender=is_sender, rank=rank)
-        self.transfer_timeout_s = 300.0
+        self.transfer_timeout_s: float | None = None
         self.packed = packed
         self.packed_buffer_size_bytes = packed_buffer_size_bytes
         self.packed_num_buffers = packed_num_buffers
@@ -443,16 +443,15 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
     ) -> dict:
         """`metadata`: what the workers plan from; passed only with
         `use_load_plan`, so overrides without it keep working otherwise."""
-        payload = build_worker_init_payload(
+        return build_worker_init_payload(
             init_info,
             packed=init_info.packed,
             packed_buffer_size_bytes=init_info.packed_buffer_size_bytes,
             packed_num_buffers=init_info.packed_num_buffers,
             use_load_plan=init_info.use_load_plan,
             metadata=None if metadata is None else _metadata_payload(metadata),
+            transfer_timeout_s=init_info.transfer_timeout_s,
         )
-        payload["transfer_timeout_s"] = init_info.transfer_timeout_s
-        return payload
 
     def _open_trainer_endpoint(self, init_info: NCCLTrainerInitInfo) -> None:
         self.model_update_group = open_trainer_endpoint(init_info, self._group_rank)

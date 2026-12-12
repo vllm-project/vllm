@@ -104,8 +104,8 @@ class NCCLWeightTransferInitInfo(WeightTransferInitInfo):
     rank_offset: int
     world_size: int
     nccl_unique_id_b64: str | None = field(default=None, repr=False)
-    transfer_timeout_s: float = 300.0
-    """Dense NCCL only: maximum wall time per init/update operation."""
+    transfer_timeout_s: float | None = field(default=None, kw_only=True)
+    """Opt-in wall-clock limit per dense NCCL init/update operation."""
     packed: bool = False
     packed_buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES
     packed_num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS
@@ -148,6 +148,7 @@ def build_worker_init_payload(
     packed_num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
     use_load_plan: bool = False,
     metadata: list[tuple[str, str, list[int]]] | None = None,
+    transfer_timeout_s: float | None = None,
 ) -> dict:
     # Workers sit at rank_offset 1, after the single trainer sender rank 0.
     worker_init_info = NCCLWeightTransferInitInfo(
@@ -160,6 +161,7 @@ def build_worker_init_payload(
         packed_num_buffers=packed_num_buffers,
         use_load_plan=use_load_plan,
         metadata=metadata,
+        transfer_timeout_s=transfer_timeout_s,
     )
     return worker_init_payload(worker_init_info)
 
