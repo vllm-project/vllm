@@ -2984,6 +2984,46 @@ def test_sparse_indexer_decode_topk_short_seq_lens(
             assert torch.equal(got, ref), f"{backend}: row {row}"
 
 
+@pytest.mark.parametrize("backend", SPARSE_INDEXER_EXPLICIT_BACKENDS)
+@torch.inference_mode()
+def test_sparse_indexer_decode_topk_bounds_nan_rows(
+    backend: str, workspace_init
+) -> None:
+    """NaN logits (e.g. during dummy/capture passes) must never leak
+    out-of-range indices past each row's seq_len."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk
+
+    set_random_seed(0)
+    rows, width, top_k = 4, 4096, 512
+    seq_lens = torch.tensor(
+        [width, width, width // 2, top_k + 1], dtype=torch.int32, device="cuda"
+    )
+    dtypes = (
+        [torch.bfloat16, torch.float32]
+        if backend == "deep_select"
+        else [torch.float32]
+    )
+    cfg = VllmConfig(kernel_config={"sparse_indexer_topk_backend": backend})
+    for dtype in dtypes:
+        logits = torch.randn(rows, width, dtype=dtype, device="cuda")
+        logits[1:, :16] = float("nan")
+        indices = torch.full((rows, top_k), -1, dtype=torch.int32, device="cuda")
+        with set_current_vllm_config(cfg):
+            SparseIndexerTopk()(logits, seq_lens, 1, indices, top_k, width)
+        torch.accelerator.synchronize()
+
+        assert torch.all(indices < seq_lens.unsqueeze(1)), (
+            f"{backend} ({dtype}): emitted out-of-range index on NaN row: "
+            f"{indices[:, 0].tolist()}"
+        )
+        assert torch.all(indices[0] >= 0), f"{backend} ({dtype}): clean row failed"
+        if backend == "deep_select":
+            assert torch.all(indices[1:, 0] == -1), (
+                f"{backend} ({dtype}): expected -1 sentinel on NaN rows"
+            )
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
 @torch.inference_mode()
 def test_persistent_topk_on_rocm_paged_mqa_logits(workspace_init) -> None:
