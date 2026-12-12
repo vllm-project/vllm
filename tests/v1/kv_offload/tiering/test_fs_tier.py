@@ -33,6 +33,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
 )
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -51,13 +52,20 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import ParentContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
+from vllm.v1.kv_offload.tiering.hints import (
+    TierStoreDecision,
+    parse_tier_store_actions,
+)
 from vllm.v1.kv_offload.tiering.manager import (
+    CPUPrimaryTierOffloadingManager,
+    TieringOffloadingManager,
     TieringTransferJob,
 )
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
@@ -1697,3 +1705,292 @@ class TestFSPromotion:
         # The claim still reflects the full originally-requested set
         assert set(job.keys) == set(all_keys)
         assert list(job.chunk_ids) == [0, 1, 2, 3]
+
+
+# ---------------------------------------------------------------------------
+# KV-hint-driven store admission tests
+# ---------------------------------------------------------------------------
+
+
+def _make_envelope(
+    *actions: tuple[str, str, str],
+    protocol_version: str = "0.1",
+):
+    return KvHintsEnvelope(
+        protocol_version=protocol_version,
+        message_id="msg-1",
+        actions=[
+            KvHintAction(
+                action_id=aid,
+                action_type=atype,
+                action_version=aver,
+                payload={},
+            )
+            for aid, atype, aver in actions
+        ],
+    )
+
+
+class TestFSStoreAdmissionHints:
+    """Tests for `fs.store` / `fs.skip_store` KV hints and `store_admission`."""
+
+    def test_parse_fs_actions_cases(self):
+        # Empty and non-fs actions default
+        assert (
+            parse_tier_store_actions(_make_envelope(), "fs")
+            == TierStoreDecision.DEFAULT
+        )
+        assert (
+            parse_tier_store_actions(
+                _make_envelope(("a1", "obj.skip_store", "1.0")), "fs"
+            )
+            == TierStoreDecision.DEFAULT
+        )
+        assert (
+            parse_tier_store_actions(_make_envelope(("a1", "cpu.retain", "1.0")), "fs")
+            == TierStoreDecision.DEFAULT
+        )
+
+        # Valid fs.store / fs.skip_store
+        assert (
+            parse_tier_store_actions(_make_envelope(("a1", "fs.store", "1.0")), "fs")
+            == TierStoreDecision.STORE
+        )
+        assert (
+            parse_tier_store_actions(
+                _make_envelope(("a1", "fs.skip_store", "1.2")), "fs"
+            )
+            == TierStoreDecision.SKIP
+        )
+
+        # Precedence: skip_store wins regardless of ordering
+        assert (
+            parse_tier_store_actions(
+                _make_envelope(
+                    ("a1", "fs.store", "1.0"), ("a2", "fs.skip_store", "1.0")
+                ),
+                "fs",
+            )
+            == TierStoreDecision.SKIP
+        )
+        assert (
+            parse_tier_store_actions(
+                _make_envelope(
+                    ("a1", "fs.skip_store", "1.0"), ("a2", "fs.store", "1.0")
+                ),
+                "fs",
+            )
+            == TierStoreDecision.SKIP
+        )
+
+        # Fail-open on bad protocol, bad major version, unknown fs verb, duplicate id
+        assert (
+            parse_tier_store_actions(
+                _make_envelope(("a1", "fs.skip_store", "1.0"), protocol_version="9.9"),
+                "fs",
+            )
+            == TierStoreDecision.DEFAULT
+        )
+        assert (
+            parse_tier_store_actions(
+                _make_envelope(("a1", "fs.skip_store", "2.0")), "fs"
+            )
+            == TierStoreDecision.DEFAULT
+        )
+        assert (
+            parse_tier_store_actions(_make_envelope(("a1", "fs.unknown", "1.0")), "fs")
+            == TierStoreDecision.DEFAULT
+        )
+        # Duplicate action_id ignores the second action
+        assert (
+            parse_tier_store_actions(
+                _make_envelope(
+                    ("dup", "fs.store", "1.0"), ("dup", "fs.skip_store", "1.0")
+                ),
+                "fs",
+            )
+            == TierStoreDecision.STORE
+        )
+
+    @pytest.mark.parametrize("bad_value", ["none", "opt_in", "", 123])
+    def test_invalid_store_admission_raises(self, tmp_path, bad_value):
+        tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
+        with pytest.raises(ValueError, match="store_admission"):
+            FileSystemTierManager(
+                offloading_spec=_MOCK_OFFLOADING_SPEC,
+                parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+                tier_type="fs",
+                root_dir=str(tmp_path),
+                store_admission=bad_value,
+            )
+
+    def test_factory_forwards_store_admission(self, tmp_path):
+        tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
+        tier = SecondaryTierFactory.create_secondary_tier(
+            {
+                "type": "fs",
+                "root_dir": str(tmp_path),
+                "n_read_threads": 1,
+                "n_write_threads": 1,
+                "store_admission": "hint_only",
+            },
+            _parent_ctx(memoryview(tensor.numpy())),
+            _MOCK_OFFLOADING_SPEC,
+        )
+        try:
+            assert isinstance(tier, FileSystemTierManager)
+            assert tier.on_new_request(ReqContext(req_id="r0")).receives_stores is False
+            ctx_store = ReqContext(
+                req_id="r1", kv_hints=_make_envelope(("a1", "fs.store", "1.0"))
+            )
+            assert tier.on_new_request(ctx_store).receives_stores is True
+        finally:
+            tier.shutdown()
+
+    def test_read_access_mode_overrides_fs_store_hint(self, tmp_path):
+        tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
+        tier = FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            n_read_threads=1,
+            n_write_threads=1,
+            access_mode="read",
+            store_admission="hint_only",
+        )
+        try:
+            ctx = ReqContext(
+                req_id="r1", kv_hints=_make_envelope(("a1", "fs.store", "1.0"))
+            )
+            assert tier.on_new_request(ctx).receives_stores is False
+        finally:
+            tier.shutdown()
+
+    @pytest.mark.parametrize("store_admission", ["all", "hint_only"])
+    def test_tiering_manager_hint_driven_cascade_and_cpu_orthogonality(
+        self, tmp_path, store_admission
+    ):
+        """Verify end-to-end TieringOffloadingManager cascade opt-out/opt-in
+        and orthogonality with `cpu.retain`."""
+        lock = threading.Lock()
+        chunk_bytes = _BLOCK_ELEMENTS * torch.tensor([], dtype=_DTYPE).element_size()
+        region = SharedOffloadRegion(
+            engine_id="fs-hints-test",
+            num_chunks=8,
+            rank=None,
+            kv_bytes_per_chunk=chunk_bytes,
+            cpu_page_size=mmap.PAGESIZE,
+            populate=False,
+            mmap_path=str(tmp_path / "primary.mmap"),
+        )
+        primary = CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=region)
+        fs_tier = FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=ParentContext(lock, region.create_kv_memoryview()),
+            tier_type="fs",
+            root_dir=str(tmp_path / "fs"),
+            n_read_threads=1,
+            n_write_threads=1,
+            store_admission=store_admission,
+        )
+        mgr = TieringOffloadingManager(
+            lock=lock, primary_tier=primary, secondary_tiers=[fs_tier]
+        )
+
+        def store_and_drain(req_ctx: ReqContext, keys: list[OffloadKey]) -> None:
+            mgr.on_new_request(req_ctx)
+            res = mgr.prepare_store(keys, req_ctx, trigger=StoreTrigger.ON_COMPUTE)
+            assert res is not None
+            mgr.complete_store(
+                keys, req_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            )
+            mgr.on_request_finished(req_ctx)
+            mgr.on_schedule_end(
+                ScheduleEndContext(
+                    new_req_ids=(req_ctx.req_id,),
+                    preempted_req_ids=(),
+                    live_plan_req_ids=(),
+                )
+            )
+            fs_tier.drain_jobs()
+            mgr.on_schedule_end(
+                ScheduleEndContext(
+                    new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+                )
+            )
+
+        try:
+            k_default = make_offload_key(b"k_default", 0)
+            k_skip_retain = make_offload_key(b"k_skip_retain", 0)
+            k_store = make_offload_key(b"k_store", 0)
+
+            # 1. Untagged request
+            store_and_drain(ReqContext(req_id="req_default"), [k_default])
+            # 2. Combined cpu.retain + fs.skip_store (must keep in CPU, skip FS)
+            combo_hints = KvHintsEnvelope(
+                protocol_version="0.1",
+                message_id="msg-combo",
+                actions=[
+                    KvHintAction(
+                        action_id="r1",
+                        action_type="cpu.retain",
+                        action_version="1.0",
+                        payload={"lease_id": "sess-1", "ttl_s": 60.0},
+                    ),
+                    KvHintAction(
+                        action_id="f1",
+                        action_type="fs.skip_store",
+                        action_version="1.0",
+                        payload={},
+                    ),
+                ],
+            )
+            store_and_drain(
+                ReqContext(req_id="req_skip", kv_hints=combo_hints),
+                [k_skip_retain],
+            )
+            # 3. Explicit fs.store request
+            store_and_drain(
+                ReqContext(
+                    req_id="req_store",
+                    kv_hints=_make_envelope(("f2", "fs.store", "1.0")),
+                ),
+                [k_store],
+            )
+
+            # All three must be cached in CPU DRAM via public lookup API
+            probe = ReqContext(req_id="probe")
+            assert primary.lookup(k_default, probe) is LookupResult.HIT
+            assert primary.lookup(k_skip_retain, probe) is LookupResult.HIT
+            assert primary.lookup(k_store, probe) is LookupResult.HIT
+
+            # Verify cpu.retain took effect via public eviction behavior:
+            # fill remaining 5 slots + 2 more -> k_default & k_store evict
+            # before the retained k_skip_retain.
+            filler_keys = [make_offload_key(f"fill_{i}".encode(), 0) for i in range(7)]
+            store_and_drain(
+                ReqContext(
+                    req_id="req_fill",
+                    kv_hints=_make_envelope(("f3", "fs.skip_store", "1.0")),
+                ),
+                filler_keys,
+            )
+            assert primary.lookup(k_skip_retain, probe) is LookupResult.HIT
+            assert primary.lookup(k_default, probe) is LookupResult.MISS
+
+            # Disk persistence depends strictly on (store_admission, hint)
+            f_default = fs_tier.file_mapper.get_file_name(k_default)
+            f_skip = fs_tier.file_mapper.get_file_name(k_skip_retain)
+            f_store = fs_tier.file_mapper.get_file_name(k_store)
+
+            assert not os.path.exists(f_skip), "fs.skip_store must never write to disk"
+            assert os.path.exists(f_store), "fs.store must write to disk"
+            if store_admission == "all":
+                assert os.path.exists(f_default), "untagged must write in 'all' mode"
+            else:
+                assert not os.path.exists(f_default), (
+                    "untagged must skip disk in 'hint_only' mode"
+                )
+        finally:
+            mgr.shutdown()

@@ -20,6 +20,7 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -1430,4 +1431,88 @@ def test_obj_tier_namespace_includes_blocks_per_chunk(make_tier):
         )
     finally:
         for tier in tiers:
+            tier.shutdown()
+
+
+class TestObjStoreAdmissionHints:
+    """Tests for `obj.store` / `obj.skip_store` KV hints and `store_admission`."""
+
+    @staticmethod
+    def _env(*actions: tuple[str, str, str]):
+        return KvHintsEnvelope(
+            protocol_version="0.1",
+            message_id="msg-obj",
+            actions=[
+                KvHintAction(
+                    action_id=aid,
+                    action_type=atype,
+                    action_version=aver,
+                    payload={},
+                )
+                for aid, atype, aver in actions
+            ],
+        )
+
+    @pytest.mark.parametrize("bad_value", ["none", "opt_in", "", 123])
+    def test_invalid_store_admission_raises(self, make_tier, bad_value):
+        with pytest.raises(ValueError, match="store_admission"):
+            make_tier(store_admission=bad_value)
+
+    def test_default_all_mode_respects_obj_skip_store_only(self, make_tier):
+        tier, _ = make_tier()
+        try:
+            assert tier.on_new_request(ReqContext(req_id="r0")).receives_stores is True
+            ctx_fs = ReqContext(
+                req_id="r1", kv_hints=self._env(("a1", "fs.skip_store", "1.0"))
+            )
+            assert tier.on_new_request(ctx_fs).receives_stores is True
+            ctx_obj = ReqContext(
+                req_id="r2", kv_hints=self._env(("a2", "obj.skip_store", "1.0"))
+            )
+            assert tier.on_new_request(ctx_obj).receives_stores is False
+        finally:
+            tier.shutdown()
+
+    def test_hint_only_mode_and_read_override(self, make_tier):
+        tier, _ = make_tier(store_admission="hint_only")
+        try:
+            assert tier.on_new_request(ReqContext(req_id="r0")).receives_stores is False
+            ctx_store = ReqContext(
+                req_id="r1", kv_hints=self._env(("a1", "obj.store", "1.0"))
+            )
+            assert tier.on_new_request(ctx_store).receives_stores is True
+            ctx_both = ReqContext(
+                req_id="r2",
+                kv_hints=self._env(
+                    ("a1", "obj.store", "1.0"),
+                    ("a2", "obj.skip_store", "1.0"),
+                ),
+            )
+            assert tier.on_new_request(ctx_both).receives_stores is False
+        finally:
+            tier.shutdown()
+
+        ro_tier, _ = make_tier(access_mode="read", store_admission="hint_only")
+        try:
+            ctx_store = ReqContext(
+                req_id="r3", kv_hints=self._env(("a1", "obj.store", "1.0"))
+            )
+            assert ro_tier.on_new_request(ctx_store).receives_stores is False
+        finally:
+            ro_tier.shutdown()
+
+    def test_deferred_unready_overrides_obj_store_hint(self, make_tier):
+        deferred_spec = SimpleNamespace(
+            config=_make_offloading_config(enable_kv_cache_events=False),
+            async_init=True,
+            blocks_per_chunk=1,
+        )
+        tier, _ = make_tier(offloading_spec=deferred_spec, store_admission="hint_only")
+        try:
+            assert not tier.is_ready()
+            ctx_store = ReqContext(
+                req_id="r-unready", kv_hints=self._env(("a1", "obj.store", "1.0"))
+            )
+            assert tier.on_new_request(ctx_store).receives_stores is False
+        finally:
             tier.shutdown()
