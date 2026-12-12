@@ -5,18 +5,19 @@ set -ex
 #   --workspace <dir>    workspace directory (default: ./ep_kernels_workspace)
 #   --mode <mode>        "install" (default) or "wheel"
 #   --deepep-ref <commit> DeepEP commit hash
-#   --nvshmem-ver <ver>  NVSHMEM version 
+#   --nvshmem-ver <ver>  NVSHMEM version, only used by DeepEP 2.1
 
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 # Pinned in full: an abbreviated hash is not a ref, so a consumer that
 # fetches the pin directly ("git fetch origin <sha>") cannot resolve it.
-DEEPEP_COMMIT_HASH=${DEEPEP_COMMIT_HASH:-"a56d6156febcd9976e55adc85b5155bfac9f28f8"}
-
-NVSHMEM_VER=${NVSHMEM_VER:-"3.3.24"}  # Default supports both CUDA 12 and 13
+DEEPEP_V2_1_REF="a56d6156febcd9976e55adc85b5155bfac9f28f8"
+DEEPEP_V2_6_REF="7131f4b54a0cd354e41a879fae57830678583099"
+DEEPEP_COMMIT_HASH=${DEEPEP_COMMIT_HASH:-"$DEEPEP_V2_1_REF"}
+PATCHES_DIR=${PATCHES_DIR:-"$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/patches"}
+NVSHMEM_VER_SPECIFIED=0
 WORKSPACE=${WORKSPACE:-$(pwd)/ep_kernels_workspace}
 MODE=${MODE:-install}
-# Directory holding vendored DeepEP patches applied by this script
-PATCHES_DIR=${PATCHES_DIR:-"$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/patches"}
+NVSHMEM_VER=${NVSHMEM_VER:-"3.3.24"}  # Default supports both CUDA 12 and 13
 CUDA_VERSION_MAJOR=$("${CUDA_HOME}"/bin/nvcc --version | grep -E -o "release [0-9]+" | cut -d ' ' -f 2)
 
 # Parse arguments
@@ -56,6 +57,7 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             NVSHMEM_VER="$2"
+            NVSHMEM_VER_SPECIFIED=1
             shift 2
             ;;
         *)
@@ -73,63 +75,10 @@ if [[ ! "$NVSHMEM_VER" =~ ^[a-zA-Z0-9.-]+$ ]]; then
 fi
 
 mkdir -p "$WORKSPACE"
+WORKSPACE=$(cd "$WORKSPACE" && pwd)
 
 WHEEL_DIR="$WORKSPACE/dist"
 mkdir -p "$WHEEL_DIR"
-
-pushd "$WORKSPACE"
-
-# install dependencies if not installed
-UV_PIP_TARGET=()
-if [ -z "$VIRTUAL_ENV" ]; then
-  UV_PIP_TARGET=(--system)
-fi
-uv pip install "${UV_PIP_TARGET[@]}" cmake torch ninja
-
-# DeepEPv2 needs NCCL >= 2.30.4 at both build time and runtime, but PyTorch
-# pins an older release.
-DEEPEP_V2_MIN_NCCL="2.30.4"
-NCCL_PACKAGE="nvidia-nccl-cu${CUDA_VERSION_MAJOR}"
-NCCL_WARNING=""
-NCCL_INSTALLED=$(uv pip show "${UV_PIP_TARGET[@]}" "$NCCL_PACKAGE" 2>/dev/null | sed -n 's/^Version: //p')
-if [ -n "$NCCL_INSTALLED" ] && \
-    [ "$(printf '%s\n' "$DEEPEP_V2_MIN_NCCL" "$NCCL_INSTALLED" | sort -V | head -n1)" != "$DEEPEP_V2_MIN_NCCL" ]; then
-    NCCL_WARNING="WARNING: ${NCCL_PACKAGE} ${NCCL_INSTALLED} is installed, but the deepep_v2 backend
-requires NCCL >= ${DEEPEP_V2_MIN_NCCL} when DeepEP is built and when it runs. To use deepep_v2, run
-    uv pip install \"${NCCL_PACKAGE}>=${DEEPEP_V2_MIN_NCCL}\" --no-deps
-and then run this script again. See tools/ep_kernels/README.md."
-    echo "$NCCL_WARNING" >&2
-fi
-
-# fetch nvshmem
-ARCH=$(uname -m)
-case "${ARCH,,}" in
-  x86_64|amd64)
-    NVSHMEM_SUBDIR="linux-x86_64"
-    ;;
-  aarch64|arm64)
-    NVSHMEM_SUBDIR="linux-sbsa"
-    ;;
-  *)
-    echo "Unsupported architecture: ${ARCH}" >&2
-    exit 1
-    ;;
-esac
-
-NVSHMEM_FILE="libnvshmem-${NVSHMEM_SUBDIR}-${NVSHMEM_VER}_cuda${CUDA_VERSION_MAJOR}-archive.tar.xz"
-NVSHMEM_URL="https://developer.download.nvidia.com/compute/nvshmem/redist/libnvshmem/${NVSHMEM_SUBDIR}/${NVSHMEM_FILE}"
-
-pushd "$WORKSPACE"
-echo "Downloading NVSHMEM ${NVSHMEM_VER} for ${NVSHMEM_SUBDIR} ..."
-curl -fSL --retry 3 --retry-delay 2 "${NVSHMEM_URL}" -o "${NVSHMEM_FILE}"
-tar -xf "${NVSHMEM_FILE}"
-rm -rf nvshmem
-mv "${NVSHMEM_FILE%.tar.xz}" nvshmem
-rm -f "${NVSHMEM_FILE}"
-rm -rf nvshmem/lib/bin nvshmem/lib/share
-popd
-
-export CMAKE_PREFIX_PATH=$WORKSPACE/nvshmem/lib/cmake:$CMAKE_PREFIX_PATH
 
 is_git_dirty() {
     local dir=$1
@@ -150,70 +99,151 @@ clone_repo() {
     local commit_hash=$4
     if [ -d "$dir_name" ]; then
         if is_git_dirty "$dir_name"; then
-            echo "$dir_name directory is dirty, skipping clone"
+            local current_commit requested_commit
+            current_commit=$(git -C "$dir_name" rev-parse HEAD)
+            requested_commit=$(git -C "$dir_name" rev-parse --verify --quiet "$commit_hash^{commit}") || requested_commit=""
+            if [[ "$current_commit" != "$requested_commit" ]]; then
+                echo "Error: $dir_name is dirty at $current_commit. Use a fresh --workspace to build $commit_hash." >&2
+                exit 1
+            fi
+            echo "$dir_name directory is dirty, reusing $current_commit"
         elif [ ! -d "$dir_name/.git" ] || [ ! -f "$dir_name/$key_file" ]; then
             echo "$dir_name directory exists but clone appears incomplete, cleaning up and re-cloning"
             rm -rf "$dir_name"
             git clone "$repo_url"
             if [ -n "$commit_hash" ]; then
-                cd "$dir_name"
-                git checkout "$commit_hash"
-                cd ..
+                git -C "$dir_name" checkout "$commit_hash"
             fi
         else
             echo "$dir_name directory exists and appears complete"
+            git -C "$dir_name" fetch origin
+            if [ -n "$commit_hash" ]; then
+                git -C "$dir_name" checkout "$commit_hash"
+            fi
         fi
     else
         git clone "$repo_url"
         if [ -n "$commit_hash" ]; then
-            cd "$dir_name"
-            git checkout "$commit_hash"
-            cd ..
+            git -C "$dir_name" checkout "$commit_hash"
         fi
     fi
 }
 
-do_build() {
-    local repo=$1
-    local name=$2
-    local key=$3
-    local commit=$4
-    local extra_env=$5
+apply_deepep_patch() {
+    local patch_file="$PATCHES_DIR/$1"
+    local description=$2
+    if patch --batch --force --reverse --dry-run -p1 > /dev/null 2>&1 < "$patch_file"; then
+        echo "$description is already applied."
+    elif ! patch --batch -p1 < "$patch_file"; then
+        echo "ERROR: Failed to apply $description; aborting build." >&2
+        exit 1
+    fi
+}
 
-    pushd "$WORKSPACE"
-    clone_repo "$repo" "$name" "$key" "$commit"
-    cd "$name"
+cd "$WORKSPACE"
 
-    # Upstream supplies the NVLink fence, but completion still signals only QP 0.
-    # Cover every context carrying RDMA puts until upstream provides that ordering.
-    # Apply only to the pinned source revision; skip loudly on any other ref.
-    if [[ "$name" == "DeepEP" ]]; then
-        local deepep_head
-        deepep_head=$(git rev-parse HEAD)
-        if [[ "$deepep_head" != a56d6156febcd9976e55adc85b5155bfac9f28f8 ]]; then
-            echo "WARNING: Skipping DeepEP GIN barrier data-visibility patch: HEAD is $deepep_head, expected a56d6156febcd9976e55adc85b5155bfac9f28f8." >&2
-        elif patch --batch --force --reverse --dry-run -p1 \
-            < "${PATCHES_DIR}/deepep-gin-barrier-data-visibility.patch" > /dev/null 2>&1; then
-            echo "DeepEP GIN barrier data-visibility patch is already applied."
-        elif ! patch --batch -p1 < "${PATCHES_DIR}/deepep-gin-barrier-data-visibility.patch"; then
-            echo "ERROR: Failed to apply DeepEP GIN barrier data-visibility patch; aborting build." >&2
+clone_repo \
+    "https://github.com/deepseek-ai/DeepEP" \
+    "DeepEP" \
+    "setup.py" \
+    "$DEEPEP_COMMIT_HASH"
+
+if [[ -f DeepEP/deep_ep/buffers/ep.py ]] && \
+    grep -q "class EPBuffer" DeepEP/deep_ep/buffers/ep.py; then
+    DEEPEP_API="EPBuffer"
+    DEEPEP_V2_MIN_NCCL="2.32.3"
+elif [[ -f DeepEP/deep_ep/buffers/elastic.py ]] && \
+    grep -q "class ElasticBuffer" DeepEP/deep_ep/buffers/elastic.py; then
+    DEEPEP_API="ElasticBuffer"
+    DEEPEP_V2_MIN_NCCL="2.30.4"
+else
+    echo "Error: Unsupported DeepEP revision; expected ElasticBuffer or EPBuffer." >&2
+    exit 1
+fi
+
+if [[ "$DEEPEP_API" == "EPBuffer" && "$NVSHMEM_VER_SPECIFIED" -eq 1 ]]; then
+    echo "Error: --nvshmem-ver requires an NVSHMEM-based DeepEP revision." >&2
+    exit 1
+fi
+
+# install dependencies if not installed
+UV_PIP_TARGET=()
+if [ -z "$VIRTUAL_ENV" ]; then
+  UV_PIP_TARGET=(--system)
+fi
+uv pip install "${UV_PIP_TARGET[@]}" cmake torch ninja
+
+# DeepEPv2 needs a version-specific NCCL minimum at both build time and
+# runtime, but PyTorch may pin an older release.
+NCCL_PACKAGE="nvidia-nccl-cu${CUDA_VERSION_MAJOR}"
+NCCL_WARNING=""
+NCCL_INSTALLED=$(uv pip show "${UV_PIP_TARGET[@]}" "$NCCL_PACKAGE" 2>/dev/null | sed -n 's/^Version: //p')
+if [ -n "$NCCL_INSTALLED" ] && \
+    [ "$(printf '%s\n' "$DEEPEP_V2_MIN_NCCL" "$NCCL_INSTALLED" | sort -V | head -n1)" != "$DEEPEP_V2_MIN_NCCL" ]; then
+    NCCL_WARNING="WARNING: ${NCCL_PACKAGE} ${NCCL_INSTALLED} is installed, but the deepep_v2 backend
+requires NCCL >= ${DEEPEP_V2_MIN_NCCL} when DeepEP is built and when it runs. To use deepep_v2, run
+    uv pip install \"${NCCL_PACKAGE}>=${DEEPEP_V2_MIN_NCCL}\" --no-deps
+and then run this script again. See tools/ep_kernels/README.md."
+    echo "$NCCL_WARNING" >&2
+fi
+
+if [[ "$DEEPEP_API" == "ElasticBuffer" ]]; then
+    # fetch nvshmem
+    ARCH=$(uname -m)
+    case "${ARCH,,}" in
+        x86_64|amd64)
+            NVSHMEM_SUBDIR="linux-x86_64"
+            ;;
+        aarch64|arm64)
+            NVSHMEM_SUBDIR="linux-sbsa"
+            ;;
+        *)
+            echo "Unsupported architecture: ${ARCH}" >&2
             exit 1
-        fi
+            ;;
+    esac
 
-        # CUDA 13.5 cuobjdump emits FUNC/ENTRY instead of STT_FUNC/STO_ENTRY.
-        if [[ "$deepep_head" != a56d6156febcd9976e55adc85b5155bfac9f28f8 ]]; then
-            echo "WARNING: Skipping DeepEP CUDA symbol-parser patch: HEAD is $deepep_head, expected a56d6156febcd9976e55adc85b5155bfac9f28f8." >&2
-        elif patch --batch --force --reverse --dry-run -p1 \
-            < "${PATCHES_DIR}/deepep-cuda135-symbol-parser.patch" > /dev/null 2>&1; then
-            echo "DeepEP CUDA symbol-parser patch is already applied."
-        elif ! patch --batch -p1 < "${PATCHES_DIR}/deepep-cuda135-symbol-parser.patch"; then
-            echo "ERROR: Failed to apply DeepEP CUDA symbol-parser patch; aborting build." >&2
-            exit 1
-        fi
+    NVSHMEM_FILE="libnvshmem-${NVSHMEM_SUBDIR}-${NVSHMEM_VER}_cuda${CUDA_VERSION_MAJOR}-archive.tar.xz"
+    NVSHMEM_URL="https://developer.download.nvidia.com/compute/nvshmem/redist/libnvshmem/${NVSHMEM_SUBDIR}/${NVSHMEM_FILE}"
+
+    echo "Downloading NVSHMEM ${NVSHMEM_VER} for ${NVSHMEM_SUBDIR} ..."
+    curl -fSL --retry 3 --retry-delay 2 "${NVSHMEM_URL}" -o "${NVSHMEM_FILE}"
+    tar -xf "${NVSHMEM_FILE}"
+    rm -rf nvshmem
+    mv "${NVSHMEM_FILE%.tar.xz}" nvshmem
+    rm -f "${NVSHMEM_FILE}"
+    rm -rf nvshmem/lib/bin nvshmem/lib/share
+    export CMAKE_PREFIX_PATH="$WORKSPACE/nvshmem/lib/cmake${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+fi
+
+cd DeepEP
+
+# Cover every context carrying RDMA puts, using the patch for this exact pin.
+deepep_head=$(git rev-parse HEAD)
+case "$deepep_head" in
+    "$DEEPEP_V2_1_REF")
+        apply_deepep_patch deepep-gin-barrier-data-visibility.patch \
+            "DeepEP GIN barrier data-visibility patch"
+        ;;
+    "$DEEPEP_V2_6_REF")
+        apply_deepep_patch deepep-v2.6-gin-barrier-data-visibility.patch \
+            "DeepEP GIN barrier data-visibility patch"
+        ;;
+    *)
+        echo "WARNING: Skipping DeepEP GIN barrier data-visibility patch: no patch for HEAD $deepep_head." >&2
+        ;;
+esac
+
+if [[ "$DEEPEP_API" == "ElasticBuffer" ]]; then
+    # CUDA 13.5 cuobjdump emits FUNC/ENTRY instead of STT_FUNC/STO_ENTRY.
+    if [[ "$deepep_head" == "$DEEPEP_V2_1_REF" ]]; then
+        apply_deepep_patch deepep-cuda135-symbol-parser.patch "DeepEP CUDA symbol-parser patch"
+    else
+        echo "WARNING: Skipping DeepEP CUDA symbol-parser patch: HEAD is $deepep_head, expected $DEEPEP_V2_1_REF." >&2
     fi
 
     # DeepEP CUDA 13 patch
-    if [[ "$name" == "DeepEP" && "${CUDA_VERSION_MAJOR}" -ge 13 ]]; then
+    if [[ "${CUDA_VERSION_MAJOR}" -ge 13 ]]; then
         sed -i "s|f'{nvshmem_dir}/include']|f'{nvshmem_dir}/include', '${CUDA_HOME}/include/cccl']|" "setup.py"
     fi
 
@@ -221,9 +251,8 @@ do_build() {
     # added in Linux 5.3), but manylinux headers predate both definitions.
     # DeepEP is built as a separate wheel for the vLLM container image and is
     # not included in the vLLM wheel, so this does not change its manylinux ABI.
-    if [[ "$name" == "DeepEP" ]] && \
-        ! grep -q "vLLM manylinux syscall compatibility" \
-            csrc/kernels/backend/symmetric.hpp; then
+    if ! grep -q "vLLM manylinux syscall compatibility" \
+        csrc/kernels/backend/symmetric.hpp; then
         sed -i '1i\
 // vLLM manylinux syscall compatibility\
 #if defined(__x86_64__) || defined(__aarch64__)\
@@ -243,60 +272,48 @@ do_build() {
 #endif\
 #endif' csrc/kernels/backend/symmetric.hpp
     fi
+    export NVSHMEM_DIR="$WORKSPACE/nvshmem"
+else
+    git submodule update --init --recursive
+fi
 
-    if [[ "$name" == "DeepEP" ]]; then
-        # DeepEP links against the CUDA driver API in driverless build images.
-        local cuda_driver_stub
-        local cuda_driver_stub_dir
-        cuda_driver_stub=$(
-            find -H "$CUDA_HOME" -path "*/stubs/libcuda.so" -print -quit
-        )
-        if [[ -z "$cuda_driver_stub" ]]; then
-            echo "CUDA driver stub not found under $CUDA_HOME" >&2
+# DeepEP links against the CUDA driver API in driverless build images.
+cuda_driver_stub=$(
+    find -H "$CUDA_HOME" -path "*/stubs/libcuda.so" -print -quit
+)
+if [[ -z "$cuda_driver_stub" ]]; then
+    echo "CUDA driver stub not found under $CUDA_HOME" >&2
+    exit 1
+fi
+cuda_driver_stub_dir=$(dirname "$cuda_driver_stub")
+export LIBRARY_PATH="${cuda_driver_stub_dir}${LIBRARY_PATH:+:$LIBRARY_PATH}"
+
+if [[ "$DEEPEP_API" == "ElasticBuffer" ]]; then
+    # DeepEP 2.1 links NCCL by SONAME, so pip installs need a search path.
+    nccl_root_dir=${EP_NCCL_ROOT_DIR:-${NCCL_DIR:-}}
+    if [[ -z "$nccl_root_dir" ]]; then
+        nccl_location=$(uv pip show "${UV_PIP_TARGET[@]}" "$NCCL_PACKAGE" \
+            2>/dev/null | sed -n 's/^Location: //p')
+        if [[ -z "$nccl_location" ]]; then
+            echo "Cannot locate $NCCL_PACKAGE; set EP_NCCL_ROOT_DIR to the NCCL installation." >&2
             exit 1
         fi
-        cuda_driver_stub_dir=$(dirname "$cuda_driver_stub")
-        export LIBRARY_PATH="${cuda_driver_stub_dir}${LIBRARY_PATH:+:$LIBRARY_PATH}"
-
-        # DeepEP 2.1 links NCCL by SONAME, so pip installs need a search path.
-        local nccl_root_dir=${EP_NCCL_ROOT_DIR:-${NCCL_DIR:-}}
-        if [[ -z "$nccl_root_dir" ]]; then
-            local nccl_location
-            nccl_location=$(uv pip show "${UV_PIP_TARGET[@]}" "$NCCL_PACKAGE" \
-                2>/dev/null | sed -n 's/^Location: //p')
-            if [[ -z "$nccl_location" ]]; then
-                echo "Cannot locate $NCCL_PACKAGE; set EP_NCCL_ROOT_DIR to the NCCL installation." >&2
-                exit 1
-            fi
-            nccl_root_dir="${nccl_location}/nvidia/nccl"
-        fi
-        export LIBRARY_PATH="${nccl_root_dir}/lib:$LIBRARY_PATH"
+        nccl_root_dir="${nccl_location}/nvidia/nccl"
     fi
+    export LIBRARY_PATH="${nccl_root_dir}/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+fi
 
-    if [ "$MODE" = "install" ]; then
-        echo "Installing $name into environment"
-        eval "$extra_env" uv pip install --no-build-isolation -vvv .
-    else
-        echo "Building $name wheel into $WHEEL_DIR"
-        eval "$extra_env" uv build --wheel --no-build-isolation -vvv --out-dir "$WHEEL_DIR" .
-    fi
-    popd
-}
-
-# build DeepEP
-do_build \
-    "https://github.com/deepseek-ai/DeepEP" \
-    "DeepEP" \
-    "setup.py" \
-    "$DEEPEP_COMMIT_HASH" \
-    "export NVSHMEM_DIR=$WORKSPACE/nvshmem; "
-
-if [ "$MODE" = "wheel" ]; then
+if [[ "$MODE" == "install" ]]; then
+    echo "Installing DeepEP into environment"
+    uv pip install "${UV_PIP_TARGET[@]}" --no-build-isolation -vvv .
+else
+    echo "Building DeepEP wheel into $WHEEL_DIR"
+    uv build --wheel --no-build-isolation -vvv --out-dir "$WHEEL_DIR" .
     echo "All wheels written to $WHEEL_DIR"
     ls -l "$WHEEL_DIR"
 fi
 
 # Repeat after the verbose build output, where the first copy is easy to miss.
-if [ -n "$NCCL_WARNING" ]; then
+if [[ -n "$NCCL_WARNING" ]]; then
     echo "$NCCL_WARNING" >&2
 fi

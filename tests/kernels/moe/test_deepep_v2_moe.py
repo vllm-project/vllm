@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Test DeepEP v2 (ElasticBuffer) dispatch-combine logic.
+"""Test DeepEP v2 dispatch-combine logic.
 Compares against a pure-PyTorch reference MoE implementation.
 
 DeepEP v2 emits a padded contiguous layout (PaddedStandard), so it can only be
@@ -39,7 +39,7 @@ if has_deep_ep_v2():
 
 requires_deep_ep_v2 = pytest.mark.skipif(
     not has_deep_ep_v2(),
-    reason="Requires DeepEP v2 (ElasticBuffer)",
+    reason="Requires DeepEP v2 (ElasticBuffer or EPBuffer)",
 )
 
 # TRTLLM-Gen experts (the only padding-aware experts usable with DeepEP v2)

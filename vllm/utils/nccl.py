@@ -8,11 +8,15 @@ import ctypes
 import importlib.util
 import os
 from collections.abc import Generator, Mapping
+from typing import TYPE_CHECKING
 
 import torch
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.distributed.device_communicators.pynccl_wrapper import ncclCommProperties
 
 logger = init_logger(__name__)
 
@@ -85,10 +89,10 @@ def find_nccl_library_paths() -> list[str] | None:
     return paths or None
 
 
-def query_nccl_gin_type(
-    group: torch.distributed.ProcessGroup, *, railed: bool = False
-) -> int | None:
-    """Return the full or railed GIN type, or `None` on query failure."""
+def query_nccl_comm_properties(
+    group: torch.distributed.ProcessGroup,
+) -> ncclCommProperties | None:
+    """Query an initialized NCCL group's communicator properties."""
     from vllm.distributed.device_communicators.pynccl_wrapper import (
         NCCL_COMM_PROPERTIES_LAYOUT_VERSION,
         NCCLLibrary,
@@ -129,6 +133,16 @@ def query_nccl_gin_type(
 
     if result != 0:
         logger.warning("ncclCommQueryProperties returned error %d", result)
+        return None
+    return props
+
+
+def query_nccl_gin_type(
+    group: torch.distributed.ProcessGroup, *, railed: bool = False
+) -> int | None:
+    """Return the full or railed GIN type, or `None` on query failure."""
+    props = query_nccl_comm_properties(group)
+    if props is None:
         return None
     return props.railedGinType if railed else props.ginType
 

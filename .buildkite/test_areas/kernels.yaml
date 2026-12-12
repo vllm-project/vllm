@@ -1415,6 +1415,7 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/distributed/device_communicators/
   - vllm/config
+  - vllm/utils/nccl.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/moe/test_moe_layer.py::test_moe_layer
@@ -1480,6 +1481,7 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/distributed/device_communicators/
   - vllm/config
+  - vllm/utils/nccl.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/moe/test_moe_layer.py
