@@ -1005,11 +1005,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             )
 
         def compressor_chain():
-            kv_score = torch.mm(
-                hidden_states,
-                compressor.fused_wkv_wgate.weight.T,
-                out_dtype=torch.float32,
-            )
+            kv_score = compressor.fused_wkv_wgate(hidden_states)
             return compressor(kv_score, positions, self.rotary_emb)
 
         def indexer_weights_chain():

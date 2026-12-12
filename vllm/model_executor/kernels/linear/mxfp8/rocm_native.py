@@ -468,11 +468,11 @@ class RocmDotScaledMxfp8LinearKernel(Mxfp8LinearKernel):
 
     def __init__(self, c: Mxfp8LinearLayerConfig) -> None:
         super().__init__(c)
-        from vllm.platforms.rocm import on_gfx950
+        from vllm.platforms.rocm import on_gfx950, on_gfx1250
 
-        # AITER's FlyDSL MXFP8 GEMMs are gfx950-only and write bf16 only.
+        # AITER's tuned MXFP8 GEMMs run on gfx950 and gfx1250 and write bf16 only.
         self.flydsl_enabled = bool(
-            on_gfx950()
+            (on_gfx950() or on_gfx1250())
             and rocm_aiter_ops.is_linear_enabled()
             and torch.get_default_dtype() == torch.bfloat16
         )
@@ -481,8 +481,12 @@ class RocmDotScaledMxfp8LinearKernel(Mxfp8LinearKernel):
     def _flydsl_fallback(layer: torch.nn.Module) -> str | None:
         """Why a 32x32 block-scaled layer cannot run AITER's tuned FlyDSL GEMMs
         (batched wo_a as [G, N / G, K]), or None if it can."""
+        from vllm.platforms.rocm import on_gfx1250
+
         n, k = layer.weight.shape
         batch = getattr(layer, "bmm_batch_size", None)
+        if batch is not None and on_gfx1250():
+            return "gfx1250 runs the batched wo_a in bf16"
         if k % 64 or n % (batch or 1):
             return "K % 64 != 0"
         if not rocm_aiter_ops.is_mxfp8_block32_bpreshuffle_gemm_tuned(

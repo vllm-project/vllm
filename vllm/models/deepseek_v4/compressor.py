@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 from dataclasses import dataclass
 from typing import Any, ClassVar, cast
 
@@ -251,11 +252,25 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
         return CompressorBackend
 
 
+@functools.cache
+def _use_aiter_kv_score_gemm() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.platforms.rocm import on_gfx1250
+
+    return on_gfx1250() and rocm_aiter_ops.is_triton_gemm_enabled()
+
+
 class DeepseekV4CompressorKVScoreLinear(MergedColumnParallelLinear):
     """Fused `wkv`/`wgate` projection with the FP32 output the compressor
     state accumulates in."""
 
     def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        if _use_aiter_kv_score_gemm():
+            from aiter.tuned_gemm import tgemm
+
+            return tgemm.mm(input_, self.weight, otype=torch.float32)
         return torch.mm(input_, self.weight.T, out_dtype=torch.float32)
 
 
