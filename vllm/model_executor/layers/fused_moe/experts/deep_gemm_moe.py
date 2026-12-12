@@ -21,6 +21,10 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
     prepare_expanded_deepgemm_input,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import permuted_moe_output
+from vllm.model_executor.layers.fused_moe.sm120_quant_scatter import (
+    is_tiny_scatter_layout,
+    quantize_and_scatter,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -591,6 +595,9 @@ def pack_deepgemm_mxfp4_scales(
     )
 
 
+_SM120_FUSED_INPUT_SHAPES = {(4096, 256), (5120, 384), (7168, 384)}
+
+
 class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
     """DeepGemm-based fused MoE expert implementation for FP4 weights.
 
@@ -639,6 +646,52 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
         assert not quant_config.per_out_ch_quant
 
         self.gemm1_clamp_limit = quant_config.gemm1_clamp_limit
+
+    @property
+    def _supports_sm120_fused_input_quant(self) -> bool:
+        cfg = self.moe_config
+        return (
+            current_platform.is_device_capability_family(120)
+            and cfg.tp_size
+            == cfg.dp_size
+            == cfg.ep_size
+            == cfg.pcp_size
+            == cfg.sp_size
+            == 1
+            and cfg.in_dtype == torch.bfloat16
+            and cfg.activation == MoEActivation.SILU
+            and cfg.num_local_experts == cfg.num_experts
+            and (cfg.hidden_dim, cfg.num_experts) in _SM120_FUSED_INPUT_SHAPES
+            and cfg.experts_per_token == 6
+            and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
+        )
+
+    def should_defer_input_quant(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+    ) -> bool:
+        m = hidden_states.size(0)
+        if not (
+            0 < m <= 16
+            and expert_map is None
+            and self._supports_sm120_fused_input_quant
+            and hidden_states.shape == (m, self.moe_config.hidden_dim)
+            and hidden_states.dtype == torch.bfloat16
+            and topk_ids.shape == (m, 6)
+            and hidden_states.is_contiguous()
+            and topk_ids.is_contiguous()
+        ):
+            return False
+        capacity, alignment = compute_aligned_M_and_alignment(
+            m,
+            6,
+            self.moe_config.num_local_experts,
+            get_mk_alignment_for_contiguous_layout()[0],
+            None,
+        )
+        return is_tiny_scatter_layout(m, topk_ids.numel(), capacity, alignment)
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -807,7 +860,7 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
-        assert a1q_scale is not None
+        assert a1q_scale is not None or self._supports_sm120_fused_input_quant
         assert a2_scale is None
         assert self.w1_scale is not None
         assert self.w2_scale is not None
@@ -828,6 +881,7 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
         inv_perm = None
         if grouped_input:
             assert align_used is not None
+            assert a1q_scale is not None
             assert topk_ids.size(1) == 1
             M_sum = a1q.size(0)
             assert expert_tokens_meta is not None
@@ -840,7 +894,7 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
                 align_used,
             )
         else:
-            M_sum, _ = compute_aligned_M_and_alignment(
+            M_sum, align_used = compute_aligned_M_and_alignment(
                 M=topk_ids.size(0),
                 num_topk=topk_ids.size(1),
                 local_num_experts=local_num_experts,
@@ -850,16 +904,43 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
             a1q_perm = _resize_cache(
                 workspace13.view(dtype=torch.float8_e4m3fn), (M_sum, K)
             )
-            a1q, a1q_scale, grouped_layout, inv_perm, align_used = deepgemm_moe_permute(
-                aq=a1q,
-                aq_scale=a1q_scale,
-                topk_ids=topk_ids,
-                local_num_experts=local_num_experts,
-                expert_map=expert_map,
-                expert_tokens_meta=expert_tokens_meta,
-                aq_out=a1q_perm,
-                use_psum_layout=use_psum_layout,
-            )
+            if (
+                a1q_scale is None
+                and expert_tokens_meta is None
+                and expert_map is None
+                and a1q.dtype == torch.bfloat16
+                and a1q.ndim == 2
+                and (K, local_num_experts) in _SM120_FUSED_INPUT_SHAPES
+                and is_tiny_scatter_layout(
+                    a1q.size(0), topk_ids.numel(), M_sum, align_used
+                )
+                and topk_ids.shape == (a1q.size(0), 6)
+                and a1q.is_contiguous()
+                and topk_ids.is_contiguous()
+            ):
+                a1q_scale, grouped_layout, inv_perm = quantize_and_scatter(
+                    a1q, topk_ids, a1q_perm, local_num_experts, align_used
+                )
+                a1q = a1q_perm
+            else:
+                if a1q_scale is None:
+                    a1q, a1q_scale = per_token_group_quant_fp8(
+                        a1q.contiguous(),
+                        self._ACT_BLOCK_K,
+                        column_major_scales=self.quant_config.is_scale_transposed,
+                    )
+                a1q, a1q_scale, grouped_layout, inv_perm, align_used = (
+                    deepgemm_moe_permute(
+                        aq=a1q,
+                        aq_scale=a1q_scale,
+                        topk_ids=topk_ids,
+                        local_num_experts=local_num_experts,
+                        expert_map=expert_map,
+                        expert_tokens_meta=expert_tokens_meta,
+                        aq_out=a1q_perm,
+                        use_psum_layout=use_psum_layout,
+                    )
+                )
         assert a1q.size(0) == M_sum
 
         # Cap DG's BLOCK_M heuristic at the workspace's per-expert alignment;
