@@ -94,7 +94,7 @@ All stop hooks share one time limit, set by `--endpoint-plugin-stop-timeout` (de
 
 In multi-API-server mode the parent process force-kills its API server workers after `--shutdown-timeout` (default 0, meaning immediately), so worker stop hooks are only attempted when that timeout is positive; when the parent exits for a reason other than a signal it waits 5 seconds instead.
 
-The existing shutdown order stops the engine before HTTP shutdown and plugin cleanup. **A stop hook cannot rely on a running engine.** These hooks do not drain accepted plugin sessions before engine shutdown. The API server's `/health` behavior is unchanged.
+The server stops the engine before HTTP shutdown and plugin cleanup. **A stop hook cannot rely on a running engine.** Use the optional drain capability below to settle accepted plugin work before engine shutdown. The API server's `/health` behavior is unchanged.
 
 For example, this subclass acquires and closes an HTTP client used by its routes:
 
@@ -125,6 +125,40 @@ The assignments let a static type checker validate the hook signatures. Runtime 
 `serve_http` exposes the synchronous callback `state.request_shutdown()` before startup hooks run. Call it on the server's event loop to request the same process-local shutdown as SIGINT or SIGTERM. Repeated calls are idempotent. It is available to hooks and route handlers, but not during `init_state`; it does not request deployment-wide shutdown. A startup hook that calls it must still finish or release its partial resources and raise.
 
 `--api-key` does not cover plugin routes such as `/plugins/<plugin-name>/...`. Because `state.request_shutdown()` requests process-local shutdown, a plugin that calls it from a route handler must authenticate that route; otherwise any client that reaches the port can stop the server. See [Endpoint Plugins security posture](../usage/security.md#endpoint-plugins).
+
+## Readiness and draining (Optional)
+
+[`SupportsReady`][vllm.plugins.endpoint_plugins.interface.SupportsReady] and [`SupportsDrain`][vllm.plugins.endpoint_plugins.interface.SupportsDrain] are independent capabilities. A plugin can implement either, both, or neither, independently of `start` and `stop`:
+
+```python
+class SupportsReady(Protocol):
+    def ready(self, state: State) -> bool: ...
+
+class SupportsDrain(Protocol):
+    async def drain(self, state: State, timeout: float) -> None: ...
+```
+
+Plugin authors can assign an instance to `SupportsReady` or `SupportsDrain` in a type-checked module, as in the startup example above, to check signatures. Runtime checks only detect capability members.
+
+### Readiness probes
+
+The Python HTTP API server exposes `/ready` for engine health, plugin readiness and drain state. It returns 503 if `state.draining` is true, the engine raises `EngineDeadError`, or any loaded plugin's synchronous `ready(state)` returns false or raises an ordinary exception. Other engine health errors propagate as 500, matching `/health`. A plugin without `ready` is ready by default. Render servers check draining and plugins without an engine health check.
+
+`ready` is a synchronous function that returns a `bool`. The server calls it on the event loop while it handles a `/ready` probe, so it must return quickly and must not block or perform I/O. The server skips plugin checks while draining or after an engine failure, and stops at the first plugin that is not ready. Run an expensive check outside `ready`, for example in a background task that refreshes a cached value, and have `ready` return the cached value. A result that is not a `bool`, such as a coroutine returned by a wrapper, counts as not ready; the server closes a returned coroutine and logs the error once per plugin. A `ready` that raises an ordinary exception also counts as not ready; the server logs the exception type once per plugin. The server logs a warning once per plugin when a `ready` call returns after more than 100 ms; it does not interrupt a slow call.
+
+Use `/ready` for Kubernetes readiness and retain `/health` for liveness. `/health`, including SageMaker `/ping`, retains its existing engine-health behavior; plugin unreadiness and draining do not change it. Existing deployments keep their behavior until their readiness probes are reconfigured. See [Kubernetes deployment](../deployment/k8s.md).
+
+These checks describe the built-in routes. Plugins retain their existing ability to override `/ready` or `/health`. Readiness applies to this API-server process; it does not aggregate across workers or change DP-supervisor or gRPC probes, and it does not detect generation stalls. `/health_generate` runs a generation probe and returns 503 while the server drains, but it does not check plugin readiness; see [Kubernetes deployment](../deployment/k8s.md#generation-readiness-probe).
+
+### Draining accepted work
+
+On SIGINT, SIGTERM or `state.request_shutdown()`, the server sets `state.draining = True` before awaiting any plugin. Each plugin must check that flag in its admission paths and reject **new work owners**, including new sessions on existing connections. Already accepted owners may continue submitting final engine requests. While plugins drain, `/v1/realtime` refuses new sessions, `/ready` and `/health_generate` return 503, and other core inference routes keep accepting new requests, so take the server out of load balancing through its readiness probe.
+
+The server runs eligible plugins' `drain(state, timeout)` hooks concurrently before engine shutdown, each in a new task. `drain` does not run in the task that runs the plugin's `start` and `stop`, so it must not exit a task-bound resource that `start` entered. Eligibility follows startup: a plugin is eligible once its startup completes, or once startup reaches its position if it has no `start` hook. When `--shutdown-timeout` is positive, plugin drains get its first `--endpoint-plugin-drain-timeout` seconds (default half of `--shutdown-timeout`): each drain receives the seconds remaining until one monotonic deadline at that point. The server refuses an `--endpoint-plugin-drain-timeout` that is negative or not less than `--shutdown-timeout` before it loads the model. Ordinary drain errors are logged independently so healthy peers can finish. On completion, error or cancellation, a plugin must settle or abort and await its owned work before returning or raising. Core does not maintain a plugin session registry or provide an abort hook.
+
+When that deadline expires, the server logs one warning naming the plugins whose drains are still running, then cancels them and waits for them to settle. Engine shutdown receives the time that remains of `--shutdown-timeout`, and never less than `--shutdown-timeout` minus `--endpoint-plugin-drain-timeout`. When a cancelled drain settles late, total shutdown can therefore exceed `--shutdown-timeout`. With `--shutdown-timeout 0` (the default), the server sets draining, skips drain hooks and proceeds with immediate engine shutdown and plugin cleanup. The CPU-only render server uses the same configured timeout for plugin drains.
+
+`stop` hooks run only after drains settle, including after watchdog exit and startup rollback. The `--endpoint-plugin-stop-timeout` limit starts once the shutdown sequence, including drains and engine shutdown, has ended. Drains are cooperative, so the drain deadline is **not a hard process-exit bound**. A drain that ignores cancellation holds shutdown before engine shutdown, and SIGINT or SIGTERM only request shutdown, so the process stays alive until a process manager kills it.
 
 ## Registering the entry point
 
@@ -190,3 +224,5 @@ There is currently no rejection of route conflicts (tracked as a follow-up to RF
 ### Upgrading existing plugins
 
 An attribute named `start` or `stop` that is not `None` must be an `async def` coroutine function. A plugin with a synchronous `start` or `stop`, or any other non-`None` attribute with those names, now makes server startup fail. Make the attribute `async def`, or rename it if it is not a lifecycle hook.
+
+The names `ready` and `drain` are reserved in the same way. An attribute named `drain` that is not `None` must be an `async def` coroutine function. An attribute named `ready` that is not `None` must be a synchronous callable: a plugin whose `ready` is an `async def` function or is not callable now makes server startup fail. Define `ready` with `def`, make `drain` `async def`, or rename an attribute that is not a readiness or drain hook.

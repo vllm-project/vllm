@@ -24,7 +24,10 @@ from vllm.entrypoints.common.startup import (
 )
 from vllm.entrypoints.launchers.utils.ssl import SSLCertRefresher
 from vllm.logger import init_logger
-from vllm.plugins.endpoint_plugins.interface import cancel_endpoint_plugin_startup
+from vllm.plugins.endpoint_plugins.interface import (
+    cancel_endpoint_plugin_startup,
+    drain_endpoint_plugins,
+)
 from vllm.tracing import instrument
 from vllm.utils.network_utils import find_process_using_port, is_valid_ipv6_address
 from vllm.utils.system_utils import set_ulimit
@@ -295,18 +298,25 @@ async def serve_http(
         await shutdown_event.wait()
         app.state.draining = True
 
+        vllm_config = (
+            engine_client.vllm_config
+            if engine_client is not None
+            else getattr(app.state, "vllm_config", None)
+        )
+        timeout = vllm_config.shutdown_timeout if vllm_config is not None else 0
+        remaining = await drain_endpoint_plugins(app.state, timeout)
+
         if engine_client is not None:
-            timeout = engine_client.vllm_config.shutdown_timeout
-            mode = "abort" if timeout == 0 else "drain"
+            mode = "abort" if remaining == 0 else "drain"
 
             logger.info(
-                "[shutdown] API server: stopping engine client mode=%s timeout=%ss",
+                "[shutdown] API server: stopping engine client mode=%s timeout=%.1fs",
                 mode,
-                timeout,
+                remaining,
             )
 
             await loop.run_in_executor(
-                None, partial(engine_client.shutdown, timeout=timeout)
+                None, partial(engine_client.shutdown, timeout=remaining)
             )
             logger.info_once("[shutdown] API server: engine client stopped")
 
@@ -325,6 +335,7 @@ async def serve_http(
         loop.add_signal_handler(signal.SIGINT, request_shutdown)
         loop.add_signal_handler(signal.SIGTERM, request_shutdown)
         shutdown_task = loop.create_task(handle_shutdown())
+        app.state.shutdown_task = shutdown_task
 
         await server_task
         return dummy_shutdown()

@@ -7,17 +7,22 @@ installed via `tests/plugins/vllm_add_dummy_endpoint_plugin`) exercising both
 `EndpointPlugin` hooks against a fake `EngineClient`, unit tests for the
 `load_endpoint_plugins` gating matrix, an e2e test that drives a real HTTP
 request through the plugin's route, and lifecycle tests that run the optional
-`start`/`stop` capabilities through `serve_http` and the server lifespan.
+`start`/`stop` capabilities through `serve_http` and the server lifespan. Live
+engine tests require an accepted owner to generate real tokens after drain begins.
 """
 
 import asyncio
 import contextlib
 import contextvars
+import gc
+import inspect
 import logging
 import os
 import signal
 import subprocess
 import sys
+import time
+import warnings
 from argparse import Namespace
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -32,7 +37,7 @@ from packaging.version import Version
 from starlette.datastructures import State
 from vllm_add_dummy_endpoint_plugin import DummyAdminEndpointPlugin
 
-from tests.utils import VLLM_PATH
+from tests.utils import VLLM_PATH, RemoteLaunchRenderServer
 from vllm.config import VllmConfig
 from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
@@ -63,6 +68,8 @@ from vllm.plugins.endpoint_plugins.interface import (
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 _TIMEOUT_S = 10
+# A child process that imports vllm takes about 10 s to start on some hosts.
+_CHILD_TIMEOUT_S = 60
 
 
 class _RaisingEndpointPlugin:
@@ -250,7 +257,7 @@ def test_attach_is_noop_when_nothing_discovered(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/version", "/metrics"])
+@pytest.mark.parametrize("path", ["/version", "/metrics", "/ready"])
 @pytest.mark.parametrize("include_in_schema", [True, False])
 async def test_endpoint_plugin_override_preserves_hook_and_schema(
     monkeypatch: pytest.MonkeyPatch, path: str, include_in_schema: bool
@@ -484,10 +491,10 @@ class _ServingEngineClient(_FakeEngineClient):
     """External engine service double for `serve_http`: healthy until core
     calls `shutdown`, which it records in `events`."""
 
-    def __init__(self, events: list[str]):
+    def __init__(self, events: list[str], shutdown_timeout: float = 30):
         super().__init__()
         self.events = events
-        self.vllm_config = VllmConfig(shutdown_timeout=30)
+        self.vllm_config = VllmConfig(shutdown_timeout=shutdown_timeout)
         self.errored = False
         self.is_running = True
         self.should_keep_api_server_alive = False
@@ -496,6 +503,7 @@ class _ServingEngineClient(_FakeEngineClient):
         pass
 
     def shutdown(self, timeout: float | None = None) -> None:
+        self.shutdown_allowance = timeout
         self.events.append("engine_shutdown")
 
 
@@ -516,11 +524,12 @@ async def _build_plugin_app(
     engine_client: _ServingEngineClient | None,
     native: _NativeServing | None = None,
     stop_timeout: int = 5,
+    cli_args: tuple[str, ...] = (),
 ) -> FastAPI:
     monkeypatch.setattr(
         "vllm.plugins.load_endpoint_plugins", lambda supported_tasks: plugins
     )
-    args = _build_args(f"--endpoint-plugin-stop-timeout={stop_timeout}")
+    args = _build_args(f"--endpoint-plugin-stop-timeout={stop_timeout}", *cli_args)
     app = build_app(args, supported_tasks=())
     app.state.engine_client = engine_client
     app.state.log_stats = False
@@ -535,17 +544,50 @@ class _AsyncCallable:
         pass
 
 
-@pytest.mark.parametrize("hook", ["start", "stop"])
+async def _async_ready(self, state: State) -> bool:
+    return True
+
+
+def _async_hook_required(hook: str) -> str:
+    return (
+        f"`{hook}` must be an `async def` coroutine function; any other `{hook}` "
+        "is not supported. Rename the attribute if it is not a lifecycle hook."
+    )
+
+
+_SYNC_READY_REQUIRED = "; define `ready` with `def`, or rename the attribute."
+
+
 @pytest.mark.parametrize(
-    "value",
-    [lambda self, state: None, _AsyncCallable()],
-    ids=["sync_function", "async_callable_object"],
+    "hook, value, message",
+    [
+        *(
+            pytest.param(hook, value, _async_hook_required(hook), id=f"{hook}-{kind}")
+            for hook in ("start", "stop", "drain")
+            for kind, value in (
+                ("sync_function", lambda self, state: None),
+                ("async_callable_object", _AsyncCallable()),
+            )
+        ),
+        pytest.param(
+            "ready",
+            _async_ready,
+            "an async `ready` is not supported" + _SYNC_READY_REQUIRED,
+            id="ready-async_function",
+        ),
+        pytest.param(
+            "ready",
+            True,
+            "`ready` is not callable" + _SYNC_READY_REQUIRED,
+            id="ready-not_callable",
+        ),
+    ],
 )
-def test_sync_lifecycle_hook_is_rejected_at_load(
-    monkeypatch: pytest.MonkeyPatch, hook: str, value: Any
+def test_invalid_hook_is_rejected_at_load(
+    monkeypatch: pytest.MonkeyPatch, hook: str, value: Any, message: str
 ):
-    """A hook that is not an `async def` coroutine function would fail only
-    when awaited, or would not be recognized as a hook; reject it by name."""
+    """A hook that the server cannot call as intended would fail only when
+    called, or would not be recognized as a hook; reject it by name."""
 
     class _SyncHook(_LegacyEndpointPlugin):
         name = "sync_hook_plugin"
@@ -558,11 +600,7 @@ def test_sync_lifecycle_hook_is_rejected_at_load(
     )
     with pytest.raises(TypeError) as error:
         load_endpoint_plugins(())
-    assert str(error.value) == (
-        f"Endpoint plugin {_SyncHook.name}: `{hook}` must be an `async def` "
-        f"coroutine function; any other `{hook}` is not supported. Rename the "
-        "attribute if it is not a lifecycle hook."
-    )
+    assert str(error.value) == f"Endpoint plugin {_SyncHook.name}: {message}"
 
 
 @pytest.mark.parametrize("timeout", ["0", "-1"])
@@ -572,6 +610,31 @@ def test_non_positive_stop_timeout_is_refused(timeout: str):
     args = _build_args(f"--endpoint-plugin-stop-timeout={timeout}")
     with pytest.raises(
         ValueError, match="--endpoint-plugin-stop-timeout must be positive"
+    ):
+        validate_parsed_serve_args(args)
+
+
+@pytest.mark.parametrize(
+    "cli_args",
+    [
+        pytest.param(("--endpoint-plugin-drain-timeout=-1",), id="negative"),
+        pytest.param(
+            ("--shutdown-timeout=2", "--endpoint-plugin-drain-timeout=2"),
+            id="equal_to_shutdown_timeout",
+        ),
+        pytest.param(
+            ("--endpoint-plugin-drain-timeout=0",), id="zero_shutdown_timeout"
+        ),
+    ],
+)
+def test_drain_timeout_outside_shutdown_timeout_is_refused(cli_args: tuple[str, ...]):
+    """The server refuses a drain time limit that is negative or leaves engine
+    shutdown no time before it loads the model."""
+    args = _build_args(*cli_args)
+    with pytest.raises(
+        ValueError,
+        match="--endpoint-plugin-drain-timeout requires a positive "
+        "--shutdown-timeout and must be at least 0 and less than it",
     ):
         validate_parsed_serve_args(args)
 
@@ -1195,7 +1258,7 @@ def test_process_exit_from_start(error: str, returncode: int):
         [sys.executable, "-c", _EXITING_START_CHILD.format(error=error)],
         capture_output=True,
         text=True,
-        timeout=_TIMEOUT_S,
+        timeout=_CHILD_TIMEOUT_S,
     )
     output = result.stdout + result.stderr
     assert result.returncode == returncode, output
@@ -1482,3 +1545,591 @@ def test_shutdown_during_plugin_lifecycle(
     # Every plugin task ends and every task exception is retrieved.
     assert "Task was destroyed but it is pending" not in output, output
     assert "exception was never retrieved" not in output, output
+
+
+class _StartOnlyPlugin(_LegacyEndpointPlugin):
+    async def start(self, state: State) -> None:
+        self.events.append(f"start:{self.name}")
+
+
+@asynccontextmanager
+async def _serving(
+    monkeypatch: pytest.MonkeyPatch,
+    plugins: list,
+    engine: _ServingEngineClient,
+    *cli_args: str,
+):
+    """Run real `serve_http` on a loopback socket; yield (state, task, url)."""
+    app = await _build_plugin_app(
+        monkeypatch, plugins, engine, _NativeServing([]), cli_args=cli_args
+    )
+    sock = create_server_socket(("127.0.0.1", 0), reuse_port=False)
+    port = sock.getsockname()[1]
+    task = asyncio.create_task(
+        serve_http(app, sock, host="127.0.0.1", port=port, log_level="warning")
+    )
+    try:
+        yield app.state, task, f"http://127.0.0.1:{port}"
+    finally:
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(BaseException):
+            await task
+        sock.close()
+
+
+async def _wait_started(state: State, task: asyncio.Task) -> None:
+    async with asyncio.timeout(_TIMEOUT_S):
+        while not getattr(getattr(state, "server", None), "started", False):
+            assert not task.done(), "server exited before starting"
+            await asyncio.sleep(0.01)
+
+
+async def _wait_closed(task: asyncio.Task) -> None:
+    async with asyncio.timeout(_TIMEOUT_S):
+        shutdown = await task
+        if inspect.isawaitable(shutdown):
+            await shutdown
+
+
+class _DrainPlugin(_LegacyEndpointPlugin):
+    def __init__(self, events: list[str], name: str = "drain"):
+        super().__init__(events, name)
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.cleaned = asyncio.Event()
+
+    async def drain(self, state: State, timeout: float) -> None:
+        self.events.append(f"drain:{self.name}")
+        self.entered.set()
+        try:
+            await self.release.wait()
+        finally:
+            self.events.append(f"settled:{self.name}")
+            self.cleaned.set()
+
+    async def stop(self, state: State) -> None:
+        self.events.append(f"stop:{self.name}")
+
+
+class _ReadyPlugin(_LegacyEndpointPlugin):
+    def __init__(self, result: object, name: str | None = None):
+        super().__init__(name=name)
+        self.result = result
+
+    def ready(self, state: State) -> Any:
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "plugin, engine_health, draining, ready_status",
+    [
+        pytest.param(None, "ok", False, 200, id="no-ready-capability"),
+        pytest.param(False, "ok", False, 503, id="plugin-not-ready"),
+        pytest.param(RuntimeError("x"), "ok", False, 503, id="plugin-raises"),
+        pytest.param(True, "ok", True, 503, id="draining"),
+        pytest.param(True, "dead", False, 503, id="engine-dead"),
+        pytest.param(True, "error", False, 500, id="engine-error"),
+        pytest.param(True, "error", True, 503, id="draining-before-engine-error"),
+        pytest.param(True, "drains", False, 503, id="draining-during-engine-check"),
+        pytest.param(
+            True, "drains-then-error", False, 503, id="draining-during-engine-error"
+        ),
+        pytest.param(False, None, False, 503, id="render-not-ready"),
+    ],
+)
+async def test_ready_reports_plugin_readiness_and_draining(
+    monkeypatch, plugin, engine_health, draining, ready_status
+):
+    from vllm.v1.engine.exceptions import EngineDeadError
+
+    class _Engine(_ServingEngineClient):
+        async def check_health(self) -> None:
+            if engine_health == "dead":
+                raise EngineDeadError()
+            if engine_health == "error":
+                raise RuntimeError("health failed")
+            if engine_health in ("drains", "drains-then-error"):
+                app.state.draining = True
+            if engine_health == "drains-then-error":
+                raise RuntimeError("health failed")
+
+    engine = _Engine([]) if engine_health else None
+    plugins = [_LegacyEndpointPlugin() if plugin is None else _ReadyPlugin(plugin)]
+    app = await _build_plugin_app(monkeypatch, plugins, engine)
+    # No lifespan/start: readiness applies to every loaded provider.
+    app.state.draining = draining
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.get("/ready")).status_code == ready_status
+
+
+async def _probe_ready(monkeypatch: pytest.MonkeyPatch, plugin: Any) -> list[int]:
+    """Probe `/ready` twice on a render server app with only `plugin`."""
+    app = await _build_plugin_app(monkeypatch, [plugin], None)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        return [(await client.get("/ready")).status_code for _ in range(2)]
+
+
+def _messages(caplog: pytest.LogCaptureFixture, plugin_name: str) -> list[str]:
+    messages = (record.getMessage() for record in caplog.records)
+    return [message for message in messages if plugin_name in message]
+
+
+@pytest.mark.asyncio
+async def test_ready_returning_a_coroutine_is_not_ready_and_closed(monkeypatch):
+    """A synchronous wrapper that returns a coroutine passes the loader check;
+    the coroutine counts as not ready and is closed, never left unawaited."""
+    coroutines: list[Any] = []
+
+    class _Wrapper(_LegacyEndpointPlugin):
+        name = "coroutine_ready_plugin"
+
+        def ready(self, state: State) -> Any:
+            coroutines.append(_async_ready(self, state))
+            return coroutines[-1]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert await _probe_ready(monkeypatch, _Wrapper()) == [503, 503]
+        states = [inspect.getcoroutinestate(coroutine) for coroutine in coroutines]
+        coroutines.clear()
+        gc.collect()
+    assert states == [inspect.CORO_CLOSED] * 2
+    assert not [w for w in caught if "never awaited" in str(w.message)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result, problem",
+    [
+        pytest.param(1, "must return a bool", id="non-bool"),
+        pytest.param(RuntimeError("x"), "raised RuntimeError", id="raises"),
+    ],
+)
+async def test_failed_ready_is_not_ready_and_logged_once(
+    monkeypatch, plugin_logs, result, problem
+):
+    """`ready` runs for every probe, so a failure is reported once per plugin."""
+    name = f"failed_ready_plugin_{type(result).__name__}"
+    assert await _probe_ready(monkeypatch, _ReadyPlugin(result, name)) == [503, 503]
+    assert _messages(plugin_logs, name) == [
+        f"Endpoint plugin {name}: `ready` {problem}; treating the plugin as not ready"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_slow_ready_is_logged_once(monkeypatch, plugin_logs):
+    """`ready` runs on the event loop for every probe, so one slow call is
+    reported, but only once."""
+
+    class _SlowReady(_LegacyEndpointPlugin):
+        name = "slow_ready_plugin"
+
+        def ready(self, state: State) -> bool:
+            time.sleep(0.15)
+            return True
+
+    assert await _probe_ready(monkeypatch, _SlowReady()) == [200, 200]
+    assert _messages(plugin_logs, _SlowReady.name) == [
+        (
+            f"Endpoint plugin {_SlowReady.name}: a `ready` call took over 100 ms; "
+            "`ready` runs on the event loop for every /ready probe and must "
+            "return quickly"
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_accepted_owner_finishes_before_engine_shutdown(monkeypatch):
+    events: list[str] = []
+    engine = _ServingEngineClient(events)
+    plugin = DummyAdminEndpointPlugin(events)
+    async with _serving(monkeypatch, [plugin], engine) as (state, task, url):
+        await _wait_started(state, task)
+        async with httpx.AsyncClient(base_url=url) as client:
+            assert (await client.post("/plugins/dummy/session")).status_code == 200
+            state.request_shutdown()
+            async with asyncio.timeout(_TIMEOUT_S):
+                await plugin.drain_entered.wait()
+            assert state.draining
+            # Reuse the existing HTTP connection to request a new owner.
+            assert (await client.post("/plugins/dummy/session")).status_code == 503
+            assert (await client.get("/ready")).status_code == 503
+            assert (await client.get("/health")).status_code == 200
+            assert (await client.post("/plugins/dummy/finish")).status_code == 200
+        await _wait_closed(task)
+    assert engine.rpc_calls == [("finish_session", (), {})]
+    assert events == [
+        "start:dummy_admin_endpoint_plugin",
+        "draining",
+        "owner_final_submit",
+        "owner_done",
+        "engine_shutdown",
+        "stop:dummy_admin_endpoint_plugin",
+    ]
+    assert engine.shutdown_allowance is not None
+    # Drains finished early, and engine shutdown gets at least half of 30 s.
+    assert 15 <= engine.shutdown_allowance < 30
+
+
+@pytest.mark.asyncio
+async def test_drain_timeout_isolates_errors_and_settles_peers(
+    monkeypatch, plugin_logs
+):
+    events: list[str] = []
+    hanging = _DrainPlugin(events, "hanging")
+    healthy = _DrainPlugin(events, "healthy")
+
+    class _Error(_DrainPlugin):
+        async def drain(self, state: State, timeout: float) -> None:
+            await hanging.entered.wait()
+            try:
+                raise RuntimeError("drain failed")
+            finally:
+                events.append("abort:error")
+                healthy.release.set()
+
+    engine = _ServingEngineClient(events, shutdown_timeout=1)
+    plugins = [hanging, healthy, _Error(events, "error")]
+    async with _serving(monkeypatch, plugins, engine) as (state, task, _):
+        await _wait_started(state, task)
+        state.request_shutdown()
+        await _wait_closed(task)
+    assert "abort:error" in events
+    assert healthy.cleaned.is_set() and hanging.cleaned.is_set()
+    assert events.index("settled:healthy") < events.index("settled:hanging")
+    assert events.index("settled:hanging") < events.index("engine_shutdown")
+    assert events.index("engine_shutdown") < events.index("stop:error")
+    assert engine.shutdown_allowance == 0.5
+    assert _messages(plugin_logs, "deadline") == [
+        (
+            "Endpoint plugin drain deadline expired; cancelling drains still "
+            "running: hanging"
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_drain_past_half_the_shutdown_timeout_leaves_engine_the_rest(
+    monkeypatch,
+):
+    """Plugin drains get the first half of `--shutdown-timeout`: a drain still
+    running then is cancelled, and engine shutdown gets the other half."""
+    events: list[str] = []
+    plugin = _DrainPlugin(events)
+    engine = _ServingEngineClient(events, shutdown_timeout=1)
+    async with _serving(monkeypatch, [plugin], engine) as (state, task, _):
+        await _wait_started(state, task)
+        state.request_shutdown()
+        await _wait_closed(task)
+    assert not plugin.release.is_set()
+    assert events == ["drain:drain", "settled:drain", "engine_shutdown", "stop:drain"]
+    assert engine.shutdown_allowance == 0.5
+
+
+@pytest.mark.asyncio
+async def test_drain_past_the_drain_timeout_leaves_engine_the_rest(monkeypatch):
+    """`--endpoint-plugin-drain-timeout` replaces the half split: a drain still
+    running after 1 of 3 seconds is cancelled, and engine shutdown gets the
+    other 2 seconds rather than 1.5."""
+    events: list[str] = []
+    plugin = _DrainPlugin(events)
+    engine = _ServingEngineClient(events, shutdown_timeout=3)
+    drain_timeout = "--endpoint-plugin-drain-timeout=1"
+    async with _serving(monkeypatch, [plugin], engine, drain_timeout) as (
+        state,
+        task,
+        _,
+    ):
+        await _wait_started(state, task)
+        state.request_shutdown()
+        await _wait_closed(task)
+    assert not plugin.release.is_set()
+    assert events == ["drain:drain", "settled:drain", "engine_shutdown", "stop:drain"]
+    assert engine.shutdown_allowance == 2
+
+
+@pytest.mark.asyncio
+async def test_drain_deadline_warning_is_logged_before_drains_settle(
+    monkeypatch, plugin_logs
+):
+    """The warning names the drains still running when the deadline expires,
+    before they are cancelled, so a drain that ignores cancellation is named
+    while it holds shutdown. Settling after the whole `--shutdown-timeout`
+    still leaves engine shutdown its share."""
+    events: list[str] = []
+    release = asyncio.Event()
+
+    class _IgnoresCancellation(_DrainPlugin):
+        async def drain(self, state: State, timeout: float) -> None:
+            while not release.is_set():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await release.wait()
+            events.append("settled:ignores")
+
+    warning = (
+        "Endpoint plugin drain deadline expired; cancelling drains still "
+        "running: ignores"
+    )
+    engine = _ServingEngineClient(events, shutdown_timeout=1)
+    plugin = _IgnoresCancellation(events, "ignores")
+    try:
+        async with _serving(monkeypatch, [plugin], engine) as (state, task, _):
+            await _wait_started(state, task)
+            state.request_shutdown()
+            async with asyncio.timeout(_TIMEOUT_S):
+                while _messages(plugin_logs, "deadline") != [warning]:
+                    await asyncio.sleep(0.01)
+            assert events == []
+            await asyncio.sleep(0.5)
+            release.set()
+            await _wait_closed(task)
+    finally:
+        release.set()
+    assert events == ["settled:ignores", "engine_shutdown", "stop:ignores"]
+    assert engine.shutdown_allowance == 0.5
+
+
+@pytest.mark.asyncio
+async def test_zero_timeout_sets_draining_skips_drains_and_stops(monkeypatch):
+    events: list[str] = []
+    plugin = _DrainPlugin(events)
+    engine = _ServingEngineClient(events, shutdown_timeout=0)
+    async with _serving(monkeypatch, [plugin], engine) as (state, task, _):
+        await _wait_started(state, task)
+        state.request_shutdown()
+        await _wait_closed(task)
+    assert state.draining
+    assert not plugin.entered.is_set()
+    assert events == ["engine_shutdown", "stop:drain"]
+    assert engine.shutdown_allowance == 0
+
+
+@pytest.mark.asyncio
+async def test_watchdog_exit_during_drain_settles_before_stop(monkeypatch):
+    events: list[str] = []
+    plugin = _DrainPlugin(events)
+    engine = _ServingEngineClient(events)
+    async with _serving(monkeypatch, [plugin], engine) as (state, task, _):
+        await _wait_started(state, task)
+        state.request_shutdown()
+        async with asyncio.timeout(_TIMEOUT_S):
+            await plugin.entered.wait()
+        engine.errored, engine.is_running = True, False
+        terminate_if_errored(state.server, engine)
+        await _wait_closed(task)
+    assert events == ["drain:drain", "settled:drain", "stop:drain"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_shutdown_cancellation_waits_for_drain_cleanup(monkeypatch):
+    events: list[str] = []
+    cleanup_entered, release_cleanup = asyncio.Event(), asyncio.Event()
+
+    class _SlowCleanup(_DrainPlugin):
+        async def drain(self, state: State, timeout: float) -> None:
+            self.entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleanup_entered.set()
+                await release_cleanup.wait()
+                events.append("settled:drain")
+
+    plugin = _SlowCleanup(events)
+    engine = _ServingEngineClient(events)
+    async with _serving(monkeypatch, [plugin], engine) as (state, task, _):
+        await _wait_started(state, task)
+        state.request_shutdown()
+        async with asyncio.timeout(_TIMEOUT_S):
+            await plugin.entered.wait()
+            state.shutdown_task.cancel()
+            await cleanup_entered.wait()
+        state.shutdown_task.cancel()
+        await asyncio.sleep(0)
+        assert not state.shutdown_task.done()
+        release_cleanup.set()
+        with pytest.raises(asyncio.CancelledError):
+            await state.shutdown_task
+        engine.errored, engine.is_running = True, False
+        terminate_if_errored(state.server, engine)
+        await _wait_closed(task)
+    assert events == ["settled:drain", "stop:drain"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("startup_failure", [False, True])
+@pytest.mark.parametrize("already_cancelling", [False, True])
+async def test_stop_interlock_defers_repeated_cancellation_until_owners_settle(
+    monkeypatch, startup_failure, already_cancelling
+):
+    events: list[str] = []
+    cleanup_entered, release_cleanup = asyncio.Event(), asyncio.Event()
+    startup_reached = asyncio.Event()
+    plugin = _DrainPlugin(events)
+
+    async def shutdown() -> None:
+        plugin.entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleanup_entered.set()
+            await release_cleanup.wait()
+            events.append("owner_settled")
+
+    class _Failing(_StartOnlyPlugin):
+        async def start(self, state: State) -> None:
+            await plugin.entered.wait()
+            startup_reached.set()
+            raise RuntimeError("startup failed")
+
+    plugins = [plugin, _Failing()] if startup_failure else [plugin]
+    app = await _build_plugin_app(monkeypatch, plugins, None, _NativeServing(events))
+    shutdown_task = asyncio.create_task(shutdown())
+    app.state.shutdown_task = shutdown_task
+    if already_cancelling:
+        async with asyncio.timeout(_TIMEOUT_S):
+            await plugin.entered.wait()
+            shutdown_task.cancel()
+            await cleanup_entered.wait()
+
+    async def lifespan() -> None:
+        async with app.router.lifespan_context(app):
+            startup_reached.set()
+            await plugin.entered.wait()
+
+    task = asyncio.create_task(lifespan())
+    try:
+        async with asyncio.timeout(_TIMEOUT_S):
+            # Startup must reach the predecessor before cancellation can test
+            # whether its cleanup waits for shutdown's session owners.
+            await startup_reached.wait()
+            await cleanup_entered.wait()
+        task.cancel()
+        # Force two independent cancellation deliveries, not two queued counts.
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert events == []
+        release_cleanup.set()
+        with pytest.raises(asyncio.CancelledError):
+            await _wait_closed(task)
+        assert events == ["owner_settled", "stop:drain", "native_shutdown"]
+        assert shutdown_task.done()
+    finally:
+        release_cleanup.set()
+        shutdown_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await shutdown_task
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_real_render_server_drains_accepted_owner():
+    with RemoteLaunchRenderServer(
+        "vllm-project/tiny-random-LlamaForCausalLM",
+        ["--shutdown-timeout", "10"],
+        env_dict={"VLLM_PLUGINS": "dummy_admin_endpoint_plugin"},
+    ) as server:
+        async with httpx.AsyncClient(base_url=server.url_for("")) as client:
+            assert (await client.post("/plugins/dummy/session")).status_code == 200
+            server.proc.send_signal(signal.SIGTERM)
+            async with asyncio.timeout(_TIMEOUT_S):
+                while (await client.get("/ready")).status_code == 200:
+                    await asyncio.sleep(0.01)
+            assert (await client.get("/ready")).status_code == 503
+            assert (await client.get("/health")).status_code == 200
+            assert (await client.post("/plugins/dummy/session")).status_code == 503
+            response = await client.post("/plugins/dummy/finish")
+            assert response.status_code == 200
+            assert response.json() == {"finished_while_draining": True}
+        assert await asyncio.to_thread(server.proc.wait, timeout=_TIMEOUT_S) == 0
+
+
+_LIVE_MODEL = "vllm-project/tiny-random-LlamaForCausalLM"
+_LIVE_ARGS = [
+    "--dtype",
+    "bfloat16",
+    "--max-model-len",
+    "256",
+    "--enforce-eager",
+    "--gpu-memory-utilization",
+    "0.05",
+    "--max-num-seqs",
+    "4",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown_source", ["sigterm", "callback"])
+async def test_live_engine_drains_accepted_owner(shutdown_source: str):
+    """An accepted owner can submit real generation after host drain begins."""
+    from tests.entrypoints.e2e.launchers.test_shutdown import (
+        _assert_children_cleaned_up,
+        _get_child_pids,
+    )
+    from tests.utils import RemoteOpenAIServer
+
+    with RemoteOpenAIServer(
+        _LIVE_MODEL,
+        [*_LIVE_ARGS, "--shutdown-timeout", "30"],
+        env_dict={"VLLM_PLUGINS": "dummy_admin_endpoint_plugin"},
+        max_wait_seconds=480,
+    ) as server:
+        child_pids = _get_child_pids(server.proc.pid)
+        async with httpx.AsyncClient(
+            base_url=server.url_for(""),
+            timeout=30,
+            limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
+        ) as client:
+            assert (await client.get("/health")).status_code == 200
+            assert (await client.get("/ready")).status_code == 200
+            assert (await client.post("/plugins/dummy/generate")).status_code == 200
+
+            accepted = await client.post(
+                "/plugins/dummy/session", params={"real_generation": True}
+            )
+            assert accepted.status_code == 200
+            assert accepted.json() == {"accepted": True}
+            connection = accepted.extensions["network_stream"]
+            if shutdown_source == "sigterm":
+                server.proc.send_signal(signal.SIGTERM)
+            else:
+                shutdown = await client.post("/plugins/dummy/shutdown")
+                assert shutdown.status_code == 200
+                assert shutdown.json() == {"shutdown_requested": True}
+
+            async with asyncio.timeout(_TIMEOUT_S):
+                while (await client.get("/ready")).status_code == 200:
+                    await asyncio.sleep(0.01)
+            assert (await client.get("/ready")).status_code == 503
+            assert (await client.get("/health")).status_code == 200
+            rejected = await client.post(
+                "/plugins/dummy/session", params={"real_generation": True}
+            )
+            assert rejected.status_code == 503
+            assert rejected.extensions["network_stream"] is connection
+            assert (await client.post("/plugins/dummy/generate")).status_code == 503
+
+            response = await client.post("/plugins/dummy/finish")
+            assert response.status_code == 200
+            result = response.json()
+            assert result["submitted_while_draining"] is True
+            assert result["finished_while_draining"] is True
+            assert result["finished"] is True
+            assert result["finish_reason"] == "length"
+            assert len(result["token_ids"]) == 16
+
+        assert (
+            await asyncio.to_thread(
+                server.proc.wait, timeout=server._get_process_termination_timeout()
+            )
+            == 0
+        )
+        await _assert_children_cleaned_up(child_pids)

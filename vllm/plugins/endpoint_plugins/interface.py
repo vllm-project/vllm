@@ -30,6 +30,7 @@ either exclude `"render"` from `required_tasks` or check for `None` in
 
 import asyncio
 import inspect
+import time
 from argparse import Namespace
 from copy import copy
 from functools import partial
@@ -50,6 +51,9 @@ if TYPE_CHECKING:
     from vllm.tasks import SupportedTask
 
 logger = init_logger(__name__)
+
+# A `ready` call longer than asyncio's default `slow_callback_duration` is logged.
+_SLOW_READY_MS = 100
 
 
 @runtime_checkable
@@ -134,6 +138,40 @@ class SupportsStop(Protocol):
         ...
 
 
+@runtime_checkable
+class SupportsReady(Protocol):
+    """Optional synchronous endpoint plugin readiness capability."""
+
+    def ready(self, state: State) -> bool:
+        """Return whether this process can accept new plugin work owners.
+
+        Called on the event loop while a `/ready` probe is handled, so it must
+        return a `bool` quickly, without blocking or I/O.
+        """
+        ...
+
+
+@runtime_checkable
+class SupportsDrain(Protocol):
+    """Optional endpoint plugin session drain capability."""
+
+    async def drain(self, state: State, timeout: float) -> None:
+        """Settle accepted work before engine shutdown, within `timeout` seconds.
+
+        The server sets `state.draining` before calling any drain hook. Plugin
+        admission paths must reject new work owners, including new sessions on
+        existing connections, while allowing accepted owners to submit final
+        engine work. On completion, error or cancellation, settle or abort and
+        await all owned work so it cannot submit later engine requests. The
+        server does not track plugin sessions or provide an abort hook.
+
+        Hooks run concurrently under a shared deadline. Cancellation cleanup
+        remains cooperative: a hook that ignores it holds shutdown before
+        engine shutdown. `stop` runs after it settles.
+        """
+        ...
+
+
 def attach_endpoint_plugins(
     app: FastAPI, supported_tasks: tuple["SupportedTask", ...]
 ) -> None:
@@ -205,7 +243,7 @@ async def init_endpoint_plugins_state(
 
 
 def validate_endpoint_plugin_hooks(plugin: EndpointPlugin) -> None:
-    for name in ("start", "stop"):
+    for name in ("start", "stop", "drain"):
         hook = getattr(plugin, name, None)
         if hook is not None and not inspect.iscoroutinefunction(hook):
             raise TypeError(
@@ -213,6 +251,19 @@ def validate_endpoint_plugin_hooks(plugin: EndpointPlugin) -> None:
                 f"coroutine function; any other `{name}` is not supported. "
                 "Rename the attribute if it is not a lifecycle hook."
             )
+    ready = getattr(plugin, "ready", None)
+    if ready is None:
+        return
+    if inspect.iscoroutinefunction(ready):
+        problem = "an async `ready` is not supported"
+    elif not callable(ready):
+        problem = "`ready` is not callable"
+    else:
+        return
+    raise TypeError(
+        f"Endpoint plugin {plugin.name}: {problem}; define `ready` with `def`, "
+        "or rename the attribute."
+    )
 
 
 def cancel_endpoint_plugin_startup(state: State) -> None:
@@ -410,6 +461,105 @@ async def start_endpoint_plugins(state: State) -> None:
             raise asyncio.CancelledError
 
 
+def endpoint_plugins_ready(state: State) -> bool:
+    """Check every loaded readiness provider; a missing predicate is ready."""
+    plugins: list[EndpointPlugin] = getattr(state, "endpoint_plugins", [])
+    for plugin in plugins:
+        if isinstance(plugin, SupportsReady) and not _endpoint_plugin_ready(
+            plugin, plugin.name, state
+        ):
+            return False
+    return True
+
+
+def _endpoint_plugin_ready(plugin: SupportsReady, name: str, state: State) -> bool:
+    start = time.perf_counter()
+    try:
+        result = plugin.ready(state)
+    except Exception as e:
+        logger.error_once(
+            "Endpoint plugin %s: `ready` raised %s; treating the plugin as not ready",
+            name,
+            type(e).__name__,
+            scope="process",
+        )
+        logger.debug("Endpoint plugin %s: `ready` failed", name, exc_info=True)
+        return False
+    if time.perf_counter() - start > _SLOW_READY_MS / 1000:
+        logger.warning_once(
+            "Endpoint plugin %s: a `ready` call took over %d ms; `ready` runs "
+            "on the event loop for every /ready probe and must return quickly",
+            name,
+            _SLOW_READY_MS,
+            scope="process",
+        )
+    if isinstance(result, bool):
+        return result
+    if inspect.iscoroutine(result):
+        result.close()
+    logger.error_once(
+        "Endpoint plugin %s: `ready` must return a bool; treating the plugin "
+        "as not ready",
+        name,
+        scope="process",
+    )
+    return False
+
+
+async def drain_endpoint_plugins(state: State, shutdown_timeout: float) -> float:
+    """Run plugin drains concurrently in their share of `shutdown_timeout`, once
+    the caller has set `state.draining`. Return the seconds left for engine
+    shutdown, never less than the engine's share."""
+    start = time.monotonic()
+    drain_timeout = getattr(
+        getattr(state, "args", None), "endpoint_plugin_drain_timeout", None
+    )
+    if drain_timeout is None:
+        drain_timeout = shutdown_timeout / 2
+    deadline = start + drain_timeout
+
+    async def drain(plugin: SupportsDrain, name: str) -> None:
+        try:
+            await plugin.drain(state, max(0.0, deadline - time.monotonic()))
+        except Exception:
+            logger.exception("Endpoint plugin %s failed to drain", name)
+
+    plugins: list[EndpointPlugin] = (
+        getattr(state, "started_endpoint_plugins", []) if drain_timeout > 0 else []
+    )
+    tasks = {
+        asyncio.create_task(drain(plugin, plugin.name)): plugin.name
+        for plugin in plugins
+        if isinstance(plugin, SupportsDrain)
+    }
+    cancelled = False
+    if tasks:
+        try:
+            await asyncio.wait(tasks, timeout=drain_timeout)
+        except asyncio.CancelledError:
+            cancelled = True
+    pending = [task for task in tasks if not task.done()]
+    if pending and not cancelled:
+        logger.warning(
+            "Endpoint plugin drain deadline expired; cancelling drains still "
+            "running: %s",
+            ", ".join(tasks[task] for task in pending),
+        )
+    for task in pending:
+        task.cancel()
+    # Like a TaskGroup, defer repeated cancellation until the drains settle.
+    while pending:
+        try:
+            await asyncio.wait(pending)
+        except asyncio.CancelledError:
+            cancelled = True
+        pending = [task for task in pending if not task.done()]
+    if cancelled:
+        raise asyncio.CancelledError
+    elapsed = time.monotonic() - start
+    return max(shutdown_timeout - drain_timeout, shutdown_timeout - elapsed)
+
+
 # Plugin tasks whose `stop` outlived the time limit, referenced until they end.
 _abandoned_stop_tasks: set[asyncio.Task] = set()
 
@@ -458,8 +608,21 @@ async def _stop_endpoint_plugin(lifecycle: _PluginLifecycle, deadline: float) ->
 
 
 async def stop_endpoint_plugins(state: State) -> None:
-    """Stop eligible plugins once in reverse order within one time limit,
-    deferring cancellation."""
+    """Wait for the shutdown sequence, then stop eligible plugins once in
+    reverse order within one time limit, deferring cancellation."""
+    shutdown_task = getattr(state, "shutdown_task", None)
+    if shutdown_task is not None and not shutdown_task.done():
+        # Do not interrupt cancellation cleanup already in progress.
+        if not shutdown_task.cancelling():
+            shutdown_task.cancel()
+        while not shutdown_task.done():
+            try:
+                await asyncio.shield(shutdown_task)
+            except asyncio.CancelledError:
+                # Repeated lifespan cancellations must not release session owners.
+                pass
+            except Exception:
+                logger.exception("API server shutdown failed before plugin stop")
     started: list[EndpointPlugin] = getattr(state, "started_endpoint_plugins", [])
     lifecycles: list[_PluginLifecycle | None] = getattr(
         state, "endpoint_plugin_lifecycles", []
