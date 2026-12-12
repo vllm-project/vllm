@@ -86,9 +86,18 @@ def basic_cache(
 ):
     # Padding slots are -1; redirect them to the null block (block 0, never
     # allocated to a request) so the scatter stays branch-free and sync-free.
-    block_size = kv_cache.shape[2]
     slot_mapping = slot_mapping.clamp_min(0)
-    kv_cache[slot_mapping // block_size, :, slot_mapping % block_size] = to_cache
+    block_size = kv_cache.shape[2]
+    if not kv_cache.is_contiguous():
+        kv_cache[slot_mapping // block_size, :, slot_mapping % block_size] = to_cache
+        return
+    # Single flat scatter; the row mapping matches the nested form above.
+    num_heads, head_size = kv_cache.shape[1], kv_cache.shape[3]
+    heads = torch.arange(num_heads, device=kv_cache.device)
+    blocks = (slot_mapping // block_size).unsqueeze(1)
+    offsets = (slot_mapping % block_size).unsqueeze(1)
+    rows = (blocks * num_heads + heads) * block_size + offsets
+    kv_cache.view(-1, head_size)[rows.reshape(-1)] = to_cache.reshape(-1, head_size)
 
 
 ######### CacheOnlyAttentionBackend ########

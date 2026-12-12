@@ -39,11 +39,26 @@ def extract_from_kv_cache(
     slot_mapping: torch.Tensor,
     num_tokens: int,
 ) -> torch.Tensor:
-    """Extract data from KV cache."""
+    """Extract data from KV cache.
+
+    Contiguous caches are read with a single flat-subscript gather on a 2D
+    view: slot `s` lives at rows
+    `(s // block_size * num_heads + h) * block_size + s % block_size`, the same
+    element as `kv_cache[s // block_size, :, s % block_size]`. Non-contiguous
+    caches keep the nested form.
+    """
     block_size = kv_cache.shape[2]
-    return kv_cache[slot_mapping // block_size, :, slot_mapping % block_size][
-        :num_tokens
-    ]
+    if not kv_cache.is_contiguous():
+        return kv_cache[slot_mapping // block_size, :, slot_mapping % block_size][
+            :num_tokens
+        ]
+    num_heads, head_size = kv_cache.shape[1], kv_cache.shape[3]
+    heads = torch.arange(num_heads, device=kv_cache.device)
+    blocks = (slot_mapping // block_size).unsqueeze(1)
+    offsets = (slot_mapping % block_size).unsqueeze(1)
+    rows = (blocks * num_heads + heads) * block_size + offsets
+    flat = kv_cache.view(-1, head_size)[rows.reshape(-1)]
+    return flat.view(slot_mapping.shape[0], num_heads, head_size)[:num_tokens]
 
 
 def load_hidden_states(path: str) -> dict[str, torch.Tensor]:
