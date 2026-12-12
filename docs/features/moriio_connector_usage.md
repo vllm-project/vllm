@@ -201,7 +201,7 @@ In WRITE mode a prefill instance without DCP can feed a decode instance with `--
 
 ### Transport configuration
 
-MoRI has two transport backends: RDMA and xGMI. You can select backend using `--kv-transfer-config.kv_connector_extra_config.backend $BACKEND`, with `$BACKEND` being `rdma` or `xgmi`. RDMA is the default backend and should be used in multi-node deployments.
+MoRI has three transport backends: RDMA, xGMI and fabric. You can select backend using `--kv-transfer-config.kv_connector_extra_config.backend $BACKEND`, with `$BACKEND` being `rdma`, `xgmi` or `fabric`. RDMA is the default backend and should be used in multi-node deployments.
 
 The configuration options for each backend are as follows.
 
@@ -216,6 +216,10 @@ Advanced users can also configure MoRI itself using environment variables such a
 #### xGMI backend
 
 Use xGMI when the prefiller and decoder run on the same physical host so transfers go over the AMD GPU fabric and skip the NIC entirely. Currently only configured using MoRI-specific environment variables; see the [MoRI repository](https://github.com/rocm/mori).
+
+#### Fabric backend
+
+Use fabric for cross-node transfers over UALink. With this backend, vLLM allocates the KV cache from MoRI's fabric-exportable memory pool (`mori.io.fabric_allocator`) so MoRI can export fabric handles for it; this requires a MoRI build that provides `FabricBackendConfig`.
 
 ## Multi-node deployment
 
