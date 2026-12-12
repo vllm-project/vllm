@@ -5,6 +5,7 @@ import queue
 from collections.abc import Callable
 from typing import Any
 
+from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import ReqMeta
 from vllm.logger import init_logger
 
@@ -27,7 +28,11 @@ class MooncakeStoreService:
         return False
 
     def check_save_exists(self, keys: list[str]) -> list[int]:
-        results = self.store.batch_is_exist(keys)
+        # Save deduplication skips existing objects without reading them.
+        if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE:
+            results = self.store.batch_probe_key(keys)
+        else:
+            results = self.store.batch_is_exist(keys)
         return (
             results if self._validate_results(results, len(keys)) else [-1] * len(keys)
         )
