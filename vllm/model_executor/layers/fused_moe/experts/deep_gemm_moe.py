@@ -427,6 +427,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         grouped_input = align_used is not None
         inv_perm = None
         expert_ids = None
+        quant_expert_ends = None
         if grouped_input:
             assert align_used is not None
             assert topk_ids.size(1) == 1
@@ -452,6 +453,16 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             a1q_perm = _resize_cache(
                 workspace13.view(dtype=torch.float8_e4m3fn), (M_sum, K)
             )
+            # SM12x GEMMs still need dense m_indices. Reuse the scatter
+            # scratch buffer to pass live row ranges to the fused quant.
+            if (
+                gated
+                and not self.mxfp8
+                and current_platform.is_device_capability_family(120)
+            ):
+                quant_expert_ends = torch.empty(
+                    local_num_experts, device=a1q.device, dtype=torch.int32
+                )
             a1q, a1q_scale, grouped_layout, inv_perm, align_used = deepgemm_moe_permute(
                 aq=a1q,
                 aq_scale=a1q_scale,
@@ -464,7 +475,10 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                 # FP8-block keeps the default (128) alignment.
                 block_size=self.block_shape[1] if self.mxfp8 else None,
                 use_psum_layout=use_psum_layout,
+                expert_ends_out=quant_expert_ends,
             )
+        if use_psum_layout:
+            quant_expert_ends = grouped_layout
         assert a1q.size(0) == M_sum
 
         # MXFP8 (1x32) drives the fp8_fp4-aliased grouped GEMM with recipe
@@ -503,8 +517,8 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                 expert_ids=expert_ids
                 if grouped_input and not use_psum_layout
                 else None,
-                expert_ends=grouped_layout if use_psum_layout else None,
-                expert_alignment=align_used if use_psum_layout else 0,
+                expert_ends=quant_expert_ends,
+                expert_alignment=align_used if quant_expert_ends is not None else 0,
             )
 
             mm2_out = _resize_cache(workspace2, (M_sum, K))

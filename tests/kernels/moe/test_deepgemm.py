@@ -184,6 +184,31 @@ def test_deepgemm_moe_permute_initializes_padding_scales(workspace_init):
     )
 
 
+@pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires deep_gemm kernels")
+def test_deepgemm_moe_permute_expert_ends_out(workspace_init):
+    hidden_states = torch.randn(2, 128, device="cuda", dtype=torch.bfloat16)
+    activations, scales = per_token_group_quant_fp8(
+        hidden_states,
+        group_size=128,
+        use_ue8m0=True,
+    )
+    topk_ids = torch.tensor([[0], [1]], device="cuda", dtype=torch.int64)
+    expert_ends = torch.full((2,), -7, device="cuda", dtype=torch.int32)
+
+    _, _, _, _, align = deepgemm_moe_permute(
+        aq=activations,
+        aq_scale=scales,
+        topk_ids=topk_ids,
+        local_num_experts=2,
+        expert_map=None,
+        expert_tokens_meta=None,
+        expert_ends_out=expert_ends,
+    )
+
+    # One token per expert: each end is its aligned start plus one.
+    assert expert_ends.tolist() == [1, align + 1]
+
+
 def make_block_quant_fp8_weights(
     e: int,
     n: int,
@@ -234,20 +259,19 @@ def make_block_quant_fp8_weights(
 @pytest.mark.parametrize("with_metadata", [False, True])
 @pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires deep_gemm kernels")
 def test_block_fp8_padding_on_graph_replay(num_tokens, with_metadata, monkeypatch):
-    """Both FP8 GEMMs consume only live rows as routing changes on replay."""
+    """Padding-skipping dispatch matches the dense path as routing changes."""
     from unittest.mock import Mock
 
     import vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe as impl
     from vllm.utils.deep_gemm import DeepGemmQuantScaleFMT
 
+    ue8m0 = DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
+    sm120 = impl.current_platform.is_device_capability_family(120)
     if not (
         impl.current_platform.is_device_capability_family(90)
-        or (
-            impl.current_platform.is_device_capability_family(100)
-            and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
-        )
+        or (ue8m0 and (sm120 or impl.current_platform.is_device_capability_family(100)))
     ):
-        pytest.skip("Prefix-sum FP8 dispatch requires SM90 or SM10.x")
+        pytest.skip("Padding-skipping FP8 dispatch requires SM90, SM10.x or SM12.x")
 
     torch.manual_seed(0)
     e, n, k, topk = 8, 1024, 512, 2
@@ -308,15 +332,17 @@ def test_block_fp8_padding_on_graph_replay(num_tokens, with_metadata, monkeypatc
             gemm = impl.m_grouped_fp8_gemm_nt_contiguous
             calls: list[int] = []
 
-            def check_layout(*args, dense=dense, calls=calls, gemm=gemm, **kwargs):
-                assert kwargs.get("use_psum_layout", False) == (not dense)
+            psum = not dense and not sm120
+
+            def check_layout(*args, psum=psum, calls=calls, gemm=gemm, **kwargs):
+                assert kwargs.get("use_psum_layout", False) == psum
                 calls.append(args[3].numel())
                 return gemm(*args, **kwargs)
 
             mp.setattr(impl, "m_grouped_fp8_gemm_nt_contiguous", check_layout)
             invoke()
             assert len(calls) == 2
-            if not dense:
+            if psum:
                 assert calls == [e, e]
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
@@ -326,12 +352,20 @@ def test_block_fp8_padding_on_graph_replay(num_tokens, with_metadata, monkeypatc
     for mode in (0, 1, 2, 0):
         route(mode)
         for graph, _, ws1, ws2 in variants:
-            ws1.fill_(float("nan"))
+            if sm120:
+                ws1.view(torch.uint8).fill_(0x55)
+            else:
+                ws1.fill_(float("nan"))
             ws2.fill_(float("nan"))
             graph.replay()
         torch.accelerator.synchronize()
         torch.testing.assert_close(variants[0][1], variants[1][1], rtol=0, atol=0)
         assert torch.isfinite(variants[1][1]).all()
+        if sm120 and mode in (1, 2):
+            # At most one route is valid, so the second activation row is padding.
+            ws1 = variants[1][2]
+            padding = ws1.view(torch.uint8).flatten()[n : 2 * n]
+            assert (padding == 0x55).all()
 
 
 @pytest.mark.parametrize(("n", "k"), [(2048, 512), (512, 1024)])
