@@ -82,6 +82,38 @@ vllm serve <model> \
   }'
 ```
 
+## Process checkpoint and restore
+
+On CUDA, the native single CPU tier supports `/checkpoint/prepare` and
+`/checkpoint/restore` when the engine uses `--enable-sleep-mode`.
+Follow the [Process Checkpoint APIs](../serving/online_serving/README.md#process-checkpoint-apis)
+to prepare, poll readiness, capture with an external orchestrator, and restore.
+
+```bash
+curl -X POST http://localhost:8000/checkpoint/prepare
+curl http://localhost:8000/checkpoint/status
+# Capture only after status reports prepared, then restore the process externally.
+curl -X POST http://localhost:8000/checkpoint/restore
+curl http://localhost:8000/checkpoint/status
+```
+
+Preparation drains requests, resets the connector cache, and releases its CPU
+mappings and transfer handlers before distributed communicators stop. The
+snapshot therefore does not include deleted CPU offload files.
+
+Restore recreates an empty CPU tier and its transfer handlers after the
+communicators resume. Previously offloaded prefixes are recomputed. Set
+`async_init: true` for checkpoint flows: serving then resumes without offloading
+until all workers report that the new host mappings are pinned, whereas
+synchronous setup pre-faults and pins the whole tier inside `/checkpoint/restore`.
+
+`/checkpoint/prepare` is refused for multi-tier and HiSparse configurations, and
+when `OffloadingConnector` runs inside a `MultiConnector` (for example together
+with `NixlConnector`).
+
+Ordinary sleep with `reset_connector=False` retains the CPU cache; it does not
+use the process-checkpoint release path.
+
 ## Multi-Tier Setup
 
 Set `spec_name` to `"TieringOffloadingSpec"` and supply a `secondary_tiers` list. Each entry is a dict with a required `type` key plus tier-specific fields (and an optional `module_path` for out-of-tree tiers). The list is ordered: tier 0 is consulted before tier 1, and so on. See [Secondary Tiers](#secondary-tiers) for tier-specific keys.

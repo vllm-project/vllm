@@ -225,6 +225,7 @@ class OffloadingConnectorScheduler:
         self.manager: OffloadingManager = spec.get_manager()
         # Under async_init the engine serves without offloading until every
         # worker has reported ready.
+        self._async_init = spec.async_init
         self._offloading_enabled = not spec.async_init
         self._ready_ranks: set[int] = set()
         if not self._offloading_enabled:
@@ -2093,6 +2094,13 @@ class OffloadingConnectorScheduler:
         # The reset can end the manager's pending work, e.g. by draining the
         # cascades in flight, so refresh the flag has_pending_push_work() reads.
         self._manager_results.add(self.manager.on_step_end(StepEndContext()))
+
+    def checkpoint_restore(self) -> None:
+        """Wait for the rebuilt tier's readiness before offloading again."""
+        # Prepare only finishes once no push work, and so no reset job, is left.
+        assert not self._reset_fence
+        self._ready_ranks.clear()
+        self._offloading_enabled = not self._async_init
 
     def shutdown(self) -> None:
         self.manager.shutdown()

@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     ReqId,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    build_offloading_config,
     get_offloading_group_ids,
 )
 from vllm.v1.kv_cache_interface import (
@@ -32,6 +33,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
 )
+from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 
@@ -373,6 +375,24 @@ class OffloadingConnectorWorker:
         meta = self._connector_worker_meta
         self._connector_worker_meta = OffloadingWorkerMetadata()
         return meta
+
+    def checkpoint_prepare(self) -> None:
+        """Drain transfers and release the reset tier before capture."""
+        assert self.spec.supports_checkpoint
+        worker, self.worker = self.worker, None
+        self.shutdown()
+        if worker is not None:
+            worker.release_for_checkpoint()
+
+    def checkpoint_restore(self) -> None:
+        """Rebuild transfer handlers and host mappings from the retained layout."""
+        assert self.worker is None
+        # A restore gets a new engine id, which names the tier's host region.
+        self.spec = OffloadingSpecFactory.create_spec(
+            build_offloading_config(self.vllm_config, self.kv_cache_config)
+        )
+        self._report_ready = self.spec.async_init
+        self._init_worker(self._kv_caches)
 
     def shutdown(self) -> None:
         self._unsubmitted_store_jobs.clear()

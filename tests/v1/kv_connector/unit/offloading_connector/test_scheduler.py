@@ -3537,6 +3537,28 @@ def test_async_init_waits_for_every_worker(request_runner):
         assert scheduler._offloading_enabled == enabled
 
 
+@pytest.mark.parametrize("async_init", [False, True])
+def test_checkpoint_restore_waits_for_the_rebuilt_tier(request_runner, async_init):
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        extra_config_overrides={"async_init": async_init},
+    )
+    scheduler = runner.connector_scheduler
+    ready = KVConnectorOutput(
+        kv_connector_worker_meta=OffloadingWorkerMetadata(ready_ranks={0})
+    )
+    scheduler.update_connector_output(ready)
+    assert scheduler._offloading_enabled
+
+    scheduler.checkpoint_restore()
+
+    assert scheduler._offloading_enabled is not async_init
+    scheduler.update_connector_output(ready)
+    assert scheduler._offloading_enabled
+
+
 def test_scheduler_reports_lookup_sync_delay(request_runner):
     runner = request_runner(
         block_size=4,

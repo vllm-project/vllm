@@ -805,11 +805,18 @@ class OffloadingWorker(ABC):
     def shutdown(self) -> None:
         return
 
+    def release_for_checkpoint(self) -> None:
+        """Shut down, raising if host memory a process capture would copy remains."""
+        self.shutdown()
+
 
 class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
+    # Whether the worker's tier can be released before a process checkpoint
+    # and rebuilt empty after the restore.
+    supports_checkpoint: ClassVar[bool] = False
 
     @classmethod
     def build_metric_definitions(
