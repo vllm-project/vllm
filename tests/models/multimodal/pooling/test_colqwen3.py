@@ -8,17 +8,31 @@ embeddings for both text and image inputs.
 """
 
 from io import BytesIO
+from pathlib import Path
 
 import pybase64 as base64
 import pytest
 import torch
 from PIL import Image
+from transformers import Qwen2VLImageProcessor, Qwen3VLConfig
 
+from vllm.config import (
+    DeviceConfig,
+    LoadConfig,
+    ModelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.entrypoints.pooling.scoring.types import ScoreMultiModalParam
+from vllm.model_executor.models.colqwen3 import (
+    Qwen3VLNemotronEmbedModel,
+    _SkipFinalNorm,
+)
 from vllm.renderers.chat_utils import (
     ChatCompletionContentPartImageParam,
     ChatCompletionContentPartTextParam,
 )
+from vllm.v1.attention.backend import AttentionType
 
 from ....conftest import VllmRunner
 
@@ -266,3 +280,89 @@ def test_colqwen3_multimodal_mixed_docs(colqwen3_model) -> None:
 def test_colqwen3_multimodal_image_query_text_docs(colqwen3_model) -> None:
     _, vllm_model = colqwen3_model
     _run_multimodal_image_query_text_docs_test(vllm_model)
+
+
+# ── Nemotron Colembed (Qwen3VLNemotronEmbedModel) unit tests ──
+
+
+def test_qwen3vl_nemotron_embed_skips_final_norm_weights_and_merges_residual() -> None:
+    mapper = Qwen3VLNemotronEmbedModel.hf_to_vllm_mapper
+    assert mapper.map_name("model.language_model.norm.weight") is None
+    assert mapper.map_name("vlm.model.language_model.norm.weight") is None
+    assert (
+        mapper.map_name("model.language_model.layers.0.input_layernorm.weight")
+        == "language_model.model.layers.0.input_layernorm.weight"
+    )
+
+    hidden = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    residual = torch.tensor([[10.0, 20.0], [30.0, 40.0]])
+    out, out_residual = _SkipFinalNorm()(hidden, residual)
+    torch.testing.assert_close(out, hidden + residual)
+    torch.testing.assert_close(out_residual, residual)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.usefixtures("dist_init")
+def test_qwen3vl_nemotron_embed_builds_bidirectional_and_skips_norm(
+    tmp_path: Path,
+) -> None:
+    """End-to-end check that the built model uses bidirectional attention."""
+    vocab_size = 16
+    hidden_size = 4
+    Qwen3VLConfig(
+        architectures=["Qwen3VLNemotronEmbedModel"],
+        text_config=dict(
+            vocab_size=vocab_size,
+            hidden_size=hidden_size,
+            intermediate_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=1,
+            num_key_value_heads=1,
+            head_dim=hidden_size,
+            layer_types=["full_attention"],
+            tie_word_embeddings=False,
+        ),
+        vision_config=dict(
+            depth=1,
+            hidden_size=hidden_size,
+            intermediate_size=8,
+            num_heads=1,
+            out_hidden_size=hidden_size,
+            num_position_embeddings=4,
+            deepstack_visual_indexes=[],
+            patch_size=2,
+            spatial_merge_size=1,
+            temporal_patch_size=1,
+            in_channels=3,
+        ),
+        embed_dim=8,
+    ).save_pretrained(tmp_path)
+    # The processor requires an image processor config to resolve.
+    Qwen2VLImageProcessor(
+        patch_size=2,
+        temporal_patch_size=1,
+        merge_size=1,
+        size={"shortest_edge": 4, "longest_edge": 64},
+    ).save_pretrained(tmp_path)
+
+    model_config = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        dtype="float32",
+        runner="pooling",
+    )
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        device_config=DeviceConfig(device="cpu"),
+        load_config=LoadConfig(),
+    )
+    with set_current_vllm_config(vllm_config):
+        model = Qwen3VLNemotronEmbedModel(vllm_config=vllm_config)
+
+    assert isinstance(model.language_model.model.norm, _SkipFinalNorm)
+    assert model_config.hf_config.is_causal is False
+    assert model_config.hf_text_config.is_causal is False
+    assert (
+        model.language_model.model.layers[0].self_attn.attn.attn_type
+        == AttentionType.ENCODER_ONLY
+    )
