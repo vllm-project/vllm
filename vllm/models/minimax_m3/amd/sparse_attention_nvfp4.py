@@ -7,7 +7,7 @@ FlyDSL kernels, so pages are not interchangeable with NVIDIA's.
 """
 
 from dataclasses import replace
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 
@@ -20,7 +20,11 @@ from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseMetadataBuilder,
     minimax_m3_query_token_positions,
 )
-from vllm.utils.torch_utils import get_dtype_size, nvfp4_kv_cache_full_dim
+from vllm.utils.torch_utils import (
+    get_dtype_size,
+    nvfp4_kv_cache_full_dim,
+    nvfp4_split_data_scale,
+)
 from vllm.v1.attention.backend import AttentionLayer, CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 
@@ -213,3 +217,126 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
             out_q=out_q[:nd],
             out_scale=out_scale[:nd],
         )
+
+
+class MiniMaxM3SparseRocmNvfp4AiterImpl(MiniMaxM3SparseImpl):
+    """AITER FlyDSL paged attention (gfx1250): every query row attends its
+    selected pages as a sequence of its own. A side of a block holds its packed
+    data, then its block scales (`nvfp4_split_data_scale`)."""
+
+    # Rows of one AITER work plan.
+    MAX_ROWS = 4096
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        if (self.head_size, self.block_size) != (128, 128):
+            raise ValueError(
+                "MiniMax M3 NVFP4 KV cache on gfx1250 needs head_dim 128 and "
+                f"128-token blocks (got {self.head_size}, {self.block_size})"
+            )
+        # AITER decode work plans by row count, allocated by the first call
+        # (the attend is never captured) and refreshed in place.
+        self._decode_plans: dict[int, Any] = {}
+
+    def _attend(
+        self,
+        q: torch.Tensor,  # [rows, num_heads, head_dim]
+        kv_cache: torch.Tensor,
+        sparse_tables: list[tuple[torch.Tensor, torch.Tensor]],  # per KV head
+        out: torch.Tensor,
+        plans: dict[int, Any],  # by row count
+        max_partitions: int | None = None,
+    ) -> None:
+        from aiter.ops.flydsl.pa_decode import pa_decode, plan_pa_decode
+
+        group = self.num_heads // self.num_kv_heads
+        (k, k_scale), (v, v_scale) = (
+            nvfp4_split_data_scale(side)
+            for side in kv_cache.split(self.num_kv_heads, dim=1)
+        )
+        for h, (table, lens) in enumerate(sparse_tables):
+            heads = slice(h * group, (h + 1) * group)
+            kv_head = slice(h, h + 1)
+            for start in range(0, q.shape[0], self.MAX_ROWS):
+                rows = slice(start, start + self.MAX_ROWS)
+                num_rows = lens[rows].shape[0]
+                plan = plans[num_rows] = plan_pa_decode(
+                    lens[rows],
+                    1,
+                    max_partitions=max_partitions,
+                    plan=plans.get(num_rows),
+                )
+                pa_decode(
+                    out[rows, heads],
+                    q[rows, heads],
+                    k[:, kv_head],
+                    v[:, kv_head],
+                    lens[rows],
+                    table[rows],
+                    self.scale,
+                    1,
+                    key_scale=k_scale[:, kv_head],
+                    value_scale=v_scale[:, kv_head],
+                    work_plan=plan,
+                )
+
+    def forward(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        from vllm.models.minimax_m3.amd.ops.sparse_pa import (
+            minimax_m3_build_sparse_block_table_decode,
+            minimax_m3_build_sparse_block_table_prefill,
+        )
+
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return output  # profiling run; caches unbound
+        md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
+        assert isinstance(md, MiniMaxM3SparseMetadata)
+
+        nd = md.num_decode_tokens
+        num_tokens = md.num_actual_tokens
+        topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
+        assert topk is not None
+        q = query[:num_tokens].view(-1, self.num_heads, self.head_size)
+        out = output[:num_tokens].view(-1, self.num_heads, self.head_size)
+        kv_heads = range(self.num_kv_heads)
+
+        if md.num_decodes > 0:
+            d = md.decode
+            assert d is not None
+            tables = [
+                minimax_m3_build_sparse_block_table_decode(
+                    topk[h : h + 1, :nd],
+                    d.block_table,
+                    d.seq_lens,
+                    d.decode_query_len,
+                    block_page_stride=1,
+                    pages_per_block=1,
+                )
+                for h in kv_heads
+            ]
+            self._attend(q[:nd], kv_cache, tables, out[:nd], self._decode_plans)
+        if md.num_prefills > 0:
+            p = md.prefill
+            assert p is not None
+            assert p.query_req_id is not None and p.query_abs_pos is not None
+            tables = [
+                minimax_m3_build_sparse_block_table_prefill(
+                    topk[h : h + 1, nd:num_tokens],
+                    p.block_table,
+                    p.query_req_id,
+                    p.query_abs_pos,
+                    block_page_stride=1,
+                    pages_per_block=1,
+                )
+                for h in kv_heads
+            ]
+            # One partition a row: a prefill batch has more rows than the
+            # device runs partitions.
+            self._attend(q[nd:], kv_cache, tables, out[nd:], {}, max_partitions=1)
+        return output

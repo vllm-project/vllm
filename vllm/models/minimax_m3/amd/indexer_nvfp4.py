@@ -28,6 +28,8 @@ from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerImpl,
 )
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.torch_utils import nvfp4_split_data_scale
 from vllm.v1.worker.ubatching import dbo_enabled
 
 logger = init_logger(__name__)
@@ -259,5 +261,116 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
                 prefill_topk,
                 max_seq_len=p.max_seq_len,
                 num_valid_pages=md.prefill_num_valid_pages,
+            )
+        return decode_topk, prefill_topk
+
+
+class MiniMaxM3IndexerRocmNvfp4AiterImpl(MiniMaxM3IndexerImpl):
+    """AITER FlyDSL NVFP4 index scores + top-k block ids (gfx1250). An index
+    page holds its packed data, then its block scales
+    (`nvfp4_split_data_scale`)."""
+
+    # Uniform decode rows, as the AITER decode indexer takes them.
+    indexer_backend_cls = MiniMaxM3IndexerMSABackend
+    # Blocks one workgroup of the prefill scorer covers.
+    PREFILL_CHUNK_BLOCKS = 32
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        if self.indexer_kv_dtype != "nvfp4":
+            raise ValueError(
+                f"{type(self).__name__} requires indexer_kv_dtype='nvfp4', got "
+                f"{self.indexer_kv_dtype!r}"
+            )
+
+    def forward(
+        self,
+        index_query: torch.Tensor,
+        **_aiter_table_args,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        from aiter.ops.flydsl.index_score_decode import (
+            index_topk_decode_nvfp4,
+            index_topk_decode_score_plane,
+        )
+        from aiter.ops.flydsl.index_score_prefill import index_score_prefill_nvfp4
+
+        from .ops.index_topk import minimax_m3_index_topk
+
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return None, None  # profiling run; caches unbound
+        md = attn_metadata[self.index_cache.prefix]
+        assert isinstance(md, MiniMaxM3IndexerMSAMetadata)
+        num_tokens = md.num_actual_tokens
+        nd = md.num_decode_tokens
+        heads = self.num_index_heads
+        iq = index_query[:num_tokens].view(-1, heads, self.index_head_dim)
+        data, scale = (
+            side.squeeze(1)
+            for side in nvfp4_split_data_scale(self.index_cache.kv_cache.unsqueeze(1))
+        )
+        buf = self.topk_indices_buffer
+        if buf is None:
+            buf = torch.empty(
+                (heads, num_tokens, self.topk_blocks),
+                dtype=torch.int32,
+                device=iq.device,
+            )
+
+        decode_topk: torch.Tensor | None = None
+        prefill_topk: torch.Tensor | None = None
+        if md.num_decodes > 0:
+            d = md.decode
+            assert d is not None
+            decode_topk = buf[:, :nd, :]
+            index_topk_decode_nvfp4(
+                iq[:nd],
+                data,
+                scale,
+                index_topk_decode_score_plane(
+                    heads, nd, cdiv(d.max_seq_len, self.block_size), iq.device
+                ),
+                d.block_table,
+                d.seq_lens,
+                self.scale,
+                d.decode_query_len,
+                decode_topk,
+                self.init_blocks,
+                self.local_blocks,
+            )
+        if md.num_prefills > 0:
+            p = md.prefill
+            assert p is not None
+            score = torch.empty(
+                (
+                    heads,
+                    num_tokens - nd,
+                    round_up(cdiv(p.max_seq_len, self.block_size), 16),
+                ),
+                dtype=torch.float32,
+                device=iq.device,
+            )
+            index_score_prefill_nvfp4(
+                iq[nd:],
+                data,
+                scale,
+                score,
+                p.block_table,
+                p.cu_seqlens_q,
+                p.seq_lens,
+                p.context_lens,
+                self.scale,
+                p.max_query_len,
+                self.PREFILL_CHUNK_BLOCKS,
+            )
+            prefill_topk = minimax_m3_index_topk(
+                score,
+                p.cu_seqlens_q,
+                p.context_lens,
+                p.max_query_len,
+                self.topk_blocks,
+                self.init_blocks,
+                self.local_blocks,
+                out=buf[:, nd:, :],
             )
         return decode_topk, prefill_topk
