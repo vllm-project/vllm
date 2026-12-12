@@ -379,8 +379,10 @@ class TileGemm122<c10::BFloat16, kv_cache_t> {
 
 }  // namespace
 
-template <typename scalar_t, int64_t head_dim, typename kv_cache_scalar_t>
-class AttentionImpl<ISA::AMX, scalar_t, head_dim, kv_cache_scalar_t> {
+template <typename scalar_t, int64_t head_dim, typename kv_cache_scalar_t,
+          int64_t head_dim_v>
+class AttentionImpl<ISA::AMX, scalar_t, head_dim, kv_cache_scalar_t,
+                    head_dim_v> {
   static constexpr bool fp8_kv =
       std::is_same_v<kv_cache_scalar_t, c10::Float8_e4m3fn> ||
       std::is_same_v<kv_cache_scalar_t, c10::Float8_e5m2>;
@@ -399,6 +401,7 @@ class AttentionImpl<ISA::AMX, scalar_t, head_dim, kv_cache_scalar_t> {
       2 * (AMX_TILE_ROW_BYTES / 4);  // headdim num unit of PV phase
   constexpr static int64_t MaxQHeadNumPerIteration = 32;
   constexpr static int64_t HeadDim = head_dim;
+  constexpr static int64_t HeadDimV = head_dim_v;
   constexpr static ISA ISAType = ISA::AMX;
   constexpr static bool scale_on_logits = true;
 
@@ -528,7 +531,7 @@ class AttentionImpl<ISA::AMX, scalar_t, head_dim, kv_cache_scalar_t> {
       reshape_and_cache_fp8_amx_impl<scalar_t, qfn>(
           key, value, reinterpret_cast<uint8_t*>(key_cache),
           reinterpret_cast<uint8_t*>(value_cache), slot_mapping, token_num,
-          head_num, head_dim, block_size, key_token_num_stride,
+          head_num, head_dim, head_dim_v, block_size, key_token_num_stride,
           key_head_num_stride, value_token_num_stride, value_head_num_stride,
           num_blocks_stride, cache_head_num_stride, num_blocks_stride,
           cache_head_num_stride, k_inv, v_inv);
@@ -591,9 +594,9 @@ class AttentionImpl<ISA::AMX, scalar_t, head_dim, kv_cache_scalar_t> {
           const int64_t token_num_per_group = block_size;
           constexpr int64_t head_elems_per_group = amx_b_tile_n_size;
           const int64_t group_size = token_num_per_group * head_elems_per_group;
-          // For now suppose head_dim is divisible by amx_b_tile_n_size
-          static_assert(head_dim % head_elems_per_group == 0);
-          constexpr int64_t group_num = head_dim / head_elems_per_group;
+          // For now suppose head_dim_v is divisible by amx_b_tile_n_size
+          static_assert(head_dim_v % head_elems_per_group == 0);
+          constexpr int64_t group_num = head_dim_v / head_elems_per_group;
           const int64_t sub_group_idx = block_offset / token_num_per_sub_group;
           const int64_t sub_group_offset =
               block_offset % token_num_per_sub_group;

@@ -135,8 +135,10 @@ class TileGemm82 {
 }  // namespace
 
 // This is a general but naive implementation based on vector instructions
-template <typename scalar_t, int64_t head_dim, typename kv_cache_scalar_t>
-class AttentionImpl<ISA::VEC, scalar_t, head_dim, kv_cache_scalar_t> {
+template <typename scalar_t, int64_t head_dim, typename kv_cache_scalar_t,
+          int64_t head_dim_v>
+class AttentionImpl<ISA::VEC, scalar_t, head_dim, kv_cache_scalar_t,
+                    head_dim_v> {
   static constexpr bool fp8_kv =
       std::is_same_v<kv_cache_scalar_t, c10::Float8_e4m3fn> ||
       std::is_same_v<kv_cache_scalar_t, c10::Float8_e5m2>;
@@ -155,6 +157,7 @@ class AttentionImpl<ISA::VEC, scalar_t, head_dim, kv_cache_scalar_t> {
       32;  // headdim num unit of PV phase
   constexpr static int64_t MaxQHeadNumPerIteration = 8;
   constexpr static int64_t HeadDim = head_dim;
+  constexpr static int64_t HeadDimV = head_dim_v;
   constexpr static ISA ISAType = ISA::VEC;
   constexpr static bool scale_on_logits = fp8_kv;
 
@@ -211,8 +214,8 @@ class AttentionImpl<ISA::VEC, scalar_t, head_dim, kv_cache_scalar_t> {
   // BlockSizeAlignment tokens in a block
   constexpr static int64_t v_cache_token_group_stride(
       const int32_t block_size) {
-    return head_dim * BlockSizeAlignment;  // layout of v_cache is [block_size,
-                                           // head_dim], row-major
+    return head_dim_v * BlockSizeAlignment;  // layout of v_cache is
+                                             // [block_size, head_dim_v]
   }
 
   // v_cache_head_group_stride: stride of V cache when move to next
@@ -272,7 +275,7 @@ class AttentionImpl<ISA::VEC, scalar_t, head_dim, kv_cache_scalar_t> {
       reshape_and_cache_fp8_vec_impl<scalar_t, qfn>(
           key, value, reinterpret_cast<uint8_t*>(key_cache),
           reinterpret_cast<uint8_t*>(value_cache), slot_mapping, token_num,
-          head_num, head_dim, block_size, key_token_num_stride,
+          head_num, head_dim, head_dim_v, block_size, key_token_num_stride,
           key_head_num_stride, value_token_num_stride, value_head_num_stride,
           num_blocks_stride, cache_head_num_stride, num_blocks_stride,
           cache_head_num_stride, k_inv, v_inv);
@@ -313,9 +316,9 @@ class AttentionImpl<ISA::VEC, scalar_t, head_dim, kv_cache_scalar_t> {
           scalar_t* value_cache_start_ptr =
               reinterpret_cast<scalar_t*>(value_cache) +
               block_idx * num_blocks_stride + head_idx * cache_head_num_stride +
-              block_offset * head_dim;
+              block_offset * head_dim_v;
           std::memcpy(value_cache_start_ptr, value_start_ptr,
-                      sizeof(scalar_t) * head_dim);
+                      sizeof(scalar_t) * head_dim_v);
         }
       }
     }
