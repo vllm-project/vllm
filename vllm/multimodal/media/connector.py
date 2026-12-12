@@ -105,8 +105,19 @@ def _unreachable_reason(exc: Exception) -> str:
     return "Could not connect to host"
 
 
+def _request_field(media_io: MediaIO) -> str:
+    return next(
+        (
+            f"{modality}_url"
+            for modality, io_type in MODALITY_IO_MAP.items()
+            if isinstance(media_io, io_type)
+        ),
+        "image_url",
+    )
+
+
 def _wrap_media_fetch_error(
-    url: str, exc: Exception, *, request_field: str = "image_url"
+    url: str, exc: Exception, *, request_field: str
 ) -> VLLMUnprocessableEntityError | Exception:
     """Convert media fetch exceptions to VLLMUnprocessableEntityError.
 
@@ -142,7 +153,7 @@ def _wrap_media_fetch_error(
         if exc.status < 500:
             return VLLMUnprocessableEntityError(
                 f"Failed to fetch media from URL: HTTP {exc.status} error",
-                parameter="image_url",
+                parameter=request_field,
                 value=url,
             )
         return exc
@@ -155,7 +166,7 @@ def _wrap_media_fetch_error(
             if status_code < 500:
                 return VLLMUnprocessableEntityError(
                     f"Failed to fetch media from URL: HTTP {status_code} error",
-                    parameter="image_url",
+                    parameter=request_field,
                     value=url,
                 )
         return exc
@@ -163,7 +174,7 @@ def _wrap_media_fetch_error(
     if isinstance(exc, requests.exceptions.InvalidURL):
         return VLLMUnprocessableEntityError(
             "Failed to fetch media from URL: Invalid URL format",
-            parameter="image_url",
+            parameter=request_field,
             value=url,
         )
 
@@ -172,7 +183,7 @@ def _wrap_media_fetch_error(
     ):
         return VLLMUnprocessableEntityError(
             f"Failed to fetch media from URL: {exc}",
-            parameter="image_url",
+            parameter=request_field,
             value=url,
         )
 
@@ -186,7 +197,7 @@ def _wrap_media_fetch_error(
     if isinstance(exc, ValueError):
         return VLLMUnprocessableEntityError(
             "Failed to fetch media from URL: Invalid URL",
-            parameter="image_url",
+            parameter=request_field,
             value=url,
         )
     return exc
@@ -481,15 +492,9 @@ class MediaConnector:
                     **budget_kwargs,
                 )
             except Exception as e:
-                request_field = next(
-                    (
-                        f"{modality}_url"
-                        for modality, io_type in MODALITY_IO_MAP.items()
-                        if isinstance(media_io, io_type)
-                    ),
-                    "image_url",
+                wrapped = _wrap_media_fetch_error(
+                    url, e, request_field=_request_field(media_io)
                 )
-                wrapped = _wrap_media_fetch_error(url, e, request_field=request_field)
                 if isinstance(wrapped, VLLMUnprocessableEntityError):
                     raise wrapped from e
                 raise
@@ -553,7 +558,9 @@ class MediaConnector:
                     **budget_kwargs,
                 )
             except Exception as e:
-                wrapped = _wrap_media_fetch_error(url, e)
+                wrapped = _wrap_media_fetch_error(
+                    url, e, request_field=_request_field(media_io)
+                )
                 if isinstance(wrapped, VLLMUnprocessableEntityError):
                     raise wrapped from e
                 raise

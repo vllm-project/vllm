@@ -18,6 +18,7 @@ import requests
 from vllm.connections import (
     HTTPConnection,
     MediaDownloadSizeExceededError,
+    MediaFetchDeadlineExceededError,
     MediaRequestDownloadSizeExceededError,
 )
 from vllm.entrypoints.serve import create_error_response
@@ -25,6 +26,25 @@ from vllm.exceptions import VLLMClientError, VLLMUnprocessableEntityError
 from vllm.multimodal.media import MediaConnector
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
+
+
+def _http_error(status_code: int) -> requests.exceptions.HTTPError:
+    response = requests.Response()
+    response.status_code = status_code
+    return requests.exceptions.HTTPError(response=response)
+
+
+FETCH_ERRORS = {
+    "aiohttp-404": lambda: aiohttp.ClientResponseError(
+        request_info=MagicMock(), history=(), status=404
+    ),
+    "requests-404": lambda: _http_error(404),
+    "invalid-url": lambda: requests.exceptions.InvalidURL("Invalid URL"),
+    "too-large": lambda: MediaDownloadSizeExceededError(1),
+    "deadline": lambda: MediaFetchDeadlineExceededError("Time limit exceeded"),
+    "unreachable": lambda: requests.exceptions.ConnectionError("Refused"),
+    "value-error": lambda: ValueError("Invalid URL"),
+}
 
 
 class TestVLLMUnprocessableEntityError:
@@ -242,6 +262,38 @@ class TestMediaConnectorErrorHandling:
                 connector.fetch_image("https://example.com/image.jpg")
 
             assert "VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB=256" in str(exc_info.value)
+
+    @pytest.mark.parametrize("modality", ["audio", "video"])
+    @pytest.mark.parametrize("make_error", FETCH_ERRORS.values(), ids=FETCH_ERRORS)
+    def test_fetch_error_names_request_field(self, modality, make_error):
+        """The 422 names the URL field the request sent, whatever the modality."""
+        connector = MediaConnector()
+
+        with (
+            patch.object(connector.connection, "get_bytes", side_effect=make_error()),
+            pytest.raises(VLLMUnprocessableEntityError) as exc_info,
+        ):
+            getattr(connector, f"fetch_{modality}")("https://example.com/media")
+
+        assert exc_info.value.parameter == f"{modality}_url"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("modality", ["audio", "video"])
+    @pytest.mark.parametrize("make_error", FETCH_ERRORS.values(), ids=FETCH_ERRORS)
+    async def test_fetch_error_async_names_request_field(self, modality, make_error):
+        connector = MediaConnector()
+
+        with (
+            patch.object(
+                connector.connection, "async_get_bytes", side_effect=make_error()
+            ),
+            pytest.raises(VLLMUnprocessableEntityError) as exc_info,
+        ):
+            await getattr(connector, f"fetch_{modality}_async")(
+                "https://example.com/media"
+            )
+
+        assert exc_info.value.parameter == f"{modality}_url"
 
 
 class TestErrorResponse:
