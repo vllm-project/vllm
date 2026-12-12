@@ -40,7 +40,7 @@ both explained in the CPU MLA design plan:
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 
@@ -179,24 +179,26 @@ class AMXMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
             # tokens), the one thing the extend kernel needs that isn't
             # already on the shared MLACommonPrefillMetadata.
             prefill = attn_metadata.prefill
+            # AMX adds its own fields to the shared prefill metadata.
+            amx_prefill: Any = prefill
             num_decodes = attn_metadata.num_decodes
             num_prefills = attn_metadata.num_prefills
-            prefill.cpu_seq_lens = common_attn_metadata.seq_lens[  # type: ignore[attr-defined]
+            amx_prefill.cpu_seq_lens = common_attn_metadata.seq_lens[
                 num_decodes : num_decodes + num_prefills
             ].to(torch.int64)
-            prefill.req_to_token = _expand_block_table(  # type: ignore[attr-defined]
+            amx_prefill.req_to_token = _expand_block_table(
                 prefill.block_table, block_size
             ).to(torch.int64)
-            prefill.req_pool_indices = torch.arange(  # type: ignore[attr-defined]
+            amx_prefill.req_pool_indices = torch.arange(
                 prefill.block_table.size(0),
                 dtype=torch.int64,
                 device=prefill.block_table.device,
             )
             query_start_loc_i64 = prefill.query_start_loc.to(torch.int64)
             extend_seq_lens = query_start_loc_i64[1:] - query_start_loc_i64[:-1]
-            prefill.extend_seq_lens = extend_seq_lens  # type: ignore[attr-defined]
-            prefill.extend_start_loc = query_start_loc_i64[:-1]  # type: ignore[attr-defined]
-            prefill.max_len_extend = int(extend_seq_lens.max().item())  # type: ignore[attr-defined]
+            amx_prefill.extend_seq_lens = extend_seq_lens
+            amx_prefill.extend_start_loc = query_start_loc_i64[:-1]
+            amx_prefill.max_len_extend = int(extend_seq_lens.max().item())
         return attn_metadata
 
 
@@ -426,13 +428,15 @@ class AMXMLAImpl(MLACommonImpl[MLACommonMetadata]):
         kv_cache_flat = kv_c_and_k_pe_cache.view(-1, 1, self.head_size)
         v_buffer = kv_cache_flat[..., : self.kv_lora_rank]
 
-        req_to_token = prefill.req_to_token  # type: ignore[attr-defined]
-        req_pool_indices = prefill.req_pool_indices  # type: ignore[attr-defined]
+        # Fields that AMXMLAMetadataBuilder.build adds to the prefill metadata.
+        amx_prefill: Any = prefill
+        req_to_token = amx_prefill.req_to_token
+        req_pool_indices = amx_prefill.req_pool_indices
 
-        seq_lens = prefill.cpu_seq_lens  # type: ignore[attr-defined]
-        extend_seq_lens = prefill.extend_seq_lens  # type: ignore[attr-defined]
-        extend_start_loc = prefill.extend_start_loc  # type: ignore[attr-defined]
-        max_len_extend = prefill.max_len_extend  # type: ignore[attr-defined]
+        seq_lens = amx_prefill.cpu_seq_lens
+        extend_seq_lens = amx_prefill.extend_seq_lens
+        extend_start_loc = amx_prefill.extend_start_loc
+        max_len_extend = amx_prefill.max_len_extend
 
         # k_extend/v_extend: the new tokens' own latent K/V, aliased in one
         # 576-wide buffer (v_extend is a view of k_extend's first
