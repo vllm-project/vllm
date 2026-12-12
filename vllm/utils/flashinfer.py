@@ -36,6 +36,56 @@ def is_flashinfer_autotuning() -> bool:
     return AutoTuner.get().is_tuning_mode
 
 
+# FlashInfer CuTe-DSL BF16 GEMMs run for M up to this; larger M uses torch.
+FLASHINFER_CUTEDSL_BF16_MAX_M = 32
+
+# The M buckets of FlashInfer CuTe-DSL BF16 GEMMs: the CUDA graph capture sizes
+# up to FLASHINFER_CUTEDSL_BF16_MAX_M. None keeps FlashInfer's own buckets
+# (no CUDA graphs, or not set yet).
+_cutedsl_bf16_buckets: tuple[int, ...] | None = None
+
+
+def flashinfer_cutedsl_bf16_buckets_from_config(vllm_config) -> tuple[int, ...] | None:
+    """The CUDA graph capture sizes of `vllm_config` that FlashInfer CuTe-DSL
+    BF16 GEMMs run at (M <= FLASHINFER_CUTEDSL_BF16_MAX_M), or None."""
+    sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
+    buckets = tuple(
+        sorted({s for s in sizes if 0 < s <= FLASHINFER_CUTEDSL_BF16_MAX_M})
+    )
+    return buckets or None
+
+
+def set_flashinfer_cutedsl_bf16_buckets(buckets: tuple[int, ...] | None) -> None:
+    """Make `buckets` the M buckets of every FlashInfer CuTe-DSL BF16 GEMM:
+    tuning, CUDA graph capture, eager calls and lookups of loaded caches."""
+    global _cutedsl_bf16_buckets
+    _cutedsl_bf16_buckets = buckets
+
+
+def get_flashinfer_cutedsl_bf16_buckets() -> tuple[int, ...] | None:
+    return _cutedsl_bf16_buckets
+
+
+def _cutedsl_bf16_bucket_context(backend: str, m: int):
+    """A FlashInfer autotune() context with the CuTe-DSL BF16 buckets.
+
+    FlashInfer keys a tuned tactic by the bucket M maps to; with an explicit
+    bucket list (round_up=True) a size maps to the smallest listed bucket >= it
+    only while the list is active. Entering the same list around every call
+    makes tuning, capture, eager calls and lookups in a loaded cache use the
+    same keys. tune_mode=False does not end an enclosing tuning context
+    (FlashInfer counts tuning contexts) and does not start tuning outside one;
+    the enclosing settings are restored on exit. Other operations are outside
+    this context, so their buckets are unchanged.
+    """
+    buckets = _cutedsl_bf16_buckets
+    if buckets is None or backend != "cute-dsl" or m > FLASHINFER_CUTEDSL_BF16_MAX_M:
+        return contextlib.nullcontext()
+    from flashinfer.autotuner import autotune as fi_autotune
+
+    return fi_autotune(False, tuning_buckets=buckets, round_up=True)
+
+
 def flashinfer_bf16_mm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -45,14 +95,15 @@ def flashinfer_bf16_mm(
 ) -> torch.Tensor:
     from flashinfer import mm_bf16
 
-    return mm_bf16(
-        a,
-        b,
-        bias=bias,
-        pdl=pdl,
-        out_dtype=torch.bfloat16,
-        backend=backend,
-    )
+    with _cutedsl_bf16_bucket_context(backend, a.shape[0]):
+        return mm_bf16(
+            a,
+            b,
+            bias=bias,
+            pdl=pdl,
+            out_dtype=torch.bfloat16,
+            backend=backend,
+        )
 
 
 # This is the storage path for the cubins, it can be replaced

@@ -7,6 +7,7 @@ happen during model execution.
 
 import gc
 import json
+import os
 import sys
 import time
 from collections.abc import Generator
@@ -570,6 +571,52 @@ def _run_flashinfer_autotune_dummy_runs(
             autotune_indexer_wq_b(runner.get_model(), max_tuning_tokens)
 
 
+def _run_flashinfer_cutedsl_bf16_autotune(runner: "GPUModelRunner") -> None:
+    """Tune the FlashInfer CuTe-DSL GEMMs of unquantized linear layers.
+
+    They run only M <= 32 and fall back to torch above, so the dummy runs of
+    max_num_batched_tokens never reach them. Their M buckets are the CUDA graph
+    capture sizes up to 32 (`flashinfer_bf16_mm` enters them around every call,
+    here and in serving), so one dummy run of the largest of them tunes every
+    BF16 GEMM shape the model runs at each bucket. The pass itself sets no
+    buckets: other operations tune and look up with their own.
+    """
+    import vllm.utils.flashinfer as fi_utils
+
+    # UnquantizedLinearMethod selects them for both of these backends.
+    linear_backend = runner.vllm_config.kernel_config.linear_backend
+    if (
+        linear_backend not in ("auto", "flashinfer_cutedsl")
+        or not fi_utils.is_flashinfer_cutedsl_bf16_gemm_supported()
+    ):
+        return
+    buckets = fi_utils.flashinfer_cutedsl_bf16_buckets_from_config(runner.vllm_config)
+    fi_utils.set_flashinfer_cutedsl_bf16_buckets(buckets)
+    num_tokens = min(
+        buckets[-1] if buckets else fi_utils.FLASHINFER_CUTEDSL_BF16_MAX_M,
+        runner.scheduler_config.max_num_batched_tokens,
+    )
+    # Compile the CuTe-DSL tactics in parallel (FlashInfer v0.7.7rc2); an
+    # explicit user setting wins.
+    os.environ.setdefault("FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS", "4")
+    start = time.perf_counter()
+    with fi_utils.autotune():
+        runner._dummy_run(
+            num_tokens=num_tokens,
+            skip_eplb=True,
+            is_profile=True,
+            randomize_inputs=True,
+            skip_attn=True,
+        )
+    logger.info(
+        "FlashInfer CuTe-DSL BF16 GEMM autotune with %d tokens and M buckets %s "
+        "took %.2fs.",
+        num_tokens,
+        buckets if buckets is not None else "(FlashInfer defaults)",
+        time.perf_counter() - start,
+    )
+
+
 def _autotune_cache_fingerprint(path: Path) -> tuple[str, int] | None:
     """Identify a saved autotune file by its FlashInfer metadata and size."""
     try:
@@ -702,6 +749,9 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
             if not cache_hit:
                 _run_flashinfer_autotune_dummy_runs(runner, skip_attn=skip_attn)
                 _run_flashinfer_autotune_mm_encoder(runner)
+            # Also after a cache hit: a file saved without these GEMMs would
+            # leave them untuned, and with them the pass profiles nothing.
+            _run_flashinfer_cutedsl_bf16_autotune(runner)
             replayssm_autotune_warmup(runner)
             _autotune_kimi_k3_kda_qkvg(runner.get_model())
     finally:
