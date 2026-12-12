@@ -24,6 +24,7 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
+from vllm.utils.system_utils import get_nvcc_version
 from vllm.utils.torch_utils import PIN_MEMORY
 
 logger = init_logger(__name__)
@@ -112,6 +113,51 @@ def has_flashinfer() -> bool:
         )
         return False
     return True
+
+
+@functools.cache
+def has_flashinfer_gemma_rmsnorm(device_index: int) -> bool:
+    """Whether Gemma RMSNorm can run on this device without a known JIT failure."""
+    if not has_flashinfer():
+        return False
+
+    override = os.environ.get("FLASHINFER_NVCC")
+    nvcc = shutil.which(override) if override else _flashinfer_nvcc_path()
+    version = get_nvcc_version(nvcc) if nvcc else None
+    # FlashInfer's CUDA JIT passes --compress-mode=size, added in CUDA 12.8.
+    if version is None or version >= (12, 8):
+        return True
+
+    from flashinfer.jit.env import (
+        _cuda_architecture_for_device,
+        cuda_binary_target_compatibility_score,
+        get_aot_artifacts,
+    )
+    from flashinfer.norm import _use_cuda_norm
+
+    if not _use_cuda_norm(torch.device("cuda", device_index)):
+        return True
+
+    target_arch = _cuda_architecture_for_device(device_index)
+    if any(
+        artifact.cuda_architectures is None
+        or any(
+            cuda_binary_target_compatibility_score(binary_arch, target_arch) is not None
+            for binary_arch in artifact.cuda_architectures
+        )
+        for artifact in get_aot_artifacts("norm")
+    ):
+        return True
+
+    logger.warning_once(
+        "Using Triton for Qwen3.5 RMSNorm: FlashInfer has no precompiled norm "
+        "kernel for %s, and nvcc %d.%d at %s lacks --compress-mode. "
+        "Set CUDA_HOME or FLASHINFER_NVCC to a supported CUDA toolkit.",
+        target_arch,
+        *version,
+        nvcc,
+    )
+    return False
 
 
 def _installed_version(distribution: str) -> str | None:

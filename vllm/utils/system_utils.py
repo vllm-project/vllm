@@ -9,11 +9,13 @@ import logging
 import multiprocessing
 import os
 import signal
+import subprocess
 import sys
 from collections.abc import Callable, Generator
 from pathlib import Path
 
 import psutil
+import regex as re
 
 import vllm.envs as envs
 from vllm.logger import init_logger, set_vllm_process_name
@@ -28,6 +30,19 @@ from .platform_utils import (
 )
 
 logger = init_logger(__name__)
+
+
+def get_nvcc_version(nvcc: str) -> tuple[int, int] | None:
+    """Return the (major, minor) release of `nvcc`, or None if unreadable."""
+    try:
+        out = subprocess.run(
+            [nvcc, "--version"], capture_output=True, text=True, timeout=60
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"release (\d+)\.(\d+)", out)
+    return (int(match[1]), int(match[2])) if match else None
+
 
 # Environment variable utilities
 
