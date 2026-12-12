@@ -59,6 +59,10 @@ class RLOfflineMixin(OfflineInferenceMixin):
         if weight_version is not None:
             self.llm_engine.set_weight_version(weight_version)
 
+    def compute_weight_checksums(self) -> list[dict[str, str]]:
+        """Return rank-qualified weight digests from every worker."""
+        return self.llm_engine.collective_rpc("compute_weight_checksums")
+
     def update_weight_version(self, new_version: str) -> None:
         """Set the weight version without updating weights."""
         self.llm_engine.set_weight_version(new_version)

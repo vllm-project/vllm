@@ -11,6 +11,7 @@ Imports of `ray` / `requests` are deferred to call time so this module is
 importable without those packages installed.
 """
 
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.weight_transfer.base import (
@@ -140,13 +141,41 @@ class RayVLLMWeightSyncClient:
         request = WeightTransferUpdateRequest(update_info=update_info)
         ray.get([h.update_weights.remote(request) for h in self.handles])
 
-    def finish_weight_update(self, weight_version: str | None = None) -> None:
+    def finish_weight_update(
+        self,
+        weight_version: str | None = None,
+        baseline: dict[str, str] | None = None,
+    ) -> None:
+        """Finish the update and raise if the weights differ from `baseline`."""
         import ray
 
         ray.get([h.finish_weight_update.remote() for h in self.handles])
         if weight_version is not None:
             ray.get(
                 [h.update_weight_version.remote(weight_version) for h in self.handles]
+            )
+        if baseline is None:
+            return
+
+        actor_checksums = ray.get(
+            [h.compute_weight_checksums.remote() for h in self.handles]
+        )
+        checksums: dict[str, str] = {}
+        for worker_checksums in chain.from_iterable(actor_checksums):
+            if duplicates := checksums.keys() & worker_checksums.keys():
+                raise RuntimeError(
+                    f"Duplicate weight checksum keys: {sorted(duplicates)}"
+                )
+            checksums.update(worker_checksums)
+
+        mismatches = sorted(
+            key
+            for key in checksums.keys() | baseline.keys()
+            if checksums.get(key) != baseline.get(key)
+        )
+        if mismatches:
+            raise RuntimeError(
+                f"{len(mismatches)} weights differ from the baseline: {mismatches[:5]}"
             )
 
 
