@@ -255,6 +255,24 @@ class TestArguments:
         assert parse(make_parser(tokenizer), token_ids, request)[2] == expected
         assert stream(make_parser(tokenizer), token_ids, request)[0][2] == expected
 
+    def test_arguments_are_typed_by_the_tools_of_each_request(self, tokenizer):
+        # The resolved tools are kept for one tools list, not for the parser.
+        parser = make_parser(tokenizer)
+        token_ids = ids(*tool_call("go", to="2"))
+        for json_type, value in (("integer", 2), ("string", "2")):
+            tool = ChatCompletionToolsParam(
+                function=FunctionDefinition(
+                    name="go",
+                    parameters={
+                        "type": "object",
+                        "$defs": {"To": {"type": json_type}},
+                        "properties": {"to": {"$ref": "#/$defs/To"}},
+                    },
+                )
+            )
+            request = make_request(tools=[tool])
+            assert parse(parser, token_ids, request)[2] == [("go", {"to": value})]
+
     @pytest.mark.parametrize(
         ("pieces", "expected"),
         [

@@ -472,13 +472,18 @@ class Intellect4Parser(ParserEngine):
     # The engine reads the tags in the output text, which only this keeps.
     always_adjust_request = True
 
+    # The tools last assigned, and the same with their `$ref`s resolved.
+    _resolved_tools: tuple[list[Tool] | None, list[Tool] | None] = (None, None)
+
     @property
     def _tools(self) -> list[Tool] | None:
-        return self._typed_tools
+        return self._resolved_tools[1]
 
     @_tools.setter
     def _tools(self, tools: list[Tool] | None) -> None:
-        self._typed_tools = _with_resolved_refs(tools)
+        # The engine assigns the request's tools again on every delta.
+        if tools is not self._resolved_tools[0]:
+            self._resolved_tools = tools, _with_resolved_refs(tools)
 
     def __init__(
         self,
