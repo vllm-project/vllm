@@ -43,6 +43,7 @@ try:
         AmdSmiException,
         AmdSmiMemoryType,
         amdsmi_get_gpu_asic_info,
+        amdsmi_get_gpu_device_bdf,
         amdsmi_get_gpu_device_uuid,
         amdsmi_get_gpu_memory_total,
         amdsmi_get_processor_handles,
@@ -181,38 +182,86 @@ def with_amdsmi_context(fn):
     return wrapper
 
 
-@with_amdsmi_context
-def _query_gcn_arch_from_amdsmi() -> str:
-    """Query GCN arch from amdsmi. Raises if not available."""
-    handles = amdsmi_get_processor_handles()
-    if handles:
-        asic_info = amdsmi_get_gpu_asic_info(handles[0])
-        # Use target_graphics_version which contains the gfx name
-        # e.g., 'gfx942' for MI300X/MI325X
-        target_gfx = asic_info.get("target_graphics_version", "")
-        if target_gfx:
-            return target_gfx
-    raise RuntimeError("amdsmi did not return valid GCN arch")
+def _amdsmi_gcn_arch(handle) -> str:
+    # Use target_graphics_version which contains the gfx name
+    # e.g., 'gfx942' for MI300X/MI325X
+    return amdsmi_get_gpu_asic_info(handle).get("target_graphics_version", "")
 
 
-@with_amdsmi_context
-def _query_total_memory_from_amdsmi(physical_device_id: int) -> int:
-    """Query total VRAM (bytes) from amdsmi. Raises if not available."""
-    handles = amdsmi_get_processor_handles()
-    handle = handles[physical_device_id]
+def _amdsmi_total_memory(handle) -> int:
     return amdsmi_get_gpu_memory_total(handle, AmdSmiMemoryType.VRAM)
+
+
+def _amdsmi_device_name(handle) -> str:
+    asic_info = amdsmi_get_gpu_asic_info(handle)
+    asic_info_device_id: str = asic_info["device_id"]
+    if asic_info_device_id in _ROCM_DEVICE_ID_NAME_MAP:
+        return _ROCM_DEVICE_ID_NAME_MAP[asic_info_device_id]
+    return asic_info["market_name"]
+
+
+@with_amdsmi_context
+def _query_all_gpus_from_amdsmi(query) -> list:
+    """Run an amdsmi query on every GPU of the host, in amdsmi order."""
+    return [query(handle) for handle in amdsmi_get_processor_handles()]
+
+
+def _query_visible_gpu_from_amdsmi(query, visible_device_id: int):
+    """Run an amdsmi query for a device this process can see.
+
+    amdsmi lists every GPU of the host in its own order and ignores
+    `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES`,
+    so a visible device ordinal is not an amdsmi index. When every GPU gives
+    the same answer it is returned without initializing CUDA. Otherwise the
+    GPU is found by the PCI address torch.cuda reports for the visible device,
+    which initializes CUDA.
+    """
+    answers = _query_all_gpus_from_amdsmi(query)
+    if not answers:
+        raise RuntimeError("amdsmi did not return any GPU")
+    if len(set(answers)) == 1:
+        return answers[0]
+    props = torch.cuda.get_device_properties(visible_device_id)
+    # torch.cuda does not report the PCI function.
+    pci_address = (
+        f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}"
+    )
+    bdfs = _query_all_gpus_from_amdsmi(amdsmi_get_gpu_device_bdf)
+    for answer, bdf in zip(answers, bdfs):
+        if bdf.lower().rsplit(".", 1)[0] == pci_address:
+            return answer
+    raise RuntimeError(f"amdsmi lists no GPU at PCI address {pci_address}")
 
 
 def _get_gcn_arch() -> str:
     """Get GCN arch via amdsmi (no CUDA init), fallback to torch.cuda.
     Called once at module level; result stored in _GCN_ARCH.
+
+    amdsmi is only trusted when all GPUs of the host share one arch, since it
+    cannot tell which of them this process uses.
     """
+    gcn_archs: list[str] = []
     try:
-        return _query_gcn_arch_from_amdsmi()
+        gcn_archs = _query_all_gpus_from_amdsmi(_amdsmi_gcn_arch)
     except Exception as e:
         logger.debug("Failed to get GCN arch via amdsmi: %s", e)
-    # Ultimate fallback: use torch.cuda (will initialize CUDA)
-    return torch.cuda.get_device_properties("cuda").gcnArchName
+    if len(set(gcn_archs)) == 1 and gcn_archs[0]:
+        return gcn_archs[0]
+    # Different archs or no amdsmi: ask torch.cuda about the visible device
+    # (will initialize CUDA)
+    try:
+        return torch.cuda.get_device_properties("cuda").gcnArchName
+    except Exception:
+        if not gcn_archs or not gcn_archs[0]:
+            raise
+        # No visible GPU, e.g. a CPU-only Ray placement group on a GPU node.
+        logger.warning(
+            "The GPUs of this host have different GCN archs %s and none of "
+            "them is visible to this process, assuming %s.",
+            gcn_archs,
+            gcn_archs[0],
+        )
+        return gcn_archs[0]
 
 
 # Resolve once at module load. Uses amdsmi (no CUDA init) so Ray workers
@@ -1079,16 +1128,10 @@ class RocmPlatform(Platform):
         return True
 
     @classmethod
-    @with_amdsmi_context
     @lru_cache(maxsize=8)
     def get_device_name(cls, device_id: int = 0) -> str:
-        physical_device_id = cls.device_id_to_physical_device_id(device_id)
-        handle = amdsmi_get_processor_handles()[physical_device_id]
-        asic_info = amdsmi_get_gpu_asic_info(handle)
-        asic_info_device_id: str = asic_info["device_id"]
-        if asic_info_device_id in _ROCM_DEVICE_ID_NAME_MAP:
-            return _ROCM_DEVICE_ID_NAME_MAP[asic_info_device_id]
-        return asic_info["market_name"]
+        visible_device_id = cls.logical_device_id_to_visible_device_id(device_id)
+        return _query_visible_gpu_from_amdsmi(_amdsmi_device_name, visible_device_id)
 
     @classmethod
     @with_amdsmi_context
@@ -1112,10 +1155,13 @@ class RocmPlatform(Platform):
         # HIP context, which makes vLLM fall back from `fork` to `spawn` for
         # worker processes. Keeping this query context-free preserves `fork`
         # where it is otherwise valid (e.g. out-of-tree models registered in
-        # the parent process).
+        # the parent process). This only holds when all GPUs of the host have
+        # the same amount of VRAM.
         try:
-            physical_device_id = cls.device_id_to_physical_device_id(device_id)
-            return _query_total_memory_from_amdsmi(physical_device_id)
+            visible_device_id = cls.logical_device_id_to_visible_device_id(device_id)
+            return _query_visible_gpu_from_amdsmi(
+                _amdsmi_total_memory, visible_device_id
+            )
         except Exception as e:
             logger.debug("Failed to get total memory via amdsmi: %s", e)
             logger.warning_once(
