@@ -16,11 +16,21 @@ import torch
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
+    _LINEAR_BACKEND_KERNEL_MAP,
+    _POSSIBLE_FP8_BLOCK_KERNELS,
+    _POSSIBLE_FP8_KERNELS,
+    _POSSIBLE_INT8_KERNELS,
     _POSSIBLE_KERNELS,
+    _POSSIBLE_MXFP4_KERNELS,
+    _POSSIBLE_MXFP6_KERNELS,
+    _POSSIBLE_MXFP8_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
+    _POSSIBLE_WFP8A16_KERNELS,
+    AiterHipbMMPerTokenFp8LinearKernel,
     AiterInt8LinearKernel,
     CPUInt8LinearKernel,
     CutlassFp8BlockLinearKernel,
+    EmulationMxfp6LinearKernel,
     Fp8BlockLinearKernel,
     Fp8LinearKernel,
     Fp8LinearLayerConfig,
@@ -32,10 +42,12 @@ from vllm.model_executor.kernels.linear import (
     XPUFp8W8A16BlockLinearKernel,
     XPUW8A8Fp8LinearKernel,
     XPUW8A16Fp8LinearKernel,
+    _filter_kernels_by_backend,
     _get_linear_backend,
     _resolve_backend_kernels,
     init_fp8_linear_kernel,
     init_int8_linear_kernel,
+    init_mxfp6_linear_kernel,
     register_linear_kernel,
 )
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
@@ -43,6 +55,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
     kFp8StaticTensorSym,
+    kMxfp6E3M2Static,
 )
 from vllm.platforms import PlatformEnum, current_platform
 from vllm.utils.deep_gemm import is_deep_gemm_fp8_linear_requested
@@ -818,3 +831,119 @@ def test_xpu_fp8_fallback_to_w8a8(platform_mock, xpu_platform_mock, monkeypatch,
 )
 def test_deep_gemm_fp8_linear_requested(kernel_config, requested):
     assert is_deep_gemm_fp8_linear_requested(kernel_config) is requested
+
+
+def test_linear_backend_kernel_map_covers_registered_provider_kernels():
+    """Every registered kernel for a mapped --linear-backend provider must
+    appear in _LINEAR_BACKEND_KERNEL_MAP so explicit overrides cannot silently
+    drop it."""
+    provider_backends: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("Aiter", ("aiter",)),
+        ("B12x", ("b12x",)),
+        ("Conch", ("conch",)),
+        ("Cutlass", ("cutlass",)),
+        ("DeepGemm", ("deep_gemm",)),
+        ("Emulation", ("emulation",)),
+        ("Exllama", ("exllama",)),
+        ("Fbgemm", ("fbgemm",)),
+        (
+            "FlashInfer",
+            (
+                "flashinfer_b12x",
+                "flashinfer_cudnn",
+                "flashinfer_cutedsl",
+                "flashinfer_cutlass",
+                "flashinfer_trtllm",
+            ),
+        ),
+        ("Humming", ("humming",)),
+        ("Machete", ("machete",)),
+        ("Marlin", ("marlin",)),
+        ("Triton", ("triton",)),
+        ("XPU", ("xpu", "xpu_woq")),
+    )
+    assert {b for _, bs in provider_backends for b in bs} | {"torch"} == set(
+        _LINEAR_BACKEND_KERNEL_MAP
+    )
+    registries = (
+        _POSSIBLE_INT8_KERNELS,
+        _POSSIBLE_FP8_KERNELS,
+        _POSSIBLE_FP8_BLOCK_KERNELS,
+        _POSSIBLE_WFP8A16_KERNELS,
+        _POSSIBLE_KERNELS,
+        _POSSIBLE_MXFP8_KERNELS,
+        _POSSIBLE_NVFP4_KERNELS,
+        _POSSIBLE_MXFP6_KERNELS,
+        _POSSIBLE_MXFP4_KERNELS,
+    )
+
+    missing: list[str] = []
+    for registry in registries:
+        for kernels in registry.values():
+            for kernel_cls in kernels:
+                name = kernel_cls.__name__
+                expected_backends: tuple[str, ...] | None = None
+                for prefix, backends in provider_backends:
+                    if name.startswith(prefix):
+                        expected_backends = backends
+                        break
+                if (
+                    expected_backends is None
+                    and "Torch" in name
+                    and not name.startswith("Zentorch")
+                ):
+                    expected_backends = ("torch",)
+                if expected_backends is None:
+                    continue
+                if not any(
+                    kernel_cls in _LINEAR_BACKEND_KERNEL_MAP[b]
+                    for b in expected_backends
+                ):
+                    missing.append(f"{name} -> {expected_backends}")
+
+    assert not missing, (
+        "Registered provider kernels missing from _LINEAR_BACKEND_KERNEL_MAP: "
+        + ", ".join(sorted(set(missing)))
+    )
+
+
+def test_aiter_linear_backend_keeps_hipbmm_fp8_kernel():
+    """--linear-backend=aiter must retain AiterHipbMMPerTokenFp8LinearKernel
+    as the top ROCm FP8 candidate instead of silently dropping it."""
+    rocm_fp8 = _POSSIBLE_FP8_KERNELS[PlatformEnum.ROCM]
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="aiter"))
+    with set_current_vllm_config(config):
+        resolved = _resolve_backend_kernels(
+            rocm_fp8, "scaled-mm", quantization="fp8_w8a8"
+        )
+    assert resolved[0] is AiterHipbMMPerTokenFp8LinearKernel
+
+
+def test_filter_kernels_by_backend_returns_empty_on_no_match():
+    """_filter_kernels_by_backend is a pure filter and returns [] on no match."""
+    assert _filter_kernels_by_backend("cutlass", [EmulationMxfp6LinearKernel]) == []
+
+
+def test_resolve_backend_kernels_warns_and_falls_back_with_layer_desc(caplog):
+    """_resolve_backend_kernels logs the layer description when falling back."""
+    kernels = [EmulationMxfp6LinearKernel]
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="marlin"))
+    with (
+        set_current_vllm_config(config),
+        caplog.at_level("WARNING", logger="vllm.model_executor.kernels.linear"),
+    ):
+        resolved = _resolve_backend_kernels(kernels, "MXFP6", quantization="mxfp6")
+    assert resolved == kernels
+    assert any("MXFP6" in r.message for r in caplog.records)
+
+
+def test_init_mxfp6_linear_kernel_falls_back_on_unmatched_backend():
+    """init_mxfp6_linear_kernel falls back via _resolve_backend_kernels."""
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="cutlass"))
+    with (
+        set_current_vllm_config(config),
+        patch("vllm.model_executor.kernels.linear.current_platform") as platform_mock,
+    ):
+        platform_mock._enum = PlatformEnum.ROCM
+        kernel = init_mxfp6_linear_kernel(kMxfp6E3M2Static)
+    assert type(kernel) is EmulationMxfp6LinearKernel
