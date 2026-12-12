@@ -176,9 +176,10 @@ def test_indexer_gate_applies_lora_with_fp32_base(default_vllm_config, dist_init
             params_dtype=torch.bfloat16,
         )
         base.weight.copy_(torch.randn_like(base.weight) / columns**0.5)
-        base.process_weights_after_loading()
-        assert base._gate_weight_fp32 is not None
-        gate_ptr = base._gate_weight_fp32.data_ptr()
+        kpool_gate = torch.randn(dim, columns, dtype=torch.bfloat16)
+        base.process_weights_after_loading(kpool_gate)
+        assert base._fused_weight is not None
+        fused_ptr = base._fused_weight.data_ptr()
         x = torch.randn(tokens, columns, dtype=torch.bfloat16)
 
         layer = from_layer(base, 2, config, ["wk", "weights_proj"])
@@ -193,15 +194,16 @@ def test_indexer_gate_applies_lora_with_fp32_base(default_vllm_config, dist_init
         for _ in range(2):
             weight = torch.randn_like(base.weight) / columns**0.5
             base.weight.weight_loader(base.weight, weight)
-            layer.process_weights_after_loading()
-            assert base._gate_weight_fp32.data_ptr() == gate_ptr
-            base_k, base_gate = base(x)
+            layer.process_weights_after_loading(kpool_gate)
+            assert base._fused_weight.data_ptr() == fused_ptr
+            base_k, base_gate, base_score = base(x)
             assert base_gate.dtype == torch.float32
+            # FP32 accumulation: only the summation order can differ.
             torch.testing.assert_close(
-                base_gate,
-                F.linear(x.float(), weight[dim:].float()),
-                rtol=0,
-                atol=0,
+                base_gate, F.linear(x.double(), weight[dim:].double()).float()
+            )
+            torch.testing.assert_close(
+                base_score, F.linear(x.double(), kpool_gate.double()).float()
             )
             expected_k, expected_gate = base_k.clone(), base_gate.clone()
             for slot in range(2):
@@ -217,7 +219,8 @@ def test_indexer_gate_applies_lora_with_fp32_base(default_vllm_config, dist_init
                 mask = torch.tensor(ids) == slot + 1
                 expected_k[mask] += F.linear(F.linear(x, a[0]), b[0])[mask]
                 expected_gate[mask] += F.linear(F.linear(x, a[1]), b[1]).float()[mask]
-            k, gate = layer(x)
+            k, gate, score = layer(x)
+            assert torch.equal(score, base_score)
             assert gate.dtype == torch.float32
             torch.testing.assert_close(k, expected_k, rtol=0.02, atol=0.02)
             torch.testing.assert_close(gate, expected_gate, rtol=0.02, atol=0.002)

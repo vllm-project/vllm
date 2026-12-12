@@ -265,15 +265,15 @@ class MLAKVBProjWithShardedLoRA(
 
 class Glm5NextIndexerWkWeightsWithLoRA(MergedColumnParallelLinearWithLoRA):
     """Adds the adapter delta to the GLM-5.3-Flash indexer's `k` and FP32
-    head gate."""
+    head gate; the kpool gate score has no adapter."""
 
     def forward(self, input_):
-        k, weights = self.base_layer(input_)
+        k, weights, gate_score = self.base_layer(input_)
         head_dim = k.shape[1]
         delta = self._apply_lora_to_output(
-            input_, k.new_zeros((k.shape[0], head_dim + weights.shape[1]))
+            input_, input_.new_zeros((k.shape[0], head_dim + weights.shape[1]))
         )
-        return k + delta[:, :head_dim], weights + delta[:, head_dim:].float()
+        return k + delta[:, :head_dim], weights + delta[:, head_dim:], gate_score
 
     @classmethod
     def can_replace_layer(
