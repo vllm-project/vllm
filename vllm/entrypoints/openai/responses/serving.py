@@ -513,7 +513,7 @@ class OpenAIServingResponses(GenerateBaseServing):
 
         # Store the input messages.
         if request.store:
-            self.msg_store[request.request_id] = messages
+            self.msg_store[request.response_id] = messages
 
         if request.background:
             created_time = int(time.time())
@@ -542,7 +542,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                         request_metadata,
                         created_time,
                     ),
-                    name=f"create_{request.request_id}",
+                    name=f"create_{response.id}",
                 )
             else:
                 task = asyncio.create_task(
@@ -567,7 +567,7 @@ class OpenAIServingResponses(GenerateBaseServing):
             )
 
             if request.stream:
-                return self.responses_background_stream_generator(request.request_id)
+                return self.responses_background_stream_generator(response.id)
             return response
 
         if request.stream:
@@ -738,7 +738,7 @@ class OpenAIServingResponses(GenerateBaseServing):
             tool.server_label: tool for tool in request.tools if tool.type == "mcp"
         }
         await context.init_tool_sessions(
-            self.tool_server, exit_stack, request.request_id, mcp_tools
+            self.tool_server, exit_stack, request.response_id, mcp_tools
         )
 
     async def responses_full_generator(
@@ -1107,7 +1107,7 @@ class OpenAIServingResponses(GenerateBaseServing):
     ):
         event_deque: deque[StreamingResponsesResponse] = deque()
         new_event_signal = asyncio.Event()
-        self.event_store[request.request_id] = (event_deque, new_event_signal)
+        self.event_store[request.response_id] = (event_deque, new_event_signal)
         generator = self.responses_stream_generator(request, *args, **kwargs)
         try:
             async for event in generator:
@@ -1126,7 +1126,7 @@ class OpenAIServingResponses(GenerateBaseServing):
 
         if isinstance(response, ErrorResponse):
             # If the request has failed, update the status to "failed".
-            response_id = request.request_id
+            response_id = request.response_id
             async with self.response_store_lock:
                 stored_response = self.response_store.get(response_id)
                 assert stored_response is not None
