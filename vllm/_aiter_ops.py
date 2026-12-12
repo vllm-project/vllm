@@ -846,11 +846,12 @@ def _rocm_aiter_mla_decode_fwd_lse_impl(
     q_scale: torch.Tensor | None = None,
     kv_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run non-persistent AITER MLA decode and return natural-log LSE.
+    """Run AITER MLA decode and return natural-log LSE.
 
     gfx942 persistent MLA kernels do not provide an LSE code object. Keeping
     this as a separate op makes that constraint structural: callers that need
-    LSE cannot accidentally forward persistent work metadata.
+    LSE cannot accidentally forward persistent work metadata. Where only the
+    persistent kernels write an LSE (gfx1250), the op plans them itself.
     """
     from aiter.mla import get_meta_param, mla_decode_fwd
 
@@ -863,7 +864,60 @@ def _rocm_aiter_mla_decode_fwd_lse_impl(
         kwargs["q_scale"] = q_scale
         kwargs["kv_scale"] = kv_scale
 
-    if (
+    if rocm_aiter_ops.mla_decode_lse_needs_persistent_plan(
+        q.shape[1], max_seqlen_qo, q.dtype, kv_buffer.dtype
+    ):
+        from aiter import get_mla_metadata_info_v1, get_mla_metadata_v1
+
+        assert kv_indptr is not None and kv_last_page_lens is not None
+        (
+            work_meta_data,
+            work_indptr,
+            work_info_set,
+            reduce_indptr,
+            reduce_final_map,
+            reduce_partial_map,
+        ) = (
+            torch.empty(size, dtype=dtype, device=q.device)
+            for size, dtype in get_mla_metadata_info_v1(
+                qo_indptr.shape[0] - 1,
+                max_seqlen_qo,
+                q.shape[1],
+                q.dtype,
+                kv_buffer.dtype,
+                is_sparse=True,
+            )
+        )
+        get_mla_metadata_v1(
+            qo_indptr,
+            kv_indptr,
+            kv_last_page_lens,
+            q.shape[1],
+            1,
+            True,
+            work_meta_data,
+            work_info_set,
+            work_indptr,
+            reduce_indptr,
+            reduce_final_map,
+            reduce_partial_map,
+            page_size=1,
+            kv_granularity=16,
+            max_seqlen_qo=max_seqlen_qo,
+            uni_seqlen_qo=max_seqlen_qo,
+            fast_mode=True,
+            dtype_q=q.dtype,
+            dtype_kv=kv_buffer.dtype,
+        )
+        kwargs.update(
+            work_meta_data=work_meta_data,
+            work_indptr=work_indptr,
+            work_info_set=work_info_set,
+            reduce_indptr=reduce_indptr,
+            reduce_final_map=reduce_final_map,
+            reduce_partial_map=reduce_partial_map,
+        )
+    elif (
         q.dtype == torch.bfloat16
         and kv_buffer.dtype == torch.bfloat16
         and q.shape[1] == 32
@@ -877,8 +931,7 @@ def _rocm_aiter_mla_decode_fwd_lse_impl(
             kwargs["num_kv_splits_indptr"] = torch.arange(
                 qo_indptr.shape[0], dtype=torch.int32, device=q.device
             )
-
-    if q.dtype == FP8_DTYPE or q.shape[1] in (64, 128):
+    elif q.dtype == FP8_DTYPE or q.shape[1] in (64, 128):
         assert kv_indices is not None
         num_kv_splits, num_kv_splits_indptr = get_meta_param(
             None,
@@ -4728,7 +4781,11 @@ class rocm_aiter_ops:
         q_scale: torch.Tensor | None = None,
         kv_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run MLA decode without persistent metadata and return its LSE."""
+        """Run MLA decode and return its LSE; callers pass no persistent metadata.
+
+        Every query row must have `max_seqlen_qo` tokens: the op plans the
+        persistent kernel with `uni_seqlen_qo=max_seqlen_qo` where it needs one.
+        """
         return torch.ops.vllm.rocm_aiter_mla_decode_fwd_lse(
             q,
             kv_buffer.view(-1, 1, 1, q.shape[-1]),
@@ -4743,6 +4800,38 @@ class rocm_aiter_ops:
             q_scale=q_scale,
             kv_scale=kv_scale,
         )
+
+    @staticmethod
+    @functools.cache
+    def mla_decode_lse_needs_persistent_plan(
+        num_heads: int,
+        max_seqlen_qo: int,
+        q_dtype: torch.dtype,
+        kv_dtype: torch.dtype,
+    ) -> bool:
+        """Whether only AITER's persistent MLA decode returns this shape's LSE.
+
+        MI3xx keeps its nonpersistent kernels. Raises if AITER has neither.
+        """
+        from vllm.platforms.rocm import on_mi3xx
+
+        if on_mi3xx():
+            return False
+        from aiter import get_mla_decode_shape_support
+
+        shape = (num_heads, max_seqlen_qo, q_dtype, kv_dtype)
+        nonpersistent = get_mla_decode_shape_support(
+            *shape, return_lse=True, persistent=False
+        )
+        if nonpersistent.supported is not False:
+            return False
+        support = get_mla_decode_shape_support(*shape, return_lse=True)
+        if support.supported is False:
+            raise NotImplementedError(
+                f"AITER has no MLA decode that returns the LSE for {num_heads} "
+                f"{q_dtype} heads: {'; '.join(support.reasons)}"
+            )
+        return True
 
     @staticmethod
     def per_tensor_quant(

@@ -904,14 +904,14 @@ class ROCMAiterMLASparseMetadataBuilder(
 
         self.num_heads = self.model_config.get_num_attention_heads(parallel_config)
         attention_context = vllm_config.compilation_config.static_forward_context
-        # Sink decode must use AITER's nonpersistent path. In particular,
-        # gfx942 has no persistent+LSE kernel, and its metadata heuristic
-        # terminates for HY-V4's TP1 H64 shape. The Triton sparse MLA kernel
-        # never reads the persistent metadata either.
+        # Sink decode goes through the LSE op, not this builder's persistent
+        # metadata. In particular, gfx942 has no persistent+LSE kernel, and its
+        # metadata heuristic terminates for HY-V4's TP1 H64 shape. The Triton
+        # sparse MLA kernel never reads the persistent metadata either.
         # fp8_ds_mla never reads it either: its forward_mqa branch always
         # routes to aiter's Triton sparse_mla_fwd.
         # DCP attends each layer's local top-k slots, so the per-token KV
-        # lengths differ by layer and need the nonpersistent LSE path.
+        # lengths differ by layer and go through the LSE op instead.
         # HiSparse attends on the hot buffer through the Triton kernel too.
         self._use_persistent_metadata = (
             self.dcp_world_size == 1
@@ -1429,6 +1429,25 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             raise NotImplementedError(
                 "ROCm sparse DCP with indexer dcp_scores requires fp8_ds_mla"
             )
+        if self.dcp_world_size > 1 and self.kv_cache_dtype != "fp8_ds_mla":
+            # Fail at startup if AITER returns no LSE for the gathered heads.
+            dtype = (
+                current_platform.fp8_dtype()
+                if self.kv_cache_dtype.startswith("fp8")
+                else vllm_config.model_config.dtype
+            )
+            if rocm_aiter_ops.mla_decode_lse_needs_persistent_plan(
+                AiterMLAHelper.get_actual_mla_num_heads(
+                    num_heads * self.dcp_world_size
+                ),
+                1,
+                dtype,
+                dtype,
+            ):
+                logger.info_once(
+                    "ROCM_AITER_MLA_SPARSE: DCP decode plans AITER's persistent "
+                    "MLA kernel for its LSE."
+                )
         self.index_epoch: int = _index_epoch(
             self.topk_indices_buffer, self.owns_indexer
         )
