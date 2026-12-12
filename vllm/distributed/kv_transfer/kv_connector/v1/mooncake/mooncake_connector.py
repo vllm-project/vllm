@@ -71,6 +71,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.factory impo
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.te import (
     TransferEngineBackend,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import (
+    StalePeerError,
+    TentTransferBackend,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_registry import (  # noqa: E501
     clear_shared_transfer_engine,
     register_shared_transfer_engine,
@@ -1075,6 +1079,7 @@ class SendTask:
 @dataclass
 class SendResult:
     progress: list[tuple[str, WorkerKey, str, int]] = field(default_factory=list)
+    stale_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1154,7 +1159,14 @@ class MooncakeLayerwiseRequestHandler:
         # thread or depending on another model-thread poll. A failed send must
         # never produce a success ACK; the model thread also fails closed.
         if sends:
-            await asyncio.gather(*(asyncio.wrap_future(send) for send in sends))
+            results = await asyncio.gather(
+                *(asyncio.wrap_future(send) for send in sends)
+            )
+            if error is None:
+                for result in results:
+                    if result.stale_error is not None:
+                        error = result.stale_error
+                        break
         if cancel_ack is None or not cancel_ack.is_set():
             await self._send_completion_ack(transfer_id, worker_key, error)
 
@@ -1230,11 +1242,26 @@ class MooncakeLayerwiseRequestHandler:
                 ),
             )
             if meta.layout_id:
+                if not worker._note_peer_layout_id(meta):
+                    raise ValueError(
+                        f"Peer layout {meta.layout_id} for "
+                        f"{meta.remote_hostname}:{meta.remote_port} "
+                        "is no longer current."
+                    )
                 self._layouts[key] = layout
                 while len(self._layouts) > _MAX_PEER_LAYOUTS:
                     self._layouts.popitem(last=False)
         else:
+            remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+            if meta.layout_id and worker._is_stale_peer_layout(
+                remote_session, meta.layout_id
+            ):
+                raise ValueError(
+                    f"Peer layout {meta.layout_id} for {remote_session} "
+                    "is no longer current."
+                )
             self._layouts.move_to_end(key)
+            worker._touch_peer_layout_id(meta)
         pending: dict[str, str] = {}
         for req_id, (transfer_id, _) in meta.req_blocks.items():
             if (transfer_id, meta.worker_key) in self._ack_contexts:
@@ -2194,6 +2221,15 @@ class MooncakeConnectorWorker:
         self._layout_by_peer: OrderedDict[
             tuple, tuple[list[TransferRegion], list[TransferRegion]]
         ] = OrderedDict()
+        # remote_session ("host:rpc_port") -> last observed peer layout_id.
+        self._peer_layout_ids: OrderedDict[str, int] = OrderedDict()
+        self._evicted_peer_layouts: OrderedDict[str, int] = OrderedDict()
+        self._superseded_peer_layouts: OrderedDict[str, OrderedDict[int, None]] = (
+            OrderedDict()
+        )
+        self._peer_layout_lock = threading.Lock()
+        self._peer_layout_evicted = False
+        self._active_send_layout = threading.local()
         self._kv_layout_id = 0
         # Decode side: worker addresses that echoed the current layout_id.
         self._acked_layout_peers: set[str] = set()
@@ -2775,14 +2811,21 @@ class MooncakeConnectorWorker:
 
                 if len(src_ptrs):
                     remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
-                    transfer_err_msg = await self.sender_loop.run_in_executor(
-                        self._sender_executor,
-                        self._send_blocks,
-                        remote_session,
-                        src_ptrs,
-                        dst_ptrs,
-                        lengths,
-                    )
+                    if self._is_stale_peer_layout(remote_session, meta.layout_id):
+                        transfer_err_msg = (
+                            f"Peer layout {meta.layout_id} for {remote_session} "
+                            "is no longer current."
+                        )
+                    else:
+                        transfer_err_msg = await self.sender_loop.run_in_executor(
+                            self._sender_executor,
+                            self._send_blocks_for_layout,
+                            remote_session,
+                            src_ptrs,
+                            dst_ptrs,
+                            lengths,
+                            meta.layout_id,
+                        )
                     if transfer_err_msg is not None:
                         err_msg = (
                             transfer_err_msg
@@ -3355,9 +3398,25 @@ class MooncakeConnectorWorker:
         total_bytes = int(lengths.sum())
         num_ranges = len(src_ptrs)
         start_time = time.perf_counter()
-        result = self.transfer_backend.transfer_sync_arrays(
-            remote_session, TransferOp.WRITE, src_ptrs, dst_ptrs, lengths
+        active_targets: tuple[tuple[str, int], ...] = (
+            getattr(getattr(self, "_active_send_layout", None), "targets", None) or ()
         )
+        if active_targets and isinstance(self.transfer_backend, TentTransferBackend):
+            result = self.transfer_backend.transfer_sync_arrays(
+                remote_session,
+                TransferOp.WRITE,
+                src_ptrs,
+                dst_ptrs,
+                lengths,
+                is_valid=lambda: all(
+                    not self._is_stale_peer_layout(target_session, target_layout_id)
+                    for target_session, target_layout_id in active_targets
+                ),
+            )
+        else:
+            result = self.transfer_backend.transfer_sync_arrays(
+                remote_session, TransferOp.WRITE, src_ptrs, dst_ptrs, lengths
+            )
         duration = time.perf_counter() - start_time
         if result.num_ranges != num_ranges:
             raise RuntimeError(
@@ -4258,7 +4317,16 @@ class MooncakeConnectorWorker:
         cached = self._prepared_transfer_regions.get(cache_key)
         if cached is not None:
             # A new layout_id can carry a layout this cache already holds.
-            self._remember_peer_layout(meta, cached)
+            if not self._remember_peer_layout(meta, cached):
+                remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+                return (
+                    [],
+                    [],
+                    (
+                        f"Peer layout {meta.layout_id} for {remote_session} "
+                        "is no longer current."
+                    ),
+                )
             return cached
 
         def finish(
@@ -4361,7 +4429,16 @@ class MooncakeConnectorWorker:
             )
         prepared = (local_regions, remote_regions, None)
         self._prepared_transfer_regions[cache_key] = prepared
-        self._remember_peer_layout(meta, prepared)
+        if not self._remember_peer_layout(meta, prepared):
+            remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+            return (
+                [],
+                [],
+                (
+                    f"Peer layout {meta.layout_id} for {remote_session} "
+                    "is no longer current."
+                ),
+            )
         return prepared
 
     def _peer_layout_key(self, meta: MooncakeXferMetadata) -> tuple:
@@ -4374,19 +4451,137 @@ class MooncakeConnectorWorker:
             meta.layout_id,
         )
 
+    def _note_peer_layout_id(self, meta: MooncakeXferMetadata) -> bool:
+        if not meta.layout_id:
+            return True
+        peer_layout_ids = getattr(self, "_peer_layout_ids", None)
+        if peer_layout_ids is None:
+            peer_layout_ids = OrderedDict()
+            self._peer_layout_ids = peer_layout_ids
+        superseded_by_peer = getattr(self, "_superseded_peer_layouts", None)
+        if superseded_by_peer is None:
+            superseded_by_peer = OrderedDict()
+            self._superseded_peer_layouts = superseded_by_peer
+        evicted_layouts = getattr(self, "_evicted_peer_layouts", None)
+        if evicted_layouts is None:
+            evicted_layouts = OrderedDict()
+            self._evicted_peer_layouts = evicted_layouts
+        lock = getattr(self, "_peer_layout_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._peer_layout_lock = lock
+        remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+        backend = getattr(self, "transfer_backend", None)
+        evicted_sessions: list[str] = []
+        with lock:
+            superseded = superseded_by_peer.get(remote_session)
+            if superseded is not None and meta.layout_id in superseded:
+                return False
+            prev_layout_id = peer_layout_ids.get(remote_session)
+            evicted_prev_id = evicted_layouts.pop(remote_session, None)
+            prior_layout_id = (
+                prev_layout_id if prev_layout_id is not None else evicted_prev_id
+            )
+            should_invalidate = False
+            if prior_layout_id is not None and prior_layout_id != meta.layout_id:
+                should_invalidate = True
+                if superseded is None:
+                    superseded = OrderedDict()
+                    superseded_by_peer[remote_session] = superseded
+                superseded[prior_layout_id] = None
+                superseded.move_to_end(prior_layout_id)
+                while len(superseded) > 16:
+                    superseded.popitem(last=False)
+                superseded_by_peer.move_to_end(remote_session)
+                while len(superseded_by_peer) > _MAX_PEER_LAYOUTS:
+                    superseded_by_peer.popitem(last=False)
+            elif prev_layout_id is None and getattr(
+                self, "_peer_layout_evicted", False
+            ):
+                should_invalidate = True
+            peer_layout_ids[remote_session] = meta.layout_id
+            peer_layout_ids.move_to_end(remote_session)
+            while len(peer_layout_ids) > _MAX_PEER_LAYOUTS:
+                evicted_session, evicted_id = peer_layout_ids.popitem(last=False)
+                self._peer_layout_evicted = True
+                evicted_layouts[evicted_session] = evicted_id
+                evicted_layouts.move_to_end(evicted_session)
+                while len(evicted_layouts) > _MAX_PEER_LAYOUTS:
+                    evicted_layouts.popitem(last=False)
+                evicted_sessions.append(evicted_session)
+        if backend is not None:
+            if should_invalidate:
+                backend.invalidate_peer(remote_session)
+            for evicted_session in evicted_sessions:
+                backend.invalidate_peer(evicted_session)
+        return True
+
+    def _is_stale_peer_layout(self, remote_session: str, layout_id: int) -> bool:
+        if not layout_id:
+            return False
+        peer_layout_ids = getattr(self, "_peer_layout_ids", None)
+        if not peer_layout_ids:
+            return False
+        lock = getattr(self, "_peer_layout_lock", None)
+        if lock is not None:
+            with lock:
+                current = peer_layout_ids.get(remote_session)
+        else:
+            current = peer_layout_ids.get(remote_session)
+        return current is None or current != layout_id
+
+    def _send_blocks_for_layout(
+        self,
+        remote_session: str,
+        src_ptrs: NDArray[np.uint64],
+        dst_ptrs: NDArray[np.uint64],
+        lengths: NDArray[np.uint64],
+        layout_id: int,
+    ) -> str | None:
+        if self._is_stale_peer_layout(remote_session, layout_id):
+            return f"Peer layout {layout_id} for {remote_session} is no longer current."
+        active = getattr(self, "_active_send_layout", None)
+        if active is None:
+            active = threading.local()
+            self._active_send_layout = active
+        prev_targets = getattr(active, "targets", None)
+        active.targets = ((remote_session, layout_id),) if layout_id else ()
+        try:
+            return self._send_blocks(remote_session, src_ptrs, dst_ptrs, lengths)
+        except StalePeerError as exc:
+            return str(exc)
+        finally:
+            active.targets = prev_targets
+
     def _remember_peer_layout(
         self,
         meta: MooncakeXferMetadata,
         prepared: tuple[list[TransferRegion], list[TransferRegion], str | None],
-    ) -> None:
+    ) -> bool:
         local_regions, remote_regions, err = prepared
         if err is not None or not meta.layout_id:
-            return
+            return True
+        if not self._note_peer_layout_id(meta):
+            return False
         key = self._peer_layout_key(meta)
         self._layout_by_peer[key] = (local_regions, remote_regions)
         self._layout_by_peer.move_to_end(key)
         while len(self._layout_by_peer) > _MAX_PEER_LAYOUTS:
             self._layout_by_peer.popitem(last=False)
+        return True
+
+    def _touch_peer_layout_id(self, meta: MooncakeXferMetadata) -> None:
+        peer_layout_ids = getattr(self, "_peer_layout_ids", None)
+        if peer_layout_ids is None:
+            return
+        remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+        lock = getattr(self, "_peer_layout_lock", None)
+        if lock is not None:
+            with lock:
+                if remote_session in peer_layout_ids:
+                    peer_layout_ids.move_to_end(remote_session)
+        elif remote_session in peer_layout_ids:
+            peer_layout_ids.move_to_end(remote_session)
 
     def _lookup_peer_layout(
         self, meta: MooncakeXferMetadata
@@ -4395,6 +4590,7 @@ class MooncakeConnectorWorker:
         stored = self._layout_by_peer.get(key)
         if stored is not None:
             self._layout_by_peer.move_to_end(key)
+            self._touch_peer_layout_id(meta)
         return stored
 
     def _build_pull_metadata(
@@ -4993,12 +5189,38 @@ class MooncakeConnectorWorker:
             )
         batch_src = _concat_transfer_arrays(src_chunks)
         if len(batch_src):
-            error = self._send_blocks(
-                session,
-                batch_src,
-                _concat_transfer_arrays(dst_chunks),
-                _concat_transfer_arrays(length_chunks),
-            )
+            layout_targets: list[tuple[str, int]] = []
+            for layer_transfer_task, _, _, _ in planned_transfers:
+                task_meta = layer_transfer_task.destination.meta
+                task_session = f"{task_meta.remote_hostname}:{task_meta.remote_port}"
+                if self._is_stale_peer_layout(task_session, task_meta.layout_id):
+                    return SendResult(
+                        stale_error=(
+                            f"Peer layout {task_meta.layout_id} for {task_session} "
+                            "is no longer current."
+                        )
+                    )
+                if task_meta.layout_id:
+                    pair = (task_session, task_meta.layout_id)
+                    if pair not in layout_targets:
+                        layout_targets.append(pair)
+            active = getattr(self, "_active_send_layout", None)
+            if active is None:
+                active = threading.local()
+                self._active_send_layout = active
+            prev_targets = getattr(active, "targets", None)
+            active.targets = tuple(layout_targets)
+            try:
+                error = self._send_blocks(
+                    session,
+                    batch_src,
+                    _concat_transfer_arrays(dst_chunks),
+                    _concat_transfer_arrays(length_chunks),
+                )
+            except StalePeerError as exc:
+                return SendResult(stale_error=str(exc))
+            finally:
+                active.targets = prev_targets
             if error is not None:
                 raise RuntimeError(error)
         return result
@@ -5023,6 +5245,12 @@ class MooncakeConnectorWorker:
                     "Layerwise send failed; DMA drain is unconfirmed"
                 ) from exc
             else:
+                if result.stale_error is not None:
+                    for task in tasks:
+                        state = self.requests_to_send.get(task.transfer_id)
+                        if state is not None and state.error is None:
+                            state.error = result.stale_error
+                    continue
                 for transfer_id, worker_key, layer_name, end in result.progress:
                     self.requests_to_send[transfer_id].sent_tokens[
                         worker_key, layer_name
@@ -5145,6 +5373,12 @@ class MooncakeConnectorWorker:
                     continue
                 remote_kv_cache_names = destination.layout.remote_kv_cache_names
                 session = f"{meta.remote_hostname}:{meta.remote_port}"
+                if self._is_stale_peer_layout(session, meta.layout_id):
+                    state.error = (
+                        f"Peer layout {meta.layout_id} for {session} "
+                        "is no longer current."
+                    )
+                    break
                 try:
                     for layer_index in state.available_tokens:
                         for kv_cache_name in remote_kv_cache_names.get(layer_index, ()):

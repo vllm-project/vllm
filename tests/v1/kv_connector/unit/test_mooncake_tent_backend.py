@@ -22,6 +22,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.factory impo
     resolve_transfer_engine,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import (
+    StalePeerError,
     TentTransferBackend,
     _import_tent_module,
 )
@@ -575,3 +576,633 @@ def test_factory_builds_tent_backend(engine) -> None:
     )
     assert isinstance(backend, TentTransferBackend)
     assert backend.rpc_port == 15012
+
+
+def test_max_cached_segments_validation(engine) -> None:
+    for bad_limit in (0, -1, True, 1.5):
+        with pytest.raises(RuntimeError, match="max_cached_segments"):
+            TentTransferBackend(
+                hostname="127.0.0.1",
+                protocol="tcp",
+                device_name="",
+                max_cached_segments=bad_limit,  # type: ignore[arg-type]
+            )
+
+
+def test_failed_open_segment_releases_open_lock_and_allows_retry(monkeypatch) -> None:
+    attempts = 0
+
+    class FlakyOpenEngine(Engine):
+        def open_segment(self, peer: str) -> Segment:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("peer unreachable")
+            return super().open_segment(peer)
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(FlakyOpenEngine))
+    backend = make_backend()
+    backend._engine.statuses = [Status.COMPLETED] * 2
+
+    with pytest.raises(RuntimeError, match="peer unreachable"):
+        backend.transfer("peer", TransferOp.WRITE, two_ranges())
+    assert backend._open_locks == {}
+    assert backend._segments == {}
+
+    events = backend.transfer("peer", TransferOp.WRITE, two_ranges())
+    assert [event.state for event in events] == [TransferState.COMPLETED] * 2
+    assert backend._engine.opened == ["peer"]
+    assert backend._open_locks == {}
+
+
+def test_concurrent_open_waiters_survive_first_open_failure(monkeypatch) -> None:
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    attempts = 0
+
+    class ContendedOpenEngine(Engine):
+        def open_segment(self, peer: str) -> Segment:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                first_entered.set()
+                assert release_first.wait(timeout=2.0)
+                raise RuntimeError("transient open failure")
+            return super().open_segment(peer)
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(ContendedOpenEngine))
+    backend = make_backend()
+    backend._engine.statuses = [Status.COMPLETED] * 2
+
+    outcomes: dict[str, Any] = {}
+
+    def run(name: str) -> None:
+        try:
+            outcomes[name] = [
+                e.state
+                for e in backend.transfer("peer", TransferOp.WRITE, two_ranges())
+            ]
+        except Exception as err:
+            outcomes[name] = err
+
+    t1 = threading.Thread(target=run, args=("first",))
+    t2 = threading.Thread(target=run, args=("second",))
+    t1.start()
+    assert first_entered.wait(timeout=2.0)
+    t2.start()
+    # Wait until t2 registers as a waiter on the same per-peer open lock.
+    deadline = threading.Event()
+    for _ in range(100):
+        with backend._segment_lock:
+            open_entry = backend._open_locks.get("peer")
+            if open_entry is not None and open_entry.waiters == 2:
+                break
+        deadline.wait(0.01)
+    release_first.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+
+    assert isinstance(outcomes["first"], RuntimeError)
+    assert outcomes["second"] == [TransferState.COMPLETED] * 2
+    assert backend._open_locks == {}
+    assert backend._engine.opened == ["peer"]
+
+
+def test_terminal_failure_invalidates_segment_and_reopens_fresh_handle(
+    monkeypatch,
+) -> None:
+    seen_handles: list[Segment] = []
+
+    class TrackingEngine(Engine):
+        def transfer_sync_arrays(
+            self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
+        ):
+            seen_handles.append(target_id)
+            return super().transfer_sync_arrays(
+                src, dst, lengths, target_id, opcode, timeout_ms
+            )
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(TrackingEngine))
+    backend = make_backend()
+    backend._engine.statuses = [Status.COMPLETED, Status.FAILED]
+
+    events = backend.transfer("peer", TransferOp.WRITE, two_ranges())
+    assert events[1].state is TransferState.FAILED
+    assert backend._engine.closed == ["peer"]
+    assert "peer" not in backend._segments
+
+    backend._engine.statuses = [Status.COMPLETED, Status.COMPLETED]
+    events = backend.transfer("peer", TransferOp.WRITE, two_ranges())
+    assert [event.state for event in events] == [TransferState.COMPLETED] * 2
+    assert backend._engine.opened == ["peer", "peer"]
+    assert seen_handles[0] is not seen_handles[1]
+
+
+def test_invalidate_peer_defers_close_until_inflight_transfer_finishes(
+    monkeypatch,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    reopen_started = threading.Event()
+    seen_handles: list[int] = []
+    closed_handles: list[int] = []
+
+    class SegmentManagerEngine(Engine):
+        """Models TENT's SegmentManager: open_segment returns the same integer
+        SegmentID until close_segment removes that peer name."""
+
+        def __init__(self, config_path: str) -> None:
+            super().__init__(config_path)
+            self._lock = threading.Lock()
+            self._next_id = 1
+            self._name_to_id: dict[str, int] = {}
+            self._id_to_name: dict[int, str] = {}
+
+        def open_segment(self, peer: str) -> int:
+            with self._lock:
+                self.opened.append(peer)
+                if peer in self._name_to_id:
+                    return self._name_to_id[peer]
+                seg_id = self._next_id
+                self._next_id += 1
+                self._name_to_id[peer] = seg_id
+                self._id_to_name[seg_id] = peer
+                return seg_id
+
+        def close_segment(self, segment: int) -> None:
+            with self._lock:
+                peer = self._id_to_name.pop(segment)
+                self._name_to_id.pop(peer, None)
+                self.closed.append(peer)
+                closed_handles.append(segment)
+
+        def transfer_sync_arrays(
+            self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
+        ):
+            with self._lock:
+                if target_id not in self._id_to_name:
+                    raise RuntimeError(f"closed SegmentID {target_id}")
+                seen_handles.append(target_id)
+                call_num = len(seen_handles)
+            if call_num == 1:
+                entered.set()
+                assert release.wait(timeout=2.0)
+            with self._lock:
+                if target_id not in self._id_to_name:
+                    raise RuntimeError(f"SegmentID {target_id} closed in flight")
+            return np.asarray([Status.COMPLETED] * len(src), dtype=np.uint8)
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(SegmentManagerEngine))
+    backend = make_backend()
+
+    t1_errors: list[Exception] = []
+    t2_results: list[list[TransferState]] = []
+    t2_errors: list[Exception] = []
+
+    def run_t1() -> None:
+        try:
+            backend.transfer("peer", TransferOp.WRITE, two_ranges())
+        except Exception as err:
+            t1_errors.append(err)
+
+    def run_t2() -> None:
+        reopen_started.set()
+        try:
+            events = backend.transfer("peer", TransferOp.WRITE, two_ranges())
+            t2_results.append([e.state for e in events])
+        except Exception as err:
+            t2_errors.append(err)
+
+    t1 = threading.Thread(target=run_t1)
+    t1.start()
+    assert entered.wait(timeout=2.0)
+
+    # Invalidate while t1 still holds SegmentID 1; it must not close yet.
+    backend.invalidate_peer("peer")
+    assert closed_handles == []
+
+    # A second transfer for the same peer must wait for SegmentID 1 to close
+    # before reopening, rather than colliding on the same SegmentID.
+    t2 = threading.Thread(target=run_t2)
+    t2.start()
+    assert reopen_started.wait(timeout=2.0)
+    t2.join(timeout=0.05)
+    assert t2.is_alive()
+    assert backend._engine.opened == ["peer"]
+    assert closed_handles == []
+
+    # Once t1 finishes, SegmentID 1 closes and t2 opens fresh SegmentID 2.
+    release.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert t1_errors == []
+    assert t2_errors == []
+    assert t2_results == [[TransferState.COMPLETED] * 2]
+    assert seen_handles == [1, 2]
+    assert closed_handles == [1]
+    assert "peer" in backend._segments
+
+    backend.shutdown()
+    assert closed_handles == [1, 2]
+
+
+def test_invalidate_peer_during_open_segment_does_not_cache_stale_handle(
+    monkeypatch,
+) -> None:
+    in_open = threading.Event()
+    release_open = threading.Event()
+    closed_handles: list[Segment] = []
+    seen_handles: list[Segment] = []
+
+    class SlowOpenEngine(Engine):
+        def open_segment(self, peer: str) -> Segment:
+            seg = super().open_segment(peer)
+            if len(self.opened) == 1:
+                in_open.set()
+                assert release_open.wait(timeout=2.0)
+            return seg
+
+        def transfer_sync_arrays(
+            self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
+        ):
+            seen_handles.append(target_id)
+            return np.asarray([Status.COMPLETED] * len(src), dtype=np.uint8)
+
+        def close_segment(self, segment: Segment) -> None:
+            closed_handles.append(segment)
+            super().close_segment(segment)
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(SlowOpenEngine))
+    backend = make_backend()
+
+    t1 = threading.Thread(
+        target=backend.transfer, args=("peer", TransferOp.WRITE, two_ranges())
+    )
+    t1.start()
+    assert in_open.wait(timeout=2.0)
+
+    backend.invalidate_peer("peer")
+    release_open.set()
+    t1.join(timeout=2.0)
+
+    # The stale handle opened across invalidate_peer must not stay cached.
+    assert "peer" not in backend._segments
+    assert closed_handles == [seen_handles[0]]
+
+    backend.transfer("peer", TransferOp.WRITE, two_ranges())
+    assert backend._engine.opened == ["peer", "peer"]
+    assert seen_handles[1] is not seen_handles[0]
+
+
+def test_lru_evicts_and_closes_idle_segments_above_capacity(engine) -> None:
+    backend = TentTransferBackend(
+        hostname="127.0.0.1",
+        protocol="tcp",
+        device_name="",
+        max_cached_segments=2,
+    )
+    backend._engine.statuses = [Status.COMPLETED] * 2
+
+    backend.transfer("peer-1", TransferOp.WRITE, two_ranges())
+    backend.transfer("peer-2", TransferOp.WRITE, two_ranges())
+    # Touch peer-1 so peer-2 becomes least-recently-used.
+    backend.transfer("peer-1", TransferOp.WRITE, two_ranges())
+    backend.transfer("peer-3", TransferOp.WRITE, two_ranges())
+
+    assert backend._engine.closed == ["peer-2"]
+    assert list(backend._segments.keys()) == ["peer-1", "peer-3"]
+
+    backend.shutdown()
+    assert backend._engine.closed == ["peer-2", "peer-1", "peer-3"]
+
+
+def test_lru_eviction_defers_close_and_serializes_reopen_for_inflight_peer(
+    monkeypatch,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    closed_handles: list[int] = []
+    seen_handles: list[tuple[str, int]] = []
+
+    class BlockingSegmentManagerEngine(Engine):
+        def __init__(self, config_path: str) -> None:
+            super().__init__(config_path)
+            self._lock = threading.Lock()
+            self._next_id = 1
+            self._name_to_id: dict[str, int] = {}
+            self._id_to_name: dict[int, str] = {}
+
+        def open_segment(self, peer: str) -> int:
+            with self._lock:
+                self.opened.append(peer)
+                if peer in self._name_to_id:
+                    return self._name_to_id[peer]
+                seg_id = self._next_id
+                self._next_id += 1
+                self._name_to_id[peer] = seg_id
+                self._id_to_name[seg_id] = peer
+                return seg_id
+
+        def close_segment(self, segment: int) -> None:
+            with self._lock:
+                peer = self._id_to_name.pop(segment)
+                self._name_to_id.pop(peer, None)
+                self.closed.append(peer)
+                closed_handles.append(segment)
+
+        def transfer_sync_arrays(
+            self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
+        ):
+            with self._lock:
+                peer = self._id_to_name[target_id]
+                seen_handles.append((peer, target_id))
+                is_first_peer1 = peer == "peer-1" and target_id == 1
+            if is_first_peer1:
+                entered.set()
+                assert release.wait(timeout=2.0)
+            with self._lock:
+                assert target_id in self._id_to_name
+            return np.asarray([Status.COMPLETED] * len(src), dtype=np.uint8)
+
+    monkeypatch.setitem(
+        sys.modules, "tent", fake_tent_module(BlockingSegmentManagerEngine)
+    )
+    backend = TentTransferBackend(
+        hostname="127.0.0.1",
+        protocol="tcp",
+        device_name="",
+        max_cached_segments=1,
+    )
+
+    t1 = threading.Thread(
+        target=backend.transfer, args=("peer-1", TransferOp.WRITE, two_ranges())
+    )
+    t1.start()
+    assert entered.wait(timeout=2.0)
+
+    # Opening peer-2 evicts peer-1 from the cache, but peer-1 stays open until
+    # t1 completes.
+    backend.transfer("peer-2", TransferOp.WRITE, two_ranges())
+    assert list(backend._segments.keys()) == ["peer-2"]
+    assert closed_handles == []
+
+    # Reopening peer-1 while its evicted SegmentID 1 is still draining waits
+    # for close_segment(1) before acquiring a fresh SegmentID.
+    t2_errors: list[Exception] = []
+
+    def run_reopen() -> None:
+        try:
+            backend.transfer("peer-1", TransferOp.WRITE, two_ranges())
+        except Exception as err:
+            t2_errors.append(err)
+
+    t2 = threading.Thread(target=run_reopen)
+    t2.start()
+    t2.join(timeout=0.05)
+    assert t2.is_alive()
+
+    release.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert t2_errors == []
+    assert closed_handles == [1, 2]
+    assert seen_handles == [("peer-1", 1), ("peer-2", 2), ("peer-1", 3)]
+
+
+def test_pinned_segment_after_engine_error_stays_open_until_shutdown(engine) -> None:
+    backend = make_backend()
+    backend._engine.submit_error = RuntimeError(
+        "waitTransfer timed out after 5000 ms; do not reuse them"
+    )
+    with pytest.raises(RuntimeError, match="do not reuse them"):
+        backend.transfer("peer", TransferOp.WRITE, two_ranges())
+
+    # Invalidating a pinned handle cannot close or reopen it before shutdown,
+    # and subsequent transfers fail loudly instead of reusing stale metadata.
+    backend.invalidate_peer("peer")
+    assert backend._engine.closed == []
+    assert "peer" in backend._segments
+
+    backend._engine.submit_error = None
+    backend._engine.statuses = [Status.COMPLETED] * 2
+    with pytest.raises(RuntimeError, match="cannot be reopened until shutdown"):
+        backend.transfer("peer", TransferOp.WRITE, two_ranges())
+    assert backend._engine.opened == ["peer"]
+    assert backend._engine.closed == []
+
+    backend.shutdown()
+    assert backend._engine.closed == ["peer"]
+    # Second shutdown is a no-op (no double close).
+    backend.shutdown()
+    assert backend._engine.closed == ["peer"]
+
+
+def test_invalidated_inflight_transfer_that_pins_wakes_waiter_with_error(
+    monkeypatch,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    class HangingErrorEngine(Engine):
+        def transfer_sync_arrays(
+            self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
+        ):
+            entered.set()
+            assert release.wait(timeout=2.0)
+            raise RuntimeError(
+                "waitTransfer timed out after 5000 ms; do not reuse them"
+            )
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(HangingErrorEngine))
+    backend = make_backend()
+
+    t1_errors: list[Exception] = []
+    t2_errors: list[Exception] = []
+
+    def run(bucket: list[Exception]) -> None:
+        try:
+            backend.transfer("peer", TransferOp.WRITE, two_ranges())
+        except Exception as err:
+            bucket.append(err)
+
+    t1 = threading.Thread(target=run, args=(t1_errors,))
+    t1.start()
+    assert entered.wait(timeout=2.0)
+
+    # Invalidate while t1 is in flight, then queue t2 behind close_segment.
+    backend.invalidate_peer("peer")
+    t2 = threading.Thread(target=run, args=(t2_errors,))
+    t2.start()
+    t2.join(timeout=0.05)
+    assert t2.is_alive()
+
+    # t1 fails with an undrained error and pins the invalidated handle; t2 must
+    # wake up with an error rather than hanging or reusing the stale handle.
+    release.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert len(t1_errors) == 1
+    assert "do not reuse them" in str(t1_errors[0])
+    assert len(t2_errors) == 1
+    assert "cannot be reopened until shutdown" in str(t2_errors[0])
+    assert backend._engine.opened == ["peer"]
+    assert backend._engine.closed == []
+
+    backend.shutdown()
+    assert backend._engine.closed == ["peer"]
+
+
+def test_presubmit_error_does_not_pin_segment(engine) -> None:
+    backend = make_backend()
+    backend._engine.submit_error = RuntimeError("TooManyRequests: No free batch slot")
+    with pytest.raises(RuntimeError, match="No free batch slot"):
+        backend.transfer("peer", TransferOp.WRITE, two_ranges())
+
+    # Pre-submit errors leave no pending descriptors, so invalidation closes
+    # the cached handle immediately and the next transfer reopens cleanly.
+    backend.invalidate_peer("peer")
+    assert backend._engine.closed == ["peer"]
+    assert "peer" not in backend._segments
+
+    backend._engine.submit_error = None
+    backend._engine.statuses = [Status.COMPLETED] * 2
+    events = backend.transfer("peer", TransferOp.WRITE, two_ranges())
+    assert [e.state for e in events] == [TransferState.COMPLETED] * 2
+    assert backend._engine.opened == ["peer", "peer"]
+
+
+def test_is_valid_rejects_transfers_invalidated_during_open_segment(
+    monkeypatch,
+) -> None:
+    in_open = threading.Event()
+    release_open = threading.Event()
+    submitted: list[Any] = []
+    valid = True
+
+    class SlowOpenEngine(Engine):
+        def open_segment(self, peer: str) -> Segment:
+            seg = super().open_segment(peer)
+            in_open.set()
+            assert release_open.wait(timeout=2.0)
+            return seg
+
+        def transfer_sync_arrays(
+            self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
+        ):
+            submitted.append(target_id)
+            return np.asarray([Status.COMPLETED] * len(src), dtype=np.uint8)
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(SlowOpenEngine))
+    backend = make_backend()
+    src = np.asarray([1], dtype=np.uint64)
+    dst = np.asarray([2], dtype=np.uint64)
+    lengths = np.asarray([16], dtype=np.uint64)
+
+    errors: list[Exception] = []
+
+    def run() -> None:
+        try:
+            backend.transfer_sync_arrays(
+                "peer",
+                TransferOp.WRITE,
+                src,
+                dst,
+                lengths,
+                is_valid=lambda: valid,
+            )
+        except Exception as err:
+            errors.append(err)
+
+    t1 = threading.Thread(target=run)
+    t2 = threading.Thread(target=run)
+    t1.start()
+    assert in_open.wait(timeout=2.0)
+    t2.start()
+    # Wait until t2 queues on the same per-peer open lock.
+    waiter = threading.Event()
+    for _ in range(100):
+        with backend._segment_lock:
+            open_entry = backend._open_locks.get("peer")
+            if open_entry is not None and open_entry.waiters == 2:
+                break
+        waiter.wait(0.01)
+
+    # Invalidate the layout while t1 is inside open_segment and t2 is queued.
+    valid = False
+    backend.invalidate_peer("peer")
+    release_open.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+
+    assert len(errors) == 2
+    assert all(isinstance(err, StalePeerError) for err in errors)
+    assert submitted == []
+    assert backend._engine.opened == ["peer"]
+    assert backend._engine.closed == ["peer"]
+    assert backend._segments == {}
+    assert backend._open_locks == {}
+
+
+def test_is_valid_rechecked_after_eviction_close_before_submit(monkeypatch) -> None:
+    closing_evicted = threading.Event()
+    release_close = threading.Event()
+    submitted: list[Any] = []
+    valid = True
+
+    class SlowEvictCloseEngine(Engine):
+        def close_segment(self, segment: Segment) -> None:
+            if segment.peer == "peer-1":
+                closing_evicted.set()
+                assert release_close.wait(timeout=2.0)
+            super().close_segment(segment)
+
+        def transfer_sync_arrays(
+            self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
+        ):
+            submitted.append(target_id.peer)
+            return np.asarray([Status.COMPLETED] * len(src), dtype=np.uint8)
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(SlowEvictCloseEngine))
+    backend = TentTransferBackend(
+        hostname="127.0.0.1",
+        protocol="tcp",
+        device_name="",
+        max_cached_segments=1,
+    )
+    src = np.asarray([1], dtype=np.uint64)
+    dst = np.asarray([2], dtype=np.uint64)
+    lengths = np.asarray([16], dtype=np.uint64)
+
+    backend.transfer_sync_arrays("peer-1", TransferOp.WRITE, src, dst, lengths)
+    assert submitted == ["peer-1"]
+
+    errors: list[Exception] = []
+
+    def run_peer2() -> None:
+        try:
+            backend.transfer_sync_arrays(
+                "peer-2",
+                TransferOp.WRITE,
+                src,
+                dst,
+                lengths,
+                is_valid=lambda: valid,
+            )
+        except Exception as err:
+            errors.append(err)
+
+    t = threading.Thread(target=run_peer2)
+    t.start()
+    assert closing_evicted.wait(timeout=2.0)
+
+    # While peer-2's acquire is blocked closing evicted peer-1, invalidate peer-2.
+    valid = False
+    backend.invalidate_peer("peer-2")
+    release_close.set()
+    t.join(timeout=2.0)
+
+    assert len(errors) == 1
+    assert isinstance(errors[0], StalePeerError)
+    assert submitted == ["peer-1"]
+    assert backend._engine.closed == ["peer-1", "peer-2"]
+    assert backend._segments == {}
