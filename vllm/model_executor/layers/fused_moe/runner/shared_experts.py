@@ -44,6 +44,7 @@ class SharedExperts(torch.nn.Module):
         moe_config: FusedMoEConfig,
         enable_dbo: bool,
         mk_can_overlap_shared_experts: Callable[[], bool],
+        overlap_in_graphs_only: Callable[[], bool] = lambda: False,
     ):
         super().__init__()
 
@@ -57,6 +58,9 @@ class SharedExperts(torch.nn.Module):
         self._moe_config = moe_config
 
         self._mk_can_overlap_shared_experts = mk_can_overlap_shared_experts
+        # Outside a CUDA graph the fork and the join are host time on every
+        # layer, which can exceed what the overlap returns.
+        self._overlap_in_graphs_only = overlap_in_graphs_only
 
         # With fully-sharded LoRA the shared experts' LoRA layers issue TP
         # collectives themselves, so they must not run on the aux stream
@@ -132,6 +136,10 @@ class SharedExperts(torch.nn.Module):
             and self._stream is not None
             and hidden_states.shape[0]
             <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+            and (
+                not self._overlap_in_graphs_only()
+                or torch.cuda.is_current_stream_capturing()
+            )
         )
 
         if should_run_shared_in_aux_stream:
@@ -168,6 +176,13 @@ class SharedExperts(torch.nn.Module):
     @property
     def _output_idx(self) -> int:
         return dbo_current_ubatch_id() if self.enable_dbo else 0
+
+    def peek_output(self) -> torch.Tensor:
+        """The tensor `output` will hand out; its content is final once the
+        shared experts ran (`wait`, if they were enqueued)."""
+        output = self._output[self._output_idx]
+        assert output is not None
+        return output
 
     @property
     def output(self) -> torch.Tensor:
