@@ -193,6 +193,22 @@ class DeepseekSparseSWABackend(AttentionBackend):
         return DeepseekSparseSWAMetadataBuilder
 
 
+# Keep gathered bf16 prefill KV workspace strictly below 2 GiB (INT32_MAX bytes),
+# ensuring both signed int32 element offsets and uint32/TMA byte offsets stay safe.
+_MAX_PREFILL_KV_WORKSPACE_BYTES = (1 << 31) - 1
+
+
+def max_prefill_kv_workspace_rows(
+    single_req_m: int,
+    prefill_chunk_size: int,
+    head_dim: int = 512,
+    dtype_bytes: int = 2,
+) -> int:
+    """Upper bound on rows packed into one gathered bf16 prefill KV workspace."""
+    max_safe_rows = _MAX_PREFILL_KV_WORKSPACE_BYTES // (head_dim * dtype_bytes)
+    return max(single_req_m, min(prefill_chunk_size * single_req_m, max_safe_rows))
+
+
 @dataclass
 class DeepseekSparseSWAMetadata:
     block_table: torch.Tensor
@@ -269,6 +285,7 @@ class DeepseekSparseSWAMetadata:
         compress_ratio: int,
         prefill_chunk_size: int,
         has_compressed: bool | None = None,
+        head_dim: int = 512,
     ) -> list[tuple[int, int, int, int]]:
         if self.num_prefills == 0:
             return []
@@ -290,10 +307,13 @@ class DeepseekSparseSWAMetadata:
         # prefix pool is bounded by ceil(max_model_len / compress_ratio). The
         # CPU gather lengths below are this upper bound, for chunk planning
         # only; the kernels use the exact per-request values.
-        max_workspace_area = prefill_chunk_size * (
+        single_req_m = (
             (cdiv(self.prefill_max_model_len, compress_ratio) if has_compressed else 0)
             + self.prefill_window_size
             + self.prefill_max_num_batched_tokens
+        )
+        max_workspace_area = max_prefill_kv_workspace_rows(
+            single_req_m, prefill_chunk_size, head_dim=head_dim
         )
         prefix_lens_cpu = self.prefill_seq_lens_cpu - self.prefill_query_lens_cpu
         gather_lens_cpu = self.prefill_query_lens_cpu + torch.clamp(
@@ -385,8 +405,11 @@ class ComputePrefillMetadataKernel(
         prefix_len = seq_len - query_len
         # Context below replay_start has no window KV (SWA bounded replay).
         replay_start = tl.load(replay_start_ptr + num_decodes + safe_offset, mask=mask)
-        visible_prefix = tl.maximum(prefix_len - replay_start, 0)
-        gather_len = query_len + tl.minimum(visible_prefix, window_size - 1)
+        first = tl.maximum(
+            tl.maximum(replay_start, 0),
+            prefix_len - window_size + 1,
+        )
+        gather_len = tl.where(query_len > 0, tl.maximum(seq_len - first, 0), 0)
 
         tl.store(prefill_gather_lens_ptr + offset, gather_len, mask=mask)
 
@@ -1085,7 +1108,7 @@ def _compute_swa_indices_and_lens_kernel(
         for i in range(0, index_width, TRITON_BLOCK_SIZE):
             offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
             tl.store(
-                swa_indices_ptr + pid * swa_indices_stride + offset,
+                swa_indices_ptr + pid.to(tl.int64) * swa_indices_stride + offset,
                 -1,
                 mask=offset < index_width,
             )
@@ -1116,24 +1139,28 @@ def _compute_swa_indices_and_lens_kernel(
     start_pos = tl.maximum(start_pos, tl.load(replay_start_ptr + req_idx))
     end_pos = pos + right + 1
 
-    swa_len = end_pos - start_pos
+    swa_len = tl.maximum(end_pos - start_pos, 0)
     tl.store(swa_lens_ptr + pid, swa_len)
 
+    req_row_offset = req_idx.to(tl.int64) * block_table_stride
     for i in range(0, index_width, TRITON_BLOCK_SIZE):
         offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
 
         pos_offset = start_pos + offset
         block_indices = pos_offset // block_size
+        in_bounds = (offset < swa_len) & (pos_offset >= 0) & (pos_offset < end_pos)
+        safe_block_indices = tl.where(in_bounds, block_indices, 0)
         block_numbers = tl.load(
-            block_table_ptr + req_idx * block_table_stride + block_indices,
-            mask=pos_offset < end_pos,
+            block_table_ptr + req_row_offset + safe_block_indices,
+            mask=in_bounds,
+            other=0,
         )
         block_offsets = pos_offset % block_size
         slot_ids = block_numbers * block_size + block_offsets
 
-        slot_ids = tl.where(offset < swa_len, slot_ids, -1)
+        slot_ids = tl.where(in_bounds, slot_ids, -1)
         tl.store(
-            swa_indices_ptr + pid * swa_indices_stride + offset,
+            swa_indices_ptr + pid.to(tl.int64) * swa_indices_stride + offset,
             slot_ids,
             mask=offset < index_width,
         )
@@ -1286,7 +1313,7 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
             for i in range(0, index_width, TRITON_BLOCK_SIZE):
                 offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
                 tl.store(
-                    swa_indices_ptr + pid * swa_indices_stride + offset,
+                    swa_indices_ptr + pid.to(tl.int64) * swa_indices_stride + offset,
                     -1,
                     mask=offset < index_width,
                 )
@@ -1305,24 +1332,28 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
         start_pos = tl.maximum(prefix_len - window_size, 0)
         end_pos = seq_len
 
-        swa_len = end_pos - start_pos
+        swa_len = tl.maximum(end_pos - start_pos, 0)
         tl.store(swa_lens_ptr + pid, swa_len)
 
+        req_row_offset = req_idx.to(tl.int64) * block_table_stride
         for i in range(0, index_width, TRITON_BLOCK_SIZE):
             offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
 
             pos_offset = start_pos + offset
             block_indices = pos_offset // block_size
+            in_bounds = (offset < swa_len) & (pos_offset >= 0) & (pos_offset < end_pos)
+            safe_block_indices = tl.where(in_bounds, block_indices, 0)
             block_numbers = tl.load(
-                block_table_ptr + req_idx * block_table_stride + block_indices,
-                mask=pos_offset < end_pos,
+                block_table_ptr + req_row_offset + safe_block_indices,
+                mask=in_bounds,
+                other=0,
             )
             block_offsets = pos_offset % block_size
             slot_ids = block_numbers * block_size + block_offsets
 
-            slot_ids = tl.where(offset < swa_len, slot_ids, -1)
+            slot_ids = tl.where(in_bounds, slot_ids, -1)
             tl.store(
-                swa_indices_ptr + pid * swa_indices_stride + offset,
+                swa_indices_ptr + pid.to(tl.int64) * swa_indices_stride + offset,
                 slot_ids,
                 mask=offset < index_width,
             )

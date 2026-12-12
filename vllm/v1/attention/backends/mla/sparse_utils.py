@@ -213,10 +213,19 @@ class ConvertReqIndexToGlobalIndexKernel(
 
         # Guard block_table access
         valid_block = (block_id < max_num_blocks_per_req) & (block_id >= 0)
-        bt_ptr = block_table_ptr + req * bt_stride0 + block_id * bt_stride1
+        safe_block_id = tl.where(valid_block, block_id, 0)
+        bt_ptr = (
+            block_table_ptr
+            + req.to(tl.int64) * bt_stride0
+            + safe_block_id.to(tl.int64) * bt_stride1
+        )
         is_invalid_tok |= ~valid_block | (is_remote & ~is_prefill)
         base = tl.load(bt_ptr, mask=valid_block & ~is_prefill & ~is_remote, other=0)
-        out_val = base * BLOCK_STRIDE_ROWS + inblock_off
+        out_val_i64 = base.to(tl.int64) * BLOCK_STRIDE_ROWS + inblock_off.to(tl.int64)
+        is_invalid_tok |= (
+            (base < 0) | (out_val_i64 < 0) | (out_val_i64 > 0x7FFFFFFF)
+        ) & ~is_prefill
+        out_val = out_val_i64.to(tl.int32)
 
         # Override with prefill output if prefill is enabled
         if HAS_PREFILL:
