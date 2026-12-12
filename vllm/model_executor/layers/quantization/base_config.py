@@ -336,6 +336,17 @@ def resolve_quant_method(
     from vllm.platforms import current_platform
 
     online_config = quant_config.online_quantization_config
+    quantization_args = None
+    if online_config is not None:
+        quantization_args = online_config.args
+    else:
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none()
+        model_config = vllm_config.model_config if vllm_config is not None else None
+        quantization_args = (
+            model_config.quantization_config if model_config is not None else None
+        )
     # Online quantization supports LinearBase, RoutedExperts, and a
     # ParallelLMHead selected by quantization_config.targets. Embeddings keep
     # their checkpoint quantization method.
@@ -357,6 +368,18 @@ def resolve_quant_method(
     if online_target is not None:
         current_platform.verify_quantization("online")
 
+    ignored = False
+    if quantization_args is not None and hasattr(quantization_args, "ignore"):
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            is_layer_skipped,
+        )
+
+        ignored = is_layer_skipped(
+            prefix,
+            quantization_args.ignore,
+            quant_config.packed_modules_mapping,
+        )
+
     # With an online target, the checkpoint method is never used for compute: it
     # is either a dequantization source or discarded in favour of the online
     # method (all paths below return the online method or raise). It therefore
@@ -367,7 +390,10 @@ def resolve_quant_method(
             if online_target is not None
             else nullcontext()
         ),
-        layer_target_spec_scope(target_spec if online_target is None else None),
+        layer_target_spec_scope(
+            target_spec if online_target is None else None,
+            ignored=ignored,
+        ),
     ):
         # A `targets` spec without a weight key overrides the activation of the
         # checkpoint method.

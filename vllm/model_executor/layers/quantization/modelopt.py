@@ -11,7 +11,11 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
-from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.config.quantization import (
+    QuantizationConfigArgs,
+    QuantSpec,
+    user_activation_override,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearLayerConfig,
@@ -949,12 +953,19 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         self.uses_input_scales = True
         activation_key = None if self.use_a16 else kNvfp4Dynamic
 
-        if quant_config.moe_activation_override is not None:
+        moe_override, moe_override_is_set = user_activation_override(
+            "moe", get_current_vllm_config_or_none()
+        )
+        if not moe_override_is_set and quant_config.moe_activation_override is not None:
+            moe_override = quant_config.moe_activation_override
+            moe_override_is_set = True
+
+        if moe_override_is_set:
             if self.use_a16:
                 raise ValueError(
                     "NVFP4 activation overrides require a W4A4 checkpoint."
                 )
-            activation_key = quant_config.moe_activation_override
+            activation_key = moe_override
             if activation_key not in (kNvfp4Dynamic, kNvfp4DynamicToken):
                 raise ValueError(
                     "Unsupported ModelOpt NVFP4 MoE activation override: "

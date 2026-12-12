@@ -34,7 +34,9 @@ from vllm.config.quantization import (
     QUANT_KEY_NAMES,
     QuantizationConfigArgs,
     QuantSpec,
+    layer_target_spec_scope,
     resolve_quantization_config,
+    user_activation_override,
 )
 from vllm.config.vllm import VllmConfig
 from vllm.forward_context import set_forward_context
@@ -312,6 +314,16 @@ def test_activation_override_config_distinguishes_omitted_and_bf16(targets, spec
         assert override is None
     other = config.get_activation_override(RoutedExperts, "model.layers.1.mlp.experts")
     assert other == (None if targets else override)
+
+
+def test_activation_override_is_suppressed_for_ignored_layer():
+    args = QuantizationConfigArgs(moe=QuantSpec(activation=kNvfp4DynamicToken))
+    config = Mock()
+    config.model_config = Mock(quantization_config=args)
+
+    assert user_activation_override("moe", config) == (kNvfp4DynamicToken, True)
+    with layer_target_spec_scope(None, ignored=True):
+        assert user_activation_override("moe", config) == (None, False)
 
 
 @pytest.mark.parametrize(

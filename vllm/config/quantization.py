@@ -426,16 +426,23 @@ def merge_quantization_config(
 _layer_target_spec: ContextVar[QuantSpec | None] = ContextVar(
     "layer_target_spec", default=None
 )
+_layer_activation_override_ignored: ContextVar[bool] = ContextVar(
+    "layer_activation_override_ignored", default=False
+)
 
 
 @contextmanager
-def layer_target_spec_scope(spec: QuantSpec | None) -> Generator[None]:
+def layer_target_spec_scope(
+    spec: QuantSpec | None, *, ignored: bool = False
+) -> Generator[None]:
     """Apply a layer's `targets` spec to `user_activation_override`."""
-    token = _layer_target_spec.set(spec)
+    spec_token = _layer_target_spec.set(spec)
+    ignored_token = _layer_activation_override_ignored.set(ignored)
     try:
         yield
     finally:
-        _layer_target_spec.reset(token)
+        _layer_activation_override_ignored.reset(ignored_token)
+        _layer_target_spec.reset(spec_token)
 
 
 def user_activation_override(kind: str, config: Any) -> tuple[QuantKey | None, bool]:
@@ -443,6 +450,8 @@ def user_activation_override(kind: str, config: Any) -> tuple[QuantKey | None, b
     was set (explicit `null` included): the layer's `targets` spec if any, else
     `quantization_config.<kind>` in `config` (a `VllmConfig` or None; `kind` is
     `linear` or `moe`)."""
+    if _layer_activation_override_ignored.get():
+        return None, False
     spec = _layer_target_spec.get()
     if spec is None:
         model_config = config.model_config if config else None
