@@ -111,9 +111,10 @@ export_kernel_symbol_map_from_cache() {
 }
 
 export_kernel_symbol_map() {
-    # Only when the build asked for it (nightly/post-merge). The map was
-    # produced inside the csrc-build stage during the main bake; this second
-    # bake of the scratch stage is a cache hit that just writes the file out.
+    # Only when the build asked for it (nightly/post-merge). The main bake
+    # already produced the map; this second bake of the scratch stage is a
+    # cache hit that just writes the file out. Without a main bake (the image
+    # exists), it runs the map step itself.
     if [[ "${VLLM_KERNEL_SYMBOL_MAP:-0}" != "1" ]]; then
         return 0
     fi
@@ -451,8 +452,18 @@ BUILD_TMP_DIR="$(mktemp -d)"
 trap 'rm -rf -- "${BUILD_TMP_DIR}"' EXIT
 BUILD_METADATA_FILE="${BUILD_TMP_DIR}/build-metadata.json"
 BUILD_STATUS=0
+TARGET_ARGS=("${TARGET}")
+if [[ "${VLLM_KERNEL_SYMBOL_MAP:-0}" == "1" ]]; then
+    # Build the map beside the image, as main did inside csrc-build, so the
+    # export below is a cache hit instead of a serial step after the image.
+    # buildx asks before writing a local output to a new directory outside the
+    # checkout; under a TTY that prompt would hang the job, so grant it here.
+    TARGET_ARGS+=(--allow "fs.write=${BUILD_TMP_DIR}"
+        --set "kernel-symbol-map.output=type=local,dest=${BUILD_TMP_DIR}/kernel-symbol-map"
+        kernel-symbol-map)
+fi
 bake_with_rate_limit_retry docker --debug buildx bake "${BAKE_FILES[@]}" \
-    --progress plain --metadata-file "${BUILD_METADATA_FILE}" "${TARGET}" || BUILD_STATUS=$?
+    --progress plain --metadata-file "${BUILD_METADATA_FILE}" "${TARGET_ARGS[@]}" || BUILD_STATUS=$?
 
 record_buildkit_trace "${BUILD_METADATA_FILE}" || true
 
