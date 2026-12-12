@@ -10,6 +10,7 @@ vLLM provides a pluggable weight update system for synchronizing model weights f
 | **In-place reload (default)** | [Direct Weight Reload](direct_reload.md) | `VLLM_RELOAD_MODE=auto`, Refused Configurations, online quantization |
 | **Layerwise reload & QeRL** | [Layerwise (Re)loading](layerwise.md) | `VLLM_RELOAD_MODE=layerwise`, online quantization, CUDA graph preservation |
 | **Correctness verification** | [Weight Checker](weight_checker.md) | SHA-256 parameter digest verification across ranks |
+| **Replica crash recovery & group rebuild** | [Rollout Fault Tolerance](../fault_tolerance.md) | `--load-format modelexpress`, `/update_weight_version`, NCCL group re-init |
 | **Custom transfer engines** | [Base Classes and Custom Engines](engines/base.md) | `WeightSource`, `VLLMWeightSyncClient`, `WeightTransferEngine` |
 | **Online quantization** | [Online Quantization](../../features/quantization/online.md) | Quantizing full-precision trainer weights during reload |
 
