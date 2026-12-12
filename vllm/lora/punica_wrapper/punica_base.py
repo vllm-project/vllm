@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from .utils import compute_meta, convert_mapping
+from .utils import compute_meta, convert_mapping, resolve_lora_slots
 
 if TYPE_CHECKING:
     # avoid circuit import
@@ -165,7 +165,8 @@ class PunicaWrapperBase(PunicaWrapperABC):
         mapping: "LoRAMapping",
         lora_index_to_id: list[int | None],
         max_loras: int,
-    ):
+    ) -> tuple[list[int], list[int]]:
+        resolved_slots = resolve_lora_slots(mapping, lora_index_to_id)
         (
             base_indices,
             sampler_indices,
@@ -177,6 +178,7 @@ class PunicaWrapperBase(PunicaWrapperABC):
             lora_index_to_id,
             max_loras,
             self.device,
+            resolved_slots=resolved_slots,
         )
         self._token_lora_indices[: base_indices.shape[0]].copy_(base_indices)
         self._sampler_indices[: sampler_indices.shape[0]].copy_(sampler_indices)
@@ -188,6 +190,7 @@ class PunicaWrapperBase(PunicaWrapperABC):
         )
 
         self.indices_len[:] = indices_len
+        return resolved_slots
 
     def _update_prefill_metadata(self, token_lora_tensor: torch.Tensor) -> None:
         (
