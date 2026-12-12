@@ -54,6 +54,7 @@ from vllm.model_executor.layers.fused_moe.experts.flashinfer_moe_ep import (
 from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
     FlashInferMoeEp,
     FlashInferMoeEpEpilogue,
+    FlashInferMoeEpSharedWeights,
     FlashInferMoeEpWeights,
     apply_topk_in_fc1,
     mxfp4_moe_ep_weights,
@@ -705,8 +706,12 @@ def _init_warmup_forward(
                 f"{[torch.nonzero(row).flatten().tolist() for row in output]}"
             )
 
-            # Hopper MXFP4 rejects EPLB.
-            if backend == FLASHINFER_MOE_EP_CUTEDSL and sm90_format != "mxfp4":
+            # Hopper MXFP4 and NVLinkOneSided reject EPLB.
+            if (
+                backend == FLASHINFER_MOE_EP_CUTEDSL
+                and sm90_format != "mxfp4"
+                and not adapter._nvlink_one_sided
+            ):
                 _check_expert_views_alias_kernel_memory(
                     adapter, geometry, rank, moe.num_local_experts, device, sentinel
                 )
@@ -1009,6 +1014,9 @@ def test_sm107_mxfp4_init_warmup_forward_is_exact_on_grid_inputs(
     "backend, capability, routing, weight_format",
     [
         (FLASHINFER_MOE_EP_CUTEDSL, (10, 0), RoutingMethodType.Default, "nvfp4"),
+        (FLASHINFER_MOE_EP_CUTEDSL, (10, 0), RoutingMethodType.DeepseekV4, "mxfp4"),
+        (FLASHINFER_MOE_EP_CUTEDSL, (10, 3), RoutingMethodType.DeepseekV4, "mxfp4"),
+        (FLASHINFER_MOE_EP_CUTEDSL, (10, 3), RoutingMethodType.Default, "mxfp4"),
         (FLASHINFER_MOE_EP_DEEP_GEMM, (10, 0), RoutingMethodType.DeepseekV4, "mxfp4"),
         (FLASHINFER_MOE_EP_CUTEDSL, (10, 7), RoutingMethodType.DeepseekV4, "nvfp4"),
         (FLASHINFER_MOE_EP_CUTEDSL, (10, 7), RoutingMethodType.Default, "nvfp4"),
@@ -1017,6 +1025,9 @@ def test_sm107_mxfp4_init_warmup_forward_is_exact_on_grid_inputs(
     ],
     ids=[
         "cutedsl",
+        "cutedsl-sm100-mxfp4",
+        "cutedsl-sm103-mxfp4",
+        "cutedsl-sm103-mxfp4-default",
         "deep_gemm",
         "cutedsl-sm107",
         "cutedsl-sm107-default",
@@ -1036,11 +1047,12 @@ def test_adapter_kwargs_match_installed_flashinfer(
     Needs no SM100 or SM107, so config kwarg drift fails in CI rather than at
     model load. Fakes only the megakernel layer (symmetric memory), the device
     capability, the EP group, the device index and the DeepGEMM import. On
-    SM107 the routing flag must reach the config of the expert weight format,
-    and MXFP4 scale bytes must reach FlashInfer typed as E8M0.
+    SM107 and NVLinkOneSided the routing flag must reach the config of the
+    expert weight format, and MXFP4 scale bytes must reach FlashInfer intact.
     """
     moe_ep = pytest.importorskip("flashinfer.moe_ep")
     sm107 = capability == (10, 7)
+    nvlink = fi_ep.uses_nvlink_one_sided(backend, weight_format, capability)
     layer_args = _fake_mega_layer(monkeypatch, moe_ep)
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: capability)
     # Record the original value so teardown also removes what the adapter sets.
@@ -1064,7 +1076,23 @@ def test_adapter_kwargs_match_installed_flashinfer(
 
     ((_, _, weight_pack, mega_config),) = layer_args
     megakernel = mega_config.megakernel
-    if sm107:
+    if nvlink:
+        expected_config = (
+            moe_ep.Sm107_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig
+            if sm107
+            else moe_ep.Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig
+        )
+        assert isinstance(megakernel, expected_config)
+        assert megakernel.routing_weights_after_fc2 is (
+            routing is not RoutingMethodType.DeepseekV4
+        )
+        assert megakernel.reduce_topk_in_kernel is False
+        assert adapter._return_workspace_view is True
+        assert SM107_ROUTE_CHECK_ENV not in os.environ
+        assert isinstance(weight_pack, moe_ep.PrequantizedMoEWeights)
+        assert weight_pack.w13.data_ptr() == packed.data_ptr()
+        assert weight_pack.w13_scale.data_ptr() == scale.data_ptr()
+    elif sm107:
         expected_config = (
             moe_ep.Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
             if weight_format == "nvfp4"
@@ -1225,10 +1253,18 @@ def test_sm90_mxfp4_adapter_hands_packed_weights_to_flashinfer(
         (FLASHINFER_MOE_EP_CUTEDSL, (9, 0), "fp8_block", "cpu"),
         (FLASHINFER_MOE_EP_CUTEDSL, (9, 0), "mxfp4", "cpu"),
         (FLASHINFER_MOE_EP_CUTEDSL, (10, 0), "nvfp4", "cpu"),
-        (FLASHINFER_MOE_EP_CUTEDSL, (10, 7), "mxfp4", "cpu"),
+        (FLASHINFER_MOE_EP_CUTEDSL, (10, 3), "mxfp4", "nvlink_or_cpu"),
+        (FLASHINFER_MOE_EP_CUTEDSL, (10, 7), "mxfp4", "nvlink_or_cpu"),
         (FLASHINFER_MOE_EP_DEEP_GEMM, (10, 0), "mxfp4", "device"),
     ],
-    ids=["sm90-fp8-block", "sm90-mxfp4", "sm100", "sm107", "deep_gemm"],
+    ids=[
+        "sm90-fp8-block",
+        "sm90-mxfp4",
+        "sm100-nvfp4",
+        "sm103-mxfp4",
+        "sm107-mxfp4",
+        "deep_gemm",
+    ],
 )
 def test_bootstrap_process_group(
     monkeypatch: pytest.MonkeyPatch,
@@ -1237,8 +1273,8 @@ def test_bootstrap_process_group(
     weight_format: str,
     expected: str,
 ):
-    """The CuTeDSL megakernels bootstrap over the EP group's CPU group, the
-    DeepGEMM kernel over its device group."""
+    """NVSHMEM CuTeDSL megakernels bootstrap over the EP group's CPU group;
+    DeepGEMM and NVLinkOneSided (PyTorch symmetric memory) over its device group."""
     moe_ep = pytest.importorskip("flashinfer.moe_ep")
     layer_args = _fake_mega_layer(monkeypatch, moe_ep, [])
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: capability)
@@ -1255,6 +1291,12 @@ def test_bootstrap_process_group(
         weight_format=weight_format,
     )
     ((bootstrap, *_),) = layer_args
+    if expected == "nvlink_or_cpu":
+        expected = (
+            "device"
+            if fi_ep.uses_nvlink_one_sided(backend, weight_format, capability)
+            else "cpu"
+        )
     assert bootstrap.process_group == expected
 
 
@@ -1404,3 +1446,207 @@ def _adapter_moe(backend: str, geometry: Geometry) -> SimpleNamespace:
         swiglu_limit=10.0,
         routing_method=_routing_method(backend),
     )
+
+
+def _nvlink_shared_mxfp8_weights(
+    geometry: Geometry, device: torch.device, *, clamp: float | None = None
+) -> tuple[FlashInferMoeEpSharedWeights, int, float]:
+    """Synthetic MXFP8 shared expert with an exact closed-form signal.
+
+    Writes the shared expert contribution into a dedicated output channel
+    (`shared_col = geometry.num_experts`, untouched by routed experts which
+    write channels `0 .. num_experts - 1`) so routed and shared outputs can be
+    checked independently and bit-for-bit.
+    """
+    hidden, inter = geometry.hidden_size, geometry.intermediate_size
+    shared_col = geometry.num_experts
+    assert shared_col < hidden
+    w13 = torch.zeros(2 * inter, hidden, dtype=torch.float8_e4m3fn, device=device)
+    w2 = torch.zeros(hidden, inter, dtype=torch.float8_e4m3fn, device=device)
+    w13_scale = torch.full(
+        (2 * inter, hidden // 32), 127, dtype=torch.uint8, device=device
+    )
+    w2_scale = torch.full((hidden, inter // 32), 127, dtype=torch.uint8, device=device)
+    # Token t carries X_SIGNAL=2.0 at col 16*t. Set shared gate=6.0, up=1.0 on
+    # row 0 / row inter -> gate*x = 12.0 (clamped to clamp if set), up*x = 2.0.
+    # For clamp=10.0: silu(10)*2 = 19.999... -> E4M3 20.0; w2=1.0 -> +20.0.
+    # For clamp=None: silu(12)*2 = 23.999... -> E4M3 24.0; w2=1.0 -> +24.0.
+    for t in range(NUM_TOKENS_PER_RANK):
+        w13[0, 16 * t] = 6.0
+        w13[inter, 16 * t] = 1.0
+    w2[shared_col, 0] = 1.0
+    shared_signal = 20.0 if clamp == 10.0 else 24.0
+    return (
+        FlashInferMoeEpSharedWeights(
+            w13=w13,
+            w2=w2,
+            w13_scale=w13_scale,
+            w2_scale=w2_scale,
+            gate_up_clamp=clamp,
+        ),
+        shared_col,
+        shared_signal,
+    )
+
+
+def _blackwell_nvlink_one_sided_worker(
+    env: dict[str, str],
+    world_size: int,
+) -> None:
+    set_env_vars_and_device(env)
+    geometry = Geometry("dsv4.1-flash", 5120, 2304, 384, 6)
+    vllm_config = VllmConfig()
+    vllm_config.parallel_config.data_parallel_size = world_size
+    vllm_config.parallel_config.enable_expert_parallel = True
+    vllm_config.parallel_config.all2all_backend = "passthrough"
+    vllm_config.parallel_config.data_parallel_rank = int(env["RANK"])
+    vllm_config.kernel_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
+
+    with set_current_vllm_config(vllm_config):
+        ensure_model_parallel_initialized(
+            tensor_model_parallel_size=1, pipeline_model_parallel_size=1
+        )
+        rank = torch.distributed.get_rank()
+        device = torch.device(f"cuda:{rank}")
+        init_workspace_manager(device)
+        moe = _moe_config(
+            vllm_config,
+            geometry,
+            world_size,
+            device,
+            FLASHINFER_MOE_EP_CUTEDSL,
+            RoutingMethodType.DeepseekV4,
+            swiglu_limit=SM107_MX_CLAMP,
+        )
+        # Allow wave chunking above the 8,192-row workspace cap.
+        moe.max_num_tokens = 16384
+        weights = mxfp4_moe_ep_weights(
+            FLASHINFER_MOE_EP_CUTEDSL,
+            *_local_expert_mxfp4_weights(geometry, rank, moe.num_local_experts, device),
+            top_k=geometry.top_k,
+        )
+        assert weights.w13.dtype == torch.uint8 and weights.w13_scale is not None
+        topk_ids, topk_weights = _routing(geometry, rank, device)
+        hidden_states = _hidden_states(geometry, device)
+        base_expected = _expected_output(
+            geometry,
+            topk_ids,
+            topk_weights,
+            h_signal=SM107_MX_CLAMP,
+            expert_scale=_sm107_expert_scale,
+        )
+        quant_config = make_mxfp4_moe_quant_config(
+            Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, w1_scale=None, w2_scale=None
+        )
+        assert quant_config is not None
+        full = [NUM_TOKENS_PER_RANK] * world_size
+        idle = [0 if r == 1 else NUM_TOKENS_PER_RANK for r in range(world_size)]
+        wave_rows = 8196
+        wave_dp = [wave_rows if r == 0 else 0 for r in range(world_size)]
+
+        def _apply(kernel: mk.FusedMoEKernel, across_dp: list[int]) -> torch.Tensor:
+            n = across_dp[rank]
+            with (
+                torch.inference_mode(),
+                set_forward_context(
+                    None,
+                    vllm_config,
+                    num_tokens=n,
+                    num_tokens_across_dp=torch.tensor(across_dp, dtype=torch.int32),
+                ),
+            ):
+                return kernel.apply(
+                    hidden_states[:n],
+                    weights.w13,
+                    weights.w2,
+                    topk_weights[:n],
+                    topk_ids[:n],
+                    MoEActivation.SILU,
+                    geometry.num_experts,
+                    None,
+                    False,
+                )
+
+        for with_shared in (False, True):
+            shared_weights = None
+            expected = base_expected.clone()
+            if with_shared:
+                shared_weights, shared_col, shared_signal = (
+                    _nvlink_shared_mxfp8_weights(geometry, device, clamp=SM107_MX_CLAMP)
+                )
+                expected[:, shared_col] = shared_signal
+
+            adapter = FlashInferMoeEp(
+                moe,
+                weights,
+                apply_topk_in_fc1=apply_topk_in_fc1(moe),
+                weight_format="mxfp4",
+                shared_weights=shared_weights,
+            )
+            try:
+                assert adapter._nvlink_one_sided
+                assert adapter.has_fused_shared_experts is with_shared
+                adapter.warmup()
+
+                experts = FlashInferMoeEpExperts(moe, quant_config)
+                experts._adapter = adapter
+                kernel = mk.FusedMoEKernel(PassThroughPrepareAndFinalize(), experts)
+
+                # 1. Full batch and idle-rank batch through FusedMoEKernel.
+                for across_dp in (full, idle):
+                    out = _apply(kernel, across_dp)
+                    torch.accelerator.synchronize()
+                    assert torch.equal(out, expected[: across_dp[rank]])
+
+                # 2. CUDA graph capture and replay.
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    graph_out = _apply(kernel, full)
+                with torch.inference_mode():
+                    graph_out.zero_()
+                graph.replay()
+                torch.accelerator.synchronize()
+                assert torch.equal(graph_out, expected)
+
+                # 3. Synchronized >8,192-row wave chunking with empty tail ranks.
+                local_n = wave_dp[rank]
+                reps = local_n // NUM_TOKENS_PER_RANK
+                with (
+                    torch.inference_mode(),
+                    set_forward_context(
+                        None,
+                        vllm_config,
+                        num_tokens=local_n,
+                        num_tokens_across_dp=torch.tensor(wave_dp, dtype=torch.int32),
+                    ),
+                ):
+                    wave_out = adapter(
+                        hidden_states.repeat(reps, 1),
+                        topk_ids.repeat(reps, 1),
+                        topk_weights.repeat(reps, 1),
+                    )
+                torch.accelerator.synchronize()
+                assert torch.equal(wave_out, expected.repeat(reps, 1))
+            finally:
+                adapter.destroy()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100)
+    or current_platform.is_device_capability(107),
+    reason="Blackwell NVLinkOneSided MoE-EP requires SM100/SM103",
+)
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_blackwell_nvlink_one_sided_mxfp4_e2e(world_size: int):
+    """End-to-end Blackwell NVLinkOneSided verification (routed + fused MXFP8
+    shared expert): packed MXFP4 weights, uneven/empty DP ranks, CUDA graph
+    replay, and >8,192-row wave chunking."""
+    moe_ep = pytest.importorskip("flashinfer.moe_ep")
+    if (
+        getattr(moe_ep, "Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig", None)
+        is None
+    ):
+        pytest.skip("Requires FlashInfer NVLinkOneSided MegaMoE API (#10057)")
+    if torch.accelerator.device_count() < world_size:
+        pytest.skip(f"Need at least {world_size} GPUs")
+    distributed_run(_blackwell_nvlink_one_sided_worker, world_size)

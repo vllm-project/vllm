@@ -623,3 +623,749 @@ def test_megakernel_moe_backend_binds_the_all2all_backend():
     untouched = SimpleNamespace(all2all_backend="deepep_low_latency")
     bind_passthrough_all2all_backend("flashinfer_trtllm", untouched)
     assert untouched.all2all_backend == "deepep_low_latency"
+
+
+def _make_fake_nvlink_api():
+    """Minimal fake FlashInfer #10057 API enforcing `#10057` geometry contracts."""
+
+    def _ns(name: str):
+        return type(name, (SimpleNamespace,), {})
+
+    Sm103NVLinkConfig = _ns("Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig")
+    Sm107NVLinkConfig = _ns("Sm107_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig")
+    Prequantized = _ns("PrequantizedMoEWeights")
+    PrequantizedWithShared = type(
+        "PrequantizedMoEWeightsWithSharedExpert", (Prequantized,), {}
+    )
+
+    class MoEEpTensors(SimpleNamespace):
+        def __init__(
+            self,
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            *,
+            fc1_alpha=None,
+            fc2_alpha=None,
+            fc1_norm_const=None,
+            output=None,
+            runtime_max_tokens_per_rank=None,
+        ):
+            super().__init__(
+                hidden_states=hidden_states,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                fc1_alpha=fc1_alpha,
+                fc2_alpha=fc2_alpha,
+                fc1_norm_const=fc1_norm_const,
+                output=output,
+                runtime_max_tokens_per_rank=runtime_max_tokens_per_rank,
+            )
+
+    created_layers: list[object] = []
+
+    def _leg(e: int, r: int, c: int, pack: int = 2):
+        return (
+            torch.zeros(e, r, c // pack, dtype=torch.uint8).transpose(1, 2),
+            torch.zeros(e, r * (c // 32), dtype=torch.uint8),
+        )
+
+    class FakeMegaLayer:
+        supports_output_view = True
+
+        def __init__(self, bootstrap, fleet_params, weight_pack, backend):
+            hidden = fleet_params.token_hidden_size
+            cfg = backend.megakernel
+            if isinstance(cfg, (Sm103NVLinkConfig, Sm107NVLinkConfig)):
+                assert hidden % 512 == 0 and cfg.intermediate_size % 128 == 0
+                assert cfg.top_k <= 32
+                if getattr(cfg, "shared_expert", None) is not None:
+                    assert weight_pack.shared_w13.shape == (
+                        2 * cfg.intermediate_size,
+                        hidden,
+                    )
+            self.bootstrap = bootstrap
+            self.fleet_params = fleet_params
+            self.weight_pack = weight_pack
+            self.backend = backend
+            self.warmup_calls: list[MoEEpTensors] = []
+            self.stage_calls: list[MoEEpTensors] = []
+            self.forward_calls: list[tuple[MoEEpTensors, object, bool]] = []
+            self.workspace_out = torch.empty(
+                fleet_params.max_tokens_per_rank, hidden, dtype=torch.bfloat16
+            )
+            nl = max(1, fleet_params.num_experts // bootstrap.world_size)
+            inter = cfg.intermediate_size
+            routed = (_leg(nl, 2 * inter, hidden), _leg(nl, hidden, inter))
+            shared = (
+                (_leg(1, 2 * inter, hidden, 1), _leg(1, hidden, inter, 1))
+                if getattr(cfg, "shared_expert", None) is not None
+                else ()
+            )
+            self._transformed = routed + shared
+            created_layers.append(self)
+
+        def get_transformed_weights(self):
+            return self._transformed
+
+        def warmup(self, tensors, workspace=None):
+            self.warmup_calls.append(tensors)
+
+        def stage_inputs(self, tensors, workspace=None):
+            self.stage_calls.append(tensors)
+
+        def forward(self, tensors, workspace=None, return_workspace_view=False):
+            self.forward_calls.append((tensors, workspace, return_workspace_view))
+            rows = tensors.hidden_states.shape[0]
+            view = self.workspace_out[:rows]
+            view.fill_(float(tensors.runtime_max_tokens_per_rank or rows))
+            if tensors.output is not None:
+                tensors.output.copy_(view)
+                return tensors.output
+            return view if return_workspace_view else view.clone()
+
+        def destroy(self):
+            pass
+
+    return SimpleNamespace(
+        BootstrapConfig=_ns("BootstrapConfig"),
+        DeepGemmMegaMoeConfig=_ns("DeepGemmMegaMoeConfig"),
+        FleetParams=_ns("FleetParams"),
+        MegaConfig=_ns("MegaConfig"),
+        MoEEpMegaLayer=FakeMegaLayer,
+        MoEEpTensors=MoEEpTensors,
+        MoEWeightPack=_ns("MoEWeightPack"),
+        Nvfp4CutedslMegaMoeConfig=_ns("Nvfp4CutedslMegaMoeConfig"),
+        PrequantizedMoEWeights=Prequantized,
+        PrequantizedMoEWeightsWithSharedExpert=PrequantizedWithShared,
+        Sm90PullFp8MegaMoeConfig=_ns("Sm90PullFp8MegaMoeConfig"),
+        Sm90Mxfp4MegaMoeConfig=_ns("Sm90Mxfp4MegaMoeConfig"),
+        Sm107Nvfp4MegaMoeConfig=_ns("Sm107Nvfp4MegaMoeConfig"),
+        Sm107Mxfp4MegaMoeConfig=_ns("Sm107Mxfp4MegaMoeConfig"),
+        Sm103NVLinkOneSidedMegaMoeConfig=Sm103NVLinkConfig,
+        Sm107NVLinkOneSidedMegaMoeConfig=Sm107NVLinkConfig,
+        created_layers=created_layers,
+    )
+
+
+@pytest.fixture
+def nvlink_api(monkeypatch: pytest.MonkeyPatch):
+    api = _make_fake_nvlink_api()
+    attrs = {
+        "Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig": (
+            api.Sm103NVLinkOneSidedMegaMoeConfig
+        ),
+        "Sm107_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig": (
+            api.Sm107NVLinkOneSidedMegaMoeConfig
+        ),
+        "PrequantizedMoEWeightsWithSharedExpert": (
+            api.PrequantizedMoEWeightsWithSharedExpert
+        ),
+    }
+    monkeypatch.setattr(fi_ep, "_load_flashinfer_moe_ep_api", lambda: api)
+    monkeypatch.setattr(fi_ep, "_moe_ep_attr", lambda name: attrs.get(name))
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 3))
+    monkeypatch.setattr(
+        fi_ep,
+        "get_ep_group",
+        lambda: SimpleNamespace(
+            world_size=4, rank_in_group=1, device_group="nccl_ep", cpu_group="gloo_ep"
+        ),
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 1)
+    return api
+
+
+def _make_mxfp8_shared_mlp(
+    hidden: int,
+    inter: int,
+    *,
+    swiglu_limit: float | None = None,
+    weight_dtype: torch.dtype = torch.float8_e4m3fn,
+    scale_dtype: torch.dtype = torch.uint8,
+    scale_attr: str = "weight_scale",
+    scale_shape_13: tuple[int, int] | None = None,
+    scale_shape_2: tuple[int, int] | None = None,
+    with_bias: bool = False,
+) -> torch.nn.Module:
+    from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+
+    class DummyQM(QuantizeMethodBase):
+        processed = False
+
+        def create_weights(self, layer, *a, **kw):
+            pass
+
+        def process_weights_after_loading(self, layer):
+            self.processed = True
+
+        def apply(self, layer, x, bias=None):
+            return x
+
+    def _linear(r: int, c: int, s_shape: tuple[int, int]):
+        lin = torch.nn.Module()
+        lin.register_parameter(
+            "weight",
+            torch.nn.Parameter(
+                torch.zeros(r, c, dtype=weight_dtype), requires_grad=False
+            ),
+        )
+        lin.register_parameter(
+            scale_attr,
+            torch.nn.Parameter(
+                torch.full(s_shape, 127, dtype=scale_dtype), requires_grad=False
+            ),
+        )
+        lin.bias = torch.zeros(r) if with_bias else None
+        lin.quant_method = DummyQM()
+        return lin
+
+    mlp = torch.nn.Module()
+    mlp.gate_up_proj = _linear(
+        2 * inter, hidden, scale_shape_13 or (2 * inter, hidden // 32)
+    )
+    mlp.down_proj = _linear(hidden, inter, scale_shape_2 or (hidden, inter // 32))
+    mlp.act_fn = (
+        SiluAndMulWithClamp(swiglu_limit) if swiglu_limit is not None else SiluAndMul()
+    )
+    return mlp
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7)])
+def test_nvlink_one_sided_passes_packed_mxfp4_weights_directly(
+    monkeypatch: pytest.MonkeyPatch, nvlink_api, capability: tuple[int, int]
+):
+    """512/128-aligned MXFP4 passes straight through on SM100/103/107;
+    non-512 geometry (e.g. GPT-OSS hidden=2880) falls back to legacy handling."""
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: capability)
+    layer = torch.nn.Module()
+    layer.moe_config = make_dummy_moe_config(hidden_dim=512, intermediate_size=128)
+    layer.moe_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
+
+    aligned = (
+        torch.zeros(2, 256, 256, dtype=torch.uint8),
+        torch.zeros(2, 512, 64, dtype=torch.uint8),
+        torch.full((2, 256, 16), 127, dtype=torch.uint8),
+        torch.full((2, 512, 4), 127, dtype=torch.uint8),
+    )
+    converted = convert_weight_to_mxfp4_moe_kernel_format(
+        Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        FlashInferMoeEpExperts,
+        layer,
+        *aligned,
+    )
+    assert all(out is src for out, src in zip(converted, aligned))
+
+    # Non-512 hidden (GPT-OSS hidden=2880, inter=128): SM100/103 dequantizes to
+    # BF16 while SM107 keeps packed MXFP4 for Sm107Mxfp4MegaMoeConfig.
+    gpt_oss = (
+        torch.zeros(1, 256, 1440, dtype=torch.uint8),
+        torch.zeros(1, 2880, 64, dtype=torch.uint8),
+        torch.full((1, 256, 90), 127, dtype=torch.uint8),
+        torch.full((1, 2880, 4), 127, dtype=torch.uint8),
+    )
+    fallback = convert_weight_to_mxfp4_moe_kernel_format(
+        Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        FlashInferMoeEpExperts,
+        layer,
+        *gpt_oss,
+    )
+    if capability == (10, 7):
+        assert fallback[0] is gpt_oss[0]
+    else:
+        assert fallback[0].dtype == torch.bfloat16 and fallback[2] is None
+
+
+def test_nvlink_one_sided_eplb_and_situ_support_checks(
+    monkeypatch: pytest.MonkeyPatch, megakernel_host, nvlink_api
+):
+    """NVLinkOneSided rejects EPLB on SM103/SM107, accepts SiTU with positive
+    finite betas, and preserves PD KV transfer support."""
+    geo = dict(hidden_dim=512, intermediate_size=128, experts_per_token=8)
+    megakernel_host.kv_transfer_config = SimpleNamespace(kv_connector="NixlConnector")
+    moe = _megakernel_moe(FLASHINFER_MOE_EP_CUTEDSL, **geo)
+    assert _is_supported(moe, kMxfp4Static, None) == (True, "")
+
+    situ_kw = dict(
+        **geo,
+        activation=MoEActivation.SITU,
+        swiglu_limit=None,
+        activation_situ_beta=2.0,
+        activation_situ_linear_beta=4.0,
+    )
+    assert _is_supported(
+        _megakernel_moe(FLASHINFER_MOE_EP_CUTEDSL, **situ_kw), kMxfp4Static, None
+    ) == (True, "")
+    ok, reason = _is_supported(
+        _megakernel_moe(FLASHINFER_MOE_EP_DEEP_GEMM, **situ_kw), kMxfp4Static, None
+    )
+    assert not ok and "SiTU" in reason
+
+    megakernel_host.parallel_config.enable_eplb = True
+    assert _is_supported(moe, kMxfp4Static, None)[1].endswith("EPLB")
+    assert _is_supported(moe, kNvfp4Static, kNvfp4Dynamic) == (True, "")
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 7))
+    assert _is_supported(moe, kMxfp4Static, None)[1].endswith("EPLB")
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7)])
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_nvlink_one_sided_adapter_config_warmup_and_reload(
+    monkeypatch: pytest.MonkeyPatch,
+    nvlink_api,
+    capability: tuple[int, int],
+    with_shared: bool,
+):
+    """Verify SM103/SM107 config selection, device_group, 8,192 workspace cap,
+    rank-local shared-stager warmup, GPT-OSS fallback, and reload refusal."""
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: capability)
+    fi_ep._WARMED_NVLINK_SHARED_STAGERS.clear()
+    hidden, inter = 512, 128
+    moe = SimpleNamespace(
+        moe_backend=FLASHINFER_MOE_EP_CUTEDSL,
+        num_experts=8,
+        experts_per_token=2,
+        hidden_dim=hidden,
+        intermediate_size=inter,
+        max_num_tokens=16384,
+        swiglu_limit=10.0,
+        activation=MoEActivation.SILU,
+        routing_method=RoutingMethodType.DeepseekV4,
+        dp_size=4,
+        sp_size=1,
+        pcp_size=1,
+    )
+    weights = fi_ep.FlashInferMoeEpWeights(
+        w13=torch.zeros(2, 2 * inter, hidden // 2, dtype=torch.uint8),
+        w2=torch.zeros(2, hidden, inter // 2, dtype=torch.uint8),
+        w13_scale=torch.full((2, 2 * inter, hidden // 32), 127, dtype=torch.uint8),
+        w2_scale=torch.full((2, hidden, inter // 32), 127, dtype=torch.uint8),
+    )
+    shared = (
+        fi_ep.FlashInferMoeEpSharedWeights(
+            w13=torch.zeros(2 * inter, hidden, dtype=torch.float8_e4m3fn),
+            w2=torch.zeros(hidden, inter, dtype=torch.float8_e4m3fn),
+            w13_scale=torch.full((2 * inter, hidden // 32), 127, dtype=torch.uint8),
+            w2_scale=torch.full((hidden, inter // 32), 127, dtype=torch.uint8),
+            gate_up_clamp=10.0,
+        )
+        if with_shared
+        else None
+    )
+    adapter = fi_ep.FlashInferMoeEp(
+        moe,
+        weights,
+        apply_topk_in_fc1=True,
+        weight_format="mxfp4",
+        shared_weights=shared,
+    )
+    (layer,) = nvlink_api.created_layers
+    expected_cfg = (
+        nvlink_api.Sm107NVLinkOneSidedMegaMoeConfig
+        if capability == (10, 7)
+        else nvlink_api.Sm103NVLinkOneSidedMegaMoeConfig
+    )
+    assert isinstance(layer.backend.megakernel, expected_cfg)
+    assert layer.bootstrap.process_group == "nccl_ep"
+    assert layer.fleet_params.max_tokens_per_rank == 8192
+    assert layer.backend.megakernel.routing_weights_after_fc2 is False
+    assert layer.backend.megakernel.reduce_topk_in_kernel is False
+    assert adapter.has_fused_shared_experts is with_shared
+    if with_shared:
+        assert isinstance(
+            layer.weight_pack, nvlink_api.PrequantizedMoEWeightsWithSharedExpert
+        )
+        assert layer.backend.megakernel.shared_expert == "fp8_in_kernel"
+    else:
+        assert type(layer.weight_pack) is nvlink_api.PrequantizedMoEWeights
+    assert len(adapter.kernel_weights()) == 4
+
+    # Warmup runs one collective launch; extra shared-stager capacities use
+    # rank-local stage_inputs (zero extra collectives).
+    adapter.warmup()
+    assert len(layer.warmup_calls) == 1
+    assert len(layer.stage_calls) == (13 if with_shared else 0)
+
+    # Reloading weights on NVLinkOneSided fails fast before any collective.
+    experts = FlashInferMoeEpExperts(
+        moe, FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
+    )
+    experts._adapter = adapter
+    dummy_layer = SimpleNamespace(
+        moe_config=moe,
+        expert_map_manager=SimpleNamespace(placement_strategy="linear"),
+        apply_router_weight_on_input=False,
+    )
+    with pytest.raises(NotImplementedError, match="reloading weights"):
+        experts.process_weights_after_loading(dummy_layer)
+
+    # Non-512 hidden (GPT-OSS 2880) falls back to legacy Sm107Mxfp4 on SM107.
+    if capability == (10, 7) and not with_shared:
+        nvlink_api.created_layers.clear()
+        gpt_moe = SimpleNamespace(**{**moe.__dict__, "hidden_dim": 2880})
+        fi_ep.FlashInferMoeEp(
+            gpt_moe,
+            fi_ep.FlashInferMoeEpWeights(
+                w13=torch.zeros(2, 2 * inter, 1440, dtype=torch.uint8),
+                w2=torch.zeros(2, 2880, inter // 2, dtype=torch.uint8),
+                w13_scale=torch.full((2, 2 * inter, 90), 127, dtype=torch.uint8),
+                w2_scale=torch.full((2, 2880, inter // 32), 127, dtype=torch.uint8),
+            ),
+            apply_topk_in_fc1=True,
+            weight_format="mxfp4",
+        )
+        assert isinstance(
+            nvlink_api.created_layers[-1].backend.megakernel,
+            nvlink_api.Sm107Mxfp4MegaMoeConfig,
+        )
+
+
+@pytest.mark.parametrize("sizes", [[0, 8192], [6, 48], [128, 128], [0, 0], [1, 65536]])
+def test_nvlink_runtime_max_tokens_agrees_on_uneven_and_empty_ranks(sizes):
+    counts = torch.tensor(sizes, dtype=torch.int32)
+    for rank, rows in enumerate(sizes):
+        assert fi_ep.runtime_max_tokens(counts, rows, rank, 2, 65536) == max(sizes)
+
+
+@pytest.mark.parametrize(
+    "counts,rows,rank,width,capacity",
+    [
+        ([6, 48], 5, 0, 2, 64),
+        ([6, 48], 6, 0, 4, 64),
+        ([-1, 48], -1, 0, 2, 64),
+        ([6, 65], 6, 0, 2, 64),
+        ([6, 48], 6, 2, 2, 64),
+    ],
+)
+def test_nvlink_runtime_max_tokens_rejects_inconsistent_metadata(
+    counts, rows, rank, width, capacity
+):
+    with pytest.raises(ValueError):
+        fi_ep.runtime_max_tokens(torch.tensor(counts), rows, rank, width, capacity)
+
+
+@pytest.mark.parametrize(
+    "peers",
+    [(0, 8193), (65536, 1), (8193, 8192), (0, 0), (0, 8192, 1, 8193)],
+)
+def test_nvlink_ep_slices_synchronize_long_prefill_waves(peers):
+    counts = torch.tensor(peers, dtype=torch.int32)
+    full, tail = divmod(max(peers), 8192)
+    expected = [8192] * full + ([tail] if tail else [])
+    for rank, rows in enumerate(peers):
+        bound = fi_ep.runtime_max_tokens(counts, rows, rank, len(peers), 65536)
+        plan = list(fi_ep.ep_slices(bound, rows, 8192))
+        assert [k for _, k in plan] == (expected or [0])
+        cursor = 0
+        for part, wave_bound in plan:
+            assert part.start == cursor <= part.stop <= rows
+            assert part.stop - cursor <= wave_bound <= 8192
+            cursor = part.stop
+        assert cursor == rows
+
+
+def test_nvlink_forward_waves_alignment_and_direct_output(
+    monkeypatch: pytest.MonkeyPatch, nvlink_api
+):
+    """Host check of DP/SP runtime_max_tokens, 32B alignment (including
+    contiguous 16B-misaligned slices), VLLM_MOE_SKIP_PADDING masking,
+    direct output forwarding through FusedMoEKernel, and >8,192 waves."""
+    from vllm import envs
+    from vllm.config import VllmConfig
+    from vllm.forward_context import set_forward_context
+
+    monkeypatch.setattr(
+        fi_ep,
+        "get_ep_group",
+        lambda: SimpleNamespace(
+            world_size=2, rank_in_group=0, device_group="nccl_ep", cpu_group="gloo_ep"
+        ),
+    )
+    hidden, inter = 512, 128
+    moe = make_dummy_moe_config(
+        num_experts=8, experts_per_token=2, hidden_dim=hidden, intermediate_size=inter
+    )
+    moe.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
+    moe.max_num_tokens = 20000
+    moe.moe_parallel_config = replace(
+        moe.moe_parallel_config,
+        dp_size=2,
+        ep_size=2,
+        use_ep=True,
+        all2all_backend=PASSTHROUGH_ALL2ALL_BACKEND,
+    )
+    weights = fi_ep.FlashInferMoeEpWeights(
+        w13=torch.zeros(4, 2 * inter, hidden // 2, dtype=torch.uint8),
+        w2=torch.zeros(4, hidden, inter // 2, dtype=torch.uint8),
+        w13_scale=torch.full((4, 2 * inter, hidden // 32), 127, dtype=torch.uint8),
+        w2_scale=torch.full((4, hidden, inter // 32), 127, dtype=torch.uint8),
+    )
+    adapter = fi_ep.FlashInferMoeEp(
+        moe, weights, apply_topk_in_fc1=True, weight_format="mxfp4"
+    )
+    (layer,) = nvlink_api.created_layers
+    vllm_config = VllmConfig()
+    vllm_config.parallel_config.data_parallel_size = 2
+
+    # 1. Contiguous but 16B-misaligned slice + non-contiguous routing + padding mask.
+    raw = torch.zeros(6 * hidden + 8, dtype=torch.bfloat16)
+    x_misaligned = raw[8:].view(6, hidden)
+    assert x_misaligned.is_contiguous() and x_misaligned.data_ptr() % 32 != 0
+    monkeypatch.setattr(envs, "VLLM_MOE_SKIP_PADDING", True)
+    pad_mask = torch.tensor([False, False, False, False, True, True])
+    with set_forward_context(
+        None,
+        vllm_config,
+        num_tokens=6,
+        num_tokens_across_dp=torch.tensor([6, 48], dtype=torch.int32),
+        is_padding=pad_mask,
+    ):
+        out = adapter(
+            x_misaligned,
+            torch.zeros(2, 6, dtype=torch.int64).t(),
+            torch.ones(2, 6, dtype=torch.bfloat16).t(),
+        )
+    t, ws, ret_view = layer.forward_calls[-1]
+    assert ws is None and ret_view is True and t.runtime_max_tokens_per_rank == 48
+    assert t.hidden_states.is_contiguous() and t.hidden_states.data_ptr() % 32 == 0
+    assert t.topk_ids.dtype == torch.int32 and (t.topk_ids[4:] == -1).all()
+    assert t.topk_weights.dtype == torch.float32 and t.topk_weights.is_contiguous()
+    assert out.data_ptr() == layer.workspace_out.data_ptr()
+
+    # 2. SP sharding: _compute_sp_num_tokens([7, 11], sp=2) -> [4, 4, 6, 6] (max=6).
+    adapter._sp_size, adapter._ep_world_size = 2, 4
+    with set_forward_context(
+        None,
+        vllm_config,
+        num_tokens=7,
+        num_tokens_across_dp=torch.tensor([7, 11], dtype=torch.int32),
+    ):
+        assert adapter._runtime_max_tokens(4) == 6
+
+    # 2b. Non-SP DP+TP (sp_size=1, ep = dp * pcp * tp in (dp, pcp, tp) order):
+    # each (dp, pcp) count replicates across TP ranks in the EP group for both
+    # num_tokens_across_dp_cpu (Tensor) and sp_local_sizes(sp_size=1) (list).
+    from vllm.forward_context import get_forward_context
+
+    adapter._sp_size, adapter._pcp_size, adapter._ep_world_size = 1, 1, 4
+    with set_forward_context(
+        None,
+        vllm_config,
+        num_tokens=7,
+        num_tokens_across_dp=torch.tensor([7, 11], dtype=torch.int32),
+    ):
+        for ep_rank, rows in ((0, 7), (1, 7), (2, 11), (3, 11)):
+            adapter._ep_rank = ep_rank
+            assert adapter._runtime_max_tokens(rows) == 11
+        dp_meta = get_forward_context().dp_metadata
+        assert dp_meta is not None
+        with dp_meta.sp_local_sizes(1, pcp_size=1, use_ep=True):
+            for ep_rank, rows in ((0, 7), (1, 7), (2, 11), (3, 11)):
+                adapter._ep_rank = ep_rank
+                assert adapter._runtime_max_tokens(rows) == 11
+            adapter._ep_rank = 2
+            with pytest.raises(ValueError, match="local input rows"):
+                adapter._runtime_max_tokens(7)
+
+    # Non-SP DP+PCP+TP (dp=2, pcp=2, tp=2 -> ep=8): [7, 5, 11, 9] replicates
+    # per (dp, pcp) pair into [7, 7, 5, 5, 11, 11, 9, 9].
+    adapter._sp_size, adapter._pcp_size, adapter._ep_world_size = 1, 2, 8
+    with set_forward_context(
+        None,
+        vllm_config,
+        num_tokens=7,
+        num_tokens_across_dp=torch.tensor([7, 11], dtype=torch.int32),
+    ):
+        dp_meta = get_forward_context().dp_metadata
+        assert dp_meta is not None
+        dp_meta.local_sizes = [7, 5, 11, 9]
+        try:
+            for ep_rank, rows in (
+                (0, 7),
+                (1, 7),
+                (2, 5),
+                (3, 5),
+                (4, 11),
+                (5, 11),
+                (6, 9),
+                (7, 9),
+            ):
+                adapter._ep_rank = ep_rank
+                assert adapter._runtime_max_tokens(rows) == 11
+        finally:
+            dp_meta.local_sizes = None
+    adapter._sp_size, adapter._pcp_size, adapter._ep_rank, adapter._ep_world_size = (
+        1,
+        1,
+        0,
+        2,
+    )
+
+    # 3. Direct caller output forwarding through FusedMoEKernel.
+    experts = FlashInferMoeEpExperts(
+        moe, FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
+    )
+    experts._adapter = adapter
+    kernel = mk.FusedMoEKernel(PassThroughPrepareAndFinalize(), experts)
+    with set_forward_context(
+        None,
+        vllm_config,
+        num_tokens=6,
+        num_tokens_across_dp=torch.tensor([6, 12], dtype=torch.int32),
+    ):
+        mk_out = kernel.apply(
+            torch.zeros(6, hidden, dtype=torch.bfloat16),
+            weights.w13,
+            weights.w2,
+            torch.ones(6, 2, dtype=torch.float32),
+            torch.zeros(6, 2, dtype=torch.int32),
+            MoEActivation.SILU,
+            8,
+            None,
+            False,
+        )
+    mk_tensors, _, mk_ret_view = layer.forward_calls[-1]
+    assert mk_tensors.output is mk_out and mk_ret_view is False
+
+    # 4. Synchronized >8,192-row waves on an empty tail rank (rows=3, peer=16385).
+    layer.forward_calls.clear()
+    with set_forward_context(
+        None,
+        vllm_config,
+        num_tokens=3,
+        num_tokens_across_dp=torch.tensor([3, 16385], dtype=torch.int32),
+    ):
+        wave_out = adapter(
+            torch.zeros(3, hidden, dtype=torch.bfloat16),
+            torch.zeros(3, 2, dtype=torch.int32),
+            torch.ones(3, 2, dtype=torch.float32),
+        )
+    assert wave_out.shape == (3, hidden)
+    assert [
+        (wt.hidden_states.shape[0], wt.runtime_max_tokens_per_rank, rv)
+        for wt, _, rv in layer.forward_calls
+    ] == [(3, 8192, False), (0, 8192, False), (0, 1, False)]
+
+
+def test_nvlink_shared_expert_fusion_eligibility_and_lifecycle(nvlink_api):
+    """Canonical [1, 32] MXFP8 and DeepSeek-V4 [128, 128] UE8M0 weight_scale_inv
+    shared MLPs fuse; incompatible variants stay separate; online-quant wrapper
+    binds and preserves raw weights until release."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    hidden, inter = 512, 128
+    moe = make_dummy_moe_config(
+        num_experts=8, experts_per_token=2, hidden_dim=hidden, intermediate_size=inter
+    )
+    moe.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
+
+    good_mlp = _make_mxfp8_shared_mlp(hidden, inter, swiglu_limit=10.0)
+    dsv4_mlp = _make_mxfp8_shared_mlp(
+        hidden,
+        inter,
+        swiglu_limit=10.0,
+        scale_attr="weight_scale_inv",
+        scale_shape_13=(2 * inter // 128, hidden // 128),
+        scale_shape_2=(hidden // 128, inter // 128),
+    )
+    sharded = _make_mxfp8_shared_mlp(hidden, inter)
+    sharded.gate_up_proj.tp_size = sharded.down_proj.tp_size = 2
+    gated = _make_mxfp8_shared_mlp(hidden, inter)
+    gated.expert_gate = torch.nn.Linear(hidden, 1, bias=False)
+
+    with set_current_vllm_config(VllmConfig()):
+        assert fi_ep.can_fuse_shared_experts(moe, good_mlp, weight_format="mxfp4")
+        assert fi_ep.can_fuse_shared_experts(moe, dsv4_mlp, weight_format="mxfp4")
+
+        bad_cases = [
+            (_make_mxfp8_shared_mlp(hidden, 2 * inter), {}),
+            (_make_mxfp8_shared_mlp(hidden, inter, weight_dtype=torch.bfloat16), {}),
+            (
+                _make_mxfp8_shared_mlp(
+                    hidden,
+                    inter,
+                    scale_dtype=torch.float32,
+                    scale_shape_13=(2 * inter // 128, hidden // 128),
+                    scale_shape_2=(hidden // 128, inter // 128),
+                ),
+                {},
+            ),
+            (_make_mxfp8_shared_mlp(hidden, inter, with_bias=True), {}),
+            (good_mlp, {"shared_expert_gate": torch.nn.Linear(hidden, 1)}),
+            (good_mlp, {"routed_scaling_factor": 2.5}),
+            (sharded, {}),
+            (gated, {}),
+        ]
+        for mlp, extra in bad_cases:
+            assert not fi_ep.can_fuse_shared_experts(
+                moe, mlp, weight_format="mxfp4", **extra
+            )
+
+    # Binding works through online-quant wrapper (outer mxfp4_backend, inner
+    # unquantized old_quant_method) and keeps loader post-processing a no-op.
+    orig_qm = dsv4_mlp.gate_up_proj.quant_method
+    online_routed = SimpleNamespace(
+        quant_method=SimpleNamespace(
+            mxfp4_backend=Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+            old_quant_method=SimpleNamespace(),
+        )
+    )
+    assert fi_ep.maybe_bind_fused_shared_experts(moe, online_routed, dsv4_mlp)
+    assert online_routed._fused_shared_experts is dsv4_mlp
+    dsv4_mlp.gate_up_proj.quant_method.process_weights_after_loading(
+        dsv4_mlp.gate_up_proj
+    )
+    assert not orig_qm.processed
+    extracted = fi_ep.extract_fused_shared_expert_weights(
+        dsv4_mlp, device=torch.device("cpu")
+    )
+    assert extracted.w13.shape == (2 * inter, hidden)
+    assert extracted.w2.shape == (hidden, inter)
+    assert extracted.w13_scale.shape == (2 * inter, hidden // 32)
+    assert extracted.w2_scale.shape == (hidden, inter // 32)
+    assert extracted.gate_up_clamp == 10.0
+
+    fi_ep.release_fused_shared_expert_weights(dsv4_mlp)
+    assert dsv4_mlp.gate_up_proj.weight.numel() == 0
+    assert dsv4_mlp.down_proj.weight.numel() == 0
+
+
+def test_strict_mxfp8_activation_selects_nvlink_one_sided(
+    monkeypatch, megakernel_host, nvlink_api
+) -> None:
+    """Under VLLM_STRICT_QUANT_SCHEME=1, kMxfp8Dynamic accepts 512-aligned
+    NVLinkOneSided on SM103 and rejects non-512 GPT-OSS hidden=2880."""
+    from vllm import envs
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        select_mxfp4_moe_backend,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    monkeypatch.setattr(envs, "VLLM_STRICT_QUANT_SCHEME", True)
+    moe = _megakernel_moe(
+        FLASHINFER_MOE_EP_CUTEDSL,
+        hidden_dim=512,
+        intermediate_size=128,
+        experts_per_token=8,
+        activation_format=mk.FusedMoEActivationFormat.Standard,
+    )
+    with set_current_vllm_config(VllmConfig()):
+        backend, kernel_cls = select_mxfp4_moe_backend(
+            moe, activation_key=kMxfp8Dynamic
+        )
+        assert backend == Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL
+        assert kernel_cls is FlashInferMoeEpExperts
+
+        gpt_oss_moe = _megakernel_moe(
+            FLASHINFER_MOE_EP_CUTEDSL,
+            hidden_dim=2880,
+            intermediate_size=128,
+            experts_per_token=8,
+            activation_format=mk.FusedMoEActivationFormat.Standard,
+        )
+        with pytest.raises(ValueError, match="VLLM_STRICT_QUANT_SCHEME"):
+            select_mxfp4_moe_backend(gpt_oss_moe, activation_key=kMxfp8Dynamic)
