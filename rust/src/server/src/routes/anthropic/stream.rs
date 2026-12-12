@@ -171,6 +171,7 @@ async fn stream_events(
                     delta_log.end_update(&token_ids);
                 }
             }
+            ChatEvent::PromptTokenIdLogprobs(..) | ChatEvent::SamplingMask(..) => {}
             ChatEvent::Done {
                 message,
                 finish_reason,

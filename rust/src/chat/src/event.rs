@@ -5,7 +5,8 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
+use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetrics};
+use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{PromptCacheUsage, RequestTimestamps, TokenUsage, WeightVersionSpan};
 use vllm_text::{DecodedLogprobs, DecodedPromptLogprobs};
@@ -197,6 +198,11 @@ pub enum ChatEvent {
         /// Once-only prompt logprobs metadata, when requested.
         prompt_logprobs: Option<DecodedPromptLogprobs>,
     },
+    /// Once-only flat `prompt_token_id_logprobs` tensor emitted alongside
+    /// `Start` when requested.
+    PromptTokenIdLogprobs(Box<WireNdArray>),
+    /// Per-decoded-update bit-packed allowed-token mask rows, when requested.
+    SamplingMask(SamplingMask),
     /// A new assistant output block has started.
     BlockStart {
         index: usize,
@@ -258,5 +264,7 @@ pub enum ChatEvent {
         /// Routed-expert rows for the whole request, when the engine returned
         /// any.
         routed_experts: Option<Box<WireNdArray>>,
+        /// Auxiliary object listings written by the engine, if any.
+        aux_objects: Option<Vec<AuxObject>>,
     },
 }

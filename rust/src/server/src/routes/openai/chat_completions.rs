@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 pub(crate) mod convert;
-mod types;
+pub(crate) mod types;
 mod validate;
 
 use std::result::Result;
@@ -44,8 +44,7 @@ use crate::routes::openai::utils::logprobs::{
 };
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::types::{
-    ChatLogProbs, FunctionCallDelta, FunctionCallResponse, StreamResponseEnvelope, ToolCall,
-    ToolCallDelta, Usage,
+    ChatLogProbs, FunctionCallDelta, StreamResponseEnvelope, ToolCallDelta, Usage,
 };
 use crate::routes::openai::utils::usage::ContinuousUsage;
 use crate::routes::openai::utils::{validate_max_output_tokens, validate_n_limit};
@@ -248,8 +247,10 @@ async fn collect_chat_completion(
         prompt_token_ids,
         prompt_text,
         prompt_logprobs,
+        prompt_token_id_logprobs: _,
         logprobs,
         token_ids,
+        sampling_mask: _,
         usage,
         timestamps,
         spec_decode_metrics,
@@ -258,6 +259,7 @@ async fn collect_chat_completion(
         ec_transfer_params,
         weight_versions,
         routed_experts,
+        aux_objects: _,
     } = collected;
     let routed_experts = routed_experts.as_ref().map(npy_base64).transpose()?;
     let stop_reason = finish_reason.as_stop_reason().map(stop_reason_to_json);
@@ -270,17 +272,6 @@ async fn collect_chat_completion(
     let finish_reason =
         chat_finish_reason_to_openai(&finish_reason, saw_tool_calls && !is_named_tool_choice)?
             .to_string();
-    let tool_calls = message
-        .tool_calls()
-        .map(|call| ToolCall {
-            id: call.id.clone(),
-            tool_type: "function".to_string(),
-            function: FunctionCallResponse {
-                name: call.name.clone(),
-                arguments: Some(call.arguments.clone()),
-            },
-        })
-        .collect::<Vec<_>>();
     let logprobs = if requested_logprobs && include_output_metadata {
         let logprobs = match logprobs {
             Some(logprobs) => logprobs,
@@ -333,10 +324,12 @@ async fn collect_chat_completion(
         Some(prefix) => Some(format!("{prefix}{}", message.text())),
         None => Some(message.text()).filter(|t| !t.is_empty()),
     };
+    let wire_message =
+        ChatCompletionMessage::from_assistant_message(&message, content, include_reasoning);
     if log_outputs.logs_complete() {
         let output = chat_output_text(
-            content.as_deref().unwrap_or_default(),
-            tool_calls.iter().map(|call| {
+            wire_message.content.as_deref().unwrap_or_default(),
+            wire_message.tool_calls.iter().map(|call| {
                 (
                     call.function.name.as_str(),
                     call.function.arguments.as_deref().unwrap_or_default(),
@@ -360,16 +353,7 @@ async fn collect_chat_completion(
         model: response_model,
         choices: vec![ChatCompletionChoice {
             index: 0,
-            message: ChatCompletionMessage {
-                role: AssistantRole,
-                content,
-                refusal: None,
-                annotations: None,
-                audio: None,
-                function_call: None,
-                tool_calls,
-                reasoning: if include_reasoning { reasoning } else { None },
-            },
+            message: wire_message,
             logprobs,
             finish_reason: Some(finish_reason),
             stop_reason,
@@ -559,6 +543,7 @@ async fn chat_completion_chunk_stream(
                     suppress_current_update_metadata = true;
                 }
             }
+            Ok(ChatEvent::PromptTokenIdLogprobs(..) | ChatEvent::SamplingMask(..)) => {}
             Ok(ChatEvent::BlockEnd { .. }) => {
                 debug!("ending current block");
                 if inside_hidden_reasoning {
@@ -740,39 +725,17 @@ impl PendingChatChunk {
     /// Append one assistant text/reasoning block delta to the buffered OpenAI
     /// delta payload.
     fn push_block_delta(&mut self, kind: AssistantBlockKind, delta: String) {
-        match kind {
-            AssistantBlockKind::Text => append_delta_text(&mut self.delta.content, delta),
-            AssistantBlockKind::Reasoning => append_delta_text(&mut self.delta.reasoning, delta),
-            AssistantBlockKind::ToolCall => {
-                unreachable!("tool calls must flow through dedicated tool-call chunks")
-            }
-        }
+        self.delta.push_block_delta(kind, delta);
     }
 
     /// Append the OpenAI tool-call-start representation to the buffered delta.
     fn push_tool_call_start(&mut self, index: u32, id: String, name: String) {
-        self.delta.tool_calls.get_or_insert_with(Vec::new).push(ToolCallDelta {
-            index,
-            id: Some(id),
-            tool_type: Some("function".to_string()),
-            function: Some(FunctionCallDelta {
-                name: Some(name),
-                arguments: None,
-            }),
-        });
+        self.delta.push_tool_call_start(index, id, name);
     }
 
     /// Append one incremental tool-call arguments update to the buffered delta.
     fn push_tool_call_arguments(&mut self, index: u32, delta: String) {
-        self.delta.tool_calls.get_or_insert_with(Vec::new).push(ToolCallDelta {
-            index,
-            id: None,
-            tool_type: None,
-            function: Some(FunctionCallDelta {
-                name: None,
-                arguments: Some(delta),
-            }),
-        });
+        self.delta.push_tool_call_arguments(index, delta);
     }
 
     /// Finalize the currently buffered SSE chunk, if it contains either a
@@ -790,9 +753,7 @@ impl PendingChatChunk {
         &mut self,
         envelope: &Arc<StreamResponseEnvelope>,
     ) -> Option<ChatCompletionStreamResponse> {
-        let has_delta = self.delta.content.is_some()
-            || self.delta.reasoning.is_some()
-            || self.delta.tool_calls.is_some();
+        let has_delta = !self.delta.is_empty_payload();
         let logprobs = self.logprobs.take();
         let token_ids = self.token_ids.take();
         if !has_delta && logprobs.is_none() && token_ids.is_none() {
@@ -801,31 +762,12 @@ impl PendingChatChunk {
 
         let mut chunk = ChatCompletionStreamResponse::new(envelope);
         chunk.choices.push(ChatCompletionStreamChoice {
-            delta: self.take_delta(),
+            delta: self.delta.take_delta(),
             logprobs,
             token_ids,
             ..Default::default()
         });
         Some(chunk)
-    }
-
-    /// Take the currently buffered OpenAI delta payload and leave this pending
-    /// chunk empty for the next decoded update.
-    fn take_delta(&mut self) -> ChatMessageDelta {
-        ChatMessageDelta {
-            role: self.delta.role.take(),
-            content: self.delta.content.take(),
-            tool_calls: self.delta.tool_calls.take(),
-            reasoning: self.delta.reasoning.take(),
-        }
-    }
-}
-
-/// Append one text fragment to an optional OpenAI delta string field.
-fn append_delta_text(slot: &mut Option<String>, delta: String) {
-    match slot {
-        Some(existing) => existing.push_str(&delta),
-        None => *slot = Some(delta),
     }
 }
 
@@ -961,7 +903,7 @@ fn final_chunk(
     Ok(chunk)
 }
 
-fn chat_finish_reason_to_openai(
+pub(crate) fn chat_finish_reason_to_openai(
     finish_reason: &FinishReason,
     use_tool_calls_finish_reason: bool,
 ) -> Result<&'static str, ApiError> {
@@ -1167,6 +1109,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 
@@ -1269,6 +1212,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 
@@ -1323,6 +1267,7 @@ mod tests {
                 spec_decode_metrics: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: Some(Box::new(json!({"remote_block_ids": [1, 2]}))),
                 ec_transfer_params: None,
@@ -1396,6 +1341,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 
@@ -1485,6 +1431,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 
@@ -1626,6 +1573,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 
@@ -1713,6 +1661,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 
@@ -1783,6 +1732,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 
@@ -1871,6 +1821,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 
@@ -1951,6 +1902,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 
@@ -2020,6 +1972,7 @@ mod tests {
                     ec_transfer_params: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                 }),
             ]);
 

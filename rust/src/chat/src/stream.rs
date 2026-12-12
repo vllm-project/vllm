@@ -7,7 +7,8 @@ use std::task::{Context, Poll};
 
 use futures::Stream;
 use trait_set::trait_set;
-use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
+use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetrics};
+use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{RequestTimestamps, WeightVersionSpan};
 use vllm_text::{DecodedLogprobs, DecodedPromptLogprobs, EffectiveSampling};
@@ -24,8 +25,12 @@ pub struct CollectedAssistantMessage {
     /// See [`ChatEventStream::prompt_text`].
     pub prompt_text: Option<String>,
     pub prompt_logprobs: Option<DecodedPromptLogprobs>,
+    /// Flat `prompt_token_id_logprobs` tensor emitted on request start, if any.
+    pub prompt_token_id_logprobs: Option<WireNdArray>,
     pub logprobs: Option<DecodedLogprobs>,
     pub token_ids: Vec<u32>,
+    /// Accumulated bit-packed allowed-token mask rows across generated steps.
+    pub sampling_mask: Option<SamplingMask>,
     pub usage: ChatTokenUsage,
     pub timestamps: RequestTimestamps,
     /// Per-request speculative-decoding statistics emitted by the engine.
@@ -40,6 +45,8 @@ pub struct CollectedAssistantMessage {
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
     /// Routed-expert rows for the whole request, when the engine returned any.
     pub routed_experts: Option<WireNdArray>,
+    /// Auxiliary object listings written by the engine, if any.
+    pub aux_objects: Option<Vec<AuxObject>>,
 }
 
 /// Per-request stream of chat events.
@@ -102,11 +109,13 @@ impl ChatEventStream {
 
         let mut message = AssistantMessage::default();
         let mut prompt_logprobs = None;
+        let mut prompt_token_id_logprobs = None;
         let mut prompt_token_ids: Arc<[u32]> = Arc::from([]);
         let prompt_text = self.prompt_text.take();
         // Kept when empty: a beam can stop at EOS before returning any token.
         let mut output_logprobs: Option<DecodedLogprobs> = None;
         let mut token_ids: Vec<u32> = Vec::new();
+        let mut sampling_mask: Option<SamplingMask> = None;
         while let Some(event) = self.next().await.transpose()? {
             match event {
                 ChatEvent::Start {
@@ -117,6 +126,13 @@ impl ChatEventStream {
                     prompt_logprobs = start_prompt_logprobs;
                     prompt_token_ids = start_prompt_token_ids;
                 }
+                ChatEvent::PromptTokenIdLogprobs(arr) => {
+                    prompt_token_id_logprobs = Some(*arr);
+                }
+                ChatEvent::SamplingMask(mask) => match sampling_mask.as_mut() {
+                    Some(existing) => existing.rows.extend(mask.rows),
+                    None => sampling_mask = Some(mask),
+                },
                 ChatEvent::BlockEnd { block, .. } => message.push_block(block),
                 ChatEvent::LogprobsDelta {
                     logprobs,
@@ -141,14 +157,17 @@ impl ChatEventStream {
                     ec_transfer_params,
                     weight_versions,
                     routed_experts,
+                    aux_objects,
                 } => {
                     return Ok(CollectedAssistantMessage {
                         message: done,
                         prompt_token_ids,
                         prompt_text,
                         prompt_logprobs,
+                        prompt_token_id_logprobs,
                         logprobs: output_logprobs,
                         token_ids,
+                        sampling_mask,
                         usage,
                         timestamps,
                         spec_decode_metrics: spec_decode_metrics.map(|value| *value),
@@ -157,6 +176,7 @@ impl ChatEventStream {
                         ec_transfer_params: ec_transfer_params.map(|value| *value),
                         weight_versions,
                         routed_experts: routed_experts.map(|rows| *rows),
+                        aux_objects,
                     });
                 }
                 ChatEvent::ToolCallEnd { call, .. } => {
@@ -288,6 +308,7 @@ mod tests {
                     ec_transfer_params: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                 }),
             ]),
         );
@@ -312,6 +333,7 @@ mod tests {
                         }],
                     }],
                 }),
+                prompt_token_id_logprobs: None,
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
                         entries: vec![DecodedTokenLogprob {
@@ -323,6 +345,7 @@ mod tests {
                     }],
                 }),
                 token_ids: vec![],
+                sampling_mask: None,
                 usage: ChatTokenUsage::from(vllm_llm::TokenUsage {
                     prompt_token_count: 2,
                     output_token_count: 1,
@@ -340,6 +363,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }
         );
     }

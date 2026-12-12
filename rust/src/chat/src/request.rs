@@ -770,6 +770,35 @@ pub struct ChatRequest {
 }
 
 impl ChatRequest {
+    /// Construct a minimal request carrying only the parsing and decoding
+    /// state needed to create and drive a [`crate::ChatOutputProcessor`]
+    /// over already-tokenized prompts (e.g. `output_mode="derender"`).
+    pub fn for_output_parsing(
+        request_id: String,
+        sampling_params: SamplingParams,
+        tool_context: ResolvedToolContext,
+        decode_options: TextDecodeOptions,
+    ) -> Self {
+        Self {
+            request_id,
+            messages: Vec::new(),
+            sampling_params,
+            chat_options: ChatOptions::default(),
+            tool_context,
+            decode_options,
+            intermediate: true,
+            prompt_truncation: None,
+            priority: 0,
+            documents: None,
+            cache_salt: None,
+            add_special_tokens: false,
+            data_parallel_rank: None,
+            session_id: None,
+            lora_request: None,
+            return_prompt_text: false,
+        }
+    }
+
     /// Return one minimal valid request fixture for tests.
     pub fn for_test() -> Self {
         Self {
