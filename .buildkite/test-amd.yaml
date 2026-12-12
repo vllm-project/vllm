@@ -6553,7 +6553,7 @@ steps:
   - tests/v1/attention/
   commands:
   - pytest -v -s tests/kernels/attention/test_rocm_aiter_unified_attn.py
-  - pytest -v -s tests/v1/attention/test_attention_backends.py -k "test_causal_backend_correctness or test_sliding_window_backend_correctness"
+  - pytest -v -s tests/v1/attention/test_attention_backends.py -k "test_causal_backend_correctness or test_sliding_window_backend_correctness or test_rocm_aiter_unified_decode_correctness"
 
 - label: ":amd: (R9700) Attention"
   timeout_in_minutes: 30
@@ -6572,7 +6572,7 @@ steps:
   - tests/v1/attention/
   commands:
   - pytest -v -s tests/kernels/attention/test_rocm_aiter_unified_attn.py
-  - pytest -v -s tests/v1/attention/test_attention_backends.py -k "test_causal_backend_correctness or test_sliding_window_backend_correctness"
+  - pytest -v -s tests/v1/attention/test_attention_backends.py -k "test_causal_backend_correctness or test_sliding_window_backend_correctness or test_rocm_aiter_unified_decode_correctness"
 
 - label: ":amd: (Strix Halo) Attention Kernels"
   timeout_in_minutes: 60
