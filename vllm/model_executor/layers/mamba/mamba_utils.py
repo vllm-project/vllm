@@ -316,6 +316,9 @@ class MambaStateShapeCalculator:
         temporal_state_shape = (local_v_heads, head_v_dim, head_k_dim)
         if replayssm_buffer_len is None:
             return conv_state_shape, temporal_state_shape
+        if num_spec > 0:
+            # The tracker contract keeps the live and current verify windows.
+            replayssm_buffer_len += 1 + num_spec
         return (
             conv_state_shape,
             temporal_state_shape,
@@ -362,15 +365,18 @@ class ConvComponentSpec(MultiComponentSpec):
     state_len: int
     element_bytes: int
     dim_first: bool
+    part_max_tp_shards: tuple[tuple[str, int], ...] = ()
 
     @property
     def components(self) -> dict[str, KVCacheSpec]:
+        max_tp_shards = dict(self.part_max_tp_shards)
         return {
             name: ComponentSpec(
                 block_size=self.block_size,
                 num_heads=size,
                 num_kernel_states=self.state_len,
                 state_content_bytes=self.element_bytes,
+                max_tp_shards=max_tp_shards.get(name),
             )
             for name, size in self.parts
         }
@@ -397,7 +403,10 @@ class ConvComponentSpec(MultiComponentSpec):
 
 
 def create_conv_temporal_state_spec(
-    spec: MambaSpec, conv_parts: dict[str, int], dim_first: bool | None = None
+    spec: MambaSpec,
+    conv_parts: dict[str, int],
+    dim_first: bool | None = None,
+    conv_part_max_tp_shards: dict[str, int] | None = None,
 ) -> MambaSpec:
     """`spec`, the spec of a (conv, temporal) page, with its states named as
     components that are each sharded across TP: the conv state by the
@@ -429,6 +438,7 @@ def create_conv_temporal_state_spec(
         state_len=state_len,
         element_bytes=spec.dtypes[0].itemsize,
         dim_first=dim_first,
+        part_max_tp_shards=tuple((conv_part_max_tp_shards or {}).items()),
     )
     temporal_spec = ComponentSpec(
         block_size=spec.block_size,
