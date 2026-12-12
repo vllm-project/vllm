@@ -92,6 +92,12 @@ class Qwen4Tokenizer(PythonBackend):
                     f"Qwen4Tokenizer requires tokenizer_config.json: "
                     f"{config_path} not found"
                 )
+            if not os.path.isfile(vocab_file):
+                raise ValueError(
+                    f"Qwen4Tokenizer requires tiktoken.model: {vocab_file} "
+                    "not found. Converted checkpoints that ship tokenizer.json "
+                    "instead should use --tokenizer-mode hf."
+                )
             config = json.loads(config_path.read_text())
         else:
             repo_id = str(path_or_repo_id)

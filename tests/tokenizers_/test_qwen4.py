@@ -97,6 +97,14 @@ def test_local_dir_matches_hub(tokenizer, local_tokenizer):
     assert local_tokenizer.pad_token_id == tokenizer.pad_token_id
 
 
+def test_local_dir_without_vocab_file_names_remedy(tmp_path):
+    """A converted checkpoint without tiktoken.model must fail at load with
+    the remedy in the error, not surface per-request at render time."""
+    (tmp_path / "tokenizer_config.json").write_text("{}")
+    with pytest.raises(ValueError, match=r"--tokenizer-mode hf"):
+        Qwen4Tokenizer.from_pretrained(tmp_path)
+
+
 def test_registry_path_provides_vllm_surface():
     """The engine's tokenizer surface must survive the full resolution path.
 
