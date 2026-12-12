@@ -912,3 +912,128 @@ def test_gpu_hit_goes_ahead_of_an_equal_cpu_tier_hit():
     assert scheduler._peek_cached_tokens(reqs) == [128, 128, 192]
     scheduler._reorder_waiting_peek_lpm()
     assert _order(scheduler) == ["p2", "p1", "p0"]
+
+
+# --- Robustness and admission parity (third review) ---
+
+
+def _shared_waiting(scheduler, n=3):
+    a = list(range(1000, 1064))
+    _cache(scheduler, _prompt_requests([a + [9] * 16]))
+    for r in _prompt_requests([a + [i] * 16 for i in range(n)]):
+        scheduler.add_request(r)
+
+
+@pytest.mark.parametrize("where", ["sync", "walk"])
+def test_pending_tree_failure_falls_back_to_probes(where, monkeypatch):
+    scheduler = _peek_scheduler()
+    _shared_waiting(scheduler)
+    tree = scheduler.pending_tree
+    assert tree is not None and scheduler.pending_tree_hits
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("peek-kv failed")
+
+    monkeypatch.setattr(tree, "sync" if where == "sync" else "cached_blocks", fail)
+    scheduler._reorder_waiting_peek_lpm()  # does not raise
+    assert scheduler.pending_tree is None and not scheduler.pending_tree_hits
+    # Per-request probes from now on, through schedule() too.
+    scheduler.schedule()
+
+
+def test_pending_tree_panic_is_caught_but_interrupts_are_not(monkeypatch):
+    class PanicException(BaseException):  # as pyo3 raises a Rust panic
+        pass
+
+    for exc, caught in ((PanicException("panic"), True), (KeyboardInterrupt(), False)):
+        scheduler = _peek_scheduler()
+        _shared_waiting(scheduler)
+
+        def fail(*args, exc=exc, **kwargs):
+            raise exc
+
+        monkeypatch.setattr(scheduler.pending_tree, "sync", fail)
+        if caught:
+            scheduler._reorder_waiting_peek_lpm()
+            assert scheduler.pending_tree is None
+        else:
+            with pytest.raises(KeyboardInterrupt):
+                scheduler._reorder_waiting_peek_lpm()
+
+
+def test_tree_released_once_the_waiting_queue_is_empty():
+    scheduler = _peek_scheduler(max_num_seqs=2)
+    reqs = create_requests(num_requests=2, num_tokens=64, same_prompt=True)
+    for r in reqs:
+        scheduler.add_request(r)
+    scheduler.schedule()  # the reorder syncs both, then both are admitted
+    assert len(scheduler.pending_tree) == 2
+    scheduler.finish_requests(
+        [r.request_id for r in reqs], RequestStatus.FINISHED_ABORTED
+    )
+    scheduler.schedule()  # idle: nothing waiting
+    assert len(scheduler.pending_tree) == 0
+
+
+def test_hit_limit_probe_matches_admission_with_a_sliding_window():
+    # With a sliding window, the hit is not monotone in its cap: capping the
+    # unbounded hit over-ranks a prompt-logprobs request.
+    import torch
+
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    scheduler = create_scheduler(
+        scheduling_policy="peek-lpm",
+        enable_prefix_caching=True,
+        block_size=16,
+        kv_cache_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=32,
+        ),
+    )
+    assert not scheduler.pending_tree_hits
+    prompt = list(range(1000, 1320))
+    (seed,) = _prompt_requests([prompt + [1]])
+    _cache(scheduler, [seed])
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    for i in range(4, 12):  # evict the middle of the prompt
+        key = make_block_hash_with_group_id(seed.block_hashes[i], 0)
+        block = pool.cached_block_hash_to_block.get_one_block(key)
+        assert block is not None
+        pool._maybe_evict_cached_block(block)
+    for limit in (100, 160, 250):
+        (r,) = _prompt_requests([prompt + [2, 3]])
+        r.prefix_cache_hit_limit = limit
+        _, admitted, _ = manager.get_computed_blocks(r)
+        assert scheduler._peek_gpu_cached_tokens([r]) == [admitted], limit
+
+
+@pytest.mark.parametrize("walk", [True, False])
+def test_prefix_lm_hit_is_ranked_as_admission_caps_it(walk):
+    # A PrefixLM request's hits stop at its prefix end, even when its whole
+    # prompt is cached (a resend).
+    from vllm.v1.core.sched.prefix_lm_scheduler import PrefixLMScheduler
+
+    from .test_prefix_lm_scheduler import make_request
+
+    scheduler = create_scheduler(
+        scheduling_policy="peek-lpm",
+        enable_prefix_caching=True,
+        scheduler_cls=PrefixLMScheduler,
+    )
+    if not walk:
+        scheduler.pending_tree_hits = False
+    prompt = list(range(100, 196))
+    _cache(scheduler, [make_request("seed", prompt, 48)])
+    reqs = [make_request(f"r{i}", prompt, 48) for i in range(2)]
+    if walk:
+        scheduler.pending_tree.sync(reqs)
+        assert scheduler.pending_tree.tree.has_sharing()
+    admitted = [scheduler._get_local_prefix_cache_hit(r)[1] for r in reqs]
+    assert admitted == [48, 48]
+    assert scheduler._peek_gpu_cached_tokens(reqs) == admitted

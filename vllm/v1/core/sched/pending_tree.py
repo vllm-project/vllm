@@ -85,6 +85,9 @@ class PendingTree:
                 self.tree.insert(tree_id, path)
                 held[request.request_id] = (tree_id, path, request)
 
+    def __len__(self) -> int:
+        return len(self._held)
+
     def cached_blocks(self, block_pool: BlockPool) -> dict[int, int]:
         """Each held request's leading cached blocks, by tree id, from one walk
         of the tree against the cache of KV cache group 0."""

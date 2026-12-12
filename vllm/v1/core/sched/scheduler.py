@@ -1158,6 +1158,8 @@ class Scheduler(SchedulerInterface):
 
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
+        if self.pending_tree is not None and not self.waiting and self.pending_tree:
+            self._release_pending_tree()
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
             if (
                 self.peek_lpm
@@ -3251,14 +3253,20 @@ class Scheduler(SchedulerInterface):
             and not request.num_computed_tokens
         ]
         reqs = [head[i] for i in slots]
-        if self.pending_tree_hits:
-            # Synced before any early return, so requests that left the queue
-            # are released even when nothing is left to reorder.
-            assert self.pending_tree is not None
-            self.pending_tree.sync(reqs)
-        if len(reqs) < 2:
-            return
-        gpu, hits = self._peek_hits(reqs)
+        try:
+            if self.pending_tree_hits:
+                # Synced before any early return, so requests that left the
+                # queue are released even when nothing is left to reorder.
+                assert self.pending_tree is not None
+                self.pending_tree.sync(reqs)
+            if len(reqs) < 2:
+                return
+            gpu, hits = self._peek_hits(reqs)
+        except BaseException as exc:
+            self._drop_pending_tree(exc)
+            if len(reqs) < 2:
+                return
+            gpu, hits = self._peek_hits(reqs)
         # At equal depth, a prefix on GPU goes ahead of one the connector must
         # load from its CPU tier: ranking them alike costs GPU locality.
         # Stable, so equal keys keep queue order.
@@ -3273,6 +3281,31 @@ class Scheduler(SchedulerInterface):
         waiting.remove_requests(head)
         for request in reversed(reordered):
             waiting.prepend_request(request)
+
+    def _drop_pending_tree(self, exc: BaseException) -> None:
+        """After the pending tree (`peek-kv`) fails, rank each request by
+        probing the cache from now on, rather than fail the step. Re-raises
+        what is not an error (interrupts, cancellation)."""
+        # A Rust panic surfaces as pyo3's PanicException, a BaseException.
+        if not isinstance(exc, Exception) and type(exc).__name__ != "PanicException":
+            raise exc
+        logger.error(
+            "%s: the pending tree failed; ranking each request by probing "
+            "the cache from now on.",
+            self.policy.value,
+            exc_info=exc,
+        )
+        self.pending_tree = None
+        self.pending_tree_hits = False
+
+    def _release_pending_tree(self) -> None:
+        """Release the requests the pending tree still holds once the
+        waiting queue is empty, as reorders (which sync it) then stop."""
+        try:
+            assert self.pending_tree is not None
+            self.pending_tree.sync(())
+        except BaseException as exc:
+            self._drop_pending_tree(exc)
 
     def _make_tier_mirror(self) -> TierMirror | None:
         """A mirror of the KV connector's CPU tier, when its KV events report
@@ -3381,6 +3414,7 @@ class Scheduler(SchedulerInterface):
         cached_blocks = tree.cached_blocks(kv_cache_manager.block_pool)
         tier_blocks = tree.tier_blocks(mirror)
         lookup_enabled = kv_cache_manager.prefix_cache_lookup_enabled
+        hit_cap = self._peek_hit_cap if self._peek_custom_hit_cap else None
         cb = mirror.chunk_blocks
         gpu: list[int] = []
         out: list[int] = []
@@ -3390,15 +3424,16 @@ class Scheduler(SchedulerInterface):
                 gpu.append(0)
                 out.append(0)
                 continue
-            # The last token is always recomputed, and a request's hit limit
-            # (prompt logprobs) holds, as admission (get_computed_blocks) has
-            # it. A limited request reads no external KV.
-            limit = r.prefix_cache_hit_limit
+            # The GPU hit is capped as admission caps it; the tier hit, as the
+            # connector's, below the last token. A request with a hit limit
+            # (prompt logprobs) reads no external KV.
             cap = r.num_tokens - 1
-            if limit is not None:
-                cap = min(cap, limit)
+            limit = r.prefix_cache_hit_limit
+            gpu_cap = cap if limit is None else min(cap, limit)
+            if hit_cap is not None:
+                gpu_cap = min(gpu_cap, hit_cap(r))
             cap //= bs
-            hit_blocks = min(cached_blocks[tree_id], cap)
+            hit_blocks = min(cached_blocks[tree_id], gpu_cap // bs)
             gpu.append(hit_blocks * bs)
             if limit is not None or hit_blocks == cap:
                 out.append(hit_blocks * bs)
@@ -3441,29 +3476,51 @@ class Scheduler(SchedulerInterface):
         # Outside the walk's scope, or with no shared prefix to check once
         # (the walk would then cost a Python callback per request), probe
         # each request instead.
+        lookup_enabled = kv_cache_manager.prefix_cache_lookup_enabled
+        hit_cap = self._peek_hit_cap
         if not self.pending_tree_hits or tree is None or not tree.tree.has_sharing():
-            hits = [kv_cache_manager.get_num_cached_tokens(r) for r in reqs]
-            # get_num_cached_tokens ignores a positive hit limit (prompt
-            # logprobs); admission does not.
-            for j, r in enumerate(reqs):
-                limit = r.prefix_cache_hit_limit
-                if limit:
-                    hits[j] = min(hits[j], limit // block_size * block_size)
+            find = kv_cache_manager.coordinator.find_longest_cache_hit
+            hits = []
+            for r in reqs:
+                cap = hit_cap(r)
+                if cap >= r.num_tokens - 1:
+                    hits.append(kv_cache_manager.get_num_cached_tokens(r))
+                elif not lookup_enabled(r):
+                    hits.append(0)
+                else:
+                    # A tighter cap (hit limit, PrefixLM) is looked up as
+                    # admission does: with a sliding window, capping the
+                    # unbounded hit can differ.
+                    hits.append(find(r.block_hashes, cap, r.num_tokens)[1])
             return hits
         cached_blocks = tree.cached_blocks(kv_cache_manager.block_pool)
-        lookup_enabled = kv_cache_manager.prefix_cache_lookup_enabled
+        custom_cap = self._peek_custom_hit_cap
         hits = []
         for r, tree_id in zip(reqs, tree.tree_ids(reqs)):
             if not lookup_enabled(r):
                 hits.append(0)
                 continue
-            # The last token is always recomputed, and the hit limit holds.
             cap = r.num_tokens - 1
             limit = r.prefix_cache_hit_limit
             if limit is not None:
                 cap = min(cap, limit)
+            if custom_cap:
+                cap = min(cap, hit_cap(r))
             hits.append(min(cached_blocks[tree_id], cap // block_size) * block_size)
         return hits
+
+    @property
+    def _peek_custom_hit_cap(self) -> bool:
+        """Whether a subclass caps hits further (`_peek_hit_cap`); the walk
+        inlines the default."""
+        return type(self)._peek_hit_cap is not Scheduler._peek_hit_cap
+
+    def _peek_hit_cap(self, request: Request) -> int:
+        """The longest GPU prefix-cache hit admission would take for
+        `request` (`_get_local_prefix_cache_hit`): below its last token and
+        within its hit limit. An aux output connector's bound is not applied:
+        reading it has side effects."""
+        return request.get_max_cache_hit_length()
 
     def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
         """self.waiting or self.async_kv_waiting, whichever head goes first."""
