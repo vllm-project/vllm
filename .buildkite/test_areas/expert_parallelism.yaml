@@ -73,7 +73,7 @@ steps:
       - tests/distributed/test_eplb_spec_decode.py
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (B200) [Nightly] EP Weight Filter with EPLB"
+- label: ":nvidia: (B200) [Nightly] EP Weight Filter"
   key: ep-weight-filter-eplb-2xb200
   automatic_shard: true
   optional: true
@@ -84,13 +84,19 @@ steps:
   source_file_dependencies:
   - vllm/model_executor/model_loader/default_loader.py
   - vllm/model_executor/model_loader/ep_weight_filter.py
+  - vllm/model_executor/model_loader/runai_streamer_loader.py
   - vllm/distributed/eplb
   - tests/model_executor/model_loader/test_ep_weight_filter_eplb.py
+  - tests/model_executor/model_loader/runai_streamer_loader/test_runai_model_streamer_loader.py
   commands:
-  - pytest -v -s tests/model_executor/model_loader/test_ep_weight_filter_eplb.py
+  - >-
+    pytest -v -s
+    tests/model_executor/model_loader/test_ep_weight_filter_eplb.py
+    tests/model_executor/model_loader/runai_streamer_loader/test_runai_model_streamer_loader.py::test_runai_ep_weight_filter
+    tests/model_executor/model_loader/runai_streamer_loader/test_runai_model_streamer_loader.py::test_runai_ep_filter_only_drains_started_stream
   mirror:
     amd:
-      label: ":amd: (MI355) EP Weight Filter with EPLB"
+      label: ":amd: (MI355) EP Weight Filter"
       automatic_shard: true
       optional: false
       dind: false
@@ -101,8 +107,10 @@ steps:
       source_file_dependencies:
       - vllm/model_executor/model_loader/default_loader.py
       - vllm/model_executor/model_loader/ep_weight_filter.py
+      - vllm/model_executor/model_loader/runai_streamer_loader.py
       - vllm/distributed/eplb
       - tests/model_executor/model_loader/test_ep_weight_filter_eplb.py
+      - tests/model_executor/model_loader/runai_streamer_loader/test_runai_model_streamer_loader.py
       - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H100) [Nightly] Elastic EP Scaling"
