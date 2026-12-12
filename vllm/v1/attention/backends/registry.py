@@ -176,6 +176,10 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
     ROCM_OCTAVE = (
         "vllm.v1.attention.backends.rocm_octave_attn.RocmOctaveAttentionBackend"
     )
+    # Octave KV on NVIDIA (vllm._octave_C kernels).
+    CUDA_OCTAVE = (
+        "vllm.v1.attention.backends.cuda_octave_attn.CudaOctaveAttentionBackend"
+    )
     ULTRAQUANT = "vllm.v1.attention.backends.ultraquant_attn.UltraQuantAttentionBackend"
     # Placeholder for third-party/custom backends - must be registered before use
     # set to None to avoid alias with other backend, whose value is an empty string
