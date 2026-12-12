@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
@@ -14,6 +14,34 @@ use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 
 use crate::error::{Error, Result};
 use crate::request_metrics::current_unix_timestamp_secs;
+
+/// Select a LoRA adapter for generation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LoraSelection {
+    /// An adapter resolved against the local engine's registry.
+    Resolved(LoraRequest),
+    /// An adapter to resolve by name on the generation worker.
+    ByName { name: String, public_name: String },
+}
+
+impl LoraSelection {
+    /// The name used to resolve the selected adapter on the worker.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Resolved(request) => &request.lora_name,
+            Self::ByName { name, .. } => name,
+        }
+    }
+
+    /// The public model ID of the selected adapter.
+    pub fn public_name(&self) -> &str {
+        match self {
+            Self::Resolved(request) => &request.lora_name,
+            Self::ByName { public_name, .. } => public_name,
+        }
+    }
+}
 
 /// Tokenized decoder-only generate request accepted by [`crate::EngineCoreLlm`].
 ///
@@ -62,7 +90,7 @@ pub struct GenerateRequest {
     /// generated token.
     pub reasoning_ended: Option<bool>,
     /// Optional LoRA adapter request applied to this generation.
-    pub lora_request: Option<LoraRequest>,
+    pub lora_request: Option<LoraSelection>,
     /// Stop strings that the text layer above matches on the decoded output.
     ///
     /// [`crate::EngineCoreLlm`] ignores them: the text layer aborts the request
@@ -116,6 +144,16 @@ impl GenerateRequest {
             // Matched by the text layer above, which aborts the request on a match.
             stop_strings: _,
         } = self;
+
+        let lora_request = match lora_request {
+            None => None,
+            Some(LoraSelection::Resolved(request)) => Some(request),
+            Some(LoraSelection::ByName { .. }) => {
+                return Err(Error::Unsupported {
+                    field: "unresolved LoRA adapter",
+                });
+            }
+        };
 
         let external_request_id = request_id;
         let engine_request_id = if randomize_request_id {

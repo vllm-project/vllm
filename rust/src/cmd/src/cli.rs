@@ -1195,6 +1195,7 @@ impl SharedRuntimeArgs {
             generation_config: self.generation_config,
             override_generation_config: self.override_generation_config.clone(),
             served_model_name: self.served_model_name.clone(),
+            remote_lora_model_prefix: None,
             listener_mode,
             grpc_listener_mode,
             tool_call_parser: self.tool_call_parser.clone(),
@@ -1656,6 +1657,10 @@ pub struct ServeArgs {
     /// `--max-model-len` to the worker's effective context limit.
     #[arg(long, requires = "max_model_len", conflicts_with = "headless")]
     pub remote_generation_url: Option<String>,
+    /// Reserve a model ID prefix for remote LoRA adapters (for example, `lora/`).
+    /// The worker receives the adapter name after the prefix.
+    #[arg(long, requires = "remote_generation_url")]
+    pub remote_lora_model_prefix: Option<String>,
 
     /// Flag to print debug information about CLI argument parsing and exit.
     #[educe(Debug(ignore))]
@@ -1729,7 +1734,10 @@ impl ServeArgs {
             port,
         });
 
-        self.runtime.server_config(listener_mode, grpc_listener_mode)
+        ServerConfig {
+            remote_lora_model_prefix: self.remote_lora_model_prefix.clone(),
+            ..self.runtime.server_config(listener_mode, grpc_listener_mode)
+        }
     }
 
     /// The context limit for `--remote-generation-url`. Without an engine to

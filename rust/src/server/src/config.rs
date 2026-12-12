@@ -385,6 +385,9 @@ pub struct ServerConfig {
     /// the first entry is used as the primary ID in responses and all entries
     /// are accepted in requests. When empty, falls back to `model`.
     pub served_model_name: Vec<String>,
+    /// Prefix reserving public model IDs for adapters on a remote worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_lora_model_prefix: Option<String>,
     /// HTTP listener setup.
     pub listener_mode: HttpListenerMode,
     /// gRPC listener setup. When `None`, no gRPC server is started.

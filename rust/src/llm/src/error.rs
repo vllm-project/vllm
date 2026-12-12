@@ -1,7 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::borrow::Cow;
+
 use thiserror::Error;
+
+/// Bound the client-supplied model name echoed in an error message to 256
+/// characters, like Python.
+pub fn truncate_echoed_model(model: &str) -> Cow<'_, str> {
+    const MAX_CHARS: usize = 256;
+    match model.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => Cow::Owned(format!("{}...", &model[..end])),
+        None => Cow::Borrowed(model),
+    }
+}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -61,6 +73,12 @@ pub enum Error {
     /// A remote implementation rejected the request as invalid.
     #[error("{message}")]
     RemoteInvalidRequest { message: String },
+    /// The remote generation backend could not find the requested resource.
+    #[error("{message}")]
+    RemoteNotFound {
+        message: String,
+        param: Option<&'static str>,
+    },
     /// A remote implementation failed the request.
     #[error("remote error: {message}")]
     Remote { message: String },

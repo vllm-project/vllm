@@ -31,13 +31,13 @@ mod weight_versions;
 
 pub use admission::AdmissionLimits;
 pub use aux_output::AuxOutputRows;
-pub use error::{Error, Result};
+pub use error::{Error, Result, truncate_echoed_model};
 pub use fingerprint::LlmFingerprint;
 pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
     GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, TokenUsage,
 };
-pub use request::{GenerateRequest, StopStrings};
+pub use request::{GenerateRequest, LoraSelection, StopStrings};
 pub use request_metrics::{RequestTimestamps, current_unix_timestamp_secs};
 pub use vllm_engine_core_client::NotReady;
 pub use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
@@ -64,6 +64,8 @@ pub struct LlmInfo {
     pub model_dtype: Option<ModelDtype>,
     /// Whether the engine was started with LoRA support.
     pub supports_lora: bool,
+    /// Whether the backend resolves LoRA adapters by name during generation.
+    pub supports_lora_by_name: bool,
     /// Whether the engine accepts placeholder metadata without embedding tensors.
     pub allow_missing_mm_embeddings: bool,
     /// Whether the engine receives KV cache transferred from another instance.
@@ -182,6 +184,7 @@ impl EngineCoreLlm {
             max_model_len: client.max_model_len(),
             model_dtype: Some(client.model_dtype()),
             supports_lora: client.ready_response().supports_lora,
+            supports_lora_by_name: false,
             allow_missing_mm_embeddings: client.ready_response().allow_missing_mm_embeddings,
             is_kv_consumer: client.ready_response().is_kv_consumer,
             writes_aux_objects: client.ready_response().writes_aux_objects,
