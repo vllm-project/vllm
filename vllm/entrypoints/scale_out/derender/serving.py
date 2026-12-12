@@ -73,6 +73,8 @@ class ServingDerender(BaseServing):
         max_model_len = self.model_config.max_model_len
         # See ModelConfig.max_logprobs for semantics and default value.
         max_logprobs = self.model_config.max_logprobs
+        # The actual prompt token may be outside the top-k candidates.
+        max_prompt_logprobs = max_logprobs + 1
 
         if len(generate_responses) > max_n:
             return self.create_error_response(
@@ -122,6 +124,14 @@ class ServingDerender(BaseServing):
                     f"in response '{gen.request_id}' exceeds "
                     f"max_model_len ({max_model_len})."
                 )
+            if gen.prompt_logprobs and max_logprobs >= 0:
+                for position, row in enumerate(gen.prompt_logprobs):
+                    if row is not None and len(row) > max_prompt_logprobs:
+                        return self.create_error_response(
+                            f"prompt_logprobs[{position}] width ({len(row)}) "
+                            f"in response '{gen.request_id}' exceeds "
+                            f"max_logprobs + 1 ({max_prompt_logprobs})."
+                        )
 
         return None
 
