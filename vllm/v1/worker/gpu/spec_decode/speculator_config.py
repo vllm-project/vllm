@@ -326,7 +326,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
     def draft_quantization_config(cls, spec: "SpeculativeConfig") -> Any:
         """`--quantization-config` for the draft `ModelConfig`. Overridden by
         drafts that ship inside the target checkpoint."""
-        return None
+        return spec.quantization_config
 
     @classmethod
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:

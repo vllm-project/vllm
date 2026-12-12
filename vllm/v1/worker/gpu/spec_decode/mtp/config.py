@@ -59,6 +59,8 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
     def draft_quantization_config(cls, spec: "SpeculativeConfig") -> Any:
         # The draft layers come from the target checkpoint: with the target's
         # quantization they also take its --quantization-config overrides.
+        if spec.quantization_config is not None:
+            return spec.quantization_config
         target = spec.target_model_config
         if target is None or spec.quantization != target.quantization:
             return None
