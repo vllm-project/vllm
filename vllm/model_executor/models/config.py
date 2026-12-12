@@ -607,7 +607,10 @@ class Gemma4Config(VerifyAndUpdateConfig):
         max_head_dim = max(head_dims.values())
 
         if (
-            not envs.VLLM_BATCH_INVARIANT
+            (
+                not envs.VLLM_BATCH_INVARIANT
+                or current_platform.is_device_capability_family(90)
+            )
             and is_fa_version_supported(4)
             and max_head_dim <= 512
         ):

@@ -1030,11 +1030,13 @@ steps:
     - vllm/model_executor/determinism
     - vllm/v1/worker/gpu/sample
     - tests/v1/determinism/
+    - tests/kernels/attention/test_flash_attn.py
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
     - pytest -v -s tests/v1/determinism/test_batch_invariance.py
     - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
+    - pytest -v -s tests/kernels/attention/test_flash_attn.py -k fa4_sm90_batch_invariant
     - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py -k vision_fa3
     - VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
