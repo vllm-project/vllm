@@ -232,6 +232,9 @@ class XPUPlatformBase(Platform):
         elif selected_backend == AttentionBackendEnum.XPU_ATTN:
             logger.debug_once("Using XPU_ATTN backend.")
             return AttentionBackendEnum.XPU_ATTN.get_path()
+        elif selected_backend == AttentionBackendEnum.FLEX_ATTENTION:
+            logger.debug_once("Using FlexAttention backend.")
+            return AttentionBackendEnum.FLEX_ATTENTION.get_path()
         elif attn_selector_config.use_batch_invariant:
             # Flash Attention on XPU has not been validated for batch
             # invariance. Honor an explicit Flash Attention request;
