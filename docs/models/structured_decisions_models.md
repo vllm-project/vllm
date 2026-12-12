@@ -31,6 +31,8 @@ used for classification and routing.
 | `Lfm2VlForConditionalGeneration`        | T + I<sup>+</sup>                     | `LiquidStrategy`               | `generate`       | N/A               | `LiquidAI/d1-3B`                         |
 | `Qwen3_5ForConditionalGeneration`       | T + I<sup>E+</sup> + V<sup>E+</sup>   | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen3.5-0.8B`, etc.                |
 | `Qwen3_5MoeForConditionalGeneration`    | T + I<sup>E+</sup> + V<sup>E+</sup>   | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen3.5-35B-A3B`, etc.             |
+| `Qwen4ExpForConditionalGeneration`      | T + I<sup>+</sup> + V<sup>+</sup>     | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen3.8-Flash-Next`                |
+| `Qwen4MoeForConditionalGeneration`      | T + I<sup>+</sup> + V<sup>+</sup>     | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen4-35B-A3B`, etc.               |
 | `DiffusionGemmaForBlockDiffusion`       | T + I<sup>+</sup> + V<sup>+</sup>     | `DiffusionGemmaCanvasStrategy` | `generate`       | N/A               | `google/diffusiongemma-26B-A4B-it`, etc. |
 
 ## Online Serving
