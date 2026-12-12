@@ -29,6 +29,7 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     batched_moe_align_block_size,
     moe_align_block_size,
 )
+from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
 from vllm.model_executor.layers.fused_moe.moe_output import route_major_moe_output
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
@@ -777,6 +778,22 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 "router weights on the input nor LoRA."
             )
         if ctx is None:
+            # Marlin folds the NVFP4 global scale into the route weight and
+            # rounds it to BF16. Defer weighting until the FP32 reduction.
+            use_fp32_weighted_sum = (
+                self.quant_config.use_nvfp4_w4a16
+                and hidden_states.dtype == torch.bfloat16
+                and self.w2_bias is None
+                and not hooked
+                and not apply_router_weight_on_input
+                and not self.moe_config.use_ep
+                and expert_map is None
+                and topk_ids.shape[1] > 1
+                and topk_ids.dtype in (torch.int32, torch.int64)
+                and topk_ids.is_contiguous()
+                and topk_weights.is_contiguous()
+                and output.is_contiguous()
+            )
 
             def finalize_expert_output(input, output, topk_ids, expert_map):
                 if hooked:
@@ -786,8 +803,16 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                         ),
                         output,
                     )
-                    return
-                self.moe_sum(input, output, topk_ids, expert_map)
+                elif use_fp32_weighted_sum:
+                    moe_fused_mul_sum(
+                        input,
+                        topk_weights,
+                        outputs=output,
+                        topk_ids=topk_ids,
+                        num_experts=w1.size(0),
+                    )
+                else:
+                    self.moe_sum(input, output, topk_ids, expert_map)
 
             fused_marlin_moe(
                 hidden_states=hidden_states,
@@ -816,7 +841,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 # output buffer allocation. Please refer to workspace_shapes().
                 intermediate_cache13=workspace2,
                 intermediate_cache2=workspace13,
-                mul_topk_weights_in_gemm2=not hooked,
+                mul_topk_weights_in_gemm2=not (hooked or use_fp32_weighted_sum),
             )
             return
 
