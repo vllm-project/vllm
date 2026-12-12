@@ -54,15 +54,6 @@ try:
 except ImportError as e:
     logger.warning("Failed to import from amdsmi with %r", e)
 
-try:
-    import vllm._C  # noqa: F401
-except ModuleNotFoundError:
-    # vllm._C only holds the Octave KV cache kernels on ROCm and is not built
-    # unless gfx942 or gfx1100 is targeted.
-    pass
-except ImportError as e:
-    logger.warning("Failed to import from vllm._C with %r", e)
-
 # import custom ops, trigger op registration
 try:
     import vllm._C_stable_libtorch  # noqa: F401
@@ -702,7 +693,7 @@ class RocmPlatform(Platform):
         """Import ROCm-specific kernels."""
         import contextlib
 
-        # vllm._C is imported at module load, where its absence is expected.
+        # Not super().import_kernels(): vllm._C isn't built on ROCm.
         with contextlib.suppress(ImportError):
             import vllm._moe_C_stable_libtorch  # noqa: F401
 

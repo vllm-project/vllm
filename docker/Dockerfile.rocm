@@ -623,11 +623,11 @@ ARG VLLM_VERSION
 LABEL org.opencontainers.image.version=${VLLM_VERSION}
 ENTRYPOINT ["vllm", "serve"]
 
-# Release check (cacheonly): vLLM imports offline and _C carries every arch of PYTORCH_ROCM_ARCH.
+# Release check (cacheonly): vLLM imports offline and _C_stable_libtorch carries every arch of PYTORCH_ROCM_ARCH.
 FROM vllm-openai AS openai-smoke
-RUN --network=none so="$(python3 -c 'import os, vllm, vllm._C; print(os.path.dirname(vllm.__file__))')/_C.abi3.so" \
+RUN --network=none so="$(python3 -c 'import os, vllm, vllm._C_stable_libtorch; print(os.path.dirname(vllm.__file__))')/_C_stable_libtorch.abi3.so" \
     && for a in $(echo "$PYTORCH_ROCM_ARCH" | tr ';' ' '); do \
-         llvm-objdump --offloading "$so" | grep -qw "$a" || { echo "_C lacks $a" >&2; exit 1; }; done
+         llvm-objdump --offloading "$so" | grep -qw "$a" || { echo "_C_stable_libtorch lacks $a" >&2; exit 1; }; done
 
 FROM test-deps AS test-base
 # AITER nightly: replace the stack's aiter with the newest nightly wheel that fits this image's ROCm,
@@ -684,7 +684,7 @@ RUN cp .buildkite/scripts/hardware_ci/amd_ci_fast_exit.py \
 
 FROM test AS test-smoke
 # torchao must stay off the default path (see build_torchao).
-RUN --network=none python3 -c "import vllm, vllm._C, vllm._rocm_C; print(vllm.__version__)" \
+RUN --network=none python3 -c "import vllm, vllm._C_stable_libtorch, vllm._rocm_C; print(vllm.__version__)" \
     && python3 -c "import importlib.util as u; assert u.find_spec('torchao') is None, 'torchao is on the default path'" \
     && PYTHONPATH=/opt/quantization-deps python3 -c "import importlib.util as u; assert u.find_spec('torchao')"
 
