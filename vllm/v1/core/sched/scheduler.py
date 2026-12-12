@@ -2949,8 +2949,10 @@ class Scheduler(SchedulerInterface):
                 )
 
         # KV Connector: update state for finished KV Transfers.
-        if kv_connector_output:
-            self._update_from_kv_xfer_finished(kv_connector_output)
+        if self.connector is not None:
+            self._update_from_kv_xfer_finished(
+                kv_connector_output or KVConnectorOutput()
+            )
 
         # EC Connector: update state from worker-side EC connector output.
         if self.ec_connector is not None and ec_connector_output:
