@@ -20,6 +20,7 @@ from typing import Any, TypeVar, cast, get_args
 
 import msgspec
 import pydantic
+import torch
 import zmq
 
 import vllm.envs as envs
@@ -36,6 +37,7 @@ from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
+from vllm.distributed.utils import cpu_all_reduce_
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -76,6 +78,12 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_cache_hit_alignment_tokens,
     resolve_kv_cache_block_sizes,
     update_kv_cache_capacity,
+)
+from vllm.v1.core.sched.dp_prefill_balance import (
+    DP_STEP_TOKEN_FLOOR,
+    DPPrefillReport,
+    pack_dp_prefill_report,
+    unpack_dp_prefill_counts,
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -2820,6 +2828,34 @@ class DPEngineCoreProc(EngineCoreProc):
 
         self.eep_scaling_state: ElasticEPScalingState | None = None
 
+        # DP prefill balancing (SchedulerConfig.dp_prefill_balance): one CPU
+        # all-reduce per running step over the engine DP group. Elastic EP
+        # swaps the DP group between steps, which this per-step exchange does
+        # not follow, so it is not used there.
+        scheduler_config = vllm_config.scheduler_config
+        self.dp_prefill_balance = scheduler_config.dp_prefill_balance
+        if (
+            self.dp_prefill_balance != "off"
+            and vllm_config.parallel_config.enable_elastic_ep
+        ):
+            logger.warning(
+                "dp_prefill_balance=%s is not used with elastic EP.",
+                self.dp_prefill_balance,
+            )
+            self.dp_prefill_balance = "off"
+        self._dp_prefill_exchanged = False
+        self._dp_max_step_tokens = (
+            scheduler_config.max_num_scheduled_tokens
+            or scheduler_config.max_num_batched_tokens
+        )
+        # DP lockstep step cap floor: the largest captured CUDA-graph batch
+        # (steps up to it replay a graph), never above the token budget.
+        self._dp_step_token_floor = min(
+            vllm_config.compilation_config.max_cudagraph_capture_size
+            or DP_STEP_TOKEN_FLOOR,
+            self._dp_max_step_tokens,
+        )
+
         # Initialize the engine.
         dp_rank = vllm_config.parallel_config.data_parallel_rank
         super().__init__(
@@ -3006,9 +3042,11 @@ class DPEngineCoreProc(EngineCoreProc):
                 elif not state.commit_requested and state.is_ready_for_switch():
                     self.process_input_queue_block = True
 
-            executed = self._process_engine_step()
+            executed = self._process_engine_step_dp()
             # Submit deferred sampling before a dummy forward can overwrite
-            # the worker's pending execution state.
+            # the worker's pending execution state. These drain steps do not
+            # schedule (deferred_step is set), so they take no DP prefill
+            # exchange: plain _process_engine_step keeps the lockstep.
             while self.deferred_step is not None:
                 executed |= self._process_engine_step()
             self._maybe_publish_request_counts()
@@ -3069,6 +3107,52 @@ class DPEngineCoreProc(EngineCoreProc):
                 )
 
         raise SystemExit
+
+    def _process_engine_step_dp(self) -> bool:
+        """One engine step; with DP prefill balancing on and the DP engines
+        running, it takes part in exactly one DP prefill exchange (every DP
+        rank runs one real or dummy forward per running iteration, so the
+        exchange rides on the same lockstep)."""
+        if self.dp_prefill_balance == "off" or not self.engines_running:
+            return self._process_engine_step()
+        self._dp_prefill_exchanged = False
+        self.scheduler.set_dp_prefill_exchange(self._exchange_dp_prefill)
+        executed = self._process_engine_step()
+        self.scheduler.set_dp_prefill_exchange(None)
+        if not self._dp_prefill_exchanged:
+            # No schedule() this step (no local requests, or a full batch
+            # queue): take part with this rank's state, before its dummy
+            # forward.
+            self._exchange_dp_prefill(self.scheduler.dp_prefill_report({}))
+        return executed
+
+    def _exchange_dp_prefill(self, report: DPPrefillReport) -> int:
+        """All-reduce this rank's DPPrefillReport over the engine DP group;
+        returns the largest scheduled token count of any DP rank (pull-up) and,
+        with the step or time cap, sets the next steps' caps on the scheduler
+        from the group's outstanding prompt work."""
+        self._dp_prefill_exchanged = True
+        size = self.dp_group.size()
+        rank = self.dp_group.rank()
+        counts = torch.tensor(
+            pack_dp_prefill_report(report, rank, size, self._dp_max_step_tokens),
+            dtype=torch.int64,
+        )
+        cpu_all_reduce_(
+            counts,
+            self.dp_group,
+            timeout=self.vllm_config.parallel_config.cpu_distributed_timeout,
+        )
+        busiest, balance = unpack_dp_prefill_counts(
+            counts.tolist(),
+            size,
+            self.dp_prefill_balance,
+            self._dp_max_step_tokens,
+            self._dp_step_token_floor,
+        )
+        if balance is not None:
+            self.scheduler.set_dp_prefill_balance(balance)
+        return busiest
 
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.

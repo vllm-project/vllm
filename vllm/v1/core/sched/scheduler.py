@@ -43,7 +43,7 @@ from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.block_pool import BlockFreeClock
+from vllm.v1.core.block_pool import BlockFreeClock, SlotBlockPool
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -52,6 +52,12 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.admission import AdmissionOrder, create_admission_order
+from vllm.v1.core.sched.dp_prefill_balance import (
+    DPPrefillBalance,
+    DPPrefillExchange,
+    DPPrefillReport,
+    time_cap_cost_budget,
+)
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -614,6 +620,32 @@ class Scheduler(SchedulerInterface):
             self.scheduler_config.prefill_long_prompt_last_tokens
         )
         self._long_prompt_since: dict[str, int] = {}
+        # This step's long prompts last (excluded from the time cap's demand).
+        self._long_prompt_last_ids: set[str] = set()
+        # DP prefill balancing (SchedulerConfig.dp_prefill_balance). The DP
+        # engine core arms one schedule() with the step's exchange
+        # (set_dp_prefill_exchange) and applies each exchange's outcome to the
+        # next steps (set_dp_prefill_balance).
+        self._dp_prefill_exchange: DPPrefillExchange | None = None
+        # DP lockstep step cap: the token budget of the next steps; None = the
+        # configured budget.
+        self._dp_step_token_cap: int | None = None
+        # Time-unit step cap: the cost budget the last exchange set for the
+        # next steps (None before the first one), and this step's.
+        self.time_cap = (
+            self.scheduler_config.dp_prefill_balance == "time_cap"
+            and bool(self.ctx_cost_c0)
+        )
+        self._time_cap_next: float | None = None
+        self._step_cost_cap: float | None = None
+        if (
+            self.scheduler_config.dp_prefill_balance != "off"
+            and self.parallel_config.data_parallel_size == 1
+        ):
+            logger.warning_once(
+                "dp_prefill_balance=%s has no effect without data parallelism.",
+                self.scheduler_config.dp_prefill_balance,
+            )
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -859,6 +891,10 @@ class Scheduler(SchedulerInterface):
         # and re-aligns at the next boundary.
         if end < prefill_end:
             max_prefill_tokens = self.max_num_scheduled_tokens
+            # getattr: the split is also called on bare scheduler stand-ins.
+            step_cap = getattr(self, "_dp_step_token_cap", None)
+            if step_cap is not None:
+                max_prefill_tokens = min(max_prefill_tokens, step_cap)
             long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
             if long_prefill_threshold > 0:
                 max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
@@ -980,6 +1016,9 @@ class Scheduler(SchedulerInterface):
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
+        if self._dp_step_token_cap is not None:
+            # DP lockstep step cap (SchedulerConfig.dp_prefill_balance).
+            token_budget = min(token_budget, self._dp_step_token_cap)
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
         input_budget = self.scheduler_config.max_num_batched_tokens
@@ -1038,14 +1077,35 @@ class Scheduler(SchedulerInterface):
         # requests that are ready to admit (e.g. finished P/D KV loads).
         loaded_kv_reserve = self._loaded_kv_admission_reserve(token_budget)
 
-        # Cost-sized prompt chunks: this step's remaining cost budget.
+        # Cost-sized prompt chunks: this step's remaining cost budget (scaled
+        # with a DP step cap below the configured token budget).
         ctx_left = self._step_ctx_cost_budget(token_budget)
+        if self.time_cap:
+            # Time-unit step cap: the cost budget the last DP exchange set for
+            # this step (the same on every DP rank) replaces the static one.
+            self._step_cost_cap = self._time_cap_next
+            if self._step_cost_cap is not None:
+                ctx_left = self._step_cost_cap
+
+        # DP prefill pull-up: the running prompt chunks cut by the long-prefill
+        # threshold get their KV slots after the waiting queue and the long
+        # prompts last, once every DP rank's token count is known
+        # (_dp_prefill_pull_up). Exactly one exchange per armed schedule().
+        dp_exchange = self._dp_prefill_exchange
+        self._dp_prefill_exchange = None
+        dp_pull_reqs: dict[str, tuple[Request, int]] = {}
+        defer_dp_pull = (
+            dp_exchange is not None
+            and long_prefill_token_threshold > 0
+            and self._dp_pull_kv_headroom()
+        )
 
         # Long prompts last: the running long prompts the running loop skips;
         # they take the budget left after the waiting queue
         # (_schedule_long_prompts_last).
         long_prompts = self._long_prompts_last() if self.long_prompt_last_tokens else []
         long_prompt_ids = {r.request_id for r in long_prompts}
+        self._long_prompt_last_ids = long_prompt_ids
         long_prompts_skipped: set[str] = set()
 
         # First, schedule the RUNNING requests.
@@ -1095,6 +1155,7 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
+            num_unclipped_tokens = num_new_tokens
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
             num_new_tokens = min(
@@ -1186,6 +1247,32 @@ class Scheduler(SchedulerInterface):
                 # NOTE(woosuk): Here, by doing `continue` instead of `break`,
                 # we do not strictly follow the FCFS scheduling policy and
                 # allow the lower-priority requests to be scheduled.
+                req_index += 1
+                continue
+
+            if (
+                defer_dp_pull
+                and num_unclipped_tokens > long_prefill_token_threshold
+                and not request.spec_token_ids
+                and not request.has_encoder_inputs
+            ):
+                # DP prefill pull-up: book the stock chunk now (same budgets
+                # and order as without it); its KV slots, and any pulled-up
+                # tokens, are allocated in _dp_prefill_pull_up.
+                request_id = request.request_id
+                scheduled_running_reqs.append(request)
+                prefill_scheduled |= request.is_prefill_chunk
+                req_to_new_blocks[request_id] = (
+                    self.kv_cache_manager.empty_kv_cache_blocks
+                )
+                num_scheduled_tokens[request_id] = num_new_tokens
+                token_budget -= num_new_tokens
+                if ctx_left is not None:
+                    ctx_left -= self._ctx_cost(
+                        num_new_tokens, request.num_computed_tokens
+                    )
+                input_budget -= num_new_tokens + draft_slots
+                dp_pull_reqs[request_id] = (request, num_unclipped_tokens)
                 req_index += 1
                 continue
 
@@ -2208,6 +2295,23 @@ class Scheduler(SchedulerInterface):
                 )
             )
             drafts_needed = drafts_needed or lp_drafts
+
+        if dp_exchange is not None:
+            # After the long prompts last, with the cost budget they left.
+            token_budget, input_budget, ctx_left, pulled_drafts = (
+                self._dp_prefill_pull_up(
+                    dp_exchange,
+                    dp_pull_reqs,
+                    scheduled_running_reqs,
+                    num_scheduled_tokens,
+                    req_to_new_blocks,
+                    token_budget,
+                    input_budget,
+                    ctx_left,
+                    draft_slots,
+                )
+            )
+            drafts_needed = drafts_needed or pulled_drafts
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -3976,6 +4080,246 @@ class Scheduler(SchedulerInterface):
             )
             if new_blocks is not None:
                 return new_blocks
+
+    # -- DP prefill balancing (SchedulerConfig.dp_prefill_balance) ----------
+
+    def set_dp_prefill_exchange(self, exchange: DPPrefillExchange | None) -> None:
+        """DP prefill pull-up for the next schedule() only.
+
+        Every DP rank of an EP group waits in each MoE layer for the rank with
+        the most tokens, so a step costs the busiest rank's work. With
+        `exchange` set, the next schedule() books its usual schedule, calls
+        `exchange(report)` exactly once (it returns the largest token count
+        over the DP ranks; the DP engine core all-reduces it), and lets the
+        running prompt chunks that the long-prefill threshold cut take up to
+        the difference, in scheduling order. The step's busiest rank is
+        unchanged, no request gets fewer tokens than without it, and nothing
+        is taken from the waiting queue: only where this rank's long prompts
+        are chunked moves.
+        """
+        self._dp_prefill_exchange = exchange
+
+    def set_dp_prefill_balance(self, balance: DPPrefillBalance) -> None:
+        self.set_dp_step_token_cap(balance.step_token_cap)
+        if self.time_cap:
+            self.set_dp_time_cap(
+                balance.step_token_cap,
+                balance.demand_tokens,
+                balance.demand_ctx_tokens,
+            )
+
+    def set_dp_step_token_cap(self, cap: int | None) -> None:
+        """Token budget of the next steps (DP lockstep step cap), None for none.
+
+        Every request's admission and each of its prompt chunks wait for whole
+        lockstep steps, which cost the busiest DP rank's chunk. While the DP
+        group's outstanding prompt work is small, steps capped near its mean
+        per rank finish the same work in shorter steps; the DP engine core
+        sets the cap from that work at each exchange (it reaches the
+        configured budget once the group is saturated).
+        """
+        self._dp_step_token_cap = cap
+
+    def set_dp_time_cap(
+        self, cap_tokens: int | None, demand_tokens: int, demand_ctx_tokens: int
+    ) -> None:
+        """Time-unit step cap: the next steps' cost budget is the cost of the
+        step token cap at the group's demand-weighted mean context."""
+        self._time_cap_next = time_cap_cost_budget(
+            cap_tokens,
+            self.max_num_scheduled_tokens,
+            demand_tokens,
+            demand_ctx_tokens,
+            self.ctx_cost_c0,
+        )
+
+    def dp_prefill_report(
+        self, num_scheduled_tokens: dict[str, int]
+    ) -> DPPrefillReport:
+        num_tokens = sum(num_scheduled_tokens.values())
+        demand = self.dp_prefill_demand(num_scheduled_tokens)
+        if not self.time_cap:
+            return DPPrefillReport(num_tokens, demand)
+        return DPPrefillReport(
+            num_tokens, demand, *self._time_cap_demand(num_scheduled_tokens)
+        )
+
+    def _dp_demand_requests(self) -> Iterable[Request]:
+        """The requests whose prompt this rank can compute in coming steps:
+        running ones, then waiting ones whose prefix hit is known and in place
+        (resumed, or loaded by a KV connector). Requests whose prefix lookup
+        or connector load is still in flight count once it completes: until
+        then no step can run them."""
+        yield from self.running
+        finished = self.finished_recving_kv_req_ids
+        for queue in (self.kv_holding_waiting, self.async_kv_waiting, self.waiting):
+            for request in queue:
+                if request.num_computed_tokens > 0 and (
+                    request.status != RequestStatus.WAITING_FOR_REMOTE_KVS
+                    or request.request_id in finished
+                ):
+                    yield request
+
+    def dp_prefill_demand(self, num_scheduled_tokens: dict[str, int]) -> int:
+        """Prompt tokens this rank can compute after this step's schedule
+        (see _dp_demand_requests)."""
+        demand = 0
+        for request in self._dp_demand_requests():
+            demand += max(
+                request.num_prompt_tokens
+                - request.num_computed_tokens
+                - num_scheduled_tokens.get(request.request_id, 0),
+                0,
+            )
+        return demand
+
+    def _time_cap_demand(
+        self, num_scheduled_tokens: dict[str, int]
+    ) -> tuple[int, int]:
+        """The time cap's part of the exchange: the outstanding prompt tokens
+        after this step's schedule, in demand order and clamped at one step
+        budget, and the same tokens weighted by their context length. The
+        step's long prompts last are left out: they take the cost budget the
+        other work leaves."""
+        left = self.max_num_scheduled_tokens
+        n_sum = nctx_sum = 0
+        excluded = self._long_prompt_last_ids
+        for request in self._dp_demand_requests():
+            if left <= 0:
+                break
+            sched = num_scheduled_tokens.get(request.request_id, 0)
+            rem = request.num_prompt_tokens - request.num_computed_tokens - sched
+            if rem <= 0 or request.request_id in excluded:
+                continue
+            n = min(rem, left)
+            n_sum += n
+            nctx_sum += n * (request.num_computed_tokens + sched)
+            left -= n
+        return n_sum, nctx_sum
+
+    def _dp_pull_kv_headroom(self) -> bool:
+        """Whether the free KV blocks cover every allocation one step can make,
+        so allocating the pull-up chunks after the waiting queue (instead of in
+        running order) cannot change any allocation outcome."""
+        max_reqs = self.max_num_running_reqs
+        lookahead = self.num_lookahead_tokens
+        needed = self.kv_cache_manager.watermark_blocks
+        for manager in self.kv_cache_manager.coordinator.single_type_managers:
+            # Token blocks of the whole step, plus per request: a partial
+            # block, lookahead slots and Mamba state / checkpoint / spec blocks.
+            group_needed = cdiv(self.max_num_scheduled_tokens, manager.block_size)
+            group_needed += max_reqs * (4 + cdiv(lookahead, manager.block_size))
+            if isinstance(pool := manager.block_pool, SlotBlockPool):
+                # Slots share pool blocks: at most one partly used new block.
+                group_needed = cdiv(group_needed, pool.slots_per_block) + 1
+            needed += group_needed
+        return self.kv_cache_manager.block_pool.get_num_free_blocks() >= needed
+
+    def _dp_pull_chunk(
+        self, request: Request, num_new_tokens: int, token_room: int
+    ) -> int:
+        """The running loop's clamps of a chunk, for a pull-up chunk (no
+        encoder inputs, no spec tokens: see the running loop)."""
+        num_new_tokens = min(num_new_tokens, token_room)
+        num_new_tokens = min(
+            num_new_tokens,
+            self.max_model_len
+            - request.num_computed_tokens
+            - self.num_sampled_tokens_per_step,
+        )
+        if self.need_mamba_block_aligned_split:
+            num_new_tokens = self._mamba_block_aligned_split(request, num_new_tokens)
+        return self._reserve_prefill_lookahead(
+            request, request.num_computed_tokens, num_new_tokens
+        )
+
+    def _dp_prefill_pull_up(
+        self,
+        exchange: DPPrefillExchange,
+        pull_reqs: dict[str, tuple[Request, int]],
+        scheduled_running_reqs: list[Request],
+        num_scheduled_tokens: dict[str, int],
+        req_to_new_blocks: dict[str, KVCacheBlocks],
+        token_budget: int,
+        input_budget: int,
+        ctx_left: float | None,
+        draft_slots: int,
+    ) -> tuple[int, int, float | None, bool]:
+        """Exchange this step's token count with the DP peers, then allocate
+        the booked running prompt chunks, pulled up toward the busiest rank's
+        count. With cost-sized chunks (``ctx_left``: the step's remaining cost
+        budget) a chunk is pulled up only within that budget. Returns the
+        updated (token_budget, input_budget, ctx_left, drafts_needed)."""
+        report = self.dp_prefill_report(num_scheduled_tokens)
+        extra = max(exchange(report) - report.num_tokens, 0)
+        drafts_needed = False
+        for request_id, (request, num_unclipped) in pull_reqs.items():
+            if request_id not in num_scheduled_tokens:
+                # Preempted later in the step (priority policy); its booking
+                # was already returned.
+                continue
+            num_stock = num_scheduled_tokens[request_id]
+            ctx = request.num_computed_tokens
+            num_new_tokens = num_stock
+            if extra > 0:
+                want = num_stock + min(extra, num_unclipped - num_stock)
+                if ctx_left is not None:
+                    want = min(
+                        want,
+                        max(
+                            num_stock,
+                            self._ctx_cost_tokens(
+                                ctx_left + self._ctx_cost(num_stock, ctx), ctx, False
+                            ),
+                        ),
+                    )
+                # The running loop's clamps decide the pulled chunk too; both
+                # it and the booked chunk are chunks those rules can produce.
+                pulled = self._dp_pull_chunk(
+                    request, want, num_stock + min(token_budget, input_budget)
+                )
+                num_new_tokens = max(pulled, num_stock)
+            new_blocks = self.kv_cache_manager.allocate_slots(
+                request,
+                num_new_tokens,
+                num_lookahead_tokens=self.num_lookahead_tokens,
+            )
+            if new_blocks is None and num_new_tokens > num_stock:
+                num_new_tokens = num_stock
+                new_blocks = self.kv_cache_manager.allocate_slots(
+                    request,
+                    num_new_tokens,
+                    num_lookahead_tokens=self.num_lookahead_tokens,
+                )
+            if new_blocks is None:
+                # Unreachable with _dp_pull_kv_headroom; like any failed
+                # allocation without preemption, the request waits a step.
+                logger.warning(
+                    "DP prefill pull-up: no KV blocks for %s; it waits a step.",
+                    request_id,
+                )
+                scheduled_running_reqs.remove(request)
+                del num_scheduled_tokens[request_id]
+                del req_to_new_blocks[request_id]
+                token_budget += num_stock
+                input_budget += num_stock + draft_slots
+                if ctx_left is not None:
+                    ctx_left += self._ctx_cost(num_stock, ctx)
+                continue
+            req_to_new_blocks[request_id] = new_blocks
+            num_scheduled_tokens[request_id] = num_new_tokens
+            pulled_tokens = num_new_tokens - num_stock
+            token_budget -= pulled_tokens
+            input_budget -= pulled_tokens
+            extra -= pulled_tokens
+            if ctx_left is not None and pulled_tokens:
+                ctx_left -= self._ctx_cost(num_new_tokens, ctx) - self._ctx_cost(
+                    num_stock, ctx
+                )
+            drafts_needed = drafts_needed or not self._drafts_unused(
+                request, ctx, num_new_tokens
+            )
+        return token_budget, input_budget, ctx_left, drafts_needed
 
     def _admits_inflight_kv_load(self) -> bool:
         """Whether a new async KV load stays within --max-num-inflight-kv-loads."""

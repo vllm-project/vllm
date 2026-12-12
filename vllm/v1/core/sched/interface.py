@@ -6,6 +6,11 @@ from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
+from vllm.v1.core.sched.dp_prefill_balance import (
+    DPPrefillBalance,
+    DPPrefillExchange,
+    DPPrefillReport,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -257,6 +262,27 @@ class SchedulerInterface(ABC):
     def get_kv_cache_usage(self) -> float:
         """Returns the fraction of the KV cache currently in use (0.0-1.0)."""
         return 0.0
+
+    def set_dp_prefill_exchange(self, exchange: DPPrefillExchange | None) -> None:
+        """DP prefill balancing (SchedulerConfig.dp_prefill_balance): arm the
+        next schedule() with the step's DP exchange, which it calls exactly
+        once with its DPPrefillReport. A scheduler that does not implement it
+        never calls `exchange`; the DP engine core then takes part in the
+        exchange itself with dp_prefill_report({})."""
+        return None
+
+    def dp_prefill_report(
+        self, num_scheduled_tokens: dict[str, int]
+    ) -> DPPrefillReport:
+        """This rank's part of the DP prefill exchange after a schedule that
+        booked `num_scheduled_tokens` (see Scheduler)."""
+        return DPPrefillReport(sum(num_scheduled_tokens.values()), 0)
+
+    def set_dp_prefill_balance(self, balance: DPPrefillBalance) -> None:
+        """Apply the outcome of a DP prefill exchange (identical on every DP
+        rank) to the next steps; a scheduler that does not implement it
+        ignores it."""
+        return None
 
     @abstractmethod
     def make_stats(self) -> "SchedulerStats | None":

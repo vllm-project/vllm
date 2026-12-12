@@ -744,6 +744,10 @@ class EngineArgs:
     prefill_long_prompt_last_max_reqs: int = (
         SchedulerConfig.prefill_long_prompt_last_max_reqs
     )
+    dp_prefill_balance: Literal["off", "pullup", "step_cap", "time_cap"] = (
+        SchedulerConfig.dp_prefill_balance
+    )
+    prefill_time_cap: bool = SchedulerConfig.prefill_time_cap
 
     watermark: float = SchedulerConfig.watermark
     connector_lookup_timeout_s: float | None = (
@@ -1998,6 +2002,12 @@ class EngineArgs:
             **scheduler_kwargs["prefill_long_prompt_last_max_reqs"],
         )
         scheduler_group.add_argument(
+            "--dp-prefill-balance", **scheduler_kwargs["dp_prefill_balance"]
+        )
+        scheduler_group.add_argument(
+            "--prefill-time-cap", **scheduler_kwargs["prefill_time_cap"]
+        )
+        scheduler_group.add_argument(
             "--connector-lookup-timeout-s",
             **scheduler_kwargs["connector_lookup_timeout_s"],
         )
@@ -2954,6 +2964,8 @@ class EngineArgs:
             prefill_context_cost_ref_len=self.prefill_context_cost_ref_len,
             prefill_long_prompt_last_tokens=self.prefill_long_prompt_last_tokens,
             prefill_long_prompt_last_max_reqs=self.prefill_long_prompt_last_max_reqs,
+            dp_prefill_balance=self.dp_prefill_balance,
+            prefill_time_cap=self.prefill_time_cap,
             connector_lookup_timeout_s=self.connector_lookup_timeout_s,
             no_progress_preempt_s=self.no_progress_preempt_s,
             no_progress_preempt_kv_usage=self.no_progress_preempt_kv_usage,

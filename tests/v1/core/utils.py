@@ -105,6 +105,7 @@ def create_scheduler(
     prefill_context_cost_ref_len: int = 0,
     prefill_long_prompt_last_tokens: int = 0,
     prefill_long_prompt_last_max_reqs: int = 4,
+    dp_prefill_balance: Literal["off", "pullup", "step_cap", "time_cap"] = "off",
     scheduling_policy: SchedulerPolicy = "fcfs",
     diffusion_canvas_length: int | None = None,
     scheduler_cls: type[Scheduler] | None = None,
@@ -180,6 +181,7 @@ def create_scheduler(
         prefill_context_cost_ref_len=prefill_context_cost_ref_len,
         prefill_long_prompt_last_tokens=prefill_long_prompt_last_tokens,
         prefill_long_prompt_last_max_reqs=prefill_long_prompt_last_max_reqs,
+        dp_prefill_balance=dp_prefill_balance,
         # Ensure admission/preemption mechanics are deterministic
         watermark=0.0,
         policy=scheduling_policy,

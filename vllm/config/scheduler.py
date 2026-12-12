@@ -153,6 +153,35 @@ class SchedulerConfig:
     (the ones that became long prompts first) are moved behind the step's
     other work; any others keep their place in the running order."""
 
+    dp_prefill_balance: Literal["off", "pullup", "step_cap", "time_cap"] = "off"
+    """DP prefill lockstep balancing for data-parallel MoE engines: the DP
+    ranks of an EP group wait for each other in every MoE layer, so a step
+    costs its busiest rank's work. Any value but "off" (default) adds one
+    small CPU all-reduce per engine step over the engine DP group, in which
+    every rank reports the tokens it scheduled and the prompt tokens it has
+    left. The levels are cumulative:
+
+    - "pullup": a rank lighter than the step's busiest rank lets its running
+      prompt chunks that long_prefill_token_threshold cut take up to the
+      difference, in scheduling order (no request gets fewer tokens than
+      without it, and the waiting queue is untouched). Needs
+      long_prefill_token_threshold > 0 to have chunks to pull up.
+    - "step_cap": also cap the token budget of the next steps at the group's
+      outstanding prompt tokens per rank (rounded up to 128, floored at the
+      largest CUDA-graph capture size), so a lightly loaded group runs short
+      steps; the cap lifts once the group is saturated.
+    - "time_cap": also size every rank's prompt chunks by step time: the next
+      steps' cost budget (the prefill_context_cost_c0 chunk cost, which must
+      be set) is the cost of the step token cap at the group's
+      demand-weighted mean context. It replaces the static
+      prefill_context_cost_ref_len budget once the first exchange has run.
+
+    Has no effect without data parallelism or with elastic EP. Uses prompt
+    lengths and cached context only."""
+
+    prefill_time_cap: bool = False
+    """Shorthand for dp_prefill_balance="time_cap"."""
+
     pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
     """Pipeline parallelism only. Size prefill chunks at the uncached prefill
     backlog / pp_size, but not below this value, so they fill every stage.
@@ -515,6 +544,8 @@ class SchedulerConfig:
             "prefill_context_cost_ref_len",
             "prefill_long_prompt_last_tokens",
             "prefill_long_prompt_last_max_reqs",
+            "dp_prefill_balance",
+            "prefill_time_cap",
             "prefill_admission",
             "prefill_admission_max_wait_s",
             "prefill_admission_spf_guard_tokens",
@@ -592,6 +623,30 @@ class SchedulerConfig:
                     "combined with cache_aware_admission_window: both reorder "
                     "the waiting queue."
                 )
+
+        if self.prefill_time_cap:
+            if self.dp_prefill_balance not in ("off", "time_cap"):
+                raise ValueError(
+                    "prefill_time_cap is dp_prefill_balance='time_cap'; it "
+                    f"conflicts with dp_prefill_balance={self.dp_prefill_balance!r}."
+                )
+            self.dp_prefill_balance = "time_cap"
+        if self.dp_prefill_balance == "time_cap" and not self.prefill_context_cost_c0:
+            raise ValueError(
+                "dp_prefill_balance='time_cap' needs prefill_context_cost_c0 "
+                "(the cost model the time cap sizes prompt chunks with)."
+            )
+        if (
+            self.dp_prefill_balance == "pullup"
+            and self.long_prefill_token_threshold == 0
+        ):
+            # The exchange still runs every step under DP, but without
+            # long_prefill_token_threshold no chunk is ever pulled up.
+            logger.warning_once(
+                "dp_prefill_balance='pullup' has no effect without "
+                "long_prefill_token_threshold > 0 (it only adds a per-step DP "
+                "all-reduce); set long_prefill_token_threshold or use 'step_cap'."
+            )
 
         self.verify_max_model_len(max_model_len)
 
