@@ -828,6 +828,27 @@ mod tests {
         json.as_object().unwrap().keys().map(String::as_str).collect()
     }
 
+    fn generation_result(config: &BenchConfig, outputs: &[RequestFuncOutput]) -> Value {
+        let (mut metrics, lens) = calculate_metrics(
+            outputs,
+            2.0,
+            &config.selected_percentiles,
+            true,
+            &config.goodput,
+        );
+        attach_client_queue_metrics(&mut metrics, outputs, config);
+        build_result_json(
+            config,
+            "org/model",
+            &metrics,
+            &lens,
+            outputs,
+            2.0,
+            "20261104-120000",
+            None,
+        )
+    }
+
     /// Without --save-detailed, Python keeps `latencies` and `queue_times` and
     /// drops the other per-request arrays (serve.py `if not args.save_detailed`).
     #[test]
@@ -840,31 +861,7 @@ mod tests {
             "--percentile-metrics",
             "ttft,tpot,itl,e2el,client_queue_time,e2el_including_client_queue",
         ]);
-        let outputs = outputs();
-        let (mut metrics, lens) = calculate_metrics(
-            &outputs,
-            2.0,
-            &config.selected_percentiles,
-            true,
-            &GoodputConfig::default(),
-        );
-        attach_client_queue_metrics(
-            &mut metrics,
-            &outputs,
-            Some(4),
-            10.0,
-            &config.selected_percentiles,
-        );
-        let json = build_result_json(
-            &config,
-            "org/model",
-            &metrics,
-            &lens,
-            &outputs,
-            2.0,
-            "20261104-120000",
-            None,
-        );
+        let json = generation_result(&config, &outputs());
 
         let mut python_keys = vec![
             "date",
@@ -923,6 +920,45 @@ mod tests {
         assert_eq!(json["mean_client_queue_time_ms"], 250.0);
         assert_eq!(json["mean_e2el_including_client_queue_ms"], 1750.0);
         assert_eq!(json["date"], "20261104-120000");
+    }
+
+    #[test]
+    fn test_queue_latency_by_arrival_schedule() {
+        let mut outputs = outputs();
+        // Both successful requests take 2.5 s including their queue time.
+        outputs[0].client_queue_time = 1.5;
+        outputs.push(RequestFuncOutput {
+            success: false,
+            latency: 9.0,
+            client_queue_time: 9.0,
+            ..Default::default()
+        });
+        let report = |args: &[&str]| {
+            let metrics = &["--percentile-metrics=client_queue_time,e2el_including_client_queue"];
+            let config = config(&[metrics.as_slice(), args].concat());
+            generation_result(&config, &outputs)
+        };
+
+        let key = "p99_e2el_including_client_queue_ms";
+        for schedule in [
+            &["--request-rate=10"][..],
+            &[
+                "--ramp-up-strategy=linear",
+                "--ramp-up-start-rps=2",
+                "--ramp-up-end-rps=10",
+            ],
+            &["--dataset-name=timed_trace", "--dataset-path=trace.jsonl"],
+        ] {
+            let json = report(&[&["--max-concurrency=2"], schedule].concat());
+            assert_eq!(json[key], 2500.0, "{schedule:?}");
+        }
+        let burst = report(&["--max-concurrency=2"]);
+        assert_eq!(burst["mean_client_queue_time_ms"], 1000.0);
+        assert!(burst.get(key).is_none());
+
+        let uncapped = report(&["--request-rate=10"]);
+        assert!(uncapped.get("mean_client_queue_time_ms").is_none());
+        assert!(uncapped.get(key).is_none());
     }
 
     #[test]
