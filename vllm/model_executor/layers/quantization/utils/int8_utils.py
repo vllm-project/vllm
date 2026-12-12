@@ -29,6 +29,11 @@ else:
 
 
 @triton.jit
+def _max_with_nan(a, b):
+    return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
 def _per_token_quant_int8(
     x_ptr,
     xq_ptr,
@@ -45,7 +50,7 @@ def _per_token_quant_int8(
     mask = cols < N
 
     x = tl.load(x_ptr + row_id * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
-    absmax = tl.maximum(tl.max(tl.abs(x)), 1e-10)
+    absmax = _max_with_nan(tl.reduce(tl.abs(x), 0, _max_with_nan), 1e-10)
     scale_x = absmax / 127
     x_q = x * (127 / absmax)
     x_q = round_int8(x_q)

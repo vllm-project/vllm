@@ -186,3 +186,10 @@ def test_per_token_quant_int8(num_tokens, hidden_dim, dtype):
     assert torch.allclose(s.float(), ref_s.float(), atol=1e-3, rtol=1e-3)
     # Quantized values may differ by at most 1 ULP due to rounding.
     assert torch.all((q.float() - ref_q.float()).abs() <= 1)
+
+
+def test_per_token_quant_int8_nan_scale() -> None:
+    x = torch.tensor([[1.0, torch.nan, 7.0], [1.0, 2.0, 7.0]], device="cuda")
+    _, scales = per_token_quant_int8(x)
+    expected = x.abs().amax(dim=-1, keepdim=True) / 127
+    torch.testing.assert_close(scales, expected, equal_nan=True, atol=0, rtol=0)
