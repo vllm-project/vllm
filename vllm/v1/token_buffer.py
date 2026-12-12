@@ -99,23 +99,30 @@ def rfind_tokens(
     """
     if stop is None:
         stop = len(token_ids)
+    return next(_rfind_tokens_iter(token_ids, targets, start, stop), -1)
+
+
+def _rfind_tokens_iter(
+    token_ids: Sequence[int],
+    targets: Collection[int | None],
+    start: int,
+    stop: int,
+) -> Iterator[int]:
     if isinstance(token_ids, TokenIdsView):
-        return token_ids.rfind(targets, start, stop)
-    if isinstance(token_ids, array) and token_ids.typecode == "i":
-        ids = np.frombuffer(token_ids, dtype=np.int32)
+        yield from token_ids.rfind_iter(targets, start, stop)
+    elif isinstance(token_ids, array) and token_ids.typecode == "i":
         wanted = np.array([t for t in targets if t is not None], dtype=np.int32)
         chunk = 256
         while stop > start:
             lo = max(start, stop - chunk)
-            hits = np.flatnonzero(np.isin(ids[lo:stop], wanted))
-            if hits.size:
-                return lo + int(hits[-1])
+            found = np.isin(np.frombuffer(token_ids, dtype=np.int32)[lo:stop], wanted)
+            for j in reversed(np.flatnonzero(found).tolist()):
+                yield lo + j
             stop, chunk = lo, chunk * 8
-        return -1
-    for i in range(stop - 1, start - 1, -1):
-        if token_ids[i] in targets:
-            return i
-    return -1
+    else:
+        for i in range(stop - 1, start - 1, -1):
+            if token_ids[i] in targets:
+                yield i
 
 
 def rfind_token_sequences(
@@ -128,15 +135,15 @@ def rfind_token_sequences(
     of any of the multi-token `markers`, `k` being its position in
     `markers` (the first listed wins at the same index), or `(-1, -1)`.
 
-    Candidates are found with rfind_tokens on the markers' first tokens, so a
-    TokenBuffer is searched with numpy and only candidate positions are read.
+    Candidates are found by a single rfind_tokens scan on the markers' first
+    tokens, so a TokenBuffer is searched with numpy and only candidate
+    positions are read.
     """
     if stop is None:
         stop = len(token_ids)
     marker_lists = [list(marker) for marker in markers]
     first_ids = {marker[0] for marker in marker_lists if marker}
-    end = stop
-    while (i := rfind_tokens(token_ids, first_ids, start, end)) >= 0:
+    for i in _rfind_tokens_iter(token_ids, first_ids, start, stop):
         head = token_ids[i]
         for k, marker in enumerate(marker_lists):
             if (marker and marker[0] == head and i + len(marker) <= stop) and (
@@ -144,7 +151,6 @@ def rfind_token_sequences(
                 or as_list(token_ids[i + 1 : i + len(marker)]) == marker[1:]
             ):
                 return i, k
-        end = i
     return -1, -1
 
 
@@ -220,12 +226,16 @@ class TokenIdsView(Sequence[int]):
             self._list.pop()
         self._len -= 1
 
-    def rfind(self, targets: Collection[int | None], start: int, stop: int) -> int:
+    def rfind_iter(
+        self, targets: Collection[int | None], start: int, stop: int
+    ) -> Iterator[int]:
         if self._list is not None:
-            return rfind_tokens(self._list, targets, start, stop)
+            yield from _rfind_tokens_iter(self._list, targets, start, stop)
+            return
         num_tokens = len(self._tokens)
         stop = min(stop, self._len)
         for i in range(stop - 1, max(start, num_tokens) - 1, -1):
             if self._suffix[i - num_tokens] in targets:
-                return i
-        return rfind_tokens(self._tokens, targets, start, min(stop, num_tokens))
+                yield i
+        stop = min(stop, num_tokens)
+        yield from _rfind_tokens_iter(self._tokens, targets, start, stop)
