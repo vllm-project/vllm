@@ -86,6 +86,13 @@ If other strategies don't solve the problem, it's likely that the vLLM instance 
 
 The DP coordinator's `Received stats for out-of-order step` diagnostic is logged at DEBUG level. Statistics from different engines can arrive in a different step order; this message alone does not indicate a failed request. Set `VLLM_LOGGING_LEVEL=DEBUG` to inspect these reports.
 
+To trace when a finished request releases its KV cache references, set
+`VLLM_LOGGING_LEVEL=DEBUG` before starting vLLM and look for
+`Released KV cache references for request` in the scheduler logs. The message
+includes the internal request ID and appears after release, including when an
+in-flight step delays it. Shared blocks can stay referenced by other requests,
+and cached blocks can remain available for prefix reuse.
+
 ## GPU-CPU synchronization errors
 
 Set `VLLM_GPU_SYNC_CHECK=error` before starting vLLM to check for unexpected
