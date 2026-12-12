@@ -29,6 +29,7 @@ from vllm.entrypoints.generate.generative_scoring.serving import (
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.exceptions import VLLMValidationError
 from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.tokenizers import get_tokenizer
@@ -373,13 +374,23 @@ class TestGeneration:
         assert ranks == [expected_rank] * 2
 
     @pytest.mark.asyncio
-    async def test_missing_read_returns_server_error_without_traceback(
-        self, monkeypatch
+    @pytest.mark.parametrize(
+        "error,code",
+        [
+            (None, 500),
+            (VLLMValidationError("Token id -1 is out of vocabulary"), 400),
+        ],
+        ids=["missing_read", "client_error"],
+    )
+    async def test_expected_errors_return_without_traceback(
+        self, monkeypatch, error, code
     ):
         mock_engine = _create_mock_engine()
         serving = _create_serving(mock_engine)
 
         async def mock_generate(*args, **kwargs):
+            if error is not None:
+                raise error
             if False:
                 yield None
 
@@ -398,7 +409,7 @@ class TestGeneration:
         result = await serving.create_generative_scoring(request, None)
 
         assert isinstance(result, ErrorResponse)
-        assert result.error.code == 500
+        assert result.error.code == code
         log_exception.assert_not_called()
 
 
