@@ -243,6 +243,10 @@ The CPU tier publishes five gauges, and they answer different questions. The `us
 
 All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_config_info`, so a chunk counts once however many leases it carries. A retained gauge that falls while the resident gauge stays near 1.0 means leased KV is being evicted to make room.
 
+## KV hint metrics
+
+`vllm:kv_offload_hint_keys` counts the keys of applied `cpu.retain` and `cpu.invalidate` actions, labeled by `action_type` and `outcome`. A key is `applied` when the action covered it: a retain's lease holds it, or an invalidate drops it now or once its transfers finish. It is `skipped` when the key is not in the CPU cache, or when the retain hit the lease cap. An invalidate also skips a key that another live lease retains or that an earlier invalidate already dropped. Each retain lease a request names counts every key once.
+
 ## Info Metric Labels
 
 The connector publishes one Prometheus gauge, `vllm:kv_offload_config_info`, and always sets it to 1. The labels hold static facts of the offloading configuration, so a user reads the resolved numbers instead of the launch flags. The gauge appears from the first scheduler step, so an idle engine exposes no series. Each engine reports its own configuration, and not the instance total.

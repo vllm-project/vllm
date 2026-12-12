@@ -34,9 +34,15 @@ from vllm.v1.kv_offload.cpu.common import (
     CPUOffloadingInfo,
     CPUOffloadingMetrics,
 )
+from vllm.v1.kv_offload.cpu.hints import (
+    INVALIDATE_ACTION_TYPE,
+    OUTCOME_APPLIED,
+    OUTCOME_SKIPPED,
+    RETAIN_ACTION_TYPE,
+)
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
-from vllm.v1.kv_offload.cpu.retention import RetentionLeases
+from vllm.v1.kv_offload.cpu.retention import HintKeyOutcomes, RetentionLeases
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 logger = init_logger(__name__)
@@ -161,13 +167,28 @@ class CPUOffloadingManager(OffloadingManager):
                 OffloadingEvent(keys=keys, medium=self.medium, removed=True)
             )
 
+    def _count_hint_keys(self, action_type: str, outcomes: HintKeyOutcomes) -> None:
+        for outcome, count in (
+            (OUTCOME_APPLIED, outcomes.applied),
+            (OUTCOME_SKIPPED, outcomes.skipped),
+        ):
+            if count:
+                self._chunk_stats.increase_counter(
+                    CPUOffloadingMetrics.HINT_KEYS,
+                    count,
+                    labelvalues=(action_type, outcome),
+                )
+
     def _invalidate(self, keys: Iterable[OffloadKey]) -> None:
         """Drop keys no live lease retains; ones in use are dropped once released."""
         removed_keys: list[OffloadKey] = []
+        applied = skipped = 0
         for key in keys:
             chunk = self._policy.get(key)
             if chunk is None or chunk.invalidated or chunk.retained:
+                skipped += 1
                 continue
+            applied += 1
             if chunk.ref_cnt == 0:
                 self._num_evictable_cache_chunks -= 1
                 assert self._num_evictable_cache_chunks >= 0
@@ -176,6 +197,7 @@ class CPUOffloadingManager(OffloadingManager):
             else:
                 chunk.invalidated = True
         self._add_removed_event(removed_keys)
+        self._count_hint_keys(INVALIDATE_ACTION_TYPE, HintKeyOutcomes(applied, skipped))
 
     def _get_load_store_spec(
         self,
@@ -644,7 +666,8 @@ class CPUOffloadingManager(OffloadingManager):
         # Keys a request-scoped invalidate drops are not retained.
         keys = state.seen_keys - stored_keys if stored_keys else state.seen_keys
         # After policy finalization and all of the request's prepare_store calls.
-        self._retention.on_request_finished(req_context, keys)
+        retained = self._retention.on_request_finished(req_context, keys)
+        self._count_hint_keys(RETAIN_ACTION_TYPE, retained)
         if stored_keys:
             # An expired lease keeps no key, even before on_schedule_end sweeps it.
             self._retention.sweep_expired()
