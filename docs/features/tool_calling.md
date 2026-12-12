@@ -484,6 +484,51 @@ Flags: `--tool-call-parser hf --reasoning-parser hf --enable-auto-tool-choice`
 The `hf` parsers read Kolibri 1's output format from the [checkpoint response template](#checkpoint-response-templates-hf), so the limits of the `hf` parser apply.
 Kolibri 1 emits Hermes-style tool calls, so `--tool-call-parser hermes --reasoning-parser qwen3` also works, for example for tool choices the `hf` parser rejects.
 
+### INTELLECT-4 Models (`intellect4`)
+
+INTELLECT-4 has no Jinja chat template: the `intellect4` tokenizer mode renders chat
+messages directly to token ids, and the `intellect4` parser splits the output into
+reasoning, content and tool calls.
+The checkpoints are `DeepseekV4ForCausalLM`, so the mode is not selected automatically.
+The tokenizer must be the INTELLECT-4 tokenizer, in which every tag of the format is a
+special added token (the renderer checks this at startup), and `<｜return｜>` must be a
+stop token (the checkpoint's `generation_config.json` lists it in `eos_token_id`).
+
+Flags: `--tokenizer-mode intellect4 --reasoning-parser intellect4 --tool-call-parser intellect4 --enable-auto-tool-choice`.
+Either parser flag selects the same `intellect4` parser, which always separates reasoning from content.
+A tool call's arguments are typed by its parameter schema, following local `$ref`s, and
+stream when the call closes.
+
+A tag in prompt content encodes as text. In the output, the parser matches tags by token
+ID, so a tag spelled out in reasoning, a message or a tool name stays text. Inside a tool
+call's arguments it reads text: a value ends at `</｜content｜></｜arg｜>` followed, after
+any whitespace, by the next `<｜arg｜>` or the end of the arguments, whether those are
+tokens or spelled out. Whitespace around arguments is skipped, and a call cut off by the
+length limit or the stop token keeps the arguments it completed.
+
+The reasoning depth budget is `chat_template_kwargs.depth`: `low`, `high` or `max`
+(16, 32 or 128), any positive number, or `"none"` for none. Without it, `reasoning_effort`
+`low`, `high` or `max` sets the depth; the default is `max`. Other efforts are rejected;
+`--reasoning-effort-map` (see [Reasoning Outputs](reasoning_outputs.md)) can map them, for
+example `'{"medium": "high", "xhigh": "max"}'`. A `depth`, including a server default from
+`--default-chat-template-kwargs`, takes precedence over `reasoning_effort`.
+
+A constrained request keeps this format. With `--reasoning-parser intellect4` the
+reasoning stays free, and the grammar starts at the `<｜user｜>` or `<｜tool｜>` token that
+ends it; without the flag it starts at the first token. `tool_choice` `required` and named
+functions allow only tool blocks, a structured output is the content of a `<｜user｜>`
+block, and with both a structured output and `tool_choice` `auto` the model writes one or
+the other. A `strict` tool, or `--tool-strict-level parameter`, holds each argument whose
+schema has one JSON type, after local `$ref`s, to that schema, in any order. An argument
+with a union type or no type is free text, and the grammar does not check that every
+required argument is present. Free text and JSON values never spell one of the format's
+tags; xgrammar cannot keep them out of a `regex` or `grammar` structured output, so one
+that matches a tag can end the message early, and a `choice` that contains a tag is
+rejected. A request's own `structural_tag` is passed on unchanged, so it must itself begin
+with the `<｜user｜>` or `<｜tool｜>` token. These constraints are xgrammar structural tags:
+they need `--structured-outputs-config.backend` `auto` or `xgrammar`, and a structured
+output needs a constraint that xgrammar supports.
+
 ### Hunyuan Models (`hunyuan_a13b`)
 
 Supported models:

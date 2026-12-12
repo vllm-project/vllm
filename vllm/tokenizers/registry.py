@@ -64,6 +64,9 @@ _VLLM_TOKENIZERS = {
     # mode exists to select the InklingRenderer, which renders chat to
     # token ids natively (Inkling has no Jinja chat template).
     "inkling": ("hf", "CachedHfTokenizer"),
+    # INTELLECT-4 likewise: the "intellect4" mode selects the
+    # Intellect4Renderer, which renders chat to token ids natively.
+    "intellect4": ("hf", "CachedHfTokenizer"),
 }
 
 
