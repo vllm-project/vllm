@@ -26,13 +26,17 @@
 //! - `allOf` with more than one schema accepts any value.
 
 use serde_json::{Value, json};
-use xgrammar_structural_tag::format::{Format, JsonSchemaFormat};
+use xgrammar_structural_tag::format::{EndBoundary, Format, JsonSchemaFormat, TokenFormat};
 
 pub use crate::schema::JsonType;
 use crate::schema::{self, OptionSource, SchemaOption, SchemaRoot};
 
 /// The schema accepting any value.
 static ANY_SCHEMA: Value = Value::Bool(true);
+
+/// The definition under which an embedded schema carries the whole parameters
+/// schema, see [`ArgumentContext::json`].
+const PARAMETERS_DEFINITION: &str = "__parameters";
 
 /// How one protocol renders the parameters of a call.
 pub trait ArgumentSyntax {
@@ -60,7 +64,13 @@ impl ParameterKey<'_> {
 
     /// `prefix KEY suffix content end`: a tag for a declared key, or a
     /// sequence matching [`Self::FREE_PATTERN`] for a free key.
-    pub fn tag(&self, prefix: &str, suffix: &str, content: Format, end: &str) -> Format {
+    pub fn tag(
+        &self,
+        prefix: &str,
+        suffix: &str,
+        content: Format,
+        end: impl Into<EndBoundary>,
+    ) -> Format {
         match self {
             Self::Declared(key) => Format::tag(format!("{prefix}{key}{suffix}"), content, end),
             Self::Free => Format::sequence(vec![
@@ -68,7 +78,13 @@ impl ParameterKey<'_> {
                 Format::regex(Self::FREE_PATTERN),
                 Format::const_string(suffix),
                 content,
-                Format::const_string(end),
+                match end.into() {
+                    EndBoundary::Text(end) => Format::const_string(end),
+                    EndBoundary::Texts(ends) => {
+                        one_of(ends.into_iter().map(Format::const_string).collect())
+                    }
+                    EndBoundary::Token(end) => Format::Token(TokenFormat { token: end.token }),
+                },
             ]),
         }
     }
@@ -144,13 +160,37 @@ pub struct ArgumentOptions {
 struct ArgumentContext<'a> {
     options: &'a ArgumentOptions,
     root: SchemaRoot<'a>,
+    /// The parameters schema with its JSON-pointer `$ref`s rebased under
+    /// [`PARAMETERS_DEFINITION`], when one of them leaves the root
+    /// definitions, see [`rebased_parameters`].
+    rebased_parameters: Option<Value>,
 }
 
 impl ArgumentContext<'_> {
-    /// A JSON value under `schema`, which keeps the root's definitions so its
-    /// local `$ref`s still resolve.
+    /// A JSON value under `schema`, a region of the parameters schema, with
+    /// its local `$ref`s kept resolvable once embedded on its own.
+    ///
+    /// The region keeps the root's definitions. When the parameters schema
+    /// has references into its property tree (`#/properties/...`) or to
+    /// itself (`#`), a region with JSON-pointer references instead carries the
+    /// whole parameters schema as a definition, and its references are
+    /// rebased onto it.
     fn json(&self, mut schema: Value) -> Format {
-        if let (Some(schema), Some(root)) = (schema.as_object_mut(), self.root.schema().as_object())
+        // TODO: Once XGrammar resolves `$ref`s against embedded resources
+        // (`$id`), bundle the parameters schema verbatim under an `$id` and
+        // point the region's references at that URI, rather than rebasing
+        // both. See https://json-schema.org/draft/2020-12/json-schema-core#section-9.3.1
+        if let Some(parameters) = &self.rebased_parameters
+            && rebase_refs(&mut schema)
+        {
+            if let Some(schema) = schema.as_object_mut()
+                && let Some(definitions) =
+                    schema.entry("$defs").or_insert_with(|| json!({})).as_object_mut()
+            {
+                definitions.insert(PARAMETERS_DEFINITION.to_string(), parameters.clone());
+            }
+        } else if let (Some(schema), Some(root)) =
+            (schema.as_object_mut(), self.root.schema().as_object())
         {
             for key in ["$defs", "definitions"] {
                 if let Some(definitions) = root.get(key) {
@@ -183,15 +223,45 @@ impl ArgumentContext<'_> {
 /// Build the grammar of one call's arguments under `schema`, the tool's
 /// parameters schema, rendering each parameter with `syntax`.
 pub fn arguments(schema: &Value, syntax: &dyn ArgumentSyntax, options: &ArgumentOptions) -> Format {
+    parameter_list(
+        options,
+        syntax.separator(),
+        parameters(schema, syntax, options),
+    )
+}
+
+/// The parameters of one call, each rendered by an [`ArgumentSyntax`], for a
+/// syntax that lists them itself rather than through [`arguments`].
+pub struct Parameters {
+    /// The declared parameters, in declared order.
+    pub declared: Vec<Parameter>,
+    /// Any one additional parameter, if the schema allows them.
+    pub additional: Option<Format>,
+}
+
+/// One declared parameter.
+pub struct Parameter {
+    pub key: String,
+    pub format: Format,
+    pub required: bool,
+}
+
+/// The parameters of one call under `schema`, the tool's parameters schema,
+/// rendering each parameter with `syntax`.
+pub fn parameters(
+    schema: &Value,
+    syntax: &dyn ArgumentSyntax,
+    options: &ArgumentOptions,
+) -> Parameters {
     let cx = ArgumentContext {
         options,
         root: SchemaRoot::new(schema),
+        rebased_parameters: rebased_parameters(schema),
     };
     let parameter =
         |key: ParameterKey<'_>, schema: &Value| syntax.parameter(key, &cx.value_options(schema));
 
-    let schema = cx.root.resolved();
-    let (properties, additional) = match schema {
+    match cx.root.resolved() {
         Value::Object(schema) => {
             let additional = match schema.get("additionalProperties") {
                 Some(Value::Bool(false)) => None,
@@ -206,22 +276,91 @@ pub fn arguments(schema: &Value, syntax: &dyn ArgumentSyntax, options: &Argument
                 .and_then(Value::as_array)
                 .map(|required| required.iter().filter_map(Value::as_str).collect::<Vec<_>>())
                 .unwrap_or_default();
-            let properties = schema
+            let declared = schema
                 .get("properties")
                 .and_then(Value::as_object)
                 .into_iter()
                 .flatten()
                 .filter_map(|(key, schema)| {
-                    let parameter = parameter(ParameterKey::Declared(key), schema)?;
-                    Some((parameter, required.contains(&key.as_str())))
+                    Some(Parameter {
+                        key: key.clone(),
+                        format: parameter(ParameterKey::Declared(key), schema)?,
+                        required: required.contains(&key.as_str()),
+                    })
                 })
                 .collect();
-            (properties, additional)
+            Parameters {
+                declared,
+                additional,
+            }
         }
-        Value::Bool(false) => (vec![], None),
-        _ => (vec![], parameter(ParameterKey::Free, &ANY_SCHEMA)),
-    };
-    parameter_list(options, syntax.separator(), properties, additional)
+        Value::Bool(false) => Parameters {
+            declared: vec![],
+            additional: None,
+        },
+        _ => Parameters {
+            declared: vec![],
+            additional: parameter(ParameterKey::Free, &ANY_SCHEMA),
+        },
+    }
+}
+
+/// `schema` with its JSON-pointer `$ref`s rebased under
+/// [`PARAMETERS_DEFINITION`], or `None` when all of them point into the root
+/// `$defs` or `definitions`, which embedded regions keep anyway.
+fn rebased_parameters(schema: &Value) -> Option<Value> {
+    let mut schema = schema.clone();
+    let mut leaves_definitions = false;
+    for_each_ref(&mut schema, &mut |reference| {
+        let into_definitions = ["#/$defs/", "#/definitions/"]
+            .iter()
+            .any(|prefix| reference.starts_with(prefix));
+        leaves_definitions |= rebase(reference) && !into_definitions;
+    });
+    leaves_definitions.then_some(schema)
+}
+
+/// Rebase the JSON-pointer `$ref`s in `schema` under
+/// [`PARAMETERS_DEFINITION`], returning whether there were any.
+fn rebase_refs(schema: &mut Value) -> bool {
+    let mut rebased = false;
+    for_each_ref(schema, &mut |reference| rebased |= rebase(reference));
+    rebased
+}
+
+/// Rebase `reference` under [`PARAMETERS_DEFINITION`] if it is a JSON pointer
+/// (`#` or `#/...`) rather than an anchor (`#name`) or an external reference,
+/// returning whether it was one.
+fn rebase(reference: &mut String) -> bool {
+    let pointer = reference == "#" || reference.starts_with("#/");
+    if pointer {
+        reference.replace_range(..1, &format!("#/$defs/{PARAMETERS_DEFINITION}"));
+    }
+    pointer
+}
+
+/// Call `f` on every schema `$ref` in `schema`, skipping instance data
+/// (`const`, `enum`, `default`, `examples`) and the keys of subschema maps,
+/// so a property named `$ref` is not taken for a reference.
+fn for_each_ref(schema: &mut Value, f: &mut impl FnMut(&mut String)) {
+    match schema {
+        Value::Array(schemas) => schemas.iter_mut().for_each(|schema| for_each_ref(schema, f)),
+        Value::Object(schema) => {
+            for (keyword, value) in schema.iter_mut() {
+                match (keyword.as_str(), value) {
+                    ("$ref", Value::String(reference)) => f(reference),
+                    ("const" | "enum" | "default" | "examples", _) => {}
+                    (
+                        "properties" | "patternProperties" | "$defs" | "definitions"
+                        | "dependentSchemas",
+                        Value::Object(schemas),
+                    ) => schemas.values_mut().for_each(|schema| for_each_ref(schema, f)),
+                    (_, value) => for_each_ref(value, f),
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Parameters in declared order, required ones mandatory, followed by any
@@ -230,8 +369,10 @@ pub fn arguments(schema: &Value, syntax: &dyn ArgumentSyntax, options: &Argument
 fn parameter_list(
     options: &ArgumentOptions,
     separator: Option<Format>,
-    properties: Vec<(Format, bool)>,
-    additional: Option<Format>,
+    Parameters {
+        declared,
+        additional,
+    }: Parameters,
 ) -> Format {
     let separated = |parameter: Format| match &separator {
         Some(separator) => Format::sequence(vec![parameter, separator.clone()]),
@@ -239,10 +380,10 @@ fn parameter_list(
     };
     let mut elements = Vec::from_iter(separator.clone());
     if options.any_order {
-        let any_required = properties.iter().any(|(_, required)| *required);
-        let parameters = properties
+        let any_required = declared.iter().any(|parameter| parameter.required);
+        let parameters = declared
             .into_iter()
-            .map(|(parameter, _)| parameter)
+            .map(|parameter| parameter.format)
             .chain(additional)
             .collect::<Vec<_>>();
         if !parameters.is_empty() {
@@ -254,8 +395,11 @@ fn parameter_list(
             });
         }
     } else {
-        for (parameter, required) in properties {
-            let parameter = separated(parameter);
+        for Parameter {
+            format, required, ..
+        } in declared
+        {
+            let parameter = separated(format);
             elements.push(if required {
                 parameter
             } else {
@@ -490,6 +634,59 @@ mod tests {
             serialized["elements"][0]["content"]["json_schema"]["$defs"],
             schema["$defs"]
         );
+    }
+
+    #[test]
+    fn references_into_the_property_tree_resolve_in_embedded_schemas() {
+        // zod-to-json-schema's default `$refStrategy: "root"` points repeated
+        // subschemas into the property tree, next to root definitions and
+        // anchors.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "type": "object",
+                    "properties": {
+                        "limit": { "$anchor": "limit", "type": "integer" },
+                        "same": { "$ref": "#/properties/config/properties/limit" },
+                        "tag": { "$ref": "#/$defs/tag" },
+                        "alias": { "$ref": "#limit" },
+                        "root": { "$ref": "#" }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            "required": ["config"],
+            "$defs": { "tag": { "type": "string" } }
+        });
+        let config = embedded_schema(&schema);
+        let resolve = |config: &Value, property: &str| {
+            let reference = config["properties"][property]["$ref"].as_str().unwrap();
+            config.pointer(reference.strip_prefix('#').unwrap()).cloned()
+        };
+        let limit = json!({ "$anchor": "limit", "type": "integer" });
+
+        assert_eq!(resolve(&config, "same"), Some(limit.clone()));
+        assert_eq!(resolve(&config, "tag"), Some(json!({ "type": "string" })));
+        // Anchors are kept as written.
+        assert_eq!(config["properties"]["alias"], json!({ "$ref": "#limit" }));
+        // `#` is the parameters schema, whose own references resolve too.
+        let root = resolve(&config, "root").unwrap();
+        let reference =
+            root["properties"]["config"]["properties"]["same"]["$ref"].as_str().unwrap();
+        assert_eq!(config.pointer(&reference[1..]), Some(&limit));
+    }
+
+    /// The embedded JSON schema of the first parameter of `schema`, which must
+    /// be required.
+    fn embedded_schema(schema: &Value) -> Value {
+        let arguments = arguments(schema, &Typed, &ArgumentOptions::default());
+        let serialized = serde_json::to_value(&arguments).unwrap();
+        let first = match serialized["type"].as_str() {
+            Some("sequence") => &serialized["elements"][0],
+            _ => &serialized,
+        };
+        first["content"]["json_schema"].clone()
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Parser engine base that handles both reasoning and tool call
-extraction with a single :class:`StreamingParserEngine`.
+extraction with a single `StreamingParserEngine`.
 """
 
 from __future__ import annotations
@@ -24,8 +24,13 @@ from vllm.entrypoints.generate.base.protocol import (
 from vllm.logger import init_logger
 from vllm.parser.abstract_parser import Parser, StreamState
 from vllm.parser.engine.events import EventType, SemanticEvent
-from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState
+from vllm.parser.engine.parser_engine_config import (
+    ArgValueExtender,
+    ParserEngineConfig,
+    ParserState,
+)
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
+from vllm.parser.utils import JsonMemberScan
 from vllm.renderers.chat_utils import get_tool_call_id_type, make_tool_call_id
 from vllm.tool_parsers.utils import (
     coerce_to_schema_type,
@@ -33,6 +38,7 @@ from vllm.tool_parsers.utils import (
     find_tool_name,
     find_tool_properties,
 )
+from vllm.v1.token_buffer import rfind_tokens
 
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -58,37 +64,97 @@ class ToolCallSlot:
         "name",
         "_args_parts",
         "_args_joined",
+        "_args_joined_parts",
         "name_sent",
         "string_keys",
-        "streamed_json",
+        "_streamed_parts",
+        "_streamed_joined",
+        "extend_open_value",
+        "open_value_streams",
+        "_name_window",
+        "_name_parts_seen",
+        "_json_name",
+        "arg_scan",
     )
 
     def __init__(self) -> None:
         self.id: str = ""
         self.name: str = ""
         self._args_parts: list[str] = []
-        self._args_joined: str | None = ""
+        self._args_joined = ""
+        self._args_joined_parts = 0
         self.name_sent: bool = False
         self.string_keys: set[str] | None = None
-        self.streamed_json: str = ""
+        self._streamed_parts: list[str] = []
+        self._streamed_joined: str | None = ""
+        self.extend_open_value: ArgValueExtender | None = None
+        self.open_value_streams: bool = False
+        self._name_window = ""
+        self._name_parts_seen = 0
+        self._json_name: str | None = None
+        self.arg_scan: JsonMemberScan | None = None
 
     @property
     def args(self) -> str:
-        if self._args_joined is None:
-            self._args_joined = "".join(self._args_parts)
+        # Join only the parts appended since the last call.
+        text, self._args_joined_parts = self.args_since(self._args_joined_parts)
+        if text:
+            self._args_joined += text
         return self._args_joined
 
     def append_args(self, value: str) -> None:
         self._args_parts.append(value)
-        self._args_joined = None
+
+    def args_since(self, parts_seen: int) -> tuple[str, int]:
+        """The args appended after the first `parts_seen` parts, and the
+        part count to pass next time."""
+        return "".join(self._args_parts[parts_seen:]), len(self._args_parts)
+
+    def search_name(self, pattern: re.Pattern[str]) -> str | None:
+        """Group 1 of the leftmost `pattern` match in the args, or `None`.
+
+        Each call scans only the args appended since the last call, plus the
+        tail where a partial match may still complete. The first match is
+        kept as the slot's name for its lifetime, so every call must pass the
+        same name pattern.
+        """
+        if self._json_name is None:
+            text = self._name_window + "".join(
+                self._args_parts[self._name_parts_seen :]
+            )
+            self._name_parts_seen = len(self._args_parts)
+            m = pattern.search(text)
+            if m is None:
+                partial = pattern.search(text, partial=True)
+                self._name_window = text[partial.start() :] if partial else ""
+                return None
+            self._json_name = m.group(1)
+        return self._json_name
+
+    @property
+    def streamed_json(self) -> str:
+        if self._streamed_joined is None:
+            self._streamed_joined = "".join(self._streamed_parts)
+        return self._streamed_joined
+
+    @streamed_json.setter
+    def streamed_json(self, value: str) -> None:
+        self._streamed_parts = [value]
+        self._streamed_joined = value
+
+    def append_streamed(self, value: str) -> None:
+        self._streamed_parts.append(value)
+        self._streamed_joined = None
 
 
 class ParserEngine(Parser):
-    """A :class:`Parser` backed by a single declarative engine config.
+    """A `Parser` backed by a single declarative engine config.
 
-    Subclasses set the ``ParserEngineConfig`` in ``__init__`` to define the
+    Subclasses set the `ParserEngineConfig` in `__init__` to define the
     complete output format for a model (reasoning + tool calls).
     """
+
+    _streaming_engine_cls: type[StreamingParserEngine] = StreamingParserEngine
 
     def __init__(
         self,
@@ -111,7 +177,7 @@ class ParserEngine(Parser):
         self._reasoning_parser = None
         self._tool_parser = None
         self.parser_engine_config = parser_engine_config
-        self._engine = StreamingParserEngine(
+        self._engine = self._streaming_engine_cls(
             parser_engine_config, tokenizer, vocab=self.vocab
         )
 
@@ -122,6 +188,7 @@ class ParserEngine(Parser):
             or parser_engine_config.initial_state == ParserState.REASONING
         )
         self._reasoning_ended: bool = not self._has_reasoning
+        self._prompt_closes_reasoning: bool = False
         self._streaming_initialized: bool = False
         self._prompt_streaming_prepared: bool = False
 
@@ -130,9 +197,17 @@ class ParserEngine(Parser):
         self._deferred_reasoning: str = ""
         self._content_has_nonws: bool = False
         self._suppress_tool_calls: bool = False
+        # Off during a single-pass parse: `_build_extracted_result` converts
+        # each call's raw arguments once, so argument deltas would go unused.
+        self._emit_arg_deltas: bool = True
 
         self._arg_converter = parser_engine_config.arg_converter
+        self._complete_tool_call_validator = (
+            parser_engine_config.complete_tool_call_validator
+        )
         self._arg_structural_chars = parser_engine_config.arg_structural_chars
+        self._arg_value_extender = parser_engine_config.arg_value_extender
+        self._arg_member_key = parser_engine_config.arg_member_key
         self._stream_arg_deltas = parser_engine_config.stream_arg_deltas
         self._strip_trailing_reasoning_ws = (
             parser_engine_config.strip_trailing_reasoning_whitespace
@@ -161,6 +236,14 @@ class ParserEngine(Parser):
         )
         self._reasoning_end_token_ids: frozenset[int] = (
             self._derive_reasoning_end_token_ids(parser_engine_config, vocab)
+        )
+        # The tokens is_reasoning_end looks for, newest first.
+        self._reasoning_boundary_token_ids: frozenset[int | None] = frozenset(
+            {
+                *self._reasoning_end_token_ids,
+                self._reasoning_start_token_id,
+                *self._turn_boundary_token_ids,
+            }
         )
 
     @property
@@ -205,8 +288,20 @@ class ParserEngine(Parser):
             self._streaming_initialized = True
             self._reset(initial_state=initial_state)
 
+    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int]) -> None:
+        """Start parsing in content when the prompt already closes reasoning,
+        as with continue_final_message or a template that switches thinking
+        off. Only configs with turn boundaries can tell a closed block in
+        this turn from one in an earlier turn, so others are left as is.
+        """
+        self._prompt_closes_reasoning = (
+            self.parser_engine_config.initial_state is ParserState.REASONING
+            and bool(self._turn_boundary_token_ids)
+            and self.is_reasoning_end(prompt_token_ids)
+        )
+
     def adjust_initial_state_from_prompt(self, prompt_token_ids: Sequence[int]) -> None:
-        """See :meth:`ReasoningParser.adjust_initial_state_from_prompt`."""
+        """See `ReasoningParser.adjust_initial_state_from_prompt`."""
         return
 
     def finish_streaming(self) -> DeltaMessage | None:
@@ -216,8 +311,11 @@ class ParserEngine(Parser):
         return None
 
     def _reset(self, initial_state: ParserState | None = None) -> None:
-        self._engine.reset(initial_state=initial_state)
-        self._reasoning_ended = not self._has_reasoning
+        prompt_closed = initial_state is None and self._prompt_closes_reasoning
+        self._engine.reset(
+            initial_state=ParserState.CONTENT if prompt_closed else initial_state
+        )
+        self._reasoning_ended = not self._has_reasoning or prompt_closed
         self._tool_slots.clear()
         self._deferred_content = ""
         self._deferred_reasoning = ""
@@ -251,7 +349,7 @@ class ParserEngine(Parser):
     def _coerce_value(value: object, schema: dict) -> tuple[object, bool]:
         """Coerce a single value according to its schema.
 
-        Returns ``(coerced_value, changed)``.
+        Returns `(coerced_value, changed)`.
         """
         if isinstance(value, str):
             types = extract_types_from_schema(schema)
@@ -303,16 +401,23 @@ class ParserEngine(Parser):
         return args, changed
 
     @staticmethod
-    def _safe_arg_prefix(json_str: str, string_keys: set[str] | None = None) -> str:
+    def _safe_arg_prefix(
+        json_str: str, string_keys: set[str] | None = None
+    ) -> tuple[str, bool]:
         """Return the prefix of *json_str* up to the last top-level value.
 
         Middle values (followed by a comma) are stable across streaming
         ticks and included.  The trailing value is excluded for non-string
         values because type coercion may change its serialised form between
-        ticks, which would violate the ``startswith(prev)`` prefix invariant.
-        String values for keys in ``string_keys`` are prefix-stable, so stream
+        ticks, which would violate the `startswith(prev)` prefix invariant.
+        String values for keys in `string_keys` are prefix-stable, so stream
         their unterminated content instead of buffering long arguments until
         the closing tag arrives.
+
+        Also returns whether the returned prefix stops inside that trailing
+        string, so streamed text may be appended to it.  This holds even when
+        *json_str* closes the string: converters serialise an open raw value
+        as a closed JSON string.
         """
         last_colon = -1
         last_key: str | None = None
@@ -344,15 +449,28 @@ class ParserEngine(Parser):
                 last_colon = i
                 last_key = pending_key
                 pending_key = None
+        return ParserEngine._safe_arg_prefix_tail(
+            json_str, last_colon, last_key, string_keys
+        )
+
+    @staticmethod
+    def _safe_arg_prefix_tail(
+        json_str: str,
+        last_colon: int,
+        last_key: str | None,
+        string_keys: set[str] | None,
+    ) -> tuple[str, bool]:
+        """`_safe_arg_prefix` given the index and key of the last top-level
+        colon of *json_str*."""
         if last_colon < 0:
-            return ""
+            return "", False
         end = last_colon + 1
         while end < len(json_str) and json_str[end] in (" ", "\t", "\n", "\r"):
             end += 1
         if end >= len(json_str) or json_str[end] != '"':
-            return json_str[:end]
+            return json_str[:end], False
         if string_keys is not None and last_key not in string_keys:
-            return json_str[:end]
+            return json_str[:end], False
 
         escape = False
         for i in range(end + 1, len(json_str)):
@@ -364,14 +482,14 @@ class ParserEngine(Parser):
                 escape = True
                 continue
             if c == '"':
-                return json_str[:i]
-        return json_str
+                return json_str[:i], True
+        return json_str, True
 
     @staticmethod
     def _streamable_string_keys(properties: dict) -> set[str] | None:
         """Return keys whose trailing string values can safely stream.
 
-        ``None`` means there is no schema, so all string values keep their
+        `None` means there is no schema, so all string values keep their
         JSON representation as strings.  With a schema, only fields that can
         remain strings are safe to emit before the value is closed; fields
         coerced to bool/number/null/object/array may serialize differently.
@@ -385,13 +503,14 @@ class ParserEngine(Parser):
                 streamable.add(key)
         return streamable
 
-    def _fix_arg_types(self, args_json: str, func_name: str) -> str:
+    def _fix_arg_types(self, args_json: str, func_name: str, streamed: str = "") -> str:
         """Correct parameter types using the tool schema.
 
-        String values are coerced via :func:`coerce_to_schema_type`.
+        String values are coerced via `coerce_to_schema_type`.
         Nested objects and arrays are recursed into when the schema
-        defines ``properties`` or ``items``.  Without a schema, values
-        stay as strings.
+        defines `properties` or `items`.  Without a schema, values
+        stay as strings.  *args_json* is kept when the corrected JSON would
+        rewrite `streamed`, the JSON already sent for this call.
         """
         if not self._tools or not func_name:
             return args_json
@@ -409,7 +528,9 @@ class ParserEngine(Parser):
         _, changed = self._coerce_dict(args, properties)
 
         if changed:
-            return json.dumps(args, ensure_ascii=False)
+            fixed = json.dumps(args, ensure_ascii=False)
+            if fixed.startswith(streamed):
+                return fixed
         return args_json
 
     def _is_valid_tool_name(self, name: str) -> bool:
@@ -488,10 +609,10 @@ class ParserEngine(Parser):
         """Strip trailing whitespace from reasoning, deferring it until we
         know whether more reasoning follows or reasoning has ended.
 
-        Runs in ``parse_delta`` *after* ``_events_to_delta`` (and any
+        Runs in `parse_delta` *after* `_events_to_delta` (and any
         subclass overrides) so that overrides see the raw reasoning text.
 
-        Gated by ``strip_trailing_reasoning_whitespace``; when disabled,
+        Gated by `strip_trailing_reasoning_whitespace`; when disabled,
         passes through unchanged.
         """
         if not self._strip_trailing_reasoning_ws:
@@ -562,6 +683,15 @@ class ParserEngine(Parser):
         model_output: str,
         request: ChatCompletionRequest | ResponsesRequest,
     ) -> ExtractedToolCallInformation:
+        if (
+            self._complete_tool_call_validator is not None
+            and self._complete_tool_call_validator(model_output) is False
+        ):
+            return ExtractedToolCallInformation(
+                tools_called=False,
+                tool_calls=[],
+                content=model_output,
+            )
         self._reset()
         self._streaming_initialized = True
         result = self.extract_tool_calls_streaming(
@@ -583,8 +713,8 @@ class ParserEngine(Parser):
     ) -> ExtractedToolCallInformation:
         """Extract tool calls from reasoning-stripped content.
 
-        Unlike :meth:`extract_tool_calls` which re-parses the full model
-        output, this method starts the parser engine in ``CONTENT`` state
+        Unlike `extract_tool_calls` which re-parses the full model
+        output, this method starts the parser engine in `CONTENT` state
         so it can parse content that has already had reasoning stripped.
         """
         self._check_skip_tool_parsing(request)
@@ -645,6 +775,11 @@ class ParserEngine(Parser):
     def reasoning_end_token_ids(self) -> frozenset[int]:
         return self._reasoning_end_token_ids
 
+    @property
+    def implicit_reasoning_end_token_ids(self) -> frozenset[int]:
+        """Reasoning-end tokens that are also content, e.g. a tool-call start."""
+        return self._reasoning_end_token_ids - {self._reasoning_end_token_id}
+
     def find_reasoning_end(self, token_ids: Sequence[int]) -> ReasoningEnd | None:
         """First reasoning end in `token_ids`, and if its token is content."""
         end_ids = self._reasoning_end_token_ids
@@ -655,7 +790,7 @@ class ParserEngine(Parser):
                 return ReasoningEnd(offset, token_id != self._reasoning_end_token_id)
         return ReasoningEnd(len(token_ids), False)
 
-    def is_reasoning_end(self, input_ids: list[int]) -> bool:
+    def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         config = self.parser_engine_config
         wait_for_reasoning = config.wait_for_reasoning
         if wait_for_reasoning is None:
@@ -665,18 +800,15 @@ class ParserEngine(Parser):
             start_transition is not None
             and start_transition.next_state is ParserState.REASONING
         )
-        end_ids = self._reasoning_end_token_ids
-        start_id = self._reasoning_start_token_id
-        boundary_ids = self._turn_boundary_token_ids
-        for token_id in reversed(input_ids):
-            if token_id in end_ids:
+        # The newest end, start or turn-boundary token decides; a start that
+        # doesn't open reasoning, or a boundary, leaves the default.
+        i = rfind_tokens(input_ids, self._reasoning_boundary_token_ids)
+        if i >= 0:
+            token_id = input_ids[i]
+            if token_id in self._reasoning_end_token_ids:
                 return True
-            if token_id == start_id:
-                if start_opens_reasoning:
-                    return False
-                break
-            if token_id in boundary_ids:
-                break
+            if token_id == self._reasoning_start_token_id and start_opens_reasoning:
+                return False
         return not wait_for_reasoning
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
@@ -727,14 +859,31 @@ class ParserEngine(Parser):
     ) -> tuple[str | None, str | None, ExtractedToolCallInformation]:
         """Reset, feed, finish, and extract results in one pass.
 
-        Must be called as a unit — ``_events_to_delta`` populates tool
-        state that ``_build_extracted_result`` reads.
+        Must be called as a unit — `_events_to_delta` populates tool
+        state that `_build_extracted_result` reads.
         """
+        if (
+            self._complete_tool_call_validator is not None
+            and self._complete_tool_call_validator(text) is False
+        ):
+            return (
+                None,
+                text or None,
+                ExtractedToolCallInformation(
+                    tools_called=False,
+                    tool_calls=[],
+                    content=text,
+                ),
+            )
         self._reset(initial_state=initial_state)
         events = self._feed(text, token_ids)
         events.extend(self._engine.finish())
 
-        delta = self._events_to_delta(events, finished=True)
+        self._emit_arg_deltas = False
+        try:
+            delta = self._events_to_delta(events, finished=True)
+        finally:
+            self._emit_arg_deltas = True
         tool_call_info = self._build_extracted_result()
 
         reasoning = delta.reasoning if delta else None
@@ -927,7 +1076,7 @@ class ParserEngine(Parser):
                 # Name not yet known — try to extract from accumulated args
                 name = self._try_extract_name(idx)
                 self._emit_name_delta(idx, deltas, name)
-        elif event.value:
+        elif event.value and self._emit_arg_deltas:
             # Name already sent — emit arg delta
             arg_delta = self._compute_arg_delta(idx, event.value)
             if arg_delta:
@@ -947,7 +1096,7 @@ class ParserEngine(Parser):
         if idx >= len(self._tool_slots):
             return
 
-        remaining = self._flush_arg_converter(idx)
+        remaining = self._flush_arg_converter(idx) if self._emit_arg_deltas else None
         slot = self._tool_slots[idx]
 
         if not slot.name_sent:
@@ -1014,6 +1163,49 @@ class ParserEngine(Parser):
 
     # ── Arg conversion helpers ─────────────────────────────────────────
 
+    def _arg_scan(self, slot: ToolCallSlot) -> JsonMemberScan | None:
+        if self._arg_member_key is None:
+            return None
+        if slot.arg_scan is None:
+            slot.arg_scan = JsonMemberScan(self._arg_member_key)
+        scan = slot.arg_scan
+        text, scan.parts_seen = slot.args_since(scan.parts_seen)
+        scan.feed(text)
+        return scan
+
+    def _streaming_args_json(self, slot: ToolCallSlot) -> tuple[str, bool]:
+        """The converted args of a streaming call, and False when they are
+        known to be incomplete JSON (so type coercion cannot apply)."""
+        scan = self._arg_scan(slot)
+        if scan is not None:
+            return scan.span(slot.args) or "", scan.end >= 0
+        assert self._arg_converter is not None
+        return self._arg_converter(slot.args, True), True
+
+    def _safe_streaming_prefix(
+        self, slot: ToolCallSlot, current_json: str
+    ) -> tuple[str, bool]:
+        scan = slot.arg_scan
+        if scan is not None and current_json is scan.last_span:
+            return self._safe_arg_prefix_tail(
+                current_json, scan.last_colon, scan.last_key, slot.string_keys
+            )
+        return self._safe_arg_prefix(current_json, slot.string_keys)
+
+    def _new_value_extender(self, slot: ToolCallSlot) -> ArgValueExtender | None:
+        scan = self._arg_scan(slot)
+        if scan is not None:
+            return scan.extender()
+        assert self._arg_value_extender is not None
+        return self._arg_value_extender(slot.args)
+
+    def _hold_open_value(self, slot) -> None:
+        # Nothing has streamed yet, so the open value is the first one.
+        # Hold it with the extender until its tag closes.
+        if self._arg_value_extender is not None and not slot.streamed_json:
+            slot.extend_open_value = self._new_value_extender(slot)
+            slot.open_value_streams = False
+
     def _compute_arg_delta(self, idx: int, raw_delta: str) -> str | None:
         converter = self._arg_converter
         if converter is None:
@@ -1022,40 +1214,54 @@ class ParserEngine(Parser):
         if not self._stream_arg_deltas:
             return None
 
+        slot = self._tool_slots[idx]
         structural = self._arg_structural_chars
-        if structural is not None and structural.isdisjoint(raw_delta):
+        if slot.extend_open_value is not None:
+            diff = slot.extend_open_value(raw_delta)
+            if diff is not None:
+                if not diff or not slot.open_value_streams:
+                    return None
+                slot.append_streamed(diff)
+                return diff
+            slot.extend_open_value = None
+        elif structural is not None and structural.isdisjoint(raw_delta):
             return None
 
-        slot = self._tool_slots[idx]
         try:
-            current_json = converter(slot.args, True)
+            current_json, maybe_complete = self._streaming_args_json(slot)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (streaming): %s", slot.args[:80])
             return None
 
         if not current_json:
+            self._hold_open_value(slot)
             return None
 
-        if slot.name:
-            current_json = self._fix_arg_types(current_json, slot.name)
+        if slot.name and maybe_complete:
+            current_json = self._fix_arg_types(
+                current_json, slot.name, slot.streamed_json
+            )
 
         prev = slot.streamed_json
-        safe_json = self._safe_arg_prefix(current_json, slot.string_keys)
+        safe_json, value_streams = self._safe_streaming_prefix(slot, current_json)
 
-        if not safe_json or safe_json == prev:
+        if not safe_json:
+            self._hold_open_value(slot)
+            return None
+        if prev and not safe_json.startswith(prev):
+            if self._arg_value_extender is not None:
+                # A repeated key replaced a streamed value. Deltas that only
+                # extend the new value skip the conversion until it closes.
+                slot.extend_open_value = self._new_value_extender(slot)
+                slot.open_value_streams = False
             return None
 
-        if prev:
-            if not safe_json.startswith(prev):
-                return None
-            diff = safe_json[len(prev) :]
-        else:
-            diff = safe_json
-
-        if diff:
-            slot.streamed_json = safe_json
-            return diff
-        return None
+        slot.streamed_json = safe_json
+        if self._arg_value_extender is not None:
+            # Deltas that only extend the open value skip the conversion above.
+            slot.extend_open_value = self._new_value_extender(slot)
+            slot.open_value_streams = value_streams
+        return safe_json[len(prev) :] or None
 
     def _flush_arg_converter(self, idx: int) -> str | None:
         converter = self._arg_converter
@@ -1070,7 +1276,7 @@ class ParserEngine(Parser):
             return None
 
         if final_json:
-            final_json = self._fix_arg_types(final_json, slot.name)
+            final_json = self._fix_arg_types(final_json, slot.name, slot.streamed_json)
 
         prev = slot.streamed_json
         if final_json and len(final_json) > len(prev):
@@ -1084,12 +1290,7 @@ class ParserEngine(Parser):
     _NAME_RE = re.compile(r'"name"\s*:\s*"([^"]*)"')
 
     def _try_extract_name(self, idx: int) -> str | None:
-        m = self._NAME_RE.search(self._tool_slots[idx].args)
-        if m:
-            name = m.group(1)
-            if name:
-                return name
-        return None
+        return self._tool_slots[idx].search_name(self._NAME_RE) or None
 
     # ── Build ExtractedToolCallInformation ─────────────────────────────
 
@@ -1103,7 +1304,7 @@ class ParserEngine(Parser):
                 content_parts.append(delta.content)
 
         tool_calls: list[ToolCall] = []
-        for idx, slot in enumerate(self._tool_slots):
+        for slot in self._tool_slots:
             if not slot.name and not slot.args:
                 continue
 
