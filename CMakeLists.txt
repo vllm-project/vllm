@@ -753,6 +753,11 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm90_int8.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_azp_sm90_int8.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_blockwise_sm90_fp8.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/dsv41_wo_a/dispatch.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/dsv41_wo_a/n16.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/dsv41_wo_a/n32.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/dsv41_wo_a/n64.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/dsv41_wo_a/n128.cu"
     DEFINES ENABLE_SCALED_MM_SM90=1
   )
 

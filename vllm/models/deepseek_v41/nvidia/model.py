@@ -287,6 +287,10 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
         # explicitly applies the adapter delta.
         if vllm_config.lora_config is not None:
             return DeepseekV4FlashMLAAttention
+        if device_capability is not None and device_capability.to_int() == 90:
+            from .flash_mla_mega_attn_sm90 import DeepseekV41SM90MegaAttention
+
+            return DeepseekV41SM90MegaAttention
         return DeepseekV4MegaAttnAttention
     if backend in (
         AttentionBackendEnum.FLASHMLA_SPARSE,

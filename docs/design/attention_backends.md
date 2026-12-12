@@ -258,3 +258,30 @@ default on NVIDIA is `FLASHINFER_MLA_SPARSE_DSV4` on SM12x and
 `FLASHMLA_SPARSE_DSV4` on other supported CUDA architectures.
 
 --8<-- "gen:table-mla-v4-decode"
+
+### DeepSeek V4.1 Flash on Hopper
+
+Hopper defaults to CuTe DSL decode. To select FlashMLA split-KV decode
+explicitly, use `--attention-backend FLASHMLA_SPARSE_DSV41`. To enable
+MegaAttention for both prefill and decode, use
+`--attention-backend FLASHMLA_MEGA_ATTN_DSV41` with tensor and prefill
+context parallel size 1. Data and expert parallelism can be enabled.
+
+The SM90 MegaAttention kernels read the 584-byte FP8 KV records
+(`--kv-cache-dtype auto` or `fp8_ds_mla`). They fuse Q RoPE, sparse attention,
+inverse RoPE and FP8 quantization in head order. Prefill and decode write
+their rows into a shared output with one FP32 scale per 128 channels.
+One strided-batched CUTLASS W8A8 projection consumes the whole batch and
+passes BF16 to `wo_b`. LoRA uses the existing split-KV projection path.
+The Hopper layer keeps its loader-managed `wo_a` weights and a derived FP8
+copy for CUTLASS. The copy and its scales occupy about 32 MiB per layer.
+
+This backend requires a source build of vLLM that includes the SM90 kernels
+from [FlashMLA #46](https://github.com/vllm-project/FlashMLA/pull/46).
+While testing that revision, set `FLASH_MLA_SRC_DIR` to its checkout when
+building vLLM and include SM90 in the build architectures.
+
+The single-GPU operator comparison in
+`benchmarks/kernels/benchmark_dsv41_sm90_mega_attn.py` measures both
+baselines and MegaAttention through the BF16 output of `wo_a`. Its
+`--stock-only` option also runs on an unmodified vLLM installation.

@@ -290,7 +290,7 @@ class FlashMLAMegaAttnBackend(DeepseekV4FlashMLABackend):
     differs is the attention layer's interface contract (it takes an unnormed,
     unroped Q and returns an already-inverse-RoPE'd, quantized output) and the
     extra `nvfp4_ds_mla` compressed-cache record only this kernel can read.
-    SM100 only; the kernel has no SM90 instantiation.
+    SM90 uses the 584-byte FP8 record for both caches.
     """
 
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -308,13 +308,9 @@ class FlashMLAMegaAttnBackend(DeepseekV4FlashMLABackend):
     def get_name() -> str:
         return "FLASHMLA_MEGA_ATTN_DSV41"
 
-    @staticmethod
-    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
-        return [128]
-
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.major == 10
+        return capability.to_int() == 90 or capability.major == 10
 
     @classmethod
     def supports_combination(
@@ -330,6 +326,15 @@ class FlashMLAMegaAttnBackend(DeepseekV4FlashMLABackend):
         device_capability: DeviceCapability,
     ) -> str | None:
         # Imported here: the layer module imports this backend class.
+        if device_capability.to_int() == 90:
+            from vllm.models.deepseek_v41.nvidia.flash_mla_mega_attn_sm90 import (
+                sm90_mega_attn_unavailable_reason,
+            )
+
+            if kv_cache_dtype == "nvfp4_ds_mla":
+                return "SM90 MegaAttention requires the FP8 DS-MLA cache."
+            return sm90_mega_attn_unavailable_reason()
+
         from vllm.models.deepseek_v41.nvidia.flash_mla_mega_attn import (
             is_flashmla_mega_attn_supported,
         )
