@@ -103,6 +103,13 @@ class TransferBackend(ABC):
         events or status arrays. Invalid inputs and engine exceptions propagate.
         """
 
+    def invalidate_peer(self, peer: str) -> None:  # noqa: B027
+        """Drops cached connection state for `peer` so future transfers reopen it.
+
+        Safe to call concurrently with in-flight transfers. Backends that keep
+        no per-peer handle state leave this as a no-op.
+        """
+
     @abstractmethod
     def shutdown(self) -> None:
         """Stops the backend.
