@@ -146,6 +146,13 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
         return mk.FusedMoEActivationFormat.Standard
 
     @staticmethod
+    def _supports_activation_dtype(dtype: torch.dtype) -> bool:
+        """The grouped GEMM finalize kernel fails to compile for float16
+        (ptxas: "Illegal modifier '.noftz' for instruction
+        'cp.reduce.async.bulk'"), as of FlashInfer 0.7.6."""
+        return dtype == torch.bfloat16
+
+    @staticmethod
     def _supports_current_device() -> bool:
         p = current_platform
         return (
