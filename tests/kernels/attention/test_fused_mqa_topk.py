@@ -14,6 +14,7 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     fused_mqa_topk_min_keys,
     fused_mqa_topk_prefill,
     get_fused_mqa_topk_workspaces,
+    use_fused_mqa_topk,
 )
 from vllm.model_executor.layers.sparse_attn_indexer import as_fp32_logits
 from vllm.utils.deep_gemm import (
@@ -35,6 +36,33 @@ requires_fused_mqa_topk = pytest.mark.skipif(
 TOPKS = (512, 1024, 2048)
 TOPK = 2048
 LOGITS_BUDGET = 512 * 1024**2
+
+
+@requires_fused_mqa_topk
+@pytest.mark.parametrize(
+    "topk_backend,eligible",
+    [
+        ("auto", True),
+        ("torch", False),
+        ("flashinfer", False),
+        ("flashinfer_deterministic", False),
+    ],
+)
+def test_explicit_prefill_topk_backend_keeps_dense_path(
+    topk_backend: str, eligible: bool
+):
+    """The fused kernel ranks prefill itself, so it must not bypass a top-k
+    backend that runs prefill."""
+    assert (
+        use_fused_mqa_topk(
+            query_shape=(32, 128),
+            topk=TOPK,
+            fp4_cache=False,
+            full_context=True,
+            topk_backend=topk_backend,
+        )
+        is eligible
+    )
 
 
 def _dense(q, k, scales, weights, starts, ends, topk=TOPK):

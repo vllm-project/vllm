@@ -161,6 +161,7 @@ def sparse_attn_indexer_kpool(
         topk=topk_tokens // max(index_kpool, 1),
         fp4_cache=use_fp4_cache,
         full_context=dcp_world_size == 1,
+        topk_backend=topk_backend,
     )
 
     # assert isinstance(attn_metadata, dict)
