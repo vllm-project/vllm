@@ -9,6 +9,7 @@ import mmap
 import os
 import uuid
 from collections.abc import Iterator
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -21,6 +22,29 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     _wait_for_file_size,
 )
 from vllm.utils import host_memory
+
+
+@pytest.fixture(autouse=True)
+def _allow_disk_backed_region(monkeypatch):
+    """Region tests must work on hosts without /dev/shm (e.g. macOS)."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu import ec_shared_region as esr
+
+    monkeypatch.setattr(esr.envs, "VLLM_EC_ALLOW_DISK_BACKED_SHM", True, raising=False)
+
+
+@pytest.fixture
+def disk_backed_fallback(monkeypatch, tmp_path):
+    """Force the temp-dir path and point it at tmp_path."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu import ec_shared_region as esr
+
+    real_isdir = os.path.isdir
+    monkeypatch.setattr(
+        esr.os.path,
+        "isdir",
+        lambda p: False if p == "/dev/shm" else real_isdir(p),
+    )
+    monkeypatch.setattr(esr.tempfile, "gettempdir", lambda: str(tmp_path))
+    return tmp_path
 
 
 def _make_region(num_blocks: int = 8, block_size_bytes: int = 64) -> ECSharedRegion:
@@ -149,6 +173,87 @@ def test_only_creator_unlinks_file_on_cleanup():
     # Creator goes away — file is removed.
     r1.cleanup()
     assert not os.path.exists(path), "creator cleanup must unlink the file"
+
+
+# ── backing directory selection ─────────────────────────────────────────────
+
+
+def test_prefers_dev_shm_when_available(monkeypatch):
+    from vllm.distributed.ec_transfer.ec_connector.cpu import ec_shared_region as esr
+
+    monkeypatch.setattr(esr.os.path, "isdir", lambda p: p == "/dev/shm")
+    assert esr._default_shm_dir() == "/dev/shm"
+
+
+def test_region_requires_opt_in_without_dev_shm(monkeypatch):
+    """A disk-backed region consumes disk space, so it must be opted into;
+    without the opt-in construction fails with an actionable error instead of
+    silently using the temp directory."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu import ec_shared_region as esr
+
+    real_isdir = os.path.isdir
+    monkeypatch.setattr(
+        esr.os.path,
+        "isdir",
+        lambda p: False if p == "/dev/shm" else real_isdir(p),
+    )
+    monkeypatch.setattr(esr.envs, "VLLM_EC_ALLOW_DISK_BACKED_SHM", False, raising=False)
+
+    with pytest.raises(RuntimeError, match="VLLM_EC_ALLOW_DISK_BACKED_SHM"):
+        _make_region()
+
+
+def test_region_falls_back_to_tempdir_without_dev_shm(disk_backed_fallback):
+    """Hosts without /dev/shm (e.g. macOS) get a usable shared region when the
+    disk-backed fallback is opted into; the file lives in the temp dir."""
+    engine_id = "no-dev-shm"
+    region = ECSharedRegion(engine_id=engine_id, num_blocks=4, block_size_bytes=64)
+    expected = disk_backed_fallback / f"vllm_ec_{engine_id}.mmap"
+    try:
+        assert region._mmap_path == str(expected)
+        assert expected.exists()
+        region.blocks[2, 3] = 0x5A
+        assert region.blocks[2, 3] == 0x5A
+    finally:
+        region.cleanup()
+    assert not expected.exists(), "creator cleanup must unlink the fallback file"
+
+
+def test_creator_checks_free_space_before_mapping(monkeypatch):
+    """The creator preflights capacity against the actual backing directory
+    before sizing the file, so failures name the filesystem and byte count."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu import ec_shared_region as esr
+
+    calls: list[tuple[int, str]] = []
+
+    def _record(required_bytes, directory):
+        calls.append((required_bytes, directory))
+
+    monkeypatch.setattr(esr, "_check_free_space", _record)
+
+    with _region(num_blocks=4, block_size_bytes=64) as region:
+        assert calls == [(region.blocks.nbytes, os.path.dirname(region._mmap_path))]
+
+
+def test_insufficient_backing_space_cleans_up_and_raises(
+    monkeypatch, disk_backed_fallback
+):
+    """When the backing filesystem is too small, fail before the mapping and
+    remove the stub file so the next attempt does not wait on it."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu import ec_shared_region as esr
+
+    req = 4 * 64
+    monkeypatch.setattr(
+        esr.shutil,
+        "disk_usage",
+        lambda path: SimpleNamespace(free=req // 2),
+    )
+
+    engine_id = str(uuid.uuid4())
+    expected = disk_backed_fallback / f"vllm_ec_{engine_id}.mmap"
+    with pytest.raises(RuntimeError, match="Insufficient space"):
+        ECSharedRegion(engine_id=engine_id, num_blocks=4, block_size_bytes=64)
+    assert not expected.exists(), "failed preflight must remove the stub file"
 
 
 # ── _wait_for_file_size ──────────────────────────────────────────────────────
@@ -310,9 +415,10 @@ def test_fallback_populate_write_preserves_bytes_and_faults_pages():
         mmap_obj.close()
 
 
-def test_madvise_unexpected_oserror_propagates(monkeypatch):
+def test_madvise_unexpected_oserror_propagates(monkeypatch, disk_backed_fallback):
     """Only EINVAL triggers the fallback.  Other OSErrors (e.g. EIO) must
     propagate out of __init__, not be silently masked by the fallback branch.
+    The failed constructor must also remove the backing file it created.
     """
     from vllm.distributed.ec_transfer.ec_connector.cpu import ec_shared_region as esr
 
@@ -324,17 +430,13 @@ def test_madvise_unexpected_oserror_propagates(monkeypatch):
         ),
     )
     engine_id = str(uuid.uuid4())
-    try:
-        with pytest.raises(OSError) as exc_info:
-            ECSharedRegion(
-                engine_id=engine_id, num_blocks=4, block_size_bytes=mmap.PAGESIZE
-            )
-        assert exc_info.value.errno == errno.EIO
-    finally:
-        # __init__ raised past the unlink-owning cleanup(), so drop the
-        # backing file here rather than leaking it into /dev/shm.
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(f"/dev/shm/vllm_ec_{engine_id}.mmap")
+    expected = disk_backed_fallback / f"vllm_ec_{engine_id}.mmap"
+    with pytest.raises(OSError) as exc_info:
+        ECSharedRegion(
+            engine_id=engine_id, num_blocks=4, block_size_bytes=mmap.PAGESIZE
+        )
+    assert exc_info.value.errno == errno.EIO
+    assert not expected.exists(), "failed constructor must unlink its backing file"
 
 
 # ── pin_memory ───────────────────────────────────────────────────────────────

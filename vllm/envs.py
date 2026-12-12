@@ -317,6 +317,7 @@ if TYPE_CHECKING:
     VLLM_NVTX_SCOPES_FOR_PROFILING: bool = False
     VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES: bool = True
     VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME: str | None = None
+    VLLM_EC_ALLOW_DISK_BACKED_SHM: bool = False
     VLLM_DEEPEP_BUFFER_SIZE_MB: int = 1024
     VLLM_DEEPEP_HIGH_THROUGHPUT_FORCE_INTRA_NODE: bool = False
     VLLM_MORI_EP_V2: bool | None = None
@@ -2256,6 +2257,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME": lambda: os.getenv(
         "VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME"
     ),
+    # The EC CPU connector keeps its shared region on /dev/shm when that mount
+    # exists. On hosts without it (e.g. macOS) the region falls back to the
+    # platform temp directory, which is disk-backed: it can consume
+    # `ec_cpu_bytes` of disk and is slower than tmpfs, so require an explicit
+    # opt-in instead of silently changing the storage tier.
+    "VLLM_EC_ALLOW_DISK_BACKED_SHM": lambda: bool(
+        int(os.getenv("VLLM_EC_ALLOW_DISK_BACKED_SHM", "0"))
+    ),
     # The size in MB of the buffers (NVL and RDMA) used by DeepEP
     "VLLM_DEEPEP_BUFFER_SIZE_MB": lambda: int(
         os.getenv("VLLM_DEEPEP_BUFFER_SIZE_MB", "1024")
@@ -2700,6 +2709,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_VIDEO_LOADER_BACKEND",
         "VLLM_MEDIA_CONNECTOR",
         "VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME",
+        # Storage location of the EC shared region; does not affect graphs.
+        "VLLM_EC_ALLOW_DISK_BACKED_SHM",
         "VLLM_ASSETS_CACHE",
         "VLLM_ASSETS_CACHE_MODEL_CLEAN",
         "VLLM_WORKER_MULTIPROC_METHOD",

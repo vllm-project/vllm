@@ -1,6 +1,6 @@
 # CPU EC Connector Usage Guide
 
-`ECCPUConnector` extends the GPU-based encoder cache with a CPU tier: it offloads encoder outputs (`encoder_cache[mm_hash]`) to a shared `/dev/shm` mmap region so later steps and later requests reuse them instead of recomputing.
+`ECCPUConnector` extends the GPU-based encoder cache with a CPU tier: it offloads encoder outputs (`encoder_cache[mm_hash]`) to a shared mmap region (backed by `/dev/shm` when available, otherwise the platform temp directory when the disk-backed fallback is opted into) so later steps and later requests reuse them instead of recomputing.
 GPU↔CPU copies run on pooled CUDA streams via `swap_blocks_batch`, asynchronously with model compute.
 
 Setting `ec_enable_p2p: true` in `ec_connector_extra_config` additionally enables peer-to-peer (P2P) transfer: a consumer instance pulls an encoding directly out of a producer instance's CPU tier over RDMA instead of recomputing it locally — for E/PD disaggregation or encoder/decoder-instance sharing.
@@ -29,11 +29,12 @@ vllm serve <model> --ec-transfer-config '{
 ```
 
 - `ec_role="ec_both"`: the same process offloads to and reloads from the CPU tier.
-- The tier is one mmap region (`/dev/shm/vllm_ec_{instance_id}_dp{dp_rank}.mmap`) shared by every TP/PCP worker of the instance; only TP rank 0 / PCP rank 0 writes on save, since all ranks hold identical encoder output.
+- The tier is one mmap region (`/dev/shm/vllm_ec_{instance_id}_dp{dp_rank}.mmap`, or `<tempdir>/vllm_ec_{instance_id}_dp{dp_rank}.mmap` on hosts without `/dev/shm` when `VLLM_EC_ALLOW_DISK_BACKED_SHM=1`) shared by every TP/PCP worker of the instance; only TP rank 0 / PCP rank 0 writes on save, since all ranks hold identical encoder output.
+- Before sizing a new region, the creating process checks that its backing filesystem has room for `ec_cpu_bytes` and raises an error naming the directory and required size if not. On a disk-backed fallback this check runs before the file is mapped; without `VLLM_EC_ALLOW_DISK_BACKED_SHM=1` a host without `/dev/shm` fails fast with instructions rather than silently using disk.
 - Entries are keyed by `mm_hash`; `EmbeddingCache` evicts ready+unpinned entries FIFO when space is needed.
 - The runner cache and CPU tier can evict independently. When a scheduled chunk uses a runner-cached output that is missing from the CPU tier, the producer saves the existing tensor again without rerunning the encoder. The scheduler pins the step's CPU loads before reserving blocks for these saves. If no blocks are available, the existing missing-entry behavior still applies.
 - Each batched save/load runs on a pooled CUDA stream; completion is reported to the scheduler once the transfer's end event fires (`ECCPUWorker.build_connector_worker_meta` → `ECCPUScheduler.update_connector_output`), which marks saved entries ready and unpins loaded ones.
-- The region is unlinked from `/dev/shm` in `shutdown()`.
+- The region is unlinked from its backing directory in `shutdown()`.
 
 ## Usage With P2P NIXL
 
@@ -158,13 +159,14 @@ The control address uses vLLM's standard IP discovery. Set `VLLM_HOST_IP` to sel
 | --- | --- | --- |
 | `VLLM_EC_SIDE_CHANNEL_HOST` | Unset | Override the EC control host instead of using `get_ip()`. Must be reachable by consumers; wildcard addresses are rejected. |
 | `VLLM_EC_SIDE_CHANNEL_PORT` | `0` | `0` selects an OS-assigned port per producer. A nonzero value binds `base_port + data_parallel_index`; an occupied port fails startup. |
+| `VLLM_EC_ALLOW_DISK_BACKED_SHM` | `0` | When `/dev/shm` is not mounted (e.g. macOS), allow the CPU tier to live in the platform temp directory. This is disk-backed: it is slower than tmpfs and can consume up to `ec_cpu_bytes` of disk. Unset, a host without `/dev/shm` fails with instructions instead. |
 
 For fixed ports, assign non-overlapping ranges to independent instances sharing a host. Consumers use the advertised address and do not need matching port configuration.
 
 ## Limitations
 
 - No mechanism to notify an orchestrator or peer instance when an encoding is evicted from the CPU tier before it's consumed. A consumer only discovers a miss when its `XferReq` is NACKed (`NACK_MISSING`) and falls back to local recompute.
-- At the moment, Mmap cleanup on process shutdown is best-effort: if the creating process is `SIGKILL`ed before `ECSharedRegion.cleanup()` runs, the `/dev/shm/vllm_ec_*.mmap` file leaks and must be removed manually.
+- At the moment, Mmap cleanup on process shutdown is best-effort: if the creating process is `SIGKILL`ed before `ECSharedRegion.cleanup()` runs, the `vllm_ec_*.mmap` file leaks in `/dev/shm` (or the platform temp directory) and must be removed manually.
 - `NixlDataTransport` hardcodes the `UCX` backend.
 - A retried read releases its destination blocks and re-allocates them on the next step, so a producer whose save is slow to land makes the consumer evict ready entries to win the same blocks back, once per engine step.
 - Falling back to local encoding requires the media to still be on the request. Announcing an encoding only when it can be served keeps an orchestrator from rewriting the media away for one that cannot, but an encoding lost *after* it was announced — evicted between the announcement and the consumer's read — leaves a rewritten request with nothing to embed, and it fails in the worker's `sanity_check_mm_encoder_outputs`. `ensure_cache_available()` can only defer a request, not fail it, so reporting this cleanly needs a scheduler-side failure path.

@@ -9,12 +9,15 @@ for EC: flat shared layout, no multi-tensor cursor, no block_size_factor.
 import errno
 import mmap
 import os
+import shutil
+import tempfile
 import time
 from collections.abc import Callable
 
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.utils.host_memory import (
     host_error_text,
@@ -70,6 +73,54 @@ def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0):
         time.sleep(0.005)
 
 
+def _check_free_space(required_bytes: int, directory: str) -> None:
+    """Raise if `directory` cannot hold the EC region.
+
+    Kept local instead of importing `check_shm_free_space` from
+    `shm_broadcast`, which would pull ZMQ into the gate-off CPU connector
+    path. Runs before the file is sized and mapped so a full filesystem is
+    reported with the path and the byte count rather than as a late ENOSPC.
+    """
+    free_bytes = shutil.disk_usage(directory).free
+    if required_bytes > free_bytes:
+        mib = 1 << 20
+        raise RuntimeError(
+            f"Insufficient space in {directory} for the EC shared region: "
+            f"{required_bytes / mib:.0f} MiB required, "
+            f"{free_bytes / mib:.0f} MiB free. Increase the space available "
+            f"at {directory} (e.g. --shm-size or --ipc=host for /dev/shm) or "
+            "reduce ec_cpu_bytes."
+        )
+
+
+def _default_shm_dir() -> str:
+    """Directory that backs the shared EC region.
+
+    `/dev/shm` is the fast tmpfs on Linux. Some supported hosts do not mount
+    it (e.g. macOS); there the region can only live on a disk-backed
+    filesystem, which consumes disk space and is slower, so it requires an
+    explicit `VLLM_EC_ALLOW_DISK_BACKED_SHM=1` opt-in.
+    """
+    if os.path.isdir("/dev/shm"):
+        return "/dev/shm"
+    tmp_dir = tempfile.gettempdir()
+    if not envs.VLLM_EC_ALLOW_DISK_BACKED_SHM:
+        raise RuntimeError(
+            "/dev/shm is unavailable, so the EC shared region cannot use "
+            "tmpfs. Set VLLM_EC_ALLOW_DISK_BACKED_SHM=1 to place it in "
+            f"{tmp_dir} instead (disk-backed: slower than tmpfs and it can "
+            "consume up to ec_cpu_bytes of disk), or mount a tmpfs at "
+            "/dev/shm."
+        )
+    logger.warning_once(
+        "/dev/shm is unavailable; VLLM_EC_ALLOW_DISK_BACKED_SHM is set, so "
+        "the EC shared region will be placed in %s. It is disk-backed and "
+        "slower than tmpfs.",
+        tmp_dir,
+    )
+    return tmp_dir
+
+
 class ECSharedRegion:
     """Flat mmap-backed memory region shared across TP workers for
     encoder cache blocks.
@@ -77,7 +128,9 @@ class ECSharedRegion:
     Layout: (num_blocks, block_size_bytes) — contiguous, no per-worker
     interleaving. All workers map the same file and see identical data.
 
-    File path: /dev/shm/vllm_ec_{engine_id}.mmap
+    File path: `/dev/shm/vllm_ec_{engine_id}.mmap` when `/dev/shm` exists.
+    Otherwise `<tempdir>/vllm_ec_{engine_id}.mmap`, which requires the
+    `VLLM_EC_ALLOW_DISK_BACKED_SHM=1` opt-in because it is disk-backed.
 
     This class owns only the shared memory substrate (mmap lifecycle, the
     `blocks` view, CUDA host registration). Block allocation and eviction
@@ -94,54 +147,70 @@ class ECSharedRegion:
         self.block_size_bytes = block_size_bytes
 
         total_size_bytes = num_blocks * block_size_bytes
-        # Path in /dev/shm (tmpfs); unique per engine instance.
-        self._mmap_path = f"/dev/shm/vllm_ec_{engine_id}.mmap"
+        # Unique per engine instance; tmpfs when available.
+        self._mmap_path = os.path.join(_default_shm_dir(), f"vllm_ec_{engine_id}.mmap")
         # True for the process that created the file (responsible for unlink).
         self._is_creator = False
         # True after successful cudaHostRegister (cleanup must unregister).
         self._is_pinned = False
 
-        # File descriptor for the shared memory backing file.
+        # File descriptor and mapping; initialized so a failed constructor can
+        # tear down whatever it managed to create.
+        self._fd: int | None = None
+        self._mmap_obj: mmap.mmap | None = None
+
         try:
-            self._fd: int | None = os.open(
-                self._mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
+            self._open_backing_file(total_size_bytes)
+
+            # MAP_SHARED mmap over _fd; all processes see the same pages.
+            self._mmap_obj = mmap.mmap(
+                self._fd,
+                total_size_bytes,
+                flags=mmap.MAP_SHARED,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
             )
-            os.ftruncate(self._fd, total_size_bytes)
-            self._is_creator = True
-            logger.info(
-                "Created EC mmap file %s (%.2f MiB)",
-                self._mmap_path,
-                total_size_bytes / (1 << 20),
+
+            if self._is_creator:
+                populate_write_fn = _get_populate_write_fn(self._mmap_obj)
+                populate_write_fn(self._mmap_obj, 0, total_size_bytes)
+
+            # (num_blocks, block_size_bytes) int8 tensor over the mmap buffer.
+            self.blocks: torch.Tensor = torch.frombuffer(
+                memoryview(self._mmap_obj), dtype=torch.int8
+            ).view(num_blocks, block_size_bytes)
+            # Cached for cudaHostRegister/Unregister and pointer math.
+            self._blocks_ptr: int = self.blocks.data_ptr()
+            self._blocks_nbytes: int = self.blocks.nbytes
+        except BaseException:
+            # Do not leak the backing file (creator) or leave joiners waiting
+            # on an unsized stub after a failed preflight/mapping.
+            self.cleanup()
+            raise
+
+    def _open_backing_file(self, total_size_bytes: int) -> None:
+        """Create or open the backing file and size it for the mapping."""
+        try:
+            self._fd = os.open(
+                self._mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
             )
         except FileExistsError:
             self._fd = os.open(self._mmap_path, os.O_RDWR)
-            try:
-                _wait_for_file_size(self._fd, total_size_bytes)
-            except Exception:
-                os.close(self._fd)
-                self._fd = None
-                raise
+            _wait_for_file_size(self._fd, total_size_bytes)
             logger.info("Opened existing EC mmap file %s", self._mmap_path)
+            return
 
-        # MAP_SHARED mmap over _fd; all processes see the same pages.
-        self._mmap_obj: mmap.mmap | None = mmap.mmap(
-            self._fd,
-            total_size_bytes,
-            flags=mmap.MAP_SHARED,
-            prot=mmap.PROT_READ | mmap.PROT_WRITE,
+        # This process created the file, so it is responsible for sizing it.
+        # Check capacity first: on a disk-backed fallback, writing the whole
+        # region may otherwise fail late with ENOSPC during pre-faulting.
+        self._is_creator = True
+        region_dir = os.path.dirname(os.path.abspath(self._mmap_path))
+        _check_free_space(total_size_bytes, region_dir)
+        os.ftruncate(self._fd, total_size_bytes)
+        logger.info(
+            "Created EC mmap file %s (%.2f MiB)",
+            self._mmap_path,
+            total_size_bytes / (1 << 20),
         )
-
-        if self._is_creator:
-            populate_write_fn = _get_populate_write_fn(self._mmap_obj)
-            populate_write_fn(self._mmap_obj, 0, total_size_bytes)
-
-        # (num_blocks, block_size_bytes) int8 tensor over the mmap buffer.
-        self.blocks: torch.Tensor = torch.frombuffer(
-            memoryview(self._mmap_obj), dtype=torch.int8
-        ).view(num_blocks, block_size_bytes)
-        # Cached for cudaHostRegister/Unregister and pointer math.
-        self._blocks_ptr: int = self.blocks.data_ptr()
-        self._blocks_nbytes: int = self.blocks.nbytes
 
     def pin_memory(self) -> None:
         """Register the entire mmap as CUDA pinned memory for fast DMA.
