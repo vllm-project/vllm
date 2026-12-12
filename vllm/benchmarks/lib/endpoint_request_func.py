@@ -444,6 +444,9 @@ async def async_request_openai_chat_completions(
             "include_usage": True,
         },
     }
+    if request_func_input.logprobs is not None:
+        payload["logprobs"] = True
+        payload["top_logprobs"] = request_func_input.logprobs
     _update_payload_common(payload, request_func_input)
 
     headers = _get_headers("application/json")

@@ -1,14 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 import subprocess
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 
+import aiohttp
 import pytest
 import requests
 import urllib3
 from prometheus_client.parser import text_string_to_metric_families
+
+from vllm.benchmarks.lib.endpoint_request_func import (
+    RequestFuncInput,
+    async_request_openai_chat_completions,
+)
 
 from ..utils import RemoteOpenAIServer
 
@@ -225,3 +233,51 @@ def test_bench_serve_chat(server):
     print(result.stderr)
 
     assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
+
+
+@pytest.mark.asyncio
+async def test_chat_benchmark_requests_logprobs():
+    model = "HuggingFaceTB/SmolLM2-135M-Instruct"
+    server_args = [
+        "--host",
+        "127.0.0.1",
+        "--dtype",
+        "float16",
+        "--max-model-len",
+        "128",
+        "--max-num-seqs",
+        "4",
+        "--enforce-eager",
+        "--load-format",
+        "dummy",
+    ]
+    chunks: list[bytes] = []
+    trace = aiohttp.TraceConfig()
+
+    async def record_chunk(_session, _context, params):
+        chunks.append(params.chunk)
+
+    trace.on_request_chunk_sent.append(record_chunk)
+    with RemoteOpenAIServer(model, server_args) as server:
+        request = RequestFuncInput(
+            prompt="Finish this sentence: the sky is",
+            api_url=server.url_for("v1/chat/completions"),
+            prompt_len=8,
+            output_len=2,
+            model=model,
+            ignore_eos=True,
+        )
+        async with aiohttp.ClientSession(trace_configs=[trace]) as session:
+            for logprobs in (2, 0, None):
+                chunks.clear()
+                output = await async_request_openai_chat_completions(
+                    replace(request, logprobs=logprobs), session
+                )
+                assert output.success, output.error
+                payload = json.loads(b"".join(chunks))
+                if logprobs is None:
+                    assert "logprobs" not in payload
+                    assert "top_logprobs" not in payload
+                else:
+                    assert payload.get("logprobs") is True
+                    assert payload.get("top_logprobs") == logprobs
