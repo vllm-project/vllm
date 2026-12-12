@@ -359,7 +359,7 @@ def compute_global_topk_ragged_indices_and_indptr(
         )
         if packed is not None:
             return packed
-    # On gfx942 with --monokernel, a decode batch of up to 16
+    # On gfx942, a decode batch of up to 16
     # rows is packed with one launch instead of 4 (topk_pack.py). Other
     # batches return None there and take the function below.
     from vllm.models.deepseek_v41.amd.ops import topk_pack
@@ -534,7 +534,7 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
         fast_build: bool = False,
         replay_start: torch.Tensor | None = None,
     ) -> DeepseekV41ROCMAiterSparseSWAMetadata:
-        # On gfx950, and on gfx942 with --monokernel, a decode batch gets this
+        # On gfx950 and gfx942, a decode batch gets this
         # metadata from one or two launches instead of 8 per SWA group
         # (swa_decode_meta.py). Other batches return None there and take the
         # build below.
