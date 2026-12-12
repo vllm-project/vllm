@@ -192,6 +192,8 @@ def test_local_attention_virtual_batches(test_data: LocalAttentionTestData):
     assert sum(actual_q_seqlens) == sum(batch_spec.query_lens)
 
     # Verify results
+    assert isinstance(result.max_query_len, int)
+    assert result.max_query_len == max(expected_q_seqlens)
     np.testing.assert_array_equal(actual_q_seqlens, expected_q_seqlens)
     np.testing.assert_array_equal(actual_k_seqlens, expected_k_seqlens)
 

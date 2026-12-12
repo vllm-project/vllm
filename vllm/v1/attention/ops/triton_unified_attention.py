@@ -1437,7 +1437,7 @@ def unified_attention(
     # causal window and one query token per sequence (what
     # split_k_segment_layout assumes), split only the window's tiles
     # instead. Every other case keeps the whole-sequence split.
-    window_segments = (
+    window_segments = bool(
         use_3d
         and window_aware_segments
         and max_seqlen_q == 1
