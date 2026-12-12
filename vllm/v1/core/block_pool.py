@@ -108,10 +108,12 @@ class BlockHashToBlockMap:
 
 
 @dataclass(slots=True)
-class CachedPrefix:
+class PrefixNode:
     parent: BlockHash | None
-    full_block_hashes: list[BlockHashWithGroupId]
-    state_block_hashes: list[BlockHashWithGroupId]
+    # Descendants inherit these blocks through the parent link.
+    subtree_blocks: list[BlockHashWithGroupId]
+    # Each node lists its own dependencies, including overlapping windows.
+    node_blocks: list[BlockHashWithGroupId]
     children: set[BlockHash] = field(default_factory=set)
     is_branch: bool = False
 
@@ -134,7 +136,7 @@ class PrefixCache:
         self.prefixes_by_block_hash: defaultdict[
             BlockHashWithGroupId, set[BlockHash]
         ] = defaultdict(set)
-        self.nodes: OrderedDict[BlockHash, CachedPrefix] = OrderedDict()
+        self.nodes: OrderedDict[BlockHash, PrefixNode] = OrderedDict()
 
     def insert(
         self,
@@ -163,7 +165,7 @@ class PrefixCache:
             return
         node.is_branch = prefix_hash == branch_hash
         self.nodes[prefix_hash] = node
-        for block_hash in chain(node.full_block_hashes, node.state_block_hashes):
+        for block_hash in chain(node.subtree_blocks, node.node_blocks):
             self.prefixes_by_block_hash[block_hash].add(prefix_hash)
         if node.parent is not None:
             parent_node = self.nodes[node.parent]
@@ -177,22 +179,22 @@ class PrefixCache:
         block_hashes: list[BlockHash],
         end: int,
         state_start_blocks: dict[int, int],
-    ) -> CachedPrefix | None:
+    ) -> PrefixNode | None:
         """Collect the blocks needed to resume from the nearest cached parent."""
         start = end - 1
         while start and block_hashes[start - 1] not in self.nodes:
             start -= 1
         parent = block_hashes[start - 1] if start else None
-        full_block_hashes: list[BlockHashWithGroupId] = []
-        state_block_hashes: list[BlockHashWithGroupId] = []
+        subtree_blocks: list[BlockHashWithGroupId] = []
+        node_blocks: list[BlockHashWithGroupId] = []
         for group_id, stride, suffix in self.groups:
             if group_id in state_start_blocks:
                 first = state_start_blocks[group_id] * stride
-                hashes = state_block_hashes
+                hashes = node_blocks
             else:
-                # The parent covers all preceding full-attention blocks.
+                # The parent already covers earlier blocks in this group.
                 first = start - start % stride
-                hashes = full_block_hashes
+                hashes = subtree_blocks
             for i in range(first, end, stride):
                 block_hash = BlockHashWithGroupId(
                     block_hashes[min(i + stride, end) - 1] + suffix
@@ -200,9 +202,9 @@ class PrefixCache:
                 if self.cached_block_hash_to_block.get_one_block(block_hash) is None:
                     return None
                 hashes.append(block_hash)
-        if not state_block_hashes:
+        if not node_blocks:
             return None
-        return CachedPrefix(parent, full_block_hashes, state_block_hashes)
+        return PrefixNode(parent, subtree_blocks, node_blocks)
 
     def pop_evictable_blocks(self) -> list[KVCacheBlock]:
         """Remove the next evictable prefix and return its unshared free blocks."""
@@ -213,9 +215,9 @@ class PrefixCache:
                 continue
             blocks = []
             block_hashes = (
-                node.state_block_hashes
+                node.node_blocks
                 if node.children
-                else chain(node.state_block_hashes, node.full_block_hashes)
+                else chain(node.node_blocks, node.subtree_blocks)
             )
             for block_hash in block_hashes:
                 if len(self.prefixes_by_block_hash[block_hash]) > 1:
@@ -242,12 +244,12 @@ class PrefixCache:
             self._remove(next(iter(prefixes)))
 
     def _remove(self, prefix_hash: BlockHash) -> None:
-        """Transfer the removed prefix's full-attention blocks to its children."""
+        """Transfer the removed node's subtree blocks to its children."""
         node = self.nodes.pop(prefix_hash)
         if node.children:
-            for block_hash in node.full_block_hashes:
+            for block_hash in node.subtree_blocks:
                 self.prefixes_by_block_hash[block_hash].update(node.children)
-        for block_hash in chain(node.full_block_hashes, node.state_block_hashes):
+        for block_hash in chain(node.subtree_blocks, node.node_blocks):
             prefixes = self.prefixes_by_block_hash[block_hash]
             prefixes.remove(prefix_hash)
             if not prefixes:
@@ -259,7 +261,7 @@ class PrefixCache:
         for child_hash in node.children:
             child = self.nodes[child_hash]
             child.parent = node.parent
-            child.full_block_hashes[:0] = node.full_block_hashes
+            child.subtree_blocks[:0] = node.subtree_blocks
 
 
 class BlockPool:
