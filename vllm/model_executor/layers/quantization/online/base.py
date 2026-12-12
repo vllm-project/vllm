@@ -565,12 +565,13 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 kwargs["activation_quant_key"] = quant_spec.activation
             if isinstance(layer, RoutedExperts):
                 assert issubclass(quant_method_cls, OnlineMoEMethodBase)
-                if quant_method_cls is Mxfp4OnlineMoEMethod:
-                    # The normalized spec also marks an inferred default explicit.
-                    override = self.get_activation_override(type(layer), prefix)
-                    with layer_target_spec_scope(override):
-                        return quant_method_cls(moe=layer.moe_config, **kwargs)
-                return quant_method_cls(moe=layer.moe_config, **kwargs)
+                # Backend selection reads the layer's explicit activation
+                # override (`targets` or `moe`), so it must be in scope while the
+                # method is built. The normalized `quant_spec` also marks an
+                # inferred default explicit, so it cannot be used here.
+                override = self.get_activation_override(type(layer), prefix)
+                with layer_target_spec_scope(override):
+                    return quant_method_cls(moe=layer.moe_config, **kwargs)
 
             assert issubclass(quant_method_cls, OnlineLinearBase)
             if quant_spec.hadamard_size is not None:

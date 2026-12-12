@@ -18,10 +18,13 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import make_dummy_moe_config
-from vllm._aiter_ops import rocm_aiter_ops
+from tests.quantization.utils import quant_config_args
+from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 from vllm.config import KernelConfig, VllmConfig
+from vllm.config.model import ModelConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.engine.arg_utils import EngineArgs
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsW4A8Fp8,
 )
@@ -45,7 +48,6 @@ from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
 from vllm.model_executor.layers.fused_moe.oracle import base as oracle_base
 from vllm.model_executor.layers.fused_moe.oracle import fp8 as fp8_oracle
 from vllm.model_executor.layers.fused_moe.oracle import int_wna16 as int_wna16_oracle
-from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as mxfp4_oracle
 from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
 from vllm.model_executor.layers.fused_moe.oracle.base import make_moe_kernel
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
@@ -74,6 +76,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     backend_to_kernel_cls,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
+    select_mxfp4_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
     _BACKEND_NAME_MAP,
@@ -121,6 +124,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.rocm import on_gfx950
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 # oracle -> (select call, backend mapper, explicit runner backend, name used in
@@ -887,18 +891,23 @@ def test_mxfp4_marlin_moe_runs_w4a4_as_w4a16_unless_strict(monkeypatch, strict):
     monkeypatch.setattr(
         MarlinExperts, "_supports_current_device", staticmethod(lambda: True)
     )
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
     monkeypatch.setattr(
-        mxfp4_oracle, "_user_moe_activation_override_is_set", lambda: False
+        "vllm.model_executor.layers.fused_moe.oracle.mxfp4._user_moe_activation_override",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.oracle.mxfp4."
+        "_user_moe_activation_override_is_set",
+        lambda: False,
     )
     config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
     config.moe_backend = "marlin"
 
     if strict:
         with pytest.raises(ValueError, match="VLLM_STRICT_QUANT_SCHEME"):
-            mxfp4_oracle.select_mxfp4_moe_backend(config, kMxfp4Dynamic)
+            select_mxfp4_moe_backend(config, kMxfp4Dynamic)
     else:
-        assert mxfp4_oracle.select_mxfp4_moe_backend(config, kMxfp4Dynamic) == (
+        assert select_mxfp4_moe_backend(config, kMxfp4Dynamic) == (
             Mxfp4MoeBackend.MARLIN,
             MarlinExperts,
         )
@@ -1073,11 +1082,143 @@ def test_fp8_weights_without_prepare_hook_are_unchanged():
     assert all(a is b for a, b in zip(converted, weights, strict=True))
 
 
+@pytest.fixture
+def _aiter_enabled(monkeypatch):
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    rocm_aiter_ops.refresh_env_variables()
+
+
+def _aiter_on_gfx950() -> bool:
+    return is_aiter_found_and_supported() and on_gfx950()
+
+
+@pytest.mark.skipif(
+    not _aiter_on_gfx950(), reason="Requires supported ROCm AITER on gfx950"
+)
+@pytest.mark.parametrize(
+    "moe_spec, model_type, expected",
+    [
+        # The requested activation decides.
+        pytest.param({"activation": None}, None, "AITER_MXFP4_BF16", id="null"),
+        pytest.param({"activation": "mxfp8"}, None, "AITER_MXFP4_MXFP8", id="mxfp8"),
+        pytest.param(
+            {"activation": None},
+            "gpt_oss",
+            "AITER_MXFP4_BF16",
+            id="null-gpt-oss",
+        ),
+        pytest.param(
+            {"activation": "mxfp8"},
+            "gpt_oss",
+            "AITER_MXFP4_MXFP8",
+            id="mxfp8-gpt-oss",
+        ),
+        # Without one, the model default: AITER's token-count policy for gpt-oss,
+        # MXFP8 otherwise.
+        pytest.param({}, "gpt_oss", "AITER_MXFP4_A_MIXED_MXFP8", id="unset-gpt-oss"),
+        pytest.param({}, None, "AITER_MXFP4_MXFP8", id="unset"),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_aiter_mxfp4_activation_selects_the_backend(
+    moe_spec, model_type, expected, default_vllm_config, monkeypatch, _aiter_enabled
+) -> None:
+    """`--quantization-config.moe.activation` reaches the AITER MXFP4 kernels."""
+    default_vllm_config.model_config = ModelConfig()
+    default_vllm_config.model_config.quantization_config = quant_config_args(
+        moe=moe_spec
+    )
+    monkeypatch.setattr(
+        default_vllm_config.model_config.hf_config, "model_type", model_type
+    )
+    config = make_dummy_moe_config(
+        num_experts=8,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=256,
+        activation=(
+            MoEActivation.SWIGLUOAI if model_type == "gpt_oss" else MoEActivation.SILU
+        ),
+    )
+    backend, _ = select_mxfp4_moe_backend(config)
+    assert backend is Mxfp4MoeBackend[expected]
+
+
+@pytest.mark.skipif(
+    not _aiter_on_gfx950(), reason="Requires supported ROCm AITER on gfx950"
+)
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "moe_backend, moe_spec, expected",
+    [
+        pytest.param("auto", {}, "AITER_MXFP4_A_MIXED_MXFP4", id="checkpoint-default"),
+        pytest.param("aiter", {}, "AITER_MXFP4_A_MIXED_MXFP4", id="aiter-default"),
+        pytest.param(
+            "auto", {"activation": "mxfp4"}, "AITER_MXFP4_MXFP4", id="explicit-mxfp4"
+        ),
+        pytest.param("aiter_mxfp4_mxfp4", {}, "AITER_MXFP4_MXFP4", id="fixed-backend"),
+        pytest.param(
+            "aiter_mxfp4_a_mixed_mxfp4",
+            {},
+            "AITER_MXFP4_A_MIXED_MXFP4",
+            id="mixed-backend",
+        ),
+        pytest.param(
+            "aiter_mxfp4_a_mixed_mxfp4",
+            {"activation": "mxfp4"},
+            None,
+            id="mixed-mxfp4-rejects-fixed-mxfp4",
+        ),
+        pytest.param(
+            "aiter_mxfp4_a_mixed_mxfp4",
+            {"activation": None},
+            None,
+            id="mixed-mxfp4-rejects-bf16",
+        ),
+        pytest.param(
+            "aiter_mxfp4_a_mixed_mxfp8",
+            {"activation": "mxfp8"},
+            None,
+            id="mixed-mxfp8-rejects-fixed-mxfp8",
+        ),
+        pytest.param(
+            "aiter_mxfp4_a_mixed_mxfp8",
+            {"activation": None},
+            None,
+            id="mixed-mxfp8-rejects-bf16",
+        ),
+    ],
+)
+def test_aiter_mxfp4_separated_swiglu_backend_selection(
+    moe_backend, moe_spec, expected, default_vllm_config, _aiter_enabled
+) -> None:
+    """A separated SwiGLU W4A4 checkpoint keeps its legacy default, not a pin."""
+    default_vllm_config.model_config = ModelConfig()
+    default_vllm_config.model_config.quantization_config = quant_config_args(
+        moe=moe_spec
+    )
+    config = make_dummy_moe_config(
+        num_experts=8,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=256,
+        activation=MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+    )
+    config.moe_backend = moe_backend
+    if expected is None:
+        with pytest.raises(ValueError, match="does not support activation"):
+            select_mxfp4_moe_backend(config, activation_key=kMxfp4Dynamic)
+    else:
+        backend, _ = select_mxfp4_moe_backend(config, activation_key=kMxfp4Dynamic)
+        assert backend is Mxfp4MoeBackend[expected]
+
+
 # These consume the checkpoint layout as is.
 _MXFP4_PASSTHROUGH_BACKENDS = (Mxfp4MoeBackend.XPU, Mxfp4MoeBackend.EMULATION)
 # Still converted by `convert_gpt_oss_weight_to_mxfp4_moe_kernel_format`.
 _MXFP4_GPT_OSS_CONVERTED_BACKENDS = (
-    Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+    Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP4,
     Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
     Mxfp4MoeBackend.AITER_MXFP4_FP8,
 )

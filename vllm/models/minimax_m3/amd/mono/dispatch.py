@@ -21,6 +21,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_VALUE_DTYPE,
@@ -153,6 +154,18 @@ def config_refusal(vllm_config: VllmConfig, model) -> str | None:
         ),
         (_dense_prefix_ok(model.layers), "layer mix"),
         (_mxfp8_attention_ok(model.layers), "attention projections not MXFP8"),
+        (
+            not any(
+                getattr(
+                    getattr(m.experts, "routed_experts", m.experts).quant_method,
+                    "mxfp4_backend",
+                    None,
+                )
+                is Mxfp4MoeBackend.AITER_MXFP4_MXFP4
+                for m in moes
+            ),
+            "fixed MXFP4 MoE activation",
+        ),
     )
     for ok, why in checks:
         if not ok:

@@ -34,6 +34,7 @@ from tests.kernels.moe.utils import _interleave_gate_up_rows
 from tests.kernels.utils import _assert_deterministic
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm._aiter_ops import is_aiter_found_and_supported
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import get_cdna_version, on_gfx942, on_gfx950
 from vllm.utils.torch_utils import set_random_seed
@@ -885,7 +886,6 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
     )
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         AiterMxfp4Experts,
-        AiterMxfp4Mxfp8Experts,
     )
     from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 
@@ -906,8 +906,9 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
         w1_bias=bias1,
     )
     hidden_states = torch.zeros(8, hidden_dim, dtype=torch.bfloat16, device="cuda")
-    experts_cls = AiterMxfp4Mxfp8Experts if use_mxfp8 else AiterMxfp4Experts
-    experts = experts_cls(moe_config, quant_config)
+    experts = AiterMxfp4Experts(moe_config, quant_config)
+    if use_mxfp8:
+        experts.q_dtype_a = kMxfp8Dynamic.dtype
     workspace = torch.empty(0, device="cuda")
 
     with mock.patch.object(
@@ -934,6 +935,299 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
     assert fused_moe_mock.call_args.kwargs["intermediate_pad"] == expected_pad
     expected_dtype = kMxfp8Dynamic.dtype if use_mxfp8 else None
     assert fused_moe_mock.call_args.kwargs["q_dtype_a"] == expected_dtype
+
+
+def _capture_aiter_mxfp4_dispatch(kernel, config, num_tokens):
+    """Run the native AITER dispatch up to its kernel lookup, not the GEMMs."""
+    import inspect
+
+    from aiter import dtypes
+    from aiter.fused_moe import fused_moe, get_2stage_cfgs
+
+    workspace = torch.empty(0, device="cuda")
+    hidden_states = torch.zeros(
+        num_tokens, config.hidden_dim, dtype=dtypes.bf16, device="cuda"
+    )
+    num_experts = config.num_experts
+    inter_dim = config.intermediate_size_per_partition
+    w1 = torch.empty(
+        (num_experts, 2 * inter_dim, config.hidden_dim // 2),
+        dtype=dtypes.fp4x2,
+        device="cuda",
+    )
+    w2 = torch.empty(
+        (num_experts, config.hidden_dim, inter_dim // 2),
+        dtype=dtypes.fp4x2,
+        device="cuda",
+    )
+    w1.is_shuffled = w2.is_shuffled = True
+
+    class _DispatchCaptured(Exception):
+        pass
+
+    lookup_signature = inspect.signature(get_2stage_cfgs)
+    with (
+        mock.patch(
+            "aiter.fused_moe.fused_moe", autospec=True, side_effect=fused_moe
+        ) as fused_moe_spy,
+        mock.patch(
+            "aiter.fused_moe.get_2stage_cfgs", side_effect=_DispatchCaptured
+        ) as lookup,
+        pytest.raises(_DispatchCaptured),
+    ):
+        kernel.fused_experts.apply(
+            output=torch.empty_like(hidden_states),
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            topk_weights=torch.ones(num_tokens, 2, device="cuda"),
+            topk_ids=torch.zeros(num_tokens, 2, dtype=torch.int32, device="cuda"),
+            activation=config.activation,
+            global_num_experts=num_experts,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=workspace,
+            workspace2=workspace,
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+    fused_moe_spy.assert_called_once()
+    lookup.assert_called_once()
+    dispatch = lookup_signature.bind(*lookup.call_args.args, **lookup.call_args.kwargs)
+    return fused_moe_spy.call_args.kwargs, dispatch.arguments["q_dtype_a"]
+
+
+class _AiterMxfp4PolicyCase(NamedTuple):
+    activation: str
+    expected_backend: Mxfp4MoeBackend
+    expected_dtypes: tuple[str, str]  # Below the cutoff, at the cutoff.
+    backend: str | None = None  # By default request the expected backend by name.
+    pin: str | None = None
+    dsv4_a4w4: bool = False
+    situ_mode: str | None = None
+    gfx: str = "gfx950"
+    force_a8w4: bool = False
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="Requires gfx950 for the dispatch probe")
+@pytest.mark.parametrize("cutoff", [8, 16])
+@pytest.mark.parametrize("at_cutoff", [False, True], ids=["below-cutoff", "at-cutoff"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            _AiterMxfp4PolicyCase(
+                "SWIGLUOAI",
+                Mxfp4MoeBackend.AITER_MXFP4_BF16,
+                ("bf16", "bf16"),
+                pin="bf16",
+            ),
+            id="fixed-bf16",
+        ),
+        pytest.param(
+            _AiterMxfp4PolicyCase(
+                "SWIGLUOAI",
+                Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+                ("fp8", "fp8"),
+                pin="fp8",
+            ),
+            id="fixed-mxfp8",
+        ),
+        pytest.param(
+            _AiterMxfp4PolicyCase(
+                "SWIGLUOAI", Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8, ("bf16", "fp8")
+            ),
+            id="mixed-mxfp8",
+        ),
+        pytest.param(
+            _AiterMxfp4PolicyCase(
+                "SWIGLUOAI_UNINTERLEAVE",
+                Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+                ("fp4", "fp4"),
+                pin="fp4",
+            ),
+            id="fixed-mxfp4",
+        ),
+        pytest.param(
+            _AiterMxfp4PolicyCase(
+                "SWIGLUOAI_UNINTERLEAVE",
+                Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP4,
+                ("bf16", "fp4"),
+            ),
+            id="mixed-mxfp4",
+        ),
+        pytest.param(
+            _AiterMxfp4PolicyCase(
+                "SILU",
+                Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+                ("fp4", "fp4"),
+                backend="auto",
+                pin="fp4",
+                dsv4_a4w4=True,
+            ),
+            id="deepseek-a4w4",
+        ),
+        *[
+            pytest.param(
+                _AiterMxfp4PolicyCase(
+                    "SITU",
+                    selected,
+                    (dtype, dtype),
+                    backend="auto",
+                    situ_mode=mode,
+                    force_a8w4=force,
+                ),
+                id=f"gfx950-situ-{mode}-force-{int(force)}",
+            )
+            for mode, selected, dtype in (
+                ("a16w4", Mxfp4MoeBackend.AITER_MXFP4_BF16, "bf16"),
+                ("a8w4", Mxfp4MoeBackend.AITER_MXFP4_MXFP8, "fp8"),
+                ("a4w4", Mxfp4MoeBackend.AITER_MXFP4_MXFP4, "fp4"),
+            )
+            for force in (False, True)
+        ],
+        *[
+            pytest.param(
+                _AiterMxfp4PolicyCase(
+                    "SITU",
+                    selected,
+                    (dtype, dtype),
+                    backend="aiter_flydsl_mxfp4",
+                    pin=dtype,
+                    situ_mode=mode,
+                    gfx="gfx1250",
+                    force_a8w4=force,
+                ),
+                id=f"gfx1250-situ-{mode}-force-{int(force)}",
+            )
+            for mode in ("a8w4", "a4w4")
+            for force, selected, dtype in (
+                (False, Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP4, "fp4"),
+                (True, Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP8, "fp8"),
+            )
+        ],
+    ],
+)
+def test_aiter_mxfp4_activation_policy_reaches_fused_moe(
+    monkeypatch, default_vllm_config, cutoff, at_cutoff, case
+):
+    """Fixed and mixed policies reach AITER's kernel lookup with the right dtype."""
+    import inspect
+
+    from aiter import dtypes
+    from aiter.fused_moe import get_2stage_cfgs, resolve_activation_dtype
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        _backend_activation_key,
+        make_mxfp4_moe_kernel,
+        make_mxfp4_moe_quant_config,
+        select_deepseek_v4_mxfp4_moe_backend,
+        select_mxfp4_moe_backend,
+    )
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Dynamic,
+        kMxfp4DynamicMixed,
+        kMxfp8Dynamic,
+        kMxfp8DynamicMixed,
+    )
+    from vllm.platforms import rocm
+
+    _assert_aiter_supported()
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE_SITUV2", case.situ_mode or "a16w4")
+    monkeypatch.setenv("AITER_FORCE_A8W4", str(int(case.force_a8w4)))
+    rocm_aiter_ops.refresh_env_variables()
+    monkeypatch.setenv("AITER_BF16_FP8_MOE_BOUND", str(cutoff))
+    monkeypatch.setenv("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", str(cutoff))
+    # AITER reads the separated SwiGLU cutoff at module import; update its
+    # cached value without reloading the module and re-registering its ops.
+    # These are AITER-private names: fail clearly if a bump renames them.
+    aiter_globals = resolve_activation_dtype.__globals__
+    assert {"_SWIGLU_MXFP4_BF16_BOUND", "get_gfx_runtime"} <= aiter_globals.keys()
+    assert "q_dtype_a" in inspect.signature(get_2stage_cfgs).parameters
+    monkeypatch.setitem(
+        resolve_activation_dtype.__globals__, "_SWIGLU_MXFP4_BF16_BOUND", cutoff
+    )
+
+    if case.gfx == "gfx1250":
+        # Exercise gfx1250 backend selection and dtype policy without executing
+        # a gfx1250 GEMM on this gfx950 device.
+        monkeypatch.setattr(rocm, "on_gfx1250", lambda: True)
+        monkeypatch.setitem(
+            resolve_activation_dtype.__globals__, "get_gfx_runtime", lambda: case.gfx
+        )
+
+    config = make_dummy_moe_config(
+        num_experts=4,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=256,
+        activation=MoEActivation[case.activation],
+    )
+    config.moe_backend = case.backend or case.expected_backend.value.lower()
+    config.use_mxfp4_w4a4_dsv4 = case.dsv4_a4w4
+
+    backend, experts_cls = select_mxfp4_moe_backend(config)
+    assert backend is case.expected_backend
+
+    if case.situ_mode is not None or case.dsv4_a4w4:
+        weight_only_backend, _ = select_deepseek_v4_mxfp4_moe_backend(config)
+        assert weight_only_backend is backend
+
+    if case.gfx == "gfx950" and case.situ_mode is not None:
+        config.activation_situ_linear_beta = 1.0  # Kimi-K3 weight-only route.
+        method = Mxfp4MoEMethod(config)
+        assert method.is_k3_situ_aiter
+        assert method.mxfp4_backend is backend
+
+    workspace = torch.empty(0, device="cuda")
+    quant_config = make_mxfp4_moe_quant_config(
+        backend, workspace, workspace, moe_config=config
+    )
+
+    assert quant_config is not None
+    assert experts_cls is not None
+
+    kernel = make_mxfp4_moe_kernel(quant_config, config, experts_cls, backend)
+    num_tokens = cutoff if at_cutoff else cutoff - 1
+    kwargs, dispatched_dtype = _capture_aiter_mxfp4_dispatch(kernel, config, num_tokens)
+
+    dtype_names = {"bf16": dtypes.bf16, "fp8": dtypes.fp8, "fp4": dtypes.fp4x2}
+    separated = (
+        case.dsv4_a4w4
+        or case.activation == "SWIGLUOAI_UNINTERLEAVE"
+        or (case.gfx == "gfx950" and case.situ_mode in ("a16w4", "a4w4"))
+    )
+    assert GateMode(kwargs["gate_mode"]) == (
+        GateMode.SEPARATED if separated else GateMode.INTERLEAVE
+    )
+    if case.pin is not None:
+        assert kwargs["quant_dtype_a"] == dtype_names[case.pin]
+    else:
+        assert "quant_dtype_a" not in kwargs
+
+    assert dispatched_dtype == dtype_names[case.expected_dtypes[at_cutoff]]
+
+    backend_key = _backend_activation_key(backend)
+    dtypes_by_key = {
+        None: (dtypes.bf16,),
+        kMxfp4Dynamic: (dtypes.fp4x2,),
+        kMxfp8Dynamic: (dtypes.fp8,),
+        kMxfp4DynamicMixed: (dtypes.bf16, dtypes.fp4x2),
+        kMxfp8DynamicMixed: (dtypes.bf16, dtypes.fp8),
+    }
+    assert dispatched_dtype in dtypes_by_key[backend_key], (
+        f"{backend.value} advertises {backend_key!s}, but AITER dispatched "
+        f"{dispatched_dtype} ({case.gfx}, SiTUv2={case.situ_mode}, "
+        f"force_a8w4={case.force_a8w4})"
+    )
 
 
 @pytest.mark.skipif(
@@ -1261,7 +1555,7 @@ def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy():
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         AiterQuantType,
-        mxfp4_w4a16_extra_kwargs,
+        aiter_mxfp4_extra_kwargs,
         rocm_aiter_fused_experts,
     )
 
@@ -1293,7 +1587,7 @@ def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy():
         moe_config=case.moe_config,
         quant_type=AiterQuantType.BLOCK_1X32,
         expert_mask=None,
-        **mxfp4_w4a16_extra_kwargs(case.quant_config, case.moe_config),
+        **aiter_mxfp4_extra_kwargs(case.quant_config, case.moe_config),
     )
 
     assert out.shape == case.hidden_states.shape
@@ -1315,7 +1609,7 @@ def test_aiter_fused_moe_mi350_mxfp4_w4a16_determinism():
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         AiterQuantType,
-        mxfp4_w4a16_extra_kwargs,
+        aiter_mxfp4_extra_kwargs,
         rocm_aiter_fused_experts,
     )
 
@@ -1341,7 +1635,7 @@ def test_aiter_fused_moe_mi350_mxfp4_w4a16_determinism():
             moe_config=case.moe_config,
             quant_type=AiterQuantType.BLOCK_1X32,
             expert_mask=None,
-            **mxfp4_w4a16_extra_kwargs(case.quant_config, case.moe_config),
+            **aiter_mxfp4_extra_kwargs(case.quant_config, case.moe_config),
         )
 
     _assert_deterministic(run_mxfp4_moe, n_runs=4)

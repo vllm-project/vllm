@@ -266,6 +266,21 @@ kMxfp4Dynamic = QuantKey(FP4_DTYPE, scale=kMxfp4DynamicGroupScale, symmetric=Tru
 kMxfp8DynamicGroupScale = ScaleDesc(MXFP_SCALE_DTYPE, False, GroupShape(1, 32))
 kMxfp8Dynamic = QuantKey(FP8_DTYPE, scale=kMxfp8DynamicGroupScale, symmetric=True)
 
+
+class _MixedActivationQuantKey(QuantKey):
+    """BF16 or the indicated quantization, selected by the backend per call."""
+
+    __slots__ = ()
+
+    def __str__(self) -> str:
+        return f"mixed(BF16, {super().__str__()})"
+
+
+# Temporary keys until we agree on how to describe mixed-precision backends.
+# See https://github.com/vllm-project/vllm/pull/68472.
+kMxfp4DynamicMixed = _MixedActivationQuantKey(FP4_DTYPE, kMxfp4DynamicGroupScale)
+kMxfp8DynamicMixed = _MixedActivationQuantKey(FP8_DTYPE, kMxfp8DynamicGroupScale)
+
 kMxfp4StaticGroupScale = ScaleDesc(MXFP_SCALE_DTYPE, True, GroupShape(1, 32))
 kMxfp4Static = QuantKey(FP4_DTYPE, scale=kMxfp4StaticGroupScale, symmetric=True)
 

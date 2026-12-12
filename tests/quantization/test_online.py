@@ -398,6 +398,32 @@ def test_online_mxfp4_activation_key_is_honoured_or_rejected(
         assert computed_key == activation_quant_key
 
 
+@pytest.mark.skipif(
+    not current_platform.is_rocm() or not IS_AITER_FOUND,
+    reason="Requires ROCm AITER.",
+)
+def test_online_mxfp4_targets_activation_null_selects_pinned_bf16(
+    default_vllm_config, monkeypatch
+) -> None:
+    """A `targets` activation reaches backend selection only through
+    `layer_target_spec_scope`, so an explicit null must select the pinned BF16
+    backend rather than the MXFP8 model default."""
+    _enable_aiter_mxfp4_moe(monkeypatch)
+    args = resolve_quantization_config(
+        None, {"targets": {"*experts*": {"weight": "mxfp4", "activation": None}}}
+    )
+    default_vllm_config.model_config = SimpleNamespace(
+        quantization_config=args, dtype=torch.bfloat16
+    )
+
+    method = OnlineQuantizationConfig(args).get_quant_method(
+        _TestRoutedExperts(), "model.layers.0.mlp.experts"
+    )
+
+    assert isinstance(method, Mxfp4OnlineMoEMethod)
+    assert method.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16
+
+
 def test_online_nvfp4_weight_only_shorthand_is_linear_only() -> None:
     """`nvfp4_weight_only` quantizes linear layers and leaves MoE unquantized."""
     args = resolve_quantization_config("nvfp4_weight_only", None)
@@ -2593,8 +2619,8 @@ def test_nvfp4_one_sided_rejects_unsupported_input_dtype(input_dtype: torch.dtyp
             {"moe": {"weight": "mxfp4", "activation": None}},
             Mxfp4OnlineLinearMethod,
             Mxfp4OnlineMoEMethod,
-            # AITER_MXFP4_BF16 experts compute with MXFP8 activations and reject
-            # a BF16 request; the Triton W4A16 kernel computes in BF16.
+            # AITER_MXFP4_BF16 has no BF16-activation CK config for this tiny
+            # MoE; the Triton W4A16 kernel computes in BF16.
             (
                 {"moe_backend": "aiter_triton_mxfp4_bf16"}
                 if current_platform.is_rocm()
@@ -2615,7 +2641,12 @@ def test_nvfp4_one_sided_rejects_unsupported_input_dtype(input_dtype: torch.dtyp
             },
             UnquantizedLinearMethod,
             Mxfp4OnlineMoEMethod,
-            {},
+            # See `mxfp4_null_activation_override`.
+            (
+                {"moe_backend": "aiter_triton_mxfp4_bf16"}
+                if current_platform.is_rocm()
+                else {}
+            ),
             id="targets_activation_override",
         ),
         pytest.param(

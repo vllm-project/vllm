@@ -16,14 +16,18 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    kMxfp4Dynamic,
     kMxfp4Static,
+    kMxfp8Dynamic,
 )
 
 
 class AiterFlydslMxfp4Experts(AiterExperts):
-    """MXFP4 weights with BF16 activations through AITER's FlyDSL MoE on
-    gfx1250. AITER quantizes activations internally to FP8 (a8w4) or FP4
-    (a4w4), selected by VLLM_ROCM_USE_AITER_MOE_SITUV2."""
+    """gfx1250 FlyDSL MoE with BF16 inputs and MXFP4 weights.
+
+    AITER quantizes activations to the dtype the selected
+    `AITER_FLYDSL_MXFP4_*` backend pins (`q_dtype_a`), MXFP8 or MXFP4.
+    """
 
     @staticmethod
     def prepare_mxfp4_weights(
@@ -82,7 +86,10 @@ class AiterFlydslMxfp4Experts(AiterExperts):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        if (weight_key, activation_key) != (kMxfp4Static, None):
+        if weight_key != kMxfp4Static or activation_key not in (
+            kMxfp4Dynamic,
+            kMxfp8Dynamic,
+        ):
             return False
         from vllm.platforms.rocm import on_gfx1250
 
@@ -99,11 +106,12 @@ class AiterFlydslMxfp4Experts(AiterExperts):
         is_supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
-        situv2 = rocm_aiter_ops.get_fused_moe_situv2_activation()
-        if is_supported and situv2 not in ("a8w4", "a4w4"):
+        if is_supported and rocm_aiter_ops.get_fused_moe_situv2_activation() == (
+            "a16w4"
+        ):
             return False, (
-                "gfx1250 FlyDSL SiTU MoE only has a8w4 and a4w4 kernels; got "
-                f"VLLM_ROCM_USE_AITER_MOE_SITUV2={situv2}"
+                "gfx1250 FlyDSL SiTU MoE has no a16w4 kernel; got "
+                "VLLM_ROCM_USE_AITER_MOE_SITUV2=a16w4"
             )
         return is_supported, reason
 
@@ -170,7 +178,7 @@ class AiterFlydslMxfp4Experts(AiterExperts):
             hidden_pad=hidden_size - moe_config.hidden_dim_unpadded,
             intermediate_pad=intermediate_pad,
             # gfx1250 FlyDSL only accepts gate/up-interleaved w13, matching the
-            # shuffle in oracle/mxfp4.py.
+            # shuffle in prepare_mxfp4_weights.
             gate_mode=GateMode.INTERLEAVE.value,
             bias1=quant_config.w1_bias,
             bias2=quant_config.w2_bias,
@@ -182,6 +190,7 @@ class AiterFlydslMxfp4Experts(AiterExperts):
             ),
             beta=moe_config.activation_situ_beta,
             linear_beta=moe_config.activation_situ_linear_beta,
+            q_dtype_a=self.q_dtype_a,
         )
         # avoid redundant copy when output is a view of the result
         if (

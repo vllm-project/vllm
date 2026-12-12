@@ -574,7 +574,11 @@ def test_b12x_packed_mxfp4_precision_policy(
     spec = None if activation == "default" else QuantSpec(activation=activation)
     with layer_target_spec_scope(spec):
         key = mxfp4_oracle._resolve_activation_key(mxfp4_oracle.kMxfp4Dynamic)
-        assert mxfp4_oracle._get_requested_backends("b12x", key) == expected
+        explicit_null = key is None and activation != "default"
+        backends = mxfp4_oracle._get_requested_backends(
+            "b12x", key, make_dummy_moe_config(), explicit_null
+        )
+        assert backends == expected
 
 
 def test_b12x_mxfp4_falls_back_to_a16(

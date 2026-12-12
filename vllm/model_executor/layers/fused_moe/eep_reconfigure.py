@@ -65,7 +65,15 @@ def _make_eep_experts(
             f"{experts_cls.__name__} experts do not support Elastic EP."
         )
 
-    return experts_cls(**experts_kwargs)
+    experts = experts_cls(**experts_kwargs)
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterExperts,
+    )
+
+    if isinstance(experts, AiterExperts):
+        # Same backend as the experts being replaced, so same activation dtype.
+        experts.q_dtype_a = getattr(source_experts, "q_dtype_a", None)
+    return experts
 
 
 def make_eep_staged_quant_method(
