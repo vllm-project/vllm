@@ -495,6 +495,56 @@ def test_fused_topk_bias_256_experts_top8_misaligned(
     torch.testing.assert_close(weights, ref_weights, atol=0, rtol=2e-6)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="This test is skipped on non-CUDA platform.",
+)
+# 16, 576, and 352 (sigmoid) hit exact topkGating; 10 and 352 (softmax) hit
+# padded topkGating; 640 (> 512, != 576) hits the unfused moeTopK kernel.
+@pytest.mark.parametrize("num_experts", [10, 16, 352, 576, 640])
+@pytest.mark.parametrize("topk", [2, 4])
+@pytest.mark.parametrize("scoring_func", ["softmax", "sigmoid"])
+@pytest.mark.parametrize("bias_offset,bias_scale", [(-2.0, 0.5), (-20000.0, 1000.0)])
+def test_fused_topk_negative_bias(
+    num_experts: int,
+    topk: int,
+    scoring_func: str,
+    bias_offset: float,
+    bias_scale: float,
+):
+    """Regression test: negative correction biases can push every biased score
+    below -1 (moeTopK) or below -10000 (topkGating winner clearing). Selection
+    must still match torch.topk without falling back to or duplicating experts."""
+    torch.manual_seed(0)
+    num_tokens = 33
+    hidden_states = torch.randn((num_tokens, 1024), device="cuda")
+    gating_output = torch.randn((num_tokens, num_experts), device="cuda")
+    # Scores are in [0, 1], so bias_offset <= -2 keeps every biased score below
+    # -1, and bias_offset <= -20000 keeps every biased score below -10000.
+    e_score_correction_bias = bias_offset - bias_scale * torch.rand(
+        (num_experts,), dtype=torch.float32, device="cuda"
+    )
+
+    ref_weights, ref_ids = torch_topk(
+        gating_output=gating_output,
+        topk=topk,
+        renormalize=False,
+        e_score_correction_bias=e_score_correction_bias,
+        scoring_func=scoring_func,
+    )
+    topk_weights, topk_ids = fused_topk_bias(
+        hidden_states=hidden_states,
+        gating_output=gating_output,
+        e_score_correction_bias=e_score_correction_bias,
+        topk=topk,
+        renormalize=False,
+        scoring_func=scoring_func,
+    )
+
+    torch.testing.assert_close(ref_ids.to(torch.int32), topk_ids, atol=0, rtol=0)
+    torch.testing.assert_close(ref_weights, topk_weights, atol=1e-5, rtol=1e-5)
+
+
 def _tie_heavy_logits(
     num_tokens: int, num_experts: int, dtype: torch.dtype
 ) -> torch.Tensor:
