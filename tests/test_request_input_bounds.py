@@ -550,6 +550,7 @@ def test_encode_messages_preserves_small_chat_prompt(encoding_module):
             {"role": "assistant", "content": "Again"},
         ],
         thinking_mode="chat",
+        add_generation_prompt=False,
     )
 
     assert prompt == (
