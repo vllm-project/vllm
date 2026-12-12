@@ -876,11 +876,10 @@ def test_decode_attention_sliding_window(H_Q, H_KV, D_QK, D_V, is_mla, sliding_w
 def test_decode_attention_fixed_split_len(H_Q, H_KV, D_QK, D_V, is_mla, sliding_window):
     """With `split_len`, a row's splits depend on its own length only, so its
     output and LSE are the same bits alone and in a batch that launches more
-    splits (batch-invariant decode), and still match the reference."""
+    splits (batch-invariant decode), and match the even splits it replaces."""
     set_random_seed(0)
     PAGE_SIZE = 16
     num_pages = 2048
-    split_len = 512
     dtype = torch.bfloat16
     sm_scale = 1.0 / (D_QK**0.5)
     seq_lens = torch.tensor([1500, 3, 4100, 513, 2049], device=DEVICE_TYPE)
@@ -901,7 +900,7 @@ def test_decode_attention_fixed_split_len(H_Q, H_KV, D_QK, D_V, is_mla, sliding_
         )
     )
 
-    def run(rows, num_kv_splits):
+    def run(rows, num_kv_splits, split_len=512):
         o = torch.empty(len(rows), H_Q, D_V, dtype=dtype, device=DEVICE_TYPE)
         lse = torch.empty(len(rows), H_Q, dtype=torch.float32, device=DEVICE_TYPE)
         attn_logits = torch.empty(
@@ -933,14 +932,8 @@ def test_decode_attention_fixed_split_len(H_Q, H_KV, D_QK, D_V, is_mla, sliding_
     assert torch.equal(o[:1], o_alone)
     assert torch.equal(lse[:1], lse_alone)
 
-    ref = _decode_reference(
-        q,
-        k_buffer,
-        v_buffer,
-        req_to_page,
-        seq_lens,
-        PAGE_SIZE,
-        sm_scale,
-        sliding_window=sliding_window,
-    )
-    torch.testing.assert_close(o.float(), ref, atol=2e-2, rtol=2e-2)
+    o_even, lse_even = run(list(range(B)), num_kv_splits=16, split_len=0)
+    torch.testing.assert_close(lse, lse_even)
+    # The MLA kernel rounds P to bf16 per split, so its o depends on the splits.
+    tol = dict(atol=5e-3, rtol=1.6e-2) if is_mla else {}
+    torch.testing.assert_close(o, o_even, **tol)
