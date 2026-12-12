@@ -320,7 +320,24 @@ def select_unquantized_moe_backend(
     # 'humming', 'marlin' and the RDNA3 int4 backends are quantization-only; an
     # unquantized layer (e.g. excluded via modules_to_not_convert, or an
     # unquantized MTP draft of a quantized model) falls through to auto instead
-    # of erroring.
+    # of erroring. Similarly, 'flashinfer_cutedsl' only supports unquantized MoE
+    # on Hopper (SM90) and is NVFP4-only on Blackwell (SM100+): try it first and
+    # fall through to auto when unsupported rather than crashing mixed checkpoints.
+    if runner_backend == "flashinfer_cutedsl":
+        kernel_cls, _ = oracle.try_backend(UnquantizedMoeBackend.FLASHINFER_CUTEDSL)
+        if kernel_cls is not None:
+            logger.debug_once(
+                oracle.make_log_backend(
+                    UnquantizedMoeBackend.FLASHINFER_CUTEDSL, AVAILABLE_BACKENDS
+                )
+            )
+            return UnquantizedMoeBackend.FLASHINFER_CUTEDSL, kernel_cls
+        logger.info_once(
+            "moe_backend='flashinfer_cutedsl' is not supported for unquantized "
+            "MoE on this platform; auto-selecting Unquantized MoE backend for "
+            "unquantized layers."
+        )
+        runner_backend = "auto"
     if runner_backend not in ["auto", "humming", "marlin", "rdna3", "rdna3_int4_int8"]:
         requested_backend = map_unquantized_backend(runner_backend)
         if (
