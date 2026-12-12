@@ -96,6 +96,7 @@ from vllm.third_party.flash_linear_attention.ops import (
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_recurrent_gated_delta_rule_replayssm,
     fused_sigmoid_gating_delta_rule_update,
+    fused_split_qkv_post_conv_prep,
 )
 from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp import (
@@ -127,6 +128,8 @@ GDN_AITER_TRITON_AVAILABLE = (
     rocm_aiter_ops.are_gdn_triton_kernels_available()
     or rocm_aiter_ops.are_rdna_gdn_triton_kernels_available()
 )
+GDN_AITER_PREFILL_AVAILABLE = rocm_aiter_ops.is_gdn_prefill_split_qkv_available()
+_AITER_GDN_PREFILL_MIN_TOKENS = 8192
 
 if GDN_AITER_TRITON_AVAILABLE:
     from aiter.ops.triton.causal_conv1d_update_single_token import (
@@ -134,6 +137,11 @@ if GDN_AITER_TRITON_AVAILABLE:
     )
     from aiter.ops.triton.gated_delta_net.fused_rearrange_sigmoid_gdr import (
         fused_rearrange_sigmoid_gated_delta_rule as gdn_aiter_fused_rearrange_sigmoid_gated_delta_rule,  # noqa: E501
+    )
+
+if GDN_AITER_PREFILL_AVAILABLE:
+    from aiter.ops.causal_conv1d_fwd_split_qkv import (
+        causal_conv1d_split_qkv_hip_fn as gdn_aiter_causal_conv1d_split_qkv,
     )
 
 # Fused conv1d + delta-rule + gated-RMSNorm decode kernel (one launch per layer).
@@ -2408,6 +2416,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 validate_data=False,
             )
 
+        aiter_prefill_qkv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
         # 1.2: Process the remaining part
         conv_input_non_spec = mixed_qkv_non_spec
         prefill_post_conv = None
@@ -2471,6 +2481,32 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     has_initial_state=_unit_stride(has_initial_state),
                     activation=self.activation,
                 ).transpose(0, 1)
+            elif (
+                GDN_AITER_PREFILL_AVAILABLE
+                and not self.gqa_interleaved_layout
+                and not (self.use_replayssm and attn_metadata.num_decodes > 0)
+                and mixed_qkv_non_spec_T.size(1) >= _AITER_GDN_PREFILL_MIN_TOKENS
+                and mixed_qkv_non_spec_T.dtype == torch.bfloat16
+                and conv_state.dtype == torch.bfloat16
+                and conv_weights.size(1) == 4
+            ):
+                assert non_spec_state_indices_tensor is not None
+                assert non_spec_query_start_loc is not None
+                aiter_prefill_qkv = gdn_aiter_causal_conv1d_split_qkv(
+                    x=mixed_qkv_non_spec_T,
+                    weight=conv_weights,
+                    bias=self.conv1d.bias,
+                    conv_states=conv_state,
+                    query_start_loc=non_spec_query_start_loc,
+                    k_dim=self.key_dim // self.tp_size,
+                    v_dim=self.value_dim // self.tp_size,
+                    cache_indices=non_spec_state_indices_tensor,
+                    has_initial_state=has_initial_state,
+                    activation=self.activation,
+                    pad_slot_id=NULL_BLOCK_ID,
+                    block_m=64,
+                    metadata=attn_metadata,
+                )
             else:
                 mixed_qkv_non_spec = causal_conv1d_fn(
                     mixed_qkv_non_spec_T,
@@ -2531,16 +2567,41 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     b_non_spec = b
 
                 if split_non_spec:
-                    conv_output_prefill = mixed_qkv_non_spec[num_decode_tokens:]
                     a_prefill = a_non_spec[num_decode_tokens:]
                     b_prefill = b_non_spec[num_decode_tokens:]
                 else:
-                    conv_output_prefill = mixed_qkv_non_spec
                     a_prefill = a_non_spec
                     b_prefill = b_non_spec
 
+                if aiter_prefill_qkv is not None:
+                    query_non_spec, key_non_spec, value_non_spec = aiter_prefill_qkv
+                    if split_non_spec:
+                        query_non_spec = query_non_spec[num_decode_tokens:]
+                        key_non_spec = key_non_spec[num_decode_tokens:]
+                        value_non_spec = value_non_spec[num_decode_tokens:]
+                    prefill_post_conv = fused_split_qkv_post_conv_prep(
+                        q=query_non_spec,
+                        k=key_non_spec,
+                        v=value_non_spec,
+                        a=a_prefill,
+                        b=b_prefill,
+                        A_log=self.A_log,
+                        dt_bias=self.dt_bias,
+                        num_k_heads=self.num_k_heads // self.tp_size,
+                        head_k_dim=self.head_k_dim,
+                        head_v_dim=self.head_v_dim,
+                        output_g_exp=self.gdn_prefill_backend == "flashinfer",
+                        beta_scale=self.beta_scale,
+                    )
+                else:
+                    conv_output_prefill = (
+                        mixed_qkv_non_spec[num_decode_tokens:]
+                        if split_non_spec
+                        else mixed_qkv_non_spec
+                    )
                 if (
-                    self.gdn_prefill_backend == "aiter_flydsl"
+                    aiter_prefill_qkv is None
+                    and self.gdn_prefill_backend == "aiter_flydsl"
                     # AITER emits checkpoint states in fp32 only.
                     and (
                         attn_metadata.checkpoint is None
@@ -2703,9 +2764,24 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
                 core_attn_out_decode = out_decode.transpose(0, 1)
             else:
-                query_decode, key_decode, value_decode = self.rearrange_mixed_qkv(
-                    mixed_qkv_non_spec[:num_decode_tokens]  # type: ignore[index]
-                )
+                if aiter_prefill_qkv is not None:
+                    query_decode, key_decode, value_decode = (
+                        tensor[:num_decode_tokens] for tensor in aiter_prefill_qkv
+                    )
+                    query_decode = query_decode.view(
+                        1, num_decode_tokens, -1, self.head_k_dim
+                    )
+                    key_decode = key_decode.view(
+                        1, num_decode_tokens, -1, self.head_k_dim
+                    )
+                    value_decode = value_decode.view(
+                        1, num_decode_tokens, -1, self.head_v_dim
+                    )
+                else:
+                    assert mixed_qkv_non_spec is not None
+                    query_decode, key_decode, value_decode = self.rearrange_mixed_qkv(
+                        mixed_qkv_non_spec[:num_decode_tokens]
+                    )
                 core_attn_out_decode, _ = fused_sigmoid_gating_delta_rule_update(
                     A_log=self.A_log,
                     a=a[:num_decode_tokens],
