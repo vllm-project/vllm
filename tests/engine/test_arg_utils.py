@@ -707,6 +707,32 @@ def test_attention_backend_rejects_torch_sdpa(from_cli):
         engine_args.create_engine_config()
 
 
+@pytest.mark.parametrize("nnodes", [1, 2])
+@pytest.mark.parametrize(
+    "parallel_size",
+    [
+        "data_parallel_size",
+        "tensor_parallel_size",
+        "pipeline_parallel_size",
+        "prefill_context_parallel_size",
+    ],
+)
+@pytest.mark.parametrize("value", [0, -1])
+def test_create_engine_config_rejects_nonpositive_parallel_size(
+    nnodes, parallel_size, value
+):
+    engine_args = EngineArgs(
+        model="facebook/opt-125m", nnodes=nnodes, **{parallel_size: value}
+    )
+    with pytest.raises(ValueError, match="must be positive integers"):
+        engine_args.create_engine_config()
+
+
+def test_llm_rejects_zero_tensor_parallel_size_on_multiple_nodes(vllm_runner):
+    with pytest.raises(ValueError, match="must be positive integers"):
+        vllm_runner("facebook/opt-125m", nnodes=2, tensor_parallel_size=0)
+
+
 def test_multi_node_world_size_includes_pcp():
     """PCP expands the process world size, so the --nnodes divisibility check
     must include it. Without this, TP=1/PCP=2 over 2 nodes computes a world

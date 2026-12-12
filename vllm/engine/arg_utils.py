@@ -2478,6 +2478,26 @@ class EngineArgs:
                 f"`--data-parallel-backend {self.data_parallel_backend}`. "
                 "Use the MP backend or set `--nnodes 1`."
             )
+        # ParallelConfig validates these fields, but it is constructed later than
+        # the multi-node rank inference that divides by them.
+        if (
+            min(
+                self.data_parallel_size,
+                self.pipeline_parallel_size,
+                self.tensor_parallel_size,
+                self.prefill_context_parallel_size,
+            )
+            < 1
+        ):
+            raise ValueError(
+                "Invalid parallel sizes: `--data-parallel-size`, "
+                "`--pipeline-parallel-size`, `--tensor-parallel-size`, and "
+                "`--prefill-context-parallel-size` must be positive integers, "
+                f"but got DP={self.data_parallel_size}, "
+                f"PP={self.pipeline_parallel_size}, "
+                f"TP={self.tensor_parallel_size}, "
+                f"PCP={self.prefill_context_parallel_size}."
+            )
         inferred_data_parallel_rank = 0
         if self.nnodes > 1:
             world_size_within_dp = (
