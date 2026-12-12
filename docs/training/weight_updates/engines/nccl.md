@@ -263,6 +263,14 @@ inference rank receives the same checkpoint-global patch, then the model's nativ
 Tensor parallelism is supported and does not have to match the trainer's layout.
 Pipeline-parallel behavior is not covered by the current sparse NCCL GPU test.
 
+!!! warning
+    Sparse patches are written into live weights and are only correct when each runtime weight still holds its checkpoint values at checkpoint positions. Most violations are not detected and silently corrupt weights.
+
+    - **Repacked or quantized weights.** Layers whose post-load processing reorders, pads, repacks or quantizes weights (FlashInfer, AITER, CPU and XPU MoE backends, quantized checkpoints, online quantization) are not supported; use dense NCCL.
+    - **Weight loaders.** Each patched parameter's loader must end in one same-shaped floating-point `Tensor.copy_` of the loaded values; loaders that transform the stored parameter, combine elements, or write by slice assignment corrupt unchanged elements.
+    - **Patch format.** Indices are `int32`, so elements at flat index 2**31 or above cannot be patched; values must be floating point and not NaN.
+    - **Density.** Above roughly 20% of elements changed, dense NCCL is faster.
+
 Sparse is a **delta** backend: each call supplies replacement patches rather
 than a stable stream of the model's parameters. The engine therefore takes no
 `WeightSource`; patches go straight to `send_weights(patches)`, and an empty
