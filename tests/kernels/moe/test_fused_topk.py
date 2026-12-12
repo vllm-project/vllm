@@ -495,6 +495,40 @@ def test_fused_topk_bias_256_experts_top8_misaligned(
     torch.testing.assert_close(weights, ref_weights, atol=0, rtol=2e-6)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_rocm(), reason="AITER routing is ROCm-only."
+)
+@pytest.mark.parametrize("num_tokens", [4, 2048])
+def test_fused_topk_bias_aiter_scales_routes_once(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int
+):
+    """AITER's biased grouped top-k applies `routed_scaling_factor` itself."""
+    pytest.importorskip("aiter")
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    rocm_aiter_ops.refresh_env_variables()
+    try:
+        torch.manual_seed(0)
+        logits = torch.randn((num_tokens, 256), device="cuda")
+        bias = torch.randn(256, device="cuda")
+        weights, ids = fused_topk_bias(
+            logits, logits, "sigmoid", bias, 8, True, routed_scaling_factor=2.5
+        )
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()
+
+    ref_weights, ref_ids = _topk_sigmoid_256x8(logits, bias, torch.int32)
+    ids, order = ids.sort(dim=1)
+    ref_ids, ref_order = ref_ids.sort(dim=1)
+    torch.testing.assert_close(ids, ref_ids, atol=0, rtol=0)
+    torch.testing.assert_close(
+        weights.gather(1, order), ref_weights.gather(1, ref_order), atol=0, rtol=2e-6
+    )
+
+
 def _tie_heavy_logits(
     num_tokens: int, num_experts: int, dtype: torch.dtype
 ) -> torch.Tensor:
