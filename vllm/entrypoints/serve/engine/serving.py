@@ -196,21 +196,18 @@ class BaseServing:
         # to be better aligned with only being enabled for .generate
         # when run offline. It would be nice to support additional
         # tasks types in the future.
-        message_types = self._get_message_types(request)
-        default_mm_loras = set()
-
-        for lora in self.models.lora_requests.values():
-            # Best effort match for default multimodal lora adapters;
-            # There is probably a better way to do this, but currently
-            # this matches against the set of 'types' in any content lists
-            # up until '_', e.g., to match audio_url -> audio
-            if lora.lora_name in message_types:
-                default_mm_loras.add(lora)
-
-        # Currently only support default modality specific loras if
-        # we have exactly one lora matched on the request.
-        if len(default_mm_loras) == 1:
-            return default_mm_loras.pop()
+        if not self.models.lora_requests or isinstance(
+            self.models, OpenAIModelRegistry
+        ):
+            return None
+        lora_config = self.models.engine_client.vllm_config.lora_config
+        if not lora_config or not lora_config.default_mm_loras:
+            return None
+        matches = self._get_message_types(request).intersection(
+            lora_config.default_mm_loras, self.models.lora_requests
+        )
+        if len(matches) == 1:
+            return self.models.lora_requests[matches.pop()]
         return None
 
     def _maybe_get_adapters(

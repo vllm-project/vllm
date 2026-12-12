@@ -482,7 +482,7 @@ To this end, we allow registration of default multimodal LoRAs to handle this au
     )
     ```
 
-You can also pass a json dictionary of `--default-mm-loras` mapping modalities to LoRA model IDs. For example, when starting the server:
+For online serving, pass `--default-mm-loras` as a JSON dictionary mapping modalities to LoRA paths. Adapters registered only with `--lora-modules` require an explicit model name. For example:
 
 ```bash
 vllm serve ibm-granite/granite-speech-3.3-2b \
