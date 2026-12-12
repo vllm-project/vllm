@@ -16,6 +16,10 @@ import pytest
 import regex as re
 
 from tests.parser.engine.conftest import make_mock_tokenizer
+from tests.parser.engine.streaming_helpers import (
+    collect_tool_arguments,
+    simulate_tool_streaming,
+)
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaToolCall,
@@ -39,6 +43,7 @@ from vllm.parser.engine.parser_engine_config import (
     Transition,
 )
 from vllm.parser.glm47_moe import glm47_moe_config
+from vllm.parser.kimi_k2 import KimiK2Parser
 from vllm.parser.parser_manager import ParserManager
 from vllm.parser.qwen3 import Qwen3Parser
 
@@ -2376,3 +2381,273 @@ class TestThinkMarkupWithoutReasoningParser:
         assert tool_calls is not None and len(tool_calls) == 1
         assert tool_calls[0].name == "get_weather"
         assert content == think
+
+
+_KIMI_VOCAB = {
+    "<think>": 50,
+    "</think>": 51,
+    "<|tool_calls_section_begin|>": 60,
+    "<|tool_calls_section_end|>": 61,
+    "<|tool_call_begin|>": 62,
+    "<|tool_call_end|>": 63,
+    "<|tool_call_argument_begin|>": 64,
+}
+
+_KIMI_PROPERTIES = {
+    "count": {"type": "integer"},
+    "ratio": {"type": "number"},
+    "flag": {"type": "boolean"},
+    "items": {"type": "array", "items": {"type": "integer"}},
+    "id": {"type": "string"},
+    "text": {"type": "string"},
+}
+
+_KIMI_TOOLS = [
+    ChatCompletionToolsParam(
+        type="function",
+        function={
+            "name": "run",
+            "parameters": {"type": "object", "properties": _KIMI_PROPERTIES},
+        },
+    )
+]
+
+
+def _kimi_parser(tools):
+    return KimiK2Parser(
+        make_mock_tokenizer(_KIMI_VOCAB),
+        tools=tools,
+        chat_template_kwargs={"thinking": False},
+    )
+
+
+def _kimi_chunks(raw_args, size):
+    return [
+        "<|tool_calls_section_begin|>",
+        "<|tool_call_begin|>",
+        "functions.run:0",
+        "<|tool_call_argument_begin|>",
+        *(raw_args[i : i + size] for i in range(0, len(raw_args), size)),
+        "<|tool_call_end|>",
+        "<|tool_calls_section_end|>",
+    ]
+
+
+def _kimi_streamed(raw_args, size, request, tools=_KIMI_TOOLS):
+    parser = _kimi_parser(tools)
+    results = simulate_tool_streaming(parser, request, _kimi_chunks(raw_args, size))
+    return collect_tool_arguments(results)
+
+
+def _kimi_non_streamed(raw_args, request, tools=_KIMI_TOOLS):
+    output = "".join(_kimi_chunks(raw_args, len(raw_args)))
+    return _kimi_parser(tools).extract_tool_calls(output, request).tool_calls[0]
+
+
+@pytest.mark.parametrize("size", [1, 3, 7, 1000])
+@pytest.mark.parametrize(
+    ("raw_args", "expected"),
+    [
+        ('{"count":"3","id":"a"}', {"count": 3, "id": "a"}),
+        ('{"ratio":"1.5","flag":"true"}', {"ratio": 1.5, "flag": True}),
+        ('{"id":42,"count":120}', {"id": "42", "count": 120}),
+        ('{"ratio":1e5,"count":-7}', {"ratio": 100000.0, "count": -7}),
+        ('{"items":["1","2"],"flag":false}', {"items": [1, 2], "flag": False}),
+        ('{"text":"a \\"b\\" \\\\ c\\nd, {e}: f"}', {"text": 'a "b" \\ c\nd, {e}: f'}),
+        ('{"text":"x\\u00e9\\ud83d\\ude00y"}', {"text": "xé😀y"}),
+        ('{"other":null,"count":null}', {"other": None, "count": None}),
+        ("{}", {}),
+    ],
+)
+def test_kimi_streaming_matches_non_streaming(raw_args, expected, size, mock_request):
+    streamed = _kimi_streamed(raw_args, size, mock_request)
+
+    assert json.loads(streamed) == expected
+    assert streamed == _kimi_non_streamed(raw_args, mock_request).function.arguments
+
+
+@pytest.mark.parametrize("size", [1, 5])
+def test_kimi_streaming_without_tool_schema_keeps_value_types(size, mock_request):
+    raw_args = '{"count":"3","nested":{"a":[1,2]},"n":12}'
+
+    streamed = _kimi_streamed(raw_args, size, mock_request, tools=None)
+
+    assert json.loads(streamed) == {"count": "3", "nested": {"a": [1, 2]}, "n": 12}
+
+
+def test_kimi_string_argument_streams_before_it_closes(mock_request):
+    chunks = _kimi_chunks('{"text":"hello world"}', 4)[:-4]
+
+    results = simulate_tool_streaming(_kimi_parser(_KIMI_TOOLS), mock_request, chunks)
+
+    assert collect_tool_arguments(results).startswith('{"text":"hello')
+
+
+@pytest.mark.parametrize("size", [1, 1000])
+@pytest.mark.parametrize(
+    "raw_args",
+    [
+        "{not json}",
+        '{"id":"a","count":12',
+        '{"text":"hi","count":1,}',
+        '{"count":"3" "id":1}',
+        '{"text":"C:\\Users"}',
+        '{"text":"line\nbreak"}',
+        '{"text":"a\\ud800b","items":["\\ud800"]}',
+        '{"count":' + "9" * 5000 + "}",
+        '{"items":' + "[" * 5000 + "]" * 5000 + "}",
+        '{ "id" : "a" , "unknown" : "3" }',
+    ],
+)
+def test_kimi_arguments_needing_no_coercion_are_unchanged(raw_args, size, mock_request):
+    assert _kimi_streamed(raw_args, size, mock_request) == raw_args
+    assert _kimi_non_streamed(raw_args, mock_request).function.arguments == raw_args
+
+
+@pytest.mark.parametrize(
+    "raw_args",
+    ['{"count":"3","id":"a","ratio":12', '{"count":"3","text":"unfinished'],
+)
+def test_kimi_truncated_call_keeps_all_arguments(raw_args, mock_request):
+    parser = _kimi_parser(_KIMI_TOOLS)
+    chunks = _kimi_chunks(raw_args, 1)[:-2]
+
+    deltas = [
+        parser.parse_delta(
+            chunk,
+            [_KIMI_VOCAB[chunk]] if chunk in _KIMI_VOCAB else [],
+            mock_request,
+            finished=index == len(chunks) - 1,
+        )
+        for index, chunk in enumerate(chunks)
+    ]
+
+    streamed = collect_tool_arguments([(delta, "") for delta in deltas])
+    assert streamed == raw_args.replace('"3"', "3")
+
+
+def test_kimi_null_properties_keep_arguments(mock_request):
+    tools = [
+        ChatCompletionToolsParam(
+            type="function",
+            function={
+                "name": "run",
+                "parameters": {"type": "object", "properties": None},
+            },
+        )
+    ]
+    raw_args = '{"count":"3"}'
+
+    assert _kimi_streamed(raw_args, 1, mock_request, tools=tools) == raw_args
+    assert _kimi_non_streamed(raw_args, mock_request, tools=tools).function.arguments
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ('"null"', None),
+        ('"NULL" ', None),
+        ('"nu\\u006cl"', None),
+        ('"\\u004eULL"', None),
+        ('"\\u006eope"', "nope"),
+        ('"\\nnull"', "\nnull"),
+        ('"nul"', "nul"),
+        ('"nullable"', "nullable"),
+        ('"hello"', "hello"),
+        ("null", None),
+    ],
+)
+def test_kimi_nullable_string(raw_value, expected, mock_request):
+    tools = [
+        ChatCompletionToolsParam(
+            type="function",
+            function={
+                "name": "run",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"note": {"type": ["string", "null"]}},
+                },
+            },
+        )
+    ]
+    raw_args = f'{{"note":{raw_value}}}'
+
+    streamed = _kimi_streamed(raw_args, 1, mock_request, tools=tools)
+
+    assert json.loads(streamed) == {"note": expected}
+    non_streamed = _kimi_non_streamed(raw_args, mock_request, tools=tools)
+    assert streamed == non_streamed.function.arguments
+    partial = _kimi_chunks('{"note":"hello wor', 1)[:-2]
+    results = simulate_tool_streaming(_kimi_parser(tools), mock_request, partial)
+    assert collect_tool_arguments(results) == '{"note":"hello wor'
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "array"},
+        {"type": "object"},
+        {"type": "object", "description": "free-form"},
+    ],
+)
+def test_kimi_values_the_schema_cannot_change_stream_incrementally(
+    schema, mock_request
+):
+    tools = [
+        ChatCompletionToolsParam(
+            type="function",
+            function={
+                "name": "run",
+                "parameters": {"type": "object", "properties": {"data": schema}},
+            },
+        )
+    ]
+    opening = "[" if schema["type"] == "array" else "{"
+    partial = _kimi_chunks('{"data":' + opening + '"long long text', 3)[:-2]
+
+    results = simulate_tool_streaming(_kimi_parser(tools), mock_request, partial)
+
+    assert collect_tool_arguments(results) == '{"data":' + opening + '"long long text'
+
+
+@pytest.mark.parametrize("raw_value", ['"nu\\u0063l', '"nu\\u006c', '"nu\\u00'])
+def test_kimi_truncated_nullable_string_with_escape_keeps_text(raw_value, mock_request):
+    tools = [
+        ChatCompletionToolsParam(
+            type="function",
+            function={
+                "name": "run",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"note": {"type": ["string", "null"]}},
+                },
+            },
+        )
+    ]
+    raw_args = '{"note":' + raw_value
+    chunks = _kimi_chunks(raw_args, 1)
+
+    results = simulate_tool_streaming(_kimi_parser(tools), mock_request, chunks)
+
+    assert collect_tool_arguments(results) == raw_args
+
+
+def test_kimi_escaped_quote_after_null_streams_before_the_value_closes(mock_request):
+    tools = [
+        ChatCompletionToolsParam(
+            type="function",
+            function={
+                "name": "run",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"note": {"type": ["string", "null"]}},
+                },
+            },
+        )
+    ]
+    raw_args = '{"note":"null\\u0022 and more'
+    chunks = _kimi_chunks(raw_args, 1)[:-2]
+
+    results = simulate_tool_streaming(_kimi_parser(tools), mock_request, chunks)
+
+    assert collect_tool_arguments(results) == raw_args
