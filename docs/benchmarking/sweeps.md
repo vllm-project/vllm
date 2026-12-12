@@ -14,6 +14,8 @@
 Follow these steps to run the script:
 
 1. Construct the base command to `vllm serve`, and pass it to the `--serve-cmd` option.
+   If the command uses `vllm serve --config config.yaml`, the sweep reads the host and port from that file for health checks and cache resets.
+   Explicit `--host` and `--port` options in `--serve-cmd` take precedence over the YAML values.
 2. Construct the base command to `vllm bench serve`, and pass it to the `--bench-cmd` option.
 3. (Optional) If you would like to vary the settings of `vllm serve`, create a new JSON file and populate it with the parameter combinations you want to test. Pass the file path to `--serve-params`.
 
