@@ -231,6 +231,25 @@ def _pack_prefill_lens(num_tokens: int, num_prompts: int, max_len: int) -> list[
     ]
 
 
+@contextmanager
+def _null_block_writes(model_runner: GPUModelRunner) -> Iterator[None]:
+    """Point the KV writes of an extensible cache's warmup requests at the null
+    block, so that it does not commit blocks for max_num_seqs requests."""
+    block_tables = getattr(model_runner, "block_tables", None)
+    if (
+        getattr(model_runner, "extensible_kv_cache", None) is None
+        or block_tables is None
+        or block_tables.redirect_writes_to_null_block
+    ):
+        yield
+        return
+    block_tables.redirect_writes_to_null_block = True
+    try:
+        yield
+    finally:
+        block_tables.redirect_writes_to_null_block = False
+
+
 def run_mixed_prefill_decode_warmup(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
@@ -644,7 +663,7 @@ def warmup_kernels(
     We must call the provided worker's execute_model for pipeline parallel
     coordination.
     """
-    with _fixed_draft_counts(model_runner):
+    with _fixed_draft_counts(model_runner), _null_block_writes(model_runner):
         _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
         # All PP ranks must run the same forwards to match sends and receives.
         if model_runner.speculative_config is not None:
