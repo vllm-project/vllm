@@ -101,7 +101,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                     continue
 
                 key = req_status.register_boundary_key(group_idx, boundary)
-                store_output = sink.prepare_store([key], req_status.req_context)
+                store_output = sink.prepare_store([key], req_status.make_req_context())
                 if store_output is None:
                     # A hand-off is not offered again.
                     sink.record_allocation_failure()
@@ -207,7 +207,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 # The scheduler zeroed a source block after it was reused.
                 continue
 
-            store_output = sink.prepare_store(keys, req_status.req_context)
+            store_output = sink.prepare_store(keys, req_status.make_req_context())
             if store_output is None:
                 # A hand-off is not offered again.
                 sink.record_allocation_failure()

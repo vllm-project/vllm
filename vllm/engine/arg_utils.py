@@ -107,6 +107,7 @@ from vllm.config.multimodal import (
     MMTensorIPC,
 )
 from vllm.config.observability import DetailedTraceModules
+from vllm.config.offload import OffloadBackend
 from vllm.config.parallel import (
     All2AllBackend,
     DataParallelBackend,
@@ -116,7 +117,7 @@ from vllm.config.parallel import (
     ExpertPlacementStrategy,
 )
 from vllm.config.scheduler import SchedulerPolicy
-from vllm.config.utils import get_field, replace
+from vllm.config.utils import get_field, is_runtime_default, replace
 from vllm.config.vllm import OptimizationLevel, PerformanceMode
 from vllm.config.watermarking import WatermarkConfig
 from vllm.logger import configure_logging_if_needed, init_logger, suppress_logging
@@ -327,7 +328,7 @@ def _expand_json_human_readable_numbers(val: str) -> str:
 def _compute_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
     # Save time only getting attr docs if we're generating help text
     cls_docs = get_attr_docs(cls) if NEEDS_HELP else {}
-    kwargs = {}
+    kwargs: dict[str, dict[str, Any]] = {}
     for field in fields(cls):
         # Get the set of possible types for the field
         type_hints: set[TypeHint] = get_type_hints(field.type)
@@ -352,6 +353,8 @@ def _compute_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
                         default = default.default_factory()  # type: ignore[call-arg]
         elif field.default_factory is not MISSING:
             default = field.default_factory()
+        if is_runtime_default(default):
+            default = None
 
         # Get the help text for the field
         name = field.name
@@ -585,7 +588,7 @@ class EngineArgs:
         CacheConfig, "prefix_cache_retention_interval"
     )
     disable_sliding_window: bool = ModelConfig.disable_sliding_window
-    offload_backend: str = OffloadConfig.offload_backend
+    offload_backend: OffloadBackend = OffloadConfig.offload_backend
     cpu_offload_gb: float = UVAOffloadConfig.cpu_offload_gb
     cpu_offload_params: set[str] = get_field(UVAOffloadConfig, "cpu_offload_params")
     offload_group_size: int = PrefetchOffloadConfig.offload_group_size
@@ -777,7 +780,7 @@ class EngineArgs:
     engram_config: EngramConfig | None = VllmConfig.engram_config
     mamba_config: MambaConfig = get_field(VllmConfig, "mamba_config")
     kernel_config: KernelConfig = get_field(VllmConfig, "kernel_config")
-    enable_flashinfer_autotune: bool = get_field(
+    enable_flashinfer_autotune: bool | None = get_field(
         KernelConfig, "enable_flashinfer_autotune"
     )
     monokernel: bool = get_field(KernelConfig, "monokernel")
@@ -2886,7 +2889,7 @@ class EngineArgs:
         # Kernel config overrides
         kernel_config = copy.deepcopy(self.kernel_config)
         if self.enable_flashinfer_autotune is not None:
-            if kernel_config.enable_flashinfer_autotune is not None:
+            if not is_runtime_default(kernel_config.enable_flashinfer_autotune):
                 raise ValueError(
                     "enable_flashinfer_autotune and "
                     "kernel_config.enable_flashinfer_autotune "

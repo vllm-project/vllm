@@ -67,8 +67,10 @@ from .structured_outputs import StructuredOutputsConfig
 from .utils import (
     CompileFactors,
     SupportsCompileFactors,
+    assert_runtime_defaults_resolved,
     config,
     get_field,
+    is_runtime_default,
     replace,
 )
 from .watchdog_config import WatchdogConfig
@@ -1147,7 +1149,7 @@ class VllmConfig:
             value: Default value (static or callable).
 
         """
-        if getattr(config_obj, key) is None:
+        if is_runtime_default(getattr(config_obj, key)):
             # Some config values are known before initialization and are
             # hard coded.
             # Other values depend on the user given configuration, so they are
@@ -1693,6 +1695,7 @@ class VllmConfig:
         if (
             cache_dtype == "float16"
             and model_dtype == "bfloat16"
+            and current_platform.is_cuda()
             and current_platform.is_device_capability_family(120)
             and getattr(self.model_config, "architecture", None)
             in (
@@ -2016,7 +2019,7 @@ class VllmConfig:
         if not breakable_cudagraph_enabled and (
             self.compilation_config.backend == "eager"
             or (
-                self.compilation_config.mode is not None
+                not is_runtime_default(self.compilation_config.mode)
                 and self.compilation_config.mode != CompilationMode.VLLM_COMPILE
             )
         ):
@@ -2043,14 +2046,14 @@ class VllmConfig:
 
         current_platform.apply_config_platform_defaults(self)
 
-        if self.compilation_config.mode is None:
+        if is_runtime_default(self.compilation_config.mode):
             if self.optimization_level > OptimizationLevel.O0:
                 self.compilation_config.mode = CompilationMode.VLLM_COMPILE
             else:
                 self.compilation_config.mode = CompilationMode.NONE
 
         # By default, enable torch wrapping only when using custom Inductor lowering
-        if self.compilation_config.ir_enable_torch_wrap is None:
+        if is_runtime_default(self.compilation_config.ir_enable_torch_wrap):
             self.compilation_config.ir_enable_torch_wrap = (
                 self.compilation_config.mode == CompilationMode.VLLM_COMPILE
                 and self.compilation_config.backend == "inductor"
@@ -2086,11 +2089,6 @@ class VllmConfig:
             # CompilationConfig only covers an explicit flag; this covers the
             # optimization-level default.
             cc.custom_ops.append("+rotary_embedding")
-        if self.kernel_config.enable_flashinfer_autotune is None:
-            raise ValueError(
-                "KernelConfig.enable_flashinfer_autotune must be set after applying "
-                "optimization level defaults."
-            )
 
         self._maybe_disable_dynamic_sd_for_data_parallel()
 
@@ -2580,6 +2578,8 @@ class VllmConfig:
         # Log the custom passes that are enabled
         self.compilation_config.pass_config.log_enabled_passes()
         self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
+        # Must stay last, after every RuntimeDefault field has been resolved.
+        assert_runtime_defaults_resolved(self)
 
     def _set_max_num_scheduled_tokens(self):
         """In most cases, the scheduler may schedule a batch with as many tokens as the
@@ -3540,8 +3540,8 @@ class VllmConfig:
             else self.kv_transfer_config.kv_cache_access()
         )
         unsupported = None
-        if not current_platform.is_cuda_alike():
-            unsupported = "it is only supported on CUDA and ROCm"
+        if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+            unsupported = "it is only supported on CUDA, ROCm and XPU"
         elif cache_config.kv_cache_memory_bytes is not None:
             unsupported = (
                 "it sizes the KV cache from measured memory, which "
@@ -3570,13 +3570,16 @@ class VllmConfig:
                 "custom_mem_pool allocates the KV cache from a connector's "
                 "memory pool, which a driver-mapped cache cannot use"
             )
-        elif current_platform.is_rocm() and KVCacheAccess.REGISTERS in kv_cache_access:
-            # TODO: drop once UCX handles HSA_EXT_POINTER_TYPE_HSA_VMEM and
-            # hsa_amd_portable_export_dmabuf accepts VMM ranges.
+        elif (
+            current_platform.is_rocm() or current_platform.is_xpu()
+        ) and KVCacheAccess.REGISTERS in kv_cache_access:
+            # TODO: drop for ROCm once UCX handles HSA_EXT_POINTER_TYPE_HSA_VMEM
+            # and hsa_amd_portable_export_dmabuf accepts VMM ranges.
+            platform_name = "ROCm" if current_platform.is_rocm() else "XPU"
             unsupported = (
-                "on ROCm, UCX and RDMA cannot yet register driver-mapped memory, "
-                "which connectors that register the KV cache (e.g. NIXL, Mooncake, "
-                "MoRIIO, UMBP) require"
+                f"on {platform_name}, UCX and RDMA cannot yet register "
+                "driver-mapped memory, which connectors that register the KV "
+                "cache (e.g. NIXL, Mooncake, MoRIIO, UMBP) require"
             )
         exports_fd = KVCacheAccess.EXPORTS_FD in kv_cache_access
         if exports_fd and (requested is False or unsupported is not None):
@@ -3848,9 +3851,10 @@ class VllmConfig:
         )
         if limit is None:
             return
-        # Generation admits at most max_model_len - 1 input tokens.
+        # Generation (including draft models) admits at most max_model_len - 1
+        # input tokens.
         model = self.model_config
-        output_slots = 1 if model.runner_type == "generate" else 0
+        output_slots = 1 if model.runner_type in ("generate", "draft") else 0
         if limit >= model.max_model_len - output_slots:
             return
         if not no_kv_cache or limit <= 0:

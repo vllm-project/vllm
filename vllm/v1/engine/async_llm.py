@@ -53,7 +53,7 @@ from vllm.tokenizers import TokenizerLike
 from vllm.tracing import init_tracer, log_tracing_disabled_warning
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
 from vllm.usage.usage_lib import UsageContext
-from vllm.utils.async_utils import cancel_task_threadsafe
+from vllm.utils.async_utils import cancel_task_threadsafe, run_in_loop
 from vllm.utils.collection_utils import as_list
 from vllm.v1.engine import (
     CheckpointState,
@@ -334,6 +334,13 @@ class AsyncLLM(EngineClient):
 
         handler = getattr(self, "output_handler", None)
         if handler is not None:
+            # The cancel can land before the handler reads the client's
+            # EngineDeadError, so fail in-flight requests here or they hang.
+            run_in_loop(
+                handler.get_loop(),
+                self.output_processor.propagate_error,
+                EngineDeadError(),
+            )
             cancel_task_threadsafe(handler)
 
     def get_num_unfinished_requests(self) -> int:
@@ -971,11 +978,6 @@ class AsyncLLM(EngineClient):
                             iteration_stats=iteration_stats,
                             mm_cache_stats=renderer.stat_mm_cache(),
                         )
-            except asyncio.CancelledError:
-                # Shutdown can cancel this task before it reads the client's
-                # EngineDeadError; fail in-flight requests so they don't hang.
-                output_processor.propagate_error(EngineDeadError())
-                raise
             except Exception as e:
                 if not isinstance(e, EngineDeadError):
                     logger.exception("AsyncLLM output_handler failed.")

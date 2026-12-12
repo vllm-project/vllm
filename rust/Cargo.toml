@@ -78,6 +78,7 @@ llm-multimodal = { git = "https://github.com/smg-project/smg", rev = "f23bf087be
 memchr = "2.8"
 memmap2 = "0.9"
 mimalloc = "0.1.52"
+mime = "0.3.17"
 minijinja = { version = "2.24", features = ["unstable_machinery", "json", "builtins", "loader", "loop_controls", "preserve_order", "fuel"] }
 minijinja-contrib = { version = "2.24", features = ["pycompat"] }
 native-tls-vendored = { package = "native-tls", version = "0.2.18", features = ["vendored"] }
