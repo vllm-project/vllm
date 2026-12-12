@@ -762,6 +762,21 @@ class KVConnectorBase_V1(ABC):
         """
         return False, None
 
+    def cancel_unsubmitted_load(self, request_id: str) -> bool:
+        """Cancel an async KV load that has not yet been submitted to workers.
+
+        Called when a request in ``WAITING_FOR_REMOTE_KVS`` is aborted before
+        its async receive completes.
+
+        Returns:
+            True if the connector confirms no worker will report
+            ``finished_recving`` for this request (so the scheduler may free
+            its blocks immediately rather than waiting in
+            ``_aborted_kv_loads``).
+
+        """
+        return False
+
     def register_finished_partial_tail(
         self,
         request: "Request",

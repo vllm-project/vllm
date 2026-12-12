@@ -149,7 +149,9 @@ from vllm.v1.worker.gpu.input_batch import (
 from vllm.v1.worker.gpu.kv_connector import (
     NO_OP_KV_CONNECTOR,
     KVConnector,
+    clear_kv_on_error,
     get_kv_connector,
+    without_kv_connector,
 )
 from vllm.v1.worker.gpu.lora_utils import (
     LoraState,
@@ -905,6 +907,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
+    @without_kv_connector
     def _dummy_run(
         self,
         num_tokens: int,
@@ -969,9 +972,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         dummy_scheduler_output.num_spec_tokens_to_schedule = self.num_speculative_steps
         dummy_scheduler_output.skip_drafts = allow_skip_drafts
 
-        # Disable any use of KVConnector for dummy runs.
-        self.kv_connector.set_disabled(True)
-
         # Get the intermediate tensors for the dummy run.
         intermediate_tensors = None
         if not self.is_first_pp_rank:
@@ -1000,7 +1000,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 valid_dummy_state_slots=valid_dummy_state_slots,
                 randomize_inputs=randomize_inputs,
             )
-        self.kv_connector.set_disabled(False)
 
         # Non-last PP ranks don't produce output for sampling.
         if not self.is_last_pp_rank:
@@ -1870,6 +1869,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
     @torch.inference_mode()
+    @clear_kv_on_error
     def execute_model(
         self,
         scheduler_output: SchedulerOutput,
@@ -2302,6 +2302,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after()
+    @clear_kv_on_error
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
     ) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
@@ -2532,6 +2533,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after()
+    @clear_kv_on_error
     def pool(self) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.

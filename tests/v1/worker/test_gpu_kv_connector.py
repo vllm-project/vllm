@@ -23,7 +23,11 @@ from vllm.v1.outputs import (
     KVConnectorOutput,
 )
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
-from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
+from vllm.v1.worker.gpu.kv_connector import (
+    ActiveKVConnector,
+    clear_kv_on_error,
+    without_kv_connector,
+)
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
@@ -724,3 +728,113 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
     handle_preemptions = connector.kv_connector.handle_preemptions
     assert isinstance(handle_preemptions, Mock)
     assert handle_preemptions.call_count == int(not disabled)
+
+
+def test_clear_kv_on_error_clears_bound_metadata_and_step_state(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A failure after pre_forward() must clear bound connector metadata,
+    pending load kwargs, paused polling, and checksum state so subsequent steps
+    cannot trip on stale metadata; a failure before pre_forward() must not
+    spuriously clear unbound metadata."""
+    events: list[str] = []
+    connector = _make_connector(monkeypatch, events, polls=True)
+
+    class _Runner:
+        def __init__(self, kv_conn: ActiveKVConnector):
+            self.kv_connector = kv_conn
+
+        @clear_kv_on_error
+        def fail_before_bind(self):
+            raise RuntimeError("early boom")
+
+        @clear_kv_on_error
+        def fail_after_bind(self, scheduler_output: SchedulerOutput):
+            self.kv_connector.pre_forward(scheduler_output)
+            raise RuntimeError("forward boom")
+
+        @clear_kv_on_error
+        def fail_after_deferred_post_forward(self, scheduler_output: SchedulerOutput):
+            self.kv_connector.pre_forward(scheduler_output)
+            self.kv_connector.post_forward(set(), defer_finalize=True)
+            raise RuntimeError("drafter boom")
+
+    runner = _Runner(connector)
+
+    # Failure before pre_forward must not call clear_connector_metadata().
+    with pytest.raises(RuntimeError, match="early boom"):
+        runner.fail_before_bind()
+    assert events == []
+
+    # Failure after pre_forward clears bound metadata and resumes polling.
+    output = _scheduler_output(has_sync_kv_loads=False, has_pending_kv_transfers=True)
+    with pytest.raises(RuntimeError, match="forward boom"):
+        runner.fail_after_bind(output)
+    assert events == ["bind", "clear"]
+    assert connector._pending_load_kwargs is None
+    assert connector._polls_paused is False
+    assert connector._metadata_bound is False
+
+    # Failure after post_forward(defer_finalize=True) still clears metadata.
+    events.clear()
+    with pytest.raises(RuntimeError, match="drafter boom"):
+        runner.fail_after_deferred_post_forward(output)
+    assert events == ["bind", "start", "results", "clear"]
+    assert connector._metadata_bound is False
+
+
+def test_without_kv_connector_restores_disabled_state_on_exception(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """@without_kv_connector disables the connector across the call and restores
+    the previous disabled state even when the wrapped function raises."""
+    events: list[str] = []
+    connector = _make_connector(monkeypatch, events)
+    monkeypatch.setattr(
+        kv_connector_module.kv_transfer_state,
+        "_KV_CONNECTOR_AGENT",
+        connector.kv_connector,
+    )
+
+    class _Runner:
+        def __init__(self, kv_conn: ActiveKVConnector):
+            self.kv_connector = kv_conn
+
+        @without_kv_connector
+        def failing_dummy_run(self):
+            assert self.kv_connector._disabled is True
+            assert kv_connector_module.kv_transfer_state._KV_CONNECTOR_AGENT is None
+            raise RuntimeError("dummy boom")
+
+    runner = _Runner(connector)
+    with pytest.raises(RuntimeError, match="dummy boom"):
+        runner.failing_dummy_run()
+    assert connector._disabled is False
+    assert (
+        kv_connector_module.kv_transfer_state._KV_CONNECTOR_AGENT
+        is connector.kv_connector
+    )
+
+    # Nested calls preserve an already-disabled state.
+    connector.set_disabled(True)
+    with pytest.raises(RuntimeError, match="dummy boom"):
+        runner.failing_dummy_run()
+    assert connector._disabled is True
+    assert kv_connector_module.kv_transfer_state._KV_CONNECTOR_AGENT is None
+
+
+def test_build_transfer_output_logs_missing_receive_completion(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """failed_recving entries missing from finished_recving log an error without
+    altering the returned KVConnectorOutput."""
+    connector = _make_connector(monkeypatch, [])
+    results = KVConnectorTransferResults(
+        finished_recving={"req-ok"},
+        failed_recving={"req-ok", "req-missing"},
+    )
+    with caplog.at_level("ERROR", logger=kv_connector_module.__name__):
+        out = connector._build_transfer_output(results)
+    assert out.finished_recving == {"req-ok"}
+    assert out.failed_recving == {"req-ok", "req-missing"}
+    assert "KV failures missing receive completion: 1" in caplog.text

@@ -698,6 +698,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             lambda c: c.request_finished(request, blocks),
         )
 
+    def cancel_unsubmitted_load(self, request_id: str) -> bool:
+        chosen_connector = self._requests_to_connector.get(request_id)
+        if chosen_connector is None:
+            return False
+        return self._connectors[chosen_connector].cancel_unsubmitted_load(request_id)
+
     def register_finished_partial_tail(
         self,
         request: "Request",

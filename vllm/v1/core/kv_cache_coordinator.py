@@ -418,7 +418,9 @@ class KVCacheCoordinator(ABC):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
-    ) -> None:
+        *,
+        defer_free: bool = False,
+    ) -> list[KVCacheBlock]:
         """Remove the blocks that are no longer needed from `blocks` and replace
         the removed blocks with null_block.
 
@@ -429,12 +431,21 @@ class KVCacheCoordinator(ABC):
             num_prompt_tokens: Optional prompt length. R-SWA managers use this to
                 free gap blocks between the prefill tail and decode window; other
                 manager types ignore it.
+            defer_free: If True, detach skipped blocks and return them instead
+                of immediately returning them to `block_pool`.
 
         """
+        freed: list[KVCacheBlock] = []
         for manager in self.single_type_managers:
-            manager.remove_skipped_blocks(
-                request_id, processed_computed_tokens, num_prompt_tokens
+            freed.extend(
+                manager.remove_skipped_blocks(
+                    request_id,
+                    processed_computed_tokens,
+                    num_prompt_tokens,
+                    defer_free=defer_free,
+                )
             )
+        return freed
 
     def get_blocks(self, request_id: str) -> tuple[list[KVCacheBlock], ...]:
         """Get the blocks for the request."""
