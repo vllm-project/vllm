@@ -26,7 +26,18 @@ def test_nccl_trainer_preserves_existing_positional_init_arguments():
         64,
         1,
     )
-    assert info.transfer_timeout_s == 300.0
+    assert info.transfer_timeout_s is None
+
+
+def test_disabled_transfer_deadline_does_not_create_timer(monkeypatch):
+    import threading
+
+    def unexpected_timer(*args, **kwargs):
+        pytest.fail("a disabled deadline must not arm a timer")
+
+    monkeypatch.setattr(threading, "Timer", unexpected_timer)
+    with TransferDeadline(None, "disabled"):
+        pass
 
 
 @pytest.mark.parametrize("fail", [False, True], ids=["success", "exception"])
@@ -99,7 +110,7 @@ def test_nccl_receiver_exits_when_a_broadcast_never_finishes():
                 self.load_state_dict(dict(weights), strict=False)
 
         nccl.worker_init_process_group = lambda *args: Transport()
-        torch.cuda.current_stream = lambda *args, **kwargs: None
+        torch.accelerator.current_stream = lambda *args, **kwargs: None
         receiver = nccl.NCCLWeightTransferEngine(
             WeightTransferConfig(), VllmConfig(), torch.device("cpu"),
             Model(1, 1),

@@ -2864,7 +2864,10 @@ def test_nccl_trainer_rendezvous_propagates_errors_after_worker_exits(failure_si
 
 @pytest.mark.parametrize("use_load_plan", [False, True])
 @pytest.mark.parametrize("packed", [False, True])
-def test_nccl_trainer_init_ships_worker_init_info(monkeypatch, packed, use_load_plan):
+@pytest.mark.parametrize("timeout_s", [None, 37.0], ids=["legacy", "deadline"])
+def test_nccl_trainer_init_ships_worker_init_info(
+    monkeypatch, packed, use_load_plan, timeout_s
+):
     """The sender's trainer_init drives the inference-side init handshake with
     the worker-shaped init info (rank_offset=1) while opening its own endpoint,
     and propagates the must-agree wire params (and, with `use_load_plan`, the
@@ -2884,11 +2887,11 @@ def test_nccl_trainer_init_ships_worker_init_info(monkeypatch, packed, use_load_
             master_port=29500,
             world_size=3,
             rank=0,
-            transfer_timeout_s=37.0,
             packed=packed,
             packed_buffer_size_bytes=1024,
             packed_num_buffers=3,
             use_load_plan=use_load_plan,
+            **({"transfer_timeout_s": timeout_s} if timeout_s is not None else {}),
         ),
         client=client,
         source=ModuleSource(_module_with(("w", torch.zeros(4)))),
@@ -2897,7 +2900,7 @@ def test_nccl_trainer_init_ships_worker_init_info(monkeypatch, packed, use_load_
     assert isinstance(engine, NCCLTrainerWeightTransferEngine)
     assert engine.is_sender is True
     assert engine.packed is packed
-    assert engine.transfer_timeout_s == 37.0
+    assert engine.transfer_timeout_s == timeout_s
     assert engine.model_update_group is group
     assert client.order == ["init"]
     # The worker-side group creation is a collective: no live traffic alongside.
@@ -2907,7 +2910,7 @@ def test_nccl_trainer_init_ships_worker_init_info(monkeypatch, packed, use_load_
         "master_port": 29500,
         "rank_offset": 1,
         "world_size": 3,
-        "transfer_timeout_s": 37.0,
+        **({"transfer_timeout_s": timeout_s} if timeout_s is not None else {}),
         "packed": packed,
         "packed_buffer_size_bytes": 1024,
         "packed_num_buffers": 3,
@@ -2998,6 +3001,7 @@ def test_nccl_worker_learns_wire_params_from_init_handshake(monkeypatch):
     assert engine.packed is True
     assert engine.packed_buffer_size_bytes == 2048
     assert engine.packed_num_buffers == 4
+    assert engine.transfer_timeout_s is None
 
 
 def test_nccl_trainer_init_non_sender_skips_rendezvous_and_client():

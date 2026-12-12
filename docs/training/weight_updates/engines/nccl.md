@@ -2,13 +2,17 @@
 
 ## Transfer deadlines
 
-Dense NCCL initialization and weight updates have a `transfer_timeout_s` deadline
-(300 seconds by default). Pass it in `NCCLTrainerInitInfo`; the trainer forwards
-it to receivers. An external sender must include the same field in each
-receiver's `init_weight_transfer_engine` payload. The limit covers each complete
-init or send call on the trainer and each init or update call on a receiver,
-including packed-buffer waits and the final device synchronization. Increase it
-when a full transfer or rendezvous legitimately takes longer than five minutes.
+Dense NCCL transfer deadlines are disabled by default. To opt in, set a positive
+`transfer_timeout_s` in `NCCLTrainerInitInfo` (for example, `300`). The trainer
+forwards the value to receivers only when enabled, so the default handshake
+remains compatible with older receivers. Enable it only when the receivers also
+support this field. External senders can opt in on compatible receivers by
+including it in their `init_weight_transfer_engine` payload.
+
+The limit covers each complete init or send call on the trainer and each init or
+update call on a receiver, including packed-buffer waits and the final device
+synchronization. Choose a deadline that allows for legitimate transfers and
+rendezvous.
 
 On expiry, the affected process writes `restart_required=true` to stderr and
 exits with code 70. The orchestrator must restart it, rebuild the transfer group
