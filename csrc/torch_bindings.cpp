@@ -673,6 +673,16 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor w_down) -> ()");
 #endif
 
+#ifdef VLLM_ENABLE_QWEN4_EXP_QSA_NVFP4_G2
+  // Impl registration is in csrc/qwen4_exp/qsa_nvfp4_g2.cu.
+  ops.def(
+      "qwen4_exp_qsa_nvfp4_g2("
+      "Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_ids, "
+      "Tensor block_table, Tensor token_to_req, Tensor positions, Tensor gate, "
+      "Tensor! out, Tensor! ws_u32, Tensor! ws_meta, Tensor! partial_out, "
+      "Tensor! partial_lse, int num_splits) -> ()");
+#endif
+
 #ifdef VLLM_ENABLE_KIMI_K3_ATTN_RES
   ops.def(
       "kimi_k3_attn_res("

@@ -910,6 +910,14 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     DEFINES VLLM_ENABLE_QWEN4_EXP_HC_UP_GATE_MIX=1
   )
 
+  # Qwen4Exp NVFP4 G<=2 block-union ping-pong QSA attention kernel (SM89+).
+  optional_cuda_sources(qwen4_exp_qsa_nvfp4_g2
+    ARCHS 8.9 ${SM90_PLUS_ARCHS}
+    SRCS "csrc/qwen4_exp/qsa_nvfp4_g2.cu"
+    DEFINES VLLM_ENABLE_QWEN4_EXP_QSA_NVFP4_G2=1
+    COMPILE_OPTIONS --use_fast_math
+  )
+
   optional_cuda_sources(hadacore
     ARCHS 8.0+PTX 9.0+PTX
     SRCS "csrc/quantization/hadamard/hadacore/hadamard_transform_cuda.cu"
