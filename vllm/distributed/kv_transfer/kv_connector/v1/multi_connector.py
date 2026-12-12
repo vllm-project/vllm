@@ -231,6 +231,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             c.supports_transfer_polling for c in self._connectors
         )
 
+    @property
+    def supports_phased_load_submission(self) -> bool:
+        # A child that does not split its loads would submit its whole step at
+        # both phases.
+        return bool(self._connectors) and all(
+            c.supports_phased_load_submission for c in self._connectors
+        )
+
     @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"

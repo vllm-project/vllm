@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.kv_transfer.kv_checksum.worker import create_kv_checksum_worker
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
+from vllm.distributed.kv_transfer.kv_connector.v1.base import LoadPhase
 from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
@@ -145,6 +146,10 @@ class ActiveKVConnector(KVConnector):
         # Register kv caches with KV Connector if applicable.
         self.kv_connector.register_kv_caches(kv_caches_dict)
         self.kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
+        # Called at two points of the step instead of once, so that a step
+        # holding both in-step and later-step loads does not submit them all
+        # at the same point.
+        self._phased_loads = self.kv_connector.supports_phased_load_submission
         self.kv_checksum_worker = create_kv_checksum_worker(
             vllm_config, kv_cache_config, kv_caches_dict
         )
@@ -231,9 +236,10 @@ class ActiveKVConnector(KVConnector):
             self._polls_paused = True
         if self._has_sync_loads:
             # Sync loads need to run before this step's forward.
-            self._start_load_kv()
+            self._start_load_kv(LoadPhase.BEFORE_FORWARD)
         # Otherwise start the async load after forward to keep submission
-        # off the critical path.
+        # off the critical path. A phased connector starts this step's
+        # in-step loads here and the rest from post_forward().
 
     @staticmethod
     def _build_load_kwargs(
@@ -255,10 +261,14 @@ class ActiveKVConnector(KVConnector):
             load_kwargs["attn_metadata"] = attn_metadata
         return load_kwargs
 
-    def _start_load_kv(self) -> None:
+    def _start_load_kv(self, phase: LoadPhase = LoadPhase.AFTER_FORWARD) -> None:
         load_kwargs = self._pending_load_kwargs
         assert load_kwargs is not None
-        self._pending_load_kwargs = None
+        if not self._phased_loads or phase is LoadPhase.AFTER_FORWARD:
+            # The step's only call, or the last of its two.
+            self._pending_load_kwargs = None
+        if self._phased_loads:
+            load_kwargs = {"phase": phase, **load_kwargs}
         # TODO: sort out KV Connectors' use of forward_context
         if is_forward_context_available():
             self.kv_connector.start_load_kv(get_forward_context(), **load_kwargs)
@@ -280,7 +290,7 @@ class ActiveKVConnector(KVConnector):
             return None
 
         if self._pending_load_kwargs is not None:
-            self._start_load_kv()
+            self._start_load_kv(LoadPhase.AFTER_FORWARD)
 
         self._polls_paused = False
         if self._poll_error is not None:

@@ -15,6 +15,7 @@ from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorTransferResults,
+    LoadPhase,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import (
@@ -34,9 +35,11 @@ def _make_connector(
     events: list[str],
     polls: bool = False,
     checksum_worker: object | None = None,
+    phased: bool = False,
 ) -> ActiveKVConnector:
     backend = Mock()
     backend.supports_transfer_polling = polls
+    backend.supports_phased_load_submission = phased
     backend.handle_preemptions.side_effect = lambda _: events.append("handle")
     backend.bind_connector_metadata.side_effect = lambda _: events.append("bind")
     backend.start_load_kv.side_effect = lambda *_args, **_kwargs: events.append("start")
@@ -88,6 +91,87 @@ def _scheduler_output(
     return output
 
 
+def test_multi_connector_is_phased_only_if_all_children_are():
+    """One child at a single submission point would leave its jobs
+    unsubmitted at the other phase."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+
+    def multi(*flags: bool) -> MultiConnector:
+        connector = MultiConnector.__new__(MultiConnector)
+        connector._connectors = [
+            Mock(supports_phased_load_submission=flag) for flag in flags
+        ]
+        return connector
+
+    assert multi(True, True).supports_phased_load_submission
+    assert not multi(True, False).supports_phased_load_submission
+    assert not multi().supports_phased_load_submission
+
+
+def _input_batch() -> SimpleNamespace:
+    return SimpleNamespace(idx_mapping=torch.tensor([0]), req_ids=["r"], num_tokens=1)
+
+
+def test_phased_connector_submits_at_two_points(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A step holding both kinds of load starts them at two points, and the
+    second call gets the same batch kwargs as the first."""
+    events: list[str] = []
+    connector = _make_connector(monkeypatch, events, phased=True)
+    output = _scheduler_output(has_sync_kv_loads=True)
+    request_indices = torch.tensor([3])
+    input_batch = SimpleNamespace(
+        idx_mapping=request_indices, req_ids=["first"], num_tokens=5
+    )
+    attn_metadata = {"layer": object()}
+
+    connector.handle_preemptions(output)
+    connector.pre_forward(output, input_batch, attn_metadata=attn_metadata)
+    start_load_kv = connector.kv_connector.start_load_kv
+    assert isinstance(start_load_kv, Mock)
+
+    # Before the forward: only the loads this step reads.
+    connector.post_forward(set())
+    phases = [c.kwargs["phase"] for c in start_load_kv.call_args_list]
+    assert phases == [LoadPhase.BEFORE_FORWARD, LoadPhase.AFTER_FORWARD]
+
+    # After the forward: the rest of the step, with the same batch.
+    after = start_load_kv.call_args.kwargs
+    assert after["scheduler_output"] is output
+    assert after["request_state_indices"] is request_indices
+    assert after["num_tokens"] == 5
+    assert after["attn_metadata"] is attn_metadata
+
+
+@pytest.mark.parametrize("phased", [False, True])
+def test_step_without_sync_loads_submits_once_after_forward(
+    monkeypatch: pytest.MonkeyPatch,
+    phased: bool,
+):
+    events: list[str] = []
+    connector = _make_connector(monkeypatch, events, phased=phased)
+    output = _scheduler_output(has_sync_kv_loads=False)
+
+    connector.handle_preemptions(output)
+    connector.pre_forward(output, _input_batch())
+    assert events == ["handle", "bind"]
+
+    connector.post_forward(set())
+    start_load_kv = connector.kv_connector.start_load_kv
+    assert isinstance(start_load_kv, Mock)
+    assert start_load_kv.call_count == 1
+    kwargs = start_load_kv.call_args.kwargs
+    if phased:
+        assert kwargs["phase"] is LoadPhase.AFTER_FORWARD
+    else:
+        # Connectors that do not opt in keep the old single call, and no
+        # `phase` keyword they never agreed to handle.
+        assert "phase" not in kwargs
+
+
 @pytest.mark.parametrize("has_sync_kv_loads", [False, True])
 def test_load_start_phase(
     monkeypatch: pytest.MonkeyPatch,
@@ -129,15 +213,26 @@ def test_load_start_phase(
     assert start_load_kv.call_args.kwargs == {}
 
 
-def test_no_forward_starts_deferred_load_once(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("phased", [False, True])
+def test_no_forward_starts_deferred_load_once(
+    monkeypatch: pytest.MonkeyPatch, phased: bool
+):
     events: list[str] = []
-    connector = _make_connector(monkeypatch, events)
+    connector = _make_connector(monkeypatch, events, phased=phased)
 
     output = _scheduler_output(False)
     connector.handle_preemptions(output)
     connector.no_forward(output)
 
     assert events == ["handle", "bind", "start", "wait", "results", "clear"]
+    start_load_kv = connector.kv_connector.start_load_kv
+    assert isinstance(start_load_kv, Mock)
+    kwargs = start_load_kv.call_args.kwargs
+    if phased:
+        # An empty step still submits its loads, from the after-forward call.
+        assert kwargs["phase"] is LoadPhase.AFTER_FORWARD
+    else:
+        assert "phase" not in kwargs
 
 
 def test_deferred_finalize_collects_results_before_saving(

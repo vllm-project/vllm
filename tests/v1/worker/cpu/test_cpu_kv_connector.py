@@ -11,6 +11,7 @@ import vllm.v1.worker.cpu.kv_connector as kv_connector_module
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
+    LoadPhase,
 )
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.triton_utils import HAS_TRITON
@@ -27,6 +28,8 @@ pytestmark = pytest.mark.skipif(
 
 
 class FakeKVTransferBackend:
+    supports_phased_load_submission = False
+
     def __init__(self, events: list[str]):
         self.events = events
         self.load_calls: list[tuple[object, dict[str, Any]]] = []
@@ -78,9 +81,10 @@ class FakeKVTransferBackend:
 
 
 def _make_connector(
-    monkeypatch: pytest.MonkeyPatch, events: list[str]
+    monkeypatch: pytest.MonkeyPatch, events: list[str], phased: bool = False
 ) -> tuple[ActiveKVConnector, FakeKVTransferBackend, object]:
     backend = FakeKVTransferBackend(events)
+    backend.supports_phased_load_submission = phased
     forward_context = object()
     monkeypatch.setattr(kv_connector_module, "get_kv_transfer_group", lambda: backend)
     monkeypatch.setattr(
@@ -151,6 +155,36 @@ def test_cpu_kv_connector_preserves_transfer_phase_order(
 
     connector.no_forward(_scheduler_output(False))
     assert backend.load_calls[-1] == (forward_context, {})
+
+
+def test_cpu_kv_connector_splits_loads_by_phase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    connector, backend, forward_context = _make_connector(
+        monkeypatch, events, phased=True
+    )
+    scheduler_output = _scheduler_output(True)
+    input_batch = _input_batch()
+
+    connector.pre_forward(scheduler_output, input_batch, attn_metadata={})
+    connector.finish_forward()
+    connector.post_forward({"finished"})
+
+    # Both calls carry the step's batch; only the phase differs.
+    phases = [kwargs["phase"] for _context, kwargs in backend.load_calls]
+    assert phases == [LoadPhase.BEFORE_FORWARD, LoadPhase.AFTER_FORWARD]
+    for _context, kwargs in backend.load_calls:
+        assert kwargs["scheduler_output"] is scheduler_output
+        assert kwargs["request_ids"] is input_batch.req_ids
+        assert kwargs["num_tokens"] == 5
+
+    # An empty step still submits its loads, from the after-forward call.
+    connector.no_forward(_scheduler_output(False))
+    assert backend.load_calls[-1] == (
+        forward_context,
+        {"phase": LoadPhase.AFTER_FORWARD},
+    )
 
 
 def test_cpu_kv_connector_empty_step_does_not_reuse_batch_inputs(
