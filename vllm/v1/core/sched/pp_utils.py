@@ -13,12 +13,20 @@ if TYPE_CHECKING:
 class PPMicrobatchCap:
     """Caps each PP step's token budget at the uncached prefill backlog /
     pp_size (at least `min_tokens`) plus running decode tokens, so a light
-    prefill load is split into chunks that fill every pipeline stage."""
+    prefill load is split into chunks that fill every pipeline stage. A lone
+    prefill is also capped at `lone_max_tokens` (the long prefill threshold)."""
 
-    def __init__(self, scheduler: "Scheduler", pp_size: int, min_tokens: int):
+    def __init__(
+        self,
+        scheduler: "Scheduler",
+        pp_size: int,
+        min_tokens: int,
+        lone_max_tokens: int,
+    ):
         self.scheduler = scheduler
         self.pp_size = pp_size
         self.min_tokens = min_tokens
+        self.lone_max_tokens = lone_max_tokens
 
     @classmethod
     def create(cls, scheduler: "Scheduler", pp_size: int) -> "PPMicrobatchCap | None":
@@ -33,7 +41,12 @@ class PPMicrobatchCap:
             or scheduler.need_mamba_block_aligned_split
         ):
             return None
-        return cls(scheduler, pp_size, config.pp_microbatch_min_tokens)
+        return cls(
+            scheduler,
+            pp_size,
+            config.pp_microbatch_min_tokens,
+            config.long_prefill_token_threshold,
+        )
 
     def apply(self, budget: int) -> int:
         scheduler = self.scheduler
@@ -43,11 +56,12 @@ class PPMicrobatchCap:
             scheduler.async_kv_waiting,
         )
         # Parked async KV loads are counted with the waiting requests.
-        prefill = sum(
+        inflight = [
             max(0, request.num_tokens - request.num_computed_tokens)
             for request in scheduler._inflight_prefills
             if request.status == RequestStatus.RUNNING
-        )
+        ]
+        prefill = sum(inflight)
         if not prefill and not any(waiting_queues):
             return budget  # No prefill to split.
         decode = sum(
@@ -67,4 +81,11 @@ class PPMicrobatchCap:
             scheduler.num_prefill_lookahead,
             cdiv(prefill, self.pp_size),
         )
+        # The scheduler does not apply `long_prefill_token_threshold` to a lone
+        # request (nobody to starve). Under PP a smaller first chunk lets the
+        # next stage start sooner, so cap the chunks of a lone prefill at it.
+        if 0 < self.lone_max_tokens < cap and (
+            sum(1 for n in inflight if n) + sum(map(len, waiting_queues)) == 1
+        ):
+            cap = max(self.lone_max_tokens, scheduler.num_prefill_lookahead)
         return min(budget, cap + decode)
