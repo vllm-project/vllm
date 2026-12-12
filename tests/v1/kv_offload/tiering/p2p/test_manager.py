@@ -849,6 +849,8 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
 
     expected = [LookupResult.HIT_PENDING, LookupResult.HIT_PENDING, LookupResult.MISS]
     assert prefix_lookup() == expected
+    # Committing the chunks the primary can take issues the single PD fetch.
+    assert tiering.commit_hits(prompt[:2], ctx) is not None
     tiering.on_schedule_end(
         ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
     )
