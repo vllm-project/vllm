@@ -204,6 +204,11 @@ applies an inverse rotation. The DSA indexer cache stays in its stock format.
   sparse-MLA prefill runs on them.
 - Decode: the sparse-MLA Triton decode reads packed rows directly.
 
+With decode context parallelism (`--decode-context-parallel-size`), each rank
+stores and attends its own interleaved shard of every request's tokens and the
+partial outputs are merged by log-sum-exp; GLM-5.3 needs
+`--cp-kv-cache-interleave-size 4` because its indexer cache is whole-block.
+
 Accuracy matches `fp8_ds_mla` on GLM-5.3 and Kimi-K3.1 (GSM8K within run-to-run
 spread; RULER-style needle retrieval 100% at 8k-967k tokens), with 2.2x (GLM-5.3)
 and 1.8x (Kimi-K3.1) the KV tokens on the same memory. Throughput gains appear
