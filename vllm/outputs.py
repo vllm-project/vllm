@@ -219,6 +219,12 @@ class RequestOutput:
         self.ec_transfer_params = next_output.ec_transfer_params
         self.metrics = next_output.metrics
 
+        # The parent sampling request can refine its prompt-cache stats
+        # after later siblings finish prefilling.
+        if next_output.num_cached_tokens is not None:
+            self.num_cached_tokens = next_output.num_cached_tokens
+            self.num_cache_creation_tokens = next_output.num_cache_creation_tokens
+
         for next_completion in next_output.outputs:
             for i, completion in enumerate(self.outputs):
                 if completion.index == next_completion.index:
