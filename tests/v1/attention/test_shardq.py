@@ -33,7 +33,9 @@ from vllm.utils.network_utils import get_open_port
 from vllm.v1.attention.ops import shardq
 from vllm.v1.attention.ops.shardq import (
     ShardQMetadata,
+    ShardQSplit,
     allocate_shardq_buffers,
+    build_shardq_indexer_rows,
     build_shardq_split,
     can_use_sequence_parallel_shardq,
     sequence_parallel_split,
@@ -474,6 +476,41 @@ def test_shard_q_round_trip(use_sm, q_dtype, num_decode_tokens):
         args=(world, get_open_port(), use_sm, q_dtype, num_decode_tokens),
         nprocs=world,
     )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+def test_device_indexer_rows_match_host_split(sequence_parallel):
+    """Gather rows by request, including uneven and empty local slices."""
+    world = 4
+    lengths = np.array([1, 3, 0, 521, 2, 1031], dtype=np.int32)
+    offsets = torch.tensor([0, *lengths.cumsum()], dtype=torch.int32)
+    seq_lens = torch.tensor(lengths + 37, dtype=torch.int32)
+    if sequence_parallel:
+        split = sequence_parallel_split(int(lengths.sum()), world)
+    else:
+        ids, counts = zigzag_split(lengths[2:], world)
+        split = ShardQSplit(int(lengths[:2].sum()), ids, counts)
+
+    offsets_gpu = offsets.cuda()
+    seq_lens_gpu = seq_lens.cuda()
+    for rank, local_ids in enumerate(
+        np.split(split.token_ids, split.num_tokens_per_rank.cumsum()[:-1])
+    ):
+        decodes = split.num_decode_tokens
+        expected_ids = torch.tensor(
+            [*range(decodes), *(local_ids + decodes)], dtype=torch.int32
+        )
+        expected_offsets = torch.searchsorted(expected_ids, offsets, out_int32=True)
+        rows = torch.searchsorted(offsets[1:], expected_ids, right=True)
+        expected_positions = expected_ids + seq_lens[rows] - offsets[rows + 1]
+        actual = build_shardq_indexer_rows(
+            split, offsets_gpu, expected_offsets, seq_lens_gpu, rank=rank
+        )
+        for got, expected in zip(
+            actual, (expected_ids, expected_positions, expected_offsets)
+        ):
+            torch.testing.assert_close(got.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
