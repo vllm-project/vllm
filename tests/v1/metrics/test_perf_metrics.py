@@ -631,6 +631,29 @@ def test_quantization_config_parser_mxfp4():
     assert ffn_result.weight_byte_size == 0.5  # mxfp4
 
 
+def test_quantization_config_parser_unquantized():
+    """Test quantization parsers preserve model_dtype for unquantized config."""
+
+    class MockQuantConfig:
+        def get_name(self):
+            return "unquantized"
+
+    hf_config = Qwen3Config(
+        hidden_size=2048,
+        intermediate_size=8192,
+        num_attention_heads=16,
+        num_hidden_layers=1,
+    )
+    for model_dtype, expected_bytes in (("bfloat16", 2), ("float32", 4)):
+        vllm_config = create_mock_vllm_config(
+            hf_config, model_dtype=model_dtype, quant_config=MockQuantConfig()
+        )
+        attn_result = AttentionMetrics.get_parser().parse(vllm_config)
+        assert attn_result.weight_byte_size == expected_bytes
+        ffn_result = FfnMetrics.get_parser().parse(vllm_config)
+        assert ffn_result.weight_byte_size == expected_bytes
+
+
 #### Per-GPU Tests ####
 
 

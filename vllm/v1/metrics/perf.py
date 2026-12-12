@@ -465,6 +465,8 @@ class AttentionQuantizationConfigParser(Parser):
             return args
 
         quant_method = cfg.get_name()
+        if quant_method == "unquantized":
+            return args
         if quant_method in _QUANT_WEIGHT_BYTE_SIZE:
             args.weight_byte_size = _QUANT_WEIGHT_BYTE_SIZE[quant_method]
         else:
@@ -1122,6 +1124,8 @@ class FfnQuantizationConfigParser(Parser):
             return args
 
         quant_method = cfg.get_name()
+        if quant_method == "unquantized":
+            return args
         if quant_method in _QUANT_WEIGHT_BYTE_SIZE:
             args.weight_byte_size = _QUANT_WEIGHT_BYTE_SIZE[quant_method]
         else:
