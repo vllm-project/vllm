@@ -33,7 +33,9 @@ Choose a value that divides the block size of every prefix-cacheable KV cache gr
 
 ### Decode checkpoint alignment
 
-Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
+Under sparse retention, vLLM saves the last complete decode checkpoint before releasing a request's blocks. It excludes in-flight tokens and aligns the checkpoint to a block boundary shared by all cacheable groups. With DCP, for example, an attention block can span several Mamba blocks.
+
+A follow-up turn can resume there only if every group has the state it needs, including the full sliding window. If any required block has already been recycled, lookup falls back to an earlier complete prefix.
 
 ### Superseded Mamba state eviction
 

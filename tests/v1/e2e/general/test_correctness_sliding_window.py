@@ -127,8 +127,16 @@ def test_hybrid_sliding_window_honors_user_block_size(vllm_runner):
     ) as runner:
         llm = runner.get_llm()
         llm.generate([prompt], sampling_params)
-        outputs = llm.generate([prompt], sampling_params)
-    assert outputs[0].num_cached_tokens == block_size
+        params = SamplingParams(
+            temperature=0, max_tokens=block_size + 1, ignore_eos=True
+        )
+        (turn,) = llm.generate([prompt], params)
+        assert turn.num_cached_tokens == block_size
+
+        # The next turn can also reuse the block completed during decode.
+        tokens = prompt["prompt_token_ids"] + list(turn.outputs[0].token_ids)
+        (followup,) = llm.generate([{"prompt_token_ids": tokens}], sampling_params)
+        assert followup.num_cached_tokens == 2 * block_size
 
 
 def check_length(prompts: list[str], llm: LLM, sliding_window: int):

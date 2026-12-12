@@ -17,6 +17,7 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     make_block_hash_with_group_id,
 )
+from vllm.v1.core.prefix_cache_lookup import find_group_cache_hit
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
@@ -29,6 +30,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     MambaSpec,
+    PrefixLookupGroup,
 )
 from vllm.v1.request import Request
 
@@ -503,13 +505,11 @@ def test_dflash_window_hit_needs_only_the_window_before_request_end(
 
     # The first draft of a 41-token request reads tokens 34..40, so the hit
     # needs drafter blocks from block 8 on, not the 10-token tail's block 7.
-    (blocks,), hit_length = DFlashSlidingWindowManager.find_longest_cache_hit(
-        block_hashes=block_hashes,
+    (blocks,), hit_length = find_group_cache_hit(
+        PrefixLookupGroup(new_dflash_window_layer().manager_config, block_size, [0]),
+        block_pool,
+        block_hashes,
         max_length=max_length,
-        kv_cache_group_ids=[0],
-        block_pool=block_pool,
-        block_size=block_size,
-        manager_config=new_dflash_window_layer().manager_config,
         alignment_tokens=block_size,
         num_request_tokens=41,
     )
@@ -551,13 +551,11 @@ def test_dflash_window_sparse_retention_caches_only_what_a_replay_reads(
         for i, block_hash in enumerate(request.block_hashes)
         if block_pool.get_cached_block(block_hash, [0])
     ] == cached
-    _, hit_length = DFlashSlidingWindowManager.find_longest_cache_hit(
-        block_hashes=request.block_hashes,
+    _, hit_length = find_group_cache_hit(
+        PrefixLookupGroup(layer.manager_config, 4, [0]),
+        block_pool,
+        request.block_hashes,
         max_length=39,
-        kv_cache_group_ids=[0],
-        block_pool=block_pool,
-        block_size=4,
-        manager_config=layer.manager_config,
         alignment_tokens=4,
         num_request_tokens=40,
     )
@@ -778,18 +776,11 @@ def test_chunked_local_attention_records_new_blocks_for_zeroing():
 
 def test_chunked_local_attention_possible_cached_prefix():
     block_size = 2
-    chunked_local_attention_spec = ChunkedLocalAttentionManager.layer_config(
-        AttentionSpec(
-            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
-        ),
-        attention_chunk_size=4,
+    group = PrefixLookupGroup(
+        ChunkedLocalAttentionManager.config(attention_chunk_size=4), block_size, [0]
     )
-
     block_pool = BlockPool(
         num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
-    )
-    manager = get_chunked_local_attention_manager(
-        chunked_local_attention_spec, block_pool
     )
 
     def run_one_case(block_is_cached, tail_token, expect_length):
@@ -809,15 +800,13 @@ def test_chunked_local_attention_possible_cached_prefix():
                     block_pool.blocks[i + 10],
                 )
 
-        computed_blocks = manager.find_longest_cache_hit(
-            block_hashes=block_hash_list,
+        (computed_blocks,), _ = find_group_cache_hit(
+            group,
+            block_pool,
+            block_hash_list,
             max_length=len(block_hash_list) * block_size + tail_token,
-            kv_cache_group_ids=[0],
-            block_pool=block_pool,
-            block_size=chunked_local_attention_spec.spec.block_size,
-            manager_config=chunked_local_attention_spec.manager_config,
             alignment_tokens=block_size,
-        )[0][0]
+        )
         assert len(computed_blocks) == expect_length
 
         assert all(
@@ -850,17 +839,12 @@ def test_chunked_local_attention_possible_cached_prefix():
 
 def test_sliding_window_possible_cached_prefix():
     block_size = 2
-    sliding_window_spec = SlidingWindowManager.layer_config(
-        AttentionSpec(
-            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
-        ),
-        sliding_window=4,
+    group = PrefixLookupGroup(
+        SlidingWindowManager.config(sliding_window=4), block_size, [0]
     )
-
     block_pool = BlockPool(
         num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
     )
-    manager = get_sliding_window_manager(sliding_window_spec, block_pool)
 
     def run_one_case(block_is_cached, expect_length):
         block_hash_list = [
@@ -879,15 +863,13 @@ def test_sliding_window_possible_cached_prefix():
                     block_pool.blocks[i + 10],
                 )
 
-        computed_blocks = manager.find_longest_cache_hit(
-            block_hashes=block_hash_list,
+        (computed_blocks,), _ = find_group_cache_hit(
+            group,
+            block_pool,
+            block_hash_list,
             max_length=len(block_hash_list) * block_size,
-            kv_cache_group_ids=[0],
-            block_pool=block_pool,
-            block_size=sliding_window_spec.spec.block_size,
-            manager_config=sliding_window_spec.manager_config,
             alignment_tokens=block_size,
-        )[0][0]
+        )
         assert len(computed_blocks) == expect_length
 
         assert all(
@@ -922,18 +904,14 @@ def test_sliding_window_cache_hit_with_finer_hash_alignment():
     """Sliding-window lookup uses full blocks with finer hybrid-cache hashes."""
     hash_block_size = 2
     block_size = 4
-    sliding_window_spec = SlidingWindowManager.layer_config(
-        AttentionSpec(
-            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
-        ),
-        sliding_window=8,
+    group = PrefixLookupGroup(
+        SlidingWindowManager.config(sliding_window=8), block_size, [0]
     )
     block_pool = BlockPool(
         num_gpu_blocks=100,
         enable_caching=True,
         hash_block_size=hash_block_size,
     )
-    manager = get_sliding_window_manager(sliding_window_spec, block_pool)
     block_hashes = [BlockHash(str(i).encode()) for i in range(4)]
 
     # Each physical block uses the last chained hash in its block-size view.
@@ -944,13 +922,11 @@ def test_sliding_window_cache_hit_with_finer_hash_alignment():
             make_block_hash_with_group_id(block_hash, 0), block
         )
 
-    computed_blocks, hit_length = manager.find_longest_cache_hit(
-        block_hashes=block_hashes,
+    computed_blocks, hit_length = find_group_cache_hit(
+        group,
+        block_pool,
+        block_hashes,
         max_length=8,
-        kv_cache_group_ids=[0],
-        block_pool=block_pool,
-        block_size=sliding_window_spec.spec.block_size,
-        manager_config=sliding_window_spec.manager_config,
         alignment_tokens=hash_block_size,
     )
 

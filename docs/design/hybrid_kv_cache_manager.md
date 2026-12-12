@@ -166,7 +166,7 @@ For simplicity, we assume `block_size=1` in this section.
 
 The block pool uses a dict similar to `tuple(block_hash, group_id) -> block` to cache the full blocks. Each group can cache a different set of positions for the same request.
 
-When a new request comes in, we check the cache hit prefix of each group, and return the intersection of these groups as the cached prefix of the request. See below for the detailed algorithm for checking the cache hit of one group & performing the intersection.
+A hybrid model can resume at a position only when every prefix-cacheable group has the blocks it needs there. The block pool indexes these positions as prefix nodes while requests are running.
 
 ### Case 0: full attention only models
 
@@ -191,26 +191,26 @@ There are 3 possible cache hit prefixes:
 - cache hit length 6, compute prefill with [3, 4, 5] → [6, 7, …, 14]
 - cache hit length 14, compute prefill with [11, 12, 13] → [14] (most efficient)
 
-We can check the cache hit from right to left, and early exit when we find a match.This is opposite from full attention, where we check from left to right and early exit when the match fails. One potential cons (compared to full attention) is that we end up iterating over the entire list of tokens when there's no match, which is often a common case. This could potentially cause non-negligible overheads, but fine with full + swa, as discussed below.
+A sliding-window lookup can search from right to left and stop at the first complete window.
 
-### Case 2: sliding window attention + full attention models
+### Hybrid models
 
-The first problem is how to find the cache hit prefix. We need to "intersect" the cache hits of global and sliding window attention layers by:
+After the groups cache their blocks, the coordinator checks each newly covered boundary. A prefix node records two lists of block hashes.
 
-1. Get the longest cache hit for full attention (scanning from left to right)
-2. Get the longest cache hit for sliding window attention that is within that length. Implemented by checking cache hits from right to left starting from the cache hit length of full attention.
+- `subtree_blocks` holds complete full-attention blocks since the parent. Descendants inherit this history.
+- `node_blocks` holds the blocks needed at this position, including Mamba state, the required sliding windows and any partial attention tail. Overlapping windows can reference the same block.
 
-It can be ensured that the resulting cache hit of sliding window attention layers is also a cache hit of full attention layers. This is more efficient than finding all possible prefixes of each group and doing the intersection, because our approach can exit early if there is no cache hit.
+Lookup searches the request's hashes backwards for the longest indexed prefix. It follows the parent links to collect the history and uses only the selected node's own state. A cache hit at the request's limit needs no further search.
 
-### Case 3: multiple state groups
+If the request extends beyond the node, the coordinator checks block hashes for a longer match. A previously invalidated range may have been refilled. Stores can also supply individual blocks without a local prefix node.
 
-Full attention bounds the search when present. Starting at that bound, or at the request's maximum cache hit length otherwise, the coordinator checks the blocks each group needs at the same position. Mamba needs a checkpoint at that position. Sliding window attention needs every block in the window. If a block is missing, the search moves back to an earlier aligned position and skips any overlapping window blocks it already checked.
+For example, suppose two prompts share 48 tokens and the first request saved Mamba states at 32 and 64. The node at 64 covers the attention block ending at 48, but its state includes tokens where the prompts differ. The second request resumes at 32. The scheduler can use the match at 48 to save state there for a later request.
 
 ![A missing sliding window block at token 48 makes token 32 the longest common hit, even with a Mamba checkpoint at 64.](../assets/design/hybrid_kv_cache_manager/hybrid-prefix-lookup.png)
 
 ### Eviction of completed prefixes
 
-When a request finishes, the block pool records the state blocks needed to resume its cached prefix and the full-attention blocks since its nearest cached parent. A block can belong to several prefixes, for example when sliding windows overlap. Lookup still uses the block hashes directly so a running request can supply a cache hit.
+Only completed turns set eviction priority. Intermediate nodes created during prefill can serve hits without counting as separate turns for rollback.
 
 Under memory pressure, the allocator can reclaim the free blocks used only by one prefix. Removing an intermediate checkpoint transfers its full-attention dependencies to the surviving children. In the example below, B is a branch point and normally skipped during prefix eviction. Explicitly invalidating its checkpoint still leaves C and D usable.
 
