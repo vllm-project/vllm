@@ -6,7 +6,7 @@ import inspect
 from dataclasses import dataclass, fields
 from enum import Enum
 from functools import partial
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 import torch
@@ -47,6 +47,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
+from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import tl, triton
@@ -288,6 +289,87 @@ def _make_xqa_ragged_draft_block_mask(
     if causal:
         bool_mask &= kv_idx <= q_idx.unsqueeze(1)
     return _pack_draft_block_bool_mask(bool_mask, num_packed)
+
+
+class FlashInferXQADecodeKernel(VllmJitKernel["FlashInferXQADecodeKernel.CompileKey"]):
+    """Loads every XQA decode module this rank can dispatch.
+
+    XQA builds one module per query width and per uniform or ragged batch, and
+    loads it on first use. Loading inside a forward can deadlock: it takes a
+    file lock shared by all ranks and waits for a stream that may be blocked on
+    a peer rank, so every variant is loaded and run here first.
+    """
+
+    required_warmup = True
+
+    @dataclass(frozen=True, slots=True)
+    class CompileKey:
+        q_dtype: torch.dtype
+        kv_dtype: torch.dtype
+        num_qo_heads: int
+        num_kv_heads: int
+        head_dim: int
+        page_size: int
+        window_left: int
+        has_sinks: bool
+        q_len: int
+        ragged: bool
+
+    def get_warmup_keys(
+        self, *, window_lefts: tuple[int, ...], max_q_len: int, **kwargs: Any
+    ) -> list[CompileKey]:
+        return [
+            self.CompileKey(window_left=w, q_len=q, ragged=ragged, **kwargs)
+            for w in window_lefts
+            for q in range(1, max_q_len + 1)
+            for ragged in ((False, True) if q > 1 else (False,))
+        ]
+
+    def compile(self, compile_key: CompileKey) -> None:
+        key = compile_key
+        device = torch.device("cuda", torch.accelerator.current_device_index())
+        # A one-token request next to a full one makes the batch ragged.
+        q_lens = [key.q_len, 1 if key.ragged else key.q_len]
+        num_pages = cdiv(key.q_len, key.page_size)
+        kv_shape = (num_pages, key.page_size, key.num_kv_heads, key.head_dim)
+        kv = torch.zeros(kv_shape, dtype=key.kv_dtype, device=device)
+        query_shape = (sum(q_lens), key.num_qo_heads, key.head_dim)
+        mask = q_cu_seq_lens = None
+        if key.ragged:
+            mask = _make_xqa_ragged_draft_block_mask(
+                torch.tensor(q_lens), key.q_len, True, device
+            )
+            q_cu_seq_lens = torch.tensor(
+                [0, q_lens[0], sum(q_lens)], dtype=torch.int32, device=device
+            )
+        elif key.q_len > 1:
+            mask = _make_xqa_draft_block_mask(key.q_len, True, device)
+            mask = mask.expand(len(q_lens), -1, -1).contiguous()
+        flashinfer_xqa_batch_decode_with_kv_cache(
+            query=torch.zeros(query_shape, dtype=key.q_dtype, device=device),
+            kv_cache=(kv, kv),
+            workspace_buffer=_get_trtllm_workspace_buffer(),
+            block_tables=torch.zeros(
+                len(q_lens), num_pages, dtype=torch.int32, device=device
+            ),
+            seq_lens=torch.full(
+                (len(q_lens),), key.q_len, dtype=torch.int32, device=device
+            ),
+            max_seq_len=key.q_len,
+            window_left=key.window_left,
+            sinks=(
+                torch.zeros(key.num_qo_heads, dtype=torch.float32, device=device)
+                if key.has_sinks
+                else None
+            ),
+            q_len_per_req=key.q_len,
+            mask=mask,
+            q_cu_seq_lens=q_cu_seq_lens,
+        )
+        torch.accelerator.synchronize()
+
+
+_FLASHINFER_XQA_DECODE_KERNEL = FlashInferXQADecodeKernel()
 
 
 def _fill_mixed_causal_metadata(
@@ -1307,6 +1389,20 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 "FlashInfer backend currently does not support attention "
                 "sinks, please use trtllm on blackwell or flash attention on "
                 "earlier GPUs."
+            )
+        if self.use_xqa and not self.is_kvcache_nvfp4:
+            _FLASHINFER_XQA_DECODE_KERNEL.register_warmup(
+                q_dtype=self.q_data_type_decode,
+                kv_dtype=self.kv_cache_dtype,
+                num_qo_heads=self.num_qo_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                page_size=self.page_size,
+                window_lefts=tuple(
+                    sorted({p.window_left for p in per_layer_parameters.values()})
+                ),
+                has_sinks=self.has_sinks,
+                max_q_len=self.reorder_batch_threshold,
             )
 
         layers = vllm_config.compilation_config.static_forward_context

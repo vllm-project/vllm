@@ -1193,6 +1193,72 @@ def test_flashinfer_xqa_ragged_draft_mask_does_not_sync():
 
 
 @pytest.mark.skipif(
+    AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
+    or not (
+        current_platform.is_device_capability(90)
+        or current_platform.is_device_capability_family(120)
+    ),
+    reason="FlashInfer XQA decode needs SM90 or SM12x.",
+)
+def test_flashinfer_xqa_jit_warmup_loads_every_spec_decode_module(
+    default_vllm_config,
+):
+    """After the builder's JIT warmup, a mixed-width spec decode loads no XQA
+    module, since a load inside a TP+PP forward can deadlock the ranks. The
+    preload is required, so it runs even with JIT warmup off (enforce_eager)."""
+    import unittest.mock
+
+    from flashinfer.xqa import _get_xqa_module_cached
+
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.v1.attention.backends import flashinfer as flashinfer_backend
+    from vllm.v1.attention.backends.utils import PerLayerParameters
+
+    model, seq_lens = "Qwen/Qwen3-0.6B", [32, 40, 1024]
+    config = create_vllm_config(model_name=model, max_model_len=max(seq_lens))
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=3
+    )
+    config.kernel_config.enable_jit_warmup = False
+    registry = JitWarmupRegistry(config)
+    with (
+        registry.activate(),
+        set_current_vllm_config(config),
+        unittest.mock.patch.object(
+            flashinfer_backend,
+            "get_per_layer_parameters",
+            lambda *args: {
+                "layer.0": PerLayerParameters(
+                    window_left=-1, logits_soft_cap=0.0, sm_scale=0.125
+                )
+            },
+        ),
+    ):
+        builder = flashinfer_backend.FlashInferMetadataBuilder(
+            create_standard_kv_cache_spec(config),
+            ["layer.0"],
+            config,
+            torch.device(f"{DEVICE_TYPE}:0"),
+        )
+    assert builder.use_xqa and len(registry) == 1
+    registry.warmup_required()
+    misses = _get_xqa_module_cached.cache_info().misses
+
+    def causal_mask_mod(b, h, q_idx, kv_idx, *, context_len):
+        return (q_idx + context_len) >= kv_idx
+
+    # Requests verifying 3, 0 and 1 drafts make a ragged XQA decode batch.
+    _test_backend_correctness(
+        BatchSpec(seq_lens=seq_lens, query_lens=[4, 1, 2]),
+        model,
+        [AttentionBackendEnum.FLASHINFER],
+        causal_mask_mod,
+        num_speculative_tokens=3,
+    )
+    assert _get_xqa_module_cached.cache_info().misses == misses
+
+
+@pytest.mark.skipif(
     AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
     reason="FlashInfer is not available.",
 )

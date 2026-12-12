@@ -294,21 +294,23 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     from vllm.model_executor.warmup.step5_dsa_warmup import step5_dsa_warmup
 
     enable_jit_warmup = worker.vllm_config.kernel_config.enable_jit_warmup
-    if enable_jit_warmup:
-        logger.info("JIT kernel warmup starting.")
-        jit_warmup_start = time.perf_counter()
-        try:
-            worker.model_runner.jit_warmup_registry.warmup()
-        except Exception:
-            logger.exception(
-                "JIT kernel warmup failed after %.2fs.",
-                time.perf_counter() - jit_warmup_start,
-            )
-            raise
-        logger.info(
-            "JIT kernel warmup finished in %.2fs.",
+    logger.info("JIT kernel warmup starting.")
+    jit_warmup_start = time.perf_counter()
+    try:
+        registry = worker.model_runner.jit_warmup_registry
+        if enable_jit_warmup:
+            registry.warmup()
+        else:
+            registry.warmup_required()
+    except Exception:
+        logger.exception(
+            "JIT kernel warmup failed after %.2fs.",
             time.perf_counter() - jit_warmup_start,
         )
+        raise
+    logger.info(
+        "JIT kernel warmup finished in %.2fs.", time.perf_counter() - jit_warmup_start
+    )
 
     qwen_triton_warmup(worker.model_runner, worker.vllm_config.model_config)
     qwen_vl_triton_warmup(worker.model_runner)
