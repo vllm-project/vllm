@@ -115,6 +115,22 @@ from typing import Literal, NamedTuple
 
 CancelMode = Literal["immediate", "wait"]
 
+# ConnectMsg wire key of the UCX error handling mode — the one connect-compat
+# field a transport currently declares (see DataTransport.connect_compat_fields).
+UCX_ERROR_HANDLING_MODE_KEY = "ucx_error_handling_mode"
+
+
+class ConnectCompatField(NamedTuple):
+    """A ConnectMsg field peers must agree on to exchange blocks.
+
+    value: What this transport runs.
+    absent_default: What a peer that omits the field from its ConnectMsg
+        is assumed to run — the behavior of peers predating the field.
+    """
+
+    value: str
+    absent_default: str
+
 
 class PollResult(NamedTuple):
     """Result of polling inflight transfers.
@@ -178,6 +194,19 @@ class DataTransport(ABC):
         Empty string means no fingerprint (always compatible).
         """
         return self._config_fingerprint
+
+    @property
+    def connect_compat_fields(self) -> dict[str, ConnectCompatField]:
+        """ConnectMsg fields this transport requires peers to agree on.
+
+        Maps the wire key to this transport's value plus the value a peer
+        that omits the key is assumed to run. The session advertises every
+        field in its ConnectMsg and rejects a peer whose advertised (or
+        assumed) value differs, like the hash seed check. Transports with
+        no such requirement report an empty mapping and stay compatible
+        with every peer.
+        """
+        return {}
 
     @staticmethod
     def _compute_fingerprint(config_fields: dict | None) -> str:

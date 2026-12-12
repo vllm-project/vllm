@@ -68,6 +68,8 @@ compatible model configurations (model, dtype, block sizes). Mismatches
 are rejected during the handshake.
 """
 
+from vllm.v1.kv_offload.tiering.p2p.data.base import UCX_ERROR_HANDLING_MODE_KEY
+
 TYPE_KEY = "type"
 
 
@@ -128,6 +130,17 @@ class ConnectMsg:
             if set, otherwise the built-in default). Block hashes chain from a
             seed derived from it, so peers with different values compute
             different hashes for identical content and must not exchange blocks.
+        Connect-compat fields: the data transport may declare wire fields
+            that peers must agree on (see
+            DataTransport.connect_compat_fields). Each is advertised in the
+            ConnectMsg and compared against the peer's; a peer that omits
+            a field is assumed to run its absent_default, so peers
+            predating the field interoperate with peers that leave the
+            underlying option unset. Currently the NIXL transport declares
+            UCX_ERR_MODE, the effective UCX error handling mode ("peer" or
+            "none"): UCX wireup rejects endpoints whose modes differ
+            (UCS_ERR_UNSUPPORTED, "asymmetric endpoint configuration") on
+            every transport, including cross-host tcp.
     """
 
     TYPE = "connect"
@@ -138,6 +151,7 @@ class ConnectMsg:
     BLOCK_LEN = "block_len"
     CONFIG_FINGERPRINT = "config_fingerprint"
     HASH_SEED = "hash_seed"
+    UCX_ERR_MODE = UCX_ERROR_HANDLING_MODE_KEY
 
     @staticmethod
     def validate(msg: dict) -> None:
