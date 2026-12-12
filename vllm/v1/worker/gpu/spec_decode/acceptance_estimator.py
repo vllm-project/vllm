@@ -194,6 +194,19 @@ def _max_and_excl_sumexp(logits):
     return block_max, tl.where(block_max > float("-inf"), excl_sumexp, 0.0)
 
 
+@triton.jit
+def _reduce_excl_sumexp(maxes, excl_sumexps, blocks, blocks_mask):
+    """Reduce per-block `(max, excl_sumexp)` partials without FP32 cancellation."""
+    global_max, best_block = tl.max(maxes, axis=0, return_indices=True)
+    finite = global_max > float("-inf")
+    safe_max = tl.where(finite, global_max, 0.0)
+    scale = tl.where(blocks_mask, tl.exp(maxes - safe_max), 0.0)
+    complement_sumexp = tl.sum(
+        excl_sumexps * scale + tl.where(blocks == best_block, 0.0, scale), axis=0
+    )
+    return safe_max, complement_sumexp, finite
+
+
 @triton.jit(do_not_specialize=["num_tokens"])
 def _local_max_sumexp_kernel(
     local_max_ptr,
@@ -202,50 +215,48 @@ def _local_max_sumexp_kernel(
     local_excl_sumexp_stride,
     logits_ptr,
     logits_stride,
+    logits_stride_v,
     idx_mapping_ptr,
     idx_mapping_stride,
     temperature_ptr,
     num_tokens,
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
+    HAS_TEMP: tl.constexpr = True,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     if token_idx >= num_tokens:
         return
 
     block_idx = tl.program_id(1)
-    req_state_idx = tl.load(idx_mapping_ptr + token_idx * idx_mapping_stride).to(
-        tl.int64
-    )
-    if req_state_idx < 0:
-        # Cudagraph-padded requests carry -1. Write an empty partial so the
-        # buffer holds nothing uninitialized; _predict_kernel skips these rows.
-        tl.store(
-            local_max_ptr + token_idx * local_max_stride + block_idx, float("-inf")
+    if HAS_TEMP:
+        req_state_idx = tl.load(idx_mapping_ptr + token_idx * idx_mapping_stride).to(
+            tl.int64
         )
-        tl.store(
-            local_excl_sumexp_ptr + token_idx * local_excl_sumexp_stride + block_idx,
-            0.0,
-        )
-        return
+        if req_state_idx < 0:
+            tl.store(
+                local_max_ptr + token_idx * local_max_stride + block_idx, float("-inf")
+            )
+            tl.store(
+                local_excl_sumexp_ptr
+                + token_idx * local_excl_sumexp_stride
+                + block_idx,
+                0.0,
+            )
+            return
+        temp = tl.load(temperature_ptr + req_state_idx).to(tl.float32)
+        temp = tl.where(temp > 0.0, temp, 1.0)
+    else:
+        temp = 1.0
 
-    # Draft logits are pre-temperature, and acceptance is decided on the scaled
-    # distribution the drafter actually sampled from, so scale first. A request
-    # with temp == 0 drafts greedily, so leave its logits alone rather than dividing
-    # by zero, matching what the sampler does.
-    temp = tl.load(temperature_ptr + req_state_idx).to(tl.float32)
-    temp = tl.where(temp > 0.0, temp, 1.0)
-
-    offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < vocab_size
-    logits = (
-        tl.load(
-            logits_ptr + token_idx * logits_stride + offsets,
-            mask=mask,
-            other=float("-inf"),
-        ).to(tl.float32)
-        / temp
-    )
+    offsets = (block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)).to(tl.int64)
+    logits = tl.load(
+        logits_ptr + token_idx * logits_stride + offsets * logits_stride_v,
+        mask=offsets < vocab_size,
+        other=float("-inf"),
+    ).to(tl.float32)
+    if HAS_TEMP:
+        logits = logits / temp
     block_max, block_excl_sumexp = _max_and_excl_sumexp(logits)
     tl.store(local_max_ptr + token_idx * local_max_stride + block_idx, block_max)
     tl.store(
@@ -336,13 +347,11 @@ def _predict_kernel(
     # Every term is added, never subtracted, and none exceeds the total, so the
     # complement keeps fp32 relative accuracy however small it is -- which is
     # the point, since the feature is its logarithm and is read down to e^-40.
-    global_max, best_block = tl.max(maxes, axis=0, return_indices=True)
-    scale = tl.where(blocks_mask, tl.exp(maxes - global_max), 0.0)
-    complement_sumexp = tl.sum(
-        excl_sumexps * scale + tl.where(blocks == best_block, 0.0, scale), axis=0
+    _, complement_sumexp, finite = _reduce_excl_sumexp(
+        maxes, excl_sumexps, blocks, blocks_mask
     )
-    # NaN for a NaN logit, a +inf max, or an all -inf row.
-    valid = complement_sumexp < float("inf")
+    # Invalid for a NaN logit, a +inf max, or an all -inf row.
+    valid = finite & (complement_sumexp < float("inf"))
 
     # Shifted by m*, the numerator is e^(m* - m*) = 1, so the feature is just the
     # negated complement log-sum-exponential. A genuinely one-hot row sends it to
@@ -540,12 +549,14 @@ class OnlineAcceptanceEstimator:
             local_excl_sumexp.stride(0),
             logits,
             logits.stride(0),
+            logits.stride(1),
             idx_mapping,
             idx_mapping.stride(0),
             temperature,
             num_tokens,
             vocab_size,
             BLOCK_SIZE=VOCAB_BLOCK_SIZE,
+            HAS_TEMP=True,
         )
         _predict_kernel[(num_tokens,)](
             self.features,
