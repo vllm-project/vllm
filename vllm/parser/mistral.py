@@ -358,6 +358,8 @@ class MistralParser(ParserEngine):
         self.streamed_args_for_tool: list[str] = []
         self._is_pre_v11: bool = _is_pre_v11_tokeniser(tokenizer)
         self.current_tool_string_arguments: str | None = None
+        # Text after [TOOL_CALLS], held back until it yields a tool call (then None).
+        self._held_back_text: str | None = ""
         self.parse_coro = None
         if self._is_pre_v11:
             self.parse_coro = ijson.parse_coro(
@@ -651,6 +653,13 @@ class MistralParser(ParserEngine):
             logger.exception("Error trying to handle streaming tool call.")
             return None
 
+    def finish_streaming(self) -> DeltaMessage | None:
+        # The stream ended before the held back text yielded a tool call.
+        if content := (self._held_back_text or "").lstrip():
+            self._held_back_text = None
+            return DeltaMessage(content=content)
+        return super().finish_streaming()
+
     @ijson.coroutine
     def update_stream_state_pre_v11_tokenizer(self):
         bare_object = False
@@ -709,10 +718,12 @@ class MistralParser(ParserEngine):
             if not delta_text.startswith(self.bot_token):
                 content = delta_text.split(self.bot_token)[0]
             delta_text = "".join(delta_text.split(self.bot_token)[1:])
+        if self._held_back_text is not None:
+            self._held_back_text += delta_text
 
         # ijson gives no text index per event, so split the delta manually
         # to know where each event is emitted from.
-        while len(delta_text) > 0:
+        while delta_text and self.streaming_state != StreamingState.ALL_TOOLS_COMPLETE:
             streaming_state_before_parse = self.streaming_state
 
             if self.streaming_state == StreamingState.WAITING_FOR_TOOL_START:
@@ -762,15 +773,18 @@ class MistralParser(ParserEngine):
                     stop_after_opening_curly_braces=1,
                     stop_after_closing_brackets=1,
                 )
-            elif self.streaming_state == StreamingState.ALL_TOOLS_COMPLETE:
-                content = delta_text
-                delta_text = ""
             else:
                 delta_to_be_parsed = delta_text
                 delta_text = ""
 
-            if self.streaming_state != StreamingState.ALL_TOOLS_COMPLETE:
+            try:
                 self.parse_coro.send(delta_to_be_parsed.encode("utf-8"))
+            except ijson.JSONError:
+                if self._held_back_text is None:
+                    raise
+                # Not JSON: return the held back text as content below.
+                self.streaming_state = StreamingState.ALL_TOOLS_COMPLETE
+                break
 
             # start_map is the authoritative new-tool signal and survives
             # batched deltas, unlike comparing pre/post streaming states.
@@ -825,6 +839,8 @@ class MistralParser(ParserEngine):
                     current_tool_call.function.arguments = (
                         current_tool_call.function.arguments.lstrip()
                     )
+            if current_tool_call_modified:
+                self._held_back_text = None
 
         if current_tool_call_modified:
             if self.current_tool_mistral_id is not None:
@@ -832,6 +848,12 @@ class MistralParser(ParserEngine):
                 self.current_tool_mistral_id = None
             self._track_streamed_args_pre_v11(current_tool_call)
             delta_tool_calls.append(current_tool_call)
+
+        if self.streaming_state == StreamingState.ALL_TOOLS_COMPLETE:
+            if self._held_back_text is not None:
+                # The JSON holds no tool call: return it as content instead.
+                delta_text, self._held_back_text = self._held_back_text.lstrip(), None
+            content = (content or "") + delta_text
 
         if content or len(delta_tool_calls) > 0:
             delta_message = DeltaMessage()
