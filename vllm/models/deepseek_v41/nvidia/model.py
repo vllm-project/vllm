@@ -367,6 +367,12 @@ def maybe_init_gemm_rs(vllm_config: VllmConfig, use_sequence_parallel: bool) -> 
     return True
 
 
+# A checkpoint Engram table, after the weights mapper.
+_ENGRAM_TABLE_WEIGHT = re.compile(
+    r"layers\.(\d+)\.engram\.embed_tokens\.(weight|weight_scale_inv)"
+)
+
+
 class DeepseekV4DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -380,6 +386,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         run_gemm_rs: bool = False,
         mhc_stream: torch.cuda.Stream | None = None,
         fuse_mhc_all_reduce: bool = False,
+        engram_tables: nn.ModuleDict | None = None,
     ):
         super().__init__()
 
@@ -400,11 +407,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         if engram_layout is not None:
             layer_id = extract_layer_index(prefix)
             if layer_id in engram_layout.layer_ids:
-                engram_cls = Engram
-                engram_config = vllm_config.engram_config
-                if engram_config and engram_config.peer_group_store is not None:
-                    from .ops.engram_pool import PoolEngram as engram_cls
-                self.engram = engram_cls(
+                self.engram = Engram(
                     config,
                     vllm_config.quant_config,
                     engram_layout,
@@ -412,6 +415,9 @@ class DeepseekV4DecoderLayer(nn.Module):
                     use_sequence_parallel=self.use_sequence_parallel,
                     prefix=f"{prefix}.engram",
                     prefetch_stream=engram_prefetch_stream,
+                    embed_tokens=engram_tables[str(layer_id)]
+                    if engram_tables
+                    else None,
                 )
 
         self.rms_norm_eps = config.rms_norm_eps
@@ -1009,6 +1015,18 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # ranks to belong to one NVLink domain. Collective: run before layers.
         self.run_gemm_rs = maybe_init_gemm_rs(vllm_config, self.use_sequence_parallel)
 
+        # An Engram pool's tables belong to the peer group: every GPU creates
+        # all of them and loads its rows, whichever layers it runs.
+        self.engram_tables: nn.ModuleDict | None = None
+        if (
+            self.engram_layout is not None
+            and engram_config is not None
+            and engram_config.peer_group_store is not None
+        ):
+            from .ops.engram_pool import create_pool_tables
+
+            self.engram_tables = create_pool_tables(self.engram_layout)
+
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: DeepseekV4DecoderLayer(
@@ -1022,6 +1040,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 run_gemm_rs=self.run_gemm_rs,
                 mhc_stream=mhc_stream,
                 fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
+                engram_tables=self.engram_tables,
             ),
             prefix=f"{prefix}.layers",
         )
@@ -1646,6 +1665,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 # Vision weights are loaded by the outer multimodal wrapper.
                 logger.warning_once("Skipping non-text weight: %s", name)
                 continue
+            if self.engram_tables is not None and (
+                table := _ENGRAM_TABLE_WEIGHT.fullmatch(name)
+            ):
+                name = f"engram_tables.{table[1]}.{table[2]}"
             if ".shared_experts." in name:
                 if is_pp_missing_parameter(name, self):
                     continue

@@ -1658,7 +1658,7 @@ class VllmConfig:
             self.engram_config = EngramConfig()
         self.engram_config.verify_model_config(model_config)
         self.engram_config.resolve_dp_shared_memory(self.parallel_config, model_config)
-        self.engram_config.verify_parallel_config(self.parallel_config)
+        self.engram_config.verify_parallel_config(self.parallel_config, model_config)
         if (
             self.engram_config.peer_group_size
             and model_config is not None

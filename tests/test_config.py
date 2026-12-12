@@ -2479,7 +2479,7 @@ _PEER_GROUP = {
         ),
         (_PEER_GROUP | {"cpu_offload": True, "peer_group_transport": "rdma"}, {}, None),
         (_PEER_GROUP, {"tensor_parallel_size": 2}, "TP=1"),
-        (_PEER_GROUP, {"pipeline_parallel_size": 2}, "PP=1"),
+        (_PEER_GROUP, {"pipeline_parallel_size": 2}, "only for DeepSeek V4.1"),
         (_PEER_GROUP, {"data_parallel_size": 8}, "cannot hold an engine of 8"),
         (_PEER_GROUP, {"data_parallel_size": 4}, None),
     ],
@@ -2736,6 +2736,45 @@ def test_engram_rejects_microbatching(architecture, explicit, enable_dbo, ubatch
     with pytest.raises(
         ValueError, match="Engram does not support DBO or microbatching"
     ):
+        VllmConfig._resolve_and_verify_engram_config(config)
+
+
+@pytest.mark.parametrize(
+    "architecture,layer_field,pp_size,error",
+    [
+        ("DeepseekV41ForCausalLM", "engram_layer_ids", 2, None),
+        ("DeepseekV41ForCausalLM", "engram_layer_ids", 8, "an engine of 8"),
+        ("HYV4FlashForCausalLM", "engram_layer_ids", 2, "only for DeepSeek V4.1"),
+        ("Qwen4ExpForConditionalGeneration", "ple_layer_ids", 2, "only for DeepSeek"),
+    ],
+)
+def test_engram_pool_pipeline_parallelism(
+    architecture, layer_field, pp_size, error, monkeypatch
+):
+    """Only DeepSeek V4.1 stages create every pool table, so only it takes PP."""
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        type(current_platform),
+        "get_device_capability",
+        staticmethod(lambda device_id=0: DeviceCapability(8, 9)),
+    )
+    config = cast(
+        VllmConfig,
+        SimpleNamespace(
+            model_config=SimpleNamespace(
+                architecture=architecture,
+                hf_text_config=SimpleNamespace(**{layer_field: [1]}),
+            ),
+            speculative_config=None,
+            engram_config=EngramConfig(**_PEER_GROUP),
+            parallel_config=ParallelConfig(
+                pipeline_parallel_size=pp_size, distributed_executor_backend="mp"
+            ),
+            load_config=LoadConfig(),
+            weight_transfer_config=None,
+        ),
+    )
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
         VllmConfig._resolve_and_verify_engram_config(config)
 
 
