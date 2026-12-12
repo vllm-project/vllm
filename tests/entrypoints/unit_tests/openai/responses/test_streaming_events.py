@@ -16,6 +16,9 @@ from openai.types.responses import (
 )
 from openai_harmony import Message, Role
 from pydantic import TypeAdapter
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import TokenizersBackend
 
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
@@ -23,6 +26,7 @@ from vllm.entrypoints.generate.base.protocol import (
     DeltaToolCall,
 )
 from vllm.entrypoints.openai.responses import utils as responses_utils
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.openai.responses.streaming_events import (
     SimpleStreamingEventProcessor,
     StreamingState,
@@ -36,6 +40,10 @@ from vllm.entrypoints.openai.responses.utils import (
     decode_custom_tool_input,
     decode_custom_tool_input_prefix,
 )
+from vllm.entrypoints.serve.utils.tool_calls_utils import (
+    maybe_filter_parallel_tool_calls,
+)
+from vllm.parser import ParserManager
 
 
 def test_browser_find_uses_responses_action_type():
@@ -299,6 +307,127 @@ class TestCustomToolStreaming:
             "crm",
             "patch",
         )
+
+    @pytest.mark.parametrize(
+        ("chunks", "custom_constraint", "expected_input"),
+        [
+            pytest.param(("pw", "d"), True, "pwd", id="raw-text"),
+            pytest.param(
+                ('{"input": "pw', "d"), True, '{"input": "pwd', id="raw-shim-prefix"
+            ),
+            pytest.param(('{"input": "pwd', '"}'), True, "pwd", id="raw-full-wrapper"),
+            pytest.param(
+                ('{"input": "pw', "d"), False, "pwd", id="default-partial-shim"
+            ),
+        ],
+    )
+    def test_named_custom_tool_follows_active_constraint(
+        self, chunks, custom_constraint, expected_input
+    ):
+        arguments = "".join(chunks)
+        structured_outputs = None
+        if custom_constraint:
+            structured_outputs = {
+                "structural_tag": json.dumps(
+                    {
+                        "type": "structural_tag",
+                        "format": {"type": "const_string", "value": arguments},
+                    }
+                )
+            }
+        request = ResponsesRequest.model_validate(
+            {
+                "input": "Call echo",
+                "tools": [{"type": "custom", "name": "echo"}],
+                "tool_choice": {"type": "custom", "name": "echo"},
+                "structured_outputs": structured_outputs,
+            }
+        )
+        tokenizer = TokenizersBackend(
+            tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0})), unk_token="[UNK]"
+        )
+        parser_cls = ParserManager.get_parser(
+            tool_parser_name="pythonic", enable_auto_tools=True
+        )
+        assert parser_cls is not None
+        parser = parser_cls(tokenizer, request.tools)
+        request = parser.adjust_request(request)
+        finish_reason = "stop" if custom_constraint else "length"
+        status = responses_utils.response_item_status(finish_reason)
+
+        (item,) = responses_utils.build_response_output_items(
+            *parser.parse(arguments, request),
+            tools=request.tools,
+            finish_reason=finish_reason,
+        )
+        assert isinstance(item, ResponseCustomToolCall)
+        assert item.input == expected_input
+
+        parser = parser_cls(tokenizer, request.tools)
+        processor = SimpleStreamingEventProcessor(tools=request.tools)
+        events = []
+        for i, chunk in enumerate(chunks):
+            delta = parser.parse_delta(
+                chunk, [], request, prompt_token_ids=[], finished=i == len(chunks) - 1
+            )
+            assert delta is not None
+            events.extend(_run_through_processor(processor, delta))
+        if not custom_constraint:
+            live_input = "".join(
+                e.delta
+                for e in events
+                if e.type == "response.custom_tool_call_input.delta"
+            )
+            assert live_input == expected_input
+        events.extend(processor.close_current(status))
+        assert (
+            "".join(
+                e.delta
+                for e in events
+                if e.type == "response.custom_tool_call_input.delta"
+            )
+            == expected_input
+        )
+        assert events[-1].item.input == expected_input
+
+    @pytest.mark.parametrize("parallel", [False, True])
+    def test_truncated_input_uses_each_calls_argument_form(self, parallel):
+        request = ResponsesRequest(
+            input="run",
+            tools=[CustomTool(type="custom", name="run")],
+            parallel_tool_calls=parallel,
+        )
+        processor = SimpleStreamingEventProcessor(tools=request.tools)
+        arguments = '{"input": "abc'
+        raw = _make_tool_call(0, "run", arguments)
+        raw.arguments_form = "text"
+        wrapper = _make_tool_call(1, arguments=arguments)
+        wrapper.arguments_form = "json"
+
+        events = []
+        for call in (raw, _make_tool_call(1, "run"), wrapper):
+            delta = maybe_filter_parallel_tool_calls(
+                DeltaMessage(tool_calls=[call]), request
+            )
+            events += _run_through_processor(processor, delta)
+        events += processor.close_current("incomplete")
+
+        expected = [arguments, "abc"] if parallel else [arguments]
+        assert [item.input for item in processor.output_items] == expected
+        for item, payload in zip(processor.output_items, expected):
+            deltas = [
+                e.delta
+                for e in events
+                if e.type == "response.custom_tool_call_input.delta"
+                and e.item_id == item.id
+            ]
+            assert "".join(deltas) == payload
+            assert [
+                e.input
+                for e in events
+                if e.type == "response.custom_tool_call_input.done"
+                and e.item_id == item.id
+            ] == [payload]
 
     def test_unrelated_keys_are_not_streamed_as_payload(self):
         """Review repro: chunks of an object whose input key arrives last must

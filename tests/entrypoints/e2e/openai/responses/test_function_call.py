@@ -6,6 +6,8 @@ import json
 import openai  # use the official client for correctness check
 import pytest
 
+from vllm.tokenizers import get_tokenizer
+
 from .conftest import retry_for_tool_call
 
 MODEL_NAME = "Qwen/Qwen3-1.7B"
@@ -165,6 +167,85 @@ async def test_max_tokens_with_tool_choice_required(
         # This behavior should be consistent with OpenAI
         assert out.type != "function_call"
     assert response.incomplete_details.reason == "max_output_tokens"
+
+
+@pytest.mark.skip_rust_frontend("does not support custom tools")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_call_parser", "call_prefix", "call_suffix"),
+    [
+        pytest.param(
+            "hermes",
+            '<tool_call>\n{"name":"echo","arguments":',
+            "}</tool_call>",
+            id="hermes",
+        ),
+        pytest.param(
+            "kimi_k2",
+            "<|tool_calls_section_begin|><|tool_call_begin|>functions.echo:0\n"
+            "<|tool_call_argument_begin|>",
+            "<|tool_call_end|><|tool_calls_section_end|>",
+            id="kimi_k2",
+        ),
+    ],
+    scope="module",
+)
+async def test_truncated_custom_tool_input_streaming(
+    client: openai.AsyncOpenAI, call_prefix: str, call_suffix: str
+):
+    payload = "pwd"
+    tokenizer = get_tokenizer(MODEL_NAME)
+    prefix_ids = tokenizer.encode(
+        call_prefix + '{"input": "' + payload,
+        add_special_tokens=False,
+    )
+    suffix_ids = tokenizer.encode('def"}' + call_suffix, add_special_tokens=False)
+    # force the exact token sequence so the budget always cuts inside the string
+    tag = json.dumps(
+        {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [
+                    {"type": "token", "token": token_id}
+                    for token_id in prefix_ids + suffix_ids
+                ],
+            },
+        }
+    )
+    stream = await client.responses.create(
+        model=MODEL_NAME,
+        input="Call echo.",
+        tools=[{"type": "custom", "name": "echo"}],
+        tool_choice="auto",
+        temperature=0.0,
+        stream=True,
+        max_output_tokens=len(prefix_ids),
+        extra_body={
+            "chat_template_kwargs": {"enable_thinking": False},
+            "structured_outputs": {"structural_tag": tag},
+        },
+    )
+    events = [event async for event in stream]
+
+    terminal = events[-1]
+    assert terminal.type == "response.incomplete"
+    assert terminal.response.status == "incomplete"
+    assert terminal.response.incomplete_details.reason == "max_output_tokens"
+    assert terminal.response.usage.output_tokens == len(prefix_ids)
+    [item] = [i for i in terminal.response.output if i.type == "custom_tool_call"]
+    assert (item.name, item.input) == ("echo", payload)
+    [done] = [e for e in events if e.type == "response.custom_tool_call_input.done"]
+    assert (done.item_id, done.input) == (item.id, payload)
+    [item_done] = [
+        e.item
+        for e in events
+        if e.type == "response.output_item.done" and e.item.type == "custom_tool_call"
+    ]
+    assert (item_done.id, item_done.input) == (item.id, payload)
+    deltas = [e for e in events if e.type == "response.custom_tool_call_input.delta"]
+    assert {e.item_id for e in deltas} == {item.id}
+    assert "".join(e.delta for e in deltas) == payload
 
 
 @pytest.mark.asyncio

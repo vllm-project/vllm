@@ -174,6 +174,7 @@ class ToolParser:
                         strict=True,
                     )
                 )
+                request._text_format_from_tool_parser = True
 
         return request
 
