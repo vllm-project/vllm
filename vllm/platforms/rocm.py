@@ -1254,6 +1254,12 @@ class RocmPlatform(Platform):
         )
 
     @classmethod
+    def compile_factors(cls) -> dict[str, object]:
+        # Model code branches on the architecture (e.g. the weight padding on
+        # gfx11 changes the strides the compiled graph guards on).
+        return {"gcn_arch": _GCN_ARCH}
+
+    @classmethod
     def supports_mx(cls) -> bool:
         return any(gfx in _GCN_ARCH for gfx in ["gfx95", "gfx1250"])
 
