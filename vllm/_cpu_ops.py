@@ -786,6 +786,7 @@ def causal_conv1d_fwd_cpu(
     has_initial_state: torch.Tensor | None,
     silu_activation: bool,
     is_weight_packed: bool,
+    pad_slot_id: int = -1,
 ) -> torch.Tensor:
     return torch.ops._C.causal_conv1d_fwd_cpu(
         x,
@@ -796,7 +797,7 @@ def causal_conv1d_fwd_cpu(
         cache_indices,
         has_initial_state,
         silu_activation,
-        -1,
+        pad_slot_id,
         is_weight_packed,
     )
 
@@ -810,6 +811,7 @@ def causal_conv1d_update_cpu(
     conv_state_indices: torch.Tensor | None,
     is_weight_packed: bool,
     num_accepted_tokens: torch.Tensor | None = None,
+    pad_slot_id: int = -1,
 ) -> torch.Tensor:
     return torch.ops._C.causal_conv1d_update_cpu(
         x,
@@ -819,7 +821,7 @@ def causal_conv1d_update_cpu(
         silu_activation,
         num_accepted_tokens,
         conv_state_indices,
-        -1,
+        pad_slot_id,
         is_weight_packed,
     )
 

@@ -34,6 +34,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadata
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 
 
@@ -187,15 +188,34 @@ class ShortConv(MambaBase, PluggableLayer):
             state_indices_d = attn_metadata.state_indices_tensor_d.flatten()
             Bx_d = B_d * x_d  # (num_decodes, dim)
             if current_platform.get_cpu_architecture() == CpuArchEnum.ARM:
-                conv_state_view = conv_state[state_indices_d].contiguous()
-                out_d = causal_conv1d_update_torch(
-                    Bx_d.unsqueeze(-1),
-                    conv_state_view,
-                    conv_weights,
-                    self.conv.bias,
-                    activation=None,
-                ).squeeze(-1)
-                conv_state[state_indices_d] = conv_state_view
+                state_indices_long = state_indices_d.to(torch.long)
+                valid_pos = torch.nonzero(
+                    state_indices_long > NULL_BLOCK_ID, as_tuple=True
+                )[0]
+                if valid_pos.numel() == state_indices_long.numel():
+                    conv_state_view = conv_state.index_select(0, state_indices_long)
+                    out_d = causal_conv1d_update_torch(
+                        Bx_d.unsqueeze(-1),
+                        conv_state_view,
+                        conv_weights,
+                        self.conv.bias,
+                        activation=None,
+                    ).squeeze(-1)
+                    conv_state.index_copy_(0, state_indices_long, conv_state_view)
+                else:
+                    out_d = torch.zeros_like(Bx_d)
+                    if valid_pos.numel() > 0:
+                        valid_indices = state_indices_long.index_select(0, valid_pos)
+                        conv_state_view = conv_state.index_select(0, valid_indices)
+                        valid_out = causal_conv1d_update_torch(
+                            Bx_d.index_select(0, valid_pos).unsqueeze(-1),
+                            conv_state_view,
+                            conv_weights,
+                            self.conv.bias,
+                            activation=None,
+                        ).squeeze(-1)
+                        conv_state.index_copy_(0, valid_indices, conv_state_view)
+                        out_d.index_copy_(0, valid_pos, valid_out)
             else:
                 out_d = causal_conv1d_update_cpu(
                     Bx_d,
