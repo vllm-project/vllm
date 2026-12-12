@@ -549,6 +549,7 @@ class CoreEngineActorManager:
 
         self.local_engine_actors: list[ray.ActorHandle] = []
         self.remote_engine_actors: list[ray.ActorHandle] = []
+        self.created_placement_groups: list["PlacementGroup"] = []
 
         env_vars_list = get_env_vars_to_copy(
             destination=actor_class.__name__,
@@ -602,67 +603,78 @@ class CoreEngineActorManager:
                 CoreEngineActorManager.create_dp_placement_groups(vllm_config)
             )
             self.created_placement_groups = placement_groups
-        assert len(placement_groups) == dp_size, (
-            "Number of placement groups must match data parallel size"
-        )
-
-        self.placement_group_is_local = []
-        refs = []
-        for index, local_index, pg in zip(
-            range(dp_size), local_dp_ranks, placement_groups
-        ):
-            dp_vllm_config = copy.deepcopy(vllm_config)
-            if dp_size > 1:
-                _apply_dp_identity_suffix(dp_vllm_config, index)
-            dp_vllm_config.parallel_config.placement_group = pg
-            local_client = index < local_engine_count
-
-            # Ray XPU known issue: dpctl initializes the GPU runtime early, so
-            # setting device env vars in Ray actor's initialization method
-            # will not affect device selection. See:
-            # https://github.com/ray-project/ray/blob/master/python/ray/_private/accelerators/intel_gpu.py#L56
-            if current_platform.is_xpu():
-                device_evar = current_platform.device_control_env_var
-                physical_gpu_ids = get_physical_gpu_ids_for_local_dp_rank(
-                    device_evar, local_index, world_size
-                )
-                actor_env_vars = self.env_vars_dict.copy()
-                actor_env_vars[device_evar] = ",".join(str(d) for d in physical_gpu_ids)
-                runtime_env = RuntimeEnv(env_vars=actor_env_vars)
-
-            actor = (
-                ray.remote(actor_class)
-                .options(
-                    scheduling_strategy=PlacementGroupSchedulingStrategy(
-                        placement_group=pg,
-                        placement_group_bundle_index=world_size,
-                    ),
-                    runtime_env=runtime_env,
-                )
-                .remote(
-                    vllm_config=dp_vllm_config,
-                    executor_class=executor_class,
-                    collect_stats=collect_stats,
-                    local_client=local_client,
-                    addresses=addresses,
-                    dp_rank=index,
-                    local_dp_rank=local_index,
-                )
+        try:
+            assert len(placement_groups) == dp_size, (
+                "Number of placement groups must match data parallel size"
             )
-            if local_client:
-                self.local_engine_actors.append(actor)
-            else:
-                self.remote_engine_actors.append(actor)
-            self.placement_group_is_local.append(local_client)
-            refs.append(actor.wait_for_init.remote())
 
-        ray.get(refs)
-        self.run_refs = []
-        self.actor_run_ref_dict = dict()
-        for actor in self.local_engine_actors + self.remote_engine_actors:
-            ref = actor.run.remote()
-            self.run_refs.append(ref)
-            self.actor_run_ref_dict[actor] = ref
+            self.placement_group_is_local = []
+            refs = []
+            for index, local_index, pg in zip(
+                range(dp_size), local_dp_ranks, placement_groups
+            ):
+                dp_vllm_config = copy.deepcopy(vllm_config)
+                if dp_size > 1:
+                    _apply_dp_identity_suffix(dp_vllm_config, index)
+                dp_vllm_config.parallel_config.placement_group = pg
+                local_client = index < local_engine_count
+
+                # Ray XPU known issue: dpctl initializes the GPU runtime early,
+                # so setting device env vars in Ray actor's initialization
+                # method will not affect device selection. See:
+                # https://github.com/ray-project/ray/blob/master/python/ray/_private/accelerators/intel_gpu.py#L56
+                if current_platform.is_xpu():
+                    device_evar = current_platform.device_control_env_var
+                    physical_gpu_ids = get_physical_gpu_ids_for_local_dp_rank(
+                        device_evar, local_index, world_size
+                    )
+                    actor_env_vars = self.env_vars_dict.copy()
+                    actor_env_vars[device_evar] = ",".join(
+                        str(d) for d in physical_gpu_ids
+                    )
+                    runtime_env = RuntimeEnv(env_vars=actor_env_vars)
+
+                actor = (
+                    ray.remote(actor_class)
+                    .options(
+                        scheduling_strategy=PlacementGroupSchedulingStrategy(
+                            placement_group=pg,
+                            placement_group_bundle_index=world_size,
+                        ),
+                        runtime_env=runtime_env,
+                    )
+                    .remote(
+                        vllm_config=dp_vllm_config,
+                        executor_class=executor_class,
+                        collect_stats=collect_stats,
+                        local_client=local_client,
+                        addresses=addresses,
+                        dp_rank=index,
+                        local_dp_rank=local_index,
+                    )
+                )
+                if local_client:
+                    self.local_engine_actors.append(actor)
+                else:
+                    self.remote_engine_actors.append(actor)
+                self.placement_group_is_local.append(local_client)
+                refs.append(actor.wait_for_init.remote())
+
+            ray.get(refs)
+            self.run_refs = []
+            self.actor_run_ref_dict = dict()
+            for actor in self.local_engine_actors + self.remote_engine_actors:
+                ref = actor.run.remote()
+                self.run_refs.append(ref)
+                self.actor_run_ref_dict[actor] = ref
+        except BaseException:
+            try:
+                self.shutdown()
+            except Exception:
+                logger.exception(
+                    "Failed to shut down CoreEngineActorManager after init failure"
+                )
+            raise
 
     @staticmethod
     def create_dp_placement_groups(
@@ -1100,7 +1112,7 @@ class CoreEngineActorManager:
     def monitor_engine_liveness(self) -> None:
         import ray
 
-        while not self.manager_stopped.is_set():
+        while not self.manager_stopped.is_set() and ray.is_initialized():
             actor_run_refs = list(self.get_run_refs())
             if not actor_run_refs:
                 logger.info(
@@ -1131,10 +1143,23 @@ class CoreEngineActorManager:
         import ray
 
         self.manager_stopped.set()
-        for actor in self.local_engine_actors + self.remote_engine_actors:
-            ray.kill(actor)
-        for pg in self.created_placement_groups:
-            ray.util.remove_placement_group(pg)
+        actors = [*self.local_engine_actors, *self.remote_engine_actors]
+        placement_groups = list(self.created_placement_groups)
+        self.local_engine_actors.clear()
+        self.remote_engine_actors.clear()
+        self.created_placement_groups.clear()
+        if not ray.is_initialized():
+            return
+        for actor in actors:
+            try:
+                ray.kill(actor)
+            except Exception:
+                logger.exception("Failed to kill engine actor %s", actor)
+        for pg in placement_groups:
+            try:
+                ray.util.remove_placement_group(pg)
+            except Exception:
+                logger.exception("Failed to remove placement group %s", pg)
 
 
 def get_engine_zmq_bind_addresses(
