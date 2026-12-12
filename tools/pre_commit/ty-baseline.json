@@ -3089,54 +3089,6 @@
     ],
     "vllm/config/compilation.py": [
       {
-        "rule": "not-subscriptable",
-        "startColumn": 29,
-        "endColumn": 42,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 29,
-        "endColumn": 42,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 29,
-        "endColumn": 42,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 29,
-        "endColumn": 42,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 29,
-        "endColumn": 42,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 29,
-        "endColumn": 42,
-        "lineCount": 1
-      },
-      {
-        "rule": "unsupported-operator",
-        "startColumn": 19,
-        "endColumn": 43,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 33,
-        "endColumn": 43,
-        "lineCount": 1
-      },
-      {
         "rule": "invalid-assignment",
         "startColumn": 28,
         "endColumn": 32,
