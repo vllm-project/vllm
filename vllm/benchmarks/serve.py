@@ -1294,6 +1294,13 @@ async def benchmark(
     print("{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
     print("{:<40} {:<10}".format("Successful requests:", metrics.completed))
     print("{:<40} {:<10}".format("Failed requests:", metrics.failed))
+    num_retried = sum(output.retried_on_stale_connection for output in outputs)
+    if num_retried:
+        print(
+            "{:<40} {:<10}".format(
+                "Requests retried on stale connections:", num_retried
+            )
+        )
     if max_concurrency is not None:
         print("{:<40} {:<10}".format("Maximum request concurrency:", max_concurrency))
     if request_rate != float("inf"):

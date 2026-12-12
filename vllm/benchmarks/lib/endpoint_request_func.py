@@ -9,9 +9,11 @@ import os
 import sys
 import time
 import traceback
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from functools import partial
+from types import TracebackType
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
@@ -109,6 +111,10 @@ class RequestFuncOutput:
     server_ttft: float | None = None
     input_audio_duration: float = 0.0  # in seconds
     num_input_sequences: int = 1
+    # True if the request was re-sent because the connection it was first
+    # sent on was closed before any part of a response arrived.  Normally a
+    # pooled keep-alive connection that the server had already shut down.
+    retried_on_stale_connection: bool = False
 
 
 def _update_server_metrics(
@@ -180,6 +186,50 @@ def _get_headers(content_type: str | None = None) -> dict[str, str]:
     return headers
 
 
+class _PostWithStaleRetry:
+    """`async with` for `session.post()` that sends the request once more when
+    the connection it was sent on had been closed by the server.
+
+    Only a failure before any part of a response arrives counts: nothing has
+    been received, and a generation request only asks the model for an output,
+    so sending it again is safe for that resource (RFC 9110, Section 9.2.2).
+    A second failure is not retried, and timings stay relative to the first
+    attempt.
+    """
+
+    def __init__(
+        self,
+        output: RequestFuncOutput,
+        post: Callable[[], AbstractAsyncContextManager[aiohttp.ClientResponse]],
+    ) -> None:
+        self._output = output
+        self._post = post
+        # Set by `__aenter__`, which `async with` always calls first.
+        self._request: AbstractAsyncContextManager[aiohttp.ClientResponse]
+
+    async def __aenter__(self) -> aiohttp.ClientResponse:
+        self._request = self._post()
+        try:
+            return await self._request.__aenter__()
+        # The connection was closed under the request, cleanly or with a
+        # reset.  A timeout is not: the server may still be working on it.
+        except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as e:
+            if isinstance(e, aiohttp.ClientConnectorError):
+                # The server could not be connected to at all.
+                raise
+        self._output.retried_on_stale_connection = True
+        self._request = self._post()
+        return await self._request.__aenter__()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool | None:
+        return await self._request.__aexit__(exc_type, exc, tb)
+
+
 async def async_request_profile(
     api_url: str,
     session: aiohttp.ClientSession,
@@ -197,7 +247,9 @@ async def async_request_profile(
 
     output = RequestFuncOutput()
     try:
-        async with session.post(url=api_url, headers=headers) as response:
+        async with _PostWithStaleRetry(
+            output, partial(session.post, url=api_url, headers=headers)
+        ) as response:
             output.success = response.status == 200
             if not output.success:
                 output.error = response.reason or ""
@@ -254,7 +306,9 @@ async def async_request_openai_completions(
     output.start_time = st
     most_recent_timestamp = st
     try:
-        async with session.post(url=api_url, json=payload, headers=headers) as response:
+        async with _PostWithStaleRetry(
+            output, partial(session.post, url=api_url, json=payload, headers=headers)
+        ) as response:
             if response.status == 200:
                 first_chunk_received = False
                 stream_error: str | None = None
@@ -457,7 +511,9 @@ async def async_request_openai_chat_completions(
     output.start_time = st
     most_recent_timestamp = st
     try:
-        async with session.post(url=api_url, json=payload, headers=headers) as response:
+        async with _PostWithStaleRetry(
+            output, partial(session.post, url=api_url, json=payload, headers=headers)
+        ) as response:
             if response.status == 200:
                 first_chunk_received = False
                 stream_error: str | None = None
@@ -633,7 +689,9 @@ async def async_request_openai_responses(
     output.start_time = st
     most_recent_timestamp = st
     try:
-        async with session.post(url=api_url, json=payload, headers=headers) as response:
+        async with _PostWithStaleRetry(
+            output, partial(session.post, url=api_url, json=payload, headers=headers)
+        ) as response:
             if response.status == 200:
                 handler = StreamedResponseHandler()
 
@@ -746,21 +804,29 @@ async def async_request_openai_audio(
         return buffer
 
     async def send_audio_file(
-        audio_file: io.BytesIO | Any,
+        open_audio_file: Callable[[], io.IOBase],
         *,
         input_audio_duration: float,
         filename: str | None = None,
         content_type: str | None = None,
     ) -> RequestFuncOutput:
-        form = aiohttp.FormData()
         add_field_kwargs: dict[str, str] = {}
         if filename is not None:
             add_field_kwargs["filename"] = filename
         if content_type is not None:
             add_field_kwargs["content_type"] = content_type
-        form.add_field("file", audio_file, **add_field_kwargs)
-        for key, value in payload.items():
-            form.add_field(key, str(value))
+        audio_files: list[io.IOBase] = []
+
+        def post() -> AbstractAsyncContextManager[aiohttp.ClientResponse]:
+            # aiohttp closes a file whose upload failed, so every attempt
+            # uploads from a handle and a multipart body of its own.
+            audio_file = open_audio_file()
+            audio_files.append(audio_file)
+            form = aiohttp.FormData()
+            form.add_field("file", audio_file, **add_field_kwargs)
+            for key, value in payload.items():
+                form.add_field(key, str(value))
+            return session.post(url=api_url, data=form, headers=headers)
 
         output = RequestFuncOutput()
         output.prompt_len = request_func_input.prompt_len
@@ -771,9 +837,7 @@ async def async_request_openai_audio(
         output.start_time = st
         most_recent_timestamp = st
         try:
-            async with session.post(
-                url=api_url, data=form, headers=headers
-            ) as response:
+            async with _PostWithStaleRetry(output, post) as response:
                 if response.status == 200:
                     first_chunk_received = False
                     stream_error: str | None = None
@@ -842,6 +906,9 @@ async def async_request_openai_audio(
             output.success = False
             exc_info = sys.exc_info()
             output.error = "".join(traceback.format_exception(*exc_info))
+        finally:
+            for audio_file in audio_files:
+                audio_file.close()
 
         if pbar:
             pbar.update(1)
@@ -855,21 +922,20 @@ async def async_request_openai_audio(
     if "audio" in mm_audio:
         with to_bytes(*mm_audio["audio"]) as f:
             input_audio_duration = soundfile.info(f).duration
-            f.seek(0)
-            return await send_audio_file(
-                f,
-                input_audio_duration=input_audio_duration,
-                filename="audio.wav",
-                content_type="audio/wav",
-            )
+            wav = f.getvalue()
+        return await send_audio_file(
+            lambda: io.BytesIO(wav),
+            input_audio_duration=input_audio_duration,
+            filename="audio.wav",
+            content_type="audio/wav",
+        )
     if "audio_path" in mm_audio:
         audio_path = mm_audio["audio_path"]
-        with open(audio_path, "rb") as f:
-            return await send_audio_file(
-                f,
-                input_audio_duration=soundfile.info(audio_path).duration,
-                filename=os.path.basename(audio_path),
-            )
+        return await send_audio_file(
+            lambda: open(audio_path, "rb"),
+            input_audio_duration=soundfile.info(audio_path).duration,
+            filename=os.path.basename(audio_path),
+        )
     raise TypeError(
         "multi_modal_content must be a dict containing 'audio' or 'audio_path'"
     )
@@ -888,7 +954,9 @@ async def _run_pooling_request(
     st = time.perf_counter()
     output.start_time = st
     try:
-        async with session.post(url=api_url, headers=headers, json=payload) as response:
+        async with _PostWithStaleRetry(
+            output, partial(session.post, url=api_url, headers=headers, json=payload)
+        ) as response:
             if response.status == 200:
                 encoding_format = payload.get("encoding_format", "float")
                 if encoding_format in ("bytes", "bytes_only"):
