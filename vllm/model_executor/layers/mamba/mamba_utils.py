@@ -522,6 +522,25 @@ def get_temporal_copy_spec(
     )
 
 
+def get_positional_copy_spec(
+    state: torch.Tensor,
+    block_ids: list[int],
+    cur_block_idx: int,
+    num_accepted_tokens: int,
+) -> MambaCopySpec:
+    """Return a MambaCopySpec for copying a whole state block as is.
+
+    For states indexed by token position (e.g. a ring buffer): the request's
+    one running block holds every speculative token's entry, so whatever prefix
+    was accepted, the next step finds its history in that block. Unlike
+    `get_temporal_copy_spec`, the accepted count selects no other block.
+    """
+    src_state = state[block_ids[cur_block_idx]]
+    return MambaCopySpec(
+        start_addr=src_state.data_ptr(), num_elements=src_state.numel()
+    )
+
+
 class MambaStateCopyFuncCalculator:
     @classmethod
     def linear_attention_state_copy_func(cls):

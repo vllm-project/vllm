@@ -3066,6 +3066,11 @@ class VllmConfig:
 
         # The upper bound of the compile ranges is the max_num_batched_tokens.
         compile_range_end = self.scheduler_config.max_num_batched_tokens
+        if compile_range_end is not None and self.speculative_config is not None:
+            speculator = self.speculative_config.speculator_config
+            compile_range_end = speculator.max_num_target_forward_tokens(
+                compile_range_end, self.scheduler_config.max_num_seqs
+            )
         if compile_range_end is not None:
             computed_compile_ranges_endpoints.append(compile_range_end)
 

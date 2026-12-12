@@ -2081,6 +2081,121 @@ class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
             compilation_config.cudagraph_mode = CUDAGraphMode.FULL
 
 
+class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
+    """Serving defaults for ZAYA1.5 diffusion checkpoints (a `single_forward` block in
+    their config), each applied only to a setting left unset. ZAYA1 checkpoints
+    keep vLLM's defaults."""
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # Online FP8 (128x128 block) routed experts for an unquantized checkpoint
+        # on SM90+ and MI300X; MI355X runs its own FP8 HIP experts.
+        hf_config = model_config.hf_config
+        if (
+            not hasattr(hf_config, "single_forward")
+            or model_config.quantization is not None
+            or model_config.quantization_config is not None
+            or getattr(hf_config, "quantization_config", None) is not None
+        ):
+            return
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx942
+
+            if not on_gfx942():
+                return
+        elif not current_platform.has_device_capability(90):
+            return
+        from vllm.config.quantization import resolve_quantization_config
+
+        model_config.quantization = "online"
+        model_config.quantization_config = resolve_quantization_config(
+            "online", {"moe": {"weight": "fp8_per_block_static"}}
+        )
+        logger.info_once(
+            "ZAYA1: online FP8 (128x128 block) quantization of the routed "
+            "experts; pass --quantization to choose otherwise."
+        )
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        if not hasattr(vllm_config.model_config.hf_config, "single_forward"):
+            return
+        from vllm.config.compilation import CUDAGraphMode
+        from vllm.utils.deep_gemm import is_deep_gemm_supported
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        kernel = vllm_config.kernel_config
+        attention = vllm_config.attention_config
+        compilation = vllm_config.compilation_config
+        parallel = vllm_config.parallel_config
+        spec = vllm_config.speculative_config
+        single_forward = spec is not None and spec.method in (
+            "single_forward",
+            "double_forward",
+        )
+        sm100 = current_platform.is_device_capability_family(100)
+
+        if (
+            kernel.moe_backend == "auto"
+            and vllm_config.model_config.quantization == "online"
+            and (sm100 or current_platform.is_device_capability(90))
+            and is_deep_gemm_supported()
+        ):
+            if not sm100:
+                kernel.moe_backend = "deep_gemm"
+            elif (
+                parallel.tensor_parallel_size == 1
+                and not parallel.enable_expert_parallel
+                and not envs.VLLM_BATCH_INVARIANT
+            ):
+                # `ZayaTrtllmMxFp8MoE` up to 4096 rows, DeepGEMM above.
+                kernel.moe_backend = "flashinfer_trtllm"
+            else:
+                kernel.moe_backend = "deep_gemm_mega_moe"
+        if kernel.moe_backend in ("deep_gemm_mega_moe", "flashinfer_trtllm"):
+            # Whether the FusedMoE layers run depends on the batch size.
+            compilation.fast_moe_cold_start = False
+
+        if attention.backend is None and current_platform.is_rocm():
+            # vLLM's ROCm default (ROCM_ATTN) decodes much slower here.
+            attention.backend = (
+                AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
+                if envs.VLLM_ROCM_USE_AITER
+                else AttentionBackendEnum.TRITON_ATTN
+            )
+        elif attention.backend is None and single_forward:
+            attention.backend = AttentionBackendEnum.FLASH_ATTN
+        if (
+            single_forward
+            and current_platform.is_rocm()
+            and compilation.cudagraph_mode is None
+        ):
+            # The ROCm canvas and joint kernels run inside the decode graphs.
+            compilation.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+        if all(
+            getattr(compilation, name) is None
+            for name in (
+                "cudagraph_capture_sizes",
+                "max_cudagraph_capture_size",
+                "prefill_cudagraph_capture_token_sizes",
+                "max_prefill_cudagraph_capture_tokens",
+                "decode_cudagraph_capture_request_sizes",
+                "max_decode_cudagraph_capture_requests",
+            )
+        ):
+            # Graphs for every scheduled step size: steps past the platform's
+            # prefill cap (8,192 or 512 tokens) run eagerly, far slower here.
+            compilation.max_prefill_cudagraph_capture_tokens = (
+                vllm_config.scheduler_config.max_num_batched_tokens
+            )
+            compilation.max_decode_cudagraph_capture_requests = (
+                vllm_config.scheduler_config.max_num_seqs
+            )
+        if kernel.linear_backend == "auto" and sm100 and not envs.VLLM_BATCH_INVARIANT:
+            # FlashInfer's CuTeDSL BF16 GEMM for the dense linears.
+            kernel.linear_backend = "flashinfer_cutedsl"
+
+
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "AliceAIForCausalLM": AliceAIForCausalLMConfig,
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
@@ -2159,6 +2274,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,
+    "ZayaForCausalLM": ZayaForCausalLMConfig,
 }
 
 

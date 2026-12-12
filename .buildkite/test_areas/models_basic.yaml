@@ -412,6 +412,29 @@ steps:
         --ignore=tests/models/kimi_k3/test_prefix_cache.py
         --ignore=tests/models/kimi_k3/amd_specialized_decode
 
+- label: ":nvidia: (B200) ZAYA1"
+  key: zaya-unit-tests-b200
+  timeout_in_minutes: 40
+  device: b200-k8s
+  source_file_dependencies:
+  - vllm/models/zaya/
+  - vllm/v1/worker/gpu/spec_decode/single_forward/
+  - tests/models/zaya/
+  working_dir: "/vllm-workspace/"
+  commands:
+    # The FA4, MegaMoE, CuTe low-row and router-fold kernels require SM100; those cases skip elsewhere.
+    - pytest -v -s tests/models/zaya
+  mirror:
+    amd:
+      # The gfx950 HIP kernels' tests; the CUDA-only cases skip
+      label: ":amd: (MI355) ZAYA1"
+      dind: false
+      device: mi355_1
+      timeout_in_minutes: 40
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+
 - label: ":nvidia: (4xB200) [Nightly] Kimi K3 Prefix Cache"
   key: kimi-k3-prefix-cache-4xb200
   # Nightly only: 4-GPU B200 pods wait hours behind smaller jobs on per-PR runs.
