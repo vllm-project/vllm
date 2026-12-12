@@ -298,3 +298,47 @@ def test_long_string_argument_streams_before_close():
     ]
     assert len(arg_chunks) > len(body) // 64
     assert json.loads("".join(arg_chunks)) == {"text": body}
+
+
+@pytest.mark.parametrize("wrapper_key", ["arguments", "input"])
+@pytest.mark.parametrize("chunk_size", [1, 7, 10000])
+def test_streaming_string_wrapper_unwraps_cleanly(wrapper_key, chunk_size):
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    text = (
+        '<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n'
+        f'<｜DSML｜ parameter name="{wrapper_key}" string="true">'
+        '{"city": "杭州"}'
+        "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+    )
+    tokenizer, tokens = tokenizer_for(text, False)
+    output = collect_output(
+        replay_streaming(
+            parser_for(tokenizer, {"thinking": False}),
+            tokens,
+            chunk_size=chunk_size,
+            finished_on_last=True,
+            tools=tools,
+        )
+    )
+    _, _, calls = parser_for(tokenizer, {"thinking": False}).parse(
+        text,
+        _test_request(tools=tools),
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+    assert [call["name"] for call in output.tool_calls] == ["get_weather"]
+    assert [json.loads(call["arguments"]) for call in output.tool_calls] == [
+        {"city": "杭州"}
+    ]
+    assert [json.loads(call.arguments) for call in calls] == [{"city": "杭州"}]

@@ -195,6 +195,8 @@ def _unwrap_wrapper_args(
     args_json: str,
     tools: list[Tool] | None,
     func_name: str | None,
+    *,
+    partial: bool = False,
 ) -> str:
     if not tools or not func_name:
         return args_json
@@ -211,6 +213,10 @@ def _unwrap_wrapper_args(
     for wrapper in ("arguments", "input"):
         if set(args.keys()) != {wrapper} or wrapper in allowed:
             continue
+        if partial:
+            # Hold back until the invoke closes (or another parameter arrives)
+            # so streaming never emits a wrapper key that will be unwrapped.
+            return ""
         inner = args[wrapper]
         if isinstance(inner, str):
             try:
@@ -354,4 +360,4 @@ class DeepSeekV4Parser(ParserEngine):
         if not self._tools:
             return result
         func_name = next((s.name for s in self._tool_slots if s.args == raw_args), None)
-        return _unwrap_wrapper_args(result, self._tools, func_name)
+        return _unwrap_wrapper_args(result, self._tools, func_name, partial=partial)

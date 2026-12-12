@@ -1124,6 +1124,97 @@ class TestStreamingWrapperConsistency:
             f"should start with streamed args {streamed_args!r}"
         )
 
+    @pytest.mark.parametrize("wrapper_key", ["arguments", "input"])
+    @pytest.mark.parametrize("is_str", ["true", "false"])
+    def test_streaming_wrapper_unwrap_char_by_char(
+        self, mock_tokenizer, mock_request, wrapper_key, is_str
+    ):
+        tool = _make_tool("get_weather", {"location": {"type": "string"}})
+        tools = [tool]
+        mock_request.tools = tools
+
+        text = _tool_calls(
+            _invoke("get_weather", (wrapper_key, is_str, '{"location": "NYC"}'))
+        )
+        parser = DeepSeekV4Parser(
+            mock_tokenizer, tools=tools, chat_template_kwargs={"thinking": False}
+        )
+        results = simulate_tool_streaming(parser, mock_request, list(text))
+        finish_delta = parser.finish_streaming()
+        streamed_args = collect_tool_arguments(results)
+        if finish_delta and finish_delta.tool_calls:
+            for tc in finish_delta.tool_calls:
+                if tc.function and tc.function.arguments:
+                    streamed_args += tc.function.arguments
+
+        non_stream = parser.extract_tool_calls(text, mock_request)
+        final_args = non_stream.tool_calls[0].function.arguments
+
+        assert json.loads(streamed_args) == {"location": "NYC"}
+        assert json.loads(final_args) == {"location": "NYC"}
+        assert f'"{wrapper_key}"' not in streamed_args
+        assert final_args.startswith(streamed_args)
+
+    @pytest.mark.parametrize(
+        ("is_str", "wrapped"),
+        [
+            ("true", '{"location": "NYC"}'),
+            ("false", {"location": "NYC"}),
+        ],
+        ids=["string_true", "string_false"],
+    )
+    def test_streaming_wrapper_followed_by_second_param(
+        self, mock_tokenizer, mock_request, is_str, wrapped
+    ):
+        tool = _make_tool(
+            "get_weather",
+            {"location": {"type": "string"}, "extra": {"type": "string"}},
+        )
+        tools = [tool]
+        mock_request.tools = tools
+
+        text = _tool_calls(
+            _invoke(
+                "get_weather",
+                ("arguments", is_str, '{"location": "NYC"}'),
+                ("extra", "true", "hi"),
+            )
+        )
+        parser = DeepSeekV4Parser(
+            mock_tokenizer, tools=tools, chat_template_kwargs={"thinking": False}
+        )
+        results = simulate_tool_streaming(parser, mock_request, list(text))
+        streamed_args = collect_tool_arguments(results)
+        non_stream_args = (
+            parser.extract_tool_calls(text, mock_request)
+            .tool_calls[0]
+            .function.arguments
+        )
+
+        expected = {"arguments": wrapped, "extra": "hi"}
+        assert json.loads(streamed_args) == expected
+        assert json.loads(non_stream_args) == expected
+
+    def test_streaming_wrapper_non_json_fallback(self, mock_tokenizer, mock_request):
+        tool = _make_tool("get_weather", {"location": {"type": "string"}})
+        tools = [tool]
+        mock_request.tools = tools
+
+        text = _tool_calls(_invoke("get_weather", ("arguments", "true", "plain text")))
+        parser = DeepSeekV4Parser(
+            mock_tokenizer, tools=tools, chat_template_kwargs={"thinking": False}
+        )
+        results = simulate_tool_streaming(parser, mock_request, list(text))
+        streamed_args = collect_tool_arguments(results)
+        non_stream_args = (
+            parser.extract_tool_calls(text, mock_request)
+            .tool_calls[0]
+            .function.arguments
+        )
+
+        assert json.loads(streamed_args) == {"arguments": "plain text"}
+        assert json.loads(non_stream_args) == {"arguments": "plain text"}
+
 
 # ── DelegatingParser: large delta with </think> + tool calls ─────────
 
