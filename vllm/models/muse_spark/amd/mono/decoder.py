@@ -279,6 +279,10 @@ def deployment_refusals(
     if vllm_config.kv_transfer_config is not None:
         reasons.append("KV connector on")
     cache = vllm_config.cache_config
+    if cache.block_size != KV_BLOCK_SIZE:
+        reasons.append(
+            f"block_size={cache.block_size} (needs --block-size {KV_BLOCK_SIZE})"
+        )
     if getattr(cache, "kv_offloading_size", None):
         reasons.append("KV offloading on")
     if cache.cache_dtype not in ("auto", "bfloat16"):
