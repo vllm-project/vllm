@@ -3868,6 +3868,28 @@ def test_disable_sliding_window(model_id_expected):
     assert model_config.max_model_len == expected
 
 
+def test_disable_sliding_window_on_strict_config():
+    """Disabling the sliding window must work on configs that validate field
+    types on assignment, such as transformers v5 strict dataclasses where
+    `sliding_window` is annotated as `int` (e.g. Gemma 4)."""
+    from huggingface_hub.dataclasses import strict
+    from huggingface_hub.errors import StrictDataclassFieldValidationError
+
+    from vllm.config.model import _clear_sliding_window
+
+    @strict
+    @dataclass
+    class StrictConfig:
+        sliding_window: int = 512
+
+    config = StrictConfig()
+    with pytest.raises(StrictDataclassFieldValidationError):
+        config.sliding_window = None
+
+    _clear_sliding_window(config)
+    assert config.sliding_window is None
+
+
 def test_get_pooling_config():
     model_id = "sentence-transformers/all-MiniLM-L12-v2"
     model_config = ModelConfig(model_id)

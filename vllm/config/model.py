@@ -908,7 +908,7 @@ class ModelConfig:
         # capped to 0.
         if self.get_sliding_window() == 0:
             self.disable_sliding_window = True
-            self.hf_text_config.sliding_window = None
+            _clear_sliding_window(self.hf_text_config)
 
         self.original_max_model_len = self.max_model_len
         self.max_model_len = self.get_and_verify_max_len(self.max_model_len)
@@ -1009,7 +1009,7 @@ class ModelConfig:
         if self.disable_sliding_window:
             # Set after get_and_verify_max_len to ensure that max_model_len
             # can be correctly capped to sliding window size
-            self.hf_text_config.sliding_window = None
+            _clear_sliding_window(self.hf_text_config)
 
         # Avoid running try_verify_and_update_config multiple times
         self.config_updated = False
@@ -2851,6 +2851,18 @@ def _get_head_dtype(
         return dtype
     else:
         raise ValueError(f"Unknown dtype: {head_dtype}")
+
+
+def _clear_sliding_window(hf_config: PreTrainedConfig) -> None:
+    """Disable sliding window attention in an HF config.
+
+    transformers v5 configs are strict dataclasses: `__setattr__` validates
+    declared field types and rejects `None` for fields annotated as `int`
+    (Gemma 4 declares `sliding_window` as `int`), while vLLM uses `None`
+    to mean a disabled window. Write the attribute directly so the value
+    reaches the rest of vLLM.
+    """
+    object.__setattr__(hf_config, "sliding_window", None)
 
 
 def _get_and_verify_max_len(
