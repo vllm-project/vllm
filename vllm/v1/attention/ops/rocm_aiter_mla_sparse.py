@@ -1093,7 +1093,7 @@ def rocm_fp8_mqa_logits(
         from aiter.ops.flydsl import flydsl_fp8_mqa_logits
 
         return flydsl_fp8_mqa_logits(
-            q, k_fp8, scale, weights, cu_seqlen_ks, cu_seqlen_ke
+            q, k_fp8, scale, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=False
         )
 
     if get_cdna_version() >= 4 and rocm_aiter_ops.is_enabled():
