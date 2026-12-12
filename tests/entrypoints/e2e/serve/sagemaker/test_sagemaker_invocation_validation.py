@@ -11,6 +11,7 @@ from tests.utils import RemoteOpenAIServer
 from .conftest import MODEL_NAME_SMOLLM
 
 EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L12-v2"
+DECISIONS_MODEL_NAME = "Qwen/Qwen3-0.6B"
 
 CHAT_BODY = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
 COMPLETION_BODY = {"prompt": "hi", "max_tokens": 1}
@@ -78,3 +79,48 @@ def test_invalid_field_of_lower_priority_type_is_reported(embedding_server):
     error = _invocation_error(embedding_server, {**RERANK_BODY, "top_n": "x"})
 
     assert error["param"] == "body.top_n"
+
+
+@pytest.fixture(scope="module")
+def decisions_server():
+    args = [
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "1024",
+        "--enforce-eager",
+        "--max-num-seqs",
+        "32",
+    ]
+    with RemoteOpenAIServer(DECISIONS_MODEL_NAME, args) as remote_server:
+        yield remote_server
+
+
+def test_invocations_routes_structured_decisions(decisions_server):
+    """A `/invocations` body routes to the structured-decisions (systemone) API.
+
+    SageMaker only calls `/invocations`, so systemone is reachable only if its
+    request type is registered in the dispatcher. A `state`/`questions` body is
+    disjoint from the chat/completion/pooling types, so a structured-decision
+    response proves it routed to the decisions handler; this fails if that
+    registration is dropped from the dispatcher.
+    """
+    response = requests.post(
+        decisions_server.url_for("invocations"),
+        json={
+            "model": DECISIONS_MODEL_NAME,
+            "state": "The package arrived broken.",
+            "questions": {
+                "sentiment": {
+                    "type": "choice",
+                    "instructions": "Classify sentiment.",
+                    "criteria": {"positive": None, "negative": None},
+                }
+            },
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["object"] == "structured_decision"
+    assert "sentiment" in body["answers"]
