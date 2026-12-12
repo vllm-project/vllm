@@ -1238,3 +1238,236 @@ def test_deferred_lookup_does_not_block_parked_load():
         scheduler_output = scheduler.schedule()
         assert req_a.status == RequestStatus.RUNNING
         assert scheduler_output.num_scheduled_tokens[req_a.request_id] > 0
+
+
+@pytest.mark.parametrize("num_tokens", range(128 + 1, 128 + 3 * 16 + 1))
+def test_recomputed_token_window_survives_remote_prefill(num_tokens: int):
+    """Verify that after remote prefill KV load for sliding-window models,
+    the recomputed last prompt token's sliding window never attends to
+    the null block (Issue #65550).
+    """
+    block_size = 16
+    window = 128
+    vllm_config = create_vllm_config(block_size=block_size, max_num_batched_tokens=512)
+    kv_cache_config = make_kv_cache_config(block_size, swa_enabled=True, sw_size=window)
+    scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
+    request = create_request(
+        request_id=1,
+        block_size=block_size,
+        num_tokens=num_tokens,
+        do_remote_prefill=True,
+    )
+    scheduler.add_request(request)
+
+    # Step 1: Blocks NIXL writes are allocated; request waits for remote KV transfer.
+    scheduler_output = scheduler.schedule()
+    scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
+
+    # Step 2: The load finishes.
+    scheduler_output = scheduler.schedule()
+    model_runner_output = copy.deepcopy(EMPTY_MODEL_RUNNER_OUTPUT)
+    model_runner_output.kv_connector_output = KVConnectorOutput(
+        finished_recving={request.request_id}
+    )
+    scheduler.update_from_output(scheduler_output, model_runner_output)
+
+    # Step 3: Decoder recomputes the last prompt token (N - 1)
+    # to sample the first token.
+    scheduler_output = scheduler.schedule()
+    (new_request,) = scheduler_output.scheduled_new_reqs
+    assert new_request.num_computed_tokens == num_tokens - 1
+
+    # Its sliding window reads positions num_tokens - window to num_tokens - 1.
+    sliding_window_table = new_request.block_ids[1]
+    null_block = scheduler.kv_cache_manager.block_pool.null_block.block_id
+    oldest = num_tokens - window
+    msg = (
+        f"N={num_tokens}: recomputed token at {num_tokens - 1} reads {oldest},"
+        f" in block {oldest // block_size} of {sliding_window_table}"
+    )
+    assert sliding_window_table[oldest // block_size] != null_block, msg
+
+
+@pytest.mark.parametrize("num_tokens", range(128 + 1, 128 + 3 * 16 + 1))
+def test_reverse_pull_recomputed_token_window_survives_sliding_window(num_tokens: int):
+    """Verify that bidirectional reverse pull (D -> P) on the prefill node
+    also caps the async load at prompt_len - 1 for sliding-window models so
+    the recomputed token's window never reads the null block.
+    """
+    block_size = 16
+    window = 128
+    vllm_config = create_vllm_config(
+        block_size=block_size,
+        max_num_batched_tokens=512,
+        kv_connector_extra_config={
+            "bidirectional_kv_xfer": True,
+            "kv_recompute_threshold": 0,
+        },
+    )
+    kv_cache_config = make_kv_cache_config(block_size, swa_enabled=True, sw_size=window)
+    kv_cache_config.hash_block_size = block_size
+    scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
+
+    num_remote_blocks = num_tokens // block_size + 2
+    request = create_request(
+        request_id=1,
+        block_size=block_size,
+        num_tokens=num_tokens,
+        do_remote_decode=True,
+    )
+    request.kv_transfer_params.update(
+        remote_block_ids=[list(range(num_remote_blocks))],
+        remote_num_tokens=num_remote_blocks * block_size,
+        remote_engine_id="decode-engine",
+        remote_request_id="decode-1",
+        remote_host="decode-host",
+        remote_port=5678,
+    )
+    scheduler.add_request(request)
+
+    # Step 1: P-side reverse pull allocates blocks and waits for remote KV.
+    scheduler_output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
+
+    # Step 2: Reverse pull completes.
+    scheduler_output = scheduler.schedule()
+    model_runner_output = copy.deepcopy(EMPTY_MODEL_RUNNER_OUTPUT)
+    model_runner_output.kv_connector_output = KVConnectorOutput(
+        finished_recving={request.request_id}
+    )
+    scheduler.update_from_output(scheduler_output, model_runner_output)
+
+    # Step 3: P-side executes the remaining token; its sliding window must be intact.
+    scheduler_output = scheduler.schedule()
+    (new_request,) = scheduler_output.scheduled_new_reqs
+    pos = new_request.num_computed_tokens
+    sliding_window_table = new_request.block_ids[1]
+    null_block = scheduler.kv_cache_manager.block_pool.null_block.block_id
+    oldest = pos - window + 1
+    msg = (
+        f"N={num_tokens} prompt={request.num_prompt_tokens} recomputes {pos},"
+        f" reads {oldest}, table {sliding_window_table}"
+    )
+    assert sliding_window_table[oldest // block_size] != null_block, msg
+
+
+@pytest.mark.parametrize("connector", ["NixlConnector", "MooncakeConnector"])
+@pytest.mark.parametrize("num_tokens", [142, 143, 144, 159, 160, 175])
+def test_producer_retains_sliding_window_block_at_finish(
+    connector: str, num_tokens: int
+):
+    """Verify that on P-side completion for sliding-window models, the connector
+    retains the block covering N - W via get_num_finished_retained_tokens()
+    without truncating request.num_prompt_tokens (#65550).
+    """
+    block_size = 16
+    window = 128
+    vllm_config = create_vllm_config(
+        block_size=block_size,
+        max_num_batched_tokens=512,
+        kv_connector=connector,
+        kv_role="kv_producer",
+    )
+    kv_cache_config = make_kv_cache_config(block_size, swa_enabled=True, sw_size=window)
+    scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
+
+    request = create_request(
+        request_id=1,
+        block_size=block_size,
+        num_tokens=num_tokens,
+        do_remote_decode=True,
+    )
+    if connector == "MooncakeConnector":
+        request.kv_transfer_params["transfer_id"] = "xfer-1"
+    scheduler.add_request(request)
+
+    scheduler_output = scheduler.schedule()
+    assert request.num_prompt_tokens == num_tokens
+    output = create_model_runner_output([request])
+    output.sampled_token_ids = [[0]]
+    scheduler.update_from_output(scheduler_output, output)
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+
+    # Blocks are held for async send after _connector_finished(); verify the
+    # sliding-window block for position N - W was retained and not replaced
+    # with null_block.
+    blocks = scheduler.kv_cache_manager.get_blocks(request.request_id)
+    sliding_window_table = [b.block_id for b in blocks.blocks[1]]
+    null_block = scheduler.kv_cache_manager.block_pool.null_block.block_id
+    oldest = num_tokens - window
+    assert sliding_window_table[oldest // block_size] != null_block, (
+        f"{connector} N={num_tokens}: block {oldest // block_size} "
+        f"for position {oldest} was freed in {sliding_window_table}"
+    )
+
+
+@pytest.mark.parametrize("connector", ["NixlConnector", "MooncakeConnector"])
+@pytest.mark.parametrize("num_tokens", [100, 143, 144, 175])
+def test_sliding_window_producer_trailing_multimodal_finishes(
+    connector: str, num_tokens: int
+):
+    """Regression test: P-side must not truncate sliding-window prompts when
+    disable_chunked_mm_input=True and a multimodal placeholder spans to the end
+    of the prompt; finish-time block retention must still preserve N - W.
+    """
+    from vllm.multimodal.inputs import (
+        MultiModalFeatureSpec,
+        MultiModalKwargsItem,
+        PlaceholderRange,
+    )
+
+    block_size = 16
+    window = 128
+    vllm_config = create_vllm_config(
+        model="llava-hf/llava-1.5-7b-hf",
+        block_size=block_size,
+        max_num_batched_tokens=1024,
+        max_model_len=2048,
+        kv_connector=connector,
+        kv_role="kv_both",
+    )
+    vllm_config.scheduler_config.disable_chunked_mm_input = True
+    kv_cache_config = make_kv_cache_config(block_size, swa_enabled=True, sw_size=window)
+    kv_cache_config.hash_block_size = block_size
+    scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
+
+    request = create_request(
+        request_id=1,
+        num_tokens=num_tokens,
+        block_size=block_size,
+        do_remote_decode=True,
+    )
+    if connector == "MooncakeConnector":
+        request.kv_transfer_params["transfer_id"] = "xfer-mm-1"
+    request.mm_features = [
+        MultiModalFeatureSpec(
+            data=MultiModalKwargsItem.dummy(),
+            mm_position=PlaceholderRange(offset=1, length=num_tokens - 1),
+            identifier="image",
+            modality="image",
+        )
+    ]
+    scheduler.add_request(request)
+
+    for _ in range(num_tokens):
+        if request.is_finished():
+            break
+        scheduler_output = scheduler.schedule()
+        scheduled = request.request_id in scheduler_output.num_scheduled_tokens
+        output = create_model_runner_output([request] if scheduled else [])
+        if scheduled and request.num_computed_tokens < request.num_prompt_tokens:
+            output.sampled_token_ids = [[]]
+        scheduler.update_from_output(scheduler_output, output)
+
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED, (
+        f"{connector} prefill stalled at {request.num_computed_tokens} of "
+        f"{request.num_prompt_tokens} tokens"
+    )
+    assert request.num_prompt_tokens == num_tokens
+    if num_tokens > window:
+        blocks = scheduler.kv_cache_manager.get_blocks(request.request_id)
+        sliding_window_table = [b.block_id for b in blocks.blocks[1]]
+        null_block = scheduler.kv_cache_manager.block_pool.null_block.block_id
+        oldest = num_tokens - window
+        assert sliding_window_table[oldest // block_size] != null_block
