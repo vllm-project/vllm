@@ -596,6 +596,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.model_config.mrope_num_dims,
             )
 
+        if envs.VLLM_ROCM_USE_STREAMED_PP_TRANSPORT:
+            assert self.pp_handler is not None
+            schema = self.intermediate_tensors
+            if schema is None:
+                schema = self.model.make_empty_intermediate_tensors(
+                    batch_size=self.max_num_tokens,
+                    dtype=self.model_config.dtype,
+                    device=torch.device("meta"),
+                )
+            enabled = self.pp_handler.init_activation_transport(
+                schema=schema,
+                chunk_tokens=self.max_num_tokens,
+            )
+            if enabled:
+                logger.info(
+                    "Enabled streamed BF16 PP transport with %d-token chunks",
+                    self.max_num_tokens,
+                )
+
         get_offloader().post_init()
 
         if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
@@ -2585,6 +2604,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def shutdown(self) -> None:
         """Release GPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
+        if self.pp_handler is not None:
+            self.pp_handler.drain_activation_transport()
         if self.eplb_state is not None:
             self.eplb_state.stop_async_loop()
         torch.accelerator.synchronize()

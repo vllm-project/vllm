@@ -6,10 +6,11 @@ import copy
 import gc
 import os
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
+from functools import partial
 from types import NoneType
 from typing import TYPE_CHECKING, Any
 
@@ -58,7 +59,13 @@ from vllm.distributed.parallel_state import (
     resume_device_comms,
     suspend_device_comms,
 )
-from vllm.distributed.pp_transport import PPTransport
+from vllm.distributed.pp_transport import (
+    AsyncIntermediateTensors,
+    IntermediateTensorSpec,
+    PPTransport,
+    check_intermediate_tensors,
+    intermediate_tensor_specs,
+)
 from vllm.distributed.utils import all_reduce_int
 from vllm.distributed.weight_transfer import (
     WeightTransferEngine,
@@ -203,6 +210,7 @@ if TYPE_CHECKING:
     from vllm.device_allocator.sleep_mode_backend import SleepModeBackend
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.pp_utils import PPActivationTransport
 
 
 # Above PyTorch's 20 MiB segment for 1-10 MiB requests: at 20 a freed segment
@@ -258,7 +266,18 @@ class Worker(WorkerBase):
         self.profiler_config = vllm_config.profiler_config
         self._validate_profiler_config()
 
-        # Chosen by VLLM_PP_TRANSPORT in load_model; None without PP.
+        if envs.VLLM_ROCM_USE_STREAMED_PP_TRANSPORT:
+            if not current_platform.is_rocm():
+                raise ValueError("Streamed PP transport is only supported on ROCm")
+            if self.parallel_config.pipeline_parallel_size <= 1:
+                raise ValueError("Streamed PP transport requires PP > 1")
+            if self.parallel_config.tensor_parallel_size != 1:
+                raise ValueError("Streamed PP transport currently requires TP=1")
+            if self.model_config.dtype != torch.bfloat16:
+                raise ValueError("Streamed PP transport requires BF16 activations")
+        self._pp_recv_specs: dict[str, IntermediateTensorSpec] = {}
+        # Chosen by VLLM_PP_TRANSPORT in load_model; None without PP or when the
+        # streamed ROCm transport carries the activations.
         self._pp_transport: PPTransport | None = None
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
@@ -329,6 +348,7 @@ class Worker(WorkerBase):
         return set(storage.values()) - preserved
 
     def sleep(self, level: int = 1) -> None:
+        self._drain_pp_activation_transport()
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
 
@@ -657,7 +677,11 @@ class Worker(WorkerBase):
                 format_gib(self.requested_memory),
             )
 
-        if self._pp_transport is None:
+        if self._get_pp_activation_transport() is not None:
+            self._pp_recv_specs = intermediate_tensor_specs(
+                self.model_runner.intermediate_tensors, frozenset()
+            )
+        elif self._pp_transport is None:
             # After init_device, so memory profiling counts its buffers.
             from vllm.distributed.pp_transport import create_pp_transport
 
@@ -678,10 +702,16 @@ class Worker(WorkerBase):
                 self.model_runner.get_model(),
             )
 
-        # Preserve parallel weight loading, then use serving's thread count
-        # for profiling and compilation so Dynamo's global-state guards remain
-        # valid when requests arrive.
         set_torch_threads_for_runtime()
+
+    def _get_pp_activation_transport(self) -> "PPActivationTransport | None":
+        pp_handler = getattr(self.model_runner, "pp_handler", None)
+        return None if pp_handler is None else pp_handler.activation_transport
+
+    def _drain_pp_activation_transport(self) -> None:
+        pp_handler = getattr(self.model_runner, "pp_handler", None)
+        if pp_handler is not None:
+            pp_handler.drain_activation_transport()
 
     def update_config(self, overrides: dict[str, Any]) -> None:
         """Apply config overrides to the worker, its model runner and the
@@ -1545,9 +1575,47 @@ class Worker(WorkerBase):
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
+        num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        activation_transport = self._get_pp_activation_transport()
+        all_gather_tensors: dict[str, bool] = {}
+        use_fixed_pp_transport = (
+            forward_pass
+            and activation_transport is not None
+            and activation_transport.can_transfer(
+                num_scheduled_tokens,
+                all_gather_tensors,
+            )
+        )
+
         if forward_pass and not get_pp_group().is_first_rank:
-            assert self._pp_transport is not None
-            intermediate_tensors = self._pp_transport.recv(get_pp_group())
+            if activation_transport is None:
+                assert self._pp_transport is not None
+                intermediate_tensors = self._pp_transport.recv(get_pp_group())
+            else:
+                tensor_dict: dict[str, Any] | None
+                comm_postprocess: list[Callable[[], None]]
+                if use_fixed_pp_transport:
+                    tensor_dict, comm_handles = activation_transport.receive()
+                    comm_postprocess = []
+                else:
+                    tensor_dict, comm_handles, comm_postprocess = (
+                        get_pp_group().irecv_tensor_dict(
+                            all_gather_group=get_tp_group(),
+                            all_gather_tensors=all_gather_tensors,
+                        )
+                    )
+                assert tensor_dict is not None
+                # After the postprocessing that all-gathers and reshapes the tensors.
+                comm_postprocess.append(
+                    partial(
+                        check_intermediate_tensors, tensor_dict, self._pp_recv_specs
+                    )
+                )
+                intermediate_tensors = AsyncIntermediateTensors(
+                    tensor_dict,
+                    comm_handles=comm_handles,
+                    comm_postprocess=comm_postprocess,
+                )
 
         with self.annotate_profile(scheduler_output):
             output = self.model_runner.execute_model(
@@ -1567,8 +1635,18 @@ class Worker(WorkerBase):
             and not get_pp_group().is_last_rank
         )
 
-        assert self._pp_transport is not None
-        self._pp_transport.send(output.tensors, get_pp_group())
+        if use_fixed_pp_transport:
+            assert activation_transport is not None
+            activation_transport.send(output.tensors)
+        elif activation_transport is not None:
+            activation_transport.send_generic(
+                output.tensors,
+                all_gather_group=get_tp_group(),
+                all_gather_tensors=all_gather_tensors,
+            )
+        else:
+            assert self._pp_transport is not None
+            self._pp_transport.send(output.tensors, get_pp_group())
 
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()
@@ -1903,6 +1981,8 @@ class Worker(WorkerBase):
             eplb_state.stop_async_loop()
 
         gc.unfreeze()
+
+        self._drain_pp_activation_transport()
 
         # has_kv_transfer_group can be None during interpreter shutdown.
         if ensure_kv_transfer_shutdown is not None:

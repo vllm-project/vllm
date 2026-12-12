@@ -8,8 +8,10 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import torch
 
 from vllm.distributed.pp_transport import NcclBroadcast, PPBroadcast
+from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu import pp_utils
 
 
@@ -34,6 +36,76 @@ def _batch(
             np.array(max_seq_len, dtype=np.int32) if max_seq_len is not None else None
         ),
     )
+
+
+def test_activation_transport_rejects_non_bf16_schema() -> None:
+    schema = IntermediateTensors({"hidden_states": torch.empty(8, 16)})
+    with pytest.raises(ValueError, match="Expected BF16"):
+        pp_utils.PPActivationTransport(
+            schema,
+            chunk_tokens=8,
+            ring_size=2,
+            device=torch.device("cpu"),
+        )
+
+
+def test_activation_transport_full_chunk_and_override_gate() -> None:
+    transport = pp_utils.PPActivationTransport.__new__(pp_utils.PPActivationTransport)
+    transport.chunk_tokens = 8
+    transport.keys = ("hidden_states", "residual")
+
+    assert transport.can_transfer(8, {})
+    assert not transport.can_transfer(7, {})
+    assert not transport.can_transfer(8, {"residual": False})
+
+
+def test_activation_transport_falls_back_on_cross_rank_schema_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    group = Mock(world_size=2, cpu_group=object())
+    monkeypatch.setattr(pp_utils, "get_pp_group", lambda: group)
+
+    def all_gather_object(descriptors, descriptor, group):
+        descriptors[:] = [descriptor, (("residual", (8, 16), torch.bfloat16, True),)]
+
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        all_gather_object,
+    )
+    handler = pp_utils.PPHandler.__new__(pp_utils.PPHandler)
+    handler.device = torch.device("cpu")
+    handler.activation_transport = None
+    schema = IntermediateTensors(
+        {
+            "hidden_states": torch.empty(8, 16, dtype=torch.bfloat16),
+        }
+    )
+
+    assert not handler.init_activation_transport(schema, chunk_tokens=8)
+    assert handler.activation_transport is None
+
+
+def test_activation_transport_drain_and_reap() -> None:
+    transport = pp_utils.PPActivationTransport.__new__(pp_utils.PPActivationTransport)
+    ring_work = Mock()
+    metadata_work = Mock()
+    generic_work = Mock()
+    generic_work.is_completed.return_value = True
+    transport.send_work = [[ring_work], None]
+    transport.generic_send_work = [[metadata_work, generic_work]]
+    transport.group = Mock()
+
+    transport._reap_generic_send_work()
+    ring_work.wait.assert_not_called()
+    metadata_work.wait.assert_called_once_with()
+    generic_work.wait.assert_called_once_with()
+
+    transport.drain()
+    ring_work.wait.assert_called_once_with()
+    transport.group.drain_pending_isends.assert_called_once_with()
+    assert transport.send_work == [None, None]
+    assert transport.generic_send_work == []
 
 
 def test_excludes_non_final_prefill_chunks():
