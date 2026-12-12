@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
@@ -151,6 +152,48 @@ def test_mixed_precision_resolves_each_expert_group(monkeypatch):
         )
         assert result is factory.return_value
         factory.assert_called_once_with(*args)
+
+
+def test_unquantized_experts_take_composed_online_quantization(monkeypatch):
+    """--quantization-config also reaches expert groups that the checkpoint
+    leaves in BF16, such as an MTP head's. Quantized groups keep theirs."""
+    quant = moe_experts.ModelOptMixedPrecisionConfig.from_config(
+        {
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "model.language_model.layers.0.moe.experts": {
+                    "quant_algo": "NVFP4",
+                    "group_size": 16,
+                },
+            },
+        }
+    )
+    online = moe_experts.OnlineQuantizationConfig(
+        QuantizationConfigArgs(moe="fp8_per_tensor")
+    )
+    quant.online_quantization_config = online
+    monkeypatch.setattr(moe_experts.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        moe_experts.current_platform, "has_device_capability", lambda _: True
+    )
+    monkeypatch.setattr(moe_experts.current_platform, "supports_fp8", lambda: True)
+    config = _moe_config()
+    nvfp4 = Mock()
+    monkeypatch.setattr(moe_experts, "NemotronShortcutModelOptNvFp4MoEMethod", nvfp4)
+    select = moe_experts.NemotronShortcutRoutedExperts._get_quant_method
+    layer, head = SimpleNamespace(), "model.mtp.layers.0.block.moe.experts"
+    target = "language_model.model.layers.0.moe.experts"
+    assert select(layer, target, quant, config) is nvfp4.return_value
+    method = select(layer, head, quant, config)
+    assert isinstance(method, moe_experts._Fp8OnlineMoEBase)
+    assert method.experts_cls is moe_experts.NemotronShortcutFp8TritonExperts
+    assert head in online.quantized_layers
+    # An explicit target on a quantized group is refused, not ignored.
+    quant.online_quantization_config = moe_experts.OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"*moe.experts": "fp8_per_tensor"})
+    )
+    with pytest.raises(NotImplementedError, match="serialized"):
+        select(layer, target, quant, config)
 
 
 @pytest.mark.parametrize("flashinfer", [False, True])
