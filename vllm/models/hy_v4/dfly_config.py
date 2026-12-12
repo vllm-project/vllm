@@ -187,7 +187,7 @@ def _derive_dfly_config(
     config.num_nextn_predict_layers = 0
     config.n_predict = 0
     config.mlp_layer_types = ["dense"] * num_layers
-    config.layer_types = ["deepseek_sparse_attention"] * num_layers
+    config.layer_types = ["indexed_attention"] * num_layers
     config.indexer_types = ["full"] * num_layers
     return config
 

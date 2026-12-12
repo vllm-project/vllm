@@ -8,6 +8,8 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.config import get_current_vllm_config_or_none
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FUSED_MOE_UNQUANTIZED_CONFIG,
@@ -36,6 +38,11 @@ if TYPE_CHECKING:
     from aiter import ActivationType
 
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+logger = init_logger(__name__)
+
+
+_FP8_WEIGHT_KEYS = (kFp8Static128BlockSym, kFp8StaticTensorSym, kFp8StaticChannelSym)
 
 
 class AiterQuantType(IntEnum):
@@ -333,7 +340,9 @@ def derive_aiter_quant_type(quant_config: FusedMoEQuantConfig) -> AiterQuantType
 
 
 def mxfp4_w4a16_extra_kwargs(
-    quant_config: FusedMoEQuantConfig, moe_config: FusedMoEConfig
+    quant_config: FusedMoEQuantConfig,
+    moe_config: FusedMoEConfig,
+    use_mxfp8: bool = False,
 ) -> dict:
     """`AiterMxfp4Experts._extra_fused_moe_kwargs` for callers that bypass it."""
     if not quant_config.use_mxfp4_w4a16:
@@ -356,11 +365,10 @@ def mxfp4_w4a16_extra_kwargs(
         "bias1": quant_config.w1_bias,
         "bias2": quant_config.w2_bias,
     }
-    if quant_config.deferred_activation_key == kMxfp8Dynamic:
-        # Must match what a MoRI MXFP8 dispatch hands over.
-        from aiter import dtypes
-
-        kwargs["q_dtype_a"] = dtypes.fp8
+    if moe_config.activation != MoEActivation.SITU and (
+        use_mxfp8 or quant_config.deferred_activation_key == kMxfp8Dynamic
+    ):
+        kwargs["q_dtype_a"] = kMxfp8Dynamic.dtype
     return kwargs
 
 
@@ -538,6 +546,24 @@ class AiterExperts(mk.FusedMoEExpertsModular):
     def is_supported_config(
         cls, moe_config, weight_key, activation_key, activation_format
     ):
+        # Checked first and by weight scheme, so that every FP8 class of the
+        # backend reports it and it is the reason shown for a rejected backend.
+        if (
+            weight_key in _FP8_WEIGHT_KEYS
+            and moe_config.swiglu_limit is not None
+            and moe_config.activation == MoEActivation.SILU
+            and rocm_aiter_ops.is_fused_moe_enabled()
+            and not rocm_aiter_ops.fused_moe_fp8_applies_swiglu_limit()
+        ):
+            logger.warning_once(
+                "AITER FP8 MoE is not used: applying swiglu_limit=%s needs AITER "
+                "v0.1.30 or newer (ROCm/aiter#7019).",
+                moe_config.swiglu_limit,
+            )
+            return False, (
+                "kernel does not support the SwiGLU clamp for FP8 before AITER "
+                "v0.1.30 (ROCm/aiter#7019)"
+            )
         is_supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
@@ -794,8 +820,108 @@ class AiterFp8ChannelExperts(AiterExperts):
 
 
 class AiterMxfp4Experts(AiterExperts):
-    """MXFP4-quantized weights, with either unquantized (bf16/fp16) or
-    MXFP4-quantized dynamic activations. gfx950-only (not gfx1250)."""
+    """MXFP4 weights with AITER's default activation policy, or separated
+    MXFP4 activations. gfx950-only (not gfx1250)."""
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        assert activation_key != kMxfp4Dynamic, (
+            "W4A4 weights are converted by the gpt-oss converter"
+        )
+        # Initially introduced for DeepSeekV4
+        num_experts = w13_weight.shape[0]
+
+        if w13_bias is not None:
+            w13_bias = w13_bias.data.to(torch.float32)
+        if w2_bias is not None:
+            w2_bias = w2_bias.data.to(torch.float32)
+
+        if layer.moe_config.activation == MoEActivation.SITU:
+            from aiter.utility.fp4_utils import e8m0_shuffle
+
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            fp4_dtype = torch.float4_e2m1fn_x2
+            e8m0_dtype = torch.float8_e8m0fnu
+            guinterleave = rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
+            w13 = rocm_aiter_ops.shuffle_weight_a16w4(
+                w13_weight.data.view(fp4_dtype), 16, guinterleave
+            )
+            w2 = rocm_aiter_ops.shuffle_weight_a16w4(
+                w2_weight.data.view(fp4_dtype), 16, False
+            )
+            w13_scale_raw = w13_weight_scale.data.view(e8m0_dtype)
+            w2_scale_raw = w2_weight_scale.data.view(e8m0_dtype)
+            w13_scale = rocm_aiter_ops.shuffle_scale_a16w4(
+                w13_scale_raw.view(-1, w13_scale_raw.shape[-1]),
+                num_experts,
+                guinterleave,
+            )
+            w2_scale = e8m0_shuffle(w2_scale_raw.view(-1, w2_scale_raw.shape[-1]))
+            w13.is_shuffled = True
+            w2.is_shuffled = True
+            return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
+
+        from aiter.ops.shuffle import shuffle_scale as _shuf_s
+        from aiter.ops.shuffle import shuffle_weight as _shuf_w
+
+        # DeepSeek V4.1 a4w4 uses ATOM's SEPARATED gate/up layout instead of
+        # the default INTERLEAVE shuffle (INTERLEAVE + fp4x2 has no tuned
+        # kernel and produces garbage output). Must match GateMode.SEPARATED
+        # in rocm_aiter_moe.py.
+        is_guinterleave = not layer.moe_config.use_mxfp4_w4a4_dsv4
+
+        w13_weight = torch.nn.Parameter(
+            _shuf_w(
+                w13_weight.data.view(torch.float4_e2m1fn_x2),
+                is_guinterleave=is_guinterleave,
+                gate_up=True,
+            ),
+            requires_grad=False,
+        )
+        shuffled_w13_scale = _shuf_s(
+            w13_weight_scale.reshape(-1, w13_weight_scale.shape[-1]),
+            num_experts,
+            is_guinterleave,
+            True,
+        )
+
+        w2_weight = torch.nn.Parameter(
+            _shuf_w(
+                w2_weight.data.view(torch.float4_e2m1fn_x2),
+                is_guinterleave=is_guinterleave,
+                gate_up=False,
+            ),
+            requires_grad=False,
+        )
+        # use_gu_interleave
+        shuffled_w2_scale = _shuf_s(
+            w2_weight_scale.reshape(-1, w2_weight_scale.shape[-1]),
+            num_experts,
+            is_guinterleave,
+            False,
+        )
+
+        w13_weight.is_shuffled = True
+        w2_weight.is_shuffled = True
+
+        return (
+            w13_weight,
+            w2_weight,
+            shuffled_w13_scale,
+            shuffled_w2_scale,
+            w13_bias,
+            w2_bias,
+        )
 
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
 
@@ -814,8 +940,71 @@ class AiterMxfp4Experts(AiterExperts):
             return False
         return on_gfx950() and not on_gfx1250()
 
+    @staticmethod
+    def _uses_fixed_mxfp8(moe_config: FusedMoEConfig) -> bool:
+        """Whether this model defaults to MXFP8 activation."""
+        if (
+            moe_config.activation == MoEActivation.SITU
+            or moe_config.use_mxfp4_w4a4_dsv4
+        ):
+            return False
+        vllm_config = get_current_vllm_config_or_none()
+        model_config = vllm_config.model_config if vllm_config is not None else None
+        hf_config = getattr(model_config, "hf_config", None)
+        # GPT-OSS keeps the token-count heuristic, including with online MXFP4.
+        return getattr(hf_config, "model_type", None) != "gpt_oss"
+
+    @staticmethod
+    def is_supported_config(
+        cls,
+        moe_config: FusedMoEConfig,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+        activation_format: mk.FusedMoEActivationFormat,
+    ) -> tuple[bool, str | None]:
+        supported, reason = super().is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
+        if not supported:
+            return supported, reason
+        executed_key = cls.executed_activation_key(weight_key, activation_key)
+        # This class also implements the distinct MXFP4-activation backend.
+        if executed_key != kMxfp4Dynamic:
+            fixed_mxfp8 = cls._uses_fixed_mxfp8(moe_config)
+            if executed_key is None and fixed_mxfp8:
+                return False, "interleaved MXFP4 MoE uses MXFP8 for this model"
+            if executed_key == kMxfp8Dynamic and not fixed_mxfp8:
+                return False, "this model or layout keeps its AITER activation policy"
+        return True, None
+
     def _extra_fused_moe_kwargs(self) -> dict:
         return mxfp4_w4a16_extra_kwargs(self.quant_config, self.moe_config)
+
+
+class AiterMxfp4Mxfp8Experts(AiterMxfp4Experts):
+    """Interleaved MXFP4 weights with MXFP8 activations from AITER or MoRI."""
+
+    @staticmethod
+    def executed_activation_key(
+        weight_key: QuantKey | None, activation_key: QuantKey | None
+    ) -> QuantKey | None:
+        # The oracle still ranks this variant as it did the legacy backend.
+        return kMxfp8Dynamic if activation_key is None else activation_key
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return (
+            activation_key == kMxfp8Dynamic
+            and AiterMxfp4Experts._supports_quant_scheme(weight_key, None)
+        )
+
+    def _extra_fused_moe_kwargs(self) -> dict:
+        return mxfp4_w4a16_extra_kwargs(
+            self.quant_config, self.moe_config, use_mxfp8=True
+        )
 
 
 @lru_cache(maxsize=1)

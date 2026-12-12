@@ -266,6 +266,33 @@ def test_parse_video_preserves_positive_stride_numpy_array():
     assert items.get(0) is view
 
 
+@pytest.mark.parametrize("orig_sr", [None, 16000, 48000])
+@pytest.mark.skip_global_cleanup
+def test_parse_audio_normalizes_negative_strides(orig_sr):
+    """Reversed NumPy audio is contiguous before resampling and HF processors."""
+    audio = np.linspace(-1, 1, 480, dtype=np.float32)
+    flipped = np.flip(audio)
+    data = flipped if orig_sr is None else (flipped, orig_sr)
+
+    parser = MultiModalDataParser(target_sr=16000)
+    parsed = parser.parse_mm_data({"audio": data})["audio"].get(0)
+
+    assert all(stride >= 0 for stride in parsed.strides)
+    if orig_sr != 48000:
+        assert parsed.flags.c_contiguous
+        np.testing.assert_array_equal(parsed, flipped)
+
+
+@pytest.mark.skip_global_cleanup
+def test_parse_audio_preserves_positive_stride_numpy_array():
+    """Positive-stride arrays remain zero-copy through audio parsing."""
+    view = np.zeros(480, dtype=np.float32)[::2]
+
+    items = MultiModalDataParser().parse_mm_data({"audio": view})["audio"]
+
+    assert items.get(0) is view
+
+
 @pytest.mark.parametrize(
     "frame",
     [

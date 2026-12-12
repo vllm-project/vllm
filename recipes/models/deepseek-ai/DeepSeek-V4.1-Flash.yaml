@@ -1088,7 +1088,7 @@ presets:
     workload: "Agentic (InferenceX AgentX)"
     description: "TP8 with resident Engram tables, TP4 with monokernel and host Engram, and TP2 with host Engram and smaller scheduler and graph budgets; six concurrency points per topology."
     source: { label: "InferenceX #4617", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/4617", key: "dsv41flash-fp4-mi325x-vllm-agentic-dspark", revision: 7c375027a3cd50f63153222fa6eb7069ee86d3b4 }
-    image: "vllm/vllm-openai-rocm:nightly-rocm100-edad8b03c5285a1c12e7e4f83c1af709b319a01b@sha256:009169c114af5b15e25eddc808afb3c1fc3f12c94e746472b16f39fcf39cd716"
+    image: "vllm/vllm-openai-rocm:nightly-rocm101-f07ca06331e194be6b7ef56504f38a0f258535ee@sha256:9568bcda8769922d290d1f7430213e2cccf9dcd0f7cabc7c9e72135ca4d0656a"
     select:
       frontend: rust
       features: { tool_calling: true, reasoning: true, spec_decoding: true, text_only: true, encoder_parallel: false }
@@ -1110,6 +1110,7 @@ presets:
     env:
       OMP_NUM_THREADS: "1"
       PYTHONUNBUFFERED: "1"
+      FLYDSL_RUNTIME_CACHE_DIR: "/root/.cache/flydsl"
     json_args:
       "--speculative-config":
         num_speculative_tokens: 5
@@ -1122,42 +1123,36 @@ presets:
         label: "1 (TP8)"
         concurrency: 1
         tp: 8
-        remove_args: ["--monokernel"]
         json_args:
           "--engram-config": { cpu_offload: false }
       tp8_c2:
         label: "2 (TP8)"
         concurrency: 2
         tp: 8
-        remove_args: ["--monokernel"]
         json_args:
           "--engram-config": { cpu_offload: false }
       tp8_c4:
         label: "4 (TP8)"
         concurrency: 4
         tp: 8
-        remove_args: ["--monokernel"]
         json_args:
           "--engram-config": { cpu_offload: false }
       tp8_c8:
         label: "8 (TP8)"
         concurrency: 8
         tp: 8
-        remove_args: ["--monokernel"]
         json_args:
           "--engram-config": { cpu_offload: false }
       tp8_c16:
         label: "16 (TP8)"
         concurrency: 16
         tp: 8
-        remove_args: ["--monokernel"]
         json_args:
           "--engram-config": { cpu_offload: false }
       tp8_c32:
         label: "32 (TP8)"
         concurrency: 32
         tp: 8
-        remove_args: ["--monokernel"]
         json_args:
           "--engram-config": { cpu_offload: false }
       tp4_c1:
@@ -1184,6 +1179,14 @@ presets:
       tp4_c32:
         label: "32 (TP4)"
         concurrency: 32
+        tp: 4
+      tp4_c64:
+        label: "64 (TP4)"
+        concurrency: 64
+        tp: 4
+      tp4_c48:
+        label: "48 (TP4)"
+        concurrency: 48
         tp: 4
       tp2_c1:
         label: "1 (TP2)"
@@ -1295,7 +1298,7 @@ presets:
     workload: "Agentic (InferenceX AgentX)"
     description: "TP8 with resident Engram tables and TP4 with host Engram; six concurrency points per topology."
     source: { label: "InferenceX #5058", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5058", key: "dsv41flash-fp4-mi300x-vllm-agentic-dspark", revision: 3df6aeb375cc662c8613f77b9b4e22dadc5b4032 }
-    image: "vllm/vllm-openai-rocm:nightly-rocm100-f5d93296c8ec82b7e7dabdb308d24d43cb1907bf@sha256:1b1b0c7c62d8ba3503d4f2e448795ed00e261bc73ad681f6811c3690613c7084"
+    image: "vllm/vllm-openai-rocm:nightly-rocm101-f07ca06331e194be6b7ef56504f38a0f258535ee@sha256:9568bcda8769922d290d1f7430213e2cccf9dcd0f7cabc7c9e72135ca4d0656a"
     select:
       frontend: rust
       features: { tool_calling: true, reasoning: true, spec_decoding: true, text_only: true, encoder_parallel: false }
@@ -1313,9 +1316,11 @@ presets:
       - "--max-cudagraph-capture-size"
       - "1024"
       - "--disable-uvicorn-access-log"
+      - "--monokernel"
     env:
       OMP_NUM_THREADS: "1"
       PYTHONUNBUFFERED: "1"
+      FLYDSL_RUNTIME_CACHE_DIR: "/root/.cache/flydsl"
     json_args:
       "--speculative-config":
         num_speculative_tokens: 5
@@ -1358,31 +1363,49 @@ presets:
         label: "32 (TP8)"
         concurrency: 32
         tp: 8
+      tp8_c28:
+        label: "28 (TP8)"
+        concurrency: 28
+        tp: 8
+      tp8_c24:
+        label: "24 (TP8)"
+        concurrency: 24
+        tp: 8
+      tp8_c20:
+        label: "20 (TP8)"
+        concurrency: 20
+        tp: 8
         json_args:
           "--engram-config": { cpu_offload: false }
       tp4_c1:
         label: "1 (TP4)"
+        remove_args: ["--monokernel"]
         concurrency: 1
         tp: 4
       tp4_c2:
         label: "2 (TP4)"
+        remove_args: ["--monokernel"]
         concurrency: 2
         tp: 4
       tp4_c4:
         label: "4 (TP4)"
+        remove_args: ["--monokernel"]
         concurrency: 4
         default: true
         tp: 4
       tp4_c8:
         label: "8 (TP4)"
+        remove_args: ["--monokernel"]
         concurrency: 8
         tp: 4
       tp4_c16:
         label: "16 (TP4)"
+        remove_args: ["--monokernel"]
         concurrency: 16
         tp: 4
       tp4_c32:
         label: "32 (TP4)"
+        remove_args: ["--monokernel"]
         concurrency: 32
         tp: 4
     runbook: |

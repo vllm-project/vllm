@@ -144,6 +144,126 @@ def _table(headers: list[str], rows: list[list[Any]]) -> str:
     )
 
 
+def _line_chart(
+    title: str,
+    xlabel: str,
+    labels: list[str],
+    series: dict[str, list[float | None]],
+    reference: tuple[str, float] | None = None,
+) -> str:
+    values = [
+        value for points in series.values() for value in points if value is not None
+    ]
+    if not values:
+        return ""
+    if reference:
+        values.append(reference[1])
+    ymax = max(max(values), 1) * 1.05
+    width = max(640, 60 * len(labels) + 95)
+
+    def x(index: int) -> float:
+        return 70 + (width - 95) * (index + 0.5) / len(labels)
+
+    def y(value: float) -> float:
+        return 205 - 175 * value / ymax
+
+    parts = [
+        f"<figure><figcaption>{escape(title)}</figcaption>",
+        (
+            f'<svg viewBox="0 0 {width} 255" role="img" '
+            f'aria-label="{escape(title)} by {escape(xlabel)}">'
+        ),
+    ]
+    for step in range(5):
+        value = ymax * step / 4
+        pos = y(value)
+        parts.append(
+            f'<line x1="70" x2="{width - 25}" y1="{pos:.1f}" y2="{pos:.1f}" '
+            'stroke="#d8dee4"/>'
+            f'<text x="64" y="{pos + 4:.1f}" text-anchor="end" '
+            f'font-size="12">{value:,.0f}</text>'
+        )
+    for index, label in enumerate(labels):
+        parts.append(
+            f'<text x="{x(index):.1f}" y="223" text-anchor="middle" '
+            f'font-size="12">{escape(label)}</text>'
+        )
+    if reference:
+        label, value = reference
+        pos = y(value)
+        parts.append(
+            f'<line x1="70" x2="{width - 25}" y1="{pos:.1f}" y2="{pos:.1f}" '
+            f'stroke="#a45114" stroke-dasharray="5 4">'
+            f"<title>{escape(label)}: {value:,.2f}</title></line>"
+        )
+    colors = ("#146c94", "#a45114", "#6b49a2", "#2e7d32", "#c0392b")
+    legend = []
+    for index, (label, points) in enumerate(series.items()):
+        color = colors[index % len(colors)]
+        legend.append(f'<span style="color:{color}">● {escape(label)}</span>')
+        previous = None
+        for column, value in enumerate(points):
+            if value is None:
+                previous = None
+                continue
+            cx, cy = x(column), y(value)
+            if previous is not None:
+                px, py = previous
+                parts.append(
+                    f'<line x1="{px:.1f}" y1="{py:.1f}" x2="{cx:.1f}" '
+                    f'y2="{cy:.1f}" stroke="{color}" stroke-width="2"/>'
+                )
+            parts.append(
+                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="4" fill="{color}">'
+                f"<title>{escape(label)}, {escape(labels[column])}: "
+                f"{value:,.2f}</title></circle>"
+            )
+            previous = cx, cy
+    if reference:
+        legend.append(f"<span>– – {escape(reference[0])}</span>")
+    parts.append(
+        f'<text x="{width / 2:.1f}" y="246" text-anchor="middle" '
+        f'font-size="13">{escape(xlabel)}</text></svg>'
+        f'<div class="chart-legend">{" ".join(legend)}</div></figure>'
+    )
+    return "".join(parts)
+
+
+def _candidate_charts(
+    report: dict[str, Any] | None,
+    *,
+    xlabel: str,
+    axis_key: str,
+    series_key: str | None,
+    metrics: list[tuple[str, str, tuple[str, float] | None]],
+) -> str:
+    candidates = (report or {}).get("candidates", [])
+    labels = sorted(
+        {candidate.get(axis_key) for candidate in candidates},
+        key=lambda value: (value is not None, _number(value) or 0),
+    )
+    groups: dict[str, dict[Any, dict[str, Any]]] = {}
+    for candidate in candidates:
+        group = _text(candidate.get(series_key)) if series_key else "Measured"
+        if series_key:
+            name = "DP" if series_key == "data_parallel_size" else "Max seqs"
+            group = f"{name} {group if group != '-' else 'default'}"
+        groups.setdefault(group, {})[candidate.get(axis_key)] = candidate
+    return "".join(
+        _line_chart(
+            title,
+            xlabel,
+            ["Default" if label is None else str(label) for label in labels],
+            {
+                name: [_number(points.get(label, {}).get(metric)) for label in labels]
+                for name, points in groups.items()
+            },
+            reference,
+        )
+        for title, metric, reference in metrics
+    )
+
+
 def _status_badge(value: Any) -> str:
     status = str(value or "unknown").replace("_", " ")
     css_class = "pass" if value == "sla_feasible" else "warn"
@@ -484,9 +604,6 @@ def generate_report(
     tpot_sla_ms: float | None = None,
 ) -> None:
     reports = {stage: _read_object(root / filename) for stage, _, filename in STAGES}
-    if not any(reports.values()):
-        names = ", ".join(filename for _, _, filename in STAGES)
-        raise ValueError(f"No recommendation files found under {root}: {names}")
 
     ttft_sla_ms = _resolve_sla(reports, "ttft_ms", ttft_sla_ms)
     tpot_sla_ms = _resolve_sla(reports, "tpot_ms", tpot_sla_ms)
@@ -495,6 +612,34 @@ def generate_report(
     runs = {stage: _summary_runs(root / "results" / stage) for stage, _, _ in STAGES}
     meta = _metadata(runs)
     observations = _observations(reports, runs)
+    if not any(reports.values()):
+        observations.append(
+            ("warning", "No recommendation is available; the sweep is incomplete.")
+        )
+    for stage, label, _ in STAGES:
+        if reports[stage] is None:
+            observations.append(("warning", f"{label}: recommendation not available."))
+        failure_dir = root / "results" / stage / "candidate-failures"
+        for path in sorted(failure_dir.glob("*.json")):
+            failure = _read_object(path) or {}
+            observations.append(
+                (
+                    "warning",
+                    (
+                        f"{label}: candidate attempt failed: "
+                        f"{failure.get('serve_overrides', {})}; "
+                        f"{failure.get('error', 'unknown error')}; "
+                        f"exit={failure.get('returncode')}. Evidence: "
+                        f"{path.relative_to(root)}"
+                    ),
+                )
+            )
+    if any(level == "warning" for level, _ in observations):
+        observations = [
+            item
+            for item in observations
+            if item[1] != "No automatic coverage or SLA warnings were detected."
+        ]
     concurrency = reports["concurrency-tuning"] or {}
     scheduler = reports["runtime-tuning"] or {}
     measured = scheduler.get("measured") or concurrency.get("measured") or {}
@@ -530,6 +675,9 @@ h3 { margin: 20px 0 10px; font-size: 16px; color: var(--blue); }
   padding: 11px 14px; background: #eaf4f8; }
 .notice.warning { border-color: var(--amber); background: #fff4e5; }
 .table-wrap { overflow-x: auto; }
+figure { overflow-x: auto; margin: 16px 0; }
+figure svg { display: block; width: 100%; min-width: 560px; }
+.chart-legend { display: flex; flex-wrap: wrap; gap: 12px; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th { background: var(--ink); color: white; text-align: left; }
 th, td { border: 1px solid var(--line); padding: 8px 9px; white-space: nowrap; }
@@ -540,6 +688,31 @@ footer { color: #607486; font-size: 12px; text-align: center; }
   header, section { border: 0; break-inside: avoid; padding: 12px 0; }
   .table-wrap { overflow: visible; } }
 """
+
+    throughput = [("Output tok/s", "mean_output_throughput", None)]
+    concurrency_metrics = [
+        *throughput,
+        (
+            "P99 TTFT (ms)",
+            "mean_p99_ttft_ms",
+            ("SLA", ttft_sla_ms) if ttft_sla_ms is not None else None,
+        ),
+        (
+            "P99 TPOT (ms)",
+            "mean_p99_tpot_ms",
+            ("SLA", tpot_sla_ms) if tpot_sla_ms is not None else None,
+        ),
+    ]
+    baseline = (reports["runtime-tuning"] or {}).get("baseline_measured") or {}
+    scheduler_metrics = []
+    for title, key in (
+        ("Output tok/s", "mean_output_throughput"),
+        ("Goodput (req/s)", "mean_request_goodput"),
+        ("P99 TTFT (ms)", "mean_p99_ttft_ms"),
+    ):
+        value = _number(baseline.get(key))
+        reference = ("Concurrency-stage fallback", value) if value is not None else None
+        scheduler_metrics.append((title, key, reference))
 
     body = f"""<!doctype html>
 <html lang="en">
@@ -634,6 +807,15 @@ footer { color: #607486; font-size: 12px; text-align: center; }
             ),
         )
     }
+  {
+        _candidate_charts(
+            reports["parallel-layout"],
+            xlabel="Tensor parallel size",
+            axis_key="tensor_parallel_size",
+            series_key="data_parallel_size",
+            metrics=throughput,
+        )
+    }
 </section>
 <section>
   <h2>Concurrency candidates {
@@ -660,6 +842,15 @@ footer { color: #607486; font-size: 12px; text-align: center; }
             ),
         )
     }
+  {
+        _candidate_charts(
+            reports["concurrency-tuning"],
+            xlabel="Max concurrency",
+            axis_key="max_concurrency",
+            series_key=None,
+            metrics=concurrency_metrics,
+        )
+    }
 </section>
 <section>
   <h2>Scheduler candidates {
@@ -684,6 +875,15 @@ footer { color: #607486; font-size: 12px; text-align: center; }
                 tpot_sla_ms=tpot_sla_ms,
                 minimum_compliance=minimum_compliance,
             ),
+        )
+    }
+  {
+        _candidate_charts(
+            reports["runtime-tuning"],
+            xlabel="Max batched tokens",
+            axis_key="max_num_batched_tokens",
+            series_key="max_num_seqs",
+            metrics=scheduler_metrics,
         )
     }
 </section>

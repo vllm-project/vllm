@@ -45,6 +45,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
+use openssl::ssl::SslContext;
 pub use render::{RenderConfig, serve_render};
 pub use routes::openai::utils::types::ReasoningEffort;
 use thiserror_ext::AsReport as _;
@@ -56,9 +57,10 @@ use tonic_health::server::health_reporter;
 use tower::ServiceExt as _;
 use tracing::{info, trace, warn};
 use vllm_chat::multimodal::MmProcessorCache;
-use vllm_chat::{ChatLlm, LoadModelBackendsOptions, load_model_backends};
+use vllm_chat::{ChatLlm, LoadModelBackendsOptions, LoadedModelBackends, load_model_backends};
 pub use vllm_chat::{
-    ChatTemplateContentFormatOption, GenerationConfigMode, ParserSelection, RendererSelection,
+    ChatTemplateContentFormatOption, GenerationConfigMode, ModelRegistry, ParserSelection,
+    RendererSelection,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig};
 pub use vllm_llm::AdmissionLimits;
@@ -114,22 +116,36 @@ fn effective_served_model_names(model: &str, served_model_name: &[String]) -> Ve
     }
 }
 
-/// Build the shared application state for one configured model and its
-/// [`Llm`]. When the server drives engine-core itself, connect to it here and
-/// load any static LoRA adapters from `--lora-modules`.
-async fn build_state(
+/// What a server prepares before it builds its [`Llm`].
+struct Prepared {
+    tls_config: Option<SslContext>,
+    backends: LoadedModelBackends,
+}
+
+/// Run the startup checks that need neither a listener nor the [`Llm`]:
+/// validate the configuration, build the TLS config, and load the model's chat
+/// and text backends.
+async fn prepare(
     config: &ServerConfig,
-    llm: LlmSource,
-    mm_processor_cache: Option<Arc<MmProcessorCache>>,
-) -> Result<Arc<AppState>> {
-    // If no served names are specified, fall back to the backend model path so
-    // that the API always has at least one valid model ID. Use the same primary
-    // public name for frontend-side metrics labels.
-    let served_model_names = effective_served_model_names(&config.model, &config.served_model_name);
-    let metrics_model_name = served_model_names[0].clone();
+    registry: &ModelRegistry,
+    llm: &LlmSource,
+) -> Result<Prepared> {
+    config.validate(registry).context("invalid OpenAI frontend configuration")?;
+    if let LlmSource::EngineCore(engine_core) = llm {
+        (engine_core.validate(config)).context("invalid engine-core configuration")?;
+    }
+
+    // Build the TLS server config once, up front, so a bad cert/key fails fast
+    // before the (potentially long) engine handshake.
+    let tls_config = config
+        .tls
+        .as_ref()
+        .map(tls::build_server_config)
+        .transpose()
+        .context("invalid TLS configuration")?;
 
     // Load both backends from the same model metadata so they stay in sync.
-    let loaded = load_model_backends(
+    let backends = load_model_backends(
         &config.model,
         LoadModelBackendsOptions {
             revision: config.revision.clone(),
@@ -140,7 +156,7 @@ async fn build_state(
             hf_overrides: config.hf_overrides.clone(),
             generation_config: config.generation_config,
             override_generation_config: config.override_generation_config.clone(),
-            renderer: config.renderer,
+            renderer: config.renderer.clone(),
             tool_call_parser: config.tool_call_parser.clone(),
             reasoning_parser: config.reasoning_parser.clone(),
             language_model_only: config.language_model_only,
@@ -153,12 +169,36 @@ async fn build_state(
                 .unwrap_or_default(),
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
+            media_access: config.media_access.clone(),
         },
+        registry,
     )
     .await
     .context("failed to create chat/text backends")?;
-    let text_backend = loaded.text_backend;
-    let chat_backend = loaded.chat_backend;
+    Ok(Prepared {
+        tls_config,
+        backends,
+    })
+}
+
+/// Build the shared application state for one configured model, its loaded
+/// `backends`, and its [`Llm`]. When the server drives engine-core itself,
+/// connect to it here and load any static LoRA adapters from `--lora-modules`.
+async fn build_state(
+    config: &ServerConfig,
+    llm: LlmSource,
+    backends: LoadedModelBackends,
+    mm_processor_cache: Option<Arc<MmProcessorCache>>,
+) -> Result<Arc<AppState>> {
+    // If no served names are specified, fall back to the backend model path so
+    // that the API always has at least one valid model ID. Use the same primary
+    // public name for frontend-side metrics labels.
+    let served_model_names = effective_served_model_names(&config.model, &config.served_model_name);
+    let metrics_model_name = served_model_names[0].clone();
+    let LoadedModelBackends {
+        text_backend,
+        chat_backend,
+    } = backends;
 
     let (llm, engine_core) = match llm {
         LlmSource::EngineCore(engine_core) => {
@@ -327,16 +367,19 @@ pub enum LlmSource {
 pub struct Server {
     config: ServerConfig,
     llm: LlmSource,
+    registry: ModelRegistry,
     extend_router: RouterExtension,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
 }
 
 impl Server {
-    /// Serve the `Llm` that `llm` describes, configured by `config`.
-    pub fn new(config: ServerConfig, llm: LlmSource) -> Self {
+    /// Serve the `Llm` that `llm` describes, configured by `config`, with the
+    /// model families in `registry`.
+    pub fn new(config: ServerConfig, llm: LlmSource, registry: ModelRegistry) -> Self {
         Self {
             config,
             llm,
+            registry,
             extend_router: Box::new(|router| router),
             mm_processor_cache: None,
         }
@@ -365,11 +408,19 @@ impl Server {
         self
     }
 
+    /// Run the startup checks of [`Self::serve`] that need neither a listener
+    /// nor the [`Llm`], then return without listening or connecting to
+    /// engine-core.
+    pub async fn dry_run(self) -> Result<()> {
+        prepare(&self.config, &self.registry, &self.llm).await.map(drop)
+    }
+
     /// Run the server until the supplied shutdown token is cancelled.
     pub async fn serve(self, shutdown: CancellationToken) -> Result<()> {
         serve(
             self.config,
             self.llm,
+            self.registry,
             self.mm_processor_cache,
             shutdown,
             self.extend_router,
@@ -381,30 +432,22 @@ impl Server {
 async fn serve(
     config: ServerConfig,
     llm: LlmSource,
+    registry: ModelRegistry,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
     shutdown: CancellationToken,
     extend_router: RouterExtension,
 ) -> Result<()> {
-    config.validate().context("invalid OpenAI frontend configuration")?;
-    if let LlmSource::EngineCore(engine_core) = &llm {
-        (engine_core.validate(&config)).context("invalid engine-core configuration")?;
-    }
     let manages_engine =
         matches!(&llm, LlmSource::EngineCore(engine_core) if engine_core.manages_engine);
 
-    // Build the TLS server config once, up front, so a bad cert/key fails fast
-    // before the (potentially long) engine handshake.
-    let tls_config = config
-        .tls
-        .as_ref()
-        .map(tls::build_server_config)
-        .transpose()
-        .context("invalid TLS configuration")?;
-
-    // Also check shutdown during the (potentially long) startup handshake and
-    // static LoRA loading.
-    let state = tokio::select! {
-        result = build_state(&config, llm, mm_processor_cache) => result?,
+    // Also check shutdown during the (potentially long) model loading, startup
+    // handshake and static LoRA loading.
+    let (tls_config, state) = tokio::select! {
+        result = async {
+            let Prepared { tls_config, backends } = prepare(&config, &registry, &llm).await?;
+            let state = build_state(&config, llm, backends, mm_processor_cache).await?;
+            anyhow::Ok((tls_config, state))
+        } => result?,
         _ = shutdown.cancelled() => return Ok(()),
     };
     let model = state.primary_model_name().to_owned();
@@ -465,9 +508,6 @@ async fn serve(
         let inference_service =
             grpc::InferenceGrpcService::new(grpc::InferenceServiceImpl::new(state.clone()))
                 .max_decoding_message_size(message_limit);
-        let render_service =
-            grpc::RenderGrpcService::new(grpc::RenderServiceImpl::new(state.clone()))
-                .max_decoding_message_size(message_limit);
         let svc = TonicServer::builder()
             .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))
@@ -475,8 +515,7 @@ async fn serve(
             .add_service(health_service)
             .add_optional_service(control_service)
             .add_service(inference_service)
-            .add_optional_service(kv_events_service)
-            .add_service(render_service);
+            .add_optional_service(kv_events_service);
         Some((addr, grpc_listener, svc, grpc_tls, health_monitor))
     } else {
         None
@@ -666,6 +705,14 @@ where
     drop(listener);
     graceful.shutdown().await;
     Ok(())
+}
+
+/// The registry with the model families built into `vllm-chat`, for tests.
+#[cfg(test)]
+pub(crate) fn builtin_registry() -> ModelRegistry {
+    let mut registry = ModelRegistry::new();
+    registry.register(vllm_chat::register_builtin_models);
+    registry
 }
 
 #[cfg(test)]

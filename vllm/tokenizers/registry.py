@@ -213,7 +213,7 @@ _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
 def get_tokenizer(
     tokenizer_name: str | Path,
     *args,
-    tokenizer_cls: type[_T] = TokenizerLike,  # type: ignore[assignment]
+    tokenizer_cls: type[_T] | None = None,
     trust_remote_code: bool = False,
     revision: str | None = None,
     download_dir: str | None = None,
@@ -237,7 +237,7 @@ def get_tokenizer(
         **kwargs,
     )
 
-    if tokenizer_cls == TokenizerLike:
+    if tokenizer_cls is None or tokenizer_cls == TokenizerLike:
         tokenizer_cls_ = TokenizerRegistry.load_tokenizer_cls(tokenizer_mode)
     else:
         tokenizer_cls_ = tokenizer_cls
@@ -298,7 +298,7 @@ def get_tokenizer(
             "slowdown. Consider using a fast tokenizer instead."
         )
 
-    return tokenizer  # type: ignore
+    return tokenizer
 
 
 cached_get_tokenizer = lru_cache(get_tokenizer)

@@ -10,7 +10,9 @@ use winnow::prelude::*;
 use winnow::stream::{Partial, Stream};
 use winnow::token::{literal, take_till, take_until};
 
-use super::{Result, UnifiedParser, UnifiedParserError, UnifiedParserOutput, token_id};
+use super::{
+    Result, UnifiedParser, UnifiedParserContext, UnifiedParserError, UnifiedParserOutput, token_id,
+};
 use crate::reasoning::last_reasoning_boundary;
 use crate::tool::{JsonStyle, Tool, ToolCallDelta};
 use crate::unified::parsing_failed;
@@ -223,16 +225,13 @@ impl Gemma4UnifiedParser {
         self.emitted_tool_count = 0;
         raw
     }
+
+    pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
+    }
 }
 
 impl UnifiedParser for Gemma4UnifiedParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Self::new(tools, tokenizer).map(|parser| Box::new(parser) as Box<dyn UnifiedParser>)
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.buffer.clear();
         self.emitted_tool_count = 0;

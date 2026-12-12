@@ -8,7 +8,7 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import (
 )
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, SpeculativeConfig
+    from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 
 
 class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
@@ -21,6 +21,19 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     supports_watermarking = True
     # Its context K/V is projected from the target's hidden states.
     projects_context_kv = True
+
+    def pcp_unsupported_reason(self, parallel_config: "ParallelConfig") -> str | None:
+        from vllm.v1.worker.gpu.spec_decode.dflash2.config import (
+            DFlash2SpeculatorConfig,
+        )
+
+        if type(self) not in (DFlashSpeculatorConfig, DFlash2SpeculatorConfig):
+            return super().pcp_unsupported_reason(parallel_config)
+        if parallel_config.decode_context_parallel_size > 1:
+            return "MRV2 DFlash/DFlash2 with PCP requires DCP=1."
+        if self.spec_config.enable_adaptive_verification:
+            return "MRV2 DFlash/DFlash2 with PCP requires fixed-length verification."
+        return None
 
     @classmethod
     def matches(cls, spec: "SpeculativeConfig") -> bool:

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
+use vllm_tokenizer::{DecodedText, Tokenizer};
 
 use super::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig};
-use crate::tool::{Result, Tool, ToolParser, ToolParserOutput};
+use crate::tool::{Result, Tool, ToolParser, ToolParserContext, ToolParserOutput};
 
 const SEED_OSS_CONFIG: QwenCoderConfig = QwenCoderConfig {
     parser_name: "Seed-OSS",
@@ -55,16 +55,13 @@ impl SeedOssToolParser {
             inner: Qwen3CoderToolParser::with_config(tools, SEED_OSS_CONFIG, tokenizer),
         }
     }
+
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer.as_ref())))
+    }
 }
 
 impl ToolParser for SeedOssToolParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools, tokenizer.as_ref())))
-    }
-
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
         self.inner.parse_into(chunk, output)
     }
@@ -257,7 +254,8 @@ mod tests {
 
     #[test]
     fn tool_framing_preserves_body_whitespace_across_chunk_boundaries() {
-        assert_tool_framing_preserves_body_whitespace::<SeedOssToolParser>(
+        assert_tool_framing_preserves_body_whitespace(
+            SeedOssToolParser::create,
             "\n\n",
             "<seed:tool_call>\n<function=get_weather>\n</function>\n</seed:tool_call>",
         );

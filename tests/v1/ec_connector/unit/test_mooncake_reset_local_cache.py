@@ -7,7 +7,7 @@ import queue
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
@@ -148,7 +148,7 @@ def _run_server_thread(
     ready: queue.Queue[Any],
     stop: threading.Event,
     timeout: float,
-) -> Iterator[Any]:
+) -> Generator[Any]:
     server = threading.Thread(target=target, daemon=True)
     server.start()
     try:
@@ -285,6 +285,21 @@ def test_control_client_configures_heartbeats_before_socket_creation(
         (zmq.HEARTBEAT_TIMEOUT, control._HEARTBEAT_TIMEOUT_MS),
         (zmq.HEARTBEAT_TTL, control._HEARTBEAT_TTL_MS),
     ]
+
+
+def test_control_client_without_connections_does_not_spin() -> None:
+    """An idle client's I/O thread must wait, not busy-poll an empty poller."""
+    client = control.ControlClient(timeout_ms=5000)
+    try:
+        thread_id = client._thread.ident
+        assert thread_id is not None
+        cpu_clock = time.pthread_getcpuclockid(thread_id)
+        start = time.clock_gettime(cpu_clock)
+        # Measurement window: a spinning thread uses most of it in CPU time.
+        time.sleep(0.5)
+        assert time.clock_gettime(cpu_clock) - start < 0.1
+    finally:
+        client.close()
 
 
 def test_control_client_reuses_one_monitored_connection_per_peer(

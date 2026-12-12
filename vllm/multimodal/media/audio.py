@@ -441,8 +441,9 @@ def load_audio_torchcodec(
 
     if mono and audio.ndim > 1:
         # Same reduction as load_audio_pyav, so both backends agree at the
-        # native sample rate, which is what AudioMediaIO requests.
-        audio = np.mean(audio, axis=0)
+        # native sample rate, which is what AudioMediaIO requests. The mean
+        # over a single channel is that channel, so skip the pass over it.
+        audio = audio[0] if audio.shape[0] == 1 else np.mean(audio, axis=0)
 
     return audio, out_sr
 
@@ -650,6 +651,7 @@ class AudioMediaIO(MediaIO[tuple[npt.NDArray, float]]):
                 audio = load_audio(
                     source,
                     sr=None,
+                    mono=False,
                     max_duration_s=envs.VLLM_MAX_AUDIO_DECODE_DURATION_S,
                     max_decode_bytes=reserved,
                     backend=self.audio_backend,
@@ -663,8 +665,14 @@ class AudioMediaIO(MediaIO[tuple[npt.NDArray, float]]):
                         "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES."
                     ) from exc
                 raise
+            # Count the PCM the decoder allocated, before reducing channels:
+            # a multi-channel clip peaks at the channel count times the mono
+            # waveform the caller receives.
             decoded_bytes = audio[0].nbytes
-            return audio
+            waveform, sample_rate = audio
+            if waveform.ndim > 1:
+                waveform = np.mean(waveform, axis=tuple(range(waveform.ndim - 1)))
+            return waveform, sample_rate
         finally:
             budget.settle(reserved, decoded_bytes)
 

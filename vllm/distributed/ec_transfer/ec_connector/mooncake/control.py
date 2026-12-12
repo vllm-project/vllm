@@ -227,13 +227,19 @@ class ControlClient:
                 raise zmq.ZMQError(errno.EMFILE)
             self._ready.set()
 
+            wait_seconds = 0.0
             while True:
                 stop_requested = False
                 while True:
                     try:
-                        item = self._requests.get_nowait()
+                        item = (
+                            self._requests.get(timeout=wait_seconds)
+                            if wait_seconds > 0
+                            else self._requests.get_nowait()
+                        )
                     except queue.Empty:
                         break
+                    wait_seconds = 0.0
                     if item is None:
                         stop_requested = True
                         break
@@ -316,7 +322,14 @@ class ControlClient:
                 if deadlines:
                     until_deadline_ms = int((min(deadlines) - time.monotonic()) * 1000)
                     timeout_ms = max(0, min(timeout_ms, until_deadline_ms))
-                events = dict(poller.poll(timeout=timeout_ms))
+                if poller.sockets:
+                    events = dict(poller.poll(timeout=timeout_ms))
+                    wait_seconds = 0.0
+                else:
+                    # pyzmq's poll returns at once when no socket is registered,
+                    # so wait on the queue only when no requests are pending.
+                    events = {}
+                    wait_seconds = 0.0 if deadlines else timeout_ms / 1000
 
                 # A reply is authoritative if both it and a disconnect
                 # notification become ready in the same poll cycle.

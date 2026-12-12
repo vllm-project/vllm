@@ -10,7 +10,7 @@ from typing import Literal, TypeAlias
 import torch
 
 import vllm.envs as envs
-from vllm.config.cache import MambaDType
+from vllm.config.cache import QUANTIZED_MAMBA_SSM_DTYPES, MambaDType, MambaSSMDType
 from vllm.config.mamba import MambaBackendEnum
 from vllm.config.model import ModelDType
 from vllm.distributed import divide
@@ -72,8 +72,15 @@ class MambaStateDtypeCalculator:
         cls,
         model_dtype: ModelDType | torch.dtype,
         mamba_cache_dtype: MambaDType,
-        mamba_ssm_cache_dtype: MambaDType,
+        mamba_ssm_cache_dtype: MambaSSMDType,
     ) -> tuple[torch.dtype, ...]:
+        """`(conv, ssm)`, plus an FP32 per-row scale page for 8-bit SSM state."""
+        if mamba_ssm_cache_dtype in QUANTIZED_MAMBA_SSM_DTYPES:
+            conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
+            ssm_state_dtype = (
+                torch.int8 if mamba_ssm_cache_dtype == "int8" else torch.float8_e4m3fn
+            )
+            return (conv_state_dtype, ssm_state_dtype, torch.float32)
         return cls._mamba_state_dtype(
             model_dtype, mamba_cache_dtype, mamba_ssm_cache_dtype
         )
@@ -84,7 +91,7 @@ class MambaStateDtypeCalculator:
         base_dtypes: tuple[torch.dtype, ...],
         model_dtype: ModelDType | torch.dtype,
     ) -> tuple[torch.dtype, ...]:
-        """Append the ReplaySSM ring dtypes to a base `(conv, ssm)` tuple:
+        """Append the ReplaySSM ring dtypes after the Mamba2 state dtypes:
         `(x_cache, B_cache, dt_cache, trackers)` =
         `(activation, activation, fp32, int32)`.
         """
@@ -102,8 +109,14 @@ class MambaStateDtypeCalculator:
         cls,
         model_dtype: ModelDType | torch.dtype,
         mamba_cache_dtype: MambaDType,
-        mamba_ssm_cache_dtype: MambaDType,
+        mamba_ssm_cache_dtype: MambaSSMDType,
     ) -> tuple[torch.dtype, ...]:
+        if mamba_ssm_cache_dtype in QUANTIZED_MAMBA_SSM_DTYPES:
+            # Only Mamba2 layers store the per-row scales 8-bit state needs.
+            raise ValueError(
+                f"--mamba-ssm-cache-dtype {mamba_ssm_cache_dtype} is supported "
+                "only for Mamba2 layers"
+            )
         conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
         if mamba_ssm_cache_dtype == "auto":
             temporal_state_dtype = conv_state_dtype
@@ -126,23 +139,21 @@ class MambaStateDtypeCalculator:
         cls,
         model_dtype: ModelDType | torch.dtype,
         mamba_cache_dtype: MambaDType,
-        mamba_ssm_cache_dtype: MambaDType = "auto",
+        mamba_ssm_cache_dtype: MambaSSMDType = "auto",
         use_replayssm: bool = False,
     ) -> tuple[torch.dtype, ...]:
         """`(conv, ssm)`, plus the ReplaySSM `(d, k, g)` rings and the int32
         ring trackers when enabled.
 
-        The `d`/`k` rings use fp16 for bf16 activations; `g` is float32.
+        The state is rebuilt from the `d`/`k` rings, so they use the SSM state
+        dtype; `g` is float32.
         """
         base_dtypes = cls._mamba_state_dtype(
             model_dtype, mamba_cache_dtype, mamba_ssm_cache_dtype
         )
         if not use_replayssm:
             return base_dtypes
-        activation_dtype = get_kv_cache_torch_dtype("auto", model_dtype)
-        ring_dtype = (
-            torch.float16 if activation_dtype == torch.bfloat16 else activation_dtype
-        )
+        ring_dtype = base_dtypes[1]
         return (*base_dtypes, ring_dtype, ring_dtype, torch.float32, torch.int32)
 
     @classmethod
@@ -150,7 +161,7 @@ class MambaStateDtypeCalculator:
         cls,
         model_dtype: ModelDType | torch.dtype,
         mamba_cache_dtype: MambaDType,
-        mamba_ssm_cache_dtype: MambaDType = "auto",
+        mamba_ssm_cache_dtype: MambaSSMDType = "auto",
     ) -> tuple[torch.dtype, torch.dtype]:
         conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
         if mamba_ssm_cache_dtype == "auto":
@@ -194,7 +205,12 @@ class MambaStateShapeCalculator:
         state_size: int,
         conv_kernel: int,
         num_spec: int = 0,
-    ) -> tuple[tuple[int, int], tuple[int, int, int]]:
+        mamba_ssm_cache_dtype: MambaSSMDType = "auto",
+    ) -> (
+        tuple[tuple[int, int], tuple[int, int, int]]
+        | tuple[tuple[int, int], tuple[int, int, int], tuple[int, int]]
+    ):
+        """`(conv, ssm)`, plus a `(heads, head_dim)` scale page for 8-bit SSM state."""
         # if n_groups is not divisible by world_size, need to extend the shards
         # to ensure all groups needed by a head is sharded along with it
         n_groups = n_groups + cls.extra_groups_for_head_shards(n_groups, tp_world_size)
@@ -209,25 +225,20 @@ class MambaStateShapeCalculator:
         # - they are typically small
         #   e.g., (h_heads, head_dim, state_size) = (128, 64, 128)
         temporal_state_shape = (divide(num_heads, tp_world_size), head_dim, state_size)
+        if mamba_ssm_cache_dtype in QUANTIZED_MAMBA_SSM_DTYPES:
+            return conv_state_shape, temporal_state_shape, temporal_state_shape[:2]
         return conv_state_shape, temporal_state_shape
 
     @classmethod
     def append_replayssm_ring(
         cls,
-        base_shapes: tuple[tuple[int, int], tuple[int, int, int]],
+        base_shapes: tuple[tuple[int, ...], ...],
         n_groups: int,
         tp_world_size: int,
         logical_window: int,
         backend: MambaBackendEnum,
         num_speculative_tokens: int = 0,
-    ) -> tuple[
-        tuple[int, int],
-        tuple[int, int, int],
-        tuple[int, int, int],
-        tuple[int, int, int],
-        tuple[int, int],
-        tuple[int],
-    ]:
+    ) -> tuple[tuple[int, ...], ...]:
         """Append the physical ReplaySSM ring shapes `(x, B, dt)` and the
         per-slot ring trackers `(ring_start, num_committed)`.
 
@@ -237,6 +248,8 @@ class MambaStateShapeCalculator:
         16-byte-sensitive state starts at a multiple of 16 bytes for the
         supported head_dim / d_state values, without padding.
 
+        The rings and trackers are always the last four states, so
+        `(conv, ssm)` and `(conv, ssm, ssm_scale)` both work.
         `base_shapes[1]` is `(nheads // tp, head_dim, state_size)`;
         B_cache extends `n_groups` for head shards as in `mamba2_state_shape`.
         """
@@ -303,6 +316,9 @@ class MambaStateShapeCalculator:
         temporal_state_shape = (local_v_heads, head_v_dim, head_k_dim)
         if replayssm_buffer_len is None:
             return conv_state_shape, temporal_state_shape
+        if num_spec > 0:
+            # The tracker contract keeps the live and current verify windows.
+            replayssm_buffer_len += 1 + num_spec
         return (
             conv_state_shape,
             temporal_state_shape,
@@ -349,15 +365,18 @@ class ConvComponentSpec(MultiComponentSpec):
     state_len: int
     element_bytes: int
     dim_first: bool
+    part_max_tp_shards: tuple[tuple[str, int], ...] = ()
 
     @property
     def components(self) -> dict[str, KVCacheSpec]:
+        max_tp_shards = dict(self.part_max_tp_shards)
         return {
             name: ComponentSpec(
                 block_size=self.block_size,
                 num_heads=size,
                 num_kernel_states=self.state_len,
                 state_content_bytes=self.element_bytes,
+                max_tp_shards=max_tp_shards.get(name),
             )
             for name, size in self.parts
         }
@@ -384,7 +403,10 @@ class ConvComponentSpec(MultiComponentSpec):
 
 
 def create_conv_temporal_state_spec(
-    spec: MambaSpec, conv_parts: dict[str, int], dim_first: bool | None = None
+    spec: MambaSpec,
+    conv_parts: dict[str, int],
+    dim_first: bool | None = None,
+    conv_part_max_tp_shards: dict[str, int] | None = None,
 ) -> MambaSpec:
     """`spec`, the spec of a (conv, temporal) page, with its states named as
     components that are each sharded across TP: the conv state by the
@@ -416,6 +438,7 @@ def create_conv_temporal_state_spec(
         state_len=state_len,
         element_bytes=spec.dtypes[0].itemsize,
         dim_first=dim_first,
+        part_max_tp_shards=tuple((conv_part_max_tp_shards or {}).items()),
     )
     temporal_spec = ComponentSpec(
         block_size=spec.block_size,

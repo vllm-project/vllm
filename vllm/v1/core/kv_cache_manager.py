@@ -558,6 +558,10 @@ class KVCacheManager:
         num_local_computed_tokens = (
             request.num_computed_tokens + num_new_computed_tokens
         )
+        if num_new_computed_tokens > 0 and self.coordinator.has_unmaterialized_hit(
+            new_computed_block_list, num_local_computed_tokens
+        ):
+            return None
         total_computed_tokens = min(
             num_local_computed_tokens + num_external_computed_tokens,
             self.max_model_len,
@@ -1025,3 +1029,7 @@ class KVCacheManager:
     def new_step_starts(self) -> None:
         """Notify the coordinator that a new step is starting."""
         self.coordinator.new_step_starts()
+
+    def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
+        """Whether any group must wait a step to take this prefix-cache hit."""
+        return self.coordinator.defers_hit(new_computed_blocks.blocks)
