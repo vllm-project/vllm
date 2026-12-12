@@ -381,12 +381,32 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 chunk_N,
                 out=(combined_indices_out, combined_lens_out),
             )
-            flash_mla_sparse_fwd(
-                q=q[query_start:query_end, : self._prefill_num_heads],
-                kv=kv.view(-1, 1, q.shape[-1]),
-                indices=combined_indices.unsqueeze(1),
-                sm_scale=self.scale,
-                attn_sink=self.attn_sink[: self._prefill_num_heads],
-                topk_length=combined_lens,
-                out=output[query_start:query_end, : self._prefill_num_heads],
+            self._prefill_chunk(
+                q,
+                positions,
+                kv.view(-1, 1, q.shape[-1]),
+                combined_indices,
+                combined_lens,
+                output,
+                slice(query_start, query_end),
             )
+
+    def _prefill_chunk(
+        self,
+        q: torch.Tensor,
+        positions: torch.Tensor,
+        kv: torch.Tensor,
+        indices: torch.Tensor,
+        lengths: torch.Tensor,
+        output: torch.Tensor,
+        chunk: slice,
+    ) -> None:
+        flash_mla_sparse_fwd(
+            q=q[chunk, : self._prefill_num_heads],
+            kv=kv,
+            indices=indices.unsqueeze(1),
+            sm_scale=self.scale,
+            attn_sink=self.attn_sink[: self._prefill_num_heads],
+            topk_length=lengths,
+            out=output[chunk, : self._prefill_num_heads],
+        )

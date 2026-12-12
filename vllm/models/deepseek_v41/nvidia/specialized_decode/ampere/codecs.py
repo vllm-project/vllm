@@ -55,6 +55,21 @@ def _asm(result, operands, text, constraints, *, loc, ip):
 
 
 @dsl_user_op
+def mul_rn_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """Round the product before the subsequent RoPE add/subtract."""
+    return Float32(
+        _asm(
+            Float32.mlir_type,
+            [a.ir_value(loc=loc, ip=ip), b.ir_value(loc=loc, ip=ip)],
+            "mul.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def load_u32(address: Int64, *, loc=None, ip=None) -> Uint32:
     """One 32-bit global load."""
     return Uint32(

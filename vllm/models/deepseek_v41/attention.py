@@ -6,7 +6,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, cast
 
 import regex as re
 import torch
@@ -210,6 +210,30 @@ def _use_v41_mxfp8_kv_record() -> bool:
     return is_ampere()
 
 
+def _use_v41_compact_kv_record(
+    kv_cache_dtype: CacheDType | str,
+    *,
+    supports_sm90_compact_cache: bool = True,
+) -> bool:
+    """Whether the active platform and kv_cache_dtype use V4.1's 528 B MXFP8
+    SWA record (and 288 B NVFP4 compressed record for `nvfp4_ds_mla`) with
+    512 B page alignment."""
+    return _use_v41_mxfp8_kv_record() or (
+        supports_sm90_compact_cache
+        and current_platform.is_device_capability_family(90)
+        and kv_cache_dtype == "nvfp4_ds_mla"
+    )
+
+
+class _Dsv4KVCacheFormat(NamedTuple):
+    kv_cache_dtype: CacheDType | str
+    kv_cache_torch_dtype: torch.dtype
+    kv_mxfp8: bool
+    swa_bytes_per_token: int
+    compressed_bytes_per_token: int
+    kv_page_alignment: int
+
+
 def _indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     """Whether the index K cache is MXFP4. The Ampere kernels decide it
     themselves (nvidia/specialized_decode/ampere)."""
@@ -268,6 +292,50 @@ def _resolve_dsv4_kv_cache_dtype(
     return kv_cache_dtype, torch.bfloat16
 
 
+def _resolve_dsv4_kv_cache_format(
+    use_fp8_ds_mla_layout: bool,
+    cache_config: CacheConfig,
+    packed_kv_cache_dtype: CacheDType | str = "fp8_ds_mla",
+    *,
+    supports_sm90_compact_cache: bool = False,
+) -> _Dsv4KVCacheFormat:
+    """Resolve canonical KV cache dtype, record widths, and page alignment."""
+    kv_cache_dtype, kv_cache_torch_dtype = _resolve_dsv4_kv_cache_dtype(
+        use_fp8_ds_mla_layout,
+        cache_config.cache_dtype,
+        cache_config,
+        packed_kv_cache_dtype,
+    )
+    kv_mxfp8 = _use_v41_compact_kv_record(
+        kv_cache_dtype,
+        supports_sm90_compact_cache=supports_sm90_compact_cache,
+    )
+    swa_bytes_per_token = 528 if kv_mxfp8 else 584
+    # nvfp4_ds_mla keeps the MXFP8 sliding-window record and stores the
+    # compressed cache as NVFP4 (256 B of e2m1 pairs + 32 e4m3 scales).
+    compressed_bytes_per_token = (
+        288 if kv_cache_dtype == "nvfp4_ds_mla" else swa_bytes_per_token
+    )
+    # One alignment for every page in the block: the block stride is their
+    # sum. V4 needs its 576 B TMA stride; V4.1's is on the SWA block
+    # stride, and 512 is free (its pages are already 512 B multiples).
+    kv_page_alignment = 512 if kv_mxfp8 else 576
+    if kv_cache_dtype == "nvfp4_ds_mla" and not kv_mxfp8:
+        raise ValueError(
+            "nvfp4_ds_mla needs the V4.1 528/288 KV records, which are only "
+            "supported on SM100, SM80, and the SM90 Hopper compact path "
+            "(without PCP)."
+        )
+    return _Dsv4KVCacheFormat(
+        kv_cache_dtype=kv_cache_dtype,
+        kv_cache_torch_dtype=kv_cache_torch_dtype,
+        kv_mxfp8=kv_mxfp8,
+        swa_bytes_per_token=swa_bytes_per_token,
+        compressed_bytes_per_token=compressed_bytes_per_token,
+        kv_page_alignment=kv_page_alignment,
+    )
+
+
 class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     """DeepseekV4 MLA attention layer.
 
@@ -292,6 +360,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     # The compressor of kv-source layers; a platform subclass swaps in one
     # that writes its compressed KV record with its own kernel.
     compressor_cls: ClassVar[type[DeepseekCompressor]] = DeepseekCompressor
+    supports_sm90_compact_cache: ClassVar[bool] = False
     # Prefill is processed in fixed-size chunks; this bounds the bf16 kv-gather
     # workspace allocated in _forward_prefill and is also read by the dummy-run
     # path to pre-reserve that workspace.
@@ -604,30 +673,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         self.max_model_len = vllm_config.model_config.max_model_len
 
-        # Resolve the kv-cache dtype from this backend's block format. The same
-        # resolution drives the SWA cache tensor dtype below.
-        self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_dsv4_kv_cache_dtype(
+        (
+            self.kv_cache_dtype,
+            self.kv_cache_torch_dtype,
+            self.kv_mxfp8,
+            self.swa_bytes_per_token,
+            self.compressed_bytes_per_token,
+            self.kv_page_alignment,
+        ) = _resolve_dsv4_kv_cache_format(
             self._uses_fp8_ds_mla_layout(),
-            cache_config.cache_dtype,
             cache_config,
             self.packed_kv_cache_dtype,
+            supports_sm90_compact_cache=self.supports_sm90_compact_cache,
         )
-        self.kv_mxfp8 = _use_v41_mxfp8_kv_record()
-        self.swa_bytes_per_token = 528 if self.kv_mxfp8 else 584
-        # nvfp4_ds_mla keeps the MXFP8 sliding-window record and stores the
-        # compressed cache as NVFP4 (256 B of e2m1 pairs + 32 e4m3 scales).
-        self.compressed_bytes_per_token = (
-            288 if self.kv_cache_dtype == "nvfp4_ds_mla" else self.swa_bytes_per_token
-        )
-        # One alignment for every page in the block: the block stride is their
-        # sum. V4 needs its 576 B TMA stride; V4.1's is on the SWA block
-        # stride, and 512 is free (its pages are already 512 B multiples).
-        self.kv_page_alignment = 512 if self.kv_mxfp8 else 576
-        if self.kv_cache_dtype == "nvfp4_ds_mla" and not self.kv_mxfp8:
-            raise ValueError(
-                "nvfp4_ds_mla needs the V4.1 KV records, which FlashMLA "
-                "decodes only on SM100."
-            )
 
         swa_bounded_replay = cache_config.swa_bounded_replay
         if (
@@ -787,7 +845,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # (breakable_cudagraph needs in-place outputs); its shape and how it is
         # projected afterwards follow the interface contract above.
         attn_out = self._alloc_attn_out(hidden_states.shape[0], hidden_states)
+        return self._forward_with_attn_out(positions, hidden_states, attn_out)
 
+    def _forward_with_attn_out(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attn_out: "torch.Tensor | QuantizedActivation",
+        *,
+        defer_prefill_q_rope: bool = False,
+    ) -> torch.Tensor:
         # Keep the attention input preparation in the captured graph. Only the
         # sparse indexer and MLA attention run in the eager break below.
         qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
@@ -804,6 +871,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             indexer_weights,
             positions,
             attn_out,
+            defer_prefill_q_rope=defer_prefill_q_rope,
         )
         return self._o_proj(attn_out, positions)
 
@@ -947,6 +1015,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         indexer_weights: torch.Tensor,
         positions: torch.Tensor,
         attn_out: "torch.Tensor | QuantizedActivation",
+        *,
+        defer_prefill_q_rope: bool = False,
     ) -> None:
         """Attention input preparation followed by the sparse indexer and MLA.
 
@@ -965,6 +1035,23 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             q = self._wq_b_proj(qr, qr_scale).view(
                 -1, self.n_local_heads, self.head_dim
             )
+            if defer_prefill_q_rope:
+                assert isinstance(attn_metadata, dict) and not self.use_pcp
+                swa = cast(
+                    "DeepseekSparseSWAMetadata",
+                    attn_metadata[self.swa_cache_layer.prefix],
+                )
+                torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                    kv,
+                    self.swa_cache_layer.kv_cache,
+                    swa.slot_mapping,
+                    positions,
+                    self.rotary_emb.cos_sin_cache,
+                    swa.block_size,
+                    None,
+                    self.kv_mxfp8,
+                )
+                return q
             return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
         index_q: torch.Tensor | None = None
@@ -1378,7 +1465,10 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
             "nvfp4_ds_mla",
         )
         page_alignment = (
-            576 if uses_fp8_ds_mla_layout and not _use_v41_mxfp8_kv_record() else 512
+            576
+            if uses_fp8_ds_mla_layout
+            and not _use_v41_compact_kv_record(vllm_config.cache_config.cache_dtype)
+            else 512
         )
         spec = MLAAttentionSpec(
             block_size=self.cache_config.block_size,
