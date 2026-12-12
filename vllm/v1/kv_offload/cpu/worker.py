@@ -55,6 +55,15 @@ class TensorRows(NamedTuple):
         return cls(tensor.data_ptr(), tensor.stride(0), size, num_rows)
 
 
+@dataclass(frozen=True, slots=True)
+class HostBufferRegion:
+    """A contiguous span of this worker's host memory that a peer engine may
+    register with a transfer backend."""
+
+    base_addr: int
+    nbytes: int
+
+
 def compute_sub_block_ptrs(
     block_ids: np.ndarray,
     blocks_per_chunk: int,
@@ -914,6 +923,42 @@ class CPUOffloadingWorker(OffloadingWorker):
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
         handler = self._expedited_load_handler if expedited else self._load_handler
         return handler.transfer_async(job_id, device_ptrs, src_spec)
+
+    def host_buffer_regions(
+        self, max_chunk_bytes: int = MAX_HOST_REGISTER_CHUNK_BYTES
+    ) -> tuple[HostBufferRegion, ...]:
+        """Row-aligned host memory spans a peer engine can register for RDMA."""
+        region = self._mmap_region
+        if region is not None:
+            total_size = region.total_size_bytes
+            if total_size <= 0:
+                return ()
+            base_addr = region.base_tensor.data_ptr()
+            # Cut on block-row boundaries so no single block transfer straddles
+            # two RDMA memory registrations.
+            rows_per_chunk = max(max_chunk_bytes // region._row_stride, 1)
+            chunk_size = rows_per_chunk * region._row_stride
+            return tuple(
+                HostBufferRegion(
+                    base_addr + offset, min(chunk_size, total_size - offset)
+                )
+                for offset in range(0, total_size, chunk_size)
+            )
+        seen: dict[int, HostBufferRegion] = {}
+        for tensor in self._load_handler.cpu_tensors:
+            storage = tensor.untyped_storage()
+            nbytes = storage.nbytes()
+            if nbytes <= 0:
+                continue
+            seen.setdefault(
+                storage.data_ptr(),
+                HostBufferRegion(storage.data_ptr(), nbytes),
+            )
+        return tuple(seen.values())
+
+    def cpu_tensor_rows(self) -> tuple[TensorRows, ...]:
+        """Where the rows of each CPU KV tensor are, in canonical tensor order."""
+        return tuple(self._load_handler.cpu_rows)
 
     def get_finished(self) -> list[TransferResult]:
         return (
