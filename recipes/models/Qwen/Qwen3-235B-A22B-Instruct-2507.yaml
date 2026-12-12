@@ -1,0 +1,237 @@
+meta:
+  title: "Qwen3-235B-A22B-Instruct"
+  slug: "qwen3-235b-a22b-instruct-2507"
+  provider: "Qwen"
+  description: "Flagship Qwen3 MoE instruct model with 235B total and 22B active parameters, tuned for high-quality text generation."
+  date_added: 2025-10-15
+  date_updated: 2026-11-09
+  tasks:
+    - text
+  performance_headline: "Verified on 4x/8x H200, MI300X/MI325X/MI355X nodes (BF16 and FP8)"
+  related_recipes: []
+  hardware:
+    h200: verified
+    mi300x: verified
+    mi325x: verified
+    mi355x: verified
+
+model:
+  model_id: "Qwen/Qwen3-235B-A22B-Instruct-2507"
+  min_vllm_version: "0.10.0"
+  architecture: moe
+  parameter_count: "235B"
+  active_parameters: "22B"
+  context_length: 262144
+  base_args:
+    - "--trust-remote-code"
+  base_env: {}
+
+features:
+  tool_calling:
+    description: "Enable automatic tool choice with Hermes-compatible parser"
+    args:
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "hermes"
+
+  spec_decoding:
+    description: "Eagle3 speculative decoding with externally trained draft model; the served checkpoint is unchanged."
+    args:
+      - "--speculative-config"
+      - '{"model": "RedHatAI/Qwen3-235B-A22B-Instruct-2507-speculator.eagle3", "num_speculative_tokens": 3, "method": "eagle3"}'
+
+opt_in_features:
+  - spec_decoding
+
+variants:
+  default:
+    precision: bf16
+    vram_minimum_gb: 564
+    description: "Full precision BF16 — requires 4x H200 or 8x MI300X/MI325X/MI355X"
+  fp8:
+    model_id: "Qwen/Qwen3-235B-A22B-FP8"
+    precision: fp8
+    vram_minimum_gb: 240
+    # FP8 block_n=128 + moe_intermediate_size=1536 → TP must divide 12; cap at 4.
+    tp: 4
+    description: "Qwen official FP8 checkpoint for improved efficiency on SM90+"
+  nvfp4:
+    model_id: "nvidia/Qwen3-235B-A22B-Instruct-2507-NVFP4"
+    precision: nvfp4
+    vram_minimum_gb: 141
+    description: "NVIDIA NVFP4 quantized weights for Blackwell GPUs"
+    extra_args:
+      - "--kv-cache-dtype"
+      - "fp8"
+
+  redhat_nvfp4:
+    model_id: "RedHatAI/Qwen3-235B-A22B-Instruct-2507-NVFP4"
+    precision: nvfp4
+    label: "NVFP4 (RedHat)"
+    vram_minimum_gb: 152
+    description: "RedHatAI NVFP4 quantization"
+
+  mxfp4:
+    model_id: "amd/Qwen3-235B-A22B-Instruct-2507-MXFP4"
+    precision: mxfp4
+    label: "MXFP4 (AMD)"
+    # Weights are 126.8 GB on disk (lm_head and router gates stay BF16): ceil(126.8 x 1.2).
+    vram_minimum_gb: 153
+    description: "AMD Quark MXFP4 weights and activations, for MI350X/MI355X"
+    supported_hardware: ["arch:gfx950"]
+    # ROCM_AITER_FA keeps chunked and prefix-cached context only from #59098, which ships in
+    # v0.34.1; until then the AMD image overrides below use the nightly.
+    min_vllm_version: "0.34.1"
+    nightly_required: true
+    tp: 1
+    extra_args:
+      - "--attention-backend"
+      - "ROCM_AITER_FA"
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--block-size"
+      - "16"
+    extra_env:
+      VLLM_ROCM_USE_AITER: "1"
+      VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: "1"
+      SAFETENSORS_FAST_GPU: "1"
+    hardware_overrides:
+      mi350x:
+        docker_image: "vllm/vllm-openai-rocm:nightly"
+      mi355x:
+        docker_image: "vllm/vllm-openai-rocm:nightly"
+
+compatible_strategies:
+  - single_node_tp
+  - single_node_tep
+  - single_node_dep
+  - multi_node_tp
+  - multi_node_tp_pp
+  - multi_node_dep
+  - multi_node_tep
+  - pd_cluster
+
+kv_offload_support:
+  offloading_cpu: verified
+  offloading_fs: verified
+
+hardware_overrides: {}
+
+strategy_overrides: {}
+
+troubleshooting:
+  - title: "Shuffle KV cache layout is not supported with sliding window, sinks, or speculative decoding (multi-token decode)."
+    when: { variants: [mxfp4], features: [spec_decoding] }
+    body: |
+      The MXFP4 (AMD) variant sets `VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT=1`, which ROCM_AITER_FA
+      does not support with speculative decoding. Turn speculative decoding off, or unset
+      `VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT` to keep it.
+
+guide: |
+  ## Overview
+
+  [Qwen3](https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507) is the flagship instruct MoE model in the Qwen3 series, with 235B total parameters and 22B active parameters. This guide covers deploying the model efficiently with vLLM on NVIDIA and AMD GPUs.
+
+  ## Prerequisites
+
+  ### NVIDIA CUDA (pip)
+  ```bash
+  uv venv
+  source .venv/bin/activate
+  uv pip install -U vllm --torch-backend=auto
+  ```
+
+  ### AMD ROCm (pip)
+  > Note: The vLLM wheel for ROCm requires Python 3.12, ROCm 7.0, and glibc >= 2.35. Use the Docker flow if your environment is incompatible.
+  ```bash
+  uv venv
+  source .venv/bin/activate
+  uv pip install vllm --extra-index-url https://wheels.vllm.ai/rocm/0.14.1/rocm700
+  ```
+
+  ## Deployment Configurations
+
+  ### BF16 on MI300X/MI325X/MI355X (4 GPUs)
+
+  ```bash
+  HIP_VISIBLE_DEVICES="4,5,6,7" \
+  VLLM_ROCM_USE_AITER=1 \
+  VLLM_ROCM_USE_AITER_MHA=0 \
+  SAFETENSORS_FAST_GPU=1 \
+  vllm serve Qwen/Qwen3-235B-A22B \
+    --trust-remote-code \
+    -tp 4 \
+    --swap-space 32 \
+    --distributed-executor-backend mp \
+    --max-num-batched-tokens 32768 \
+    --max-model-len 32768 \
+    --no-enable-prefix-caching
+  ```
+
+  ### FP8 on MI300X/MI325X/MI355X (4 GPUs)
+
+  ```bash
+  HIP_VISIBLE_DEVICES="4,5,6,7" \
+  VLLM_ROCM_USE_AITER=1 \
+  VLLM_ROCM_USE_AITER_MHA=0 \
+  SAFETENSORS_FAST_GPU=1 \
+  vllm serve Qwen/Qwen3-235B-A22B-FP8 \
+    --trust-remote-code \
+    -tp 4 \
+    --swap-space 16 \
+    --distributed-executor-backend mp \
+    --max-num-batched-tokens 32768 \
+    --max-model-len 32768 \
+    --no-enable-prefix-caching
+  ```
+
+  ### AMD MXFP4 (MI350X / MI355X)
+
+  The MXFP4 (AMD) variant serves [amd/Qwen3-235B-A22B-Instruct-2507-MXFP4](https://huggingface.co/amd/Qwen3-235B-A22B-Instruct-2507-MXFP4),
+  an AMD Quark checkpoint with MXFP4 weights and activations. MXFP4 needs gfx950, so this
+  variant is for MI350X and MI355X only. It runs on one GPU:
+
+  - The weights are 126.8 GB. With an FP8 KV cache a token takes 94 KiB
+    (94 layers x 4 KV heads x 128 x K and V). After the weights and warmup, one
+    288 GB GPU leaves at least 125 GiB of KV cache, about 1.4M tokens or five full
+    262,144-token contexts.
+  - `--attention-backend ROCM_AITER_FA` selects the AITER flash-attention backend,
+    and `VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT=1` stores the KV cache in the layout
+    AITER's assembly paged-attention decode kernel reads.
+  - `--kv-cache-dtype fp8` stores the KV cache in FP8. The checkpoint has no KV
+    scales, so the scales default to 1.0.
+  - `--block-size 16` is required with the shuffle layout: the default of 64 fails
+    at startup, and AITER has no FP8 decode kernel for 32-token blocks.
+  - `SAFETENSORS_FAST_GPU=1` loads the safetensors shards directly to the GPU.
+
+  ### TPU Deployment
+
+  - [Qwen3-32B on Trillium (v6e)](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Qwen3)
+  - [Qwen3-4B on Trillium (v6e)](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Qwen3)
+
+  ## Client Usage
+
+  ```bash
+  vllm bench serve \
+    --model "Qwen/Qwen3-235B-A22B-FP8" \
+    --dataset-name random \
+    --random-input-len 8192 \
+    --random-output-len 1024 \
+    --request-rate 10000 \
+    --num-prompts 16 \
+    --ignore-eos \
+    --trust-remote-code
+  ```
+
+  ## Troubleshooting
+
+  - Use `--max-num-batched-tokens` and `--max-model-len` to fit memory constraints on smaller nodes.
+  - If OOM at startup, lower `--max-num-batched-tokens` or `--max-model-len` and disable prefix caching. On GPUs, vLLM sizes the KV cache from memory measured after warmup, so leave `--gpu-memory-utilization` unset unless the GPU is shared ([details](https://docs.vllm.ai/en/latest/configuration/optimization/#gpu-memory-utilization)).
+  - AMD builds require `VLLM_ROCM_USE_AITER=1` for best performance.
+
+  ## References
+
+  - [Model card](https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507)
+  - [FP8 checkpoint](https://huggingface.co/Qwen/Qwen3-235B-A22B-FP8)
+  - [AMD MXFP4 checkpoint](https://huggingface.co/amd/Qwen3-235B-A22B-Instruct-2507-MXFP4)
+  - [vLLM documentation](https://docs.vllm.ai/)

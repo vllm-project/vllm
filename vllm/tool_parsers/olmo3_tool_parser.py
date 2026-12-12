@@ -111,10 +111,7 @@ class Olmo3PythonicToolParser(ToolParser):
             ):
                 return ExtractedToolCallInformation(
                     tools_called=True,
-                    tool_calls=[
-                        handle_single_tool(e)  # type: ignore
-                        for e in parsed.elts
-                    ],
+                    tool_calls=[handle_single_tool(e) for e in parsed.elts],
                     content=None,
                 )
             else:
@@ -138,7 +135,13 @@ class Olmo3PythonicToolParser(ToolParser):
     ) -> DeltaMessage | None:
         # All function calls start with the <function_calls> tag.
         # But since this is streaming, we may have seen only part of the tag.
-        if not current_text.startswith("<"):
+        start_tag = "<function_calls>"
+        if start_tag.startswith(current_text):
+            return None
+        if not current_text.startswith(start_tag):
+            # Release text withheld while it could still have been the tag.
+            if start_tag.startswith(previous_text):
+                return DeltaMessage(content=current_text)
             return DeltaMessage(content=delta_text)
 
         try:
@@ -166,10 +169,7 @@ class Olmo3PythonicToolParser(ToolParser):
                 raise UnexpectedAstError(
                     "Tool output must be a sequence of newline-separated calls"
                 )
-            tool_calls = [
-                handle_single_tool(e)  # type: ignore
-                for e in parsed.elts
-            ]
+            tool_calls = [handle_single_tool(e) for e in parsed.elts]
 
             tool_deltas = []
             for index, new_call in enumerate(tool_calls):

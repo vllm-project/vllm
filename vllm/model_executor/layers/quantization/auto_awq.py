@@ -16,6 +16,9 @@ from vllm.model_executor.kernels.linear import (
     MPLinearLayerConfig,
     choose_mp_linear_kernel,
 )
+from vllm.model_executor.kernels.linear.mixed_precision.marlin import (
+    MarlinLinearKernel,
+)
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEConfig,
     FusedMoEMethodBase,
@@ -42,12 +45,10 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from vllm.model_executor.layers.quantization.utils import replace_parameter
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     check_marlin_supported,
     check_marlin_supports_layer,
     check_moe_marlin_supports_layer,
-    get_marlin_input_dtype,
     verify_marlin_supported,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -59,6 +60,7 @@ from vllm.model_executor.parameter import (
     GroupQuantScaleParameter,
     PackedvLLMParameter,
 )
+from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 from vllm.transformers_utils.config import get_safetensors_params_metadata
@@ -87,6 +89,21 @@ def _replace_or_register_parameter(
         replace_parameter(layer, name, value)
     else:
         layer.register_parameter(name, Parameter(value, requires_grad=False))
+
+
+def _partition_group_size(
+    group_size: int, input_size: int, input_size_per_partition: int
+) -> int:
+    """Resolve group_size=-1 to input_size and check partition alignment."""
+    if group_size == -1:
+        group_size = input_size
+    if input_size_per_partition % group_size != 0:
+        raise ValueError(
+            "The input size is not aligned with the quantized "
+            "weight shape. This can be caused by too large "
+            "tensor parallel size."
+        )
+    return group_size
 
 
 def _convert_awq_to_standard_format(
@@ -137,7 +154,7 @@ def _convert_awq_to_standard_format(
         packed_factor=pack_factor,
         weight_loader=_noop_loader,
     )
-    setattr(layer, w_q_name, new_param)
+    replace_parameter(layer, w_q_name, new_param)
 
     if w_zp_name is None:
         return
@@ -168,7 +185,7 @@ def _convert_awq_to_standard_format(
         packed_factor=pack_factor,
         weight_loader=_noop_loader,
     )
-    setattr(layer, w_zp_name, new_zp_param)
+    replace_parameter(layer, w_zp_name, new_zp_param)
 
 
 class AutoAWQConfig(QuantizationConfig):
@@ -307,11 +324,12 @@ class AutoAWQConfig(QuantizationConfig):
             if current_platform.is_cpu() or current_platform.is_xpu():
                 return AutoAWQMarlinLinearMethod(self)
 
-            # Check if Marlin is supported and not using batch invariant mode
-            # (Marlin kernels are not batch invariant)
+            # On CUDA and ROCm, use it when Marlin-style kernels are supported
+            # and not in batch invariant mode (the kernels are not batch
+            # invariant).
             use_marlin = (
                 not envs.VLLM_BATCH_INVARIANT
-                and current_platform.is_cuda()
+                and current_platform.is_cuda_alike()
                 and check_marlin_supported(
                     self.quant_type, self.group_size, self.zero_point
                 )
@@ -329,7 +347,6 @@ class AutoAWQConfig(QuantizationConfig):
                     )
                     return AutoAWQLinearMethod(self)
                 quant_method = AutoAWQMarlinLinearMethod(self)
-                quant_method.input_dtype = get_marlin_input_dtype(prefix)
                 return quant_method
 
             return AutoAWQLinearMethod(self)
@@ -404,7 +421,6 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
     def __init__(self, quant_config: AutoAWQConfig) -> None:
         self.quant_config = quant_config
         self.quant_type = scalar_types.uint4
-        self.input_dtype = None
 
         # Skip Marlin verification on CPU/XPU - they use dedicated WNA16
         # kernels (CPUWNA16LinearKernel / XPUwNa16LinearKernel) instead.
@@ -414,6 +430,12 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
                 group_size=self.quant_config.group_size,
                 has_zp=self.quant_config.zero_point,
             )
+
+    @property
+    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+        return isinstance(self.kernel, MarlinLinearKernel) and (
+            self.kernel.config.act_type in (torch.float16, torch.bfloat16)
+        )
 
     def create_weights(
         self,
@@ -427,11 +449,9 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
     ) -> None:
         output_size_per_partition = sum(output_partition_sizes)
         weight_loader = extra_weight_attrs.get("weight_loader")
-
-        if self.quant_config.group_size != -1:
-            group_size = self.quant_config.group_size
-        else:
-            group_size = input_size
+        group_size = _partition_group_size(
+            self.quant_config.group_size, input_size, input_size_per_partition
+        )
 
         mp_linear_kernel_config = MPLinearLayerConfig(
             full_weight_shape=(input_size, output_size),
@@ -440,7 +460,7 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
                 output_size_per_partition,
             ),
             weight_type=self.quant_config.quant_type,
-            act_type=params_dtype if self.input_dtype is None else self.input_dtype,
+            act_type=params_dtype,
             group_size=self.quant_config.group_size,
             zero_points=self.quant_config.zero_point,
         )
@@ -448,7 +468,7 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
         kernel_type = choose_mp_linear_kernel(mp_linear_kernel_config)
 
         if kernel_type.__name__ not in self._kernel_backends_being_used:
-            logger.info("Using %s for AutoAWQMarlinLinearMethod", kernel_type.__name__)
+            logger.debug("Using %s for AutoAWQMarlinLinearMethod", kernel_type.__name__)
             self._kernel_backends_being_used.add(kernel_type.__name__)
 
         # Weights are loaded in AWQ checkpoint format (packed along output dim).
@@ -504,6 +524,13 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
         )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if is_weights_pre_processed():
+            if not self.supports_pre_processed_weights:
+                raise RuntimeError(
+                    "Pre-processed AWQ/GPTQ weights require Marlin with "
+                    "FP16 or BF16 activations"
+                )
+            return
         # AWQ checkpoints use a non-standard packing order and pack qweight
         # along the output dimension. Convert to the standard format
         # (GPTQ-like: standard bit order, qweight packed along input dim)
@@ -533,7 +560,6 @@ class AutoAWQMoEMethod(FusedMoEMethodBase):
         if self.quant_config.weight_bits != 4:
             raise ValueError("AutoAWQMoEMethod only supports 4bit now.")
         self.quant_type = scalar_types.uint4
-        self.input_dtype = None
         self.use_marlin = True
         self.wna16_moe_backend, self.experts_cls = select_wna16_moe_backend(
             moe,
@@ -553,7 +579,6 @@ class AutoAWQMoEMethod(FusedMoEMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-        layer.input_dtype = self.input_dtype
         extra_weight_attrs.update(
             {
                 "is_transposed": True,
@@ -646,7 +671,6 @@ class AutoAWQMoEMethod(FusedMoEMethodBase):
             backend=self.wna16_moe_backend,
             layer=layer,
             quant_config=self.quant_config,
-            input_dtype=self.input_dtype,
             w13=layer.w13_qweight,
             w2=layer.w2_qweight,
             w13_scale=layer.w13_scales,
@@ -669,8 +693,6 @@ class AutoAWQMoEMethod(FusedMoEMethodBase):
             w2_scale,
             w13_qzeros,
             w2_qzeros,
-            w13_input_global_scale,
-            w2_input_global_scale,
             w13_bias,
             w2_bias,
         ) = converted
@@ -689,12 +711,6 @@ class AutoAWQMoEMethod(FusedMoEMethodBase):
         replace_parameter(layer, "w2_scales", w2_scale)
         _replace_or_register_parameter(layer, "w13_qzeros", w13_qzeros)
         _replace_or_register_parameter(layer, "w2_qzeros", w2_qzeros)
-        _replace_or_register_parameter(
-            layer, "w13_input_global_scale", w13_input_global_scale
-        )
-        _replace_or_register_parameter(
-            layer, "w2_input_global_scale", w2_input_global_scale
-        )
         _replace_or_register_parameter(layer, "w13_bias", w13_bias)
         _replace_or_register_parameter(layer, "w2_bias", w2_bias)
 
@@ -710,6 +726,7 @@ class AutoAWQMoEMethod(FusedMoEMethodBase):
             backend=self.wna16_moe_backend,
             routing_tables=layer._expert_routing_tables(),
         )
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
         if self.wna16_moe_backend == WNA16MoEBackend.HUMMING:
@@ -736,8 +753,6 @@ class AutoAWQMoEMethod(FusedMoEMethodBase):
             else None,
             w1_bias=getattr(layer, "w13_bias", None),
             w2_bias=getattr(layer, "w2_bias", None),
-            a1_gscale=getattr(layer, "w13_input_global_scale", None),
-            a2_gscale=getattr(layer, "w2_input_global_scale", None),
             gemm1_clamp_limit=getattr(layer, "swiglu_limit", None),
             gemm1_alpha=getattr(layer, "swiglu_alpha", None),
             gemm1_beta=getattr(layer, "swiglu_beta", None),
@@ -810,18 +825,9 @@ class BaseAWQLinearMethod(LinearMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-        # Normalize group_size
-        if self.quant_config.group_size != -1:
-            group_size = self.quant_config.group_size
-        else:
-            group_size = input_size
-
-        if input_size_per_partition % group_size != 0:
-            raise ValueError(
-                "The input size is not aligned with the quantized "
-                "weight shape. This can be caused by too large "
-                "tensor parallel size."
-            )
+        group_size = _partition_group_size(
+            self.quant_config.group_size, input_size, input_size_per_partition
+        )
 
         output_size_per_partition = sum(output_partition_sizes)
         if output_size_per_partition % self.quant_config.pack_factor != 0:
@@ -883,11 +889,6 @@ class AutoAWQLinearMethod(BaseAWQLinearMethod):
         quant_config: The AWQ quantization config.
 
     """
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.qweight = torch.nn.Parameter(layer.qweight.data, requires_grad=False)
-        layer.qzeros = torch.nn.Parameter(layer.qzeros.data, requires_grad=False)
-        layer.scales = torch.nn.Parameter(layer.scales.data, requires_grad=False)
 
     def apply(
         self,

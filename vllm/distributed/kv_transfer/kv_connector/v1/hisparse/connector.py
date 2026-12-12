@@ -36,7 +36,11 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
-from vllm.v1.hisparse.types import SparseKVOffloadCommand, SparseKVRowMirror
+from vllm.v1.hisparse.types import (
+    HiSparseResidencyUpdate,
+    HiSparseRowMirror,
+    HiSparseTransferCommand,
+)
 from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
@@ -51,18 +55,19 @@ logger = init_logger(__name__)
 
 @dataclass
 class HiSparseConnectorMetadata(KVConnectorMetadata):
-    command: SparseKVOffloadCommand | None
-    host_block_copies: tuple[KVCacheBlockCopy, ...]
-    source_block_ids: tuple[int, ...]
-    row_mirrors: dict[str, tuple[SparseKVRowMirror, ...]]
-    all_context_pages_resident: bool
+    command: HiSparseTransferCommand | None
+    host_cow_copies: tuple[KVCacheBlockCopy, ...]
+    host_block_ids: tuple[int, ...]
+    row_mirrors: dict[str, tuple[HiSparseRowMirror, ...]]
+    all_context_pages_on_device: bool
+    residency_updates: dict[str, HiSparseResidencyUpdate]
 
 
 @dataclass
 class HiSparseConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     enqueued_transfer_counts: dict[int, int]
     completed_transfer_counts: dict[int, int]
-    completed_host_copy_dst_ids: tuple[int, ...] = ()
+    completed_host_cow_dst_ids: tuple[int, ...] = ()
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, HiSparseConnectorWorkerMetadata)
@@ -81,8 +86,8 @@ class HiSparseConnectorWorkerMetadata(KVConnectorWorkerMetadata):
                 self.completed_transfer_counts, other.completed_transfer_counts
             ),
             # Every worker runs the same copies, so a union is the ack.
-            completed_host_copy_dst_ids=tuple(
-                {*self.completed_host_copy_dst_ids, *other.completed_host_copy_dst_ids}
+            completed_host_cow_dst_ids=tuple(
+                {*self.completed_host_cow_dst_ids, *other.completed_host_cow_dst_ids}
             ),
         )
 
@@ -93,10 +98,12 @@ class HiSparseConnectorScheduler:
         *,
         async_speculative: bool,
         draft_kv_lookahead: int = 0,
+        import_step_tokens: int = 0,
     ) -> None:
         self.coordinator: HiSparseCoordinator | None = None
         self.async_speculative = async_speculative
         self.draft_kv_lookahead = draft_kv_lookahead
+        self.import_step_tokens = import_step_tokens
         self.requests: dict[str, Request] = {}
 
     def bind_coordinator(self, coordinator: HiSparseCoordinator) -> None:
@@ -110,8 +117,10 @@ class HiSparseConnectorScheduler:
         assert host_pool is not None
         stats = HiSparseKVConnectorStats()
         stats.record_host_usage(
-            host_pool.get_usage(), len(self.coordinator.pending_spills)
+            host_pool.get_usage(), len(self.coordinator.pending_transfers)
         )
+        if host_pool.metrics_collector is not None:
+            stats.record_host_evictions(host_pool.metrics_collector.drain_events())
         return stats
 
     def build_connector_meta(
@@ -141,7 +150,7 @@ class HiSparseConnectorScheduler:
                 scheduler_output.num_scheduled_tokens.items()
             )
         )
-        # Runs first: it plans this step's transfers and table updates.
+        # Runs first: it plans this step's transfers and residency changes.
         self.coordinator.advance_scheduled(
             (
                 request_id,
@@ -149,21 +158,18 @@ class HiSparseConnectorScheduler:
             )
             for request_id, start, count in scheduled_requests
         )
-        scheduler_output.block_table_updates = (
-            self.coordinator.take_block_table_updates() or None
-        )
-        command = self.coordinator.build_offload_command()
-        host_block_copies = self.coordinator.take_host_block_copies()
-        source_group_id = self.coordinator.host_group_id
-        assert source_group_id is not None
-        source_block_ids = [
+        command = self.coordinator.build_transfer_command()
+        host_cow_copies = self.coordinator.take_host_cow_copies()
+        host_group_id = self.coordinator.host_group_id
+        assert host_group_id is not None
+        host_block_ids = [
             block_id
             for request in scheduler_output.scheduled_new_reqs
-            for block_id in request.block_ids[source_group_id]
+            for block_id in request.block_ids[host_group_id]
         ]
         for new_block_ids in scheduler_output.scheduled_cached_reqs.new_block_ids:
             if new_block_ids is not None:
-                source_block_ids.extend(new_block_ids[source_group_id])
+                host_block_ids.extend(new_block_ids[host_group_id])
         row_mirrors = {}
         for request_id, scheduled_start, scheduled_count in scheduled_requests:
             mirror_start = scheduled_start
@@ -186,26 +192,31 @@ class HiSparseConnectorScheduler:
             )
         return HiSparseConnectorMetadata(
             command,
-            host_block_copies,
-            tuple(source_block_ids),
+            host_cow_copies,
+            tuple(host_block_ids),
             row_mirrors,
-            self.coordinator.all_context_pages_resident(scheduled_requests),
+            self.coordinator.all_context_pages_on_device(scheduled_requests),
+            self.coordinator.take_residency_updates(
+                scheduler_output.num_scheduled_tokens
+            ),
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         assert self.coordinator is not None
         for request_id in connector_output.finished_recving or ():
             self.coordinator.finish_host_import(
-                request_id, failed=request_id in connector_output.failed_recving
+                request_id,
+                failed=request_id in connector_output.failed_recving,
+                restore=request_id in self.requests,
             )
         metadata = connector_output.kv_connector_worker_meta
         if metadata is None:
             return
         assert isinstance(metadata, HiSparseConnectorWorkerMetadata)
-        self.coordinator.release_completed_host_copies(
-            metadata.completed_host_copy_dst_ids
+        self.coordinator.free_completed_host_cow_copies(
+            metadata.completed_host_cow_dst_ids
         )
-        self.coordinator.update_spills(
+        self.coordinator.update_transfers(
             metadata.enqueued_transfer_counts,
             metadata.completed_transfer_counts,
         )
@@ -216,7 +227,7 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str:
-        return "BLHNC"
+        return "BLHNC" if vllm_config.model_config.use_mla else "BLNHC"
 
     def __init__(
         self,
@@ -237,6 +248,13 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
                     and speculative_config is not None
                 ),
                 draft_kv_lookahead=vllm_config.num_lookahead_tokens,
+                import_step_tokens=(
+                    1
+                    + vllm_config.num_speculative_tokens
+                    + vllm_config.num_lookahead_tokens
+                    if vllm_config.num_speculative_tokens
+                    else 0
+                ),
             )
             max_model_len = vllm_config.model_config.max_model_len
             steady_concurrency = get_hisparse_steady_state_concurrency(
@@ -258,7 +276,11 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.bind_coordinator(
-            get_hisparse_coordinator(kv_cache_manager)
+            get_hisparse_coordinator(
+                kv_cache_manager,
+                import_step_tokens=self.connector_scheduler.import_step_tokens,
+                num_reprefillable_tokens=self._vllm_config.num_reprefillable_tokens,
+            )
         )
 
     @property
@@ -273,7 +295,7 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
     def has_pending_block_frees(self) -> bool:
         assert self.connector_scheduler is not None
         assert self.connector_scheduler.coordinator is not None
-        return self.connector_scheduler.coordinator.has_pending_reclamation()
+        return self.connector_scheduler.coordinator.has_pending_block_frees()
 
     def finish_forward(self) -> None:
         assert self.connector_worker is not None
@@ -354,13 +376,13 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
     def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
         assert self.connector_worker is not None
         enqueued, completed = self.connector_worker.take_transfer_updates()
-        host_copies = self.connector_worker.take_completed_host_copies()
+        host_copies = self.connector_worker.take_completed_host_cow_copies()
         if not enqueued and not completed and not host_copies:
             return None
         return HiSparseConnectorWorkerMetadata(
             enqueued_transfer_counts={transfer_id: 1 for transfer_id in enqueued},
             completed_transfer_counts={transfer_id: 1 for transfer_id in completed},
-            completed_host_copy_dst_ids=tuple(host_copies),
+            completed_host_cow_dst_ids=tuple(host_copies),
         )
 
     def shutdown(self) -> None:

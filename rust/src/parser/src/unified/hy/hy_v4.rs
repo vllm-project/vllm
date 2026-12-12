@@ -7,7 +7,9 @@ use super::detect_hy_token_suffix;
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext};
 use crate::reasoning::HyReasoningParser;
 use crate::tool::{HyDialect, HyToolMarkers, HyToolParser, Tool};
-use crate::unified::{CombinedParser, Result, UnifiedParser, UnifiedParserOutput, token_id};
+use crate::unified::{
+    CombinedParser, Result, UnifiedParser, UnifiedParserContext, UnifiedParserOutput, token_id,
+};
 
 /// Unified reasoning and tool parser for HY4 output.
 pub struct HyV4UnifiedParser {
@@ -29,16 +31,13 @@ impl HyV4UnifiedParser {
             inner: CombinedParser::new(Some(Box::new(reasoning)), Some(Box::new(tool))),
         })
     }
+
+    pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
+    }
 }
 
 impl UnifiedParser for HyV4UnifiedParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Self::new(tools, tokenizer).map(|parser| Box::new(parser) as Box<dyn UnifiedParser>)
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.inner.initialize(prompt_token_ids)
     }
@@ -76,7 +75,8 @@ mod tests {
     use std::sync::Arc;
 
     use serde_json::json;
-    use vllm_tokenizer::{DecodedText, Tokenizer, test_utils::TestTokenizer};
+    use vllm_tokenizer::Tokenizer;
+    use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks};
     use xgrammar_structural_tag::{StructuralTag, ToolChoice};
 
     use super::{HyV4UnifiedParser, UnifiedParser};
@@ -130,7 +130,7 @@ mod tests {
     fn parses_suffixed_reasoning_and_compact_tool_calls_as_one_stream() {
         let tokenizer = Arc::new(tokenizer());
         let think_start_id = tokenizer.token_to_id("<think:opensource>").unwrap();
-        let mut parser = HyV4UnifiedParser::new(&tools(), tokenizer).unwrap();
+        let mut parser = HyV4UnifiedParser::new(&tools(), tokenizer.clone()).unwrap();
         parser.initialize(&[think_start_id]).unwrap();
 
         let chunks = [
@@ -142,20 +142,22 @@ mod tests {
             "</tool_call:opensource></tool_calls:opensource>",
         ];
         let mut output = UnifiedParserOutput::default();
-        for chunk in chunks {
-            parser.parse_into(DecodedText::unattributed(chunk), &mut output).unwrap();
+        for chunk in decode_chunks(tokenizer.as_ref(), &chunks) {
+            parser.parse_into(chunk, &mut output).unwrap();
         }
         output.append(parser.finish().unwrap());
 
         assert_eq!(
             output.events,
             vec![
-                UnifiedParserEvent::Reasoning(DecodedText::unattributed("reasoning")),
+                UnifiedParserEvent::Reasoning(
+                    decode_chunks(tokenizer.as_ref(), &["reasoning"]).remove(0),
+                ),
                 UnifiedParserEvent::Text("answer".to_string()),
                 UnifiedParserEvent::ToolCall(crate::tool::ToolCallDelta {
                     tool_index: 0,
                     name: Some("get_weather".to_string()),
-                    arguments: r#"{"city":"Beijing"}"#.to_string(),
+                    arguments: r#"{"city": "Beijing"}"#.to_string(),
                 }),
                 UnifiedParserEvent::ToolCall(crate::tool::ToolCallDelta {
                     tool_index: 1,
@@ -178,6 +180,7 @@ mod tests {
                 tools: &tools,
                 tool_strict_level: Default::default(),
                 parallel_tool_calls: true,
+                answer: None,
                 tool_choice: &ToolChoice::required(),
             })
             .unwrap()
