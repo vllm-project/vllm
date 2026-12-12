@@ -163,6 +163,53 @@ def test_decode_attention_cpu_matches_reference(seq_lens):
         torch.testing.assert_close(o[i], ref, atol=ATOL, rtol=RTOL)
 
 
+def test_decode_attention_cpu_mla_large_cache():
+    """MLA decode (DeepSeek's 512 + 64 latent, int32 req_to_token as
+    AMXMLAMetadataBuilder builds it) on rows that straddle the first slot
+    whose element offset in the cache does not fit in int32."""
+    set_random_seed(0)
+    kv_lora_rank, head_size = 512, 576
+    num_heads, block_size, seq_len = 16, 32, 64
+    first_block = ((2**31 - 1) // head_size + 1) // block_size
+    num_blocks = first_block + seq_len // block_size
+    # 4.3 GB of address space; torch.empty leaves the pages untouched, so only
+    # the rows written below are committed.
+    kv_cache = torch.empty(num_blocks, block_size, head_size, dtype=DTYPE)
+    block_table = torch.arange(first_block, num_blocks, dtype=torch.int32).view(1, -1)
+    req_to_token = _expand_block_table(block_table, block_size)
+    token_ids = req_to_token[0, :seq_len].long()
+    flat_cache = _flatten_cache(kv_cache)
+    flat_cache[token_ids] = torch.randn(seq_len, head_size, dtype=DTYPE)
+    scale = head_size**-0.5
+
+    q = torch.randn(1, num_heads, head_size, dtype=DTYPE)
+    kv_cache_flat = kv_cache.view(-1, 1, head_size)
+    o = torch.zeros(1, num_heads, kv_lora_rank, dtype=DTYPE)
+    attn_logits = torch.zeros(1, num_heads, 4, kv_lora_rank + 1, dtype=torch.float32)
+    ops.cpu_mla_decode(
+        q,
+        kv_cache_flat,
+        kv_cache_flat[..., :kv_lora_rank],
+        o,
+        None,
+        None,
+        None,
+        attn_logits,
+        req_to_token,
+        torch.zeros(1, dtype=torch.int64),
+        torch.tensor([seq_len], dtype=torch.int64),
+        scale,
+        0.0,
+        False,
+        0,
+        None,
+        None,
+    )
+
+    ref = _ref_latent_attn(q[0], flat_cache[token_ids], scale, kv_lora_rank)
+    torch.testing.assert_close(o[0], ref, atol=ATOL, rtol=RTOL)
+
+
 @pytest.mark.parametrize(
     "prefix_lens,extend_lens",
     [
