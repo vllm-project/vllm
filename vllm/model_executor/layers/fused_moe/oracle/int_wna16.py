@@ -23,8 +23,9 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
-    int4_w4a16_moe_quant_config,
-    int8_w8a16_moe_quant_config,
+)
+from vllm.model_executor.layers.fused_moe.config import (
+    make_wna16_moe_quant_config as make_wna16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
     BatchedMarlinExperts,
@@ -522,49 +523,6 @@ def select_wna16_moe_backend(
         "No WNA16 MoE backend supports the deployment configuration "
         f"(weight_key={weight_key}, activation_key={requested_activation_key})."
     )
-
-
-def make_wna16_moe_quant_config(
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    group_size: int,
-    num_bits: int,
-    w1_zp: torch.Tensor | None = None,
-    w2_zp: torch.Tensor | None = None,
-    w1_bias: torch.Tensor | None = None,
-    w2_bias: torch.Tensor | None = None,
-    gemm1_clamp_limit: float | None = None,
-    gemm1_alpha: float | None = None,
-    gemm1_beta: float | None = None,
-) -> FusedMoEQuantConfig:
-    """Create the FusedMoEQuantConfig for 4 or 8-bit WNA16 MoE."""
-    if num_bits == 4:
-        return int4_w4a16_moe_quant_config(
-            w1_scale=w1_scale,
-            w2_scale=w2_scale,
-            w1_zp=w1_zp,
-            w2_zp=w2_zp,
-            w1_bias=w1_bias,
-            w2_bias=w2_bias,
-            block_shape=[0, group_size],
-            gemm1_clamp_limit=gemm1_clamp_limit,
-            gemm1_alpha=gemm1_alpha,
-            gemm1_beta=gemm1_beta,
-        )
-    else:
-        assert num_bits == 8
-        return int8_w8a16_moe_quant_config(
-            w1_scale=w1_scale,
-            w2_scale=w2_scale,
-            w1_zp=w1_zp,
-            w2_zp=w2_zp,
-            w1_bias=w1_bias,
-            w2_bias=w2_bias,
-            block_shape=[0, group_size],
-            gemm1_clamp_limit=gemm1_clamp_limit,
-            gemm1_alpha=gemm1_alpha,
-            gemm1_beta=gemm1_beta,
-        )
 
 
 def make_wna16_moe_kernel(

@@ -418,6 +418,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
             w2_zp=layer.w2_qzeros if has_zp else None,
             group_size=layer.group_size,
             num_bits=self.quant_config.weight_bits,
+            checkpoint_group_size=self.quant_config.group_size,
         )
 
     def _setup_kernel(self, layer: RoutedExperts):

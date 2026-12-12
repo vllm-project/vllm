@@ -95,8 +95,9 @@ def _w4a16_quant(
     deferred_activation_key=None,
 ) -> FusedMoEQuantConfig:
     # Scales are never read here: nothing in this file runs an expert.
-    return dataclasses.replace(
-        mxfp4_w4a16_moe_quant_config(w1_scale=None, w2_scale=None),
+    return mxfp4_w4a16_moe_quant_config(
+        w1_scale=None,
+        w2_scale=None,
         deferred_activation_key=deferred_activation_key,
     )
 

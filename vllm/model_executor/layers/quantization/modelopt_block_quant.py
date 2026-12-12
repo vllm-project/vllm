@@ -14,7 +14,6 @@ from vllm.model_executor.layers.fused_moe.b12x import B12xExperts
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
-    FusedMoEQuantDesc,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
@@ -209,12 +208,7 @@ class ModelOptBlockQuantMoEMethod(FusedMoEMethodBase):
         return True if return_success else None
 
     def get_fused_moe_quant_config(self, layer):
-        return FusedMoEQuantConfig(
-            _a1=FusedMoEQuantDesc(),
-            _a2=FusedMoEQuantDesc(),
-            _w1=FusedMoEQuantDesc(dtype=self.codec),
-            _w2=FusedMoEQuantDesc(dtype=self.codec),
-        )
+        return FusedMoEQuantConfig.make(weight_dtype=self.codec)
 
     def process_weights_after_loading(self, layer):
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)

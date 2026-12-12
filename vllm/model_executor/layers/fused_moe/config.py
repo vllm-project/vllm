@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
-from typing import TYPE_CHECKING, Union
+from types import EllipsisType
+from typing import TYPE_CHECKING, Any, Self, Union
 
 import torch
 
@@ -17,10 +18,28 @@ from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
     OCP_MX_Scheme,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    FP4_DTYPE,
+    FP8_DTYPE,
+    INT4_DTYPE,
+    INT8_DTYPE,
+    MXFP_SCALE_DTYPE,
     GroupShape,
     QuantKey,
+    ScaleDesc,
+    create_fp8_quant_key,
+    kFp8StaticChannelSym,
+    kFp8StaticTensorSym,
+    kInt4Static,
+    kInt4Static32GroupScale,
+    kInt4StaticGroupScale,
+    kInt4W4A8StaticChannelSym,
+    kInt8Static,
+    kInt8StaticGroupScale,
+    kMxfp8Static,
+    kNvfp4DynamicToken,
 )
 from vllm.platforms import current_platform
+from vllm.scalar_type import ScalarType, scalar_types
 from vllm.utils.import_utils import get_triton_kernels_version
 from vllm.utils.math_utils import cdiv
 
@@ -201,23 +220,7 @@ def get_routing_method_type(
 
 @dataclass
 class FusedMoEQuantDesc:
-    """A quantization descriptor for fused MoE ops. This class can describe
-    either activations or weights.
-    """
-
-    # The quantized type of this parameters.  None means unquantized or
-    # already quantized.
-    # TODO (bnell): use scalar_type instead of Union.
-    dtype: torch.dtype | str | None = None
-
-    # A field that describes the quantization group shape, from quant_utils.py.
-    #  * (-1, -1)   for per-tensor quantization
-    #  * (1, -1)    for per-row quantization
-    #  * (-1, 1)    for per-column quantization
-    #  * (128, 128) for 128x128 deepseek style block quantization
-    #  * (1, 128)   for deepseek style activation quantization
-    #               (i.e. per-token-per-group)
-    shape: GroupShape | None = None
+    """Runtime quantization data for one MoE activation or weight role."""
 
     # Quantization scales.
     # TODO(bnell): maybe put PrecisionConfigs in subclass of QuantDesc?
@@ -235,13 +238,467 @@ class FusedMoEQuantDesc:
     bias: torch.Tensor | None = None
 
 
+# Transitional representation of a legacy descriptor that had no GroupShape.
+_NO_GROUP_SHAPE = GroupShape(0, 0)
+
+
+@dataclass(frozen=True)
+class FusedMoEStaticQuantDesc:
+    """Static description of one activation or weight role."""
+
+    key: QuantKey | None = None
+
+    # Supplemental layout metadata only when the legacy role shape cannot be
+    # recovered from the key's scale group shape.
+    alignment_shape: GroupShape | None = None
+
+    has_bias: bool = False
+    has_zero_point: bool = False
+
+    # Legacy execution dtype when it differs from the key, including None.
+    legacy_dtype_override: torch.dtype | str | None | EllipsisType = ...
+
+    def __post_init__(self) -> None:
+        assert (
+            self.alignment_shape is None
+            or self.key is None
+            or (self.alignment_shape != self.key.scale.group_shape)
+        ), "alignment_shape must not duplicate key.scale.group_shape"
+
+    @property
+    def group_shape(self) -> GroupShape | None:
+        if self.alignment_shape is not None and self.alignment_shape != _NO_GROUP_SHAPE:
+            return self.alignment_shape
+        return self.key.scale.group_shape if self.key is not None else None
+
+    @property
+    def legacy_group_shape(self) -> GroupShape | None:
+        if self.alignment_shape == _NO_GROUP_SHAPE:
+            return None
+        if self.alignment_shape is not None:
+            return self.alignment_shape
+        return self.group_shape
+
+    @property
+    def legacy_dtype(self) -> torch.dtype | str | None:
+        if isinstance(self.legacy_dtype_override, EllipsisType):
+            return _legacy_quant_dtype(self.key)
+        return self.legacy_dtype_override
+
+    @property
+    def is_quantized(self) -> bool:
+        return self.key is not None
+
+    @property
+    def is_scale_static(self) -> bool:
+        return self.key is not None and self.key.scale.static
+
+    @property
+    def is_scale_dynamic(self) -> bool:
+        return self.key is not None and not self.key.scale.static
+
+
+@dataclass(frozen=True)
+class FusedMoEQuantSchema:
+    """Static quantization and kernel-ABI description for one MoE layer."""
+
+    a1: FusedMoEStaticQuantDesc
+    a2: FusedMoEStaticQuantDesc
+    w1: FusedMoEStaticQuantDesc
+    w2: FusedMoEStaticQuantDesc
+
+    # Quantization the experts apply to their own unquantized (``a1``) input,
+    # e.g. MXFP8 for AITER's MXFP4 w4a16 kernels. An all-to-all may apply it
+    # before dispatch instead, which the experts then consume as is.
+    deferred_activation_key: QuantKey | None = None
+
+    is_scale_swizzled: bool = True
+    # Emit block-quant activation scales column-major (physical [G, M] layout).
+    is_scale_transposed: bool = False
+    mx_alignment: int = 0
+
+    gemm1_alpha: float | None = None
+    gemm1_beta: float | None = None
+    gemm1_clamp_limit: float | None = None
+
+    @property
+    def a1_key(self) -> QuantKey | None:
+        return self.a1.key
+
+    @property
+    def a2_key(self) -> QuantKey | None:
+        return self.a2.key
+
+    @property
+    def w1_key(self) -> QuantKey | None:
+        return self.w1.key
+
+    @property
+    def w2_key(self) -> QuantKey | None:
+        return self.w2.key
+
+    @property
+    def activation_key(self) -> QuantKey | None:
+        if self.a1_key != self.a2_key:
+            raise ValueError("activation roles use different quantization keys")
+        return self.a1_key
+
+    @property
+    def weight_key(self) -> QuantKey | None:
+        if self.w1_key != self.w2_key:
+            raise ValueError("weight roles use different quantization keys")
+        return self.w1_key
+
+    @property
+    def quant_dtype(self) -> torch.dtype | str | None:
+        return self.a1.legacy_dtype if self.a1_key is not None else None
+
+    @property
+    def weight_quant_dtype(self) -> torch.dtype | str | None:
+        return self.w1.legacy_dtype if self.w1_key is not None else None
+
+    @property
+    def is_quantized(self) -> bool:
+        return self.a1_key is not None
+
+    @property
+    def is_per_act_token(self) -> bool:
+        return self.a1.legacy_group_shape == GroupShape.PER_TOKEN
+
+    @property
+    def per_act_token_quant(self) -> bool:
+        return self.is_per_act_token
+
+    @property
+    def per_out_ch_quant(self) -> bool:
+        return self.w1.legacy_group_shape == GroupShape.PER_TOKEN
+
+    @property
+    def is_per_tensor(self) -> bool:
+        return self.a1.legacy_group_shape == GroupShape.PER_TENSOR
+
+    @property
+    def block_shape(self) -> list[int] | None:
+        group_shape = self.a1.legacy_group_shape
+        if (
+            group_shape is not None
+            and group_shape != GroupShape.PER_TENSOR
+            and group_shape != GroupShape.PER_TOKEN
+        ):
+            return [group_shape.row, group_shape.col]
+        return None
+
+    @property
+    def is_block_quantized(self) -> bool:
+        return self.block_shape is not None
+
+    @property
+    def use_fp8_w8a8(self) -> bool:
+        return self.quant_dtype == current_platform.fp8_dtype()
+
+    @property
+    def use_int8_w8a8(self) -> bool:
+        return self.quant_dtype == torch.int8
+
+    @property
+    def use_int8_w8a16(self) -> bool:
+        return not self.is_quantized and self.weight_quant_dtype == torch.int8
+
+    @property
+    def use_fp8_w8a16(self) -> bool:
+        return (
+            not self.is_quantized
+            and self.weight_quant_dtype == current_platform.fp8_dtype()
+        )
+
+    @property
+    def use_int4_w4a16(self) -> bool:
+        return not self.is_quantized and self.weight_quant_dtype == "int4"
+
+    @property
+    def use_nvfp4_w4a16(self) -> bool:
+        return not self.is_quantized and self.weight_quant_dtype == "nvfp4"
+
+    @property
+    def ocp_mx_scheme(self) -> str | None:
+        activation_dtype = self.quant_dtype
+        weight_dtype = self.weight_quant_dtype
+        if (activation_dtype is not None and not isinstance(activation_dtype, str)) or (
+            weight_dtype is not None and not isinstance(weight_dtype, str)
+        ):
+            return None
+        scheme = OCP_MX_Scheme.from_quant_dtype(activation_dtype, weight_dtype)
+        return scheme.value if scheme is not None else None
+
+    @property
+    def use_mxfp4_w4a16(self) -> bool:
+        return not self.is_quantized and self.weight_quant_dtype == "mxfp4"
+
+    @property
+    def use_mxfp4_w4a4(self) -> bool:
+        return self.quant_dtype == "mxfp4" and self.weight_quant_dtype == "mxfp4"
+
+    @property
+    def use_nvfp4_w4a4(self) -> bool:
+        return self.quant_dtype == "nvfp4"
+
+    @property
+    def use_mxfp4_w4a8(self) -> bool:
+        return self.quant_dtype == "fp8" and self.weight_quant_dtype == "mxfp4"
+
+    def config_name(self, dtype: torch.dtype) -> str | None:
+        return _get_config_dtype_str(
+            use_fp8_w8a8=self.use_fp8_w8a8,
+            use_fp8_w8a16=self.use_fp8_w8a16,
+            use_int8_w8a16=self.use_int8_w8a16,
+            use_int4_w4a16=self.use_int4_w4a16,
+            ocp_mx_scheme=self.ocp_mx_scheme,
+            dtype=dtype,
+        )
+
+    def scale_shape(
+        self,
+        max_tokens: int,
+        hidden_dim: int,
+    ) -> tuple[int, int] | None:
+        if self.a1.legacy_dtype is None:
+            return None
+        if self.is_block_quantized:
+            assert self.block_shape is not None
+            _, block_k = self.block_shape
+            return (max_tokens, cdiv(hidden_dim, block_k))
+        if self.is_per_act_token:
+            return (max_tokens, 1)
+        return (1, 1)
+
+    def batched_scale_shape(
+        self,
+        num_experts: int,
+        max_tokens: int,
+        hidden_dim: int,
+    ) -> tuple[int, int, int] | None:
+        scale_shape = self.scale_shape(max_tokens, hidden_dim)
+        return (num_experts, *scale_shape) if scale_shape is not None else None
+
+
+def _is_fp4_key(key: QuantKey | None) -> bool:
+    return key is not None and key.dtype == FP4_DTYPE
+
+
+def _is_mxfp4_key(key: QuantKey) -> bool:
+    return (
+        _is_fp4_key(key)
+        and key.scale.group_shape == GroupShape(1, 32)
+        and key.scale2 is None
+    )
+
+
+def _is_nvfp4_key(key: QuantKey) -> bool:
+    return (
+        _is_fp4_key(key)
+        and key.scale.group_shape == GroupShape(1, 16)
+        and key.scale2 is not None
+    )
+
+
+def _is_mxfp8_key(key: QuantKey | None) -> bool:
+    return (
+        key is not None
+        and key.dtype == FP8_DTYPE
+        and key.scale.dtype == MXFP_SCALE_DTYPE
+        and key.scale.group_shape == GroupShape(1, 32)
+    )
+
+
+def _legacy_quant_dtype(key: QuantKey | None) -> torch.dtype | str | None:
+    if key is None:
+        return None
+    if _is_nvfp4_key(key):
+        return "nvfp4"
+    if _is_mxfp4_key(key):
+        return "mxfp4"
+    if _is_mxfp8_key(key):
+        return "mxfp8"
+
+    dtype = key.dtype
+    if isinstance(dtype, ScalarType):
+        if dtype in (INT4_DTYPE, scalar_types.uint4):
+            return "int4"
+        if dtype in (INT8_DTYPE, scalar_types.uint8):
+            return torch.int8
+        if dtype == scalar_types.float6_e3m2f:
+            return "mxfp6_e3m2"
+        if dtype == scalar_types.float6_e2m3f:
+            return "mxfp6_e2m3"
+        return str(dtype)
+    return dtype
+
+
+def _tensor_scale_dtype(desc: FusedMoEQuantDesc, default: torch.dtype) -> torch.dtype:
+    return desc.scale.dtype if isinstance(desc.scale, torch.Tensor) else default
+
+
+def _fp8_scale_group_shape(
+    shape: GroupShape | None, *, is_activation: bool
+) -> GroupShape:
+    if shape is None or shape == GroupShape.PER_TENSOR:
+        return GroupShape.PER_TENSOR
+    if is_activation:
+        # Activation scale groups span a single token regardless of weight block rows.
+        return GroupShape(1, shape.col)
+    if shape == GroupShape.PER_TOKEN:
+        return GroupShape.PER_CHANNEL
+    return shape
+
+
+def _wna16_weight_key(
+    dtype: torch.dtype | str, group_size: int, *, symmetric: bool
+) -> QuantKey:
+    if dtype == "int4":
+        packed_dtype = INT4_DTYPE if symmetric else scalar_types.uint4
+        scale = kInt4Static32GroupScale if group_size == 32 else kInt4StaticGroupScale
+    else:
+        assert dtype == torch.int8
+        packed_dtype = INT8_DTYPE if symmetric else scalar_types.uint8
+        scale = kInt8StaticGroupScale
+    return QuantKey(packed_dtype, scale, symmetric=symmetric)
+
+
+def _static_quant_key(
+    dtype: torch.dtype | str | None,
+    shape: GroupShape | None,
+    desc: FusedMoEQuantDesc,
+    *,
+    is_activation: bool,
+) -> QuantKey | None:
+    if dtype is None:
+        return None
+
+    static = not is_activation or isinstance(desc.scale, torch.Tensor)
+    symmetric = desc.zp is None
+    # WNA16 carries its tuning group size as [0, group_size]. The oracle uses
+    # the packed weight dtype and canonical scale descriptors for selection.
+    if (
+        not is_activation
+        and shape is not None
+        and shape.row == 0
+        and dtype in ("int4", torch.int8)
+    ):
+        return _wna16_weight_key(dtype, shape.col, symmetric=symmetric)
+
+    if isinstance(dtype, str):
+        if dtype == "nvfp4":
+            return QuantKey(
+                FP4_DTYPE,
+                ScaleDesc(FP8_DTYPE, static, GroupShape(1, 16)),
+                ScaleDesc(torch.float32, True, GroupShape.PER_TENSOR),
+                symmetric,
+            )
+        if dtype == "mxfp4":
+            return QuantKey(
+                FP4_DTYPE,
+                ScaleDesc(MXFP_SCALE_DTYPE, static, GroupShape(1, 32)),
+                symmetric=symmetric,
+            )
+        if dtype == "mxfp8":
+            return QuantKey(
+                FP8_DTYPE,
+                ScaleDesc(MXFP_SCALE_DTYPE, static, GroupShape(1, 32)),
+                symmetric=symmetric,
+            )
+        if dtype == "mxfp6_e3m2":
+            return QuantKey(
+                scalar_types.float6_e3m2f,
+                ScaleDesc(MXFP_SCALE_DTYPE, static, GroupShape(1, 32)),
+                symmetric=symmetric,
+            )
+        if dtype == "mxfp6_e2m3":
+            return QuantKey(
+                scalar_types.float6_e2m3f,
+                ScaleDesc(MXFP_SCALE_DTYPE, static, GroupShape(1, 32)),
+                symmetric=symmetric,
+            )
+        if dtype == "int4":
+            int4_dtype = INT4_DTYPE if symmetric else scalar_types.uint4
+            scale = ScaleDesc(
+                _tensor_scale_dtype(desc, torch.float16),
+                static,
+                shape or GroupShape.PER_TOKEN,
+            )
+            return QuantKey(int4_dtype, scale, symmetric=symmetric)
+        if dtype != "fp8":
+            # Opaque checkpoint codecs cannot be represented by QuantKey yet.
+            return None
+        key_dtype: torch.dtype | ScalarType = FP8_DTYPE
+    else:
+        key_dtype = dtype
+
+    if key_dtype == FP8_DTYPE:
+        return QuantKey(
+            FP8_DTYPE,
+            ScaleDesc(
+                _tensor_scale_dtype(desc, torch.float32),
+                static,
+                _fp8_scale_group_shape(shape, is_activation=is_activation),
+            ),
+            symmetric=symmetric,
+        )
+    if key_dtype == torch.int8:
+        if shape is not None:
+            group_shape = (
+                GroupShape.PER_CHANNEL
+                if shape == GroupShape.PER_TOKEN and not is_activation
+                else shape
+            )
+        else:
+            group_shape = (
+                GroupShape.PER_TENSOR if is_activation else GroupShape.PER_CHANNEL
+            )
+        return QuantKey(
+            torch.int8,
+            ScaleDesc(_tensor_scale_dtype(desc, torch.float32), static, group_shape),
+            symmetric=symmetric,
+        )
+
+    group_shape = shape or GroupShape(1, -1)
+    return QuantKey(
+        key_dtype,
+        ScaleDesc(_tensor_scale_dtype(desc, torch.float16), static, group_shape),
+        symmetric=symmetric,
+    )
+
+
+def _static_quant_desc(
+    dtype: torch.dtype | str | None,
+    shape: GroupShape | None,
+    desc: FusedMoEQuantDesc,
+    *,
+    is_activation: bool,
+    key: QuantKey | None | EllipsisType,
+) -> FusedMoEStaticQuantDesc:
+    if isinstance(key, EllipsisType):
+        key = _static_quant_key(dtype, shape, desc, is_activation=is_activation)
+    alignment_shape = None
+    if shape is None and key is not None:
+        alignment_shape = _NO_GROUP_SHAPE
+    elif shape is not None and (key is None or shape != key.scale.group_shape):
+        alignment_shape = shape
+    return FusedMoEStaticQuantDesc(
+        key=key,
+        alignment_shape=alignment_shape,
+        has_bias=desc.bias is not None,
+        has_zero_point=desc.zp is not None,
+        legacy_dtype_override=dtype if dtype != _legacy_quant_dtype(key) else ...,
+    )
+
+
 # TODO(bnell): have subclasses for specific moe methods?
 # e.g. for specific arguments bias, precision, etc.
 @dataclass
 class FusedMoEQuantConfig:
     """The FusedMoEQuantConfig contains all the quantization parameters for
-    a single FusedMoEMethodBase operation.  It consists of four
-    FusedMoEQuantDescs, one for each activation and set of weights.
+    a single FusedMoEMethodBase operation. It holds the static schema and four
+    runtime descriptors, one for each activation and set of weights.
 
     Each FusedMoEMethodBase must implement a get_fused_moe_quant_config
     method to construct a FusedMoEQuantConfig for use with that class.
@@ -276,23 +733,7 @@ class FusedMoEQuantConfig:
     _a2: FusedMoEQuantDesc
     _w1: FusedMoEQuantDesc
     _w2: FusedMoEQuantDesc
-    is_scale_swizzled: bool = True
-    # Emit block-quant activation scales column-major (physical [G, M] layout).
-    is_scale_transposed: bool = False
-
-    # MXFP4-specific TRTLLM parameters for SwiGLU activation clamping.
-    # These correspond to gemm1_alpha, gemm1_beta, gemm1_clamp_limit
-    # in TrtLlmMxfp4ExpertsBase.
-    gemm1_alpha: float | None = None
-    gemm1_beta: float | None = None
-    gemm1_clamp_limit: float | None = None
-
-    mx_alignment: int = 0
-
-    # Quantization the experts apply to their own unquantized (``_a1``) input,
-    # e.g. MXFP8 for AITER's MXFP4 w4a16 kernels. An all-to-all may apply it
-    # before dispatch instead, which the experts then consume as is.
-    deferred_activation_key: QuantKey | None = None
+    _schema: FusedMoEQuantSchema = field(kw_only=True, repr=False)
 
     def __post_init__(self):
         assert not self.per_act_token_quant or self.block_shape is None, (
@@ -305,11 +746,48 @@ class FusedMoEQuantConfig:
 
     @property
     def quant_dtype(self) -> torch.dtype | str | None:
-        return self._a1.dtype
+        return self.quant_schema.a1.legacy_dtype
 
     @property
     def weight_quant_dtype(self) -> torch.dtype | str | None:
-        return self._w1.dtype
+        return self.quant_schema.w1.legacy_dtype
+
+    @property
+    def quant_schema(self) -> FusedMoEQuantSchema:
+        return self._schema
+
+    def schema_replace(self, **changes: Any) -> Self:
+        """Return a config with updated schema fields and shared runtime data."""
+        schema = replace(self.quant_schema, **changes)
+        return replace(self, _schema=schema)
+
+    @property
+    def is_scale_swizzled(self) -> bool:
+        return self.quant_schema.is_scale_swizzled
+
+    @property
+    def is_scale_transposed(self) -> bool:
+        return self.quant_schema.is_scale_transposed
+
+    @property
+    def mx_alignment(self) -> int:
+        return self.quant_schema.mx_alignment
+
+    @property
+    def gemm1_alpha(self) -> float | None:
+        return self.quant_schema.gemm1_alpha
+
+    @property
+    def gemm1_beta(self) -> float | None:
+        return self.quant_schema.gemm1_beta
+
+    @property
+    def gemm1_clamp_limit(self) -> float | None:
+        return self.quant_schema.gemm1_clamp_limit
+
+    @property
+    def deferred_activation_key(self) -> QuantKey | None:
+        return self.quant_schema.deferred_activation_key
 
     @property
     def is_quantized(self) -> bool:
@@ -317,34 +795,27 @@ class FusedMoEQuantConfig:
 
     @property
     def is_per_act_token(self) -> bool:
-        return self._a1.shape == GroupShape.PER_TOKEN
+        return self.quant_schema.is_per_act_token
 
     @property
     def per_act_token_quant(self) -> bool:
-        return self._a1.shape == GroupShape.PER_TOKEN
+        return self.quant_schema.per_act_token_quant
 
     @property
     def per_out_ch_quant(self) -> bool:
-        return self._w1.shape == GroupShape.PER_TOKEN
+        return self.quant_schema.per_out_ch_quant
 
     @property
     def is_per_tensor(self) -> bool:
-        return self._a1.shape == GroupShape.PER_TENSOR
+        return self.quant_schema.is_per_tensor
 
     @property
     def block_shape(self) -> list[int] | None:
-        if (
-            self._a1.shape is not None
-            and self._a1.shape != GroupShape.PER_TENSOR
-            and self._a1.shape != GroupShape.PER_TOKEN
-        ):
-            return [self._a1.shape.row, self._a1.shape.col]
-        else:
-            return None
+        return self.quant_schema.block_shape
 
     @property
     def is_block_quantized(self) -> bool:
-        return self.block_shape is not None
+        return self.quant_schema.is_block_quantized
 
     def act_scale_is_tensor_wide(self, scale: torch.Tensor | None) -> bool:
         """Whether `scale` is a runtime-reduced, tensor-wide act scale.
@@ -432,76 +903,54 @@ class FusedMoEQuantConfig:
 
     @property
     def use_fp8_w8a8(self) -> bool:
-        return self.quant_dtype == current_platform.fp8_dtype()
+        return self.quant_schema.use_fp8_w8a8
 
     @property
     def use_int8_w8a8(self) -> bool:
-        return self.quant_dtype == torch.int8
+        return self.quant_schema.use_int8_w8a8
 
     @property
     def use_int8_w8a16(self) -> bool:
-        return self._a1.dtype is None and self._w1.dtype == torch.int8
+        return self.quant_schema.use_int8_w8a16
 
     @property
     def use_fp8_w8a16(self) -> bool:
-        return self._a1.dtype is None and self._w1.dtype == current_platform.fp8_dtype()
+        return self.quant_schema.use_fp8_w8a16
 
     @property
     def use_int4_w4a16(self) -> bool:
-        return self._a1.dtype is None and self._w1.dtype == "int4"
+        return self.quant_schema.use_int4_w4a16
 
     @property
     def use_nvfp4_w4a16(self) -> bool:
-        return self._a1.dtype is None and self._w1.dtype == "nvfp4"
+        return self.quant_schema.use_nvfp4_w4a16
 
     @property
     def ocp_mx_scheme(self) -> str | None:
-        if not hasattr(self, "_ocp_mx_scheme"):
-            if (self._a1.dtype is not None and not isinstance(self._a1.dtype, str)) or (
-                self._w1.dtype is not None and not isinstance(self._w1.dtype, str)
-            ):
-                self._ocp_mx_scheme = None
-            else:
-                ocp_mx_scheme = OCP_MX_Scheme.from_quant_dtype(
-                    self._a1.dtype, self._w1.dtype
-                )
-
-                if ocp_mx_scheme is not None:
-                    ocp_mx_scheme = ocp_mx_scheme.value
-
-                self._ocp_mx_scheme = ocp_mx_scheme
-
-        return self._ocp_mx_scheme
+        return self.quant_schema.ocp_mx_scheme
 
     @property
     def use_mxfp4_w4a16(self) -> bool:
-        return self._a1.dtype is None and self._w1.dtype == "mxfp4"
+        return self.quant_schema.use_mxfp4_w4a16
 
     @property
     def use_mxfp4_w4a4(self) -> bool:
-        return self._a1.dtype == "mxfp4" and self._w1.dtype == "mxfp4"
+        return self.quant_schema.use_mxfp4_w4a4
 
     @property
     def use_nvfp4_w4a4(self) -> bool:
-        return self.quant_dtype == "nvfp4"
+        return self.quant_schema.use_nvfp4_w4a4
 
     @property
     def use_mxfp4_w4a8(self) -> bool:
-        return self._a1.dtype == "fp8" and self._w1.dtype == "mxfp4"
+        return self.quant_schema.use_mxfp4_w4a8
 
     def config_name(self, dtype: torch.dtype) -> str | None:
         """Return a string used to construct the filename that contains the
         tuning info for a particular quantization scheme.  See
         try_get_optimal_moe_config in fused_moe.py.
         """
-        return _get_config_dtype_str(
-            use_fp8_w8a8=self.use_fp8_w8a8,
-            use_fp8_w8a16=self.use_fp8_w8a16,
-            use_int8_w8a16=self.use_int8_w8a16,
-            use_int4_w4a16=self.use_int4_w4a16,
-            ocp_mx_scheme=self.ocp_mx_scheme,
-            dtype=dtype,
-        )
+        return self.quant_schema.config_name(dtype)
 
     def scale_shape(
         self,
@@ -511,18 +960,7 @@ class FusedMoEQuantConfig:
         """Construct the proper activation scale shape for this
         config.
         """
-        if self.is_quantized:
-            if self.is_block_quantized:
-                assert self.block_shape is not None
-                _, block_k = self.block_shape
-                k_tiles = cdiv(hidden_dim, block_k)
-                return (max_tokens, k_tiles)
-            elif self.is_per_act_token:
-                return (max_tokens, 1)
-            else:
-                return (1, 1)
-        else:
-            return None
+        return self.quant_schema.scale_shape(max_tokens, hidden_dim)
 
     def batched_scale_shape(
         self,
@@ -533,12 +971,9 @@ class FusedMoEQuantConfig:
         """Construct the proper activation batched scale shape for this
         config, e.g. (num experts, *scale_shape).
         """
-        if self.is_quantized:
-            scale_shape = self.scale_shape(max_tokens, hidden_dim)
-            assert scale_shape is not None
-            return (num_experts, *scale_shape)
-        else:
-            return None
+        return self.quant_schema.batched_scale_shape(
+            num_experts, max_tokens, hidden_dim
+        )
 
     @staticmethod
     def make(
@@ -564,6 +999,9 @@ class FusedMoEQuantConfig:
         gemm1_alpha: float | None = None,
         gemm1_beta: float | None = None,
         gemm1_clamp_limit: float | None = None,
+        *,
+        deferred_activation_key: QuantKey | None = None,
+        mx_alignment: int = 0,
     ) -> "FusedMoEQuantConfig":
         """General builder function for a FusedMoEQuantConfig.
         - quant_dtype: Optional quantization type. None if activations are
@@ -593,6 +1031,7 @@ class FusedMoEQuantConfig:
         - w2_bias: Optional biases for w1 (GPT OSS Triton).
         - w1_zp: Optional w1 zero points for int4/int8 quantization.
         - w2_zp: Optional w2 zero points for int4/int8 quantization.
+        - weight_dtype: Optional weight dtype or prepacked checkpoint codec.
         - is_scale_swizzled: Whether the activation scale-factor layout is
           swizzled. Pass through to the underlying quantization kernel for
           dtypes that distinguish layouts (nvfp4, mxfp8). Defaults to True.
@@ -602,6 +1041,9 @@ class FusedMoEQuantConfig:
         - gemm1_alpha: Optional MXFP4 TRTLLM SwiGLU alpha parameter.
         - gemm1_beta: Optional MXFP4 TRTLLM SwiGLU beta parameter.
         - gemm1_clamp_limit: Optional MXFP4 TRTLLM SwiGLU clamp limit.
+        - deferred_activation_key: Optional quantization applied to unquantized
+          input by the experts or before dispatch.
+        - mx_alignment: Padding alignment for MX activation scales.
         """
         assert not isinstance(quant_dtype, str) or quant_dtype in {
             "nvfp4",
@@ -610,14 +1052,17 @@ class FusedMoEQuantConfig:
             "mxfp6_e2m3",
             "mxfp8",
         }
-        assert not isinstance(weight_dtype, str) or weight_dtype in {
+        if isinstance(weight_dtype, str) and weight_dtype not in {
             "nvfp4",
             "mxfp4",
             "mxfp6_e3m2",
             "mxfp6_e2m3",
             "int4",
             "mxfp8",
-        }
+        }:
+            from vllm.utils.b12x import B12X_BLOCK_CODECS
+
+            assert weight_dtype in B12X_BLOCK_CODECS
 
         if weight_dtype is None:
             weight_dtype = quant_dtype
@@ -625,17 +1070,27 @@ class FusedMoEQuantConfig:
         a_shape, w_shape = _quant_flags_to_group_shape(
             quant_dtype, per_act_token_quant, per_out_ch_quant, block_shape
         )
-        quant_config = FusedMoEQuantConfig(
-            _a1=FusedMoEQuantDesc(quant_dtype, a_shape, a1_scale, a1_gscale),
-            _a2=FusedMoEQuantDesc(quant_dtype, a_shape, a2_scale, a2_gscale),
-            _w1=FusedMoEQuantDesc(
-                weight_dtype, w_shape, w1_scale, g1_alphas, w1_zp, w1_bias
-            ),
-            _w2=FusedMoEQuantDesc(
-                weight_dtype, w_shape, w2_scale, g2_alphas, w2_zp, w2_bias
-            ),
+        quant_config = FusedMoEQuantConfig.from_group_shapes(
+            quant_dtype=quant_dtype,
+            weight_dtype=weight_dtype,
+            activation_group_shape=a_shape,
+            weight_group_shape=w_shape,
+            a1_scale=a1_scale,
+            a2_scale=a2_scale,
+            a1_gscale=a1_gscale,
+            a2_gscale=a2_gscale,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            g1_alphas=g1_alphas,
+            g2_alphas=g2_alphas,
+            w1_zp=w1_zp,
+            w2_zp=w2_zp,
+            w1_bias=w1_bias,
+            w2_bias=w2_bias,
+            deferred_activation_key=deferred_activation_key,
             is_scale_swizzled=is_scale_swizzled,
             is_scale_transposed=is_scale_transposed,
+            mx_alignment=mx_alignment,
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=gemm1_clamp_limit,
@@ -644,6 +1099,101 @@ class FusedMoEQuantConfig:
         assert quant_config.per_out_ch_quant == per_out_ch_quant
         assert quant_config.block_shape == block_shape
         return quant_config
+
+    @classmethod
+    def from_group_shapes(
+        cls,
+        *,
+        quant_dtype: torch.dtype | str | None = None,
+        weight_dtype: torch.dtype | str | None = None,
+        activation_group_shape: GroupShape | None = None,
+        weight_group_shape: GroupShape | None = None,
+        activation_key: QuantKey
+        | tuple[QuantKey | None, QuantKey | None]
+        | None = None,
+        weight_key: QuantKey | tuple[QuantKey | None, QuantKey | None] | None = None,
+        a1_scale: torch.Tensor | None = None,
+        a2_scale: torch.Tensor | None = None,
+        a1_gscale: torch.Tensor | None = None,
+        a2_gscale: torch.Tensor | None = None,
+        w1_scale: Union[torch.Tensor, "PrecisionConfig", None] = None,
+        w2_scale: Union[torch.Tensor, "PrecisionConfig", None] = None,
+        g1_alphas: torch.Tensor | None = None,
+        g2_alphas: torch.Tensor | None = None,
+        w1_zp: torch.Tensor | None = None,
+        w2_zp: torch.Tensor | None = None,
+        w1_bias: torch.Tensor | None = None,
+        w2_bias: torch.Tensor | None = None,
+        deferred_activation_key: QuantKey | None = None,
+        is_scale_swizzled: bool = True,
+        is_scale_transposed: bool = False,
+        mx_alignment: int = 0,
+        gemm1_alpha: float | None = None,
+        gemm1_beta: float | None = None,
+        gemm1_clamp_limit: float | None = None,
+        **config_fields: Any,
+    ) -> Self:
+        """Build a config with independent activation and weight group shapes.
+
+        A pair of keys describes the two GEMM roles independently. None in a
+        pair explicitly leaves that role without a key.
+        """
+        a1_key, a2_key = (
+            activation_key
+            if isinstance(activation_key, tuple)
+            else (activation_key or ..., activation_key or ...)
+        )
+        w1_key, w2_key = (
+            weight_key
+            if isinstance(weight_key, tuple)
+            else (weight_key or ..., weight_key or ...)
+        )
+        a1 = FusedMoEQuantDesc(scale=a1_scale, alpha_or_gscale=a1_gscale)
+        a2 = FusedMoEQuantDesc(scale=a2_scale, alpha_or_gscale=a2_gscale)
+        w1 = FusedMoEQuantDesc(
+            scale=w1_scale, alpha_or_gscale=g1_alphas, zp=w1_zp, bias=w1_bias
+        )
+        w2 = FusedMoEQuantDesc(
+            scale=w2_scale, alpha_or_gscale=g2_alphas, zp=w2_zp, bias=w2_bias
+        )
+        schema = FusedMoEQuantSchema(
+            a1=_static_quant_desc(
+                quant_dtype,
+                activation_group_shape,
+                a1,
+                is_activation=True,
+                key=a1_key,
+            ),
+            a2=_static_quant_desc(
+                quant_dtype,
+                activation_group_shape,
+                a2,
+                is_activation=True,
+                key=a2_key,
+            ),
+            w1=_static_quant_desc(
+                weight_dtype,
+                weight_group_shape,
+                w1,
+                is_activation=False,
+                key=w1_key,
+            ),
+            w2=_static_quant_desc(
+                weight_dtype,
+                weight_group_shape,
+                w2,
+                is_activation=False,
+                key=w2_key,
+            ),
+            deferred_activation_key=deferred_activation_key,
+            is_scale_swizzled=is_scale_swizzled,
+            is_scale_transposed=is_scale_transposed,
+            mx_alignment=mx_alignment,
+            gemm1_alpha=gemm1_alpha,
+            gemm1_beta=gemm1_beta,
+            gemm1_clamp_limit=gemm1_clamp_limit,
+        )
+        return cls(_a1=a1, _a2=a2, _w1=w1, _w2=w2, _schema=schema, **config_fields)
 
 
 def fp8_w8a8_moe_quant_config(
@@ -664,10 +1214,26 @@ def fp8_w8a8_moe_quant_config(
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
+    *,
+    weight_key: QuantKey | None = None,
+    activation_keys: tuple[QuantKey | None, QuantKey | None] | None = None,
 ) -> FusedMoEQuantConfig:
-    """Construct a quant config for fp8 activations and fp8 weights."""
-    return FusedMoEQuantConfig.make(
-        current_platform.fp8_dtype(),
+    """Construct a quant config for FP8 activations and weights.
+
+    Supply the logical weight key if the runtime scales use a packed format.
+    Supply both activation keys if the GEMMs use different activation formats.
+    """
+    fp8_dtype = current_platform.fp8_dtype()
+    activation_shape, weight_shape = _quant_flags_to_group_shape(
+        fp8_dtype, per_act_token_quant, per_out_ch_quant, block_shape
+    )
+    config = FusedMoEQuantConfig.from_group_shapes(
+        quant_dtype=fp8_dtype,
+        weight_dtype=fp8_dtype,
+        activation_group_shape=activation_shape,
+        weight_group_shape=weight_shape,
+        activation_key=activation_keys,
+        weight_key=weight_key,
         w1_scale=w1_scale,
         g1_alphas=g1_alphas,
         w2_scale=w2_scale,
@@ -678,14 +1244,15 @@ def fp8_w8a8_moe_quant_config(
         a1_gscale=a1_gscale,
         a2_scale=a2_scale,
         a2_gscale=a2_gscale,
-        per_act_token_quant=per_act_token_quant,
-        per_out_ch_quant=per_out_ch_quant,
-        block_shape=block_shape,
         is_scale_transposed=is_scale_transposed,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
     )
+    assert config.per_act_token_quant == per_act_token_quant
+    assert config.per_out_ch_quant == per_out_ch_quant
+    assert config.block_shape == block_shape
+    return config
 
 
 def int8_w8a8_moe_quant_config(
@@ -724,26 +1291,28 @@ def gptq_marlin_moe_quant_config(
     w2_bias: torch.Tensor | None = None,
 ):
     """Construct a quant config for gptq marlin quantization."""
-    from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
-
     w_shape = None if group_size == -1 else GroupShape(row=1, col=group_size)
 
-    # Activations are NOT quantized for GPTQ (fp16/bf16)
-    a_shape = w_shape  # Same as weight shape for alignment
-
-    # Determine weight dtype
+    # AutoGPTQ uses symmetric packed weights. A backend can still need
+    # explicit zero points at runtime.
     if weight_bits == 4:
-        weight_dtype = "int4"
+        weight_key = kInt4Static
     elif weight_bits == 8:
-        weight_dtype = torch.int8
+        weight_key = kInt8Static
     else:
         raise ValueError(f"Unsupported weight_bits: {weight_bits}")
 
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(dtype=None, shape=a_shape),
-        _a2=FusedMoEQuantDesc(dtype=None, shape=a_shape),
-        _w1=FusedMoEQuantDesc(weight_dtype, w_shape, w1_scale, None, w1_zp, w1_bias),
-        _w2=FusedMoEQuantDesc(weight_dtype, w_shape, w2_scale, None, w2_zp, w2_bias),
+    return FusedMoEQuantConfig.from_group_shapes(
+        weight_dtype=_legacy_quant_dtype(weight_key),
+        weight_key=weight_key,
+        activation_group_shape=w_shape,
+        weight_group_shape=w_shape,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_zp=w1_zp,
+        w2_zp=w2_zp,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
     )
 
 
@@ -755,16 +1324,20 @@ def mxfp4_w4a16_moe_quant_config(
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
+    *,
+    deferred_activation_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for unquantized activations and mxfp4 weights."""
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(),
-        _a2=FusedMoEQuantDesc(),
-        _w1=FusedMoEQuantDesc("mxfp4", None, w1_scale, None, None, w1_bias),
-        _w2=FusedMoEQuantDesc("mxfp4", None, w2_scale, None, None, w2_bias),
+    return FusedMoEQuantConfig.make(
+        weight_dtype="mxfp4",
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
+        deferred_activation_key=deferred_activation_key,
     )
 
 
@@ -783,11 +1356,13 @@ def mxfp4_mxfp8_moe_quant_config(
     is_scale_swizzled: bool = True,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for mxfp4 activations and mxfp4 weights."""
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc("mxfp8"),
-        _a2=FusedMoEQuantDesc("mxfp8"),
-        _w1=FusedMoEQuantDesc("mxfp4", None, w1_scale, None, None, w1_bias),
-        _w2=FusedMoEQuantDesc("mxfp4", None, w2_scale, None, None, w2_bias),
+    return FusedMoEQuantConfig.from_group_shapes(
+        quant_dtype="mxfp8",
+        weight_dtype="mxfp4",
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
@@ -805,13 +1380,25 @@ def mxfp4_w4a8_moe_quant_config(
     w2_bias: torch.Tensor | None = None,
     block_shape: list[int] | None = None,
     gemm1_clamp_limit: float | None = None,
+    *,
+    activation_dtype: torch.dtype | str = "fp8",
+    gemm1_alpha: float | None = None,
+    gemm1_beta: float | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for fp8 activations and mxfp4 weights."""
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc("fp8", None, a1_scale, None, None, None),
-        _a2=FusedMoEQuantDesc("fp8", None, a2_scale, None, None, None),
-        _w1=FusedMoEQuantDesc("mxfp4", None, w1_scale, None, None, w1_bias),
-        _w2=FusedMoEQuantDesc("mxfp4", None, w2_scale, None, None, w2_bias),
+    activation_shape = GroupShape(*block_shape) if block_shape is not None else None
+    return FusedMoEQuantConfig.from_group_shapes(
+        quant_dtype=activation_dtype,
+        weight_dtype="mxfp4",
+        activation_group_shape=activation_shape,
+        a1_scale=a1_scale,
+        a2_scale=a2_scale,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
+        gemm1_alpha=gemm1_alpha,
+        gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
     )
 
@@ -863,10 +1450,15 @@ def nvfp4_moe_quant_config(
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
+    *,
+    per_token_activation: bool = False,
 ) -> FusedMoEQuantConfig:
-    """Construct a quant config for mxfp4 activations and nvp4 weights."""
-    return FusedMoEQuantConfig.make(
-        "nvfp4",
+    """Construct a quant config for NVFP4 activations and weights."""
+    return FusedMoEQuantConfig.from_group_shapes(
+        quant_dtype="nvfp4",
+        weight_dtype="nvfp4",
+        activation_group_shape=GroupShape.PER_TENSOR,
+        activation_key=kNvfp4DynamicToken if per_token_activation else None,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         w1_bias=w1_bias,
@@ -875,9 +1467,6 @@ def nvfp4_moe_quant_config(
         a2_gscale=a2_gscale,
         g1_alphas=g1_alphas,
         g2_alphas=g2_alphas,
-        per_act_token_quant=False,
-        per_out_ch_quant=False,
-        block_shape=None,
         is_scale_swizzled=is_scale_swizzled,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
@@ -942,11 +1531,18 @@ def int4_w4a16_moe_quant_config(
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for 16-bit float activations and int4 weights."""
     group_shape = GroupShape(*block_shape) if block_shape is not None else None
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(shape=group_shape, alpha_or_gscale=a1_gscale),
-        _a2=FusedMoEQuantDesc(shape=group_shape, alpha_or_gscale=a2_gscale),
-        _w1=FusedMoEQuantDesc("int4", group_shape, w1_scale, None, w1_zp, w1_bias),
-        _w2=FusedMoEQuantDesc("int4", group_shape, w2_scale, None, w2_zp, w2_bias),
+    return FusedMoEQuantConfig.from_group_shapes(
+        weight_dtype="int4",
+        activation_group_shape=group_shape,
+        weight_group_shape=group_shape,
+        a1_gscale=a1_gscale,
+        a2_gscale=a2_gscale,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_zp=w1_zp,
+        w2_zp=w2_zp,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
         gemm1_clamp_limit=gemm1_clamp_limit,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
@@ -962,29 +1558,35 @@ def fp8_w8a16_moe_quant_config(
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
+    *,
+    checkpoint_per_out_ch_quant: bool | None = None,
 ) -> FusedMoEQuantConfig:
-    """Construct a quant config for 16-bit float activations and fp8 weights."""
+    """Construct a config for 16-bit float activations and FP8 weights.
+
+    Supply the checkpoint's per-channel flag when a backend casts and expands
+    the weight scales. Otherwise the key is inferred from the scale tensors.
+    """
     group_shape = GroupShape(*block_shape) if block_shape is not None else None
-    fp8_dtype = current_platform.fp8_dtype()
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(),
-        _a2=FusedMoEQuantDesc(),
-        _w1=FusedMoEQuantDesc(
-            fp8_dtype,
-            group_shape,
-            w1_scale,
-            None,
-            None,
-            w1_bias,
-        ),
-        _w2=FusedMoEQuantDesc(
-            fp8_dtype,
-            group_shape,
-            w2_scale,
-            None,
-            None,
-            w2_bias,
-        ),
+    weight_key = None
+    if checkpoint_per_out_ch_quant is not None:
+        if block_shape == [1, 32]:
+            weight_key = kMxfp8Static
+        elif group_shape is not None:
+            weight_key = create_fp8_quant_key(static=True, group_shape=group_shape)
+        else:
+            weight_key = (
+                kFp8StaticChannelSym
+                if checkpoint_per_out_ch_quant
+                else kFp8StaticTensorSym
+            )
+    return FusedMoEQuantConfig.from_group_shapes(
+        weight_dtype=current_platform.fp8_dtype(),
+        weight_group_shape=group_shape,
+        weight_key=weight_key,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
@@ -1007,14 +1609,81 @@ def int8_w8a16_moe_quant_config(
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for 16-bit float activations and int8 weights."""
     group_shape = GroupShape(*block_shape) if block_shape is not None else None
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(shape=group_shape, alpha_or_gscale=a1_gscale),
-        _a2=FusedMoEQuantDesc(shape=group_shape, alpha_or_gscale=a2_gscale),
-        _w1=FusedMoEQuantDesc(torch.int8, group_shape, w1_scale, None, w1_zp, w1_bias),
-        _w2=FusedMoEQuantDesc(torch.int8, group_shape, w2_scale, None, w2_zp, w2_bias),
+    return FusedMoEQuantConfig.from_group_shapes(
+        weight_dtype=torch.int8,
+        activation_group_shape=group_shape,
+        weight_group_shape=group_shape,
+        a1_gscale=a1_gscale,
+        a2_gscale=a2_gscale,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_zp=w1_zp,
+        w2_zp=w2_zp,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
         gemm1_clamp_limit=gemm1_clamp_limit,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
+    )
+
+
+def make_wna16_moe_quant_config(
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    group_size: int,
+    num_bits: int,
+    w1_zp: torch.Tensor | None = None,
+    w2_zp: torch.Tensor | None = None,
+    w1_bias: torch.Tensor | None = None,
+    w2_bias: torch.Tensor | None = None,
+    gemm1_clamp_limit: float | None = None,
+    gemm1_alpha: float | None = None,
+    gemm1_beta: float | None = None,
+    *,
+    checkpoint_group_size: int | None = None,
+) -> FusedMoEQuantConfig:
+    """Build a WNA16 config, preserving the key when runtime groups are split."""
+    assert num_bits in (4, 8)
+    weight_dtype = "int4" if num_bits == 4 else torch.int8
+    group_shape = GroupShape(0, group_size)
+    key_group_size = (
+        group_size if checkpoint_group_size is None else checkpoint_group_size
+    )
+    return FusedMoEQuantConfig.from_group_shapes(
+        weight_dtype=weight_dtype,
+        activation_group_shape=group_shape,
+        weight_group_shape=group_shape,
+        weight_key=(
+            _wna16_weight_key(weight_dtype, key_group_size, symmetric=w1_zp is None),
+            _wna16_weight_key(weight_dtype, key_group_size, symmetric=w2_zp is None),
+        ),
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_zp=w1_zp,
+        w2_zp=w2_zp,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
+        gemm1_clamp_limit=gemm1_clamp_limit,
+        gemm1_alpha=gemm1_alpha,
+        gemm1_beta=gemm1_beta,
+    )
+
+
+def make_w4a8_int8_moe_quant_config(
+    block_shape: tuple[int, int] | None = None,
+) -> FusedMoEQuantConfig:
+    """Build a W4A8 INT8 config for channelwise or groupwise prepacked weights."""
+    group_shape = GroupShape(*block_shape) if block_shape is not None else None
+    if group_shape is None or group_shape == GroupShape.PER_CHANNEL:
+        weight_key = kInt4W4A8StaticChannelSym
+    else:
+        weight_key = QuantKey(torch.int8, ScaleDesc(torch.bfloat16, True, group_shape))
+
+    # The kernel quantizes activations and consumes prepacked weights.
+    return FusedMoEQuantConfig.from_group_shapes(
+        activation_group_shape=group_shape,
+        weight_group_shape=group_shape,
+        weight_key=weight_key,
     )
 
 
@@ -1028,16 +1697,21 @@ def int4_w4afp8_moe_quant_config(
     block_shape: list[int] | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for fp8 activations and int4 weights."""
-    return FusedMoEQuantConfig.make(
-        torch.float8_e4m3fn,  # quant dtype for activations
+    activation_dtype = torch.float8_e4m3fn
+    activation_shape, weight_shape = _quant_flags_to_group_shape(
+        activation_dtype, per_act_token_quant, per_out_ch_quant, block_shape
+    )
+    return FusedMoEQuantConfig.from_group_shapes(
+        quant_dtype=activation_dtype,
+        weight_dtype="int4",
+        activation_group_shape=activation_shape,
+        weight_group_shape=weight_shape,
+        # CUTLASS packs the group scales and supplies channel scales separately.
+        weight_key=kInt4Static,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         g1_alphas=g1_alphas,
         g2_alphas=g2_alphas,
-        per_act_token_quant=per_act_token_quant,
-        per_out_ch_quant=per_out_ch_quant,
-        block_shape=block_shape,
-        weight_dtype="int4",  # weight dtype for weights
     )
 
 
@@ -1053,11 +1727,9 @@ def biased_moe_quant_config(
     gemm1_alpha/gemm1_beta/gemm1_clamp_limit carry the SwiGLU gate params
     through to the fused activation kernel (e.g. swigluoai_uninterleave).
     """
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(),
-        _a2=FusedMoEQuantDesc(),
-        _w1=FusedMoEQuantDesc(bias=w1_bias),
-        _w2=FusedMoEQuantDesc(bias=w2_bias),
+    return FusedMoEQuantConfig.make(
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
