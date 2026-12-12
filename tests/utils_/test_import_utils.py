@@ -94,6 +94,29 @@ class TestHasModule:
         ):
             assert _has_module("fake_parent.child") is False
 
+    def test_missing_parent_package_does_not_warn(self):
+        """`find_spec` raises instead of returning None for a dotted name whose
+        parent package is not installed. That only means the module is absent.
+        """
+        with patch("vllm.utils.import_utils.logger") as mock_logger:
+            assert _has_module("nonexistent_module_xyz_12345.child") is False
+            mock_logger.warning.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "module_name", ["broken_pkg_xyz_12345", "broken_pkg_xyz_12345.child"]
+    )
+    def test_warns_when_installed_package_misses_a_dependency(
+        self, module_name, tmp_path, monkeypatch
+    ):
+        pkg = tmp_path / "broken_pkg_xyz_12345"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("import nonexistent_dependency_xyz_12345\n")
+        monkeypatch.syspath_prepend(str(tmp_path))
+
+        with patch("vllm.utils.import_utils.logger") as mock_logger:
+            assert _has_module(module_name) is False
+            mock_logger.warning.assert_called_once()
+
     def test_result_is_cached(self):
         """Verify the @cache decorator prevents repeated imports."""
         _has_module("json")  # prime the cache
