@@ -2,20 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import heapq
+import itertools
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Iterable, Iterator
-from enum import Enum
+from collections.abc import Callable, Iterable, Iterator
+from typing import Any
 
 from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
 from vllm.v1.request import Request
-
-
-class SchedulingPolicy(Enum):
-    """Enum for scheduling policies."""
-
-    FCFS = "fcfs"
-    PRIORITY = "priority"
 
 
 class RequestQueue(ABC):
@@ -56,6 +50,11 @@ class RequestQueue(ABC):
     def remove_requests(self, requests: Iterable[Request]) -> None:
         """Remove multiple specific requests from the queue."""
         pass
+
+    def rekey(self, request: Request) -> None:
+        """Re-sort a queued request whose ordering key changed. A no-op for
+        queues that do not sort by key, and for requests not in the queue."""
+        return
 
     @abstractmethod
     def __bool__(self) -> bool:
@@ -129,73 +128,98 @@ class FCFSRequestQueue(deque[Request], RequestQueue):
         return super().__iter__()
 
 
-class PriorityRequestQueue(RequestQueue):
-    """A priority queue that supports heap operations.
+class KeyedRequestQueue(RequestQueue):
+    """A queue that hands out the request with the smallest `key(request)`.
+    Ties go to the request queued first.
 
-    Respects the ordering defined in the Request class, where
-    requests with a smaller value of `priority` are processed first.
-    If multiple requests have the same priority, the one with the earlier
-    `arrival_time` is processed first.
+    A request's key is computed when it is queued. `rekey` recomputes it for a
+    request whose key has changed since.
     """
 
-    def __init__(self) -> None:
-        self._heap: list[Request] = []
+    def __init__(self, key: Callable[[Request], Any]) -> None:
+        self._key = key
+        # Heap of (key, seq, request). Removal is lazy: a heap entry is live
+        # only while it is the one `_entries` holds for its request.
+        self._heap: list[tuple[Any, int, Request]] = []
+        self._entries: dict[Request, tuple[Any, int, Request]] = {}
+        self._seq = itertools.count()
 
     def add_request(self, request: Request) -> None:
-        """Add a request to the queue according to priority policy."""
-        heapq.heappush(self._heap, request)
+        """Add a request to the queue at the position of its key."""
+        entry = (self._key(request), next(self._seq), request)
+        self._entries[request] = entry
+        heapq.heappush(self._heap, entry)
+
+    def _head(self) -> tuple[Any, int, Request]:
+        heap = self._heap
+        while heap:
+            entry = heap[0]
+            if self._entries.get(entry[2]) is entry:
+                return entry
+            heapq.heappop(heap)
+        raise IndexError("the queue is empty")
 
     def pop_request(self) -> Request:
-        """Pop a request from the queue according to priority policy."""
-        if not self._heap:
-            raise IndexError("pop from empty heap")
-        return heapq.heappop(self._heap)
+        """Pop the request with the smallest key."""
+        request = self._head()[2]
+        heapq.heappop(self._heap)
+        del self._entries[request]
+        return request
 
     def peek_request(self) -> Request:
-        """Peek at the next request in the queue without removing it."""
-        if not self._heap:
-            raise IndexError("peek from empty heap")
-        return self._heap[0]
+        """Peek at the request with the smallest key without removing it."""
+        return self._head()[2]
 
     def prepend_request(self, request: Request) -> None:
-        """Add a request to the queue according to priority policy.
+        """Add a request to the queue at the position of its key.
 
-        Note: In a priority queue, there is no concept of prepending to the
-        front. Requests are ordered by (priority, arrival_time)."""
+        Note: A keyed queue has no front to prepend to."""
         self.add_request(request)
 
     def prepend_requests(self, requests: Iterable[Request]) -> None:
-        """Add all requests from another queue according to priority policy.
+        """Add requests to the queue at the positions of their keys.
 
-        Note: In a priority queue, there is no concept of prepending to the
-        front. Requests are ordered by (priority, arrival_time)."""
+        Note: A keyed queue has no front to prepend to."""
         for request in requests:
             self.add_request(request)
 
     def remove_request(self, request: Request) -> None:
         """Remove a specific request from the queue."""
-        self._heap.remove(request)
-        heapq.heapify(self._heap)
+        if self._entries.pop(request, None) is None:
+            raise ValueError("the request is not in the queue")
+        self._drop_dead_entries()
 
     def remove_requests(self, requests: Iterable[Request]) -> None:
         """Remove multiple specific requests from the queue."""
-        requests_to_remove = requests if isinstance(requests, set) else set(requests)
-        self._heap = [r for r in self._heap if r not in requests_to_remove]
-        heapq.heapify(self._heap)
+        for request in requests:
+            self._entries.pop(request, None)
+        self._drop_dead_entries()
+
+    def rekey(self, request: Request) -> None:
+        if request in self._entries:
+            self.add_request(request)
+            self._drop_dead_entries()
+
+    def _drop_dead_entries(self) -> None:
+        # Bounds the heap at about twice the queue; a sorted list is a heap.
+        if len(self._heap) > 2 * len(self._entries) + 16:
+            self._heap = sorted(self._entries.values())
 
     def __bool__(self) -> bool:
         """Check if queue has any requests."""
-        return bool(self._heap)
+        return bool(self._entries)
 
     def __len__(self) -> int:
         """Get number of requests in queue."""
-        return len(self._heap)
+        return len(self._entries)
 
     def __iter__(self) -> Iterator[Request]:
-        """Iterate over the queue according to priority policy."""
-        heap_copy = self._heap[:]
-        while heap_copy:
-            yield heapq.heappop(heap_copy)
+        """Iterate over the queue, smallest key first."""
+        heap = self._heap[:]
+        while heap:
+            entry = heapq.heappop(heap)
+            if self._entries.get(entry[2]) is entry:
+                yield entry[2]
 
 
 class TalliedRequestQueue(RequestQueue):
@@ -237,6 +261,9 @@ class TalliedRequestQueue(RequestQueue):
         for request in requests:
             self._tally.discard(self, request)
 
+    def rekey(self, request: Request) -> None:
+        self._queue.rekey(request)
+
     def __bool__(self) -> bool:
         return bool(self._queue)
 
@@ -247,18 +274,37 @@ class TalliedRequestQueue(RequestQueue):
         return iter(self._queue)
 
 
-def create_request_queue(
-    policy: SchedulingPolicy, tally: QueuedWorkloadTally | None = None
-) -> RequestQueue:
-    """Create request queue based on scheduling policy.
+def sort_among_slots(
+    requests: list[Request], key: Callable[[Request], Any]
+) -> list[Request] | None:
+    """Stably sort the requests whose `key` is not None among the positions
+    they hold; the others keep theirs, so nothing moves past them.
 
-    With a tally, the queue reports the requests entering and leaving it.
+    Returns the new order, or None if it is unchanged.
     """
-    queue: RequestQueue
-    if policy == SchedulingPolicy.PRIORITY:
-        queue = PriorityRequestQueue()
-    elif policy == SchedulingPolicy.FCFS:
-        queue = FCFSRequestQueue()
-    else:
-        raise ValueError(f"Unknown scheduling policy: {policy}")
-    return queue if tally is None else TalliedRequestQueue(queue, tally)
+    keyed = [(i, k) for i, r in enumerate(requests) if (k := key(r)) is not None]
+    if len(keyed) < 2:
+        return None
+    slots = [i for i, _ in keyed]
+    order = [i for i, _ in sorted(keyed, key=lambda item: item[1])]
+    if order == slots:
+        return None
+    reordered = list(requests)
+    for slot, source in zip(slots, order):
+        reordered[slot] = requests[source]
+    return reordered
+
+
+def sort_queue_head(
+    queue: RequestQueue, window: int, key: Callable[[Request], Any]
+) -> None:
+    """`sort_among_slots` applied to the first `window` requests of a
+    FCFS-ordered queue."""
+    head = list(itertools.islice(queue, window))
+    reordered = sort_among_slots(head, key)
+    if reordered is None:
+        return
+    # One pass to drop the whole head, then re-insert it in the new order;
+    # removing each request individually would be quadratic.
+    queue.remove_requests(head)
+    queue.prepend_requests(reversed(reordered))

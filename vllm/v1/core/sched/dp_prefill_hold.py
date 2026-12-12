@@ -23,7 +23,6 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 from vllm.logger import init_logger
-from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
@@ -618,11 +617,7 @@ class PrefillHold:
         picks."""
         sched = self._scheduler
         merged = heapq.merge(
-            sched.waiting,
-            sched.async_kv_waiting,
-            key=None
-            if sched.policy == SchedulingPolicy.PRIORITY
-            else lambda r: r.arrival_time,
+            sched.waiting, sched.async_kv_waiting, key=sched.ordering.key
         )
         head = itertools.islice(
             itertools.chain(sched.kv_holding_waiting, merged), _MAX_QUEUE_SCAN
