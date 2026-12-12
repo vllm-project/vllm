@@ -49,6 +49,7 @@
 #include <torch/headeronly/core/ScalarType.h>
 
 #include "core/registration.h"
+#include "core/utils.hpp"
 #include "torch_utils.h"
 
 #include <cooperative_groups.h>
@@ -2304,9 +2305,11 @@ hy_v4_ihc_boundary(torch::stable::Tensor const& residual,
           : nullptr;
   int const m = static_cast<int>(num_tokens);
   int const h = static_cast<int>(hidden);
+  bool const batch_invariant = vllm::vllm_is_batch_invariant();
 
   SmallConfig const small =
-      fuse_norm && !round_before_norm && num_tokens <= kMaxSmallTokens
+      !batch_invariant && fuse_norm && !round_before_norm &&
+              num_tokens <= kMaxSmallTokens
           ? choose_small_config(num_tokens, hidden, has_post, fp8_out, device)
           : SmallConfig{0, 0};
   if (small.cluster > 0) {
@@ -2332,7 +2335,8 @@ hy_v4_ihc_boundary(torch::stable::Tensor const& residual,
     return {hidden_out, post_out, residual_out, fp8_hidden, fp8_scale};
   }
 
-  if (fuse_norm && !round_before_norm && hidden == kSmallHidden) {
+  if (!batch_invariant && fuse_norm && !round_before_norm &&
+      hidden == kSmallHidden) {
     // Looked up on every such call so that the eager profile run allocates
     // the workspace before CUDA graph capture.
     CoopWorkspace const* ws = coop_workspace(device, stream);
@@ -2362,7 +2366,7 @@ hy_v4_ihc_boundary(torch::stable::Tensor const& residual,
     }
   }
 
-  if (has_post && num_tokens > tma::kMinTokens &&
+  if (!batch_invariant && has_post && num_tokens > tma::kMinTokens &&
       tma_supported(hidden, device)) {
     int64_t const k_total = kHc * hidden;
     auto weight_split = torch::stable::new_empty(
@@ -2419,7 +2423,10 @@ hy_v4_ihc_boundary(torch::stable::Tensor const& residual,
     return {hidden_out, post_out, residual_out, fp8_hidden, fp8_scale};
   }
 
-  int const num_splits = choose_splits(num_tokens, hidden);
+  // In batch-invariant mode, pin the K-split count independently of num_tokens
+  // so identical tokens use the same FP32 reduction tree across batch sizes.
+  int const num_splits =
+      choose_splits(batch_invariant ? 1024 : num_tokens, hidden);
   STD_TORCH_CHECK(num_splits > 0, "hy_v4_ihc_boundary: unsupported hidden");
   auto partials = torch::stable::new_empty(
       residual, {num_splits, num_tokens, kNumStats}, ScalarType::Float);
