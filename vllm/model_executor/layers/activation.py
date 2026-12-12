@@ -692,10 +692,11 @@ class XIELU(CustomOp):
         alpha_n_init: float = 0.8,
         beta: float = 0.5,
         eps: float = -1e-6,
-        dtype: torch.dtype = torch.bfloat16,
+        dtype: torch.dtype | None = None,
         with_vector_loads: bool = False,
     ):
         super().__init__()
+        dtype = dtype or torch.get_default_dtype()
         self.alpha_p = nn.Parameter(
             torch.log(torch.exp(torch.tensor(alpha_p_init, dtype=dtype)) - 1).unsqueeze(
                 0
