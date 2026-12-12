@@ -97,6 +97,7 @@ def layout_supported(
     output: torch.Tensor,
     seq_lens: torch.Tensor,
     block_table: torch.Tensor,
+    query_start_loc: torch.Tensor | None = None,
 ) -> bool:
     """Host-only dtype / page size / stride checks; no device reads.
 
@@ -121,6 +122,7 @@ def layout_supported(
         and output.stride(2) == 1
         and seq_lens.dtype == torch.int32
         and block_table.dtype == torch.int32
+        and (query_start_loc is None or query_start_loc.dtype == torch.int32)
     )
     if not ok:
         logger.warning_once(
@@ -190,12 +192,14 @@ def fast_verify(
     sliding_window: int,
     layer: torch.nn.Module,
     maps: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ragged: bool = False,
 ) -> bool:
     """Attention for the decode requests of a step, if the batch fits.
 
-    Runs when every decode request has the same number of query tokens, 1 to 8, the
-    cache layout is supported and (full attention) the batch fits the balanced grid;
-    returns False, having done nothing, otherwise.
+    Runs when every decode request has the same number of query tokens, 1 to 8 (or,
+    `ragged`, any 0 to `decode_max_query_len` <= 8 each, read from the device
+    `query_start_loc`), the cache layout is supported and (full attention) the
+    batch fits the balanced grid; returns False, having done nothing, otherwise.
 
     Args:
         query: `[tokens, heads, 64]` bf16 query; the decode rows come first.
@@ -210,13 +214,20 @@ def fast_verify(
         sliding_window: vLLM's window in tokens, or -1 / 0 for full attention.
         layer: the attention layer, for its `_k_scale` / `_v_scale`.
         maps: the step's `verify_map` for full-attention layers, if prebuilt.
+        ragged: take each request's query rows from `query_start_loc` on device
+            (adaptive verification trims drafts per request on device, so the
+            host lengths are not the real ones, and CUDA-graph padding requests
+            have none); `decode_max_query_len` is the bound.
 
     Returns:
         Whether the kernels ran.
 
     """
     query_len = decode_max_query_len
-    if not uniform_query_len(num_decodes, num_decode_tokens, query_len):
+    if ragged:
+        if not MIN_QUERY_LEN <= query_len <= QUERY_LEN:
+            return False
+    elif not uniform_query_len(num_decodes, num_decode_tokens, query_len):
         return False
     grid = None
     if sliding_window <= 0:
@@ -230,9 +241,11 @@ def fast_verify(
         output,
         attn_metadata.seq_lens,
         attn_metadata.block_table,
+        attn_metadata.query_start_loc if ragged else None,
     ):
         return False
     fly = _fly()
+    qsl = attn_metadata.query_start_loc[: num_decodes + 1] if ragged else None
     args = (
         query[:num_decode_tokens],
         key_cache,
@@ -251,13 +264,17 @@ def fast_verify(
             query_len=query_len,
             window=sliding_window,
             num_cus=num_compute_units(query.device.index),
+            qsl=qsl,
         )
     else:
         if maps is None:
             maps = fly.balance_map(args[4], grid[0])
-        fly.gqa_verify_balanced(*args, query_len=query_len, grid=grid, maps=maps)
+        fly.gqa_verify_balanced(
+            *args, query_len=query_len, grid=grid, maps=maps, qsl=qsl
+        )
     logger.info_once(
-        "GQA verify attention kernels active for %s layers.",
+        "GQA verify attention kernels active for %s layers%s.",
         "full-attention" if grid else "sliding-window",
+        " (ragged query lengths)" if ragged else "",
     )
     return True

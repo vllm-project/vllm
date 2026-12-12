@@ -154,11 +154,16 @@ def _launcher(
     ql,
     window,
     page,
+    ragged=False,
 ):
     # window > 0: sliding-window layer, query position p sees keys (p - window, p].
     # ql query tokens per request: column n = li + 16 nt holds token n // 8, tokens
     # >= ql clamped to ql - 1 (duplicate columns: same loads and mask, identical
     # values). Only the NT = ceil(ql / 2) column tiles holding real tokens are computed.
+    # ragged: ql is the bound; request r has qsl[r + 1] - qsl[r] tokens (0 to ql,
+    # read on device) at query rows qsl[r]..., columns past its last token clamped to
+    # it; its partials still take the slots r * ql + t (t < ql), the reduce reads
+    # only t < its length.
     assert 1 <= ql <= QL
     NT = (ql + 1) // 2
     # loop-carried state: O accumulators (4 x NT), negm / thr / l (NT each), then the
@@ -176,13 +181,14 @@ def _launcher(
         # dispatcher otherwise stacks workgroups unevenly)
         v: fx.Array[fx.Int8, max(kvh * lds_wave, LDS_CU // wg_per_cu - 1024), 16]
 
-    @flyc.kernel(name="gqa_verify_fly")
+    @flyc.kernel(name="gqa_verify_fly_ragged" if ragged else "gqa_verify_fly")
     def kernel(
         q: fx.Tensor,
         k: fx.Tensor,
         v: fx.Tensor,
         table: fx.Tensor,
         seqlens: fx.Tensor,
+        qsl: fx.Tensor,
         kd: fx.Tensor,
         part: fx.Tensor,
         maxi: fx.Tensor,
@@ -228,7 +234,18 @@ def _launcher(
         kvlen = _sload(buffer_view(seqlens, fx.Int32), seq)
         kd_bits = _sload(buffer_view(kd, fx.Int32), fx.Int32(0))
         c_scale = arith.mulf(arith.bitcast(T.f32, _raw(kd_bits)), _f32(exp_scale))
-        ctx = kvlen - ql
+        if fx.const_expr(ragged):
+            qs_v = buffer_view(qsl, fx.Int32)
+            q_first = _sload(qs_v, seq)
+            q_len = _sload(qs_v, seq + 1) - q_first
+            # a zero-length (padding) request reads row 0 and writes slots no reduce
+            # reads
+            has_q = q_len > 0
+            q_first = has_q.select(q_first, fx.Int32(0))
+            q_last = has_q.select(q_len - 1, fx.Int32(0))
+            ctx = kvlen - q_len
+        else:
+            ctx = kvlen - ql
         # clamped at 0 so zero-length (padding) requests stay inside their own row
         last_page = (kvlen - 1) // page
         last_page = (last_page > 0).select(last_page, fx.Int32(0))
@@ -268,7 +285,9 @@ def _launcher(
         def col_tok(n):
             # query token of column n, clamped to the last real token when ql < 8
             t = n // GQA
-            if fx.const_expr(ql < QL):
+            if fx.const_expr(ragged):
+                t = (t < q_last).select(t, q_last)
+            elif fx.const_expr(ql < QL):
                 t = (t < ql - 1).select(t, fx.Int32(ql - 1))
             return t
 
@@ -277,7 +296,10 @@ def _launcher(
         qf = []
         for nt in range_constexpr(NT):
             n = li + 16 * nt
-            qrow = seq * ql + col_tok(n)
+            if fx.const_expr(ragged):
+                qrow = q_first + col_tok(n)
+            else:
+                qrow = seq * ql + col_tok(n)
             qhead = h * GQA + n % GQA
             for ks in range_constexpr(2):
                 qf.append(
@@ -602,6 +624,7 @@ def _launcher(
         v: fx.Tensor,
         table: fx.Tensor,
         seqlens: fx.Tensor,
+        qsl: fx.Tensor,
         kd: fx.Tensor,
         part: fx.Tensor,
         maxi: fx.Tensor,
@@ -619,6 +642,7 @@ def _launcher(
             v,
             table,
             seqlens,
+            qsl,
             kd,
             part,
             maxi,
@@ -648,12 +672,15 @@ def _partials(
     query_len,
     wgmap=None,
     window=0,
+    qsl=None,
 ):
     """FP32 split-KV partials plus max / denom (log2 domain).
 
     Sliding window (`wgmap` None): equal splits, partials `[tokens, heads, splits(,
     64)]`. Full attention (`wgmap` from `balance_map`): `splits` is the workgroup
     count G and the partials are `[G, query_len, heads(, 64)]`, indexed by workgroup.
+    Ragged (`qsl` given, `query_len` the bound): the sliding-window partials take
+    `requests * query_len` token slots.
     """
     import torch
 
@@ -667,7 +694,9 @@ def _partials(
         return 1 + sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
 
     addr64 = max(_span(k), _span(v)) * k.element_size() >= 2**31
-    st = (splits, query_len, heads) if balanced else (q.shape[0], heads, splits)
+    ragged = qsl is not None
+    slots = n * query_len if ragged else q.shape[0]
+    st = (splits, query_len, heads) if balanced else (slots, heads, splits)
     part = torch.empty((*st, HD), dtype=torch.float32, device=q.device)
     maxi = torch.empty(st, dtype=torch.float32, device=q.device)
     den = torch.empty(st, dtype=torch.float32, device=q.device)
@@ -685,12 +714,14 @@ def _partials(
             int(query_len),
             int(window),
             int(k.shape[1]),
+            ragged,
         ),
         q,
         k.view(torch.uint8),
         v.view(torch.uint8),
         block_table,
         seq_lens,
+        qsl if ragged else seq_lens,
         k_scale,
         part,
         maxi,
@@ -706,6 +737,17 @@ def _partials(
 
 
 @triton.jit
+def _ragged_slot(QSL, N, row, QLEN: tl.constexpr, BLOCK_N: tl.constexpr):
+    # the partial slot r * QLEN + t of query row `row` (request r's token t), -1 for
+    # rows past the last request's (padding tokens); zero-length requests own none
+    r = tl.arange(0, BLOCK_N)
+    ends = tl.load(QSL + 1 + r, mask=r < N, other=2147483647)
+    seq = tl.sum((ends <= row).to(tl.int32), axis=0)
+    slot = seq * QLEN + row - tl.load(QSL + tl.minimum(seq, N))
+    return tl.where(seq < N, slot, -1)
+
+
+@triton.jit
 def _reduce_splits(
     PARTIAL,
     MAXIMUM,
@@ -716,9 +758,19 @@ def _reduce_splits(
     SPLITS: tl.constexpr,
     o_stride_0,
     o_stride_1,
+    QSL,
+    N,
+    QLEN: tl.constexpr,
+    RAGGED: tl.constexpr,
+    BLOCK_N: tl.constexpr,
 ):
     # log2-domain merge of a row's equal splits
-    token, head = tl.program_id(0), tl.program_id(1)
+    row, head = tl.program_id(0), tl.program_id(1)
+    token = row
+    if RAGGED:
+        token = _ragged_slot(QSL, N, row, QLEN, BLOCK_N)
+        if token < 0:
+            return
     segments = tl.arange(0, SPLITS)
     d = tl.arange(0, 64)
     index = (token * HEADS + head) * SPLITS + segments
@@ -731,7 +783,7 @@ def _reduce_splits(
     partial = tl.load(PARTIAL + index[:, None] * 64 + d[None, :])
     accum = tl.sum(partial * weights[:, None], axis=0)
     inverse = tl.where(total > 0, 1.0 / total, 0.0) * tl.load(V_SCALE)
-    tl.store(OUT + token * o_stride_0 + head * o_stride_1 + d, accum * inverse)
+    tl.store(OUT + row * o_stride_0 + head * o_stride_1 + d, accum * inverse)
 
 
 def pick_window_splits(num_seqs: int, kv_heads: int, num_cus: int) -> int:
@@ -760,8 +812,11 @@ def gqa_verify_window(
     query_len,
     window,
     num_cus,
+    qsl=None,
 ):
-    """Sliding-window verify with equal splits per request, merged into `out`."""
+    """Sliding-window verify with equal splits per request, merged into `out`.
+    With `qsl` (`[requests + 1]` int32 on device) the requests have 0 to
+    `query_len` tokens each (ragged)."""
     splits = pick_window_splits(seq_lens.numel(), k.shape[2], num_cus)
     partial, maximum, denom = _partials(
         q,
@@ -776,7 +831,10 @@ def gqa_verify_window(
         wg_per_cu=2,
         query_len=query_len,
         window=window,
+        qsl=qsl,
     )
+    ragged = qsl is not None
+    n = seq_lens.numel()
     _reduce_splits[(q.shape[0], q.shape[1])](
         partial,
         maximum,
@@ -787,6 +845,11 @@ def gqa_verify_window(
         splits,
         out.stride(0),
         out.stride(1),
+        qsl if ragged else seq_lens,
+        n,
+        query_len,
+        ragged,
+        max(16, triton.next_power_of_2(n)),
         num_warps=2,
     )
 
@@ -875,9 +938,18 @@ def _reduce_balanced(
     o_stride_0,
     o_stride_1,
     QLEN: tl.constexpr,
+    QSL,
+    N,
+    RAGGED: tl.constexpr,
+    BLOCK_N: tl.constexpr,
 ):
     # log2-domain merge, online over the request's variable workgroup range
-    token, head = tl.program_id(0), tl.program_id(1)
+    row, head = tl.program_id(0), tl.program_id(1)
+    token = row
+    if RAGGED:
+        token = _ragged_slot(QSL, N, row, QLEN, BLOCK_N)
+        if token < 0:
+            return
     seq = token // QLEN
     t = token % QLEN
     s0 = tl.load(WGSTART + seq)
@@ -903,7 +975,7 @@ def _reduce_balanced(
         total = total * alpha + tl.sum(denom * weights, axis=0)
         m_run = m_new
     inverse = tl.where(total > 0, 1.0 / total, 0.0) * tl.load(V_SCALE)
-    tl.store(OUT + token * o_stride_0 + head * o_stride_1 + d, accum * inverse)
+    tl.store(OUT + row * o_stride_0 + head * o_stride_1 + d, accum * inverse)
 
 
 MAP_BLOCK_G = 16
@@ -976,11 +1048,13 @@ def gqa_verify_balanced(
     query_len,
     grid,
     maps,
+    qsl=None,
 ):
     """Full-attention verify on the length-balanced grid, merged into `out`.
 
     `grid` is `pick_balanced`'s (groups, wg_per_cu, waves_per_eu); `maps` the
-    `balance_map` of `seq_lens` for those groups.
+    `balance_map` of `seq_lens` for those groups. With `qsl` (`[requests + 1]`
+    int32 on device) the requests have 0 to `query_len` tokens each (ragged).
     """
     groups, wg_per_cu, waves_per_eu = grid
     wgmap, wgstart = maps
@@ -997,7 +1071,10 @@ def gqa_verify_balanced(
         wg_per_cu=wg_per_cu,
         query_len=query_len,
         wgmap=wgmap,
+        qsl=qsl,
     )
+    ragged = qsl is not None
+    n = seq_lens.numel()
     _reduce_balanced[(q.shape[0], q.shape[1])](
         partial,
         maximum,
@@ -1010,5 +1087,9 @@ def gqa_verify_balanced(
         out.stride(0),
         out.stride(1),
         query_len,
+        qsl if ragged else seq_lens,
+        n,
+        ragged,
+        max(16, triton.next_power_of_2(n)),
         num_warps=2,
     )

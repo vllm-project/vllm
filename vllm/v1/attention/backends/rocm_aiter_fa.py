@@ -45,6 +45,7 @@ from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
+    KVCacheSpec,
     is_quantized_kv_cache,
 )
 
@@ -360,6 +361,9 @@ class AiterFlashAttentionDecodeMetadata:
     swa_max_seq_len: int = 0
     # Speculative-decode verify: the full-attention layers' work map for this step.
     verify_map: tuple[torch.Tensor, torch.Tensor] | None = None
+    # The decode requests' query lengths differ (adaptive verification, a short
+    # prompt tail): the verify kernels read them from the device query_start_loc.
+    ragged: bool = False
 
 
 @dataclass(slots=True)
@@ -602,6 +606,22 @@ class AiterFlashAttentionMetadataBuilder(
 
     asm_kv_scale_tables: ClassVar[AsmKvScaleTables] = AsmKvScaleTables()
 
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls: type["AiterFlashAttentionMetadataBuilder"],
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> int | None:
+        # Under adaptive verification every decode batch plans with the promised
+        # maximum query length (build()), and both multi-token decode paths take
+        # each request's length from the device query_start_loc: the verify
+        # kernels' ragged mode and the varlen unified_attention fallback. Both
+        # skip zero-length padding requests.
+        spec_config = vllm_config.speculative_config
+        if spec_config is None or not spec_config.enable_adaptive_verification:
+            return None
+        return max_decode_query_len(vllm_config)
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -629,6 +649,12 @@ class AiterFlashAttentionMetadataBuilder(
         # overshoots on async speculative rows; those rows must stay decodes.
         assert self.reorder_batch_threshold is not None
         assert self.reorder_batch_threshold >= max_decode_query_len(vllm_config)
+        spec_config = vllm_config.speculative_config
+        # Adaptive verification trims each request's drafts on device: the host
+        # query lengths spread the kept drafts evenly and are not the real ones.
+        self._adaptive_verification = bool(
+            spec_config is not None and spec_config.enable_adaptive_verification
+        )
 
         sliding_window_configs: set[tuple[int, int] | None] = set()
         kv_sharing_shape = None
@@ -884,6 +910,15 @@ class AiterFlashAttentionMetadataBuilder(
         decode_metadata = None
         if num_decodes > 0:
             decode_max_query_len = query_lens_cpu[:num_decodes].max().item()
+            if self._adaptive_verification:
+                # The device lengths reach the promised maximum, not the host's.
+                decode_max_query_len = max(
+                    decode_max_query_len,
+                    min(
+                        common_attn_metadata.max_query_len,
+                        self.reorder_batch_threshold,
+                    ),
+                )
             swa_block_table, swa_seq_lens, swa_max_seq_len = None, None, 0
             if decode_max_query_len == 1:
                 swa_block_table, swa_seq_lens, swa_max_seq_len = (
@@ -895,12 +930,17 @@ class AiterFlashAttentionMetadataBuilder(
                     )
                 )
             verify_map = None
+            ragged = self._adaptive_verification or not (
+                rocm_gqa_verify.uniform_query_len(
+                    num_decodes, num_decode_tokens, decode_max_query_len
+                )
+            )
             if (
                 self._verify_map_buffers is not None
                 and self._verify_kv_heads is not None
-                and rocm_gqa_verify.uniform_query_len(
-                    num_decodes, num_decode_tokens, decode_max_query_len
-                )
+                and rocm_gqa_verify.MIN_QUERY_LEN
+                <= decode_max_query_len
+                <= rocm_gqa_verify.QUERY_LEN
             ):
                 verify_map = rocm_gqa_verify.verify_map(
                     common_attn_metadata.seq_lens[:num_decodes],
@@ -913,6 +953,7 @@ class AiterFlashAttentionMetadataBuilder(
                 swa_seq_lens=swa_seq_lens,
                 swa_max_seq_len=swa_max_seq_len,
                 verify_map=verify_map,
+                ragged=ragged,
             )
 
         prefill_metadata = None
@@ -1703,6 +1744,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     self.sliding_window[0] + 1,
                     layer,
                     attn_metadata.decode_metadata.verify_map,
+                    attn_metadata.decode_metadata.ragged,
                 )
             ):
                 return output

@@ -340,6 +340,134 @@ def test_fast_verify_cudagraph_replay_follows_new_lengths(page, ql, n, window):
         _check(case.out, case.reference(lens), lens, ql)
 
 
+def _ragged_reference(case: _Case, lens, query_lens) -> torch.Tensor:
+    """The float32 reference of a ragged batch: request i's query rows are
+    `query_start_loc[i]`... and its `query_lens[i]` tokens end at its context."""
+    out = torch.zeros(case.q.shape, dtype=torch.float32, device=case.q.device)
+    start = 0
+    for i, (n, ql) in enumerate(zip(lens, query_lens)):
+        if ql:
+            one = _reference(
+                case.q[start : start + ql],
+                case.k,
+                case.v,
+                [n],
+                case.meta.block_table[i : i + 1],
+                case.heads,
+                case.kv_heads,
+                case.window,
+                HD**-0.5,
+                ql,
+            )
+            out[start : start + ql] = one
+        start += ql
+    return out
+
+
+def _make_ragged_case(lens, query_lens, window, page, seed=0) -> _Case:
+    """`_make_case` with each request's query tokens taken from `query_lens` (0 to
+    `QL`, a zero-length request being CUDA-graph padding), the batch's maximum
+    as the bound."""
+    case = _make_case(lens, 32, 4, window, QL, seed=seed, page=page)
+    tokens = sum(query_lens)
+    case.q = case.q[:tokens].contiguous()
+    case.out = case.out[:tokens].contiguous()
+    case.meta.query_start_loc = torch.tensor(
+        [0, *accumulate(query_lens)], dtype=torch.int32, device=case.q.device
+    )
+    case.ql = max(query_lens)
+    return case
+
+
+def _run_ragged(case: _Case) -> bool:
+    n = case.meta.seq_lens.numel()
+    return rocm_gqa_verify.fast_verify(
+        case.q,
+        case.k,
+        case.v,
+        case.out,
+        case.meta,
+        n,
+        case.q.shape[0],
+        case.ql,
+        HD**-0.5,
+        case.window,
+        case.layer,
+        ragged=True,
+    )
+
+
+def _check_ragged(case: _Case, lens, query_lens) -> None:
+    got = case.out.float()
+    assert torch.isfinite(got).all()
+    rel_l2 = _rel_l2(got, _ragged_reference(case, lens, query_lens))
+    assert rel_l2 < 5e-3, f"relative L2 error {rel_l2:.2e}"
+
+
+RAGGED_CASES = [
+    pytest.param([5000, 70000, 2049], [8, 5, 8], id="fewer-drafts-k7"),
+    pytest.param([4100, 300, 9000], [6, 3, 6], id="fewer-drafts-k5"),
+    pytest.param([5000, 64, 12345, 0], [4, 1, 8, 0], id="zero-length-padding"),
+    pytest.param([2047, 2048, 2049, 2056, 123457], [2, 8, 1, 7, 3], id="window-edges"),
+    pytest.param(
+        [3000 + 997 * i for i in range(40)],
+        [1 + i * 5 % 8 for i in range(40)],
+        id="adaptive-40",
+    ),
+]
+
+
+@requires_gfx950
+@pytest.mark.parametrize("window", [0, 2048], ids=["full", "swa"])
+@pytest.mark.parametrize("lens,query_lens", RAGGED_CASES)
+@pytest.mark.parametrize("page", PAGES)
+def test_fast_verify_ragged_matches_float32_reference(page, lens, query_lens, window):
+    """Adaptive verification trims each request's drafts on device: with `ragged`
+    the kernels take each request's rows from the device `query_start_loc`, the
+    host bound being the longest."""
+    case = _make_ragged_case(lens, query_lens, window, page)
+    assert _run_ragged(case)
+    torch.accelerator.synchronize()
+    _check_ragged(case, lens, query_lens)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("window", [0, 2048], ids=["full", "swa"])
+@pytest.mark.parametrize("page", PAGES)
+def test_fast_verify_ragged_cudagraph_replay_follows_new_query_lengths(page, window):
+    """A varlen decode graph is captured once at the bound and replayed with other
+    per-request lengths written into the same `query_start_loc`, padding requests
+    having none."""
+    n = 24
+    lens = [20000 + 811 * i for i in range(n)]
+    case = _make_ragged_case(lens, [QL] * n, window, page)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        assert _run_ragged(case)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert _run_ragged(case)
+    for query_lens in (
+        [1 + i * 3 % QL for i in range(n)],
+        [QL] * (n // 2) + [2] * (n // 2 - 4) + [0] * 4,
+        [1] * n,
+    ):
+        case.meta.query_start_loc.copy_(
+            torch.tensor([0, *accumulate(query_lens)], dtype=torch.int32)
+        )
+        case.out.fill_(float("nan"))
+        graph.replay()
+        torch.accelerator.synchronize()
+        tokens = sum(query_lens)
+        got = case.out[:tokens].float()
+        assert torch.isfinite(got).all()
+        ref = _ragged_reference(case, lens, query_lens)[:tokens]
+        rel_l2 = _rel_l2(got, ref)
+        assert rel_l2 < 5e-3, f"relative L2 error {rel_l2:.2e}"
+
+
 @requires_gfx950
 @pytest.mark.parametrize("window", [0, 2048], ids=["full", "swa"])
 @pytest.mark.parametrize(
