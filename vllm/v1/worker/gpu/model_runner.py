@@ -1380,11 +1380,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Add new blocks and update num_computed_tokens for the existing requests.
         reqs = scheduler_output.scheduled_cached_reqs
         num_computed_tokens_np = self.req_states.num_computed_tokens_np
-        for req_id, num_computed_tokens, req_new_block_ids in zip(
-            reqs.req_ids, reqs.num_computed_tokens, reqs.new_block_ids
+        min_num_output_tokens = reqs.min_num_output_tokens
+        has_min_outputs = min_num_output_tokens is not None and len(
+            min_num_output_tokens
+        ) == len(reqs.req_ids)
+        min_num_output_tokens_np = self.req_states.min_num_output_tokens
+        for i, (req_id, num_computed_tokens, req_new_block_ids) in enumerate(
+            zip(reqs.req_ids, reqs.num_computed_tokens, reqs.new_block_ids)
         ):
             req_index = self.req_states.req_id_to_index[req_id]
             num_computed_tokens_np[req_index] = num_computed_tokens
+            if has_min_outputs:
+                assert min_num_output_tokens is not None
+                min_num_output_tokens_np[req_index] = min_num_output_tokens[i]
             if req_new_block_ids is not None:
                 self.block_tables.append_block_ids(
                     req_index, req_new_block_ids, overwrite=False
