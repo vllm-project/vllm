@@ -59,6 +59,7 @@ if is_flash_attn_varlen_func_available():
     )
 import vllm.envs as envs
 from vllm.config import (
+    CUDAGraphMode,
     VllmConfig,
     get_current_vllm_config_or_none,
     get_layers_from_vllm_config,
@@ -1039,15 +1040,21 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                     aot_schedule = False
 
         max_num_splits = 0  # 0 means use FA3's heuristics, not CG compatible
+        use_cudagraph_splits = (
+            common_attn_metadata.cudagraph_mode == CUDAGraphMode.FULL
+            if common_attn_metadata.cudagraph_mode is not None
+            else self.use_full_cuda_graph
+        )
         if (
-            self.use_full_cuda_graph
+            use_cudagraph_splits
+            and self.use_full_cuda_graph
             and self.max_cudagraph_size is not None
             and num_actual_tokens <= self.max_cudagraph_size
         ):
             # NOTE(woosuk): Setting num_splits > 1 may increase the memory
             # usage, because the intermediate buffers of size [num_splits,
             # num_heads, num_tokens, head_size] are allocated. Therefore,
-            # we only set num_splits when using cuda graphs.
+            # we only set num_splits when using FULL cuda graphs.
             max_num_splits = self.max_num_splits
 
         if envs.VLLM_BATCH_INVARIANT:
