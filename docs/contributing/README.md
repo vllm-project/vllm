@@ -155,7 +155,7 @@ vLLM uses `pytest` to test the codebase.
 uv pip install -r requirements/common.txt -r requirements/dev.txt --torch-backend=auto
 
 # Install some common test dependencies (hardware agnostic)
-uv pip install pytest pytest-asyncio
+uv pip install pytest pytest-asyncio tblib
 
 # Run all tests
 pytest tests/
