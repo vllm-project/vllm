@@ -87,6 +87,8 @@ def _get_backend_priorities(
     use_non_causal: bool = False,
     head_size: int | None = None,
     use_mm_prefix: bool = False,
+    use_spec_decode: bool = False,
+    use_dcp: bool = False,
 ) -> list[AttentionBackendEnum]:
     """Get backend priorities with lazy import to avoid circular dependency."""
     from vllm.v1.kv_cache_interface import is_quantized_kv_cache
@@ -158,6 +160,22 @@ def _get_backend_priorities(
         if device_capability.major == 10 and not use_non_causal:
             return [
                 *([AttentionBackendEnum.TRITON_FLASHINFER] if use_mm_prefix else []),
+                AttentionBackendEnum.FLASHINFER,
+                AttentionBackendEnum.FLASH_ATTN,
+                AttentionBackendEnum.TRITON_ATTN,
+                AttentionBackendEnum.FLEX_ATTENTION,
+                AttentionBackendEnum.TURBOQUANT,
+            ]
+        # On SM80, FA2 disables packed-GQA and Split-KV when max_seqlen_q > 1,
+        # whereas FlashInfer's SM80 FA2 decode wrapper keeps both and FULL CUDA
+        # graphs for uniform causal spec decode (except under DCP).
+        elif (
+            device_capability == DeviceCapability(8, 0)
+            and use_spec_decode
+            and not use_non_causal
+            and not use_dcp
+        ):
+            return [
                 AttentionBackendEnum.FLASHINFER,
                 AttentionBackendEnum.FLASH_ATTN,
                 AttentionBackendEnum.TRITON_ATTN,
@@ -428,6 +446,14 @@ class CudaPlatformBase(Platform):
         valid_backends_priorities = []
         invalid_reasons: dict[AttentionBackendEnum, tuple[int, list[str]]] = {}
 
+        # Keep lazy: vllm.config imports current_platform during initialization.
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none()
+        use_spec_decode = (
+            vllm_config is not None and vllm_config.speculative_config is not None
+        )
+
         backend_priorities = _get_backend_priorities(
             use_mla=attn_selector_config.use_mla,
             device_capability=device_capability,
@@ -436,6 +462,8 @@ class CudaPlatformBase(Platform):
             use_non_causal=attn_selector_config.use_non_causal,
             head_size=attn_selector_config.head_size,
             use_mm_prefix=attn_selector_config.use_mm_prefix,
+            use_spec_decode=use_spec_decode,
+            use_dcp=attn_selector_config.use_dcp,
         )
         for priority, backend in enumerate(backend_priorities):
             try:
