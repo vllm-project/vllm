@@ -667,6 +667,44 @@ def test_bench_speculative_mamba_blocks():
         assert torch.count_nonzero(state[1:]) == 0
 
 
+@pytest.mark.benchmark
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Forward graph timing requires CUDA."
+)
+def test_bench_forward_keeps_finished_cases(tmp_path):
+    """A case that fails keeps the results of the cases before it."""
+    output = tmp_path / "results.json"
+    command = [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.cli.main",
+        "bench",
+        "forward",
+        "--model",
+        MODEL_NAME,
+        "--load-format",
+        "dummy",
+        "--max-model-len",
+        "2048",
+        "--kv-cache-memory-bytes",
+        "268435456",
+        "--case",
+        "fits=1024",
+        "--case",
+        "too_big=8*2048",
+        "--iters",
+        "2",
+        "--samples",
+        "1",
+        "--output-json",
+        str(output),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+    assert result.returncode != 0
+    assert "Case 'too_big' needs" in result.stdout + result.stderr
+    assert [row["case"] for row in json.loads(output.read_text())] == ["fits"]
+
+
 @pytest.mark.parametrize("capacity", [0, 2])
 def test_bench_forward_rejects_oversized_verify(capacity):
     """Reject drafts beyond the runner's buffer before launching CUDA kernels."""
