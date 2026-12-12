@@ -375,7 +375,10 @@ class MoEMixin(MixtureOfExperts, Base):
         ep_size = get_ep_group().world_size
 
         self.mlp_layers = []
-        self.moe_layers = []
+        # `moe_layers` is declared as a `Sequence` on `MixtureOfExperts`, so
+        # the attribute itself has no `append`; build a local list instead.
+        moe_layers: list[MoERunner] = []
+        self.moe_layers = moe_layers
         self.num_expert_groups = 1 if num_expert_group is None else num_expert_group
         self.num_logical_experts = num_experts
         self.num_physical_experts = num_experts + num_redundant_experts
@@ -551,7 +554,7 @@ class MoEMixin(MixtureOfExperts, Base):
                     log_replacement(qual_name, experts, fused_experts)
                     # Update MixtureOfExperts mixin state
                     self.mlp_layers.append(moe_block)
-                    self.moe_layers.append(fused_experts)
+                    moe_layers.append(fused_experts)
                 else:
                     _recursive_replace(child_module, prefix=qual_name)
 

@@ -294,20 +294,26 @@ def replace_embedding_class(
     if isinstance(embedding, VocabParallelEmbedding):
         return embedding
 
-    kwargs = dict(
+    # If `embedding` is a bare `nn.Embedding`, simple replace
+    if type(embedding) is nn.Embedding:
+        return VocabParallelEmbedding(
+            num_embeddings=embedding.num_embeddings,
+            embedding_dim=embedding.embedding_dim,
+            params_dtype=embedding.weight.dtype,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+
+    # Otherwise `embedding` inherits `nn.Embedding`, rebase it in place
+    embedding.__class__ = _rebase_on_vocab_parallel(type(embedding))
+    VocabParallelEmbedding.__init__(
+        embedding,
         num_embeddings=embedding.num_embeddings,
         embedding_dim=embedding.embedding_dim,
         params_dtype=embedding.weight.dtype,
         quant_config=quant_config,
         prefix=prefix,
     )
-    # If `embedding` is a bare `nn.Embedding`, simple replace
-    if type(embedding) is nn.Embedding:
-        return VocabParallelEmbedding(**kwargs)
-
-    # Otherwise `embedding` inherits `nn.Embedding`, rebase it in place
-    embedding.__class__ = _rebase_on_vocab_parallel(type(embedding))
-    VocabParallelEmbedding.__init__(embedding, **kwargs)
     return embedding
 
 

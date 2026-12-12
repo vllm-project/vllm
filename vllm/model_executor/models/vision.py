@@ -190,7 +190,7 @@ def get_num_selected_vision_tokens(
 ) -> int:
     if callable(strategy):
         dummy_features = torch.empty(1, num_vision_tokens, 64)  # [B, L, D]
-        dummy_selected_features = strategy(dummy_features)
+        dummy_selected_features = _get_vision_feature_selector(strategy)(dummy_features)
         return dummy_selected_features.shape[1]
 
     if strategy == "class":

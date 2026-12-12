@@ -375,7 +375,9 @@ class EVA2CLIPModel(nn.Module):
 
 
 class GLM4VModel(ChatGLMModel):
-    hf_to_vllm_mapper = ChatGLMModel.hf_to_vllm_mapper | WeightsMapper(
+    hf_to_vllm_mapper = (
+        ChatGLMModel.hf_to_vllm_mapper or WeightsMapper()
+    ) | WeightsMapper(
         orig_to_new_stacked={
             # weight_name: (param_name, shard_id)
             # Vision GLU projections

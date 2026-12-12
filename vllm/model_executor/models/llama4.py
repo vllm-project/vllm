@@ -18,6 +18,7 @@
 # limitations under the License.
 """Inference-only LLaMA model compatible with HuggingFace weights."""
 
+import typing
 from collections.abc import Callable, Iterable
 
 import torch
@@ -611,7 +612,12 @@ class Llama4Model(LlamaModel):
                 if weight_loader == default_weight_loader:
                     weight_loader(param, loaded_weight)
                 else:
-                    weight_loader(param, loaded_weight, shard_id)
+                    # A sharded loader takes the shard id as a third
+                    # argument; `getattr` alone resolves to the 2-argument
+                    # default loader for the type checker.
+                    typing.cast(Callable[..., bool], weight_loader)(
+                        param, loaded_weight, shard_id
+                    )
 
                 loaded_params.add(name)
                 break
@@ -671,7 +677,7 @@ class Llama4Model(LlamaModel):
 
                         # Load the weight into the module parameter with
                         # corresponding shard id and expert id.
-                        weight_loader(
+                        typing.cast(Callable[..., bool], weight_loader)(
                             param, loaded_weight, name, shard_id=shard_id, expert_id=0
                         )
 

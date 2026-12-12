@@ -4,7 +4,7 @@
 import itertools
 from collections.abc import Iterable
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import torch
 import torch.nn as nn
@@ -156,7 +156,12 @@ def _create_pooling_model_cls(orig_cls: type[_T]) -> type[_T]:
 
     from .utils import AutoWeightsLoader, StageMissingLayer, no_init_weights
 
-    class ModelForPooling(orig_cls, VllmModelForPooling):  # type: ignore[valid-type,misc]
+    # The dynamically created class is a subclass of `orig_cls` at runtime,
+    # but `orig_cls` cannot be used as a class base in annotations: type the
+    # local as the `nn.Module` bound instead.
+    pooling_base: type[nn.Module] = orig_cls
+
+    class ModelForPooling(pooling_base, VllmModelForPooling):  # type: ignore[valid-type,misc]
         is_pooling_model = True
 
         def __init__(
@@ -273,7 +278,8 @@ def _create_pooling_model_cls(orig_cls: type[_T]) -> type[_T]:
         def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
             return self._load_pooling_model_weights(weights)
 
-    return ModelForPooling
+    # `ModelForPooling` subclasses `orig_cls` at runtime.
+    return cast("type[_T]", ModelForPooling)
 
 
 def as_embedding_model(cls: type[_T]) -> type[_T]:
@@ -294,7 +300,9 @@ def as_embedding_model(cls: type[_T]) -> type[_T]:
     # Lazy import
     from vllm.model_executor.layers.pooler import DispatchPooler
 
-    class ModelForEmbedding(_create_pooling_model_cls(cls)):  # type: ignore[misc]
+    pooling_cls: type[nn.Module] = _create_pooling_model_cls(cls)
+
+    class ModelForEmbedding(pooling_cls):  # type: ignore[misc]
         def _init_pooler(
             self,
             vllm_config: "VllmConfig",
@@ -307,7 +315,8 @@ def as_embedding_model(cls: type[_T]) -> type[_T]:
 
     ModelForEmbedding.__name__ = _get_pooling_model_name(cls.__name__, "ForEmbedding")
 
-    return ModelForEmbedding
+    # `ModelForEmbedding` subclasses `cls` at runtime.
+    return cast("type[_T]", ModelForEmbedding)
 
 
 def _resolve_num_labels(hf_config: Any, text_config: Any) -> int:
@@ -356,8 +365,10 @@ def as_seq_cls_model(cls: type[_T]) -> type[_T]:
 
     from .utils import maybe_prefix
 
+    pooling_cls: type[nn.Module] = _create_pooling_model_cls(cls)
+
     class ModelForSequenceClassification(
-        _create_pooling_model_cls(cls),  # type: ignore[misc]
+        pooling_cls,  # type: ignore[misc]
         SupportsCrossEncoding,
     ):
         def _init_pooler(
@@ -439,7 +450,8 @@ def as_seq_cls_model(cls: type[_T]) -> type[_T]:
         cls.__name__, "ForSequenceClassification"
     )
 
-    return ModelForSequenceClassification
+    # `ModelForSequenceClassification` subclasses `cls` at runtime.
+    return cast("type[_T]", ModelForSequenceClassification)
 
 
 class SequenceClassificationConfig(VerifyAndUpdateConfig):

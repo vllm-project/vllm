@@ -23,10 +23,10 @@ via `hf_to_vllm_mapper`.
 """
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from itertools import accumulate, repeat
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, cast
 
 import torch
 import torch.nn as nn
@@ -722,12 +722,18 @@ class RadioModel(nn.Module):
 
         return self._extract_final(encoder_outputs, imgs_sizes=imgs_sizes)
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+    def load_weights(
+        self,
+        weights: Iterable[tuple[str, torch.Tensor]] | Mapping[str, torch.Tensor],
+    ) -> set[str]:
         """Load RADIO checkpoint weights, remapping legacy remote-code and
         native Transformers keys onto this module tree via
         `hf_to_vllm_mapper`."""
         if isinstance(weights, dict):
-            weights = weights.items()
+            # `.items()` alone does not satisfy the iterable-of-pairs type:
+            # a dict narrowed from the iterable member is seen as keyed by
+            # the pair type itself.
+            weights = cast(Iterable[tuple[str, torch.Tensor]], weights.items())
         # Keep only tensors belonging to the RADIO tower (legacy ``radio_model.*``
         # or native top-level keys); ignore any auxiliary keys a fuller checkpoint
         # may carry (an unmapped tower key still errors).

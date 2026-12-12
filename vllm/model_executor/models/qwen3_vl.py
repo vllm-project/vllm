@@ -1811,7 +1811,10 @@ def mrope_positions_factor(vllm_config: VllmConfig) -> int:
     # Video pruning keeps the positions of the tokens it drops. A drafter gets
     # the target's positions, so it follows the target.
     spec = vllm_config.speculative_config
-    model_config = (spec and spec.target_model_config) or vllm_config.model_config
+    if spec is not None and spec.target_model_config is not None:
+        model_config = spec.target_model_config
+    else:
+        model_config = vllm_config.model_config
     mm_config = model_config.multimodal_config
     pruned = mm_config is not None and mm_config.is_multimodal_pruning_enabled()
     return 4 if pruned else 1
