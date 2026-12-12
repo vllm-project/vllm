@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from PIL import Image
 
 from vllm import LLM, SamplingParams
 from vllm.inputs import TextPrompt
@@ -444,3 +445,29 @@ class TestChatAddSpecialTokensDefault:
         (engine_input,) = llava_llm._preprocess_cmpl(["hi"])
 
         assert engine_input["prompt_token_ids"][0] == bos
+
+
+def test_generate_merges_call_and_prompt_mm_processor_kwargs(vllm_runner) -> None:
+    def image_prompt(max_pixels: int) -> TextPrompt:
+        return TextPrompt(
+            prompt="<|vision_start|><|image_pad|><|vision_end|>Describe.",
+            multi_modal_data={"image": Image.new("RGB", (448, 448))},
+            mm_processor_kwargs={"max_pixels": max_pixels},
+        )
+
+    with vllm_runner(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        max_model_len=2048,
+        max_num_seqs=2,
+        enforce_eager=True,
+        load_format="dummy",
+        limit_mm_per_prompt={"image": 1, "video": 0},
+    ) as runner:
+        image_pad = runner.llm.get_tokenizer().convert_tokens_to_ids("<|image_pad|>")
+        outputs = runner.llm.generate(
+            [image_prompt(4 * 28 * 28), image_prompt(9 * 28 * 28)],
+            SamplingParams(max_tokens=1),
+            mm_processor_kwargs={"do_convert_rgb": True},
+        )
+
+    assert [output.prompt_token_ids.count(image_pad) for output in outputs] == [4, 9]

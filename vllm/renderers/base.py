@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
 
 from typing_extensions import TypeVar
 
+from vllm.config.multimodal import _merge_mm_processor_kwargs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import (
     EmbedsInput,
@@ -1073,9 +1074,15 @@ class BaseRenderer(ABC, Generic[_T]):
         if not prompt_extras:
             return
 
+        call_mm_kwargs = prompt_extras.get("mm_processor_kwargs")
         for prompt in prompts:
             target_prompt = extract_target_prompt(self.model_config, prompt)
+            prompt_mm_kwargs = target_prompt.get("mm_processor_kwargs")
             target_prompt.update(prompt_extras)  # type: ignore[arg-type]
+            if prompt_mm_kwargs is not None and call_mm_kwargs is not None:
+                target_prompt["mm_processor_kwargs"] = _merge_mm_processor_kwargs(
+                    prompt_mm_kwargs, call_mm_kwargs
+                )
 
     # Step 4: Convert to engine inputs
     def _validate_mm_uuids(

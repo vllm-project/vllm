@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
+
 import pytest
+from PIL import Image
 
 from vllm.assets.video import VideoAsset
 from vllm.config import ModelConfig, VllmConfig
+from vllm.inputs import TextPrompt
 from vllm.multimodal.utils import encode_video_url
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.renderers.hf import HfRenderer
+from vllm.renderers.inputs.preprocess import parse_model_prompt
 from vllm.renderers.params import ChatParams
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 
@@ -91,3 +96,54 @@ def test_mm_hash_includes_uuid_and_processing_kwargs():
     assert base_hash != media_io_hash
     assert base_hash != uuid_hash
     assert base_hash != mm_processor_hash
+
+
+@pytest.fixture(scope="module")
+def qwen_image_renderer() -> HfRenderer:
+    model_config = ModelConfig(model="Qwen/Qwen2.5-VL-3B-Instruct", max_model_len=4096)
+    return HfRenderer(
+        VllmConfig(model_config=model_config),
+        cached_tokenizer_from_config(model_config),
+    )
+
+
+def _image_prompt(**mm_processor_kwargs) -> TextPrompt:
+    prompt = TextPrompt(
+        prompt="<|vision_start|><|image_pad|><|vision_end|>Describe.",
+        multi_modal_data={"image": Image.new("RGB", (448, 448))},
+    )
+    if mm_processor_kwargs:
+        prompt["mm_processor_kwargs"] = mm_processor_kwargs
+    return prompt
+
+
+def _image_pad_counts(renderer, prompts, prompt_extras=None):
+    image_pad = renderer.get_tokenizer().convert_tokens_to_ids("<|image_pad|>")
+    inputs = renderer.render_cmpl(
+        [parse_model_prompt(renderer.model_config, prompt) for prompt in prompts],
+        prompt_extras=prompt_extras,
+    )
+    return [
+        engine_input["prompt_token_ids"].count(image_pad) for engine_input in inputs
+    ]
+
+
+@pytest.mark.parametrize(
+    "prompt_kwargs",
+    [
+        {"max_pixels": 4 * 28 * 28},
+        {"images_kwargs": {"max_pixels": 4 * 28 * 28}},
+    ],
+)
+def test_call_level_mm_processor_kwargs_override_conflicts(
+    qwen_image_renderer, prompt_kwargs
+):
+    prompt = _image_prompt(**copy.deepcopy(prompt_kwargs))
+    own_kwargs = prompt["mm_processor_kwargs"]
+    extras = {"mm_processor_kwargs": {"max_pixels": 16 * 28 * 28}}
+
+    assert _image_pad_counts(
+        qwen_image_renderer, [prompt, _image_prompt()], extras
+    ) == [16, 16]
+    assert prompt["mm_processor_kwargs"] is own_kwargs
+    assert own_kwargs == prompt_kwargs
