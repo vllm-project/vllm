@@ -3,6 +3,7 @@
 """Utility methods for model layers."""
 
 import functools
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -912,6 +913,13 @@ def dispatch_cpu_unquantized_gemm(
                 f" Exception: {e}"
             )
 
+    if sys.platform == "darwin" and dtype in (torch.bfloat16, torch.float16):
+        layer.cpu_linear = torch.ops.vllm.cpu_darwin_unquantized_gemm
+        logger.debug_once(
+            "CPU unquantized GEMM dispatch: using Accelerate fp32 GEMM for prefill"
+        )
+        return
+
     # fallback case
     layer.cpu_linear = lambda x, weight, bias: torch.nn.functional.linear(
         x, weight, bias
@@ -919,6 +927,44 @@ def dispatch_cpu_unquantized_gemm(
     logger.debug_once(
         "CPU unquantized GEMM dispatch: using torch.nn.functional.linear (fallback)"
     )
+
+
+# PyTorch on macOS has no bf16/fp16 BLAS and runs those GEMMs in a generic loop,
+# while fp32 goes to Accelerate. From this many rows on, upcasting to fp32 is
+# faster; decode-sized inputs keep the half-precision GEMV, which reads half the
+# weight bytes. The weight is upcast this many output features at a time, which
+# bounds the fp32 copy (the full lm_head copy would be GiBs for large vocabs).
+_DARWIN_FP32_GEMM_MIN_ROWS = 32
+_DARWIN_FP32_GEMM_WEIGHT_CHUNK = 8192
+
+
+def cpu_darwin_unquantized_gemm_impl(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
+) -> torch.Tensor:
+    if x.numel() < _DARWIN_FP32_GEMM_MIN_ROWS * x.size(-1):
+        return torch.nn.functional.linear(x, weight, bias)
+    x32 = x.float()
+    chunks = [
+        torch.nn.functional.linear(x32, w.float())
+        for w in weight.split(_DARWIN_FP32_GEMM_WEIGHT_CHUNK)
+    ]
+    out = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=-1)
+    if bias is not None:
+        out += bias
+    return out.to(x.dtype)
+
+
+def cpu_darwin_unquantized_gemm_fake(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight.shape[0]))
+
+
+direct_register_custom_op(
+    op_name="cpu_darwin_unquantized_gemm",
+    op_func=cpu_darwin_unquantized_gemm_impl,
+    fake_impl=cpu_darwin_unquantized_gemm_fake,
+)
 
 
 def cpu_unquantized_gemm(
