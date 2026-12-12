@@ -70,9 +70,9 @@ def platform_supported() -> bool:
     """
     if not current_platform.is_rocm():
         return False
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import on_gfx950, on_gfx1250
 
-    return on_gfx950()
+    return on_gfx950() or on_gfx1250()
 
 
 def is_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
