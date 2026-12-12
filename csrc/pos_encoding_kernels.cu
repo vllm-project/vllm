@@ -1,7 +1,10 @@
+#include <cstdint>
+
 #include "torch_utils.h"
 
 #include "core/cuda_compat.h"
 #include "dispatch_utils.h"
+#include "pos_encoding_vec8_entry.h"
 
 namespace vllm {
 
@@ -171,32 +174,74 @@ void rotary_embedding(
   const torch::stable::accelerator::DeviceGuard device_guard(
       query.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
+
+  const int embed_dim = rot_dim / 2;
+  const int vec_embed = embed_dim / 8;
+  const int total_heads = num_heads + (key.has_value() ? num_kv_heads : 0);
+  const auto query_dtype = query.scalar_type();
+  const auto cache_dtype = cos_sin_cache.scalar_type();
+  const bool cache_supported =
+      cache_dtype == torch::headeronly::ScalarType::Float ||
+      cache_dtype == torch::headeronly::ScalarType::Half ||
+      cache_dtype == torch::headeronly::ScalarType::BFloat16;
+  const bool can_vec8 =
+      (query_dtype == torch::headeronly::ScalarType::Half ||
+       query_dtype == torch::headeronly::ScalarType::BFloat16) &&
+      cache_supported && (num_tokens > 0) && (total_heads > 0) &&
+      (embed_dim > 0) && (embed_dim % 8 == 0) && (vec_embed <= 256) &&
+      (head_stride % 8 == 0) && (query_stride % 8 == 0) &&
+      (rope_dim_offset % 8 == 0) && (!key.has_value() || key_stride % 8 == 0) &&
+      (reinterpret_cast<std::uintptr_t>(query.data_ptr()) % 16 == 0) &&
+      (!key.has_value() ||
+       reinterpret_cast<std::uintptr_t>(key->data_ptr()) % 16 == 0) &&
+      (reinterpret_cast<std::uintptr_t>(cos_sin_cache.const_data_ptr()) % 16 ==
+       0);
+  if (can_vec8) {
+    const int sms = get_device_prop()->multiProcessorCount;
+    const auto* pos_ptr = positions.const_data_ptr<int64_t>();
+    const void* cs_ptr = cos_sin_cache.const_data_ptr();
+    if (query_dtype == torch::headeronly::ScalarType::Half) {
+      vllm::launch_rotary_embedding_vec8<c10::Half>(
+          pos_ptr, query.mutable_data_ptr<c10::Half>(),
+          key.has_value() ? key->mutable_data_ptr<c10::Half>() : nullptr,
+          cs_ptr, cache_dtype, rot_dim, query_stride, key_stride, head_stride,
+          num_heads, num_kv_heads, rope_dim_offset, inverse, is_neox,
+          static_cast<int>(num_tokens), sms, stream);
+    } else {
+      vllm::launch_rotary_embedding_vec8<c10::BFloat16>(
+          pos_ptr, query.mutable_data_ptr<c10::BFloat16>(),
+          key.has_value() ? key->mutable_data_ptr<c10::BFloat16>() : nullptr,
+          cs_ptr, cache_dtype, rot_dim, query_stride, key_stride, head_stride,
+          num_heads, num_kv_heads, rope_dim_offset, inverse, is_neox,
+          static_cast<int>(num_tokens), sms, stream);
+    }
+    return;
+  }
+
   VLLM_STABLE_DISPATCH_FLOATING_TYPES(
       query.scalar_type(), "rotary_embedding", [&] {
         using query_t = scalar_t;
         VLLM_STABLE_DISPATCH_FLOATING_TYPES(
             cos_sin_cache.scalar_type(), "rotary_embedding_cache", [&] {
               using cache_t = scalar_t;
+              const auto* pos_ptr = positions.const_data_ptr<int64_t>();
+              auto* q_ptr = query.mutable_data_ptr<query_t>();
+              auto* k_ptr =
+                  key.has_value() ? key->mutable_data_ptr<query_t>() : nullptr;
+              const auto* cs_ptr = cos_sin_cache.const_data_ptr<cache_t>();
+
               if (is_neox) {
                 vllm::rotary_embedding_kernel<query_t, cache_t, true>
                     <<<grid, block, 0, stream>>>(
-                        positions.const_data_ptr<int64_t>(),
-                        query.mutable_data_ptr<query_t>(),
-                        key.has_value() ? key->mutable_data_ptr<query_t>()
-                                        : nullptr,
-                        cos_sin_cache.const_data_ptr<cache_t>(), rot_dim,
-                        query_stride, key_stride, head_stride, num_heads,
-                        num_kv_heads, head_size, rope_dim_offset, inverse);
+                        pos_ptr, q_ptr, k_ptr, cs_ptr, rot_dim, query_stride,
+                        key_stride, head_stride, num_heads, num_kv_heads,
+                        head_size, rope_dim_offset, inverse);
               } else {
                 vllm::rotary_embedding_kernel<query_t, cache_t, false>
                     <<<grid, block, 0, stream>>>(
-                        positions.const_data_ptr<int64_t>(),
-                        query.mutable_data_ptr<query_t>(),
-                        key.has_value() ? key->mutable_data_ptr<query_t>()
-                                        : nullptr,
-                        cos_sin_cache.const_data_ptr<cache_t>(), rot_dim,
-                        query_stride, key_stride, head_stride, num_heads,
-                        num_kv_heads, head_size, rope_dim_offset, inverse);
+                        pos_ptr, q_ptr, k_ptr, cs_ptr, rot_dim, query_stride,
+                        key_stride, head_stride, num_heads, num_kv_heads,
+                        head_size, rope_dim_offset, inverse);
               }
             });
       });
@@ -340,34 +385,95 @@ void rotary_embedding_out(
   const torch::stable::accelerator::DeviceGuard device_guard(
       query.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
+
+  const int embed_dim = rot_dim / 2;
+  const int vec_embed = embed_dim / 8;
+  const int total_heads = num_heads + (key.has_value() ? num_kv_heads : 0);
+  const int64_t q_stride = query.stride(0);
+  const int64_t q_out_stride = query_out.stride(0);
+  const int64_t q_head_stride = head_stride(query);
+  const int64_t q_out_head_stride = head_stride(query_out);
+  const int64_t key_stride = key.has_value() ? key->stride(0) : 0;
+  const int64_t key_out_stride = key.has_value() ? key_out->stride(0) : 0;
+  const auto query_dtype = query.scalar_type();
+  const auto cache_dtype = cos_sin_cache.scalar_type();
+  const bool cache_supported =
+      cache_dtype == torch::headeronly::ScalarType::Float ||
+      cache_dtype == torch::headeronly::ScalarType::Half ||
+      cache_dtype == torch::headeronly::ScalarType::BFloat16;
+  const bool can_vec8 =
+      (query_dtype == torch::headeronly::ScalarType::Half ||
+       query_dtype == torch::headeronly::ScalarType::BFloat16) &&
+      cache_supported && (num_tokens > 0) && (total_heads > 0) &&
+      (embed_dim > 0) && (embed_dim % 8 == 0) && (vec_embed <= 256) &&
+      ((head_size - rot_dim) % 8 == 0) && (q_stride % 8 == 0) &&
+      (q_out_stride % 8 == 0) && (q_head_stride % 8 == 0) &&
+      (q_out_head_stride % 8 == 0) &&
+      (!key.has_value() ||
+       (key_stride % 8 == 0 && key_out_stride % 8 == 0 &&
+        key_head_stride % 8 == 0 && key_out_head_stride % 8 == 0)) &&
+      (reinterpret_cast<std::uintptr_t>(query.const_data_ptr()) % 16 == 0) &&
+      (reinterpret_cast<std::uintptr_t>(query_out.data_ptr()) % 16 == 0) &&
+      (!key.has_value() ||
+       (reinterpret_cast<std::uintptr_t>(key->const_data_ptr()) % 16 == 0 &&
+        reinterpret_cast<std::uintptr_t>(key_out->data_ptr()) % 16 == 0)) &&
+      (reinterpret_cast<std::uintptr_t>(cos_sin_cache.const_data_ptr()) % 16 ==
+       0);
+  if (can_vec8) {
+    const int sms = get_device_prop()->multiProcessorCount;
+    const auto* pos_ptr = positions.const_data_ptr<int64_t>();
+    const void* cs_ptr = cos_sin_cache.const_data_ptr();
+    if (query_dtype == torch::headeronly::ScalarType::Half) {
+      vllm::launch_rotary_embedding_out_vec8<c10::Half>(
+          pos_ptr, query.const_data_ptr<c10::Half>(),
+          key.has_value() ? key->const_data_ptr<c10::Half>() : nullptr,
+          query_out.mutable_data_ptr<c10::Half>(),
+          key.has_value() ? key_out->mutable_data_ptr<c10::Half>() : nullptr,
+          cs_ptr, cache_dtype, rot_dim, q_stride, key_stride, q_out_stride,
+          key_out_stride, q_head_stride, key_head_stride, q_out_head_stride,
+          key_out_head_stride, num_heads, num_kv_heads, head_size, is_neox,
+          static_cast<int>(num_tokens), sms, stream);
+    } else {
+      vllm::launch_rotary_embedding_out_vec8<c10::BFloat16>(
+          pos_ptr, query.const_data_ptr<c10::BFloat16>(),
+          key.has_value() ? key->const_data_ptr<c10::BFloat16>() : nullptr,
+          query_out.mutable_data_ptr<c10::BFloat16>(),
+          key.has_value() ? key_out->mutable_data_ptr<c10::BFloat16>()
+                          : nullptr,
+          cs_ptr, cache_dtype, rot_dim, q_stride, key_stride, q_out_stride,
+          key_out_stride, q_head_stride, key_head_stride, q_out_head_stride,
+          key_out_head_stride, num_heads, num_kv_heads, head_size, is_neox,
+          static_cast<int>(num_tokens), sms, stream);
+    }
+    return;
+  }
+
   VLLM_STABLE_DISPATCH_FLOATING_TYPES(
       query.scalar_type(), "rotary_embedding_out", [&] {
         using query_t = scalar_t;
         VLLM_STABLE_DISPATCH_FLOATING_TYPES(
             cos_sin_cache.scalar_type(), "rotary_embedding_out_cache", [&] {
               using cache_t = scalar_t;
+              const auto* pos_ptr = positions.const_data_ptr<int64_t>();
+              const query_t* q_ptr = query.const_data_ptr<query_t>();
+              query_t* q_out_ptr = query_out.mutable_data_ptr<query_t>();
               const query_t* key_ptr =
                   key.has_value() ? key->const_data_ptr<query_t>() : nullptr;
               query_t* key_out_ptr = key.has_value()
                                          ? key_out->mutable_data_ptr<query_t>()
                                          : nullptr;
-              const int64_t key_stride = key.has_value() ? key->stride(0) : 0;
-              const int64_t key_out_stride =
-                  key.has_value() ? key_out->stride(0) : 0;
+              const auto* cs_ptr = cos_sin_cache.const_data_ptr<cache_t>();
+
               auto kernel =
                   is_neox ? vllm::rotary_embedding_out_kernel<query_t, cache_t,
                                                               true>
                           : vllm::rotary_embedding_out_kernel<query_t, cache_t,
                                                               false>;
               kernel<<<grid, block, 0, stream>>>(
-                  positions.const_data_ptr<int64_t>(),
-                  query.const_data_ptr<query_t>(), key_ptr,
-                  query_out.mutable_data_ptr<query_t>(), key_out_ptr,
-                  cos_sin_cache.const_data_ptr<cache_t>(), rot_dim,
-                  query.stride(0), key_stride, query_out.stride(0),
-                  key_out_stride, head_stride(query), key_head_stride,
-                  head_stride(query_out), key_out_head_stride, num_heads,
-                  num_kv_heads, head_size);
+                  pos_ptr, q_ptr, key_ptr, q_out_ptr, key_out_ptr, cs_ptr,
+                  rot_dim, q_stride, key_stride, q_out_stride, key_out_stride,
+                  q_head_stride, key_head_stride, q_out_head_stride,
+                  key_out_head_stride, num_heads, num_kv_heads, head_size);
             });
       });
 }
