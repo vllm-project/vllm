@@ -102,16 +102,36 @@ _GFX942_DECODE_TILES = {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps
 _GFX942_BATCH_TILES = {"block_m": 64, "block_n": 256, "block_k": 128, "num_warps": 8}
 
 
-def _constrain_gfx942_tiles(num_rows: int) -> None:
-    """Pin the matmul tiles for the following calls on gfx942 (triton_kernels 3.8)."""
-    from vllm.platforms.rocm import on_gfx942
+_GFX950_DECODE_MAX_ROWS_PER_EXPERT = 64
+_GFX950_MAX_BLOCK_M = 128
 
-    if on_gfx942():
+
+def _cdna4_block_m(num_rows: int, num_experts: int) -> int:
+    """block_m for gfx950: 32 for decode-sized batches, else rows per expert."""
+    per_expert = max(1, num_rows // max(1, num_experts))
+    if per_expert < _GFX950_DECODE_MAX_ROWS_PER_EXPERT:
+        return 32
+    return min(triton.next_power_of_2(per_expert), _GFX950_MAX_BLOCK_M)
+
+
+def _constrain_cdna_tiles(num_rows: int, num_experts: int) -> None:
+    """Pin the matmul tiles for the following calls on CDNA (triton_kernels 3.8).
+
+    Rows and experts are both per rank: expert parallel remaps non-local slots onto
+    local expert 0 (`make_routing_data`), so a rank still carries `num_rows` rows.
+    """
+    from vllm.platforms.rocm import get_cdna_version
+
+    cdna_version = get_cdna_version()
+    if cdna_version == 3:  # gfx942
         update_opt_flags_constraints(
             _GFX942_DECODE_TILES
             if num_rows <= _GFX942_DECODE_MAX_ROWS
             else _GFX942_BATCH_TILES
         )
+    elif cdna_version == 4:  # gfx950
+        # block_n/block_k stay pinned: the CDNA4 layouts reject other values.
+        update_opt_flags_constraints({"block_m": _cdna4_block_m(num_rows, num_experts)})
 
 
 def _patch_make_bitmatrix_metadata() -> None:
@@ -775,7 +795,7 @@ def triton_kernel_fused_experts(
         # an external combine.
         assert quant_config is not None
         M, K = hidden_states.shape[-2:]
-        _constrain_gfx942_tiles(M * topk)
+        _constrain_cdna_tiles(M * topk, w1.shape[0])
         a_ragged = routing_data.ragged
         gather_tok = routing_data.gather_tok
         gammas = routing_data.gate_scal
@@ -1415,7 +1435,7 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
             # no in-kernel scatter+reduce); combine via external index_add.
             act_out_dim = self.adjust_N_for_activation(w1.shape[2], activation)
             M, K = hidden_states.shape[-2:]
-            _constrain_gfx942_tiles(M * topk)
+            _constrain_cdna_tiles(M * topk, w1.shape[0])
             a_ragged = routing_data.ragged
             gather_tok = routing_data.gather_tok
             gammas = routing_data.gate_scal
