@@ -114,9 +114,9 @@ steps:
   - vllm/v1/engine/
   - vllm/v1/worker/
   - tests/v1/distributed
-  - tests/entrypoints/serve/instrumentator/readiness/
+  - tests/entrypoints/e2e/serve/instrumentator/readiness/
   - vllm/entrypoints/serve/instrumentator/health.py
-  - tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+  - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
   - tests/v1/e2e/general/test_sharded_sampling.py
   - tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py
   - tests/v1/e2e/spec_decode/test_sharded_sampling.py
@@ -125,13 +125,13 @@ steps:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_async_llm_dp.py
-  - pytest -v -s tests/entrypoints/serve/instrumentator/readiness/test_ready_multi_gpu.py
+  - pytest -v -s tests/entrypoints/e2e/serve/instrumentator/readiness/test_ready_multi_gpu.py
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_eagle_dp.py
   - >-
     pytest -v -s
     tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py::test_moe_mtp_dp_survives_idle_transitions
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_external_lb_dp.py
-  - DP_SIZE=2 pytest -v -s tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+  - DP_SIZE=2 pytest -v -s tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
   # Batch-sharded sampling requires TP=2
   - pytest -v -s tests/v1/e2e/general/test_sharded_sampling.py
   - pytest -v -s tests/v1/e2e/spec_decode/test_sharded_sampling.py
@@ -144,6 +144,8 @@ steps:
       timeout_in_minutes: 45
       depends_on:
       - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - vllm/distributed/
       - "!vllm/distributed/kv_transfer/"
@@ -153,12 +155,45 @@ steps:
       - vllm/v1/engine/
       - vllm/v1/worker/
       - tests/v1/distributed
-      - tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+      - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
       - tests/v1/e2e/general/test_sharded_sampling.py
       - tests/models/inkling2/test_model.py
       - vllm/models/inkling2/
       - vllm/models/inkling/
       - vllm/platforms/rocm.py
+      - csrc/core/
+      - csrc/activation_kernels.cu
+      - csrc/async_util.cuh
+      - csrc/cache_kernels.cu
+      - csrc/concat_mla_q.cuh
+      - csrc/cub_helpers.h
+      - csrc/cuda_vec_utils.cuh
+      - csrc/custom_all_reduce.cu
+      - csrc/custom_all_reduce.cuh
+      - csrc/custom_collective_common.cuh
+      - csrc/dispatch_utils.h
+      - csrc/layernorm_kernels.cu
+      - csrc/moe/moe_align_sum_kernels.cu
+      - csrc/moe/topk_softmax_kernels.cu
+      - csrc/pos_encoding_kernels.cu
+      - csrc/quantization/vectorization.cuh
+      - csrc/quantization/vectorization_utils.cuh
+      - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+      - csrc/quantization/w8a8/fp8/per_token_group_quant.cu
+      - csrc/rocm/attention_dispatch.cu
+      - csrc/rocm/attention_kernels.cuh
+      - csrc/rocm/generate_paged_attn.py
+      - csrc/rocm/skinny_gemms.cuh
+      - csrc/rocm/skinny_gemms_llmm1.cu
+      - csrc/rocm/skinny_gemms_wvsplitk.cu
+      - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+      - csrc/torch_utils.h
+      - csrc/type_convert.cuh
+      - csrc/cuda_view.cu
+      - csrc/cuda_utils_kernels.cu
+      - csrc/cuda_utils.h
+      - csrc/cumem_allocator.cpp
+      - csrc/cumem_allocator_compat.h
 
 - label: ":nvidia: (L4) Distributed Compile + RPC"
   key: distributed-compile-rpc-tests-2-gpus
@@ -178,11 +213,11 @@ steps:
   - vllm/v1/worker/
   - tests/compile/test_wrapper.py
   - tests/compile/test_aot_compile.py
-  - tests/entrypoints/llm/test_collective_rpc.py
+  - tests/entrypoints/unit_tests/llm/test_collective_rpc.py
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
-  - pytest -v -s tests/entrypoints/llm/test_collective_rpc.py
+  - pytest -v -s tests/entrypoints/unit_tests/llm/test_collective_rpc.py
   - pytest -v -s tests/compile/test_wrapper.py
   - pytest -v -s tests/compile/test_aot_compile.py::test_load_on_another_device
   mirror:
@@ -204,10 +239,10 @@ steps:
       - vllm/v1/engine/
       - vllm/v1/worker/
       - tests/compile/test_wrapper.py
-      - tests/entrypoints/llm/test_collective_rpc.py
+      - tests/entrypoints/unit_tests/llm/test_collective_rpc.py
       - vllm/platforms/rocm.py
       commands:
-      - pytest -v -s tests/entrypoints/llm/test_collective_rpc.py
+      - pytest -v -s tests/entrypoints/unit_tests/llm/test_collective_rpc.py
       - pytest -v -s tests/compile/test_wrapper.py
 
 - label: ":nvidia: (L4) Distributed Torchrun + Shutdown"
@@ -1076,6 +1111,8 @@ steps:
       timeout_in_minutes: 30
       depends_on:
       - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - vllm/entrypoints/cli/preload.py
       - vllm/preload/
@@ -1083,6 +1120,35 @@ steps:
       - vllm/model_executor/layers/fused_moe/expert_map_manager.py
       - tests/model_executor/model_loader/test_weight_cache.py
       - vllm/platforms/rocm.py
+      - csrc/core/
+      - csrc/activation_kernels.cu
+      - csrc/async_util.cuh
+      - csrc/attention/dsa/topk/top_k_per_row.cu
+      - csrc/attention/merge_attn_states.cu
+      - csrc/cache_kernels.cu
+      - csrc/concat_mla_q.cuh
+      - csrc/cub_helpers.h
+      - csrc/cuda_vec_utils.cuh
+      - csrc/custom_all_reduce.cu
+      - csrc/custom_all_reduce.cuh
+      - csrc/custom_collective_common.cuh
+      - csrc/dispatch_utils.h
+      - csrc/layernorm_kernels.cu
+      - csrc/moe/moe_align_sum_kernels.cu
+      - csrc/moe/topk_softmax_kernels.cu
+      - csrc/pos_encoding_kernels.cu
+      - csrc/quantization/utils.cuh
+      - csrc/quantization/vectorization.cuh
+      - csrc/quantization/vectorization_utils.cuh
+      - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+      - csrc/quantization/w8a8/fp8/common.cuh
+      - csrc/rocm/skinny_gemms.cuh
+      - csrc/rocm/skinny_gemms_llmm1.cu
+      - csrc/rocm/skinny_gemms_wvsplitk.cu
+      - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+      - csrc/torch_utils.h
+      - csrc/type_convert.cuh
+      - csrc/cuda_view.cu
 
 - label: ":nvidia: (B200) Distributed Preload with Mooncake Store"
   key: preload-mooncake-store-2xb200

@@ -104,6 +104,8 @@ MambaStateShapes: TypeAlias = (
         tuple[int, int],
         tuple[int],
     ]
+    # Mamba2 with an 8-bit SSM state scale page and/or ReplaySSM rings.
+    | tuple[tuple[int, ...], ...]
 )
 
 

@@ -184,6 +184,9 @@ The prefiller and decoder can use different TP sizes, such as TP2 and TP4.
 - **num_workers**: Size of thread pool for one prefiller worker to transfer KV caches by mooncake. (default 10)
 - **mooncake_protocol**: Mooncake connector protocol. (default "rdma")
 - **device_name**: Comma-separated whitelist of RDMA devices (e.g. `"mlx5_0,mlx5_1"`) to restrict topology discovery to. Empty discovers every device. Useful on hosts exposing a mix of InfiniBand and RoCE ports, where both peers must settle on the same link layer.
+- **transfer_engine**: `"te"` (default) or `"tent"`, the Mooncake transfer engine that moves the KV blocks. `"te"` is Mooncake's Transfer Engine; `"tent"` is Transfer Engine NEXT. Left unset, `MC_USE_TENT` or `MC_USE_TEV1` selects `"tent"`; setting `"te"` while either variable is set is an error rather than a silent override. Both sides of a transfer must run the same engine.
+- **tent_config**: Optional object deep-merged into the TENT configuration vLLM generates. The generated keys cover `metadata_type`, `rpc_server_hostname`, the requested transport, the RDMA device whitelist, and `metrics.enabled`; overrides replace them.
+- **transfer_timeout_s**: Seconds a `"tent"` transfer waits for the engine before giving up on it. (default 60) `0` waits forever, which leaves a sender pinned when a peer disappears mid-transfer. On expiry the engine drains in-flight work and either returns each range's terminal state or raises if descriptors remain pending.
 - **kv_lease_duration**: Seconds the prefiller holds a finished request's KV blocks before the decoder must renew them. (default unset)
     - Unset keeps the fixed `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`.
     - In both request and layerwise modes, heartbeats renew only P's KV retention lease; they do not extend D's receive timeout.
@@ -198,6 +201,21 @@ The prefiller and decoder can use different TP sizes, such as TP2 and TP4.
 - **canonical_kv**: Set to `true` to declare that every pulled block is a canonical KV block (`only_restores_canonical_kv`), so attention backends may keep fast paths that assume no foreign bytes reach the KV cache, such as the AITER sparse MLA kernel and FP8 KV cache for DeepSeek-V4 on ROCm. (default `false`)
     - Only set it when prefill and decode instances run the same vLLM build, KV cache dtype, block size and attention configuration. Mooncake copies blocks byte for byte and cannot verify this.
     - The setting applies to every `kv_role`. Set it on prefill and decode instances alike so both select the same attention path.
+
+!!! note
+    `transfer_engine: "tent"` needs a `mooncake.tent` or `tent` Python module (from a Mooncake wheel that bundles TENT or a source build with `-DUSE_TENT=ON` at commit `98cf1a1` or later), so keep `te` unless the deployment ships one. Serving KV blocks that live in GPU memory also needs `-DUSE_CUDA=ON`; without it, registering a CUDA tensor crashes inside TENT instead of reporting an error.
+
+### TENT transfer engine
+
+With `transfer_engine: "tent"`, vLLM submits the KV ranges ready for a peer in one `transfer_sync_arrays` call:
+
+- Ranges are passed as three `uint64` arrays so TENT constructs and submits the batch in C++ without per-range Python overhead.
+- `transfer_timeout_s` is passed as `timeout_ms` (`0` waits without a limit). When a positive timeout expires, TENT cancels queued descriptors and drains in-flight work for one RDMA retry budget (600 ms): if every range reaches a terminal state, any non-completed range fails the batch with the first failing engine state name so the decoder reschedules the affected blocks; if descriptors remain pending after the drain, TENT raises an engine error so buffers are not reused while in flight.
+- A failed transfer leaves that peer's segment open: `closeRemote` drops the segment for every concurrent transfer, so segments are closed only by `shutdown`.
+- `shutdown` stops accepting transfers, waits up to 5 s for the in-flight ones to finish, and closes the peers' segments once drained (skipping segment teardown with a warning if transfers are still active at the deadline).
+- The engine names its segment after the configured `rpc_server_hostname`; that name has to be the address peers reach this worker by.
+- TENT metrics are off by default because the connector passes no metrics port; set `tent_config: {"metrics": {"enabled": true, "http_port": 9100 + rank}}` to enable the engine's own HTTP metrics without colliding with other ranks on the host.
+- `mooncake_protocol` and `device_name` keep their meaning: the protocol (`rdma`, `tcp`, or `memfabric`) selects the TENT transport, and the whitelist becomes `topology/rdma_whitelist`. With `rdma`, NVLink stays enabled next to it so same-host peers use it; other protocols turn it off.
 
 ## Prometheus metrics
 
@@ -222,6 +240,11 @@ The following Prometheus metrics are exported when MooncakeConnector is active, 
     lease duration is too short for your network or workload. Increase
     `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`, or set `kv_lease_duration` on both
     instances so that queued requests keep their blocks.
+
+!!! note
+    These metrics come from the connector. With `transfer_engine: "tent"` the
+    engine exports its own set on a separate HTTP port; see the TENT section
+    above.
 
 ## Example Scripts/Code
 

@@ -320,7 +320,7 @@ def piecewise_graphs_only(vllm_config) -> bool:
     from vllm.config import CUDAGraphMode
 
     mode = vllm_config.compilation_config.cudagraph_mode
-    if mode is None or mode == CUDAGraphMode.NONE:
+    if mode == CUDAGraphMode.NONE:
         return False
     return mode.decode_mode() != CUDAGraphMode.FULL
 
