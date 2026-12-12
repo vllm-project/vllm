@@ -127,7 +127,6 @@ vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter
 vllm/distributed/kv_transfer/kv_connector/v1/metrics.py:unused-attribute:KVConnectorPromMetrics._kv_transfer_config
 vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py:unused-function:get_mooncake_side_channel_port
 vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/data.py:unused-attribute:MooncakeStoreConnectorMetadata.unfinished_request_ids
-vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py:unused-attribute:MooncakeStoreWorker.lookup_server
 vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_common.py:unused-attribute:MoRIIOConstants.COMPLETION_PREFIX
 vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_common.py:unused-attribute:MoRIIOConstants.OVER
 vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_common.py:unused-variable:Transfer

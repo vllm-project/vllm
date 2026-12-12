@@ -248,6 +248,31 @@ groups use the rank-local fallback.
 
 When `enable_store_tp_lcm` is absent or false, `prefill_tp_sizes` has no effect.
 
+#### Sharing MLA cache across PCP and DCP layouts
+
+MLA endpoints can share Store entries across different TP/PCP layouts when
+DCP and the stored cache layout match. For example, prefill TP1/PCP8/DCP8
+and decode TP8/PCP1/DCP8 use the same full-MLA key for each DCP shard.
+DCP rank follows `(tp_rank * pcp_size + pcp_rank) % dcp_size`.
+
+Full MLA is keyed by its DCP shard. Replicated MLA groups, such as a
+non-DCP-sharded sliding window, share one key across ranks. Ranks holding
+identical bytes stripe writes by chunk, including boundary chunks, rather
+than writing duplicate copies of the same Store object.
+
+Sharing requires the same model, cache prefix, layer grouping, physical
+cache layout, value schema, and allocation policy. Sharded groups also require
+matching DCP size and `cp_kv_cache_interleave_size`; sliding-window policies
+must agree on their window and retained-token settings. Configure the same
+`cache_prefix` on every sharing endpoint. A different `store_tp_size` fallback
+does not change these MLA keys when DCP is enabled.
+
+Hybrid PCP is supported for full MLA and replicated sliding-window MLA.
+Other hybrid cache kinds remain unsupported with PCP greater than one.
+The new MLA namespace does not reuse older rank-specific entries, so upgrading
+sharing endpoints can initially produce a cold cache. Verify successful cache
+loads and reused tokens; completed writes alone do not establish reuse.
+
 #### Sharing one Store across PP sizes
 
 Keys name the global layer range of the KV each object holds

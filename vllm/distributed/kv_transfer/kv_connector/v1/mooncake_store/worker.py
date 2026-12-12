@@ -144,6 +144,10 @@ def _store_spec_family(spec: KVCacheSpec) -> Literal["attention", "mamba"] | Non
     return None
 
 
+def _tp_pcp_rank_index(tp_rank: int, pcp_rank: int, pcp_size: int) -> int:
+    return tp_rank * pcp_size + pcp_rank
+
+
 def _group_layer_specs(group: KVCacheGroup) -> tuple[KVCacheSpec, ...]:
     return tuple(group.kv_cache_specs[name] for name in group.layer_names)
 
@@ -631,6 +635,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         supports_group_ids: bool = False,
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
+        group_put_writer_indices: Sequence[int] | None = None,
     ):
         super().__init__(
             store_service.store,
@@ -645,6 +650,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self.store_service = store_service
         # Only ranks with identical group bytes may stripe PUTs (e.g., MLA).
         self.group_put_steps = group_put_steps
+        self.group_put_writer_indices = (
+            list(group_put_writer_indices)
+            if group_put_writer_indices is not None
+            else [tp_rank] * len(token_databases)
+        )
         self.coord = coord
         self.kv_role = kv_role
         self.group_participates = (
@@ -678,6 +688,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # Retained only after a failed store so retry events can recover the
         # token suffix without full snapshots on the normal path.
         self._retry_token_ids: dict[str, tuple[int, list[int]]] = {}
+
+    def _put_stride_and_phase(self, group_id: int) -> tuple[int, int]:
+        stride = self.group_put_steps[group_id]
+        phase = (self.group_put_writer_indices[group_id] + group_id) % stride
+        return stride, phase
 
     def add_request(self, request: ReqMeta) -> None:
         # Register before enqueueing so a job is never picked up unledgered.
@@ -815,8 +830,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 continue
             db = self.token_databases[group_id]
             # Distribute across ranks by the same rule as normal chunks.
-            put_step = self.group_put_steps[group_id]
-            put_step_rank = (self.tp_rank + group_id) % put_step
+            put_step, put_step_rank = self._put_stride_and_phase(group_id)
             shard_ids = db.store_layout.local_shard_ids
             block_size = db.store_layout.block_size
             block_start = (cdiv(num_tokens, block_size) - 1) * block_size
@@ -1047,8 +1061,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 if not self.group_participates[g_idx]:
                     continue
                 # Rotate the stride phase per group to balance load across ranks.
-                put_step = self.group_put_steps[g_idx]
-                put_step_rank = (self.tp_rank + g_idx) % put_step
+                put_step, put_step_rank = self._put_stride_and_phase(g_idx)
                 store_mask = store_masks[g_idx]
                 group_blocks = block_ids_per_group[g_idx]
                 for start, end, block_hash in db.process_tokens(
@@ -1694,6 +1707,17 @@ class MooncakeStoreWorker:
         ) % self.pp_size
         self.dcp_size = get_dcp_group().world_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
+        self._tp_pcp_rank = _tp_pcp_rank_index(
+            self.tp_rank, self.pcp_rank, self.pcp_size
+        )
+        expected_dcp_rank = self._tp_pcp_rank % self.dcp_size
+        assert expected_dcp_rank == self.dcp_rank, (
+            f"Store DCP rank order mismatch: tp_rank={self.tp_rank}, "
+            f"pcp_rank={self.pcp_rank}, pcp_size={self.pcp_size}, "
+            f"dcp_size={self.dcp_size}, expected={expected_dcp_rank}, "
+            f"actual={self.dcp_rank}"
+        )
+        self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
 
         assert vllm_config.kv_transfer_config is not None
         kv_role = vllm_config.kv_transfer_config.kv_role
@@ -2093,6 +2117,39 @@ class MooncakeStoreWorker:
             if start <= layer_range[0] < end
         )
 
+    def _make_shared_mla_metadata(
+        self, metadata: KeyMetadata, group_id: int, group: KVCacheGroup
+    ) -> KeyMetadata:
+        layer_specs = cast(tuple[AttentionSpec, ...], _group_layer_specs(group))
+        schema = hash_factors(
+            {
+                "layers": group.layer_names,
+                "layout": self.cache_config.get_resolved_kv_cache_layout().name,
+                "manager": group.manager_cls.__name__,
+                "policy": dataclasses.asdict(group.manager_config.params),
+                "payload": AttentionStoreLayout.schema_fingerprint(
+                    layer_specs,
+                    local_tp_size=1,
+                    store_shard_count=1,
+                    store_chunk_size=group.block_size,
+                ),
+            }
+        )
+        rank_namespace = (
+            f"@mla_dcp:{self.dcp_size}"
+            f"@dcp_interleave:{self.cp_kv_cache_interleave_size}"
+            if group.dcp_sharded
+            else "@mla_replicated"
+        )
+        return dataclasses.replace(
+            metadata,
+            group_id=group_id,
+            tp_rank=0,
+            pcp_rank=0,
+            dcp_rank=self.dcp_rank if group.dcp_sharded else 0,
+            store_namespace=f"{rank_namespace}@store_schema:{schema}",
+        )
+
     def _build_token_databases(
         self,
         metadata: KeyMetadata,
@@ -2108,13 +2165,17 @@ class MooncakeStoreWorker:
             )
             plan = plans[group_idx] if plans is not None else None
             if plan is None:
-                group_metadata = dataclasses.replace(
-                    metadata,
-                    group_id=group_idx,
-                    tp_rank=(
-                        self.tp_rank // self._group_tp_replication_factors[group_idx]
-                    ),
-                )
+                if self.dcp_size > 1 and self._is_mla_group(group):
+                    group_metadata = self._make_shared_mla_metadata(
+                        metadata, group_idx, group
+                    )
+                else:
+                    group_metadata = dataclasses.replace(
+                        metadata,
+                        group_id=group_idx,
+                        tp_rank=self.tp_rank
+                        // self._group_tp_replication_factors[group_idx],
+                    )
                 range_objects = _group_range_objects(
                     group_metadata,
                     group,
@@ -2262,9 +2323,21 @@ class MooncakeStoreWorker:
             return None
         return torch.cuda.use_mem_pool(self._mem_pool)
 
+    @staticmethod
+    def _is_mla_group(group: KVCacheGroup) -> bool:
+        return bool(group.distinct_specs) and all(
+            isinstance(spec, MLAAttentionSpec) for spec in group.distinct_specs
+        )
+
     def _group_tp_replication_factor(self, group: KVCacheGroup) -> int:
         if self.dcp_size > 1:
-            return 1
+            if not self._is_mla_group(group):
+                return 1
+            tp_pcp_size = self.tp_size * self.pcp_size
+            assert tp_pcp_size % self.dcp_size == 0, (
+                f"TP*PCP={tp_pcp_size} must be divisible by DCP={self.dcp_size}"
+            )
+            return tp_pcp_size // self.dcp_size if group.dcp_sharded else tp_pcp_size
         inner_specs = group.distinct_specs
         if any(isinstance(inner, MambaSpec) for inner in inner_specs):
             return 1
@@ -2283,12 +2356,35 @@ class MooncakeStoreWorker:
             self._group_tp_replication_factor(group) for group in self._kv_cache_groups
         )
 
+    def _compute_group_put_writer_indices(self) -> tuple[int, ...]:
+        indices = []
+        for group in self._kv_cache_groups:
+            writer_index = self.tp_rank
+            if self.dcp_size > 1 and self._is_mla_group(group):
+                writer_index = self._tp_pcp_rank
+                if group.dcp_sharded:
+                    writer_index //= self.dcp_size
+            indices.append(writer_index)
+        return tuple(indices)
+
     def _init_lookup_key_prefixes(self) -> None:
-        def rank_namespaces(factor: int) -> tuple[tuple[int, int, int], ...]:
+        def rank_namespaces(
+            group: KVCacheGroup, factor: int
+        ) -> tuple[tuple[int, int, int], ...]:
             if self.dcp_size > 1:
-                # DCP is a TP subdivision: dcp_rank == tp_rank % dcp_size.
+                if self._is_mla_group(group):
+                    return (
+                        tuple((0, 0, rank) for rank in range(self.dcp_size))
+                        if group.dcp_sharded
+                        else ((0, 0, 0),)
+                    )
                 return tuple(
-                    (tp_rank, pcp_rank, tp_rank % self.dcp_size)
+                    (
+                        tp_rank,
+                        pcp_rank,
+                        _tp_pcp_rank_index(tp_rank, pcp_rank, self.pcp_size)
+                        % self.dcp_size,
+                    )
                     for pcp_rank in range(self.pcp_size)
                     for tp_rank in range(self.tp_size)
                 )
@@ -2300,7 +2396,10 @@ class MooncakeStoreWorker:
 
         self._lookup_key_prefixes = tuple(
             db.store_layout.lookup_key_prefixes(
-                rank_namespaces(self._group_tp_replication_factors[g_idx])
+                rank_namespaces(
+                    self._kv_cache_groups[g_idx],
+                    self._group_tp_replication_factors[g_idx],
+                )
             )
             for g_idx, db in enumerate(self.token_dbs)
         )
@@ -2406,6 +2505,7 @@ class MooncakeStoreWorker:
                 group_participates=[
                     group.prefix_cacheable for group in self._kv_cache_groups
                 ],
+                group_put_writer_indices=self._compute_group_put_writer_indices(),
             )
             self.kv_send_thread.start()
 
@@ -2418,7 +2518,7 @@ class MooncakeStoreWorker:
                 self.coord,
                 self.token_dbs,
                 self.block_size,
-                self.tp_rank,
+                self._tp_pcp_rank,
                 ready_event_recving,
                 disk_offload_buffer_budget_bytes=self.disk_offload_buffer_budget_bytes,
                 record_operation=self._record_kv_connector_operation,
