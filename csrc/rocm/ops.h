@@ -69,6 +69,16 @@ void moe_w4a8_decode_rdna3(
     const std::optional<at::Tensor>& w13_zp, const at::Tensor& w2,
     const at::Tensor& w2_scale, const std::optional<at::Tensor>& w2_zp);
 
+void moe_w4a16_prefill_rdna3(at::Tensor& out, const at::Tensor& x,
+                             const at::Tensor& w, const at::Tensor& w_scale,
+                             const std::optional<at::Tensor>& w_zp,
+                             const std::optional<at::Tensor>& topk_weights,
+                             const at::Tensor& sorted_token_ids,
+                             const at::Tensor& expert_ids,
+                             const at::Tensor& num_tokens_post_padded,
+                             int64_t num_valid_tokens, int64_t top_k,
+                             bool mul_routed_weight);
+
 // RDNA3.5 decode and prefill attention: the fields of every build (none off
 // gfx1151), and a launch of one build by its index.
 std::vector<int64_t> rdna_decode_configs();

@@ -70,8 +70,8 @@ RDNA3_CU_FILES = [
     "mxfp4_w4a8_gemv_rdna3.cu",
 ]
 # Built whenever any gfx11 target is requested, not only gfx1100.
-GFX11_OPS = ["moe_w4a8_decode_rdna3"]
-GFX11_CU_FILES = ["moe_w4a8_decode_rdna3.cu"]
+GFX11_OPS = ["moe_w4a8_decode_rdna3", "moe_w4a16_prefill_rdna3"]
+GFX11_CU_FILES = ["moe_w4a8_decode_rdna3.cu", "moe_w4a16_prefill_rdna3.cu"]
 # torch_bindings.cpp guards that keep RDNA ops out of CDNA builds: gfx1100
 # for the W4A16 kernels above, gfx115x for the RDNA3.5-only ones, gfx11 for
 # the kernels built for every gfx11 target.
@@ -460,6 +460,18 @@ class TestMoEDispatchMocked:
         with patch("vllm.platforms.rocm.on_gfx11", return_value=False):
             assert rdna3_int4_int8_moe_kernel_available() is False
 
+    def test_int4_prefill_kernel_unavailable_when_mocked_non_gfx11(self):
+        from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_moe import (
+            rdna3_int4_prefill_kernel_available,
+        )
+
+        rdna3_int4_prefill_kernel_available.cache_clear()
+        try:
+            with patch("vllm.platforms.rocm.on_gfx11", return_value=False):
+                assert rdna3_int4_prefill_kernel_available() is False
+        finally:
+            rdna3_int4_prefill_kernel_available.cache_clear()
+
     @pytest.mark.parametrize(
         "weight_key",
         [kInt8Static, kInt4StaticAsym, kInt4Static32Asym, None],
@@ -629,3 +641,25 @@ class TestWNA16OracleWiring:
             assert WNA16MoEBackend.RDNA3_INT4_INT8 not in _filter_by_activation(
                 backends, key
             )
+
+    def test_int4_backend_maps_to_int4_experts(self):
+        from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_moe import (
+            Rdna3Int4Experts,
+        )
+        from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
+            WNA16MoEBackend,
+            backend_to_kernel_cls,
+            map_wna16_backend,
+        )
+
+        assert backend_to_kernel_cls(WNA16MoEBackend.RDNA3_INT4) == [Rdna3Int4Experts]
+        assert map_wna16_backend("rdna3_int4") == WNA16MoEBackend.RDNA3_INT4
+
+    def test_int4_backend_is_explicit_only(self):
+        """rdna3_int4 is opt-in: auto selection never offers it."""
+        from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
+            WNA16MoEBackend,
+            _get_priority_backends,
+        )
+
+        assert WNA16MoEBackend.RDNA3_INT4 not in _get_priority_backends()
