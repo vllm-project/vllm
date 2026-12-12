@@ -78,6 +78,9 @@ message BlockStored {
   optional string session_id = 14;
   // One entry per block; empty when lookahead hashing is off.
   repeated TokenIds lookahead_token_ids = 15;
+  // KV epoch the block hashes chain from, usually the weight version; unset
+  // when none was set.
+  optional string kv_epoch = 16;
 }
 
 message BlockRemoved {

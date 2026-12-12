@@ -4062,6 +4062,7 @@ fn kv_event_batch_with_every_field() -> (KvEventBatch, pb::KvEventBatch) {
             ownership: Some("kvcr".to_string()),
             session_id: Some("session-1".to_string()),
             lookahead_token_ids: Some(vec![vec![12], vec![13]]),
+            kv_epoch: Some("step-1".to_string()),
         }),
         KvCacheEvent::BlockRemoved(BlockRemoved {
             block_hashes: vec![ExternalBlockHash::Unsigned(1)],
@@ -4107,6 +4108,7 @@ fn kv_event_batch_with_every_field() -> (KvEventBatch, pb::KvEventBatch) {
             ownership: Some("kvcr".to_string()),
             session_id: Some("session-1".to_string()),
             lookahead_token_ids: vec![tokens(&[12]), tokens(&[13])],
+            kv_epoch: Some("step-1".to_string()),
         }),
         Event::BlockRemoved(pb::BlockRemoved {
             block_hashes: vec![hash(Hash::UnsignedValue(1))],

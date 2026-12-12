@@ -69,6 +69,7 @@ from vllm.v1.core.kv_cache_planning import (
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    KVEpoch,
     frontend_block_hashes,
     generate_scheduler_kv_cache_config,
     get_request_block_hasher,
@@ -103,6 +104,7 @@ from vllm.v1.engine import (
     UtilityResult,
     checkpoint_resources,
 )
+from vllm.v1.engine.kv_epoch import KVEpochTracker
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -170,6 +172,9 @@ class EngineCore:
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
         self._weight_version = "default"
+        # Keys reusable KV by the weights it was computed from; set below when
+        # block hashes are used.
+        self.kv_epoch_tracker: KVEpochTracker | None = None
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -260,10 +265,19 @@ class EngineCore:
             )
             init_none_hash(caching_hash_fn)
 
+            kv_epoch = KVEpoch(caching_hash_fn)
+            self.kv_epoch_tracker = KVEpochTracker(
+                kv_epoch,
+                has_incomplete_update=lambda: any(
+                    self.model_executor.collective_rpc("has_incomplete_weight_update")
+                ),
+                on_epoch_change=self.scheduler.on_kv_epoch_change,
+            )
             self.request_block_hasher = get_request_block_hasher(
                 hash_block_size,
                 caching_hash_fn,
                 vllm_config.num_hash_lookahead_tokens,
+                kv_epoch,
             )
             self.prefix_hash_config = PrefixHashConfig(
                 hash_algo=vllm_config.cache_config.prefix_caching_hash_algo,
@@ -1162,6 +1176,9 @@ class EngineCore:
         )
         if level < 1:
             return pause_future
+        if level >= 2 and self.kv_epoch_tracker is not None:
+            # The weights are discarded; whatever is loaded next is unversioned.
+            self.kv_epoch_tracker.weights_discarded()
 
         # Level 1+: Delegate to executor for GPU memory management
         model_executor = self.model_executor
@@ -1288,10 +1305,23 @@ class EngineCore:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
-        return self.model_executor.collective_rpc(method, timeout, args, kwargs)
+        tracker = self.kv_epoch_tracker
+        if tracker is None or not isinstance(method, str):
+            return self.model_executor.collective_rpc(method, timeout, args, kwargs)
+        tracker.before_rpc(method)
+        try:
+            result = self.model_executor.collective_rpc(method, timeout, args, kwargs)
+        except BaseException:
+            tracker.after_rpc(method, succeeded=False)
+            raise
+        tracker.after_rpc(method, succeeded=True)
+        return result
 
     def set_weight_version(self, weight_version: str) -> None:
+        # The label is the caller's; keying KV by it waits for complete weights.
         self._weight_version = weight_version
+        if self.kv_epoch_tracker is not None:
+            self.kv_epoch_tracker.set_weight_version(weight_version)
 
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""

@@ -228,6 +228,10 @@ When running vLLM as an HTTP server, the following endpoints are available for w
 
 The Rust frontend's optional gRPC `Control` service exposes the same pause, sleep, weight-transfer, and weight-version lifecycle for trusted sidecars. The `ServerInfo.rl_capabilities` response reports whether weight transfer and sleep mode were configured. Backend-specific `init_info` and `update_info` remain JSON metadata; model tensors continue to move over the configured NCCL, IPC, sparse-NCCL, or sharded-RDT transport.
 
+### Reusable KV and Weight Versions
+
+Prefix-cache block hashes chain from the committed `weight_version`, so KV computed under one version is never reused under another, in the local prefix cache or in a KV tier that several engines share (for example a Mooncake store). Engines that commit the same version compute the same hashes and keep sharing, so a rolling update does not need to clear a shared tier for correctness. From `/start_weight_update`, `reload_weights` or sleep level 2 until a version is committed, an engine shares its KV with no other engine. A version set while the weights are incomplete (an update session or `reload_weights` failed partway) takes effect when the next update session finishes. The version names the target and draft weights together: after a draft-only update, set a new version for the KV to be shared again. Weights changed through a custom worker method are tracked once a version is set with `/update_weight_version`. KV events report the version as `BlockStored.kv_epoch`.
+
 ## Extending the System
 
 Every piece of the system is replaceable: the weights you send (`WeightSource`),

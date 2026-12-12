@@ -1204,7 +1204,9 @@ class Scheduler(SchedulerInterface):
                         # Resident KV can retain a discarded streaming token's
                         # hash. Recomputing KV must use the current token sequence.
                         request.block_hashes.clear()
-                        request.update_block_hashes()
+                    # Re-hashes the request if the KV epoch changed after it
+                    # was hashed, so it can't hit KV from other weights.
+                    request.update_block_hashes()
                     did_prefix_cache_lookup = True
                     max_cache_hit_length = (
                         self.aux_output_connector.max_cache_hit(request)
@@ -3710,6 +3712,12 @@ class Scheduler(SchedulerInterface):
                 and self.ec_connector.has_pending_push_work()
             )
         )
+
+    def on_kv_epoch_change(self) -> None:
+        # Waiting requests are re-hashed before their prefix lookup instead.
+        for request in self.requests.values():
+            if request.num_computed_tokens > 0:
+                request.update_block_hashes()
 
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False

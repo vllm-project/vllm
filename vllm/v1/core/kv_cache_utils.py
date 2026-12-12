@@ -156,6 +156,39 @@ def init_none_hash(hash_fn: Callable[[Any], bytes]):
     NONE_HASH = BlockHash(hash_fn(_NONE_HASH_SEED))
 
 
+class KVEpochState(NamedTuple):
+    epoch: str | None
+    # Parent hash of a request's first block; None means NONE_HASH.
+    root: BlockHash | None
+
+
+class KVEpoch:
+    """The weights an engine's KV is computed from, as block hashes see them.
+
+    Block hashes chain from a root derived from the epoch, so KV computed under
+    different epochs never shares a hash, in the local prefix cache or in any
+    connector keyed by block hashes. Engines that commit the same epoch compute
+    the same hashes and keep sharing. Without an epoch the root is NONE_HASH and
+    hashes are unchanged.
+    """
+
+    def __init__(self, hash_fn: Callable[[Any], bytes]):
+        self._hash_fn = hash_fn
+        # Replaced as a whole, so a request hashed on the input-processing
+        # thread never pairs one epoch with another epoch's root.
+        self.state = KVEpochState(None, None)
+
+    def commit(self, epoch: str) -> None:
+        """Key KV by `epoch`, e.g. a committed weight version."""
+        root = BlockHash(self._hash_fn((NONE_HASH, "kv_epoch", epoch)))
+        self.state = KVEpochState(epoch, root)
+
+    def invalidate(self) -> None:
+        """Key KV by an epoch no other engine shares, for weights that are
+        changing or whose version is unknown."""
+        self.commit(f"unversioned-{os.urandom(16).hex()}")
+
+
 @dataclass(slots=True)
 class KVCacheBlock:
     """KV-cache block metadata."""
@@ -1014,6 +1047,7 @@ def get_request_block_hasher(
     hash_block_size: int,
     caching_hash_fn: Callable[[Any], bytes],
     num_hash_lookahead_tokens: int = 0,
+    kv_epoch: KVEpoch | None = None,
 ) -> Callable[[Request], list[BlockHash]]:
     """Returns a function which computes the list of un-computed block hashes
     of a request.
@@ -1028,9 +1062,26 @@ def get_request_block_hasher(
     depends on, so it is emitted only once those tokens exist. The block tokens
     stay the hashed tokens; the extra keys become `(E, *tokens)`, where `E`
     covers the block and those tokens.
+
+    Hashes chain from `kv_epoch`'s root. When the epoch changes, a request with
+    no computed tokens is re-hashed from the new root (its old hashes are
+    dropped first). A request that already holds KV keeps only the hashes of
+    its computed blocks and gets no new ones, since its later blocks mix KV
+    from both epochs and must not be cached or offloaded under either.
     """
 
     def request_block_hasher(request: Request) -> list[BlockHash]:
+        epoch, root = kv_epoch.state if kv_epoch is not None else (None, None)
+        if request.kv_epoch != epoch:
+            if request.num_computed_tokens > 0:
+                # A partially prefilled prompt was hashed in full up front.
+                del request.block_hashes[
+                    request.num_computed_tokens // hash_block_size :
+                ]
+                return []
+            request.block_hashes.clear()
+            request.kv_epoch = epoch
+
         start_token_idx = len(request.block_hashes) * hash_block_size
         num_tokens = request.num_tokens - num_hash_lookahead_tokens
 
@@ -1050,7 +1101,7 @@ def get_request_block_hasher(
                 )
 
         prev_block_hash_value = (
-            request.block_hashes[-1] if request.block_hashes else None
+            request.block_hashes[-1] if request.block_hashes else root
         )
         new_block_hashes: list[BlockHash] = []
         while True:
