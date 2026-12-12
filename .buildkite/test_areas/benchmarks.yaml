@@ -25,6 +25,17 @@ steps:
       depends_on:
       - image-build-amd
 
+- label: ":nvidia: (H200 MIG 35GB) Omni Audio Startup Comparison"
+  key: omni-audio-startup-comparison
+  device: h200_35gb
+  num_devices: 1
+  timeout_in_minutes: 30
+  source_file_dependencies:
+  - benchmarks/benchmark_omni_audio_startup.py
+  working_dir: "/vllm-workspace/"
+  commands:
+  - pytest -v -s benchmarks/benchmark_omni_audio_startup.py
+
 - label: ":nvidia: (B200) [Nightly] Attention Benchmark Smoke"
   key: attention-benchmarks-smoke-test-b200
   device: b200-k8s
