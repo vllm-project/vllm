@@ -2332,9 +2332,12 @@ def _resolve_lmcache_mp_connector() -> type[KVConnectorBase_V1]:
         )
         return _ExternalLMCacheMPConnector
     except ImportError as e:
-        logger.info(
-            "External LMCacheMPConnector is not available (%s), "
-            "falling back to builtin implementation in vLLM.",
+        logger.warning(
+            "External LMCacheMPConnector is not available (%s), falling "
+            "back to vLLM's builtin LMCacheMPConnectorUpstream. The builtin "
+            "connector does not support the hybrid KV cache manager, so it "
+            "is disabled and hybrid models store KV cache for every layer. "
+            "Upgrade LMCache to a version that supports this vLLM build.",
             e,
         )
         return LMCacheMPConnectorUpstream
