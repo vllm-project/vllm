@@ -84,6 +84,9 @@ class CompletionOutput:
         aux_objects: With `AuxOutputConfig.object_key_prefix` set,
             `(key, start, end)`: positions `[start, end)` are the first rows of
             object `key`. Final output only.
+        activation_scores: `[num_tokens, num_outputs]` activation monitor scores
+            aligned with `token_ids`, if requested. Row i scores the position
+            that predicted token i.
 
     """
 
@@ -100,6 +103,7 @@ class CompletionOutput:
     spec_decode_metrics: RequestSpecDecodeMetrics | None = None
     weight_versions: list[WeightVersionSpan] | None = None
     aux_objects: list[tuple[str, int, int]] | None = None
+    activation_scores: np.ndarray | None = None
 
     def finished(self) -> bool:
         return self.finish_reason is not None
@@ -236,6 +240,17 @@ class RequestOutput:
                                 completion.sampling_mask = SamplingMask([])
                             completion.sampling_mask.token_ids.extend(
                                 next_completion.sampling_mask.token_ids
+                            )
+                        if next_completion.activation_scores is not None:
+                            completion.activation_scores = (
+                                next_completion.activation_scores
+                                if completion.activation_scores is None
+                                else np.concatenate(
+                                    [
+                                        completion.activation_scores,
+                                        next_completion.activation_scores,
+                                    ]
+                                )
                             )
                         if next_completion.spec_decode_metrics is not None:
                             completion.spec_decode_metrics = (

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pytest
 from starlette.requests import Request
 
@@ -1817,6 +1818,109 @@ async def test_beam_search_preserves_data_parallel_rank(header, expected_rank):
     assert isinstance(response, ChatCompletionResponse)
     assert len(response.choices) == 2
     assert ranks == [expected_rank] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("include_reasoning", [True, False])
+@pytest.mark.parametrize("return_token_ids", [True, False])
+@pytest.mark.parametrize(
+    "parser_kwargs",
+    [
+        {"tool_parser": "hermes", "enable_auto_tools": True},
+        {"reasoning_parser": "qwen3"},
+    ],
+    ids=["tool_parser", "reasoning_parser"],
+)
+async def test_activation_scores_follow_token_ids(
+    stream, include_reasoning, return_token_ids, parser_kwargs
+):
+    """Scores are hidden exactly when `token_ids` are: with any parser,
+    `include_reasoning=False` hides both. Scores do not need `return_token_ids`:
+    a streamed token the parser holds back (here `<think>`) still sends its
+    row in its own chunk."""
+    serving_chat = _build_serving_chat(_build_mock_engine(), **parser_kwargs)
+    assert serving_chat.parser_cls is not None
+    tokenizer = get_tokenizer("Qwen/Qwen3-0.6B")
+    token_ids = tokenizer.encode("<think>\nOne plus one.\n</think>\n\nThe answer is 2.")
+    scores = np.arange(len(token_ids), dtype=np.float32).reshape(-1, 1)
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "what is 1+1?"}],
+        include_reasoning=include_reasoning,
+        return_token_ids=return_token_ids,
+        return_activation_scores=True,
+        stream=stream,
+    )
+    metadata = RequestResponseMetadata(request_id=request.request_id)
+
+    def request_output(start: int, end: int) -> RequestOutput:
+        finished = end == len(token_ids)
+        return RequestOutput(
+            request_id=request.request_id,
+            prompt=None,
+            prompt_token_ids=[1],
+            prompt_logprobs=None,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text=tokenizer.decode(token_ids[start:end]),
+                    token_ids=token_ids[start:end],
+                    cumulative_logprob=None,
+                    logprobs=None,
+                    finish_reason="stop" if finished else None,
+                    activation_scores=scores[start:end],
+                )
+            ],
+            finished=finished,
+        )
+
+    if stream:
+        chunks = [
+            json.loads(line.removeprefix("data: "))
+            async for line in serving_chat.chat_completion_stream_generator(
+                request,
+                _stream_request_outputs(
+                    *(request_output(i, i + 1) for i in range(len(token_ids)))
+                ),
+                request.request_id,
+                MODEL_NAME,
+                conversation=[],
+                tokenizer=tokenizer,
+                request_metadata=metadata,
+            )
+            if line.strip() != "data: [DONE]"
+        ]
+        choices = [choice for chunk in chunks for choice in chunk["choices"]]
+        ids = [i for choice in choices for i in choice.get("token_ids") or []]
+        rows = [r for choice in choices for r in choice.get("activation_scores", [])]
+        per_chunk = [
+            (choice.get("token_ids"), choice["activation_scores"])
+            for choice in choices
+            if "activation_scores" in choice
+        ]
+        assert per_chunk == [
+            ([token_id] if return_token_ids else None, [row])
+            for token_id, row in zip(token_ids, scores.tolist())
+            if include_reasoning
+        ]
+    else:
+        response = await serving_chat.chat_completion_full_generator(
+            request,
+            _single_request_output(request_output(0, len(token_ids))),
+            request.request_id,
+            MODEL_NAME,
+            conversation=[],
+            tokenizer=tokenizer,
+            request_metadata=metadata,
+            parser=serving_chat.parser_cls(tokenizer, request.tools),
+        )
+        assert isinstance(response, ChatCompletionResponse)
+        ids = response.choices[0].token_ids or []
+        rows = response.choices[0].activation_scores or []
+
+    assert ids == (token_ids if include_reasoning and return_token_ids else [])
+    assert rows == (scores.tolist() if include_reasoning else [])
 
 
 async def _render_chat_prompt_token_ids(

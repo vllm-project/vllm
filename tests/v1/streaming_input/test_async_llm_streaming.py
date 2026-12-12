@@ -12,7 +12,7 @@ from vllm.engine.protocol import StreamingInput
 from vllm.exceptions import VLLMValidationError
 from vllm.outputs import STREAM_FINISHED, RequestOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
-from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.async_llm import AsyncLLM, InputStreamError
 from vllm.v1.engine.output_processor import RequestOutputCollector
 
 
@@ -280,3 +280,42 @@ async def test_handle_inputs_stops_after_session_finished(
     sent = [call.args[0] for call in llm._add_request.await_args_list]
     # Both chunks then the final request, or only the first chunk.
     assert sent == ([reqs[1], reqs[2], reqs[0]] if session_live else [reqs[1]])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_scored", [False, True])
+async def test_streaming_input_chunks_keep_the_activation_score_opt_in(
+    session_scored: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """Cumulative outputs keep the rows of earlier chunks, so a chunk cannot
+    switch activation scores on or off within the session."""
+    llm, reqs = _make_streaming_llm(monkeypatch, num_chunks=2)
+
+    async def chunks():
+        yield StreamingInput(prompt="frame-0")
+        yield StreamingInput(
+            prompt="frame-1",
+            sampling_params=SamplingParams(
+                max_tokens=4, return_activation_scores=not session_scored
+            ),
+        )
+
+    with mock.patch(
+        "vllm.v1.engine.async_llm.extract_prompt_components",
+        return_value=("", None, None),
+    ):
+        queue = await llm._add_streaming_input_request(
+            "r1",
+            chunks(),
+            SamplingParams(max_tokens=4, return_activation_scores=session_scored),
+        )
+        task = queue._input_stream_task
+        assert task is not None
+        await task
+
+    with pytest.raises(InputStreamError) as error:
+        queue.get_nowait()
+    assert isinstance(error.value.cause, VLLMValidationError)
+    assert error.value.cause.parameter == "return_activation_scores"
+    # The first chunk was sent; the second was not.
+    assert reqs[2] not in [call.args[0] for call in llm._add_request.await_args_list]
