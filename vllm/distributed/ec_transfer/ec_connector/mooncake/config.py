@@ -52,7 +52,7 @@ def _positive_float(name: str, value: object) -> float:
 class MooncakeECConfig:
     """Validated settings shared by the Scheduler and Worker roles.
 
-    `control_port` is the first TP-shard port after the DP offset;
+    `control_port` is the first PCP/TP-shard port after the DP offset.
     `control_addr` targets that shard, which advertises the full topology.
     `control_host` is the address this instance both advertises and binds,
     so reaching a Consumer means being routed to it rather than finding it on
@@ -79,6 +79,8 @@ class MooncakeECConfig:
         parallel_config = vllm_config.parallel_config
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
+        pcp_size = parallel_config.prefill_context_parallel_size
+        shards_per_replica = pcp_size * parallel_config.tensor_parallel_size
 
         if ec_config.is_ec_producer:
             if parallel_config.tensor_parallel_size > 1:
@@ -88,6 +90,11 @@ class MooncakeECConfig:
             if parallel_config.pipeline_parallel_size > 1:
                 raise ValueError(
                     "ECMooncakeConnector producers do not support pipeline parallelism."
+                )
+            if pcp_size > 1:
+                raise ValueError(
+                    "ECMooncakeConnector producers require "
+                    "prefill_context_parallel_size=1."
                 )
             if parallel_config.data_parallel_size > 1:
                 raise ValueError(
@@ -115,9 +122,9 @@ class MooncakeECConfig:
                     "to preserve content identifiers across Encoders and restarts"
                 )
         control_port = int(ec_config.ec_port) + (
-            parallel_config.data_parallel_index * parallel_config.tensor_parallel_size
+            parallel_config.data_parallel_index * shards_per_replica
         )
-        highest_port = control_port + parallel_config.tensor_parallel_size - 1
+        highest_port = control_port + shards_per_replica - 1
         if not 1 <= control_port <= highest_port <= 65535:
             raise ValueError("ECMooncakeConnector ec_port must be in 1..65535.")
 
