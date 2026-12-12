@@ -88,6 +88,7 @@ def test_block_size_fits_tail_ring(
             block_size=_DEFAULT_BLOCK_SIZE,
             user_specified_block_size=False,
             kv_cache_dtype_skip_layers=[],
+            sliding_window_cache_dtype=None,
         ),
         compilation_config=SimpleNamespace(static_forward_context=context),
         model_config=SimpleNamespace(is_hybrid=False),

@@ -221,7 +221,10 @@ def test_alignment_rejected_by_a_sibling_backend_raises(monkeypatch, cpu):
 
     monkeypatch.setattr(Platform, "_align_hybrid_block_size", classmethod(bump))
     cache_config = SimpleNamespace(
-        block_size=16, user_specified_block_size=True, kv_cache_dtype_skip_layers=None
+        block_size=16,
+        user_specified_block_size=True,
+        kv_cache_dtype_skip_layers=None,
+        sliding_window_cache_dtype=None,
     )
     vllm_config = SimpleNamespace(
         cache_config=cache_config, model_config=SimpleNamespace(is_hybrid=True)
@@ -394,6 +397,7 @@ def test_xpu_gdn_rounding_rejected_by_a_sibling_backend_raises(monkeypatch):
         mamba_page_size_padded=None,
         user_specified_block_size=True,
         kv_cache_dtype_skip_layers=None,
+        sliding_window_cache_dtype=None,
     )
     vllm_config = SimpleNamespace(
         cache_config=cache_config, model_config=SimpleNamespace(is_hybrid=True)
