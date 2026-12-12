@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
 use thiserror_ext::AsReport;
 use tokio::sync::{Notify, mpsc};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use zeromq::prelude::{SocketRecv, SocketSend};
 use zeromq::{XPubSocket, ZmqError, ZmqMessage};
 
@@ -47,6 +47,8 @@ pub(crate) struct InProcCoordinatorRunner {
     state_changed: Arc<Notify>,
     /// Moved out by `run` to run beside the engine-facing loop.
     frontend_publisher: Option<FrontendStatePublisher>,
+    /// Whether `DP_SHUTDOWN` has been broadcast; it is sent once.
+    dp_shutdown_sent: bool,
 }
 
 /// Frontend-facing half of the in-process coordinator, through which frontends
@@ -120,7 +122,23 @@ impl InProcCoordinatorRunner {
             state,
             coordinator_input,
             state_changed,
+            dp_shutdown_sent: false,
         }
+    }
+
+    /// Broadcast Python-compatible `DP_SHUTDOWN` to all connected engines.
+    async fn broadcast_dp_shutdown(&mut self, engine_index: u32) -> Result<()> {
+        let payload = encode_msgpack(&engine_index)?;
+        self.coordinator_input
+            .send(
+                ZmqMessage::try_from(vec![
+                    EngineCoreRequestType::DpShutdown.to_frame(),
+                    payload.into(),
+                ])
+                .expect("coordinator DP_SHUTDOWN message must contain two frames"),
+            )
+            .await?;
+        Ok(())
     }
 
     /// Broadcast Python-compatible `START_DP_WAVE` to all connected engines.
@@ -207,6 +225,15 @@ impl InProcCoordinatorRunner {
                         );
                         self.broadcast_start_wave(wave, Some(engine_index)).await?;
                         self.state_changed.notify_one();
+                    }
+                }
+                // A drain shutdown on any engine drains every engine, as if each
+                // node had been signalled.
+                DpControlMessage::Shutdown => {
+                    if !self.dp_shutdown_sent {
+                        self.dp_shutdown_sent = true;
+                        info!(engine_index, "draining all DP engines on engine shutdown");
+                        self.broadcast_dp_shutdown(engine_index).await?;
                     }
                 }
             },

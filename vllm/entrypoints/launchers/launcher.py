@@ -287,6 +287,9 @@ async def serve_http(
         app.state.draining = True
 
     engine_client = app.state.engine_client
+    if engine_client is not None:
+        # A drain shutdown of a peer DP rank drains this server too.
+        engine_client.set_dp_shutdown_callback(request_shutdown)
     keep_alive_on_engine_death = getattr(app.state, "keep_alive_on_engine_death", None)
     if keep_alive_on_engine_death is None:
         # Apps built without init_app_state keep env-only control, like
