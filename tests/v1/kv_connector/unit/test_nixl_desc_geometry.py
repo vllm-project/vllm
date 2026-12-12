@@ -711,6 +711,10 @@ def _make_mla_hybrid_worker(
     num_logical_blocks,
     worker_cls=None,
     kda_only_tensor=False,
+    tp_size=1,
+    tp_rank=0,
+    dcp_size=1,
+    cp_interleave=None,
 ):
     """Build a real worker (pull by default) with a hybrid MLA + 2xKDA HMA
     layout.
@@ -774,6 +778,11 @@ def _make_mla_hybrid_worker(
 
     vllm_config = create_vllm_config(block_size=local_block_size)
     vllm_config.cache_config.enable_prefix_caching = False
+    vllm_config.parallel_config.tensor_parallel_size = tp_size
+    vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    vllm_config.parallel_config.cp_kv_cache_interleave_size = (
+        local_block_size if cp_interleave is None else cp_interleave
+    )
     # kv_buffer_device defaults to the *real* platform's device type, which on
     # a CPU-only test host would make this a host-buffer worker: host xfer
     # buffers are per-layer, so the HMA shared-tensor regions this test builds
@@ -793,8 +802,8 @@ def _make_mla_hybrid_worker(
 
     with (
         patch.object(bw, "NixlWrapper", _RecordingNixl),
-        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
-        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=tp_rank),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=tp_size),
         patch.object(bw, "get_current_attn_backends", return_value=[fake_backend]),
         patch.object(bw, "current_platform", fake_platform),
         patch(
@@ -1336,6 +1345,7 @@ def _make_remote_meta(
     remote_num_logical,
     region_group_ids=None,
     layer_group_ids=None,
+    dcp_size=1,
 ):
     """The metadata of a remote MLA-hybrid worker at another block size: its
     MLA regions split into kernel blocks, its KDA regions whole blocks."""
@@ -1353,7 +1363,7 @@ def _make_remote_meta(
     ]
     base_addrs, block_lens, num_blocks = [], [], []
     for region, names in enumerate(worker.region_members):
-        base = worker.kv_caches_base_addr[worker.engine_id][0][region]
+        base = worker.kv_caches_base_addr[worker.engine_id][worker.tp_rank][region]
         tensor = next(i for i, (lo, hi) in enumerate(tensor_ranges) if lo <= base < hi)
         base_addrs.append(0x10_000_000 * (tensor + 1))
         if not bw._is_ssm_spec(worker._group_spec_types[group_by_layer[names[0]]]):
@@ -1392,16 +1402,22 @@ def _make_remote_meta(
         region_members=worker.region_members,
         region_group_ids=region_group_ids,
         layer_group_ids=layer_group_ids,
+        dcp_size=dcp_size,
+        dcp_block_aligned=dcp_size > 1,
     )
 
 
-def _register_remote_agents(worker, metadata, tp_size):
+def _register_remote_agents(worker, metadata, tp_size, dcp_size=1):
     """Mirror the async handshake callback that publishes prepared agents."""
+    target_ranks = worker.transfer_topo.handshake_target_ranks(tp_size, dcp_size)
     worker._remote_agents[metadata.engine_id] = {
         (0, rank): worker.add_remote_agent(
-            metadata, remote_tp_rank=rank, remote_tp_size=tp_size
+            metadata,
+            remote_tp_rank=rank,
+            remote_tp_size=tp_size,
+            remote_dcp_size=dcp_size,
         )
-        for rank in range(tp_size)
+        for rank in target_ranks
     }
 
 
@@ -1938,20 +1954,432 @@ def test_mismatched_mla_kernel_page_rejected_for_mla_hybrid():
 
 
 @pytest.mark.cpu_test
-def test_dcp_rejects_different_logical_block_sizes():
+def test_dcp_both_sides_rejects_different_logical_block_sizes():
+    """When both P and D enable DCP (> 1), handshake rank pairing assumes
+    matching logical block sizes and must reject mismatches."""
     worker = _make_mla_hybrid_worker(
-        local_block_size=12, kernel_block_size=4, num_logical_blocks=8
+        local_block_size=12,
+        kernel_block_size=4,
+        num_logical_blocks=8,
+        tp_size=2,
+        dcp_size=2,
     ).worker
     meta_r = _make_remote_meta(
         worker,
         remote_block_size=8,
         remote_kernel_block_size=4,
         remote_num_logical=12,
+        dcp_size=2,
     )
     with pytest.raises(NotImplementedError, match="matching P/D logical block sizes"):
         worker.add_remote_agent(
             meta_r, remote_tp_rank=0, remote_tp_size=2, remote_dcp_size=2
         )
+
+
+@pytest.mark.cpu_test
+def test_mamba_both_sides_dcp_rejects_mismatched_dcp_sizes():
+    """Hybrid MLA+Mamba with DCP > 1 on both sides and unequal DCP sizes
+    (e.g. P(TP8,DCP8) -> D(TP2,DCP2)) skips remote TP ranks needed for
+    TP-sharded Mamba state and must still be rejected."""
+    worker = _make_mla_hybrid_worker(
+        local_block_size=12,
+        kernel_block_size=4,
+        num_logical_blocks=8,
+        tp_size=2,
+        dcp_size=2,
+    ).worker
+    meta_r = _make_remote_meta(
+        worker,
+        remote_block_size=12,
+        remote_kernel_block_size=4,
+        remote_num_logical=12,
+        dcp_size=8,
+    )
+    with pytest.raises(RuntimeError, match="matching DCP sizes"):
+        worker.add_remote_agent(
+            meta_r, remote_tp_rank=0, remote_tp_size=8, remote_dcp_size=8
+        )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(("prefill_dcp", "decode_dcp"), [(2, 1), (1, 2), (2, 2)])
+def test_nixl_subblock_interleave_requires_matching_dcp_sizes(prefill_dcp, decode_dcp):
+    # Even with equal logical block sizes, differently sharded peers cannot
+    # exchange whole blocks when the DCP side interleaves individual tokens.
+    prefill = _make_mla_hybrid_worker(
+        12, 4, 8, tp_size=prefill_dcp, dcp_size=prefill_dcp, cp_interleave=1
+    ).worker
+    decode = _make_mla_hybrid_worker(
+        12, 4, 8, tp_size=decode_dcp, dcp_size=decode_dcp, cp_interleave=1
+    ).worker
+    payload = prefill.xfer_handshake_metadata
+    assert payload is not None
+    remote = msgspec.msgpack.decode(
+        payload.agent_metadata_bytes, type=NixlAgentMetadata
+    )
+    remote.engine_id = "remote-engine"
+
+    if prefill_dcp != decode_dcp:
+        with pytest.raises(NotImplementedError, match="block-aligned.*interleave"):
+            _register_remote_agents(decode, remote, prefill_dcp, prefill_dcp)
+    else:
+        _register_remote_agents(decode, remote, prefill_dcp, prefill_dcp)
+        assert decode.source_ranks[remote.engine_id][0] == (0,)
+
+
+def _run_hetero_dcp_case(
+    local_block,
+    kernel,
+    remote_block,
+    num_tokens,
+    remote_tp_size=8,
+    remote_dcp_size=8,
+    local_tp_size=1,
+    local_tp_rank=0,
+    local_dcp_size=1,
+    remote_kernel=None,
+    extra_decode_ssm_slot=False,
+):
+    """Full pull-path run for heterogeneous DCP + Mamba/KDA geometry.
+
+    Verifies neighbor-safety, DCP token alignment across all source ranks,
+    full coverage of both MLA attention blocks and TP-sharded KDA state,
+    zero stale bytes in the untransferred tail, and preservation of all
+    transferred bytes after post_process_device_kv_on_receive.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    remote_kernel = remote_kernel or kernel
+    unit = math.gcd(kernel, remote_kernel)
+    remote_ppl = remote_block // remote_kernel
+    matched = num_tokens - 1  # mamba N-1 rule
+    n_local_total = -(-matched // local_block)
+    n_remote_total = -(-matched // remote_block)
+    n_local = -(-n_local_total // local_dcp_size)
+    n_remote = -(-n_remote_total // remote_dcp_size)
+    local_dcp_rank = local_tp_rank % local_dcp_size
+
+    fixture = _make_mla_hybrid_worker(
+        local_block_size=local_block,
+        kernel_block_size=kernel,
+        num_logical_blocks=max(2 * n_local + 6, 10),
+        tp_size=local_tp_size,
+        tp_rank=local_tp_rank,
+        dcp_size=local_dcp_size,
+    )
+    worker = fixture.worker
+    meta_r = _make_remote_meta(
+        worker,
+        remote_block_size=remote_block,
+        remote_kernel_block_size=remote_kernel,
+        remote_num_logical=max(2 * n_remote + 6, 10),
+        dcp_size=remote_dcp_size,
+    )
+    _register_remote_agents(
+        worker, meta_r, tp_size=remote_tp_size, dcp_size=remote_dcp_size
+    )
+
+    local_attn = [2 * i + 1 for i in range(n_local)]
+    remote_attn = [2 * i + 2 for i in range(n_remote)]
+    ssm_local_1 = [0, 2 * n_local + 3] if extra_decode_ssm_slot else [0]
+    ssm_local_2 = (
+        [2 * n_local + 2, 2 * n_local + 4]
+        if extra_decode_ssm_slot
+        else [2 * n_local + 2]
+    )
+    local_ids = (local_attn, ssm_local_1, ssm_local_2)
+    remote_ids = [remote_attn, [1], [0]]
+
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="req-dcp",
+        local_block_ids=local_ids,
+        kv_transfer_params={
+            "remote_block_ids": remote_ids,
+            "remote_engine_id": "remote-engine",
+            "remote_request_id": "prefill-req-dcp",
+            "remote_host": "remote-host",
+            "remote_port": 1234,
+            "tp_size": remote_tp_size,
+            "dcp_size": remote_dcp_size,
+            "remote_num_tokens": matched,
+        },
+        local_num_computed_blocks=(0,) * len(local_ids),
+    )
+    meta = metadata.reqs_to_recv["req-dcp"]
+    meta.local_physical_block_ids = worker._logical_to_kernel_block_ids(
+        meta.local_block_ids, worker._physical_blocks_per_group
+    )
+    worker._recving_metadata["req-dcp"] = meta
+
+    # Sentinel-fill local KV with 0xAA so untouched stale bytes are detectable.
+    for t in fixture.tensors:
+        t.fill_(0xAA)
+
+    assert isinstance(worker, NixlPullConnectorWorker)
+    worker._read_blocks_for_req("req-dcp", meta)
+
+    # Invariant 1: all local writes stay within the request's own blocks.
+    owned = _owned_byte_ranges(fixture, local_ids)
+    _assert_local_writes_within(worker, owned)
+
+    # Map each remote handle back to its remote rank for DCP token resolution.
+    stage = worker._single_remote_stage("remote-engine")
+    handle_to_rank = {h: r for r, h in stage.xfer_side_handles.items()}
+
+    nixl = worker.nixl_wrapper
+    local_bases = [t.data_ptr() for t in fixture.tensors]
+    remote_bases = [0x10_000_000, 0x20_000_000]
+    local_unified = fixture.unified_page
+    remote_unified = (local_unified // local_block) * remote_block
+    mla_page = local_unified // worker._physical_blocks_per_logical_kv_block
+    desc_page = mla_page * unit // kernel
+    meta_r_num_blocks_bytes = (meta_r.num_blocks // remote_ppl) * remote_unified
+
+    covered_tokens = set()
+    mamba_ranks_seen = set()
+    transferred_slices = []
+    for _op, lh, lids, rh, rids in nixl.xfers:
+        remote_rank = handle_to_rank[rh]
+        remote_dcp_rank = remote_rank % remote_dcp_size
+        larr, rarr = nixl.dlists[lh], nixl.dlists[rh]
+        for li, ri in zip(lids, rids):
+            lreg, lkind, ltok = _resolve(
+                larr,
+                li,
+                local_bases,
+                len(fixture.tensors[0]),
+                local_unified,
+                desc_page,
+                local_attn,
+                local_block,
+            )
+            rreg, rkind, rtok = _resolve(
+                rarr,
+                ri,
+                remote_bases,
+                meta_r_num_blocks_bytes,
+                remote_unified,
+                desc_page,
+                remote_attn,
+                remote_block,
+            )
+            assert lkind == rkind
+            assert lreg == rreg
+            if lkind == "attn":
+                # Map per-rank logical block position to global token offset.
+                l_blk, l_off = divmod(ltok, local_block)
+                r_blk, r_off = divmod(rtok, remote_block)
+                global_ltok = (
+                    l_blk * local_dcp_size + local_dcp_rank
+                ) * local_block + l_off
+                global_rtok = (
+                    r_blk * remote_dcp_size + remote_dcp_rank
+                ) * remote_block + r_off
+                assert global_ltok == global_rtok, (
+                    f"DCP TOKEN MISALIGNMENT (remote_rank={remote_rank}): "
+                    f"local tok {global_ltok} vs remote tok {global_rtok} "
+                    f"(local_block={local_block}, remote_block={remote_block}, "
+                    f"N={num_tokens})"
+                )
+                assert (lreg, global_ltok) not in covered_tokens, (
+                    f"DUPLICATE DCP WRITE for region {lreg} token {global_ltok}"
+                )
+                covered_tokens.add((lreg, global_ltok))
+            else:
+                mamba_ranks_seen.add(remote_rank)
+
+            # Simulate RDMA write with distinct sentinel 0x55.
+            addr, length, _ = (int(x) for x in larr[int(li)])
+            for t in fixture.tensors:
+                off = addr - t.data_ptr()
+                if 0 <= off < t.numel():
+                    t[off : off + length] = 0x55
+                    transferred_slices.append((t, off, length))
+                    break
+
+    # Invariant 2: all remote TP ranks contributed their Mamba/KDA shards.
+    expected_mamba_ranks = set(
+        worker.transfer_topo.handshake_target_ranks(remote_tp_size, remote_dcp_size)
+    )
+    assert mamba_ranks_seen == expected_mamba_ranks, (
+        f"missing Mamba shards: seen={sorted(mamba_ranks_seen)}, "
+        f"expected={sorted(expected_mamba_ranks)}"
+    )
+
+    # Invariant 3: full coverage of matched tokens owned by this local DCP rank
+    # across every MLA region (2 MLA layers in _make_mla_hybrid_worker).
+    needed_tokens = {
+        t
+        for t in range(0, matched, unit)
+        if (t // local_block) % local_dcp_size == local_dcp_rank
+    }
+    needed = {(r, t) for r in range(len(local_bases)) for t in needed_tokens}
+    assert covered_tokens == needed, (
+        f"DCP coverage mismatch: missing={sorted(needed - covered_tokens)[:8]}, "
+        f"extra={sorted(covered_tokens - needed)[:8]} "
+        f"(local_block={local_block}, remote_block={remote_block}, N={num_tokens})"
+    )
+
+    # Invariant 4: after get_finished(), untransferred tail is zeroed (no 0xAA)
+    # AND valid transferred bytes remain intact (still 0x55, not zeroed).
+    _done_sending, done_recving = worker.get_finished()
+    assert "req-dcp" in done_recving
+    for t, off, length in transferred_slices:
+        assert bool((t[off : off + length] == 0x55).all()), (
+            "post_process_device_kv_on_receive zeroed valid received DCP bytes!"
+        )
+    n_excluded = -(-n_local_total // local_dcp_size)
+    stale = []
+    for b in local_attn[:n_excluded]:
+        for region, t in enumerate(worker._test_tensors):  # type: ignore[attr-defined]
+            page = t[b * local_unified : (b + 1) * local_unified]
+            n_stale = int((page == 0xAA).sum())
+            if n_stale:
+                stale.append((region, b, n_stale))
+    assert not stale, (
+        f"stale (unzeroed) bytes in matched-range DCP attention blocks: {stale}"
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "num_tokens",
+    [
+        2,
+        64,
+        65,
+        768,
+        769,
+        1536,
+        2305,
+        3072,
+        5759,
+        5760,
+        5761,
+        6144,
+        6145,
+        6528,
+        12288,
+        12289,
+    ],
+)
+def test_mla_hybrid_dcp8_to_tp1_large_ppl_geometry(num_tokens):
+    """MLA + linear-attention/Mamba hybrid scale: P(TP8, DCP8, block=768) ->
+    D(TP1 DP-Attn, DCP1, block=5760) with kernel_block=64."""
+    _run_hetero_dcp_case(
+        local_block=5760,
+        kernel=64,
+        remote_block=768,
+        num_tokens=num_tokens,
+        remote_tp_size=8,
+        remote_dcp_size=8,
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("extra_decode_ssm_slot", [False, True])
+@pytest.mark.parametrize("num_tokens", [2, 8, 9, 12, 13, 17, 24, 25, 33, 48, 49])
+def test_mla_hybrid_dcp4_to_tp1_and_ssm_slot_pairing(num_tokens, extra_decode_ssm_slot):
+    """P(TP4, DCP4, block=8) -> D(TP1, DCP1, block=12) including decode +1
+    extra SSM state slot pairing under dcp_active=True."""
+    _run_hetero_dcp_case(
+        local_block=12,
+        kernel=4,
+        remote_block=8,
+        num_tokens=num_tokens,
+        remote_tp_size=4,
+        remote_dcp_size=4,
+        extra_decode_ssm_slot=extra_decode_ssm_slot,
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("local_block,remote_block", [(36, 20), (20, 36)])
+@pytest.mark.parametrize("num_tokens", [2, 19, 20, 21, 36, 37, 40, 41, 72, 81])
+def test_mla_hybrid_dcp2_non_divisible_block_sizes(
+    local_block, remote_block, num_tokens
+):
+    """Hetero DCP with non-divisible kernel block sizes (_split_remote_blocks)
+    pairs in gcd-sized units across remote DCP ranks."""
+    _run_hetero_dcp_case(
+        local_block=local_block,
+        kernel=local_block,
+        remote_block=remote_block,
+        remote_kernel=remote_block,
+        num_tokens=num_tokens,
+        remote_tp_size=2,
+        remote_dcp_size=2,
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("local_tp_rank", [0, 1])
+@pytest.mark.parametrize("num_tokens", [2, 8, 9, 12, 13, 24, 25, 37])
+def test_mla_hybrid_tp1_to_dcp2_local_dcp(local_tp_rank, num_tokens):
+    """Reverse direction: P(TP1, DCP1, block=16) -> D(TP2, DCP2, block=12)."""
+    _run_hetero_dcp_case(
+        local_block=12,
+        kernel=4,
+        remote_block=16,
+        num_tokens=num_tokens,
+        remote_tp_size=1,
+        remote_dcp_size=1,
+        local_tp_size=2,
+        local_tp_rank=local_tp_rank,
+        local_dcp_size=2,
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("remote_block_size", "remote_num_tokens", "must_fail"),
+    [(8, None, True), (8, 24, True), (12, 24, False)],
+    ids=["no-count", "missing-block", "equal-block-sizes-with-padding"],
+)
+def test_dcp_pull_requires_coverage_of_valid_tokens(
+    remote_block_size, remote_num_tokens, must_fail
+):
+    worker = _make_mla_hybrid_worker(
+        local_block_size=12, kernel_block_size=4, num_logical_blocks=8
+    ).worker
+    meta_r = _make_remote_meta(
+        worker,
+        remote_block_size=remote_block_size,
+        remote_kernel_block_size=4,
+        remote_num_logical=12,
+        dcp_size=2,
+    )
+    _register_remote_agents(worker, meta_r, tp_size=2, dcp_size=2)
+
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="req-dcp",
+        local_block_ids=([2, 5, 6], [1], [7]),
+        kv_transfer_params={
+            # One block per rank covers 24 valid tokens only with equal sizes.
+            "remote_block_ids": [[1], [5], [2]],
+            "remote_engine_id": "remote-engine",
+            "remote_request_id": "prefill-req-dcp",
+            "remote_host": "remote-host",
+            "remote_port": 1234,
+            "tp_size": 2,
+            "dcp_size": 2,
+            "remote_num_tokens": remote_num_tokens,
+        },
+    )
+    assert isinstance(worker, NixlPullConnectorWorker)
+    worker.start_load_kv(metadata)
+
+    if must_fail:
+        assert not worker.nixl_wrapper.xfers
+        assert worker.get_transfer_results().failed_recving == {"req-dcp"}
+    else:
+        assert len(worker.nixl_wrapper.xfers) == 2
+        assert worker.get_transfer_results().finished_recving == {"req-dcp"}
 
 
 def _make_csa_linear_ple_worker(

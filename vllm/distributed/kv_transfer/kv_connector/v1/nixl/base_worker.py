@@ -1699,6 +1699,14 @@ class NixlBaseConnectorWorker:
         if self._has_agent:
             self._register_with_nixl()
 
+    def _is_dcp_block_aligned(self) -> bool:
+        interleave = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+        return all(
+            group.block_size == interleave
+            for group in self.kv_cache_config.transfer_groups
+            if group.dcp_sharded
+        )
+
     def _register_with_nixl(self) -> None:
         """Register the KV regions with the agent and build the handshake payload."""
         for mem_type, ranges in self._registration_ranges.items():
@@ -1734,6 +1742,7 @@ class NixlBaseConnectorWorker:
                 name: serialize_layer_meta_tensors(views)
                 for name, (views, _) in self._layer_views.items()
             },
+            dcp_block_aligned=self.dcp_size > 1 and self._is_dcp_block_aligned(),
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -2935,7 +2944,7 @@ class NixlBaseConnectorWorker:
                 dcp_rank=remote_dcp_rank,
             )
         # Ours that the remote rank holds too, and its own, within the request.
-        wanted = positions // per_block % remote_dcp_size == remote_dcp_rank
+        wanted = positions // remote_per_block % remote_dcp_size == remote_dcp_rank
         available = np.ones(len(remote), dtype=bool)
         if end is not None:
             wanted &= positions < end

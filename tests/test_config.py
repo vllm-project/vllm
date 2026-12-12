@@ -760,6 +760,32 @@ def test_pd_dcp_interleave_size_respects_explicit_settings(
         config.validate_block_size()
 
 
+def test_nixl_dcp_interleave_size_ignores_non_dcp_sharded_groups():
+    config = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector", kv_role="kv_producer"
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=8,
+            decode_context_parallel_size=8,
+            cp_kv_cache_interleave_size=1,
+            _allow_auto_resolve_cp_interleave_size=True,
+            distributed_executor_backend="mp",
+        ),
+    )
+
+    # Hybrid MLA+Mamba: recurrent-state group is not DCP-sharded and must not
+    # dictate cp_kv_cache_interleave_size.
+    kv_cache_groups = [
+        SimpleNamespace(block_size=64, dcp_sharded=True),
+        SimpleNamespace(block_size=768, dcp_sharded=False),
+        SimpleNamespace(block_size=16, dcp_sharded=False),
+    ]
+    VllmConfig.adjust_dcp_kv_cache_interleave_size(config, kv_cache_groups)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == 64
+
+
 def test_kv_offloading_does_not_adjust_dcp_interleave_size():
     config = VllmConfig(
         cache_config=CacheConfig(block_size=16),

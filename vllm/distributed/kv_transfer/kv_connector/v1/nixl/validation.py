@@ -137,16 +137,25 @@ def validate_remote_agent_handshake(
     remote_physical_per_logical = max(
         nixl_agent_meta.physical_blocks_per_group, default=1
     )
-    # DCP shares out a request's logical blocks among ranks, and they are only
-    # paired with blocks of the same size.
-    if (worker.dcp_size > 1 or remote_dcp_size > 1) and (
+    # DCP shares out a request's logical blocks among ranks. When both sides
+    # use DCP, handshake rank pairing (TransferTopology.shares_blocks) assumes
+    # matching logical block sizes; when only one side uses DCP, every local
+    # rank pairs with all remote DCP ranks and _pair_blocks handles unequal
+    # logical block sizes (push mode is already rejected above).
+    if (worker.dcp_size > 1 and remote_dcp_size > 1) and (
         worker.block_size * worker._physical_blocks_per_logical_kv_block
         != nixl_agent_meta.block_size * remote_physical_per_logical
     ):
         raise NotImplementedError("DCP requires matching P/D logical block sizes")
-    if worker._has_mamba and worker.dcp_size != remote_dcp_size:
+    if (
+        worker._has_mamba
+        and worker.dcp_size != remote_dcp_size
+        and worker.dcp_size > 1
+        and remote_dcp_size > 1
+    ):
         raise RuntimeError(
-            "Hybrid MLA+Mamba NIXL transfers require matching DCP sizes, "
+            "Hybrid MLA+Mamba NIXL transfers with DCP on both sides require "
+            "matching DCP sizes, "
             f"got local={worker.dcp_size}, remote={remote_dcp_size}."
         )
     if worker._dcp_replicated_groups and (
@@ -157,6 +166,16 @@ def validate_remote_agent_handshake(
             "pulling from a DCP prefill into a non-DCP decode: "
             f"local DCP={worker.dcp_size}, remote DCP={remote_dcp_size}, "
             f"transfer_mode={worker._TRANSFER_MODE}."
+        )
+    if worker.dcp_size != remote_dcp_size and (
+        (worker.dcp_size > 1 and not worker._is_dcp_block_aligned())
+        or (remote_dcp_size > 1 and not nixl_agent_meta.dcp_block_aligned)
+    ):
+        raise NotImplementedError(
+            "Heterogeneous NIXL DCP requires block-aligned KV cache interleave "
+            "on each DCP-sharded endpoint. Set cp_kv_cache_interleave_size to "
+            "the logical attention block size on that endpoint. "
+            f"Local DCP={worker.dcp_size}, remote DCP={remote_dcp_size}."
         )
 
     block_size_ratio = worker.transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
