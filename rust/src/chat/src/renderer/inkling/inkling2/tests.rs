@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Expected prompts are the reference renderer's output for the same
-//! requests; they mirror `tests/renderers/test_inkling.py::TestInkling2Rendering`.
+//! Expected prompts match the reference renderer, except `tool_choice`
+//! directives are intentionally emitted after history to preserve prefix
+//! caching; they mirror `tests/renderers/test_inkling.py::TestInkling2Rendering`.
 
 use std::sync::Arc;
 
@@ -260,9 +261,10 @@ fn renders_tool_choice_as_an_instruction() {
         (
             with_tool_choice(with_system(), tools(), ChatToolChoice::Required, true),
             format!(
-                "{declare_both}<|message_system|><|content_text|>Be terse.\n\nCall at least one of \
-                 the provided functions in your next response.<|end_message|>\
-                 {effort}<|end_message|>{user}"
+                "{declare_both}<|message_system|><|content_text|>Be terse.<|end_message|>\
+                 {effort}<|end_message|>{user}\
+                 <|message_system|><|content_text|>Call at least one of \
+                 the provided functions in your next response.<|end_message|>"
             ),
         ),
         (
@@ -275,15 +277,17 @@ fn renders_tool_choice_as_an_instruction() {
                 false,
             ),
             format!(
-                "{declare_search}{effort}\n\nCall the function named \"search\" exactly once in \
-                 your next response.<|end_message|>{user}"
+                "{declare_search}{effort}<|end_message|>{user}\
+                 <|message_system|><|content_text|>Call the function named \"search\" \
+                 exactly once in your next response.<|end_message|>"
             ),
         ),
         (
             with_tool_choice(without_system(), tools(), ChatToolChoice::Auto, false),
             format!(
-                "{declare_both}{effort}\n\nIf you call a function, call at most one function in \
-                 your next response.<|end_message|>{user}"
+                "{declare_both}{effort}<|end_message|>{user}\
+                 <|message_system|><|content_text|>If you call a function, call at most one \
+                 function in your next response.<|end_message|>"
             ),
         ),
         (
@@ -307,6 +311,44 @@ fn renders_tool_choice_as_an_instruction() {
         ),
     ] {
         assert_eq!(render(&request), expected);
+    }
+}
+
+#[test]
+fn tool_choice_change_preserves_history_prefix() {
+    let renderer =
+        InklingChatRenderer::new_inkling2(Arc::new(FixtureTokenizer), Default::default()).unwrap();
+    let render_ids = |messages: Vec<ChatMessage>, choice: ChatToolChoice| -> Vec<u32> {
+        let req = with_tool_choice(request(messages), vec![weather_tool()], choice, true);
+        renderer.render(&req).unwrap().prompt.into_token_ids().unwrap()
+    };
+
+    for leading_system in [true, false] {
+        let mut first_turn = Vec::new();
+        if leading_system {
+            first_turn.push(ChatMessage::system("Be terse."));
+        }
+        first_turn.push(ChatMessage::user("Look up SF."));
+
+        let mut followup_turn = first_turn.clone();
+        followup_turn.push(ChatMessage::assistant_blocks(vec![tool_call(
+            "get_weather",
+            r#"{"city":"SF"}"#,
+        )]));
+        followup_turn.push(ChatMessage::tool_response("sunny", "call_get_weather"));
+
+        let auto_first = render_ids(first_turn.clone(), ChatToolChoice::Auto);
+        let required_first = render_ids(first_turn, ChatToolChoice::Required);
+        let auto_followup = render_ids(followup_turn.clone(), ChatToolChoice::Auto);
+        let required_followup = render_ids(followup_turn, ChatToolChoice::Required);
+
+        assert_ne!(required_first, auto_first);
+        assert_eq!(&required_first[..auto_first.len()], auto_first.as_slice());
+        assert_eq!(&auto_followup[..auto_first.len()], auto_first.as_slice());
+        assert_eq!(
+            &required_followup[..auto_first.len()],
+            auto_first.as_slice()
+        );
     }
 }
 
@@ -345,6 +387,17 @@ fn continues_final_text_answer() {
          <|message_user|><|content_text|>Finish: The answer is<|end_message|>\
          <|message_model|><|content_text|>The answer is"
     );
+    let required_request = with_tool_choice(
+        request,
+        vec![weather_tool()],
+        ChatToolChoice::Required,
+        true,
+    );
+    assert!(render(&required_request).ends_with(
+        "<|message_user|><|content_text|>Finish: The answer is<|end_message|>\
+         <|message_system|><|content_text|>Call at least one of the provided functions in your next response.<|end_message|>\
+         <|message_model|><|content_text|>The answer is"
+    ));
 }
 
 #[test]

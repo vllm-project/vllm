@@ -604,7 +604,8 @@ def test_render_inkling_messages_direct_protocol():
 
 
 # ── Inkling2 ──────────────────────────────────────────────────────────────
-# Expected strings are the reference renderer's output for the same requests.
+# Expected strings match the reference renderer, except `tool_choice` directives
+# are intentionally emitted after history to preserve prefix caching.
 
 _INKLING2_VOCAB = {
     "<|endoftext|>": 199999,
@@ -846,11 +847,13 @@ class TestInkling2Rendering:
                 [{"role": "system", "content": "Be terse."}],
                 {"tool_choice": "required"},
                 _DECLARE_WEATHER_AND_SEARCH
-                + "<|message_system|><|content_text|>Be terse.\n\nCall at least one "
-                "of the provided functions in your next response.<|end_message|>"
+                + "<|message_system|><|content_text|>Be terse.<|end_message|>"
                 + _EFFORT_09
-                + "<|end_message|>",
-                id="required-joins-system-prompt",
+                + "<|end_message|>"
+                + "<|message_user|><|content_text|>q<|end_message|>"
+                + "<|message_system|><|content_text|>Call at least one "
+                "of the provided functions in your next response.<|end_message|>",
+                id="required-trailing-system-directive",
             ),
             pytest.param(
                 [],
@@ -862,23 +865,28 @@ class TestInkling2Rendering:
                 '"name":"search","parameters":{"type":"object"},"type":"function"}]'
                 "<|end_message|>"
                 + _EFFORT_09
-                + '\n\nCall the function named "search" exactly once in your next '
-                "response.<|end_message|>",
-                id="named-joins-effort-directive",
+                + "<|end_message|>"
+                + "<|message_user|><|content_text|>q<|end_message|>"
+                + '<|message_system|><|content_text|>Call the function named "search" '
+                "exactly once in your next response.<|end_message|>",
+                id="named-trailing-system-directive",
             ),
             pytest.param(
                 [],
                 {"parallel_tool_calls": False},
                 _DECLARE_WEATHER_AND_SEARCH
                 + _EFFORT_09
-                + "\n\nIf you call a function, call at most one function in your "
-                "next response.<|end_message|>",
+                + "<|end_message|>"
+                + "<|message_user|><|content_text|>q<|end_message|>"
+                + "<|message_system|><|content_text|>If you call a function, call at "
+                "most one function in your next response.<|end_message|>",
                 id="auto-single-call",
             ),
             pytest.param(
                 [],
                 {"tool_choice": "none"},
-                _EFFORT_09 + "<|end_message|>",
+                _EFFORT_09
+                + "<|end_message|><|message_user|><|content_text|>q<|end_message|>",
                 id="none-declares-no-tools",
             ),
         ],
@@ -898,10 +906,13 @@ class TestInkling2Rendering:
         )
         renderer._is_inkling2 = True
 
-        assert "".join(
-            _INKLING2_ID_TO_SPECIAL.get(tid, chr(tid))
-            for tid in renderer._render(messages, params)
-        ) == (expected + "<|message_user|><|content_text|>q<|end_message|>")
+        assert (
+            "".join(
+                _INKLING2_ID_TO_SPECIAL.get(tid, chr(tid))
+                for tid in renderer._render(messages, params)
+            )
+            == expected
+        )
 
     def test_responses_named_tool_choice_matches_chat_completions(self):
         def render(tool_choice):
@@ -914,6 +925,55 @@ class TestInkling2Rendering:
         assert render({"type": "function", "name": "search"}) == render(
             {"type": "function", "function": {"name": "search"}}
         )
+
+    @pytest.mark.parametrize("leading_system", [True, False])
+    def test_tool_choice_change_preserves_history_prefix(self, leading_system):
+        prefix_messages = (
+            [{"role": "system", "content": "Be terse."}] if leading_system else []
+        )
+        first_turn = [*prefix_messages, {"role": "user", "content": "Look up SF."}]
+        followup_turn = [
+            *first_turn,
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": '{"city":"SF"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "name": "get_weather",
+                "content": "sunny",
+            },
+        ]
+
+        tokenizer = _HfBackedTmlTokenizer(
+            FakeInkling2HfTokenizer(), split_special_tokens=True
+        )
+
+        def render(msgs, choice):
+            return render_inkling2_messages(
+                msgs, tokenizer, tools=[_WEATHER_TOOL], tool_choice=choice
+            )
+
+        auto_first = render(first_turn, "auto")
+        required_first = render(first_turn, "required")
+        auto_followup = render(followup_turn, "auto")
+        required_followup = render(followup_turn, "required")
+
+        assert required_first != auto_first
+        assert required_first[: len(auto_first)] == auto_first
+        assert auto_followup[: len(auto_first)] == auto_first
+        assert required_followup[: len(auto_first)] == auto_first
 
     def test_empty_contents_are_kept(self):
         assert render_inkling2_text(
@@ -979,6 +1039,17 @@ class TestInkling2Rendering:
             "<|message_system|><|content_text|>Thinking effort level: 0.9"
             "<|end_message|>"
             "<|message_user|><|content_text|>Finish: The answer is<|end_message|>"
+            "<|message_model|><|content_text|>The answer is"
+        )
+        assert render_inkling2_text(
+            messages,
+            tools=[_WEATHER_TOOL],
+            tool_choice="required",
+            continue_final_message=True,
+        ).endswith(
+            "<|message_user|><|content_text|>Finish: The answer is<|end_message|>"
+            "<|message_system|><|content_text|>Call at least one of the provided "
+            "functions in your next response.<|end_message|>"
             "<|message_model|><|content_text|>The answer is"
         )
         # Only a plain text answer is continued; others render as closed turns.
