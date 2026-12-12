@@ -17,6 +17,7 @@ from vllm.entrypoints.serve.tokenize.protocol import (
 )
 from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
 from vllm.entrypoints.serve.utils.api_utils import (
+    FastJsonAPIRoute,
     validate_json_request,
     with_cancellation,
 )
@@ -26,7 +27,7 @@ def tokenization(request: Request) -> ServingTokenization:
     return request.app.state.serving_tokenization
 
 
-router = APIRouter()
+router = APIRouter(route_class=FastJsonAPIRoute)
 
 
 @router.post(
