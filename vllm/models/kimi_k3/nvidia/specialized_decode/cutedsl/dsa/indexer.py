@@ -49,6 +49,9 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import make_fake_stream
 
+from vllm.logger import init_logger
+from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import FUSED_LOCAL_TOPK_LIMIT
+
 from ..common.host import fake, stream, to_cute
 from ..common.primitives import (
     asm,
@@ -59,6 +62,8 @@ from ..common.primitives import (
     store_shared_words,
 )
 from .index import fp4_query_views, is_fp4_cache
+
+logger = init_logger(__name__)
 
 PAGE = 64  # keys per indexer cache block
 DIM = 128
@@ -1386,6 +1391,14 @@ def warp_topdown(hist, need: Uint32, lane: Int32):
 
 LOCAL_CANDIDATES = 4096  # keys at or above the bound (more: every key re-read)
 LOCAL_ABOVE_BITS = 10  # a scanned count: keys above the threshold (< n), then ties
+assert 1 << LOCAL_ABOVE_BITS == FUSED_LOCAL_TOPK_LIMIT  # (the merge's N rule)
+
+
+def fused_local_topk_packs(local_topk: int) -> bool:
+    """Whether IndexerLocalTopk can select a rank's local top-N (N < 1 <<
+    LOCAL_ABOVE_BITS): the fused DCP indexer then publishes the merge's packed
+    rows itself."""
+    return 0 < local_topk < 1 << LOCAL_ABOVE_BITS
 
 
 class IndexerLocalTopk:
@@ -1927,7 +1940,11 @@ class FusedIndexer:
         self.hold = frozenset(hold)
         self.indexer, self.device, self.page = indexer, device, page
         self.topk = local_topk or indexer.topk_tokens
-        self.packed = packed and local_topk > 0
+        # IndexerLocalTopk counts up to N - 1 keys in LOCAL_ABOVE_BITS (and needs N
+        # threads of its CTA). dcp_merge_local_topk keeps N below that
+        # (FUSED_LOCAL_TOPK_LIMIT) at any interleave; a larger N (another K) leaves
+        # the local top-N to DeepSelect + the pack.
+        self.packed = packed and fused_local_topk_packs(local_topk)
         # MXFP4 keys: [64 x 64 B E2M1 | 64 x UE8M0 x4] per page (DCP only).
         self.fp4 = is_fp4_cache(cache)
         assert not self.fp4 or local_topk, "MXFP4 fused indexer: DCP only"
@@ -1944,12 +1961,27 @@ class FusedIndexer:
         )
         if local_topk:  # a rank's keys of a context (the final interleave)
             from vllm.models.kimi_k3.nvidia.dcp_interleave import local_max_len
-
-            self.max_local_len = local_max_len(
-                indexer.max_model_len,
-                indexer.dcp_world_size,
-                getattr(indexer, "cp_kv_cache_interleave_size", 1),
+            from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+                check_final_interleave,
             )
+
+            final = getattr(indexer, "cp_kv_cache_interleave_size", 1)
+            self.max_local_len = local_max_len(
+                indexer.max_model_len, indexer.dcp_world_size, final
+            )
+            # N and these buffers were sized at the build-time bound: raises if
+            # the final interleave outgrew it, warns if N would differ.
+            built = getattr(indexer, "dcp_interleave_bound", None) or final
+            note = check_final_interleave(
+                indexer.topk_tokens,
+                indexer.dcp_world_size,
+                local_topk,
+                built,
+                final,
+                indexer.max_model_len,
+            )
+            if note:
+                logger.warning_once(note)
         buffers = reserve(indexer, device, max_rows, local_topk, blocks)
         self.logits, self.tops, self.out, self.valid, self.ends, self.pitch = buffers
         self.ctas = torch.cuda.get_device_properties(device).multi_processor_count

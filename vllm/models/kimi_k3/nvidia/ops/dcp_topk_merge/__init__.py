@@ -31,14 +31,99 @@ LOCAL_INDEX_BITS = 17
 # The saturation word holds a 16-bit rank mask.
 MAX_WORLD_SIZE = 16
 _WARP = 32
+# Contiguous spans of selected keys per row that the round-1 cap absorbs at an
+# interleave > 1 (the sink chunk, the recent window, two clustered spans): see
+# `dcp_merge_local_topk`.
+HOT_SPANS = 4
+# DeepSelect's largest k (`indexer_topk.is_deep_select_supported`), which takes
+# each rank's local top-N.
+DEEP_SELECT_MAX_TOPK = 4096
+# The fused DCP indexer's packed local top-N (`indexer.IndexerLocalTopk`) counts
+# up to N - 1 keys in `LOCAL_ABOVE_BITS` = 10 bits with N threads per CTA:
+# N < 1 << 10.
+FUSED_LOCAL_TOPK_LIMIT = 1 << 10
+# Threads of the merge's select / rescue CTAs (`kernels._TB_SIZE`).
+SELECT_THREADS = 512
 
 
-def dcp_merge_local_topk(topk: int, world_size: int) -> int:
-    """Per-rank candidate count N: 1.5x the fair share `topk / world_size`,
-    warp-aligned. 0 when it would not be smaller than `topk`."""
+def _box_words(local_topk: int) -> int:
+    """u32 words of one round-1 mailbox slot: N candidate words, then the bit
+    plane as 2 * N/32 marked half-words, padded to 16-byte chunks."""
+    words = local_topk + 2 * (local_topk // _WARP)
+    return -(-words // 4) * 4
+
+
+def merge_register_words(topk: int, world_size: int, local_topk: int) -> int:
+    """32-bit registers per thread of the merge's largest per-thread array: the
+    select's `W N` and the rescue's `W N + rescue_slots(K, N) K` 64-bit keys
+    over `SELECT_THREADS` threads (`DCPTopkSelectKernel`, `DCPTopkRescueKernel`,
+    the folded `rescue_row`), and the mailbox poll's `[polls, 4]` int32 chunks
+    (`poll_row`). The phases do not overlap, so the largest one counts."""
+    select_keys = world_size * local_topk
+    rescue_keys = select_keys + rescue_slots(topk, local_topk) * topk
+    polls = -(-(world_size * _box_words(local_topk) // 4) // SELECT_THREADS)
+    return max(
+        2 * -(-select_keys // SELECT_THREADS),
+        2 * -(-rescue_keys // SELECT_THREADS),
+        4 * polls,
+    )
+
+
+def dcp_merge_local_topk(topk: int, world_size: int, interleave: int = 1) -> int:
+    """Per-rank candidate count N of round 1 at DCP interleave `interleave` (I),
+    warp-aligned; 0 (no one-round merge) when the interleave-1 count would not
+    be smaller than `topk`. A pure function of (K, W, I).
+
+    A rank that owns more than N of a row's K selected keys saturates: the
+    merge runs its second round (push + rescue re-select) and every rank waits
+    for it (and the SSC core restarts on the stock path). N bounds what one
+    rank owns:
+
+    - N(1) = 1.5x the fair share `K / W` (the 0.5x margin absorbs the random
+      excess of per-token ownership). Unchanged, so interleave-1 deployments
+      are bit-identical (K 2048: W16 192, W8 384, W4 768).
+    - I > 1: ownership `(t // I) % W` hands a rank whole runs of I tokens, and
+      the selected keys are not spread uniformly: they cluster in contiguous
+      spans (the sink chunk, the recent window, clustered spans). Of a
+      contiguous span of L tokens a rank owns at most
+      `floor(L / (W I)) * I + min(I, L mod W I) <= L / W + (I - 1)`: up to
+      I - 1 keys above its fair share of the span. A row whose selected keys
+      lie in S contiguous spans gives one rank at most `K / W + S (I - 1)`
+      keys, so N(I) = max(N(1), fair share + HOT_SPANS (I - 1)), warp-aligned
+      up, covers S <= HOT_SPANS = 4 (sink, recent window, two clusters). While
+      `HOT_SPANS (I - 1)` is within the interleave-1 margin N(1) stays (and
+      with it SSC, which needs N <= 192): at K 2048 / W16 up to I = 17.
+      K 2048 / W16: I 32 -> 256, 64 -> 384, 128 -> 640, >= 210 -> 992;
+      W8: I 64 -> 512, 128 -> 768, >= 178 -> 992; W4: 768 at every I.
+      Measured (GB300/VR TP16 = DCP16 batch 1, 1.3k-203k token contexts): il64
+      at N = 192 saturated from ~3.7k tokens on (1.25-1.29 ms/token vs 1.06 at
+      il1); at N = 384 1.09-1.10, unchanged below the threshold.
+    - Capped at the largest legal N <= that: warp-aligned, below K (N >= K is
+      no exchange cut at all), below `FUSED_LOCAL_TOPK_LIMIT` (the fused
+      indexer's packed local top-N), within DeepSelect's k, and with no merge
+      kernel holding more registers per thread than it does at N(1)
+      (`merge_register_words`; K 2048: 92 at W16, 52 at W8, 28 at W4), so a
+      larger I never takes the select / rescue past a footprint already
+      compiled and served. A large I keeps that N rather than disabling the
+      merge: under DCP16 the merge is the only exact DCP top-k the specialized
+      decode has (no DcpExchange there, `dcp_exchange.decode.MERGE_DCP`), and
+      strict coverage would refuse to start without it. Correct at any N;
+      only the saturation rate changes.
+    """
     fair_share = -(-topk // world_size)
     local_topk = -(-(3 * fair_share) // (2 * _WARP)) * _WARP
-    return local_topk if local_topk < topk else 0
+    if local_topk >= topk:
+        return 0
+    if interleave <= 1:
+        return local_topk
+    wanted = fair_share + HOT_SPANS * (interleave - 1)
+    wanted = -(-wanted // _WARP) * _WARP
+    hard = min(topk - 1, FUSED_LOCAL_TOPK_LIMIT - 1, DEEP_SELECT_MAX_TOPK)
+    n = min(wanted, hard // _WARP * _WARP)
+    budget = merge_register_words(topk, world_size, local_topk)
+    while n > local_topk and merge_register_words(topk, world_size, n) > budget:
+        n -= _WARP
+    return max(local_topk, n)
 
 
 def packed_row_words(local_topk: int) -> int:
@@ -50,8 +135,20 @@ def dcp_topk_merge_local_topk(vllm_config: Any, topk: int) -> int:
     """N for the one-round DCP decode top-k merge, or 0 when it is unavailable
     (no DCP, more than `MAX_WORLD_SIZE` DCP ranks, PCP, a top-k backend
     other than auto / deep_select, not SM100, no CuTe DSL / DeepSelect, or
-    local token indices that do not fit `LOCAL_INDEX_BITS`)."""
-    from vllm.models.kimi_k3.nvidia.dcp_interleave import local_max_len_bound
+    local token indices that do not fit `LOCAL_INDEX_BITS`).
+
+    N depends on the DCP interleave (`dcp_merge_local_topk`), which a NIXL P/D
+    instance only finalizes after the model (and every buffer and kernel sized
+    from N) is built: N is taken at `dcp_interleave.bound`, the configured value
+    when it is final, else the largest the engine can still resolve to (the
+    cache block, or the pinned packed block when larger). Every consumer reads
+    this one N (`init_dcp_topk_merge`'s result: the indexer's `dcp_local_topk`
+    and the stock op's exchange), so the sizes agree; a final interleave below
+    the bound only lowers the saturation rate further. `check_final_interleave`
+    compares it with the final interleave. With neither block known the bound
+    is `max_model_len`, whose local length fails the `LOCAL_INDEX_BITS` gate
+    below first (merge off)."""
+    from vllm.models.kimi_k3.nvidia.dcp_interleave import bound, local_max_len_bound
 
     parallel_config = vllm_config.parallel_config
     world_size = parallel_config.decode_context_parallel_size
@@ -74,7 +171,7 @@ def dcp_topk_merge_local_topk(vllm_config: Any, topk: int) -> int:
         import vllm._deepselect_C  # noqa: F401
     except ImportError:
         return 0
-    return dcp_merge_local_topk(topk, world_size)
+    return dcp_merge_local_topk(topk, world_size, bound(vllm_config))
 
 
 def rescue_slots(topk: int, local_topk: int) -> int:
@@ -83,6 +180,37 @@ def rescue_slots(topk: int, local_topk: int) -> int:
     A saturated rank sent N words, all strictly above the K-th selected key,
     so they are among the K - 1 keys above it: at most `(K - 1) // N`."""
     return (topk - 1) // local_topk
+
+
+def check_final_interleave(
+    topk: int, world_size: int, local_topk: int, built: int, final: int, max_len: int
+) -> str | None:
+    """Compare the merge built at interleave bound `built` (N = `local_topk`)
+    with the `final` interleave, once it is final (KV cache setup). Raises when
+    the final interleave's longest local shard of a `max_len` context exceeds
+    the bound's (the buffers sized from the bound would be too small, e.g. the
+    fused indexer's logits pitch); returns a warning when N
+    at the final interleave differs from the N built (a different saturation
+    rate or SSC gate than the rule intends; the sizes still agree), else None."""
+    from vllm.models.kimi_k3.nvidia.dcp_interleave import local_max_len
+
+    if not local_topk or world_size <= 1:
+        return None
+    if local_max_len(max_len, world_size, final) > local_max_len(
+        max_len, world_size, built
+    ):
+        raise ValueError(
+            f"DCP interleave {final} is final above the build-time bound {built} "
+            "the DSA DCP top-k merge and its indexer buffers were sized at; pin "
+            "the block (--packed-kv-block-size) or set the interleave explicitly"
+        )
+    want = dcp_merge_local_topk(topk, world_size, final)
+    if want != local_topk:
+        return (
+            f"DSA DCP top-k merge: built with N = {local_topk} at the interleave "
+            f"bound {built}; the final interleave {final} would take N = {want}"
+        )
+    return None
 
 
 # (topk, local_topk) -> rows of the rescue workspace built by
@@ -180,10 +308,13 @@ def _init_rescue(vllm_config: Any, topk: int, local_topk: int) -> int:
             # the stock op's global ids, at the interleave final at warmup
             interleave=parallel_config,
         )
+    from vllm.models.kimi_k3.nvidia.dcp_interleave import bound
+
     logger.info_once(
         "DSA DCP top-k merge: exact one-round merge of each rank's local "
-        "top-%d (rescue workspace for %d rows).",
+        "top-%d (DCP interleave bound %d; rescue workspace for %d rows).",
         local_topk,
+        bound(vllm_config),
         max_rows,
     )
     if mailbox:

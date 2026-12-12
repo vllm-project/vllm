@@ -267,17 +267,23 @@ def merge_reference(scores, end, world, interleave, topk, local_topk):
     return di.merge_id_to_global(mids, world, interleave), mask
 
 
+@pytest.mark.parametrize("served_n", [False, True])
 @pytest.mark.parametrize("interleave", INTERLEAVES)
 @pytest.mark.parametrize("world", WORLDS)
 @pytest.mark.parametrize("case", ["random", "ties", "skew"])
-def test_merge_exact_any_interleave(world, interleave, case):
+def test_merge_exact_any_interleave(world, interleave, case, served_n):
     """Exact (the selected scores are the top-K of the union) at any interleave,
     including the block-interleave skew where the most recent I tokens, one
-    rank's chunk, outrank everything (that rank saturates; the rescue is exact)."""
+    rank's chunk, outrank everything (that rank saturates; the rescue is exact).
+    `served_n`: N as served at this interleave (`dcp_merge_local_topk(K, W, I)`),
+    else N(1), which saturates more often."""
     from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import dcp_merge_local_topk
 
-    topk = 256  # (scaled down from 2048 for CPU time; N = 1.5 K / W as deployed)
-    local_topk = dcp_merge_local_topk(topk, world) or topk // 2
+    topk = 256  # (scaled down from 2048 for CPU time)
+    local_topk = (
+        dcp_merge_local_topk(topk, world, interleave if served_n else 1)
+        or topk // 2
+    )
     gen = torch.Generator().manual_seed(world * 7919 + interleave)
     end = min(4 * world * interleave + 333, 12_000)
     if case == "ties":

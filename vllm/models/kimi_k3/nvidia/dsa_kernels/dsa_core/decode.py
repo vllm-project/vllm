@@ -284,9 +284,16 @@ def _ssc_run(
     )
 
 
+# The largest round-1 candidate count N per rank (the #63 merge's local top-N)
+# the SSC core's variants cover; a larger N (dcp_merge_local_topk at a DCP
+# interleave past ~17 under DCP16) runs the core on its stock path.
+SSC_MAX_LOCAL_TOPK = 192
+
+
 def ssc_variant(variant) -> bool:
     """Whether the SSC core has a form of ``variant`` (splits, heads, split_min) at
-    N <= 192 candidates: 2x16 solo rows (split_min >= 3), 1x16, 1x32."""
+    N <= SSC_MAX_LOCAL_TOPK candidates: 2x16 solo rows (split_min >= 3), 1x16,
+    1x32."""
     splits, heads, split_min = variant
     return (splits, heads) in ((1, 16), (1, 32)) or (
         (splits, heads) == (2, 16) and split_min >= 3

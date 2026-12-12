@@ -604,11 +604,14 @@ class PreparedDsa:
         # SSC (Rubin): its buffers, built here (never inside a capture)
         self.ssc = None
         sms = torch.cuda.get_device_properties(self.device).multi_processor_count
+        from ....dsa_kernels.dsa_core.decode import SSC_MAX_LOCAL_TOPK
+
         if (
             self.dsac is not None
             and SSC_ROWS
             and sms > GB300_SMS
-            and 0 < local_topk <= 192  # (SSC cuts the #63 merge's candidates)
+            # (SSC cuts the #63 merge's candidates)
+            and 0 < local_topk <= SSC_MAX_LOCAL_TOPK
             and local_topk % 32 == 0
         ):
             from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import box_words

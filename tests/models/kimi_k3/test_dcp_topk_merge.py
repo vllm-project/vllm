@@ -237,8 +237,12 @@ def test_mailbox_only_with_one_round(
         "register_dcp_topk_merge_warmup",
         lambda *args, **kwargs: calls["warmup"].append(kwargs),
     )
-    assert gate.init_dcp_topk_merge(config, TOPK) == 384
+    # N at the configured (final) interleave: DCP8 384 at il1, 512 at il64.
+    expected = gate.dcp_merge_local_topk(TOPK, 8, interleave)
+    assert expected == {1: 384, 64: 512}[interleave]
+    assert gate.init_dcp_topk_merge(config, TOPK) == expected
     assert len(calls["rescue"]) == 1
+    assert calls["rescue"][0][1:3] == (TOPK, expected)
     assert len(calls["mailbox"]) == int(mailbox)
     assert calls["warmup"] == [
         {"mailbox": mailbox, "interleave": config.parallel_config}

@@ -140,17 +140,31 @@ def bound(vllm_config: Any) -> int:
     """An interleave >= the final one along divisors, for sizing at build time:
     the configured value when final, else the largest the engine can resolve to
     (`validate_block_size`: the final interleave divides the cache block size;
-    the deprecated override when set; `max_model_len` when neither is known)."""
+    the deprecated override when set; `max_model_len` when neither is known).
+
+    The model is built before `update_block_size_for_backend` raises
+    `cache_config.block_size` to a hybrid model's packed block
+    (`get_packed_hybrid_block_size`; K3.1: `dsa_cache.packed_dsa_block_size`),
+    and the engine resolves a NIXL instance's interleave to the DCP-sharded
+    groups' block. So a pinned `cache_config.packed_kv_block_size` is a
+    candidate too. An unpinned packed block is derived only after the build:
+    such an instance can still resolve above this bound, which the consumers
+    sized from it check once the interleave is final
+    (`dcp_topk_merge.check_final_interleave`)."""
     parallel = vllm_config.parallel_config
     value = live(parallel)
     if not interleave_may_change(vllm_config):
         return value
     candidates = [value, getattr(parallel, "dcp_kv_cache_interleave_size", 1)]
-    block = getattr(getattr(vllm_config, "cache_config", None), "block_size", None)
+    cache_config = getattr(vllm_config, "cache_config", None)
+    block = getattr(cache_config, "block_size", None)
     if block:
         candidates.append(int(block))
     else:
         candidates.append(int(vllm_config.model_config.max_model_len))
+    pinned = getattr(cache_config, "packed_kv_block_size", None)
+    if pinned:
+        candidates.append(int(pinned))
     return max(candidates)
 
 

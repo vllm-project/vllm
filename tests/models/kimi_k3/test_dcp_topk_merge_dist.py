@@ -972,12 +972,15 @@ def run_worker(
     mailbox: bool = False,
     stress_replays: int = 300,
     error_path: bool = False,
+    interleave: int = 1,
 ) -> None:
     """One DCP rank. Also callable from a multi-node launcher. `mailbox`
     selects `sparse_indexer_dcp_topk_exchange=one_round`, which builds the
     round-1 multicast mailbox and takes round 1 through it (adding its
     checks, including `stress_replays` graph replays); else the default
-    exchange builds none and round 1 is the all-gather."""
+    exchange builds none and round 1 is the all-gather. `interleave`: the
+    configured DCP interleave, which sizes N (`dcp_merge_local_topk(K, W, I)`:
+    the pack's chunked path past 512, more mailbox polls, a smaller rescue)."""
     from types import SimpleNamespace
 
     from vllm.config import VllmConfig, set_current_vllm_config
@@ -1002,6 +1005,7 @@ def run_worker(
     config = VllmConfig()
     config.parallel_config.tensor_parallel_size = world
     config.parallel_config.decode_context_parallel_size = world
+    config.parallel_config.cp_kv_cache_interleave_size = interleave
     with set_current_vllm_config(config):
         init_distributed_environment(
             world_size=world,
@@ -1014,7 +1018,7 @@ def run_worker(
         )
         try:
             group = get_dcp_group()
-            n = dcp_merge_local_topk(TOPK, world)
+            n = dcp_merge_local_topk(TOPK, world, interleave)
             gate_config = SimpleNamespace(
                 parallel_config=config.parallel_config,
                 kernel_config=SimpleNamespace(
@@ -1024,7 +1028,8 @@ def run_worker(
                     ),
                     enable_jit_warmup=False,
                 ),
-                # The longest context whose local ids fit the packed words.
+                # The longest context whose local ids fit the packed words (at a
+                # power-of-two interleave too).
                 model_config=SimpleNamespace(max_model_len=world << 17),
                 kv_transfer_config=None,
                 scheduler_config=config.scheduler_config,
@@ -1040,6 +1045,14 @@ def run_worker(
             assert dcp_topk_merge_has_mailbox(TOPK, n) is mailbox, "mailbox"
             if error_path:
                 _check_error_after_publish(group, n)
+                return
+            if interleave > 1:  # the served N at this interleave: the merge itself
+                if mailbox:
+                    _check_exchange_ab(group, ws, n)
+                    _check_graph_stress(group, ws, n, 20)
+                _check_cases(group, ws, n)
+                _check_interleave(group, ws, n)
+                _check_cuda_graph(group, ws, n)
                 return
             if mailbox:
                 _check_exchange_ab(group, ws, n)
@@ -1063,8 +1076,17 @@ def _spawned(
     init_method: str,
     mailbox: bool,
     error_path: bool = False,
+    interleave: int = 1,
 ) -> None:
-    run_worker(rank, world, rank, init_method, mailbox, error_path=error_path)
+    run_worker(
+        rank,
+        world,
+        rank,
+        init_method,
+        mailbox,
+        error_path=error_path,
+        interleave=interleave,
+    )
 
 
 _WORLDS = [
@@ -1090,13 +1112,23 @@ def test_dcp_topk_merge_error_after_publish(world: int, mailbox: bool):
     _run_group(world, mailbox=mailbox, error_path=True)
 
 
-def _run_group(world: int, mailbox: bool, error_path: bool = False) -> None:
+# DCP8: N 512 at interleave 64, 992 (the cap) at 1024.
+@pytest.mark.parametrize("interleave", [64, 1024])
+@pytest.mark.parametrize("mailbox", [False, True])
+@pytest.mark.parametrize("world", _WORLDS[-1:])
+def test_dcp_topk_merge_exact_interleave_n(world: int, mailbox: bool, interleave):
+    _run_group(world, mailbox=mailbox, interleave=interleave)
+
+
+def _run_group(
+    world: int, mailbox: bool, error_path: bool = False, interleave: int = 1
+) -> None:
     init_method = f"tcp://127.0.0.1:{get_open_port()}"
     ctx = mp.get_context("spawn")
     procs = [
         ctx.Process(
             target=_spawned,
-            args=(r, world, init_method, mailbox, error_path),
+            args=(r, world, init_method, mailbox, error_path, interleave),
         )
         for r in range(world)
     ]

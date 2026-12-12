@@ -90,8 +90,11 @@ from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
     CuTeDSLLaunchSpec,
     VllmCuTeDSLJitKernel,
 )
+# (`_box_words`: one round-1 mailbox slot, shared with the N rule's register model)
 from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
     LOCAL_INDEX_BITS,
+    SELECT_THREADS,
+    _box_words,
     packed_row_words,
     rescue_slots,
 )
@@ -100,13 +103,6 @@ _WARP = 32
 # Round-1 mailbox words: an empty word, and the mark of a bit-plane half-word.
 _EMPTY = -1
 _PLANE_MARK = 0x10000
-
-
-def _box_words(local_topk: int) -> int:
-    """u32 words of one mailbox slot: N candidate words, then the bit plane as
-    2 * N/32 marked half-words, padded to 16-byte chunks."""
-    words = local_topk + 2 * (local_topk // _WARP)
-    return -(-words // 4) * 4
 
 
 @cute.jit
@@ -596,6 +592,8 @@ def _trap(*, loc=None, ip=None) -> None:
 
 
 _TB_SIZE = 512
+# (`dcp_merge_local_topk` caps N by the per-thread key arrays at this width)
+assert _TB_SIZE == SELECT_THREADS
 # SSC: a row's saturation word sits _SSC_SAT words after its cut word.
 _SSC_SAT = 256
 _RADIX_BITS = 9
@@ -1190,6 +1188,9 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
         box_words = _box_words(local_topk)
         row_chunks = world_size * box_words // 4
         polls = -(-row_chunks // tb_size)
+        # `poll_row` keeps one pending bit per poll in an Int32 (16 ranks: N up to
+        # ~3.8k, past any N < K = 2048).
+        assert not mailbox or polls <= 32, (world_size, local_topk, polls)
         # The mailbox select loads its row's block-table entries while it polls.
         table_cache = _TABLE_CACHE if mailbox and block_size > 0 else 0
         radix_select = _make_radix_select(
