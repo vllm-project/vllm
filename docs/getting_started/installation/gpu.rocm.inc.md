@@ -10,7 +10,7 @@ vLLM supports AMD GPUs with ROCm 6.3 or above. Pre-built wheels are available fo
 | `rocm700` | 3.12 | 7.0 | >= 2.35 | `0.14.0` to `0.18.0` |
 | `rocm721` | 3.12 | 7.2.1 | >= 2.35 | Nightly releases after commit `171775f306a333a9cf105bfd533bf3e113d401d9` |
 | `rocm72` | 3.12 | 7.2 | >= 2.39 | Earlier nightly releases on the legacy ROCm 7.2 stack (no longer built) |
-| `rocm101` | 3.14 | 10.1 | >= 2.35 | Nightly releases (default) |
+| `rocm101` | 3.14 | 10.1 | >= 2.39 | Nightly releases (default) |
 
 --8<-- [end:installation]
 --8<-- [start:requirements]
@@ -29,7 +29,7 @@ If you need a different ROCm version or want to use an existing PyTorch installa
 --8<-- [end:set-up-using-python]
 --8<-- [start:pre-built-wheels]
 
-!!! warning "Python 3.14 required for ROCm wheels"
+!!! warning "Python 3.14 and glibc 2.39 required for ROCm wheels"
 
     ROCm pre-built wheels are only available for **Python 3.14**. If you are using a different Python version (e.g. 3.12 or 3.13), the installer **will silently fall back** to the CUDA wheel from PyPI, which will fail on AMD GPUs with errors like `libcudart.so: cannot open shared object file`.
 
@@ -42,7 +42,9 @@ If you need a different ROCm version or want to use an existing PyTorch installa
     source .venv/bin/activate
     ```
 
-To install the latest version of vLLM for Python 3.14, ROCm 10.1 and `glibc >= 2.35`:
+    The wheels also need **glibc 2.39** or newer, as on Ubuntu 24.04, so they can't be installed on older systems such as Ubuntu 22.04. To check your glibc version: `ldd --version`. On older systems, use the [Docker images](#pre-built-images) instead. They only need the AMD GPU driver on the host.
+
+To install the latest version of vLLM for Python 3.14, ROCm 10.1 and `glibc >= 2.39`:
 
 ```bash
 uv pip install vllm --extra-index-url https://wheels.vllm.ai/rocm/ --upgrade
@@ -188,6 +190,9 @@ This command will do the following:
     2. If you rebase your development branch, it is recommended to uninstall
        vLLM and re-run the above command to make sure your libraries are up to
        date.
+    3. The pre-built libraries need glibc 2.39 or newer, as the pre-built
+       wheels do. On older systems such as Ubuntu 22.04, vLLM fails to import
+       them with an error like `GLIBC_2.38 not found`.
 
 !!! tip "Rebuilding the Rust frontend"
 If you need to recompile the `vllm-rs` Rust frontend binary, you can rebuild and
