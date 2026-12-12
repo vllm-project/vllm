@@ -420,6 +420,8 @@ For supported models, `--enable-tower-connector-lora` automatically enables LoRA
 
 This feature does not support batch-level DP for the multi-modal encoder (`mm_encoder_tp_mode="data"`).
 
+For LLaVA-NeXT, use `--enable-lora --enable-tower-connector-lora` to serve vision tower and connector adapters, including batches of non-square images within the encoder budget. vLLM reserves additional LoRA metadata for image tiles before unpadding; this increases metadata memory without increasing the scheduled batch size.
+
 ## Default LoRA Models For Multimodal Models
 
 Some models, e.g., [Granite Speech](https://huggingface.co/ibm-granite/granite-speech-3.3-8b) and [Phi-4-multimodal-instruct](https://huggingface.co/microsoft/Phi-4-multimodal-instruct) multimodal, contain LoRA adapter(s) that are expected to always be applied when a given modality is present. This can be a bit tedious to manage with the above approaches, as it requires the user to send the `LoRARequest` (offline) or to filter requests between the base model and LoRA model (server) depending on the content of the request's multimodal data.
