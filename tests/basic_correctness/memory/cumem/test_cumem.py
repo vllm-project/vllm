@@ -527,6 +527,50 @@ def test_reentered_tag(free_x_early):
 
 @create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
 @pytest.mark.skipif(current_platform.is_xpu(), reason="Uses the CuMem allocator")
+def test_trim_then_release_pools_no_callback_error():
+    """Regression test for #73820: _trim() releases physical memory on pool exit
+    and retains the handle so MemPool teardown can free the VA without KeyError."""
+    assert CuMemAllocator.instance is None
+    original = CuMemAllocator._python_free_callback
+    phase = "pool exit"
+    calls: list[tuple[str, int]] = []
+    errors: list[tuple[str, int, str]] = []
+
+    def traced(self, ptr):
+        calls.append((phase, ptr))
+        try:
+            return original(self, ptr)
+        except Exception as exc:
+            errors.append((phase, ptr, repr(exc)))
+            raise
+
+    CuMemAllocator._python_free_callback = traced
+    try:
+        allocator = _get_allocator()
+        with allocator.use_memory_pool("trim_probe"):
+            x = torch.empty(64 << 20, dtype=torch.uint8, device=DEVICE_TYPE)
+            ptr = x.data_ptr()
+            del x
+            gc.collect()
+            torch.accelerator.synchronize()
+
+        assert ("pool exit", ptr) in calls
+        assert ptr not in allocator.pointer_to_data
+        assert ptr in allocator._trimmed_handles
+
+        phase = "teardown"
+        allocator.release_pools()
+        gc.collect()
+        torch.accelerator.empty_cache()
+
+        assert not errors, errors
+        assert ptr not in allocator._trimmed_handles
+    finally:
+        CuMemAllocator._python_free_callback = original
+
+
+@create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
+@pytest.mark.skipif(current_platform.is_xpu(), reason="Uses the CuMem allocator")
 def test_runtime_state_survives_sleep():
     """What the model runner allocates while the worker builds it (e.g. a
     drafter's buffers) is runtime state: offloaded and restored by the first

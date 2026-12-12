@@ -120,6 +120,10 @@ class CuMemAllocator:
 
     def __init__(self):
         self.pointer_to_data: dict[int, AllocationData] = {}
+        # Handles whose physical memory was already unmapped/released by _trim()
+        # while PyTorch's MemPool still retains the cached virtual address until
+        # pool teardown invokes my_free().
+        self._trimmed_handles: dict[int, HandleType] = {}
         self.current_tag: str = CuMemAllocator.default_tag
         self.allocator_and_pools: dict[str, list[Any]] = {}
         # Creating strong references to the two callbacks here to prevent
@@ -236,10 +240,18 @@ class CuMemAllocator:
         )
         return
 
-    def _python_free_callback(self, ptr: int) -> HandleType:
+    def _python_free_callback(
+        self, ptr: int
+    ) -> HandleType | tuple[int, int, int, Any, int]:
         """Internal method to look up the allocation data
         when memory is freed in the memory pool.
         """
+        trimmed_handle = self._trimmed_handles.pop(ptr, None)
+        if trimmed_handle is not None:
+            # Physical memory was already unmapped and released by _trim();
+            # instruct my_free() to skip unmap_and_release and only free the
+            # virtual address reservation and native handle wrapper.
+            return (*trimmed_handle, 1)
         data = self.pointer_to_data.pop(ptr)
         if data.cpu_backup_tensor is not None:
             self._release_cpu_backup(data.cpu_backup_tensor)
@@ -463,11 +475,12 @@ class CuMemAllocator:
     def _trim(self, pool: Any) -> None:
         """Release free segments of a pool that is never allocated from again."""
         for allocation in pool.snapshot():
-            data = self.pointer_to_data.get(allocation["address"])
+            addr = allocation["address"]
+            data = self.pointer_to_data.get(addr)
             if allocation["allocated_size"] == 0 and data and not data.is_asleep:
-                self._unmap_and_release(
-                    self._python_free_callback(allocation["address"])
-                )
+                handle = self._python_free_callback(addr)
+                self._unmap_and_release(handle)
+                self._trimmed_handles[addr] = handle
 
     @contextmanager
     def cudagraph_pool(self) -> Generator[tuple[int, int]]:
