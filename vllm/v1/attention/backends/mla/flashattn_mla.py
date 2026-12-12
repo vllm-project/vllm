@@ -273,7 +273,7 @@ class XPUFlashAttnMLAMetadataBuilder(FlashAttnMLAMetadataBuilder):
     _cudagraph_support: ClassVar[AttentionCGSupport] = (
         AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
-    query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.SINGLE_ONLY
+    query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.UNIFORM
     reorder_batch_threshold: int = 1
 
     def _schedule_decode(
@@ -467,19 +467,18 @@ class XPUFlashAttnMLAImpl(FlashAttnMLAImpl):
         if not q_in.is_contiguous():
             q_in = q_in.contiguous()
 
+        max_query_len = max(attn_metadata.decode.max_query_len, 1)
         attn_out = flash_attn_varlen_func(
             q_in,
             cache,
             cache.narrow(-1, 0, self.kv_lora_rank),
-            max_seqlen_q=1,
+            max_seqlen_q=max_query_len,
             cu_seqlens_q=decode_cu_seqlens_q,
             max_seqlen_k=attn_metadata.decode.max_seq_len,
             seqused_k=attn_metadata.decode.seq_lens,
             block_table=attn_metadata.decode.block_table,
             softmax_scale=self.scale,
-            # Single-token paged decode has no future KV to mask; seqused_k
-            # already restricts each request to its valid KV prefix.
-            causal=False,
+            causal=max_query_len > 1,
             fa_version=2,
             return_softmax_lse=self.need_to_return_lse_for_decode,
         )
