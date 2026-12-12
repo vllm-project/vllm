@@ -358,18 +358,22 @@ def test_bailing_prefill_exports_state_at_checkpoint():
 
 @pytest.mark.parametrize("seq_len", [1, 63, 64, 65, 255, 256, 257, 300, 512, 769])
 @pytest.mark.parametrize("with_history", [False, True])
+# q/k wider than 128 are split into 128-wide chunks of their features. The value
+# width stays at 64: a 128x128 feature block needs more shared memory than some
+# GPUs have.
+@pytest.mark.parametrize("qk_size", [64, 256, 384])
 @torch.inference_mode()
-def test_lightning_attention_prefill_decay(seq_len, with_history):
+def test_lightning_attention_prefill_decay(seq_len, with_history, qk_size):
     """Prefill must decay prior state once before attending to each token."""
     from vllm.model_executor.layers.lightning_attn import lightning_attention
 
     set_random_seed(42)
-    shape = (2, 4, seq_len, 64)
     q, k, v = [
-        torch.nn.functional.silu(torch.randn(shape, device=DEVICE)) for _ in range(3)
+        torch.nn.functional.silu(torch.randn(2, 4, seq_len, size, device=DEVICE))
+        for size in (qk_size, qk_size, 64)
     ]
     slopes = torch.tensor([0.0, 0.01, 0.5, 0.917], device=DEVICE)
-    history = torch.randn(2, 4, 64, 64, device=DEVICE) if with_history else None
+    history = torch.randn(2, 4, qk_size, 64, device=DEVICE) if with_history else None
     original_history = history.clone() if history is not None else None
 
     # Evaluate the causal recurrence in closed form, in double precision.
