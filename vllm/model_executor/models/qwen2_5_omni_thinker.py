@@ -1615,12 +1615,29 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
                     llm_pos_ids_list.append(grid_indices.reshape(3, -1) + st_idx)
                     st = offset + grid_t * grid_h * grid_w
                 else:
-                    # Interleaved video+audio
+                    # Interleaved video+audio, wrapped in <|audio_bos|> and
+                    # <|audio_eos|>. As in HF, these share positions with the
+                    # adjacent <|vision_bos|> and <|vision_eos|>.
+                    vision_start_id = getattr(
+                        self.config, "vision_start_token_id", None
+                    )
+                    vision_end_id = getattr(self.config, "vision_end_token_id", None)
+                    if offset > 0 and input_tokens[offset - 1] == vision_start_id:
+                        st_idx -= 1
+                    llm_pos_ids_list.append(np.full((3, 1), st_idx, dtype=np.int64))
                     pos_ids, token_count = self._compute_interleaved_positions(
-                        st_idx, data
+                        st_idx + 1, data
                     )
                     llm_pos_ids_list.append(pos_ids)
-                    st = offset + token_count
+                    st = offset + token_count + 2
+                    num_eos = 1
+                    if st < len(input_tokens) and input_tokens[st] == vision_end_id:
+                        num_eos = 2
+                        st += 1
+                    eos_idx = int(pos_ids[:, -1].max()) + 1
+                    llm_pos_ids_list.append(
+                        np.full((3, num_eos), eos_idx, dtype=np.int64)
+                    )
 
         # Add trailing text
         if st < len(input_tokens):
