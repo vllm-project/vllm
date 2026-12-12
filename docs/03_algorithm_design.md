@@ -82,4 +82,8 @@ chain_bonus = (chain_length − prefix_position) / chain_length
   pinned-hit 正确性的显式测试、ghost 历史的逻辑标识与对应回归测试、
   scan-resistant admission、前缀位置/链价值建模、
   可复现 workload trace 与同容量对照方法。
+- `PrefixCostAware-2Q` 的定位是**实验性变体**：它的评分用
+  `reuse × chain_value × decay` 与 `token_cost` 组合，公式与 PR #27539 的
+  `FrequencyCostEvictionPolicy` 并不等同，不构成对该 PR 的复现。实测中它与普通 2Q
+  基本并列（0.4500 vs 0.4501），因此只在文档里作为对照分支存在，不作为卖点。
 - 没有上游合并，不能写“贡献给 vLLM 官方主线”；只能写“基于 vLLM 二次开发”。

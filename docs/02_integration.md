@@ -6,7 +6,7 @@
 
 | 文件 | 修改 |
 | --- | --- |
-| `vllm/v1/core/eviction_policy.py` | 新增：纯标准库策略实现（LRU / 2Q / ARC / PrefixCostAware-2Q）与工厂 |
+| `vllm/v1/core/eviction_policy.py` | 新增：纯标准库策略实现（LRU / 2Q / ARC，外加实验性 `PrefixCostAware-2Q` 变体）与工厂 |
 | `vllm/v1/core/block_pool.py` | 新增可选 `eviction_policy` / `eviction_policy_kwargs` 构造参数；`_policy_access`、`_take_free_blocks`；在 `cache_full_blocks`、`touch`、`free_blocks`、`_maybe_evict_cached_block`、`reset_prefix_cache` 中埋点 |
 | `vllm/v1/core/kv_cache_coordinator.py` | 参数透传到 `BlockPool` |
 | `vllm/v1/core/single_type_kv_cache_manager.py` | `block_pool.touch(..., request_id=request_id)`，使同一请求的重复 lookup 不被当成多次复用 |
@@ -58,8 +58,14 @@ pool = BlockPool(..., eviction_policy="2q",
                  eviction_policy_kwargs={"ghost_multiplier": 2})
 ```
 
-可用名称：`lru`、`2q`、`arc`、`prefix_cost_2q` / `pc2q`；
+可用名称：`lru`、`2q`、`arc`、`prefix_cost_2q` / `pc2q`（实验性变体）；
 `none` / `native` / `native_lru` 或空值表示关闭（默认）。
+
+**配置层边界（封版事实）**：两个入口都由 `BlockPool` 自己解释——构造参数
+`eviction_policy`，或 `__init__` 里读取的 `VLLM_KV_EVICTION_POLICY`。`KVCacheCoordinator`
+只是把参数透传下去。`CacheConfig`、`EngineArgs`、CLI 都没有对应字段，因此
+`vllm serve --kv-eviction-policy=2q` **不成立**。接入方式登记在
+`docs/05_status_and_resume.md` 的 Future Work 第 1 条。
 
 ## 4. 验证方式与边界
 
