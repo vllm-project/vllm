@@ -177,6 +177,39 @@ To add an architecture:
    against the PyTorch reference, and `test_decode_matches_reference` runs
    both the fast and the portable decode tier.
 
+## Sparse MLA latents: `octave3_mla`
+
+`--kv-cache-dtype octave3_mla` applies the same idea to the latent KV cache of
+sparse multi-head latent attention (DeepSeek-V3.2-style sparse MLA with a
+top-k indexer), served by `ROCM_AITER_MLA_SPARSE`. It is used for GLM-5.3 and
+Kimi-K3.1; the stock comparison is `fp8_ds_mla`.
+
+Row per token (head of 512 latent + 64 rope dims, 276 bytes vs 656 for
+`fp8_ds_mla`):
+
+| Part | Bytes | Encoding |
+| ------ | ------- | ---------- |
+| Latent codes | 192 | 512 dims after random signs + Walsh-Hadamard, nearest 3-bit Lloyd-Max code of N(0, 1) |
+| Latent scales | 16 | one fp16 per 64 dims, chosen so that x . x_hat = \|x\|^2 |
+| Rope dims | 64 | 64 unrotated rope dims in fp8 e4m3 |
+| Rope scale | 4 | one fp32 (amax / 448) |
+
+The rotation is folded into `W_UK` / `W_UV` at load time, so decode never
+applies an inverse rotation. The DSA indexer cache stays in its stock format.
+
+- Store: a Triton kernel rotates, quantizes and packs each new token's row in
+  place in the paged cache.
+- Prefill: the context rows of the step are expanded once to BF16 and the
+  stock sparse-MLA prefill runs on them; the step's own tokens use their exact
+  values.
+- Decode: the sparse-MLA Triton decode reads packed rows directly.
+
+Accuracy matches `fp8_ds_mla` on GLM-5.3 and Kimi-K3.1 (GSM8K within run-to-run
+spread; RULER-style needle retrieval 100% at 8k-967k tokens), with 2.2x (GLM-5.3)
+and 1.8x (Kimi-K3.1) the KV tokens on the same memory. Throughput gains appear
+once `fp8_ds_mla` runs out of KV (long context, many concurrent requests); at
+short context or low concurrency the two are within a few percent.
+
 ## Results
 
 ### Capacity
