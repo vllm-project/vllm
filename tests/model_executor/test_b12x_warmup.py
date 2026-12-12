@@ -289,3 +289,52 @@ def test_b12x_warmup_deduplicates_registered_signatures(monkeypatch) -> None:
         ("second", (1, 2, 4, 8, 16, 32), torch.bfloat16),
     ]
     assert synchronized == [True]
+
+
+def test_b12x_warmup_covers_the_draft_model_on_its_workspace_lane(monkeypatch):
+    """A drafter is outside the target's module tree: its b12x layers warm up
+    too, on the drafter's workspace lane."""
+    import vllm.model_executor.warmup.b12x_warmup as warmup_mod
+    from vllm.model_executor.warmup.b12x_warmup import b12x_warmup
+    from vllm.utils.b12x import B12xWarmupUnit
+    from vllm.v1.worker.workspace import _workspace_lane
+
+    lanes = []
+
+    class Provider:
+        def get_b12x_warmup_unit(self, layer, token_counts, output_dtype):
+            return B12xWarmupUnit(
+                name=layer.name,
+                key=layer.name,
+                compile=lambda: lanes.append(
+                    (layer.name, _workspace_lane.get(), output_dtype)
+                ),
+            )
+
+    def model(name):
+        layer = SimpleNamespace(name=name, b12x_warmup_provider=Provider())
+        return SimpleNamespace(modules=lambda: iter([layer]))
+
+    worker = SimpleNamespace(
+        get_model=lambda: model("target"),
+        get_draft_model=lambda: model("draft"),
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=8, max_num_scheduled_tokens=None
+        ),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(compile_sizes=[]),
+            speculative_config=SimpleNamespace(
+                uses_separate_workspace_lane=True,
+                draft_model_config=SimpleNamespace(dtype=torch.float16),
+            ),
+        ),
+    )
+    platform = SimpleNamespace(
+        is_cuda=lambda: True,
+        is_device_capability_family=lambda family: family == 120,
+    )
+    monkeypatch.setattr(warmup_mod, "current_platform", platform)
+    monkeypatch.setattr(warmup_mod.torch.accelerator, "synchronize", lambda: None)
+    b12x_warmup(worker, [1])
+    assert lanes == [("target", 0, torch.bfloat16), ("draft", 1, torch.float16)]

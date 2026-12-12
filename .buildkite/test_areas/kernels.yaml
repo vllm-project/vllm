@@ -1197,12 +1197,19 @@ steps:
 #   - tests/kernels/quantization/test_block_fp8.py
 #   - tests/quantization/reference_mxfp4.py
 #   - tests/quantization/test_auto_round.py
+#   - vllm/model_executor/layers/quantization/modelopt_prq.py
+#   - tests/quantization/test_modelopt_prq.py
+#   - tests/quantization/test_modelopt_prq_llm.py
 #   commands:
 #   - pytest -v -s model_executor/kernels/test_b12x_linear.py
 #       model_executor/test_b12x_warmup.py
 #       kernels/quantization/test_block_fp8.py
 #       kernels/moe/test_b12x.py
 #       quantization/test_auto_round.py -k b12x
+#   - >-
+#     pytest -v -s
+#     quantization/test_modelopt_prq.py
+#     quantization/test_modelopt_prq_llm.py
 
 # Disabled until helion transitive dependencies are locked.
 # - label: ":nvidia: (H100) Helion Kernels Shard %N"

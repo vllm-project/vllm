@@ -35,6 +35,8 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.modelopt import (
     LINEAR_ALGOS,
+    WEIGHT,
+    KNvfp4Static,
     ModelOptFp8Config,
     ModelOptInt8Config,
     ModelOptLinearMethod,
@@ -2199,6 +2201,75 @@ def test_modelopt_block_quant_loads_expert_blocks_with_aligned_tp_slices(
             "w2",
             0,
         )
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_nvfp4_fused_shards_with_different_global_scales(strict):
+    # qkv_proj loads with the max scale; a group that needs one scale rejects them.
+    layer = torch.nn.Module()
+    layer.prefix = "model.layers.0.self_attn.qkv_proj"
+    layer.requires_shared_weight_global_scale = strict
+    for name, value in (
+        ("weight_scale", torch.ones(4, 1).to(torch.float8_e4m3fn)),
+        ("weight_scale_2", torch.tensor([0.5, 1.0, 1.0])),
+    ):
+        layer.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
+    if strict:
+        with pytest.raises(ValueError, match="qkv_proj"):
+            KNvfp4Static().process(layer, WEIGHT)
+    else:
+        KNvfp4Static().process(layer, WEIGHT)
+        assert layer.weight_global_scale.item() == 1.0
+
+
+QKV = "model.layers.0.self_attn.qkv_proj"
+
+
+@pytest.mark.parametrize(
+    ("exclude_modules", "excluded"),
+    [
+        (["*.self_attn.[qkv]_proj"], True),
+        (["*.q_proj"], False),
+        (["model.layers.0.self_attn.q_proj", "*.k_proj", "*.v_proj"], True),
+        (["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], True),
+        (["model.layers.0.self_attn.q_proj"], ValueError),
+    ],
+    ids=["wildcard", "some-shards", "exact-and-wildcard", "substrings", "exact"],
+)
+def test_modelopt_fused_layer_exclusions(exclude_modules, excluded):
+    """A fused layer is excluded when every shard is; exact names that cover
+    only some shards still raise."""
+    config = ModelOptNvFp4Config(
+        is_checkpoint_nvfp4_serialized=True, exclude_modules=exclude_modules
+    )
+    config.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+    if excluded is ValueError:
+        with pytest.raises(ValueError, match="some but not all shards"):
+            config.is_layer_excluded(QKV)
+    else:
+        assert config.is_layer_excluded(QKV) is excluded
+
+
+def test_modelopt_mixed_precision_group_of_excluded_and_absent_slices():
+    # Layer 1 excludes z_proj and leaves x_proj out of quantized_layers, so its
+    # z_x_proj (registered by layer 0, which quantizes both) stays unquantized.
+    from vllm.model_executor.layers.linear import LinearBase
+
+    nvfp4 = {"quant_algo": "NVFP4"}
+    config = _mixed_precision_config(
+        {
+            "model.layers.0.mixer.z_proj": nvfp4,
+            "model.layers.0.mixer.x_proj": nvfp4,
+        }
+    )
+    config.exclude_modules = ["model.layers.1.mixer.z_proj"]
+    config.packed_modules_mapping = {"z_x_proj": ["z_proj", "x_proj"]}
+    linear = MagicMock(spec=LinearBase)
+    method = config.get_quant_method(linear, "model.layers.0.mixer.z_x_proj")
+    assert isinstance(method, ModelOptLinearMethod)
+    assert method.spec.weight is kNvfp4Static
+    method = config.get_quant_method(linear, "model.layers.1.mixer.z_x_proj")
+    assert isinstance(method, UnquantizedLinearMethod)
 
 
 @pytest.mark.parametrize(
