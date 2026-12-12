@@ -39,6 +39,24 @@ You can configure how the quantization scales are computed in vLLM using three d
 - `kv_cache_dtype="auto"`: Use the model's default data type
 - `kv_cache_dtype="fp8_e4m3"`: Supported on CUDA 11.8+ and ROCm (AMD GPUs)
 - `kv_cache_dtype="fp8_e5m2"`: Supported on CUDA 11.8+
+- `kv_cache_dtype="nvfp4_ds_mla"`: Packed DeepSeek-V4.1 format using 528-byte MXFP8 sliding-window records and 288-byte NVFP4 compressed records (supported on SM100, SM80, and opt-in on SM90/Hopper)
+
+#### DeepSeek-V4.1 Compact KV Cache on Hopper (SM90)
+
+On Hopper (SM90; validated on H100), DeepSeek-V4.1 keeps legacy 584-byte `fp8_ds_mla` records when `--kv-cache-dtype auto` is used. Pass `--kv-cache-dtype nvfp4_ds_mla` to opt into the 528/288 compact layout for higher KV cache capacity:
+
+```bash
+vllm serve <model> \
+  --kv-cache-dtype nvfp4_ds_mla
+```
+
+Current SM90 `nvfp4_ds_mla` requirements:
+
+- Default Hopper CuTe decode path (omit `--attention-backend`; explicit FlashMLA backends only decode 584-byte records on SM90)
+- `block_size=64` (default on SM90)
+- `prefill_context_parallel_size=1` and `decode_context_parallel_size=1`
+- Cross-instance KV transfer (`--kv-transfer-config`) disabled
+- Prefix caching is supported. Cache reuse is aligned to the 128-token sliding-window replay boundary, so prompts shorter than that window may report zero cached tokens.
 
 ### Skipping Specific Layers from KV-Cache Quantization
 

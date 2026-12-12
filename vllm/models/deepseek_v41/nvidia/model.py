@@ -223,6 +223,51 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         return MoEOutput(routed=routed, shared_output=shared_output)
 
 
+def _validate_sm90_compact_cache(vllm_config: VllmConfig) -> None:
+    """Fail closed before layer construction on unsupported SM90 528/288 configs.
+
+    Prefix caching is supported on SM90 compact KV (via bounded SWA replay) and
+    allowed by default. The remaining guards reject topologies whose SM90 path
+    cannot read 528/288 records or lacks peer format negotiation.
+    """
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if (
+        cache_config is None
+        or cache_config.cache_dtype != "nvfp4_ds_mla"
+        or not is_hopper()
+    ):
+        return
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.prefill_context_parallel_size > 1:
+        raise ValueError(
+            "nvfp4_ds_mla on SM90 does not support prefill context parallelism "
+            "(PCP > 1): PCP routes through DeepseekV4FlashMLAAttention, whose "
+            "SM90 decode kernel only reads 584-byte V4 records."
+        )
+    if getattr(parallel_config, "decode_context_parallel_size", 1) > 1:
+        raise ValueError(
+            "nvfp4_ds_mla on SM90 currently requires decode_context_parallel_size=1."
+        )
+    backend = vllm_config.attention_config.backend
+    if backend is not None:
+        raise ValueError(
+            "nvfp4_ds_mla on SM90 requires the default Hopper CuTe decode path "
+            f"(omit --attention-backend), got {backend.name}."
+        )
+    if cache_config.block_size is not None and cache_config.block_size != 64:
+        raise ValueError(
+            "nvfp4_ds_mla on SM90 requires block_size=64 (matching "
+            "DeepseekV4SparseMLABackend.get_supported_kernel_block_sizes on SM90), "
+            f"got {cache_config.block_size}."
+        )
+    if getattr(vllm_config, "kv_transfer_config", None) is not None:
+        raise ValueError(
+            "nvfp4_ds_mla on SM90 does not yet support cross-instance KV "
+            "transfer because peer connectors do not yet negotiate 528/288 vs. "
+            "584/584 SM90 record formats."
+        )
+
+
 def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
     """Pick the CUDA sparse-MLA attention class for the configured backend.
 
@@ -233,6 +278,7 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
     with CuTe DSL decode attention, and everything else keeps the FlashMLA
     path.
     """
+    _validate_sm90_compact_cache(vllm_config)
     backend = vllm_config.attention_config.backend
     if is_ampere():
         # No FlashMLA or DeepGEMM build runs on SM80; its own kernels do.
