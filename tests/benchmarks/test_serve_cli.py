@@ -8,9 +8,15 @@ from pathlib import Path
 import pytest
 import requests
 import urllib3
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from prometheus_client.parser import text_string_to_metric_families
 
-from vllm.benchmarks.serve import add_cli_args, compute_result_filename
+from vllm.benchmarks.serve import (
+    add_cli_args,
+    compute_result_filename,
+    get_first_model_from_server,
+)
 from vllm.entrypoints.cli.benchmark.serve import BenchmarkServingSubcommand
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
@@ -145,6 +151,27 @@ def ssl_server():
 
         with RemoteOpenAIServerSSL(MODEL_NAME, args) as remote_server:
             yield remote_server
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "expected_root"),
+    [
+        ({"id": "alias"}, "alias"),
+        ({"id": "alias", "root": None}, "alias"),
+        ({"id": "alias", "root": "org/model"}, "org/model"),
+    ],
+)
+async def test_get_first_model_from_server(model: dict, expected_root: str):
+    async def models(request: web.Request) -> web.Response:
+        return web.json_response({"data": [model]})
+
+    app = web.Application()
+    app.router.add_get("/v1/models", models)
+    async with TestServer(app) as server:
+        base_url = str(server.make_url("")).rstrip("/")
+        assert await get_first_model_from_server(base_url) == ("alias", expected_root)
 
 
 @pytest.mark.benchmark
