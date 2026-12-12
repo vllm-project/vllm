@@ -4,7 +4,7 @@
 import itertools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Any, Literal, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
@@ -107,6 +107,35 @@ class KVCacheBlocks:
             return None
         return tuple([blk.block_id for blk in group] for group in groups)
 
+    @overload
+    def get_block_ids_for_worker(
+        self,
+        allow_none: Literal[False] = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[Any, ...]: ...
+
+    @overload
+    def get_block_ids_for_worker(
+        self,
+        allow_none: Literal[True] = True,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[Any, ...] | None: ...
+
+    def get_block_ids_for_worker(
+        self,
+        allow_none: bool = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[Any, ...] | None:
+        """Return per-group block IDs in a buffer-friendly format for workers.
+
+        Defaults to `get_block_ids()`; native managers override this to return
+        zero-copy int32 NumPy views without materializing Python `list[int]`.
+        """
+        return self.get_block_ids(allow_none=allow_none, group_ids=group_ids)
+
     def get_unhashed_block_ids(self) -> list[int]:
         """Get block_ids of unhashed blocks from KVCacheBlocks instance."""
         assert len(self.blocks) == 1, "Only one group is supported"
@@ -123,6 +152,17 @@ class KVCacheBlocks:
             ]
             for group in self.blocks
         ]
+
+    def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
+        """Return the count of non-null hashed blocks in each KV cache group."""
+        return tuple(
+            sum(
+                1
+                for block in group
+                if block.block_hash is not None and not block.is_null
+            )
+            for group in self.blocks
+        )
 
     def new_empty(self) -> "KVCacheBlocks":
         """Creates a new KVCacheBlocks instance with no blocks."""

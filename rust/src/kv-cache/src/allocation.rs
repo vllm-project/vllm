@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+//! Request-level `allocate_slots`, mirroring `KVCacheManager.allocate_slots` in
+//! `vllm/v1/core/kv_cache_manager.py`: admission checks followed by the ordered
+//! coordinator steps (skip eviction, adoption, allocation, caching).
+
+use crate::block_table::{BlockHashSource, BlockTable};
+use crate::coordinator::{CoordAllocCheck, KVCacheCoordinator};
+use crate::error::{Result, bail_invalid_argument};
+use crate::managers::StepOutputs;
+
+/// Request state read by [`KVCacheCoordinator::allocate_slots`].
+///
+/// Only `request_id` and `num_computed_tokens` are read on every call; the
+/// other methods are called only when the configured policies need them, so
+/// steady-state decode steps skip them. `num_tokens` and `block_hashes` may be
+/// called more than once per allocation.
+pub trait AllocRequest {
+    fn request_id(&self) -> Result<&str>;
+    fn num_computed_tokens(&self) -> Result<usize>;
+    fn num_prompt_tokens(&self) -> Result<usize>;
+    fn num_in_flight_tokens(&self) -> Result<usize>;
+    fn num_tokens(&self) -> Result<usize>;
+    fn block_hashes(&self) -> Result<&dyn BlockHashSource>;
+    fn shared_prefix_boundary(&self) -> Result<usize>;
+}
+
+/// Scheduler arguments of one `allocate_slots` call.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AllocSlots<'a> {
+    pub num_new_tokens: usize,
+    pub num_new_computed_tokens: usize,
+    pub new_computed_blocks: Option<&'a [BlockTable]>,
+    pub num_lookahead_tokens: usize,
+    pub num_external_computed_tokens: usize,
+    pub delay_cache_blocks: bool,
+    pub num_encoder_tokens: usize,
+    pub full_sequence_must_fit: bool,
+    pub reserved_blocks: usize,
+    pub watermark_blocks: usize,
+    pub skip_zeroing_group_ids: &'a [usize],
+}
+
+#[derive(Debug)]
+pub enum AllocOutcome {
+    /// Not enough free blocks. Blocks outside the sliding windows may already
+    /// have been freed, as in the Python manager.
+    DoesNotFit,
+    NoNewBlocks,
+    NewBlocks(Vec<BlockTable>),
+}
+
+impl KVCacheCoordinator {
+    pub fn allocate_slots(
+        &mut self,
+        outputs: &mut StepOutputs,
+        request: &impl AllocRequest,
+        args: AllocSlots<'_>,
+    ) -> Result<AllocOutcome> {
+        let AllocSlots {
+            num_new_tokens,
+            num_new_computed_tokens,
+            new_computed_blocks,
+            num_lookahead_tokens,
+            num_external_computed_tokens,
+            delay_cache_blocks,
+            num_encoder_tokens,
+            full_sequence_must_fit,
+            reserved_blocks,
+            watermark_blocks,
+            skip_zeroing_group_ids,
+        } = args;
+        if num_new_tokens == 0 && num_external_computed_tokens == 0 && num_new_computed_tokens == 0
+        {
+            bail_invalid_argument!(
+                "num_new_tokens must be greater than 0 when there are no computed tokens to adopt"
+            );
+        }
+
+        let request_id = request.request_id()?;
+        let num_computed_tokens = request.num_computed_tokens()?;
+        let num_prompt_tokens = if self.needs_prompt_metadata {
+            Some(request.num_prompt_tokens()?)
+        } else {
+            None
+        };
+        let num_in_flight_tokens = if self.has_remove_skipped {
+            request.num_in_flight_tokens()?
+        } else {
+            0
+        };
+        let mut req_id_opt = self.req_ids.get(request_id);
+
+        let num_local_computed_tokens = num_computed_tokens + num_new_computed_tokens;
+        let unclamped_total = num_local_computed_tokens + num_external_computed_tokens;
+        let clamped_total = unclamped_total.min(self.max_model_len);
+        let num_tokens_main_model = clamped_total + num_new_tokens;
+        let num_tokens = (num_tokens_main_model + num_lookahead_tokens).min(self.max_model_len);
+
+        let prefill_end = if self.has_mamba_prefix_cached
+            && (full_sequence_must_fit || num_tokens_main_model > unclamped_total + 1)
+        {
+            let req_num_tokens = request.num_tokens()?;
+            num_prompt_tokens.unwrap_or(0).max(req_num_tokens.saturating_sub(1))
+        } else {
+            0
+        };
+
+        if full_sequence_must_fit {
+            let full_num_tokens = request.num_tokens()?.min(self.max_model_len);
+            let full_required = self.get_num_blocks_to_allocate(&CoordAllocCheck {
+                req_id: req_id_opt,
+                num_tokens: full_num_tokens,
+                num_tokens_main_model: full_num_tokens,
+                num_encoder_tokens,
+                total_computed_tokens: clamped_total,
+                num_local_computed_tokens,
+                computed_groups: new_computed_blocks.unwrap_or(&self.empty_groups),
+                prefill_end,
+                num_prompt_tokens,
+                apply_admission_cap: true,
+            })?;
+            if full_required + watermark_blocks > self.pool.num_free_blocks() {
+                return Ok(AllocOutcome::DoesNotFit);
+            }
+        }
+
+        let processed_computed_tokens = if self.has_remove_skipped {
+            let processed = clamped_total.saturating_sub(num_in_flight_tokens);
+            if let Some(req_id) = req_id_opt {
+                self.remove_skipped_blocks_by_id(req_id, processed, num_prompt_tokens)?;
+            }
+            processed
+        } else {
+            0
+        };
+
+        let needed = self.get_num_blocks_to_allocate(&CoordAllocCheck {
+            req_id: req_id_opt,
+            num_tokens,
+            num_tokens_main_model,
+            num_encoder_tokens,
+            total_computed_tokens: unclamped_total,
+            num_local_computed_tokens,
+            computed_groups: new_computed_blocks.unwrap_or(&self.empty_groups),
+            prefill_end,
+            num_prompt_tokens,
+            apply_admission_cap: false,
+        })?;
+        let available = self.pool.num_free_blocks() as isize - reserved_blocks as isize;
+        if (needed + watermark_blocks) as isize > available {
+            return Ok(AllocOutcome::DoesNotFit);
+        }
+
+        if new_computed_blocks.is_some() || num_external_computed_tokens > 0 {
+            req_id_opt = Some(self.allocate_new_computed_blocks(
+                outputs,
+                req_id_opt,
+                request_id,
+                new_computed_blocks,
+                num_local_computed_tokens,
+                num_external_computed_tokens,
+                num_tokens_main_model,
+                skip_zeroing_group_ids,
+            )?);
+        }
+
+        let (req_id, new_groups) = self.allocate_new_blocks(
+            outputs,
+            req_id_opt,
+            request_id,
+            num_tokens,
+            num_tokens_main_model,
+            num_encoder_tokens,
+        )?;
+        let outcome = new_groups.map_or(AllocOutcome::NoNewBlocks, AllocOutcome::NewBlocks);
+
+        if delay_cache_blocks {
+            return Ok(outcome);
+        }
+
+        if self.has_mamba_prefix_cached && num_tokens_main_model > unclamped_total + 1 {
+            let block_hashes = if self.config.enable_caching {
+                Some(request.block_hashes()?)
+            } else {
+                None
+            };
+            self.prepare_prefill_checkpoints(
+                outputs,
+                req_id,
+                request_id,
+                block_hashes,
+                unclamped_total,
+                num_tokens_main_model,
+                prefill_end,
+                num_prompt_tokens,
+            )?;
+        }
+
+        if self.config.enable_caching
+            && self.needs_caching(
+                req_id,
+                num_tokens_main_model,
+                processed_computed_tokens,
+                num_prompt_tokens,
+            )
+        {
+            let num_tokens_to_cache = num_tokens_main_model.min(request.num_tokens()?);
+            if num_tokens_to_cache > 0 {
+                let shared_prefix_boundary =
+                    if self.has_mamba_prefix_cached || self.config.retention_interval.is_some() {
+                        request.shared_prefix_boundary()?
+                    } else {
+                        0
+                    };
+                let block_hashes = request.block_hashes()?;
+                self.cache_blocks_by_id(
+                    outputs,
+                    req_id,
+                    request_id,
+                    block_hashes,
+                    num_tokens_to_cache,
+                    num_prompt_tokens,
+                    shared_prefix_boundary,
+                    num_computed_tokens,
+                )?;
+            }
+        }
+        Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use expect_test::expect;
+
+    use super::*;
+    use crate::block_pool::BlockPool;
+    use crate::managers::ManagerConfig;
+
+    const BLOCK_SIZE: usize = 16;
+
+    /// One distinct hash per full block of the request.
+    struct Hashes(Vec<[u8; 1]>);
+
+    impl BlockHashSource for Hashes {
+        fn len(&self) -> Result<usize> {
+            Ok(self.0.len())
+        }
+
+        fn lookup_groups(
+            &self,
+            pool: &BlockPool,
+            hash_idx: usize,
+            group_ids: &[usize],
+            out: &mut Vec<u32>,
+        ) -> Result<bool> {
+            out.clear();
+            for &gid in group_ids {
+                let Some(block_id) = pool.find_cached(&self.0[hash_idx], gid) else {
+                    return Ok(false);
+                };
+                out.push(block_id);
+            }
+            Ok(true)
+        }
+
+        fn extract_boxed(&self, hash_idx: usize) -> Result<Box<[u8]>> {
+            Ok(self.0[hash_idx].into())
+        }
+    }
+
+    /// Request that records every field `allocate_slots` reads.
+    struct Request {
+        num_computed_tokens: usize,
+        num_tokens: usize,
+        hashes: Hashes,
+        reads: RefCell<Vec<&'static str>>,
+    }
+
+    impl Request {
+        fn new(num_tokens: usize) -> Self {
+            Self {
+                num_computed_tokens: 0,
+                num_tokens,
+                hashes: Hashes((0..num_tokens / BLOCK_SIZE).map(|i| [i as u8]).collect()),
+                reads: RefCell::default(),
+            }
+        }
+
+        fn read<T>(&self, field: &'static str, value: T) -> Result<T> {
+            self.reads.borrow_mut().push(field);
+            Ok(value)
+        }
+    }
+
+    impl AllocRequest for Request {
+        fn request_id(&self) -> Result<&str> {
+            self.read("request_id", "r0")
+        }
+
+        fn num_computed_tokens(&self) -> Result<usize> {
+            self.read("num_computed_tokens", self.num_computed_tokens)
+        }
+
+        fn num_prompt_tokens(&self) -> Result<usize> {
+            self.read("num_prompt_tokens", self.num_tokens)
+        }
+
+        fn num_in_flight_tokens(&self) -> Result<usize> {
+            self.read("num_in_flight_tokens", 0)
+        }
+
+        fn num_tokens(&self) -> Result<usize> {
+            self.read("num_tokens", self.num_tokens)
+        }
+
+        fn block_hashes(&self) -> Result<&dyn BlockHashSource> {
+            self.read("block_hashes", &self.hashes as &dyn BlockHashSource)
+        }
+
+        fn shared_prefix_boundary(&self) -> Result<usize> {
+            self.read("shared_prefix_boundary", 0)
+        }
+    }
+
+    fn coordinator(num_blocks: usize) -> KVCacheCoordinator {
+        let full = ManagerConfig::FullAttention {
+            block_size: BLOCK_SIZE,
+            max_admission_blocks: 0,
+        };
+        KVCacheCoordinator::new(
+            num_blocks,
+            128,
+            BLOCK_SIZE,
+            BLOCK_SIZE,
+            0,
+            true,
+            false,
+            false,
+            false,
+            None,
+            vec![full],
+        )
+        .unwrap()
+    }
+
+    fn allocate(
+        coordinator: &mut KVCacheCoordinator,
+        request: &Request,
+        args: AllocSlots<'_>,
+    ) -> (AllocOutcome, Vec<&'static str>) {
+        let outcome =
+            coordinator.allocate_slots(&mut StepOutputs::default(), request, args).unwrap();
+        (outcome, request.reads.take())
+    }
+
+    fn new_tokens(num_new_tokens: usize) -> AllocSlots<'static> {
+        AllocSlots {
+            num_new_tokens,
+            ..AllocSlots::default()
+        }
+    }
+
+    #[test]
+    fn decode_reads_request_state_only_when_needed() {
+        let mut coordinator = coordinator(8);
+        let mut request = Request::new(32);
+        let prefill = allocate(&mut coordinator, &request, new_tokens(32));
+        (request.num_computed_tokens, request.num_tokens) = (32, 33);
+        let first_decode = allocate(&mut coordinator, &request, new_tokens(1));
+        (request.num_computed_tokens, request.num_tokens) = (33, 34);
+        let steady_decode = allocate(&mut coordinator, &request, new_tokens(1));
+        expect![[r#"
+            [
+                (
+                    NewBlocks(
+                        [
+                            BlockTable {
+                                blocks: [
+                                    1,
+                                    2,
+                                ],
+                                first_live: 0,
+                            },
+                        ],
+                    ),
+                    [
+                        "request_id",
+                        "num_computed_tokens",
+                        "num_tokens",
+                        "block_hashes",
+                    ],
+                ),
+                (
+                    NewBlocks(
+                        [
+                            BlockTable {
+                                blocks: [
+                                    3,
+                                ],
+                                first_live: 0,
+                            },
+                        ],
+                    ),
+                    [
+                        "request_id",
+                        "num_computed_tokens",
+                    ],
+                ),
+                (
+                    NoNewBlocks,
+                    [
+                        "request_id",
+                        "num_computed_tokens",
+                    ],
+                ),
+            ]
+        "#]]
+        .assert_debug_eq(&[prefill, first_decode, steady_decode]);
+    }
+
+    #[test]
+    fn delayed_caching_skips_hash_reads() {
+        let mut coordinator = coordinator(8);
+        let request = Request::new(32);
+        let args = AllocSlots {
+            delay_cache_blocks: true,
+            ..new_tokens(32)
+        };
+        expect![[r#"
+            (
+                NewBlocks(
+                    [
+                        BlockTable {
+                            blocks: [
+                                1,
+                                2,
+                            ],
+                            first_live: 0,
+                        },
+                    ],
+                ),
+                [
+                    "request_id",
+                    "num_computed_tokens",
+                ],
+            )
+        "#]]
+        .assert_debug_eq(&allocate(&mut coordinator, &request, args));
+    }
+
+    #[test]
+    fn free_block_margins_reject_before_allocating() {
+        // Block 0 is the null block, so 3 of the 4 blocks are free; the
+        // request needs 2.
+        let mut coordinator = coordinator(4);
+        let request = Request::new(32);
+        let args = new_tokens(32);
+        let rejected = [
+            AllocSlots {
+                watermark_blocks: 2,
+                ..args
+            },
+            AllocSlots {
+                reserved_blocks: 2,
+                ..args
+            },
+            AllocSlots {
+                full_sequence_must_fit: true,
+                watermark_blocks: 2,
+                ..args
+            },
+        ]
+        .map(|args| allocate(&mut coordinator, &request, args).0);
+        let free_after_rejects = coordinator.pool.num_free_blocks();
+        let admitted = allocate(
+            &mut coordinator,
+            &request,
+            AllocSlots {
+                watermark_blocks: 1,
+                ..args
+            },
+        )
+        .0;
+        expect![[r#"
+            (
+                [
+                    DoesNotFit,
+                    DoesNotFit,
+                    DoesNotFit,
+                ],
+                3,
+                NewBlocks(
+                    [
+                        BlockTable {
+                            blocks: [
+                                1,
+                                2,
+                            ],
+                            first_live: 0,
+                        },
+                    ],
+                ),
+            )
+        "#]]
+        .assert_debug_eq(&(rejected, free_after_rejects, admitted));
+    }
+
+    #[test]
+    fn rejects_an_empty_step_before_reading_the_request() {
+        let mut coordinator = coordinator(4);
+        let request = Request::new(32);
+        let err = coordinator
+            .allocate_slots(&mut StepOutputs::default(), &request, AllocSlots::default())
+            .unwrap_err();
+        expect![[r#"
+            (
+                InvalidArgument {
+                    message: "num_new_tokens must be greater than 0 when there are no computed tokens to adopt",
+                },
+                [],
+            )
+        "#]].assert_debug_eq(&(err.into_inner(), request.reads.take()));
+    }
+}

@@ -6,6 +6,8 @@ members = [
     "src/chat",
     "src/cmd",
     "src/engine-core-client",
+    "src/kv-cache",
+    "src/kv-cache/python",
     "src/llm",
     "src/managed-engine",
     "src/metrics",
@@ -94,6 +96,7 @@ prometheus-client-derive-encode = "0.5.0"
 prost = "0.14.3"
 prost-types = "0.14.3"
 protox = "0.9.1"
+pyo3 = "0.28.3"
 rand = "0.9.3"
 rand_distr = "0.5.1"
 rayon = "1.11.0"
@@ -166,6 +169,7 @@ vllm-bench = { path = "src/bench" }
 vllm-build-info = { path = "src/build-info" }
 vllm-chat = { path = "src/chat" }
 vllm-engine-core-client = { path = "src/engine-core-client" }
+vllm-kv-cache = { path = "src/kv-cache" }
 vllm-llm = { path = "src/llm" }
 vllm-managed-engine = { path = "src/managed-engine" }
 vllm-metrics = { path = "src/metrics" }

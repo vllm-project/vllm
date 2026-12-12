@@ -93,6 +93,8 @@ steps:
     - vllm/transformers_utils/
     - vllm/utils/
     - vllm/v1/
+    - rust/src/kv-cache/
+    - tools/build_rust.py
     - tests/v1/core
     - tests/v1/executor
     - tests/v1/kv_offload
@@ -452,6 +454,8 @@ steps:
     - examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
     - rust/src/engine-core-client/src/tests/kv_event_batch_vector.json
     - rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json
+    - rust/src/kv-cache/
+    - tools/build_rust.py
   device: cpu-small
   working_dir: "/vllm-workspace/"
   commands:

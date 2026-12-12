@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import sys
+import sysconfig
 from pathlib import Path
 
 from setuptools import setup
@@ -45,7 +46,12 @@ def prepare_build_environment() -> str | None:
     return version
 
 
+def _use_py_limited_api() -> bool:
+    return not bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+
+
 def rust_extensions(*, optional: bool = False) -> list[RustExtension]:
+    py_limited_api = _use_py_limited_api()
     return [
         RustExtension(
             target="vllm.vllm-rs",
@@ -55,15 +61,17 @@ def rust_extensions(*, optional: bool = False) -> list[RustExtension]:
             binding=Binding.Exec,
             optional=optional,
         ),
-        # Example PyO3 module (the removed tool-parser bridge):
-        # RustExtension(
-        #     target="vllm._rust_tool_parser",
-        #     path="rust/src/parser/python/Cargo.toml",
-        #     features=["pyo3/abi3-py38"],
-        #     binding=Binding.PyO3,
-        #     optional=optional,
-        #     py_limited_api=True,
-        # ),
+        RustExtension(
+            target="vllm._rust_kv_cache",
+            path="rust/src/kv-cache/python/Cargo.toml",
+            # vLLM requires Python >=3.11 and Docker rust-build stages run on
+            # Ubuntu 22.04 (Python 3.10); abi3-py310 keeps zero-copy UTF-8
+            # borrows while producing one .abi3.so across Python 3.10-3.14.
+            features=["pyo3/abi3-py310"] if py_limited_api else [],
+            binding=Binding.PyO3,
+            optional=optional,
+            py_limited_api=py_limited_api,
+        ),
     ]
 
 

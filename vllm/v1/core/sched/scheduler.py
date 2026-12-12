@@ -6,8 +6,9 @@ from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from math import lcm
-from typing import Any
+from typing import Any, cast
 
+from vllm import envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
@@ -386,21 +387,31 @@ class Scheduler(SchedulerInterface):
         if hash_block_size is None:
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
-        self.kv_cache_manager = KVCacheManager(
-            kv_cache_config=kv_cache_config,
-            max_model_len=self.max_model_len,
-            max_in_flight_tokens=vllm_config.max_in_flight_tokens,
-            enable_caching=self.cache_config.enable_prefix_caching,
-            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
-            collect_stats=self.collect_stats,
-            enable_kv_cache_events=self.enable_kv_cache_events,
-            dcp_world_size=self.dcp_world_size,
-            scheduler_block_size=self.block_size,
-            hash_block_size=hash_block_size,
-            metrics_collector=self.kv_metrics_collector,
-            watermark=self.scheduler_config.watermark,
-            enable_mamba_shared_prefix_checkpoint=(
-                self.cache_config.enable_mamba_shared_prefix_checkpoint
+        kv_cache_manager_factory: Any = KVCacheManager
+        if envs.VLLM_USE_RUST_KV_CACHE_MANAGER:
+            from vllm.v1.core.rust_kv_cache_manager import (
+                create_rust_kv_cache_manager,
+            )
+
+            kv_cache_manager_factory = create_rust_kv_cache_manager
+        self.kv_cache_manager: KVCacheManager = cast(
+            KVCacheManager,
+            kv_cache_manager_factory(
+                kv_cache_config=kv_cache_config,
+                max_model_len=self.max_model_len,
+                max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+                enable_caching=self.cache_config.enable_prefix_caching,
+                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+                collect_stats=self.collect_stats,
+                enable_kv_cache_events=self.enable_kv_cache_events,
+                dcp_world_size=self.dcp_world_size,
+                scheduler_block_size=self.block_size,
+                hash_block_size=hash_block_size,
+                metrics_collector=self.kv_metrics_collector,
+                watermark=self.scheduler_config.watermark,
+                enable_mamba_shared_prefix_checkpoint=(
+                    self.cache_config.enable_mamba_shared_prefix_checkpoint
+                ),
             ),
         )
         # Mamba managers already account for their speculative state blocks.
@@ -1806,7 +1817,7 @@ class Scheduler(SchedulerInterface):
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
-                req_to_new_blocks[req.request_id].get_block_ids(),
+                req_to_new_blocks[req.request_id].get_block_ids_for_worker(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
                 # Recomputing a failed KV load can roll a request back below them.
@@ -2149,7 +2160,7 @@ class Scheduler(SchedulerInterface):
     ) -> CachedRequestData:
         req_ids: list[str] = []
         new_token_ids: list[list[int]] = []
-        new_block_ids: list[tuple[list[int], ...] | None] = []
+        new_block_ids: list[Any] = []
         num_computed_tokens: list[int] = []
         num_output_tokens: list[int] = []
 
@@ -2174,7 +2185,7 @@ class Scheduler(SchedulerInterface):
                 ]
                 new_token_ids.append(token_ids)
             new_block_ids.append(
-                req_to_new_blocks[req_id].get_block_ids(allow_none=True)
+                req_to_new_blocks[req_id].get_block_ids_for_worker(allow_none=True)
             )
             num_computed_tokens.append(req.num_computed_tokens)
             num_output_tokens.append(
