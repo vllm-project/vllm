@@ -1023,3 +1023,40 @@ def convert_packed_uint4b8_to_signed_int4_inplace(t: torch.Tensor) -> torch.Tens
         t |= ((nib - 8) & 0xF) << shift
 
     return t
+
+
+def gather_rows(
+    t: torch.Tensor, index: torch.Tensor, block_k: int | None = None
+) -> torch.Tensor:
+    """`t[:, index]` as bytes for a tensor [E, N, K], moving whole rows in the
+    widest word that divides a row. With `block_k`, the result is in block
+    layout [E, K // block_k, N, block_k]."""
+    t = t.view(torch.uint8)
+    if block_k is not None:
+        e, n, k = t.shape
+        t = t.view(e, n, k // block_k, block_k).transpose(1, 2)
+    for word in (torch.int64, torch.int32, torch.int16):
+        if t.shape[-1] % word.itemsize == 0:
+            try:
+                words = t.view(word)
+            except RuntimeError:
+                break  # not viewable (offset or stride); gather bytes
+            return words[..., index, :].view(torch.uint8)
+    return t[..., index, :].contiguous()
+
+
+# Scratch bound for in-place expert gathers (at least one expert per chunk).
+_IN_PLACE_GATHER_CHUNK_BYTES = 256 << 20
+
+
+def gather_rows_(t: torch.Tensor, index: torch.Tensor, block_k: int) -> torch.Tensor:
+    """`gather_rows` with `block_k`, written back into contiguous `t` a chunk of
+    experts at a time; returns the uint8 block-layout view of `t`."""
+    e, n, k = t.view(torch.uint8).shape
+    chunk = max(1, _IN_PLACE_GATHER_CHUNK_BYTES // (n * k))
+    for start in range(0, e, chunk):
+        part = t[start : start + chunk]
+        part.view(torch.uint8).view(-1).copy_(
+            gather_rows(part, index, block_k).view(-1)
+        )
+    return t.view(torch.uint8).view(e, k // block_k, n, block_k)
