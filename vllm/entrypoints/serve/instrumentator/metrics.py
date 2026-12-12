@@ -3,9 +3,7 @@
 
 
 import prometheus_client
-import regex as re
 from fastapi import FastAPI, Response
-from prometheus_client import make_asgi_app
 from prometheus_fastapi_instrumentator import Instrumentator
 from prometheus_fastapi_instrumentator import routing as _pfi_routing
 from starlette.routing import Match, Mount
@@ -57,10 +55,6 @@ def attach_router(app: FastAPI):
     """Mount prometheus metrics to a FastAPI app."""
     registry = get_prometheus_registry()
 
-    # `response_class=PrometheusResponse` is needed to return an HTTP response
-    # with header "Content-Type: text/plain; version=0.0.4; charset=utf-8"
-    # instead of the default "application/json" which is incorrect.
-    # See https://github.com/trallnag/prometheus-fastapi-instrumentator/issues/163#issue-1296092364
     Instrumentator(
         excluded_handlers=[
             "/metrics",
@@ -72,11 +66,12 @@ def attach_router(app: FastAPI):
             "/server_info",
         ],
         registry=registry,
-    ).add().instrument(app).expose(app, response_class=PrometheusResponse)
+    ).add().instrument(app)
 
-    # Add prometheus asgi middleware to route /metrics requests
-    metrics_route = Mount("/metrics", make_asgi_app(registry=registry))
-
-    # Workaround for 307 Redirect for /metrics
-    metrics_route.path_regex = re.compile("^/metrics(?P<path>.*)$")
-    app.routes.append(metrics_route)
+    # Register /metrics as an APIRoute backed by vLLM's registry (rather than
+    # Instrumentator.expose(), which ignores `registry` in multiprocess mode,
+    # or a raw Mount, which endpoint plugins cannot override).
+    @app.get("/metrics", response_class=PrometheusResponse)
+    def metrics() -> Response:
+        """Endpoint that serves Prometheus metrics."""
+        return PrometheusResponse(content=prometheus_client.generate_latest(registry))

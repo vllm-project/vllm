@@ -17,7 +17,12 @@ class DummyStatLogger(StatLoggerBase):
         self.engine_initialized = False
 
     def record(
-        self, scheduler_stats, iteration_stats, mm_cache_stats=None, engine_idx=0
+        self,
+        scheduler_stats,
+        iteration_stats,
+        mm_cache_stats=None,
+        engine_idx=0,
+        lora_load_event=None,
     ):
         self.recorded.append(
             (scheduler_stats, iteration_stats, mm_cache_stats, engine_idx)
