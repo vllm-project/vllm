@@ -798,7 +798,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_USE_STANDALONE_COMPILE", "1") == "1"
     ),
     # Experimental: set to 1 to warm up only the largest MRV2 CUDA graph
-    # in each capture regime. Defaults to warming up every capture size.
+    # in each capture regime, or 0 to warm every capture size. Unset, dedup
+    # automatically for validated SM100 MiniMax/Qwen3.5 configurations.
     "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME": lambda: (
         os.environ.get("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "0") == "1"
     ),

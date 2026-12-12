@@ -473,6 +473,7 @@ class CudaGraphManager:
             stream: Capture on this stream instead of a new one.
 
         """
+        attention_backends = getattr(self, "_attention_backends", None)
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
             if self.ubatch_runner is not None:
@@ -495,7 +496,11 @@ class CudaGraphManager:
                     # per-graph memory deltas.
                     descs = descs[: self._max_full_descs_to_capture]
                 to_warm = descs_to_warm(
-                    descs, self.compilation_config, self.max_num_reqs
+                    descs,
+                    self.compilation_config,
+                    self.max_num_reqs,
+                    self.vllm_config if attention_backends is not None else None,
+                    attention_backends,
                 )
                 if is_global_first_rank():
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
@@ -879,6 +884,9 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             return forward_fn
 
+        self._attention_backends = {
+            group.backend.full_cls_name() for groups in attn_groups for group in groups
+        }
         super().capture(create_forward_fn, progress_bar_desc)
 
     def run_fullgraph(
