@@ -1133,16 +1133,74 @@ def test_nvlink_forward_waves_alignment_and_direct_output(
     assert t.topk_weights.dtype == torch.float32 and t.topk_weights.is_contiguous()
     assert out.data_ptr() == layer.workspace_out.data_ptr()
 
-    # 2. SP sharding: _compute_sp_num_tokens([7, 11], sp=2) -> [4, 3, 6, 5] (max=6).
+    # 2. SP sharding: _compute_sp_num_tokens([7, 11], sp=2) -> [4, 4, 6, 6] (max=6).
     adapter._sp_size, adapter._ep_world_size = 2, 4
     with set_forward_context(
         None,
         vllm_config,
-        num_tokens=4,
+        num_tokens=7,
         num_tokens_across_dp=torch.tensor([7, 11], dtype=torch.int32),
     ):
         assert adapter._runtime_max_tokens(4) == 6
-    adapter._sp_size, adapter._ep_world_size = 1, 2
+
+    # 2b. Non-SP DP+TP (sp_size=1, ep = dp * pcp * tp in (dp, pcp, tp) order):
+    # each (dp, pcp) count replicates across TP ranks in the EP group for both
+    # num_tokens_across_dp_cpu (Tensor) and sp_local_sizes(sp_size=1) (list).
+    from vllm.forward_context import get_forward_context
+
+    adapter._sp_size, adapter._pcp_size, adapter._ep_world_size = 1, 1, 4
+    with set_forward_context(
+        None,
+        vllm_config,
+        num_tokens=7,
+        num_tokens_across_dp=torch.tensor([7, 11], dtype=torch.int32),
+    ):
+        for ep_rank, rows in ((0, 7), (1, 7), (2, 11), (3, 11)):
+            adapter._ep_rank = ep_rank
+            assert adapter._runtime_max_tokens(rows) == 11
+        dp_meta = get_forward_context().dp_metadata
+        assert dp_meta is not None
+        with dp_meta.sp_local_sizes(1, pcp_size=1, use_ep=True):
+            for ep_rank, rows in ((0, 7), (1, 7), (2, 11), (3, 11)):
+                adapter._ep_rank = ep_rank
+                assert adapter._runtime_max_tokens(rows) == 11
+            adapter._ep_rank = 2
+            with pytest.raises(ValueError, match="local input rows"):
+                adapter._runtime_max_tokens(7)
+
+    # Non-SP DP+PCP+TP (dp=2, pcp=2, tp=2 -> ep=8): [7, 5, 11, 9] replicates
+    # per (dp, pcp) pair into [7, 7, 5, 5, 11, 11, 9, 9].
+    adapter._sp_size, adapter._pcp_size, adapter._ep_world_size = 1, 2, 8
+    with set_forward_context(
+        None,
+        vllm_config,
+        num_tokens=7,
+        num_tokens_across_dp=torch.tensor([7, 11], dtype=torch.int32),
+    ):
+        dp_meta = get_forward_context().dp_metadata
+        assert dp_meta is not None
+        dp_meta.local_sizes = [7, 5, 11, 9]
+        try:
+            for ep_rank, rows in (
+                (0, 7),
+                (1, 7),
+                (2, 5),
+                (3, 5),
+                (4, 11),
+                (5, 11),
+                (6, 9),
+                (7, 9),
+            ):
+                adapter._ep_rank = ep_rank
+                assert adapter._runtime_max_tokens(rows) == 11
+        finally:
+            dp_meta.local_sizes = None
+    adapter._sp_size, adapter._pcp_size, adapter._ep_rank, adapter._ep_world_size = (
+        1,
+        1,
+        0,
+        2,
+    )
 
     # 3. Direct caller output forwarding through FusedMoEKernel.
     experts = FlashInferMoeEpExperts(

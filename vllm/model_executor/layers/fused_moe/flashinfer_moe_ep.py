@@ -1122,6 +1122,24 @@ class FlashInferMoeEp:
                 )
             else:
                 counts = dp_metadata.num_tokens_across_dp_cpu
+            expected = self._dp_size * self._sp_size * self._pcp_size
+            if (
+                self._sp_size == 1
+                and expected > 0
+                and self._ep_world_size > expected
+                and self._ep_world_size % expected == 0
+            ):
+                # Non-SP MoE layers (e.g. Glm4Moe) replicate each (dp, pcp) batch
+                # across TP ranks in the (dp, pcp, tp)-ordered EP group, so
+                # sp_local_sizes(sp_size=1) and num_tokens_across_dp_cpu carry
+                # only `dp_size * pcp_size` entries.
+                tp_in_ep = self._ep_world_size // expected
+                if isinstance(counts, torch.Tensor):
+                    _validate_cpu_int_1d(counts)
+                    if counts.numel() == expected:
+                        counts = counts.repeat_interleave(tp_in_ep)
+                elif len(counts) == expected:
+                    counts = [v for v in counts for _ in range(tp_in_ep)]
             return runtime_max_tokens(
                 counts,
                 local_rows,
