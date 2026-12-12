@@ -93,7 +93,18 @@ class QuarkOCP_MX(QuarkScheme, InputHadamardFusable):
             # warnings below do not apply.
             return
 
-        if not current_platform.supports_mx():
+        supports_mx = current_platform.supports_mx()
+        warn_emulation = not supports_mx
+        if (
+            warn_emulation
+            and current_platform.is_rocm()
+            and self.weight_dtype == "mxfp4"
+        ):
+            from vllm.platforms.rocm import on_rdna4
+
+            warn_emulation = not on_rdna4()
+
+        if warn_emulation:
             logger.warning_once(
                 "The current platform does not support native MXFP4/MXFP6 "
                 "computation. Simulated weight dequantization and activation "
@@ -101,7 +112,7 @@ class QuarkOCP_MX(QuarkScheme, InputHadamardFusable):
                 "layers computed in high precision."
             )
 
-        if current_platform.supports_mx() and (
+        if supports_mx and (
             self.input_dtype != "mxfp4" or self.weight_dtype != "mxfp4"
         ):
             logger.warning_once(

@@ -20,21 +20,28 @@ from vllm.model_executor.kernels.linear import (
     MxFp4LinearKernel,
     MxFp4LinearLayerConfig,
     Rdna3W4A8MxFp4LinearKernel,
+    Rdna4Mxfp4LinearKernel,
     XPUMxFp4LinearKernel,
     init_mxfp4_linear_kernel,
     register_linear_kernel,
+)
+from vllm.model_executor.kernels.linear.mxfp4.rdna4_flydsl import (
+    Rdna4Mxfp4EmulationLinearKernel,
 )
 from vllm.model_executor.layers.quantization.utils import quant_utils
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
     quant_dequant_mxfp4,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+    kFp8StaticTensorSym,
     kInt8Dynamic32Sym,
     kMxfp4Dynamic,
+    kMxfp4Static,
     kMxfp6E2M3Dynamic,
     kMxfp6E3M2Dynamic,
 )
-from vllm.platforms import PlatformEnum
+from vllm.platforms import PlatformEnum, current_platform
 
 pytestmark = pytest.mark.cpu_test
 
@@ -68,6 +75,41 @@ def test_can_implement_is_abstract():
     """Test that can_implement()/is_supported() are properly defined."""
     assert hasattr(MxFp4LinearKernel, "can_implement")
     assert hasattr(MxFp4LinearKernel, "is_supported")
+
+
+@pytest.mark.parametrize("has_static_input_scale", [False, True])
+def test_flydsl_static_fp8_requires_checkpoint_input_scale(has_static_input_scale):
+    config = MxFp4LinearLayerConfig(
+        activation_quant_key=kFp8StaticTensorSym,
+        has_static_input_scale=has_static_input_scale,
+    )
+    supported, reason = Rdna4Mxfp4LinearKernel.can_implement(config)
+    assert supported == has_static_input_scale
+    if not supported:
+        assert reason is not None and "requires a checkpoint input_scale" in reason
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_flydsl_rejects_weight_only_mxfp4(explicit):
+    config = MxFp4LinearLayerConfig(activation_override_is_set=explicit)
+    assert not Rdna4Mxfp4LinearKernel.can_implement(config)[0]
+    assert not Rdna4Mxfp4LinearKernel._supports_quant_scheme(kMxfp4Static, None)
+    assert Rdna4Mxfp4LinearKernel.executed_activation_key(None) is None
+
+
+def test_flydsl_converts_implicit_mxfp4_activations_only():
+    config = MxFp4LinearLayerConfig(activation_quant_key=kMxfp4Dynamic)
+    supported, reason = Rdna4Mxfp4LinearKernel.can_implement(config)
+    assert supported, reason
+    assert Rdna4Mxfp4LinearKernel.executed_activation_key(kMxfp4Dynamic) == (
+        kFp8DynamicTokenSym
+    )
+
+    explicit_config = MxFp4LinearLayerConfig(
+        activation_quant_key=kMxfp4Dynamic, activation_override_is_set=True
+    )
+    supported, _ = Rdna4Mxfp4LinearKernel.can_implement(explicit_config)
+    assert not supported
 
 
 @pytest.mark.parametrize("kernel_cls", _TRUE_W4A4_KERNELS)
@@ -153,6 +195,24 @@ def test_emulation_kernel_accepts_any_config(activation_quant_key, monkeypatch):
     ):
         can_implement, reason = EmulationMxfp4LinearKernel.can_implement(config)
     assert can_implement, reason
+
+
+def test_emulation_per_token_fp8_requires_rdna4():
+    rdna4 = False
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_rdna4
+
+        rdna4 = on_rdna4()
+    assert not EmulationMxfp4LinearKernel._supports_quant_scheme(
+        kMxfp4Static, kFp8DynamicTokenSym
+    )
+    assert Rdna4Mxfp4EmulationLinearKernel._supports_quant_scheme(
+        kMxfp4Static, kFp8DynamicTokenSym
+    )
+    is_supported, reason = Rdna4Mxfp4EmulationLinearKernel.is_supported()
+    assert is_supported == rdna4, reason
+    if not rdna4:
+        assert reason is not None and "RDNA4" in reason
 
 
 def test_emulation_kernel_derives_quant_dequant_func_from_config(monkeypatch):
@@ -341,6 +401,13 @@ class OOTMxFp4LinearKernel(MxFp4LinearKernel):
         return True, None
 
     @classmethod
+    def _supports_quant_scheme(cls, weight_key, activation_key):
+        return weight_key == kMxfp4Static and activation_key in (
+            kMxfp4Dynamic,
+            kFp8StaticTensorSym,
+        )
+
+    @classmethod
     def can_implement(cls, config: MxFp4LinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
 
@@ -363,10 +430,10 @@ def test_init_mxfp4_linear_kernel_dispatches_to_registered_kernel(platform_mock)
     platform_mock._enum = PlatformEnum.OOT
     register_linear_kernel(OOTMxFp4LinearKernel, PlatformEnum.OOT, "mxfp4")
 
-    kernel = init_mxfp4_linear_kernel(activation_quant_key=kMxfp4Dynamic)
-
-    assert isinstance(kernel, OOTMxFp4LinearKernel)
-    assert kernel.config == MxFp4LinearLayerConfig(activation_quant_key=kMxfp4Dynamic)
+    for activation_key in (kMxfp4Dynamic, kFp8StaticTensorSym):
+        kernel = init_mxfp4_linear_kernel(activation_key)
+        assert isinstance(kernel, OOTMxFp4LinearKernel)
+        assert kernel.config.activation_quant_key == activation_key
 
 
 class UnsupportedMxFp4LinearKernel(MxFp4LinearKernel):
