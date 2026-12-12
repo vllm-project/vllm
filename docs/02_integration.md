@@ -67,14 +67,29 @@ pool = BlockPool(..., eviction_policy="2q",
 `vllm serve --kv-eviction-policy=2q` **不成立**。接入方式登记在
 `docs/05_status_and_resume.md` 的 Future Work 第 1 条。
 
+## 3.1 热路径：O(1) 候选判断而不是复制集合
+
+`BlockPool._take_free_blocks` 每次分配都要判断“队首这个块是不是可淘汰候选”。
+最初写成 `head.block_id not in policy.candidates()`，而 `candidates()` 的实现是
+`set(a1in) | set(am)`——等于每次分配都复制一遍候选集合。CPU 微基准实测：
+2048 个候选时 **33–36 µs/次**，8192 个时 **143–146 µs/次**。
+
+现在热路径调用 `EvictionPolicy.is_candidate(block_id)`：LRU / 2Q / ARC / PC2Q 都是
+一次 dict/set 成员判断，实测 **0.068–0.178 µs/次**，与候选规模无关。
+`candidates()` 保留给 `validate()`、`stats()` 和测试做参考实现。
+
+等价性由 `tests/kv_cache_opt/test_candidate_membership.py` 固定：固定种子的随机
+on_free / on_hit / on_pin / evict 事件流，每步断言 `{bid | is_candidate(bid)}` 与
+`candidates()` 完全相等；另有未覆写该方法的第三方策略走默认回退的一致性测试。
+
 ## 4. 验证方式与边界
 
 - `tests/kv_cache_opt/test_blockpool_integration.py`：注入最小依赖 stub 后
   **加载真实的修改版 `block_pool.py`**，验证默认 LRU 顺序、四种策略下
   free queue 与策略候选集合一致、pinned 双请求命中、request_id 去重、
   reset 清空。共 14 项集成测试通过。
-- 自研测试合计 82 项：策略语义 37、模拟器生命周期 23、BlockPool 集成 14、
-  ghost 逻辑标识回归 8。
+- 自研测试合计 90 项：策略语义 37、模拟器生命周期 23、BlockPool 集成 14、
+  ghost 逻辑标识回归 8、候选成员等价性 8。
 - 该 stub 测试使用的是简化的 free-queue，**不等价于 vLLM 官方
   `test_prefix_caching.py`**；它只证明埋点与候选集合一致。
 - 完整环境已安装 cu132 预编译依赖；通过 `PYTHONPATH` 强制导入本项目 worktree 后，

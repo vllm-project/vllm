@@ -113,8 +113,8 @@ PC2Q 在命中率略高的同时，TTFT 两轮都略差；2Q 两轮都略好，�
 
 1. **工程完成**：策略已在真实 vLLM + RTX 5060 + Qwen3-0.6B 上端到端跑通；
    TTFT、缓存命中率、wall 与吞吐指标均可复现地采集。
-2. **正确性完成**：82 项自研 CPU 测试通过（策略 37 / 模拟器 23 / BlockPool stub 集成 14 /
-   ghost 逻辑标识回归 8）；完整 vLLM 环境下官方 `test_prefix_caching.py` 的 10 个相关
+2. **正确性完成**：90 项自研 CPU 测试通过（策略 37 / 模拟器 23 / BlockPool stub 集成 14 /
+   ghost 逻辑标识回归 8、候选成员等价性 8）；完整 vLLM 环境下官方 `test_prefix_caching.py` 的 10 个相关
    node 通过。该文件全量 253 项**没有完整跑完**：试跑前 15 项通过后，依赖
    `facebook/opt-125m` 权重的用例在离线环境 DNS 失败
    （`results/tests_prefix_official_network_blocked.log`），单例重试约 100 s。
@@ -146,3 +146,6 @@ python benchmarks/kv_cache_eviction/summarize_gpu.py --tag-prefix gpu_ab
 python benchmarks/kv_cache_eviction/summarize_gpu.py --tag-prefix small_ab
 python benchmarks/kv_cache_eviction/summarize_gpu.py --tag-prefix small_ab_rev
 ```
+
+离线批量之外，在线 Serving（`vllm serve` + `vllm bench serve`）与策略层 μs 级开销
+见 `docs/07_profiling_and_serving.md`。

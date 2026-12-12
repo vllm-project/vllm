@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import atexit
+import json
 import os
+import sys
+import time
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
@@ -38,6 +42,82 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+
+# --------------------------------------------------------------------------
+# Project extension: opt-in policy profiling.
+#
+# Off by default (a single env check at import time). When enabled, every
+# policy hook call is wrapped in one perf_counter_ns pair, so the numbers
+# include the timing overhead itself and must be read as an upper bound of
+# the policy layer's cost. This is intentionally measurement-only: no
+# algorithm behaviour changes, and the default path never allocates a
+# profiler or touches the clock.
+# --------------------------------------------------------------------------
+PROFILE_ENABLED = os.environ.get("VLLM_KV_EVICTION_PROFILE", "").strip().lower() not in (
+    "", "0", "false", "off", "no",
+)
+POLICY_PROFILES: list["PolicyProfiler"] = []
+
+
+class PolicyProfiler:
+    """Accumulate wall-clock time spent inside individual policy hooks."""
+
+    __slots__ = ("policy", "stats", "steps")
+
+    def __init__(self, policy: str):
+        self.policy = policy
+        # name -> [calls, total_ns]
+        self.stats: dict[str, list[int]] = {}
+        # One "step" here means one BlockPool.get_new_blocks() call, which the
+        # scheduler performs at most once per model step per KV cache group.
+        self.steps = 0
+
+    def add(self, name: str, ns: int) -> None:
+        entry = self.stats.get(name)
+        if entry is None:
+            self.stats[name] = [1, ns]
+        else:
+            entry[0] += 1
+            entry[1] += ns
+
+    def summary(self) -> dict[str, Any]:
+        hooks: dict[str, Any] = {}
+        total_calls = 0
+        total_ns = 0
+        for name, (calls, ns) in self.stats.items():
+            total_calls += calls
+            total_ns += ns
+            hooks[name] = {
+                "calls": calls,
+                "total_ms": round(ns / 1e6, 3),
+                "mean_us": round(ns / calls / 1e3, 3) if calls else 0.0,
+            }
+        steps = self.steps
+        return {
+            "policy": self.policy,
+            "hooks": hooks,
+            "total_calls": total_calls,
+            "total_ms": round(total_ns / 1e6, 3),
+            "steps": steps,
+            "per_step_us": round(total_ns / steps / 1e3, 3) if steps else 0.0,
+            "per_request_us": None,  # filled in by the caller if it knows N
+        }
+
+
+def _dump_policy_profiles() -> None:
+    """Emit one JSON line per profiled pool at process exit."""
+    if not POLICY_PROFILES:
+        return
+    for prof in POLICY_PROFILES:
+        line = json.dumps(prof.summary(), ensure_ascii=False, sort_keys=True)
+        # stderr keeps the payload separable from normal vLLM log lines.
+        print(f"POLICY_PROFILE {line}", file=sys.stderr, flush=True)
+
+
+if PROFILE_ENABLED:
+    atexit.register(_dump_policy_profiles)
+
 
 
 class BlockHashToBlockMap:
@@ -192,6 +272,20 @@ class BlockPool:
             )
         else:
             self.eviction_policy = None
+        # Opt-in profiling (measurement only; None by default).
+        self._prof: PolicyProfiler | None = None
+        if PROFILE_ENABLED and self.eviction_policy is not None:
+            self._prof = PolicyProfiler(policy_name.strip())
+            POLICY_PROFILES.append(self._prof)
+        if self.eviction_policy is not None:
+            # One line makes it obvious in the server log whether the policy
+            # (and profiling) actually took effect, instead of guessing.
+            logger.info(
+                "KV eviction policy active: %s (profiling=%s, blocks=%d)",
+                policy_name.strip(),
+                PROFILE_ENABLED,
+                num_gpu_blocks,
+            )
         # Prefix-chain metadata used by the cost-aware policy. Keyed by
         # block_id so no extra attributes are added to slots-based blocks.
         self._policy_meta: dict[int, dict[str, Any]] = {}
@@ -224,6 +318,79 @@ class BlockPool:
             else meta.get("request_id"),
         )
 
+    # ---- project extension: profiled policy calls ----
+    # Each helper is the only place a hook is invoked from the hot path, so
+    # enabling VLLM_KV_EVICTION_PROFILE covers every event without duplicating
+    # timing code at each call site.
+
+    def _policy_hit(self, access: Access) -> None:
+        prof = self._prof
+        if prof is None:
+            self.eviction_policy.on_hit(access)
+            return
+        t0 = time.perf_counter_ns()
+        self.eviction_policy.on_hit(access)
+        prof.add("on_hit", time.perf_counter_ns() - t0)
+
+    def _policy_pin(self, access: Access) -> None:
+        prof = self._prof
+        if prof is None:
+            self.eviction_policy.on_pin(access)
+            return
+        t0 = time.perf_counter_ns()
+        self.eviction_policy.on_pin(access)
+        prof.add("on_pin", time.perf_counter_ns() - t0)
+
+    def _policy_free(self, access: Access) -> None:
+        prof = self._prof
+        if prof is None:
+            self.eviction_policy.on_free(access)
+            return
+        t0 = time.perf_counter_ns()
+        self.eviction_policy.on_free(access)
+        prof.add("on_free", time.perf_counter_ns() - t0)
+
+    def _policy_evict(self, access: Access) -> None:
+        prof = self._prof
+        if prof is None:
+            self.eviction_policy.on_evict(access)
+            return
+        t0 = time.perf_counter_ns()
+        self.eviction_policy.on_evict(access)
+        prof.add("on_evict", time.perf_counter_ns() - t0)
+
+    def _policy_is_candidate(self, block_id: int) -> bool:
+        """O(1) membership check; `candidates()` would copy the whole set."""
+        prof = self._prof
+        if prof is None:
+            return self.eviction_policy.is_candidate(block_id)
+        t0 = time.perf_counter_ns()
+        out = self.eviction_policy.is_candidate(block_id)
+        prof.add("is_candidate", time.perf_counter_ns() - t0)
+        return out
+
+    def _policy_pick_victims(self, n: int) -> list[int]:
+        prof = self._prof
+        if prof is None:
+            return self.eviction_policy.evict(n)
+        t0 = time.perf_counter_ns()
+        out = self.eviction_policy.evict(n)
+        prof.add("victim", time.perf_counter_ns() - t0)
+        return out
+
+    def policy_profile(self) -> dict[str, Any] | None:
+        """Return the accumulated profile for this pool (None when disabled)."""
+        return self._prof.summary() if self._prof is not None else None
+
+    def _dump_profile_line(self) -> None:
+        """Emit a cumulative JSON snapshot; parse the last line for totals.
+
+        Periodic output is used instead of atexit because the engine core
+        process can be torn down without running Python exit handlers.
+        """
+        line = json.dumps(self._prof.summary(), ensure_ascii=False, sort_keys=True)
+        print(f"POLICY_PROFILE {line}", file=sys.stderr, flush=True)
+
     def _take_free_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Hand out free blocks; consult the policy when candidates exist.
 
@@ -238,12 +405,11 @@ class BlockPool:
             head = self.free_block_queue.fake_free_list_head.next_free_block
             if head is None or head is self.free_block_queue.fake_free_list_tail:
                 raise ValueError("No free blocks available")
-            candidates = self.eviction_policy.candidates()
-            if head.block_hash is None or head.block_id not in candidates:
+            if head.block_hash is None or not self._policy_is_candidate(head.block_id):
                 ret.append(self.free_block_queue.popleft())
                 continue
-            victims = self.eviction_policy.evict(1)
-            if victims and victims[0] in candidates:
+            victims = self._policy_pick_victims(1)
+            if victims and self._policy_is_candidate(victims[0]):
                 victim = self.blocks[victims[0]]
                 if victim.ref_cnt == 0 and victim.prev_free_block is not None:
                     self.free_block_queue.remove(victim)
@@ -252,7 +418,7 @@ class BlockPool:
                     self._policy_meta.pop(victim.block_id, None)
                     continue
                 # Defensive restore if the queue and policy drifted.
-                self.eviction_policy.on_free(self._policy_access(victim))
+                self._policy_free(self._policy_access(victim))
             ret.append(self.free_block_queue.popleft())
         return ret
 
@@ -784,6 +950,13 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
+        # One allocation call per model step per KV cache group; used as the
+        # denominator for "policy cost per scheduler step" in the profile.
+        if self._prof is not None:
+            self._prof.steps += 1
+            if self._prof.steps % 100 == 0:
+                self._dump_profile_line()
+
         ret: list[KVCacheBlock] = self._take_free_blocks(num_blocks)
 
         if self._reuse_watchers:
@@ -839,7 +1012,7 @@ class BlockPool:
                     and block.block_hash is not None and self.enable_caching):
                 # A cached block released through this path also becomes an
                 # eviction candidate; keep the policy in sync with the queue.
-                self.eviction_policy.on_free(self._policy_access(block))
+                self._policy_free(self._policy_access(block))
             if block.ref_cnt == 0:
                 released.append(block)
         self.free_block_queue.append_n(released)
@@ -885,7 +1058,7 @@ class BlockPool:
             if block.block_id in self._policy_evicted_ids:
                 self._policy_evicted_ids.discard(block.block_id)
             else:
-                self.eviction_policy.on_evict(policy_access)
+                self._policy_evict(policy_access)
             self._policy_meta.pop(block.block_id, None)
 
         self._emit_block_removed_events(evicted_hashes)
@@ -926,9 +1099,9 @@ class BlockPool:
                 self.free_block_queue.remove(block)
             block.ref_cnt += 1
             if self.eviction_policy is not None and policy_access is not None:
-                self.eviction_policy.on_hit(policy_access)
+                self._policy_hit(policy_access)
                 if was_free:
-                    self.eviction_policy.on_pin(
+                    self._policy_pin(
                         self._policy_access(block, request_id)
                     )
             if self.metrics_collector:
@@ -969,7 +1142,7 @@ class BlockPool:
                     and block.block_hash is not None and self.enable_caching):
                 # Only a cached block whose ref count just reached zero may
                 # enter the policy's eviction-candidate set.
-                self.eviction_policy.on_free(self._policy_access(block))
+                self._policy_free(self._policy_access(block))
             if block.ref_cnt == 0:
                 if block.block_hash is None or not self.enable_caching or evict_first:
                     # LIFO reuse of non-cached blocks for better GPU locality,

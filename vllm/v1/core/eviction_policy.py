@@ -180,6 +180,17 @@ class EvictionPolicy(ABC):
     def candidates(self) -> set[int]:
         """Current evictable block_ids (for invariant checks)."""
 
+    def is_candidate(self, block_id: int) -> bool:
+        """O(1) membership query used on the allocation hot path.
+
+        ``candidates()`` materialises the whole set and therefore costs
+        O(#candidates) per call; the scheduler only ever needs membership
+        ("is this free block an evictable, cached candidate?"). Policies with
+        O(1) candidate structures override this; the default keeps third-party
+        policies correct but slow.
+        """
+        return block_id in self.candidates()
+
     def validate(self) -> None:
         """Raise AssertionError on any policy-state invariant violation."""
         assert self.evictions >= 0
@@ -289,6 +300,9 @@ class LRUPolicy(EvictionPolicy):
 
     def candidates(self) -> set[int]:
         return set(self._evictable)
+
+    def is_candidate(self, block_id: int) -> bool:
+        return block_id in self._evictable
 
     def _clear_state(self) -> None:
         self._evictable.clear()
@@ -404,6 +418,9 @@ class TwoQPolicy(EvictionPolicy):
 
     def candidates(self) -> set[int]:
         return set(self.a1in) | set(self.am)
+
+    def is_candidate(self, block_id: int) -> bool:
+        return block_id in self.a1in or block_id in self.am
 
     def _clear_state(self) -> None:
         self.a1in.clear()
@@ -564,6 +581,9 @@ class ARCPolicy(EvictionPolicy):
 
     def candidates(self) -> set[int]:
         return set(self.t1) | set(self.t2)
+
+    def is_candidate(self, block_id: int) -> bool:
+        return block_id in self.t1 or block_id in self.t2
 
     def _clear_state(self) -> None:
         self.t1.clear()
@@ -785,6 +805,9 @@ class PrefixCostAware2QPolicy(EvictionPolicy):
 
     def candidates(self) -> set[int]:
         return set(self.a1in) | set(self.am)
+
+    def is_candidate(self, block_id: int) -> bool:
+        return block_id in self.a1in or block_id in self.am
 
     def _clear_state(self) -> None:
         self.a1in.clear()

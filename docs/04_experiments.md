@@ -78,7 +78,7 @@ python benchmarks/kv_cache_eviction/summarize.py
 
 - 全部 60 行运行都通过 `SimPool.validate()`：free queue 与策略候选集合一致、
   无重复/负数 ref_cnt、ghost history 与 lazy heap 有界。
-- 单元测试：82 项全部通过（策略语义 37、模拟器 23、BlockPool stub 集成 14、
-  ghost 逻辑标识回归 8）。
+- 单元测试：90 项全部通过（策略语义 37、模拟器 23、BlockPool stub 集成 14、
+  ghost 逻辑标识回归 8、候选成员等价性 8）。
 - 原始 CSV/JSON 已保存在 `benchmarks/kv_cache_eviction/results/`；
   不提交大文件，结果集当前规模很小（<100 KB）。
