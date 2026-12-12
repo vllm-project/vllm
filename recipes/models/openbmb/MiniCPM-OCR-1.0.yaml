@@ -18,6 +18,7 @@ meta:
 
 model:
   model_id: "openbmb/MiniCPM-OCR-1.0"
+  rust_frontend: unsupported
   min_vllm_version: "0.34.0"
   docker_image: "vllm/vllm-openai:v0.34.0"
   architecture: dense
@@ -152,6 +153,8 @@ guide: |
   The server keeps `--trust-request-mm-kwargs` so the SDK can set
   per-request image-processing options such as `downsample_mode`. Keep it only
   for trusted clients: without it, vLLM rejects per-request image options.
+
+  The Rust frontend rejects the recipe's `--trust-request-mm-kwargs` flag.
 
   ## References
 
