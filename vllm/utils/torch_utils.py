@@ -857,7 +857,13 @@ def aux_stream() -> torch.cuda.Stream | None:
     from vllm.platforms import current_platform
 
     if _aux_stream is None and current_platform.is_cuda_alike():
-        _aux_stream = torch.cuda.Stream()
+        if envs.VLLM_AUX_STREAM_HIGH_PRIORITY:
+            # Lower numbers are higher priorities; priority_range() is
+            # (least, greatest).
+            _, greatest = torch.cuda.Stream.priority_range()
+            _aux_stream = torch.cuda.Stream(priority=greatest)
+        else:
+            _aux_stream = torch.cuda.Stream()
 
     return _aux_stream
 

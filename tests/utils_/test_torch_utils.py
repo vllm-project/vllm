@@ -265,3 +265,13 @@ def test_set_random_seed_differs_per_data_parallel_index():
     assert draws(42, 1) == draws(42, 1)
     assert len({str(draws(42, i)) for i in range(4)}) == 4
     assert draws(42, 1) != draws(43, 1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_aux_stream_high_priority(monkeypatch):
+    from vllm.utils import torch_utils
+
+    monkeypatch.setenv("VLLM_AUX_STREAM_HIGH_PRIORITY", "1")
+    monkeypatch.setattr(torch_utils, "_aux_stream", None)
+    _, greatest = torch.cuda.Stream.priority_range()
+    assert torch_utils.aux_stream().priority == greatest
