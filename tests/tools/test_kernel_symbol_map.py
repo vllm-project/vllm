@@ -309,6 +309,28 @@ def test_patched_vendor_header_keeps_both_original_and_patch_dependencies(compil
     assert "torch-fix.patch" in native["deps"]
 
 
+def test_generated_compiled_source_maps_to_its_generator(compilation):
+    options, objects = compilation
+    build = options["build_root"]
+    manifest = options["hipify_map"]
+    provenance = json.loads(manifest.read_text())
+    generated = next(path for path in provenance if path.endswith(".hip"))
+    del provenance[generated]
+    manifest.write_text(json.dumps(provenance))
+    generator = options["source_root"] / "cmake" / "units.cmake"
+    generator.parent.mkdir()
+    generator.write_text("file(CONFIGURE ...)\n")
+    earlier = objects[0].stat().st_mtime_ns - 1000
+    os.utime(generator, ns=(earlier, earlier))
+    (build / "generated-source-deps.json").write_text(
+        json.dumps({generated: [str(generator)]})
+    )
+    result = producer.build_map(**options)
+    assert not result["incomplete"], result.get("reason")
+    native = next(obj for obj in result["objects"] if obj["device"])
+    assert native["source"] == "cmake/units.cmake"
+
+
 def test_cyclic_generated_provenance_is_rejected(tmp_path):
     first, second = tmp_path / "first.h", tmp_path / "second.h"
     with pytest.raises(ValueError, match="cyclic"):
