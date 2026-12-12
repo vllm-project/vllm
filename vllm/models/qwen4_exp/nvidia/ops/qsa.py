@@ -176,7 +176,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         if PHYSICAL_BLOCK_STRIDE:
             selected_token = tl.load(
                 indices_ptr + row * stride_indices_row + columns,
-                mask=columns < TOPK,
+                mask=columns < tl.minimum(valid_count, TOPK),
                 other=-1,
             )
         else:
