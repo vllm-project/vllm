@@ -13511,26 +13511,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/utils/jsontree.py": [
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 22,
-        "endColumn": 26,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 45,
-        "endColumn": 50,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 18,
-        "endColumn": 22,
-        "lineCount": 1
-      }
-    ],
     "vllm/utils/pyzes_utils.py": [
       {
         "rule": "missing-union-attribute",

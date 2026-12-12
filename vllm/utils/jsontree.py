@@ -5,7 +5,7 @@
 from collections.abc import Callable, Iterable
 from functools import reduce
 from types import EllipsisType
-from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, overload
+from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast, overload
 
 if TYPE_CHECKING:
     import torch
@@ -34,7 +34,7 @@ Same as `JSONTree` but with additional `Union` members to satisfy overloads.
 """
 
 
-def json_iter_leaves(value: JSONTree[_T]) -> Iterable[_T]:
+def json_iter_leaves(value: _JSONTree[_T]) -> Iterable[_T]:
     """Iterate through each leaf in a nested JSON structure."""
     if isinstance(value, dict):
         for v in value.values():
@@ -138,7 +138,7 @@ def json_reduce_leaves(
 
 
 def json_reduce_leaves(
-    func: Callable[[_T, _T], _T] | Callable[[_U, _T], _U],
+    func: Callable[[_U, _T], _U],
     value: _JSONTree[_T],
     initial: _U | EllipsisType = ...,
     /,
@@ -148,7 +148,7 @@ def json_reduce_leaves(
     sequence to a single value.
     """
     if initial is ...:
-        return reduce(func, json_iter_leaves(value))
+        return reduce(cast("Callable[[_T, _T], _T]", func), json_iter_leaves(value))
 
     return reduce(func, json_iter_leaves(value), initial)
 
