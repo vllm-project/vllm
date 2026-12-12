@@ -25,6 +25,8 @@ use llm_multimodal::{
 
 use crate::error::{Result, bail_mm_uuid_reference};
 
+use super::MmHasherAlgorithm;
+
 /// Encoded media payload ready for decoding on cache miss, or a warm-UUID
 /// reference whose fetch is deferred until a miss actually occurs.
 pub(super) enum RawMediaInput<S, Cfg = ()> {
@@ -76,15 +78,20 @@ pub(super) struct TrackedRawMedia {
 /// decoding and multimodal cache ownership.
 pub(super) struct AsyncMultiModalTracker {
     connector: Arc<MediaConnector>,
+    mm_hasher_algorithm: MmHasherAlgorithm,
     image_transparency: TransparencyPolicy,
     video_frame_sampling: FrameSampling,
     default_video_sample_fps: Option<f64>,
 }
 
 impl AsyncMultiModalTracker {
-    pub(super) fn new(connector: Arc<MediaConnector>) -> Self {
+    pub(super) fn new(
+        connector: Arc<MediaConnector>,
+        mm_hasher_algorithm: MmHasherAlgorithm,
+    ) -> Self {
         Self {
             connector,
+            mm_hasher_algorithm,
             image_transparency: TransparencyPolicy::CompositeOverWhite,
             video_frame_sampling: FrameSampling::default(),
             default_video_sample_fps: None,
@@ -119,30 +126,17 @@ impl AsyncMultiModalTracker {
             fetch_plans(
                 image_plans,
                 |s| self.connector.fetch_image_bytes(s),
-                |b, c| {
-                    llm_multimodal::hasher::hash_image_with_transparency(
-                        b,
-                        c.max_long_side_pixel,
-                        c.transparency,
-                    )
-                },
+                |b, c| self.mm_hasher_algorithm.image(b, c),
             ),
             fetch_plans(
                 video_plans,
                 |s| self.connector.fetch_video_bytes(s),
-                |b, c| {
-                    llm_multimodal::hasher::hash_video_with_sampling(
-                        b,
-                        c.sample_fps,
-                        c.max_long_side_pixel,
-                        c.sampling,
-                    )
-                },
+                |b, c| self.mm_hasher_algorithm.video(b, c),
             ),
             fetch_plans(
                 audio_plans,
                 |s| self.connector.fetch_audio_bytes(s),
-                |b, _| llm_multimodal::hasher::hash_audio(b),
+                |b, _| self.mm_hasher_algorithm.audio(b),
             ),
         )?;
 
@@ -321,7 +315,7 @@ enum FetchPlan {
 async fn fetch_plans<S, Cfg, Fut>(
     plans: Vec<(FetchPlan, Cfg)>,
     fetch: impl Fn(MediaSource) -> Fut,
-    hash: impl Fn(&[u8], &Cfg) -> String,
+    hash: impl Fn(&[u8], &Cfg) -> Result<String>,
 ) -> Result<Vec<(RawMediaInput<S, Cfg>, String)>>
 where
     Fut: Future<Output = std::result::Result<RawMedia<S>, MediaConnectorError>>,
@@ -340,8 +334,10 @@ where
                 )),
                 FetchPlan::Fetch(source, uuid_key) => {
                     let raw = fetch(source).await?;
-                    let key =
-                        uuid_key.unwrap_or_else(|| format!("content:{}", hash(&raw.bytes, &cfg)));
+                    let key = match uuid_key {
+                        Some(key) => key,
+                        None => format!("content:{}", hash(&raw.bytes, &cfg)?),
+                    };
                     Ok((RawMediaInput::Fetched(raw, cfg), key))
                 }
             }

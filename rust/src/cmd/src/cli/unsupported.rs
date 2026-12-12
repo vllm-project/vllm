@@ -302,11 +302,6 @@ pub struct EngineUnsupportedArgs {
     #[arg(long)]
     pub media_io_kwargs: Option<Unsupported>,
 
-    /// Hash algorithm to use for multi-modal input caching. Use `"sha256"` or
-    /// `"sha512"` for FIPS-compliant deployments.
-    #[arg(long)]
-    pub mm_hasher_algorithm: Option<Unsupported>,
-
     /// IPC (inter-process communication) method for multimodal tensors.
     /// - "direct_rpc": Use msgspec serialization via RPC
     /// - "torch_shm": Use torch.multiprocessing shared memory for zero-copy IPC

@@ -167,6 +167,7 @@ async fn prepare(
                 .clone()
                 .unwrap_or_default(),
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
+            mm_hasher_algorithm: config.mm_hasher_algorithm,
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
             media_access: config.media_access.clone(),
         },

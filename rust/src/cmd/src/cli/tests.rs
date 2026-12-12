@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use expect_test::expect;
-use vllm_chat::multimodal::MmModality;
+use vllm_chat::multimodal::{MmHasherAlgorithm, MmModality};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_engine_core_client::{CoordinatorMode as EngineCoreCoordinatorMode, TransportMode};
@@ -154,6 +154,8 @@ fn render_args_build_config_without_tls() {
         "-1",
         "--limit-mm-per-prompt",
         r#"{"image": 2, "video": {"count": 1, "num_frames": 32}}"#,
+        "--mm-hasher-algorithm",
+        "sha256",
         // Set through `VLLM_SKIP_MODEL_NAME_VALIDATION`, which binds this
         // hidden flag.
         "--skip-model-name-validation",
@@ -179,6 +181,7 @@ fn render_args_build_config_without_tls() {
     assert_eq!(config.host, "127.0.0.1");
     assert_eq!(config.port, 8080);
     assert_eq!(config.dtype, Some(ModelDtype::Float16));
+    assert_eq!(config.mm_hasher_algorithm, MmHasherAlgorithm::Sha256);
     assert_eq!(config.lora_modules[0].name, "adapter-a");
     assert!(!config.language_model_only);
     assert_eq!(config.max_model_len, Some(32768));
@@ -413,6 +416,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
+                        mm_hasher_algorithm: Blake3,
                         mm_processor_cache_type: None,
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
@@ -4348,6 +4352,7 @@ fn serve_args_accept_handshake_aliases() {
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
+                        mm_hasher_algorithm: Blake3,
                         mm_processor_cache_type: None,
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
@@ -4677,6 +4682,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 trust_request_chat_template: false,
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
+                mm_hasher_algorithm: Blake3,
                 mm_processor_kwargs: {},
                 media_access: MediaAccess {
                     allowed_domains: None,
@@ -4843,6 +4849,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 trust_request_chat_template: false,
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
+                mm_hasher_algorithm: Blake3,
                 mm_processor_kwargs: {},
                 media_access: MediaAccess {
                     allowed_domains: None,
@@ -5001,6 +5008,51 @@ fn frontend_config_trusts_request_chat_template_from_args_json() {
 }
 
 #[test]
+fn multimodal_hasher_reaches_config_from_serve_args_and_args_json() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--mm-hasher-algorithm",
+        "sha512",
+    ])
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+    assert_eq!(
+        args.to_server_config().mm_hasher_algorithm,
+        MmHasherAlgorithm::Sha512
+    );
+    let engine =
+        args.to_managed_engine_config(1234, &topology(&args), None, None, &crate::model_registry());
+    assert!(
+        engine
+            .python_args
+            .windows(2)
+            .any(|args| args == ["--mm-hasher-algorithm", "sha512"])
+    );
+    let json = r#"{"model_tag":"Qwen/Qwen3-0.6B","mm_hasher_algorithm":"sha256"}"#;
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "999999",
+        "--output-listener-fd",
+        "999998",
+        "--args-json",
+        json,
+    ])
+    .unwrap();
+    assert_eq!(
+        cli.frontend_config().unwrap().server.mm_hasher_algorithm,
+        MmHasherAlgorithm::Sha256
+    );
+}
+
+#[test]
 fn root_path_reaches_config_from_serve_args_and_args_json() {
     let cli = Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B", "--root-path", "/llm"])
         .unwrap();
@@ -5115,6 +5167,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 trust_request_chat_template: false,
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
+                mm_hasher_algorithm: Blake3,
                 mm_processor_kwargs: {},
                 media_access: MediaAccess {
                     allowed_domains: None,
