@@ -40,6 +40,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_states.interface import ModelState
@@ -392,6 +393,13 @@ class BasilModelState(ModelState):
         self.sigma = torch.zeros(
             self.max_num_tokens, dtype=torch.float32, device=device
         )
+        # FlashInfer runs bidirectional canvases on its TRTLLM-Gen kernel only
+        # when given per-request causal flags.
+        self.causal: torch.Tensor | None = None
+        if vllm_config.attention_config.backend == AttentionBackendEnum.FLASHINFER:
+            self.causal = torch.zeros(
+                self.max_num_reqs, dtype=torch.int32, device=device
+            )
 
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
         # A FULL graph applies no block ranges; uniform batches need none.
@@ -491,7 +499,7 @@ class BasilModelState(ModelState):
                 self.canvas_length,
                 self.max_model_len,
             ),
-            causal=False,
+            causal=False if self.causal is None else self.causal[:num_reqs],
         )
 
 

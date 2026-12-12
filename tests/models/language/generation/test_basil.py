@@ -107,10 +107,69 @@ def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
     assert torch.equal(draft_tokens[1], states.canvas[1])
 
 
+@pytest.mark.parametrize(
+    "backend,fa_version",
+    [
+        (None, None),
+        ("TRITON_ATTN", None),
+        ("FLASH_ATTN", None),
+        ("FLASH_ATTN", 3),
+        ("FLASHINFER", None),
+        ("FLEX_ATTENTION", None),
+    ],
+)
+def test_attention_backend_choice(backend, fa_version):
+    """Triton by default; FlashAttention runs FA4 and FlashInfer its TRTLLM-Gen
+    context kernel, the kernels with block-causal prompt segments."""
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config.attention import AttentionConfig
+    from vllm.utils.flashinfer import has_flashinfer, supports_trtllm_attention
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    attention = AttentionConfig(
+        backend=backend and AttentionBackendEnum[backend],
+        flash_attn_version=fa_version,
+    )
+
+    def make() -> VllmConfig:
+        return VllmConfig(
+            model_config=ModelConfig(MODEL, max_model_len=1024),
+            attention_config=attention,
+        )
+
+    if fa_version == 3:
+        error = "requires FA4"
+    elif backend == "FLASHINFER" and not (
+        has_flashinfer() and supports_trtllm_attention(is_prefill=True)
+    ):
+        error = "requires the TRTLLM-Gen context kernel"
+    elif backend == "FLEX_ATTENTION":
+        error = "not FLEX_ATTENTION"
+    else:
+        attention = make().attention_config
+        assert attention.backend == AttentionBackendEnum[backend or "TRITON_ATTN"]
+        assert attention.flash_attn_version == (4 if backend == "FLASH_ATTN" else None)
+        assert attention.use_trtllm_attention is (backend == "FLASHINFER" or None)
+        return
+    with pytest.raises(ValueError, match=error):
+        make()
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Basil runs on CUDA")
-def test_generation(vllm_runner, monkeypatch):
-    """Answers come through the diffusion runtime, from a prompt within one
-    block and one spanning several, and logprob requests are rejected."""
+@pytest.mark.parametrize("backend", ["TRITON_ATTN", "FLASH_ATTN", "FLASHINFER"])
+def test_generation(vllm_runner, monkeypatch, backend):
+    """Answers come through the diffusion runtime on each attention backend,
+    from a prompt within one block and one spanning several, and logprob
+    requests are rejected."""
+    from vllm.utils.flashinfer import has_flashinfer, supports_trtllm_attention
+    from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+
+    if backend == "FLASH_ATTN" and not is_fa_version_supported(4):
+        pytest.skip("FA4 is not available on this GPU")
+    if backend == "FLASHINFER" and not (
+        has_flashinfer() and supports_trtllm_attention(is_prefill=True)
+    ):
+        pytest.skip("TRTLLM-Gen attention is not available on this GPU")
     # In-process engine: earlier tests here may have initialized CUDA.
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     questions = {
@@ -119,7 +178,9 @@ def test_generation(vllm_runner, monkeypatch):
         "orange, pear and plum. Which fruit in the list starts with the "
         "letter c? Answer with one word.": "cherry",
     }
-    with vllm_runner(MODEL, max_model_len=1024, max_num_seqs=4) as vllm_model:
+    with vllm_runner(
+        MODEL, max_model_len=1024, max_num_seqs=4, attention_backend=backend
+    ) as vllm_model:
         llm = vllm_model.llm
         outputs = llm.chat(
             [[{"role": "user", "content": q}] for q in questions],

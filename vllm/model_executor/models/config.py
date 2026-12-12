@@ -127,6 +127,45 @@ def _parse_diffusion_model_options(
     return options
 
 
+def _require_fa4(vllm_config: "VllmConfig", model: str) -> None:
+    """Pin FA4, the FlashAttention version with per-sequence causal flags."""
+    attention_config = vllm_config.attention_config
+    if attention_config.flash_attn_version not in (None, 4):
+        raise ValueError(
+            f"{model} requires FA4 for per-sequence causal attention; use FA4 "
+            "or TRITON_ATTN."
+        )
+    attention_config.flash_attn_version = 4
+
+
+def _require_trtllm_context(vllm_config: "VllmConfig", model: str) -> None:
+    """Force FlashInfer's TRTLLM-Gen context kernel, the only FlashInfer kernel
+    with mixed causal/bidirectional attention, and reject what it lacks."""
+    from vllm.utils.flashinfer import has_flashinfer, supports_trtllm_attention
+    from vllm.v1.kv_cache_interface import get_kv_quant_mode
+
+    attention_config = vllm_config.attention_config
+    if attention_config.use_trtllm_attention is False or not (
+        has_flashinfer() and supports_trtllm_attention(is_prefill=True)
+    ):
+        raise ValueError(
+            f"{model} on FlashInfer requires the TRTLLM-Gen context kernel "
+            "(SM100-family GPUs). Use another --attention-backend instead."
+        )
+    if get_kv_quant_mode(vllm_config.cache_config.cache_dtype).is_nvfp4:
+        raise ValueError(f"{model} on FlashInfer does not support an NVFP4 KV cache.")
+    if vllm_config.compilation_config.pass_config.fuse_attn_quant:
+        raise ValueError(
+            f"{model} on FlashInfer does not support quantized attention output "
+            "(fuse_attn_quant)."
+        )
+    if vllm_config.parallel_config.decode_context_parallel_size > 1:
+        raise ValueError(
+            f"{model} on FlashInfer does not support decode context parallelism."
+        )
+    attention_config.use_trtllm_attention = True
+
+
 class DeepseekV32ForCausalLM(VerifyAndUpdateConfig):
     @classmethod
     def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
@@ -813,32 +852,7 @@ class DiffusionGemmaModelForBlockDiffusionConfig(VerifyAndUpdateConfig):
         Gemma4Config.verify_and_update_config(vllm_config)
 
         if attention_config.backend == AttentionBackendEnum.FLASHINFER:
-            from vllm.v1.kv_cache_interface import get_kv_quant_mode
-
-            if attention_config.use_trtllm_attention is False or not (
-                has_flashinfer() and supports_trtllm_attention(is_prefill=True)
-            ):
-                raise ValueError(
-                    "DiffusionGemma on FlashInfer requires the TRTLLM-Gen context "
-                    "kernel. Use --attention-backend TRITON_ATTN (or FLASH_ATTN on "
-                    "Hopper) instead."
-                )
-            if get_kv_quant_mode(vllm_config.cache_config.cache_dtype).is_nvfp4:
-                raise ValueError(
-                    "DiffusionGemma on FlashInfer does not support an NVFP4 KV "
-                    "cache yet."
-                )
-            if vllm_config.compilation_config.pass_config.fuse_attn_quant:
-                raise ValueError(
-                    "DiffusionGemma on FlashInfer does not support quantized "
-                    "attention output (fuse_attn_quant) yet."
-                )
-            if vllm_config.parallel_config.decode_context_parallel_size > 1:
-                raise ValueError(
-                    "DiffusionGemma on FlashInfer does not support decode context "
-                    "parallelism yet."
-                )
-            attention_config.use_trtllm_attention = True
+            _require_trtllm_context(vllm_config, "DiffusionGemma")
 
         if attention_config.backend is None and not attention_config.use_non_causal:
             # Only the sm_100 default backend order reads this flag (it puts
@@ -999,12 +1013,7 @@ class NemotronLabsDiffusionForBlockDiffusionConfig(VerifyAndUpdateConfig):
             attention_config.backend = AttentionBackendEnum.TRITON_ATTN
             logger.info("Nemotron Labs Diffusion defaults to TRITON_ATTN.")
         elif attention_config.backend == AttentionBackendEnum.FLASH_ATTN:
-            if attention_config.flash_attn_version not in (None, 4):
-                raise ValueError(
-                    "Nemotron Labs Diffusion requires FA4 for per-sequence "
-                    "causal attention; use FA4 or TRITON_ATTN."
-                )
-            attention_config.flash_attn_version = 4
+            _require_fa4(vllm_config, "Nemotron Labs Diffusion")
 
         # Auto-create DiffusionConfig from HF config if not provided; a
         # user config passed just to set e.g. temperature backfills
@@ -1083,12 +1092,17 @@ class BasilForBlockDiffusionConfig(VerifyAndUpdateConfig):
         if vllm_config.parallel_config.pipeline_parallel_size > 1:
             raise ValueError("Basil does not support pipeline parallelism.")
         attention_config = vllm_config.attention_config
-        if attention_config.backend is None:
+        backend = attention_config.backend
+        if backend is None:
             attention_config.backend = AttentionBackendEnum.TRITON_ATTN
-        elif attention_config.backend != AttentionBackendEnum.TRITON_ATTN:
+        elif backend == AttentionBackendEnum.FLASH_ATTN:
+            _require_fa4(vllm_config, "Basil")
+        elif backend == AttentionBackendEnum.FLASHINFER:
+            _require_trtllm_context(vllm_config, "Basil")
+        elif backend != AttentionBackendEnum.TRITON_ATTN:
             raise ValueError(
-                "Basil supports only the TRITON_ATTN attention backend, not "
-                f"{attention_config.backend.name}."
+                "Basil supports the TRITON_ATTN, FLASH_ATTN (FA4) and FLASHINFER "
+                f"(TRTLLM-Gen) attention backends, not {backend.name}."
             )
         _prefill_prompts_whole(vllm_config)
 
