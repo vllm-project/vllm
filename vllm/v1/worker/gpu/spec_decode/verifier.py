@@ -33,13 +33,28 @@ class SpecDecodeVerifier:
     def verify_greedy(
         self, hidden_states: torch.Tensor, **kwargs: Any
     ) -> torch.Tensor | None:
-        """Target argmax token id of each logits row of `hidden_states`, or None."""
+        """Target argmax token id of each logits row of `hidden_states`, or None.
+
+        Called only when every request of the batch is greedy and nothing else
+        reads the logits; `hidden_states` holds the batch's logits rows."""
         return None
 
     def verify_sampled(
         self, hidden_states: torch.Tensor, num_speculative_steps: int, **kwargs: Any
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        """`(sampled, num_sampled, num_rejected)` of a decode verify step, or None."""
+        """`(sampled, num_sampled, num_rejected)` of a decode verify step, or None.
+
+        Called by `RejectionSampler.verify_sharded` for a decode batch (every
+        request carries `num_speculative_steps` drafts) with keyword arguments
+        `input_ids`, `positions`, `logits_indices`, `expanded_local_pos`,
+        `idx_mapping`, `seq_lens`, `prefill_len`, `temperature`, `seeds`,
+        `draft_logits` (the draft-logits cache as the drafter left it, None
+        for greedy drafts; `prepare_draft_logits` has not run, so a draft model
+        that `shards_draft_logits` holds only this rank's vocabulary columns),
+        `synthetic_rates` (conditional synthetic acceptance rates or None) and
+        `block_verification`. The outputs have the shapes and dtypes
+        of the stock rejection sampler's (`sampled` int64 `[num_reqs,
+        num_speculative_steps + 1]`, the counts int32 `[num_reqs]`)."""
         return None
 
 

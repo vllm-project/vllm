@@ -634,6 +634,19 @@ class CudaGraphManager:
         return self.breakable_cg_runner(**model_inputs)
 
 
+def store_output(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """`dst[:] = src`, skipped when the model already wrote `src` in place
+    (the same memory), so a captured graph ends without that copy."""
+    if (
+        dst.data_ptr() == src.data_ptr()
+        and dst.shape == src.shape
+        and dst.stride() == src.stride()
+        and dst.dtype == src.dtype
+    ):
+        return
+    dst.copy_(src)
+
+
 class ModelCudaGraphManager(CudaGraphManager):
     """CudaGraphManager with model-specific capture and hidden state management."""
 
@@ -710,6 +723,22 @@ class ModelCudaGraphManager(CudaGraphManager):
         def persistent_like(x: torch.Tensor) -> torch.Tensor:
             return x.new_empty((max(max_tokens, x.shape[0]), *x.shape[1:]))
 
+        # Persistent outputs the model state's captured steps write in place
+        # (`ModelState.graph_output_buffers`); empty unless a backend opts in.
+        sinks = model_state.graph_output_buffers() if self.is_last_pp_rank else {}
+
+        def sink_like(name: str, x: torch.Tensor) -> torch.Tensor:
+            sink = sinks.get(name)
+            if (
+                sink is not None
+                and sink.shape[0] >= max(max_tokens, x.shape[0])
+                and sink.shape[1:] == x.shape[1:]
+                and sink.dtype == x.dtype
+                and sink.device == x.device
+            ):
+                return sink
+            return persistent_like(x)
+
         def store_capture_output(
             desc: BatchExecutionDescriptor, model_output: Any
         ) -> None:
@@ -727,14 +756,15 @@ class ModelCudaGraphManager(CudaGraphManager):
                     hidden_states = model_output
                     aux_hidden_states = []
                 if self.hidden_states is None:
-                    self.hidden_states = persistent_like(hidden_states)
-                self.hidden_states[:num_tokens] = hidden_states
+                    self.hidden_states = sink_like("hidden_states", hidden_states)
+                store_output(self.hidden_states[:num_tokens], hidden_states)
                 if self.use_aux_hidden_state_outputs and not self.aux_hidden_states:
                     self.aux_hidden_states = [
-                        persistent_like(x) for x in aux_hidden_states
+                        sink_like(f"aux_hidden_states.{i}", x)
+                        for i, x in enumerate(aux_hidden_states)
                     ]
                 for i, aux in enumerate(aux_hidden_states):
-                    self.aux_hidden_states[i][:num_tokens] = aux
+                    store_output(self.aux_hidden_states[i][:num_tokens], aux)
             else:
                 # Non-last PP rank.
                 assert isinstance(model_output, IntermediateTensors)

@@ -179,6 +179,18 @@ class DSparkSpeculator(DFlashSpeculator):
         # A model's own sample_sequential kernels write the full-size cache.
         return not hasattr(self.model, "sample_sequential")
 
+    def prepare_draft_logits(self, idx_mapping: torch.Tensor) -> None:
+        """A draft model whose own drafting kernels write only this rank's
+        vocabulary columns of the replicated draft-logits cache
+        (`shards_draft_logits`) completes the rows of `idx_mapping`
+        (`gather_draft_logits`) before the stock rejection sampler reads them."""
+        if (
+            self.draft_logits is not None
+            and self.draft_logits.row_mapping is None
+            and getattr(self.model, "shards_draft_logits", False)
+        ):
+            self.model.gather_draft_logits(self.draft_logits.values, idx_mapping)
+
     def _sample_logits(
         self,
         logits: torch.Tensor,

@@ -219,6 +219,8 @@ def test_dflash_rejects_windowed_draft_layers_under_dcp(monkeypatch, draft_dcp_s
     )
     speculator = object.__new__(DFlashSpeculator)
     speculator.vllm_config = None
+    # load_model (stubbed above) would set the draft model; none is needed here.
+    speculator.model = None
     speculator.dcp_size = draft_dcp_size
     speculator.draft_attn_layer_names = set(layers)
 

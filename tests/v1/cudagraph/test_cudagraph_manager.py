@@ -518,6 +518,9 @@ def test_capture_inputs_match_execute_model(
         def __init__(self):
             self.dummy_embeds_calls = 0
 
+        def graph_output_buffers(self) -> dict[str, torch.Tensor]:
+            return {}  # ModelState's default: the stock output copies
+
         def dummy_inputs_embeds(self, n: int) -> torch.Tensor | None:
             self.dummy_embeds_calls += 1
             return embeds[:n] if state_embeds else None

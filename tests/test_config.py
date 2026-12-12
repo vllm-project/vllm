@@ -6657,3 +6657,32 @@ def test_mamba_config_restricts_prefix_cache_retention_interval(
     else:
         with pytest.raises(ValueError, match="must be 0 or None"):
             VllmConfig(model_config=model_config, cache_config=cache_config)
+@pytest.mark.parametrize("user_specified", [False, True])
+def test_draft_cache_dtype_override_keeps_block_size_origin(user_specified: bool):
+    """Overriding the draft's KV cache dtype rebuilds its CacheConfig, whose
+    validator would mark any copied block_size as user-specified. The draft
+    keeps the target's flag, so a draft backend need not support a block size
+    that is only a placeholder until the platform resolves it."""
+
+    @dataclass
+    class _Config:
+        cache_config: CacheConfig
+
+    target_cache_config = CacheConfig(block_size=64 if user_specified else None)
+    # As resolved by the platform for the target's (hybrid) attention backends.
+    target_cache_config.block_size = 1024
+    assert target_cache_config.user_specified_block_size == user_specified
+    spec = SimpleNamespace(
+        moe_backend=None,
+        attention_backend=None,
+        kv_cache_dtype="fp8",
+        apply_draft_eplb_overrides=lambda config: config,
+    )
+
+    draft = SpeculativeConfig.apply_draft_overrides(
+        spec, _Config(cache_config=target_cache_config)
+    )
+
+    assert draft.cache_config.cache_dtype == "fp8"
+    assert draft.cache_config.block_size == 1024
+    assert draft.cache_config.user_specified_block_size == user_specified

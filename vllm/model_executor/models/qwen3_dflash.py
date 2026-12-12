@@ -1041,6 +1041,12 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
 
     model_cls = DFlashQwen3Model
 
+    # Capability: with every draft layer windowed, the speculator combines and
+    # stores only the context rows a draft query can ever read (near each
+    # chunk end and prefix-hit point; see `window_context_rows`). Exact; off
+    # unless a draft model class opts in.
+    trims_unread_context_rows: bool = False
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
         speculative_config = vllm_config.speculative_config
@@ -1137,6 +1143,23 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         `SpeculativeConfig.prefill_context_kv_only`, the other draft weights
         are freed (see `DFlashSpeculator.free_unused_weights`)."""
         return self.model.context_kv_modules()
+
+    def combine_aux_rows(
+        self,
+        aux_hidden_states: list[torch.Tensor],
+        start: int,
+        end: int,
+        out: torch.Tensor,
+    ) -> None:
+        """`out[:] = combine_hidden_states(cat(aux)[start:end])`, the combine
+        of the speculator's eager context step. A subclass may override it with
+        the same math, e.g. reading adjacent column blocks without the concat
+        or sharding the projection over its TP group."""
+        out.copy_(
+            self.combine_hidden_states(
+                torch.cat([h[start:end] for h in aux_hidden_states], dim=-1)
+            )
+        )
 
     def combine_hidden_states(
         self,

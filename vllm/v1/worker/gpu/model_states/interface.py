@@ -211,13 +211,20 @@ class ModelState(ABC):
 
     def graph_output_buffers(self) -> dict[str, torch.Tensor]:
         """Persistent output buffers the captured graphs of this state write in
-        place (name -> tensor). Empty: the runner's stock output copies."""
+        place (name -> tensor): `"hidden_states"` and `"aux_hidden_states.<i>"`
+        for aux output `i`. The CUDA-graph runner keeps them as its persistent
+        outputs (each must hold every captured size's rows), so a captured step
+        that wrote them needs no output copy. Empty: the stock output copies."""
         return {}
 
-    def set_graph_output_sinks(self, sinks: dict[str, torch.Tensor]) -> None:
-        """Bind buffers the model's captured forward should write its outputs
-        into (from `graph_output_buffers` of a consumer). No-op by default."""
-        return None
+    def set_graph_output_sinks(self, sinks: dict[str, torch.Tensor]) -> bool:
+        """Offer buffers the model's captured forward should write its outputs
+        into, from a consumer of those outputs: `"aux_hidden_states"`, a
+        `[rows, num_aux * hidden_size]` buffer whose column block `i` takes aux
+        output `i` (e.g. the DFlash drafter's staged context rows). Returns
+        whether the state took them (and then reports them through
+        `graph_output_buffers`). False by default."""
+        return False
 
     @abstractmethod
     def prepare_inputs_embeds(

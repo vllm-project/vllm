@@ -160,6 +160,7 @@ from vllm.v1.worker.gpu.lora_utils import (
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.sample.batch_shard import (
@@ -191,6 +192,7 @@ from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
     get_drafter_hidden_states,
 )
+from vllm.v1.worker.gpu.spec_decode.verifier import get_spec_decode_verifier
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 from vllm.v1.worker.gpu.ubatch_utils import (
@@ -333,6 +335,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.use_aux_hidden_state_outputs = (
                 self.speculative_config.uses_aux_hidden_states
             )
+        # A KV producer releases a finished request's KV to remote readers once
+        # the step's output is processed. The drafter writes the draft's KV of
+        # the last prompt chunk after sampling, so a step that completes a
+        # prompt publishes its output only after the drafter.
+        kv_transfer_config = self.vllm_config.kv_transfer_config
+        self._output_after_drafter = (
+            self.speculator is not None
+            and kv_transfer_config is not None
+            and kv_transfer_config.is_kv_producer
+        )
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
@@ -1805,7 +1817,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
+            verified = self._verify_without_logits(
+                sample_hidden_states, input_batch, grammar_output
+            )
+            if verified is not None:
+                return verified, verified.num_sampled, verified.num_rejected
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
+
+        if (
+            global_input_batch.num_draft_tokens > 0
+            and self.rejection_sampler is not None
+            and self.speculator is not None
+        ):
+            # Draft logits a drafter left sharded across TP ranks are completed
+            # before the rejection sampler reads them (every rank, whole batch).
+            self.speculator.prepare_draft_logits(global_input_batch.idx_mapping)
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
@@ -1859,6 +1885,48 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         assert sampler_output is not None
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
+
+    def _verify_without_logits(
+        self,
+        sample_hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        grammar_output: GrammarOutput | None,
+    ) -> SamplerOutput | None:
+        """Verify a spec-decode batch without materializing the full-vocabulary
+        logits, when the target model explicitly opted in as a
+        `SpecDecodeVerifier`: from its target argmax when every request is
+        greedy (`verify_greedy`), else from its vocabulary-sharded logits
+        (`verify_sampled`). None: the stock logits + rejection sampler path.
+        Every condition is host state that all TP ranks share."""
+        rejection_sampler = self.rejection_sampler
+        if (
+            rejection_sampler is None
+            or self.speculator is None
+            or input_batch.num_draft_tokens == 0
+            or grammar_output is not None
+            or self.masked_token_ids is not None
+            or self.model_state.num_new_sampled_tokens_per_step != 1
+            # A model state that changes how logits are computed keeps them.
+            or type(self.model_state).compute_sample_logits
+            is not ModelState.compute_sample_logits
+        ):
+            return None
+        verifier = get_spec_decode_verifier(self.model)
+        if verifier is None:
+            return None
+        if rejection_sampler.can_verify_greedy(verifier, input_batch):
+            # Greedy verification needs only the target argmax of each row.
+            target_argmax = verifier.verify_greedy(sample_hidden_states)
+            if target_argmax is not None:
+                return rejection_sampler.verify_greedy(target_argmax, input_batch)
+        elif rejection_sampler.can_verify_sharded(verifier, input_batch):
+            return rejection_sampler.verify_sharded(
+                verifier,
+                sample_hidden_states,
+                input_batch,
+                self.speculator.draft_logits,
+            )
+        return None
 
     def postprocess_sampled(
         self,
@@ -2522,6 +2590,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch
                 )
+            if self._output_after_drafter and _completes_prompt(input_batch):
+                async_output.wait_for_stream(self.main_stream)
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
@@ -2747,3 +2817,16 @@ def sort_batch_req_ids(
         num,
     )
     return sorted(num_tokens_per_req, key=key)
+
+
+def _completes_prompt(input_batch: InputBatch) -> bool:
+    """Whether the step schedules some request's last prompt tokens."""
+    if not input_batch.has_prefill:
+        return False
+    num_reqs = input_batch.num_reqs
+    done = (
+        input_batch.num_computed_prefill_tokens_np[:num_reqs]
+        + input_batch.num_scheduled_tokens[:num_reqs]
+        >= input_batch.prefill_len_np[:num_reqs]
+    )
+    return bool((done & input_batch.is_prefilling_np[:num_reqs]).any())

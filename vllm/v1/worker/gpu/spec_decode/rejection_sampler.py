@@ -21,8 +21,10 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+    greedy_verify,
     rejection_sample,
 )
+from vllm.v1.worker.gpu.spec_decode.verifier import SpecDecodeVerifier
 
 # Cap on the FP32 target-logits buffer materialized by apply_sampling_params.
 # TODO(mgoin): Chunking is a workaround. The rejection kernels already upcast
@@ -434,6 +436,133 @@ class RejectionSampler:
             else None
         )
         return sampled, num_sampled, logprobs_tensors, sampling_mask_tensors
+
+    def _fast_verify_allowed(self, input_batch: InputBatch) -> bool:
+        """Batch conditions shared by both verifier paths: nothing reads or
+        changes the full-vocabulary logits besides verification itself. They
+        depend only on host state every TP rank shares, so all ranks take the
+        same path."""
+        sampler = self.sampler
+        idx = input_batch.idx_mapping_np
+        return (
+            input_batch.num_reqs > 0
+            and self.watermark_key is None
+            and not self.enable_adaptive_verification
+            and self.fly_window_size == 0
+            and not sampler.compute_nans
+            and not sampler.return_sampling_mask
+            and getattr(sampler, "trace_replay_state", None) is None
+            and not np.any(sampler.needs_logits_processing[idx])
+            # No logprobs and no logprob_token_ids: both need full-vocab logits.
+            and sampler.get_logprobs_dims(idx) is None
+        )
+
+    def can_verify_greedy(
+        self, verifier: SpecDecodeVerifier | None, input_batch: InputBatch
+    ) -> bool:
+        """Whether `verify_greedy` may verify this batch from the target
+        argmax of each logits row (`SpecDecodeVerifier.verify_greedy`): every
+        request is greedy and nothing else reads or changes the logits."""
+        return (
+            verifier is not None
+            and self._fast_verify_allowed(input_batch)
+            and bool(
+                np.all(
+                    self.sampler.sampling_states.temperature.np[
+                        input_batch.idx_mapping_np
+                    ]
+                    == 0.0
+                )
+            )
+        )
+
+    def can_verify_sharded(
+        self, verifier: SpecDecodeVerifier | None, input_batch: InputBatch
+    ) -> bool:
+        """Whether `verify_sharded` may hand this batch to the model's
+        `SpecDecodeVerifier.verify_sampled`, which verifies from its
+        vocabulary-sharded logits: a decode batch (every request carries
+        `num_speculative_steps` drafts) with no other logits processing and FP32
+        draws. Greedy and temperature > 0 requests are both allowed; the model
+        returns None for a batch it does not cover."""
+        num_reqs = input_batch.num_reqs
+        return (
+            verifier is not None
+            and self._fast_verify_allowed(input_batch)
+            and not self.sampler.use_fp64_gumbel
+            and np.array_equal(
+                input_batch.cu_num_logits_np,
+                np.arange(num_reqs + 1) * (self.num_speculative_steps + 1),
+            )
+        )
+
+    def verify_sharded(
+        self,
+        verifier: SpecDecodeVerifier,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        draft_logits: DraftLogitsCache | None,
+    ) -> SamplerOutput | None:
+        """The same output as `__call__` for a batch that passes
+        `can_verify_sharded`, from the model's `verify_sampled`. None: the model
+        has no fast path for these rows and launched nothing."""
+        if draft_logits is not None and draft_logits.row_mapping is not None:
+            # The model reads the draft logits by request state index.
+            return None
+        sampler = self.sampler
+        result = verifier.verify_sampled(
+            hidden_states,
+            self.num_speculative_steps,
+            input_ids=input_batch.input_ids,
+            positions=input_batch.positions,
+            logits_indices=input_batch.logits_indices,
+            expanded_local_pos=input_batch.expanded_local_pos,
+            idx_mapping=input_batch.idx_mapping,
+            seq_lens=input_batch.seq_lens,
+            prefill_len=sampler.req_states.prefill_len.gpu,
+            temperature=sampler.sampling_states.temperature.gpu,
+            seeds=sampler.sampling_states.seeds.gpu,
+            draft_logits=None if draft_logits is None else draft_logits.values,
+            synthetic_rates=self.synthetic_conditional_rates,
+            block_verification=self.use_block_verification,
+        )
+        if result is None:
+            return None
+        sampled, num_sampled, num_rejected = result
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
+
+    def verify_greedy(
+        self, target_argmax: torch.Tensor, input_batch: InputBatch
+    ) -> SamplerOutput:
+        """The same output as `__call__` for a batch that passes
+        `can_verify_greedy`, from the target argmax of each logits row."""
+        sampled, num_sampled, num_rejected = greedy_verify(
+            target_argmax,
+            input_batch.input_ids,
+            input_batch.positions,
+            input_batch.logits_indices,
+            input_batch.expanded_local_pos,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            input_batch.seq_lens,
+            self.sampler.req_states.prefill_len.gpu,
+            self.sampler.sampling_states.seeds.gpu,
+            self.num_speculative_steps,
+            self.synthetic_conditional_rates,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
 
     def __call__(
         self,

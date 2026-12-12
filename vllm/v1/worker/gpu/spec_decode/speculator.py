@@ -133,6 +133,13 @@ class BaseSpeculator(ABC):
         """Prepare draft-side watermarking before `propose`. No-op by default."""
         return
 
+    def prepare_draft_logits(self, idx_mapping: torch.Tensor) -> None:
+        """Complete the cached draft logits of the requests in `idx_mapping`
+        before the stock rejection sampler reads them (e.g. when the draft model
+        wrote only this TP rank's vocabulary columns). Runs on every rank for the
+        whole batch. No-op by default."""
+        return
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         """A new or resumed request was assigned request-state slot
         `req_index`, e.g. to reset per-slot state. No-op by default."""

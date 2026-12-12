@@ -149,7 +149,7 @@ def test_model_state_hooks_are_stock():
     assert ModelState.stage_step_inputs(state, object()) is None
     assert ModelState.prefetch_step_inputs(state, object()) is None
     assert ModelState.graph_output_buffers(state) == {}
-    assert ModelState.set_graph_output_sinks(state, {}) is None
+    assert ModelState.set_graph_output_sinks(state, {}) is False
 
 
 def test_attention_backend_warmup_default():

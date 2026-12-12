@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import inspect
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -14,6 +16,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
@@ -27,6 +30,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
     load_dflash_model,
+    window_context_rows,
     with_draft_dtype,
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
@@ -139,6 +143,20 @@ class DFlashSpeculator(DraftModelSpeculator):
                 dtype=vllm_config.model_config.dtype,
                 device=device,
             )
+        # Whether the target's captured steps write their aux hidden states
+        # straight into `_aux_staging` (set_attn, when the target's model state
+        # takes it as a graph output sink): no output copies, no concat.
+        self._aux_in_place = False
+        # Whether the draft model's combine_hidden_states writes into `out`
+        # (load_model): the FULL graph's context step then has no copy node.
+        self._combine_in_place = False
+        # Widest draft sliding window when the draft model trims the context rows
+        # it never reads (set_attn); None: every context row is combined/stored.
+        self._context_window: int | None = None
+        # Persistent (pinned host, device, event) staging of the kept row ids.
+        self._context_stage: tuple[torch.Tensor, torch.Tensor, torch.Event] | None = (
+            None
+        )
 
         # Per-mask-token sampling buffers. Flattened from (num_reqs, num_spec_tokens).
         max_num_sampled_tokens = self.max_num_reqs * self.num_speculative_steps
@@ -231,7 +249,14 @@ class DFlashSpeculator(DraftModelSpeculator):
         """The FULL graph's context step: combine the staged target hidden
         states, publish the context anchor and store the context K/V."""
         num_context = self._num_graph_context_tokens(num_reqs)
-        if self._aux_staging is not None:
+        if self._aux_staging is not None and self._combine_in_place:
+            # The combined rows land in place: no copy node in the graph.
+            # (.to is a no-op when the draft runs in the target's dtype.)
+            self.model.combine_hidden_states(
+                self._aux_staging[:num_context].to(self.dtype),
+                out=self.hidden_states[:num_context],
+            )
+        elif self._aux_staging is not None:
             self.hidden_states[:num_context].copy_(
                 self.model.combine_hidden_states(
                     self._aux_staging[:num_context].to(self.dtype)
@@ -317,6 +342,12 @@ class DFlashSpeculator(DraftModelSpeculator):
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
+        # The FULL graph's context step writes the combined rows in place when
+        # the draft model's combine_hidden_states takes `out`.
+        combine = getattr(self.model, "combine_hidden_states", None)
+        self._combine_in_place = (
+            combine is not None and "out" in inspect.signature(combine).parameters
+        )
         if self.dcp_size == 1:
             return
         # The default draft DCP is resolved from config; catch drafts whose built
@@ -391,6 +422,46 @@ class DFlashSpeculator(DraftModelSpeculator):
                         layer_names, self.model.get_draft_attn_causal()
                     )
                 }
+
+        self._context_window = self._draft_context_window(kv_cache_config)
+        self._bind_aux_staging(model_state)
+
+    def _draft_context_window(self, kv_cache_config: KVCacheConfig) -> int | None:
+        """The widest sliding window of the draft KV groups, when the draft model
+        trims the context rows no draft query can read
+        (`trims_unread_context_rows`) and every draft group is windowed; else
+        None (every context row is combined and stored)."""
+        if not getattr(self.model, "trims_unread_context_rows", False):
+            return None
+        windows: list[int] = []
+        for gid in self.draft_kv_cache_group_ids:
+            params = kv_cache_config.kv_cache_groups[gid].manager_config.params
+            if not isinstance(params, SlidingWindowManager.Params):
+                return None
+            if params.sliding_window <= 0:
+                return None
+            windows.append(params.sliding_window)
+        return max(windows) if windows else None
+
+    def _bind_aux_staging(self, model_state: ModelState) -> None:
+        """Offer the staged context rows to the target's model state as the
+        sink of its captured steps' aux hidden states
+        (`ModelState.set_graph_output_sinks`). A model state that does not
+        override the hook keeps the stock output copies and the staging as is."""
+        if (
+            self._aux_staging is None
+            or type(model_state).set_graph_output_sinks
+            is ModelState.set_graph_output_sinks
+        ):
+            return
+        # In place, every target capture size writes the staged rows.
+        capture = self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
+        staging = self._aux_staging
+        if capture > staging.shape[0]:
+            staging = staging.new_zeros((capture, staging.shape[1]))
+        if model_state.set_graph_output_sinks({"aux_hidden_states": staging}):
+            self._aux_staging = staging
+            self._aux_in_place = True
 
     @torch.inference_mode()
     def _run_model(
@@ -488,12 +559,29 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_graph_tokens and self._aux_staging is not None:
             assert aux_hidden_states
             start = min(num_tokens, num_graph_tokens)
-            torch.cat(
-                [h[:start] for h in aux_hidden_states],
-                dim=-1,
-                out=self._aux_staging[:start],
-            )
+            if not (
+                self._aux_in_place
+                and _staged_in_place(aux_hidden_states, self._aux_staging)
+            ):
+                torch.cat(
+                    [h[:start] for h in aux_hidden_states],
+                    dim=-1,
+                    out=self._aux_staging[:start],
+                )
+            # Else the target's captured step wrote them into the staged rows.
         if start == num_tokens:
+            return
+        combine_aux_rows = self._combine_aux_rows()
+        if aux_hidden_states and combine_aux_rows is not None:
+            # The draft model combines the rows itself, with the math of
+            # combine_hidden_states(cat(...)) (e.g. without the concat copy, or
+            # sharded over its TP group), writing them in place.
+            combine_aux_rows(
+                aux_hidden_states,
+                start,
+                num_tokens,
+                self.hidden_states[start:num_tokens],
+            )
             return
         if aux_hidden_states:
             hidden_states = self.model.combine_hidden_states(
@@ -504,6 +592,141 @@ class DFlashSpeculator(DraftModelSpeculator):
         else:
             hidden_states = last_hidden_states[start:num_tokens]
         self.hidden_states[start:num_tokens].copy_(hidden_states)
+
+    def _context_hit_alignment(self) -> int | None:
+        """Granularity at which a later request can resume from this step's
+        cached draft K/V (prefix caching or a KV connector), or None."""
+        cache = self.vllm_config.cache_config
+        if (
+            not cache.enable_prefix_caching
+            and self.vllm_config.kv_transfer_config is None
+        ):
+            return None
+        units = [
+            u
+            for u in (
+                getattr(cache, "cache_hit_alignment_tokens", None),
+                getattr(cache, "hash_block_size", None),
+                getattr(cache, "prefix_match_unit", None),
+                cache.block_size,
+            )
+            if isinstance(u, int) and u > 0
+        ]
+        return min(units) if units else 1
+
+    def _combine_aux_rows(self):
+        """The draft model's in-place `combine_aux_rows`, or None. It reads the
+        target's rows as they are, so it is skipped when the draft runs in
+        another dtype (DFlashSpeculatorConfig.resolve_draft_dtype): the
+        combine_hidden_states path casts them first."""
+        if self.dtype != self.vllm_config.model_config.dtype:
+            return None
+        return getattr(self.model, "combine_aux_rows", None)
+
+    def _window_context_rows(
+        self, input_batch: InputBatch, num_reqs: int
+    ) -> np.ndarray | None:
+        """The context rows to combine and store (`window_context_rows`), or
+        None for all. Only when the context anchor publishes nothing (it would
+        index the uncompacted rows) and without prefill context parallelism."""
+        if (
+            self._context_window is None
+            or self.pcp_manager is not None
+            or type(self).prepare_context_anchor
+            is not DFlashSpeculator.prepare_context_anchor
+        ):
+            return None
+        hit_alignment = self._context_hit_alignment()
+        rows = window_context_rows(
+            input_batch.query_start_loc_np[: num_reqs + 1],
+            input_batch.seq_lens_cpu_upper_bound[:num_reqs].numpy(),
+            self._context_window + self.num_speculative_steps + 1,
+            hit_alignment,
+        )
+        if rows is not None:
+            logger.info_once(
+                "%s: context rows outside the draft window skipped "
+                "(window %d, hit alignment %s): %d of %d rows kept",
+                self._speculator_name,
+                self._context_window,
+                hit_alignment,
+                rows.size,
+                int(input_batch.query_start_loc_np[num_reqs]),
+            )
+        return rows
+
+    def _stage_context_rows(self, rows: np.ndarray) -> torch.Tensor:
+        """`rows` on device, through persistent pinned / device buffers (stable
+        addresses); a buffer is reused once the previous step's copy is done."""
+        n = int(rows.size)
+        stage = self._context_stage
+        capturing = torch.cuda.is_current_stream_capturing()
+        if stage is None or stage[0].shape[0] < n:
+            cap = max(n, self.max_num_tokens)
+            stage = (
+                torch.empty(cap, dtype=torch.int64, pin_memory=True),
+                torch.empty(cap, dtype=torch.int64, device=self.device),
+                torch.Event(),
+            )
+            self._context_stage = stage
+        elif not capturing:
+            stage[2].synchronize()
+        host, dev, done = stage
+        host[:n].numpy()[:] = rows
+        dev[:n].copy_(host[:n], non_blocking=True)
+        if not capturing:
+            done.record()
+        return dev[:n]
+
+    def _store_context(
+        self,
+        input_batch: InputBatch,
+        num_reqs: int,
+        num_target_tokens: int,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_rejected: torch.Tensor | None,
+        dummy_run: bool,
+    ) -> None:
+        """Combine the target hidden states and store the context K/V: over
+        only the rows whose draft K/V can be read (long prefill chunks of a
+        sliding-window drafter that trims them), else over all rows.
+        `num_rejected` None (no query pass follows) publishes no context
+        anchor, as the stock no-draft path did."""
+        rows = (
+            None
+            if dummy_run or not aux_hidden_states
+            else self._window_context_rows(input_batch, num_reqs)
+        )
+        if rows is None:
+            self._store_hidden_states(
+                num_target_tokens, last_hidden_states, aux_hidden_states
+            )
+            if num_rejected is not None:
+                self.prepare_context_anchor(
+                    num_reqs, input_batch.query_start_loc, num_rejected
+                )
+            self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            return
+        assert aux_hidden_states
+        index = self._stage_context_rows(rows)
+        n = int(rows.size)
+        kept = gather_aux_rows(aux_hidden_states, index)
+        combine_aux_rows = self._combine_aux_rows()
+        if combine_aux_rows is not None:
+            combine_aux_rows(kept, 0, n, self.hidden_states[:n])
+        else:
+            self.hidden_states[:n].copy_(
+                self.model.combine_hidden_states(
+                    torch.cat(kept, dim=-1).to(self.dtype)
+                )
+            )
+        self.context_positions[:n].copy_(self.context_positions[index])
+        for i in range(self._context_slot_mappings.shape[0]):
+            self._context_slot_mappings[i, :n].copy_(
+                self._context_slot_mappings[i][index]
+            )
+        self._precompute_context_kv(0, n)
 
     def prepare_context_anchor(
         self,
@@ -668,10 +891,15 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
-            self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
+            self._store_context(
+                input_batch,
+                num_reqs,
+                num_target_tokens,
+                last_hidden_states,
+                aux_hidden_states,
+                None,
+                dummy_run,
             )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run)
             return self.draft_tokens[:num_reqs]
 
         batch_sync, num_batch_tokens = (
@@ -711,13 +939,15 @@ class DFlashSpeculator(DraftModelSpeculator):
                 dummy_run,
             )
         else:
-            self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
+            self._store_context(
+                input_batch,
+                num_reqs,
+                num_target_tokens,
+                last_hidden_states,
+                aux_hidden_states,
+                num_rejected,
+                dummy_run,
             )
-            self.prepare_context_anchor(
-                num_reqs, input_batch.query_start_loc, num_rejected
-            )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run)
 
         is_full_cudagraph = batch_desc.cg_mode == CUDAGraphMode.FULL
         # During FULL cudagraph with a model that supports decode metadata updates,
@@ -757,6 +987,66 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
 
         return self.draft_tokens[:num_reqs]
+
+
+@triton.jit
+def _gather_rows_kernel(
+    out_ptr, out_stride, src_ptr, src_stride, index_ptr, width, BLOCK: tl.constexpr
+):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < width
+    src_row = tl.load(index_ptr + row).to(tl.int64)
+    vals = tl.load(src_ptr + src_row * src_stride + cols, mask=mask)
+    tl.store(out_ptr + row.to(tl.int64) * out_stride + cols, vals, mask=mask)
+
+
+def gather_aux_rows(
+    aux_hidden_states: list[torch.Tensor], index: torch.Tensor
+) -> list[torch.Tensor]:
+    """`[h[index] for h in aux_hidden_states]` as adjacent column blocks of
+    one row-major buffer, so a draft model's fc can read them without a concat
+    (`torch.cat(views, dim=-1)` equals that buffer)."""
+    h0 = aux_hidden_states[0]
+    n, width, count = index.numel(), h0.shape[-1], len(aux_hidden_states)
+    packed = h0.new_empty((n, count * width))
+    views = [packed[:, i * width : (i + 1) * width] for i in range(count)]
+    if n == 0:
+        return views
+    # One program per row (and column block): whole-row loads in flight.
+    block = min(triton.next_power_of_2(width), 8192)
+    grid = (n, triton.cdiv(width, block))
+    for h, out in zip(aux_hidden_states, views):
+        assert h.dim() == 2 and h.stride(1) == 1 and h.shape[-1] == width
+        assert h.dtype == h0.dtype
+        _gather_rows_kernel[grid](
+            out,
+            out.stride(0),
+            h,
+            h.stride(0),
+            index,
+            width,
+            BLOCK=block,
+            num_warps=8,
+        )
+    return views
+
+
+def _staged_in_place(aux: list[torch.Tensor], staging: torch.Tensor) -> bool:
+    """Whether the aux hidden states are the column blocks of `staging` (rows
+    from 0), i.e. the target's captured step wrote them in place."""
+    if not isinstance(aux, (list, tuple)) or not aux:
+        return False
+    width = aux[0].shape[-1]
+    step = width * staging.element_size()
+    return len(aux) * width == staging.shape[1] and all(
+        h.dim() == 2
+        and h.shape[1] == width
+        and h.dtype == staging.dtype
+        and h.stride() == (staging.stride(0), 1)
+        and h.data_ptr() == staging.data_ptr() + i * step
+        for i, h in enumerate(aux)
+    )
 
 
 # Extra programs that pad the buffers past the batch (up to max_num_tokens).
