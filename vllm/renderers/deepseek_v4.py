@@ -38,7 +38,12 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
         )
 
     def _apply_chat_template(self, *args, **kwargs):
-        return self.get_tokenizer().apply_chat_template(*args, **kwargs), None
+        tokenizer = self.get_tokenizer()
+        if getattr(tokenizer, "_tokenizer", None) is not None:
+            # A caller's tokenize=False would return text that the engine
+            # tokenizes again, making reserved tokens in client text special.
+            kwargs["tokenize"] = True
+        return tokenizer.apply_chat_template(*args, **kwargs), None
 
     def _build_prompt(self, rendered, mm_data, mm_uuids) -> DictPrompt:
         prompt_raw, image_order = rendered
