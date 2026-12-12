@@ -236,6 +236,9 @@ def _rel_prefill_kernel(
     BlockTable,
     SeqLens,
     CuSeqlensQ,
+    Gate,
+    Sink,
+    Res,
     scale_log2,
     num_reqs,
     num_splits,
@@ -254,6 +257,9 @@ def _rel_prefill_kernel(
     stride_oh,
     stride_lh,
     stride_table,
+    stride_gate,
+    stride_sink,
+    stride_res,
     GROUP: tl.constexpr,
     D: tl.constexpr,
     PAGE: tl.constexpr,
@@ -262,6 +268,8 @@ def _rel_prefill_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BAND: tl.constexpr = False,
+    FAST: tl.constexpr = False,
+    GATED: tl.constexpr = False,
 ):
     # Query tiles of `_rel_attention_kernel` for prefill chunks: the output
     # and natural-log LSE, or with `num_splits` > 1 program `tile *
@@ -276,7 +284,12 @@ def _rel_prefill_kernel(
     # layers run the key blocks that every row sees before the first row's
     # table start without masks or bias loads. `BAND`: a full layer's table
     # read as a window (`far_band_attention`): keys past the window are
-    # masked here, the table holds 0 for them.
+    # masked here, the table holds 0 for them. `FAST` (window and band
+    # launches): the bias tile is the QK MFMA's accumulator, in units of the
+    # unscaled logits, and the probabilities are rounded to bf16 without a
+    # NaN check (they are never NaN). `GATED` (one split): write
+    # `gate_sink`'s bf16 `(T, H * D)` output to `Res` instead of `Out` and
+    # `Lse`.
     BLOCK_Q: tl.constexpr = BLOCK_M // GROUP
     PAGED_SCALAR: tl.constexpr = PAGE % BLOCK_N == 0
     kv_head = tl.program_id(1)
@@ -390,7 +403,8 @@ def _rel_prefill_kernel(
                 key_valid[:, None],
                 other=0.0,
             )
-        s = tl.dot(q, tl.trans(k)) * scale_log2
+        if not FAST:
+            s = tl.dot(q, tl.trans(k)) * scale_log2
         col = keys[None, :] - key0[:, None]
         bias = tl.load(
             bias_base + (bias_off[:, None] + keys[None, :]),
@@ -402,7 +416,11 @@ def _rel_prefill_kernel(
         if BAND:
             dist = (past + q_idx)[:, None] - keys[None, :]
             bias = tl.where(dist > WINDOW, float("-inf"), bias)
-        s = s + bias * 1.4426950408889634
+        if FAST:
+            s = tl.dot(q, tl.trans(k), bias * (1.4426950408889634 / scale_log2))
+            s = s * scale_log2
+        else:
+            s = s + bias * 1.4426950408889634
         m_new = tl.maximum(m_i, tl.max(s, 1))
         # Rows without a live key so far keep m = -inf: no -inf - -inf.
         m_ref = tl.where(m_new == float("-inf"), 0.0, m_new)
@@ -422,23 +440,62 @@ def _rel_prefill_kernel(
                 key_valid[:, None],
                 other=0.0,
             )
-        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        if FAST:
+            pv = _bf16_rne(p)
+        else:
+            pv = p.to(v.dtype)
+        acc = acc * alpha[:, None] + tl.dot(pv, v)
         m_i = m_new
 
     has_keys = l_i > 0.0
     out = acc / tl.where(has_keys, l_i, 1.0)[:, None]
-    row0 = tok0 + split * num_tokens
-    tl.store(
-        Out
-        + row0 * stride_ot
-        + (r_tok * stride_ot + head * stride_oh)[:, None]
-        + d[None, :],
-        out.to(Out.dtype.element_ty),
-        row_valid[:, None],
-    )
     lse = tl.where(has_keys, m_i + tl.math.log2(l_i), float("-inf"))
-    lse_scale = tl.where(num_splits > 1, 1.0, 0.6931471805599453)
-    tl.store(Lse + row0 + (head * stride_lh + r_tok), lse * lse_scale, row_valid)
+    if GATED:
+        # `_gate_sink_kernel`'s arithmetic on the same fp32 values; the select
+        # keeps the natural-log LSE rounded before the sink is subtracted.
+        lse_n = tl.where(row_valid, lse * 0.6931471805599453, 0.0)
+        gate = tl.load(
+            Gate
+            + tok0 * stride_gate
+            + (r_tok * stride_gate + head * D)[:, None]
+            + d[None, :],
+            row_valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        sink = tl.load(
+            Sink + tok0 * stride_sink + r_tok * stride_sink + head, row_valid, other=0.0
+        ).to(tl.float32)
+        out = out * _sigmoid(gate)
+        out = out * _sigmoid(lse_n - sink)[:, None]
+        tl.store(
+            Res
+            + tok0 * stride_res
+            + (r_tok * stride_res + head * D)[:, None]
+            + d[None, :],
+            out.to(Res.dtype.element_ty),
+            row_valid[:, None],
+        )
+    else:
+        row0 = tok0 + split * num_tokens
+        tl.store(
+            Out
+            + row0 * stride_ot
+            + (r_tok * stride_ot + head * stride_oh)[:, None]
+            + d[None, :],
+            out.to(Out.dtype.element_ty),
+            row_valid[:, None],
+        )
+        lse_scale = tl.where(num_splits > 1, 1.0, 0.6931471805599453)
+        tl.store(Lse + row0 + (head * stride_lh + r_tok), lse * lse_scale, row_valid)
+
+
+@triton.jit
+def _bf16_rne(x):
+    # fp32 to bf16, round to nearest even, for values that are not NaN: the
+    # same bits as `.to(tl.bfloat16)` without its NaN select.
+    bits = x.to(tl.uint32, bitcast=True)
+    bits = bits + 0x7FFF + ((bits >> 16) & 1)
+    return (bits >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
 
 
 def rel_attention(
@@ -579,6 +636,30 @@ def gated_rel_attention(
             True,
             block_s=_PREFILL_MAX_SPLITS,
         )
+        return
+    if window >= 0:
+        # Window layers: the gate and sink in the kernel's epilogue.
+        if nt:
+            _check_sheared_bias(sheared_bias, q)
+            _launch_prefill(
+                q[:nt],
+                key_cache,
+                value_cache,
+                sheared_bias[: nt + 128],
+                result,
+                result,
+                block_table,
+                cache_seqlens,
+                cu_seqlens_q,
+                max_seqlen_q,
+                softmax_scale,
+                window,
+                gate=gate,
+                sinks=sinks,
+                result=result,
+            )
+        if nt < num_tokens:
+            result[nt:].zero_()
         return
     out = q.new_empty(q.shape, dtype=torch.float32)
     lse = q.new_empty((num_heads, num_tokens), dtype=torch.float32)
@@ -1134,13 +1215,22 @@ def _launch_prefill(
     num_splits: int = 1,
     num_tokens: int = 0,
     band: bool = False,
+    gate: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+    result: torch.Tensor | None = None,
 ) -> None:
     """Launch `_rel_prefill_kernel` over query tiles of `BLOCK_M // group`
     tokens, each with `num_splits` programs over chunks of its keys (the
     partials' rows per split: `num_tokens`). One tile size for every query
     length: a shorter one for short queries would be a kernel variant first
-    compiled mid-serving."""
+    compiled mid-serving. With `result` (window layers, one split) the
+    kernel writes `gate_sink`'s output there; `out` and `lse` are unused."""
     num_heads, head_dim = q.shape[1:]
+    gated = result is not None
+    assert not gated or (window >= 0 and num_splits == 1 and not band)
+    if gated:
+        assert gate is not None and sinks is not None and result.is_contiguous()
+        assert gate.stride(1) == sinks.stride(1) == 1
     page, num_kv_heads = key_cache.shape[1:3]
     group = num_heads // num_kv_heads
     block_m = _PREFILL_BLOCK_M
@@ -1160,6 +1250,9 @@ def _launch_prefill(
         block_table,
         cache_seqlens,
         cu_seqlens_q,
+        gate if gated else q,
+        sinks if gated else q,
+        result if gated else q,
         softmax_scale * _LOG2E,
         cache_seqlens.shape[0],
         num_splits,
@@ -1178,6 +1271,9 @@ def _launch_prefill(
         out.stride(1),
         lse.stride(0),
         block_table.stride(0),
+        gate.stride(0) if gated else 0,
+        sinks.stride(0) if gated else 0,
+        result.stride(0) if gated else 0,
         GROUP=group,
         D=head_dim,
         PAGE=page,
@@ -1186,6 +1282,8 @@ def _launch_prefill(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BAND=band,
+        FAST=window >= 0,
+        GATED=gated,
         num_warps=4,
         num_stages=1,
         waves_per_eu=2,

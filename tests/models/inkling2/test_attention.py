@@ -846,6 +846,55 @@ def test_inkling2_gated_rel_attention_zeroes_padding(window_left):
 
 
 @requires_rocm
+@pytest.mark.parametrize("num_padding", [0, 5])
+@pytest.mark.parametrize(
+    "seqs",
+    [
+        [(1, 3000)],
+        [(43, 43)],
+        [(300, 2400)],
+        [(2000, 6000)],
+        [(17, 17), (40, 2040), (300, 3300), (1000, 1000)],
+        [(1000, 5000), (300, 300), (40, 1064), (17, 2000)],
+    ],
+    ids=["one-row", "first-chunk", "later-chunk", "chunk", "short-long", "long-short"],
+)
+@torch.inference_mode()
+def test_inkling2_prefill_window_gated(seqs, num_padding):
+    """Window-layer prefill applies the gate and sink in the attention
+    kernel's epilogue, with the relative bias as the QK MFMA's accumulator:
+    first and later chunks, batches of short and long requests, and padding
+    that comes out zero."""
+    from vllm.models.inkling2.amd.ops.attention import gated_rel_attention
+
+    torch.manual_seed(0)
+    window = REL_EXTENT - 1
+    batch = _paged_batch(seqs, 24, 8, 16, num_padding=num_padding)
+    out = torch.full_like(batch.gate, float("nan"))
+    gated_rel_attention(
+        batch.q,
+        batch.key_cache,
+        batch.value_cache,
+        shear_rel_logits(batch.rel_logits, seqs, 128, True),
+        batch.gate,
+        batch.sinks,
+        out,
+        block_table=batch.block_table,
+        cache_seqlens=batch.seq_lens,
+        cu_seqlens_q=batch.cu_seqlens_q,
+        max_seqlen_q=max(q_len for q_len, _ in seqs),
+        num_actual_tokens=batch.num_tokens,
+        softmax_scale=HEAD_DIM**-0.5,
+        window=window,
+    )
+    nt = batch.num_tokens
+    expected = _gated_reference(batch, seqs, window)
+    assert not torch.isnan(out).any()
+    torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
+    assert (out[nt:] == 0).all()
+
+
+@requires_rocm
 @pytest.mark.parametrize("num_splits", [None, 2, 3, 16])
 @pytest.mark.parametrize(
     "seqs",
