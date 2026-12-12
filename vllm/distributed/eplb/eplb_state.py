@@ -448,20 +448,31 @@ class EplbState:
         """
         Event to signal when a new rearrangement is needed for the async thread.
         """
+        self.rearrange_epoch = 0
+        self.rearrange_cpu_group: ProcessGroup | None = None
         self.ft_reset_epoch: int = 0
         """
-        Incremented by FT recovery (reset_eplb_async_state). The async worker
-        snapshots it when a transfer cycle starts; a change in the value means
-        a recovery happened, so the cycle is abandoned.
+        Incremented by FT recovery (reset_eplb_async_state). rearrange()
+        snapshots it when it signals the async worker; a change in the value
+        means a recovery happened, so the cycle is abandoned.
         """
         self.async_worker: threading.Thread | None = None
         """
         Background thread handling async transfers.
         """
         self.async_worker_stop = threading.Event()
-        self.async_worker_error: Exception | None = None
+        self.async_worker_fatal_error: Exception | None = None
         """
-        Exception that stopped the async worker thread, if any.
+        Exception that ended the async worker thread. Nothing restarts the
+        thread, so the error is never cleared: step() raises on every rank at
+        each rearrangement, also after an FT retry.
+        """
+        self.async_worker_recoverable_error: tuple[Exception, int] | None = None
+        """
+        Fault tolerance only: the last exception that the async worker thread
+        survived, with the `ft_reset_epoch` of its cycle. step() raises on
+        every rank until FT recovery clears it. An error with an older epoch
+        is stale: its cycle was interrupted by a recovery.
         """
         self.device_index: int | None = None
         """
@@ -1237,6 +1248,12 @@ class EplbState:
                 eplb_model_state.rebalanced = True
         # Signal async thread to start transferring layers
         if self.is_async and (not is_profile):
+            # Preserve the rearrangement epoch and group until the worker has
+            # read them. A second record must leave the pending signal intact.
+            self.rearrange_event.ensure_unrecorded()
+            self.rearrange_epoch = self.ft_reset_epoch
+            if self.parallel_config.enable_fault_tolerance:
+                self.rearrange_cpu_group = get_eplb_group().cpu_group
             self.rearrange_event.record()
         return None
 
@@ -1315,9 +1332,17 @@ class EplbState:
                 )
 
     def _all_ranks_result_ready(self, model_state: EplbModelState) -> bool:
+        # Both errors are set if the worker thread ends before the FT reset
+        # that follows a recoverable error. The fatal one outlasts the reset,
+        # so it goes first.
+        error = self.async_worker_fatal_error
+        if error is None and (recoverable := self.async_worker_recoverable_error):
+            recoverable_error, reset_epoch = recoverable
+            if reset_epoch == self.ft_reset_epoch:
+                error = recoverable_error
         flags = torch.tensor(
             (
-                int(self.async_worker_error is not None),
+                int(error is not None),
                 int(model_state.pending_result is None),
             ),
             dtype=torch.int32,
@@ -1329,7 +1354,7 @@ class EplbState:
         if num_failed:
             raise RuntimeError(
                 "Async EPLB worker failed on at least one rank; see the worker logs."
-            ) from self.async_worker_error
+            ) from error
         return num_pending == 0
 
     def _allreduce_list(self, tensor_list: list[torch.Tensor]) -> list[torch.Tensor]:

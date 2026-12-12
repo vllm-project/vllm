@@ -312,6 +312,9 @@ class _EplbTestGroup:
 
 
 class _EplbTestEvent:
+    def ensure_unrecorded(self) -> None:
+        pass
+
     def record(self, stream: torch.Stream | None = None) -> None:
         pass
 

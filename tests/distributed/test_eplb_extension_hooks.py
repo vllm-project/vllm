@@ -45,6 +45,7 @@ from vllm.distributed.eplb.rebalance_execute import AsyncEplbLayerResult, transf
 from vllm.distributed.parallel_state import get_ep_group, get_eplb_group
 from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform, PlatformEnum
+from vllm.v1.worker.sentinel.eplb_redistribute import reset_eplb_async_state
 
 
 class _Platform(Platform):
@@ -208,6 +209,9 @@ class _ExpertModel(torch.nn.Module):
         )
         self.expert_weights = [[self.weight]]
         self.num_moe_layers = 1
+        self.num_logical_experts = 4
+        self.num_physical_experts = 4
+        self.num_expert_groups = 1
 
 
 class _ModelState(EplbModelState):
@@ -235,9 +239,9 @@ class _ModelState(EplbModelState):
 class _State(EplbState):
     model_state_cls = _ModelState
 
-    def __init__(self, policy=None):
+    def __init__(self, policy=None, device="cpu"):
         self.selected_policy = policy or DefaultEplbPolicy()
-        super().__init__(ParallelConfig(), torch.device("cpu"))
+        super().__init__(ParallelConfig(), torch.device(device))
 
     def create_policy(self):
         return self.selected_policy
@@ -414,7 +418,9 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
 
         def transfer():
             try:
-                _transfer_cycle(state, None, False)
+                _transfer_cycle(
+                    state, None, False, state.ft_reset_epoch, get_eplb_group().cpu_group
+                )
             except Exception as error:
                 errors.append(error)
             finally:
@@ -465,7 +471,7 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
                     assert len(errors) == 1, errors
                     assert isinstance(errors[0], EplbPolicyProcessError), errors
                     assert model.rebalanced
-                    state.async_worker_error = errors[0]
+                    state.async_worker_fatal_error = errors[0]
                     state.expert_rearrangement_step_interval = 3000
                     with pytest.raises(RuntimeError, match="Async EPLB worker failed"):
                         state.step(is_dummy=True)
@@ -525,9 +531,7 @@ def test_shutdown_cancels_inflight_and_idle_rebalance(cpu_group, in_flight):
     worker.start()
     try:
         if in_flight:
-            model.rebalanced = True
-            model.eplb_stats = EplbStats(torch.tensor([[9, 1, 2, 1]]), 4, 1, 1, 1)
-            state.rearrange_event.record()
+            state.rearrange(use_last_expert_load=True)
             deadline = time.monotonic() + 10
             while model.pending_result is None:
                 assert time.monotonic() < deadline
@@ -578,7 +582,189 @@ def test_ft_reset_skips_subsequent_model_planning_and_retired_group(
         monkeypatch.setattr(get_eplb_group(), "cpu_group", object())
 
     draft.communicator.execute = reset_mid_transfer
-    _transfer_cycle(state, None, False)
+    _transfer_cycle(
+        state, None, False, state.ft_reset_epoch, get_eplb_group().cpu_group
+    )
     assert calls == [8]
     assert draft.pending_result is None
     assert target.pending_result is None
+
+
+def _wait_for(condition) -> None:
+    """Turn a hang of the async worker into a failure."""
+    deadline = time.monotonic() + 60
+    while not condition():
+        assert time.monotonic() < deadline, "the async worker did not get there"
+        time.sleep(0.005)
+
+
+@pytest.fixture
+def ft_async_eplb(cpu_group, request):
+    """Start single-rank async EPLB under fault tolerance on real expert
+    weights. Every step() starts a rearrangement unless one is in progress.
+    """
+    fail = getattr(request, "param", False)
+
+    class Policy(DefaultEplbPolicy):
+        """Plans a placement that moves every expert, or fails."""
+
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            if fail:
+                raise ValueError("injected policy failure")
+            return old_global_expert_indices.flip(-1)
+
+    state = _State(Policy(), current_platform.device_type)
+    if state.device_index is None:
+        pytest.skip("async EPLB needs a CUDA or XPU device")
+    state.parallel_config.enable_fault_tolerance = True
+    state.is_async = True
+    model_state = _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
+    state.model_states["test"] = model_state
+    state.expert_load_window_size = len(model_state.expert_load_window)
+    state.expert_rearrangement_step_interval = 1
+    state.start_async_loop()
+    yield state, model_state
+    state.stop_async_loop()
+
+
+def _fail_next_transfer(model_state, before_failing=lambda: None):
+    """Make the worker's next expert transfer raise the returned error."""
+    failure = RuntimeError("injected transfer failure")
+    communicator = model_state.communicator
+    execute = communicator.execute
+
+    def fail():
+        communicator.execute = execute
+        before_failing()
+        raise failure
+
+    communicator.execute = fail
+    return failure
+
+
+def _complete_rearrangement(state, model_state):
+    """Start a rearrangement and apply it to the expert weights."""
+    weights = model_state.model.weight.detach().clone()
+    placement = model_state.physical_to_logical_map.clone()
+    state.step()
+    _wait_for(lambda: model_state.pending_result is not None)
+    state.step()
+    torch.testing.assert_close(model_state.physical_to_logical_map, placement.flip(-1))
+    assert torch.equal(model_state.model.weight, weights.flip(0))
+
+
+def test_fault_tolerance_recovers_async_eplb_after_worker_failure(ft_async_eplb):
+    """Under fault tolerance a worker failure must reach step(), or EPLB stalls
+    silently with every rank waiting for the failed layer. The worker thread
+    survives, so after the FT reset the next rearrangement runs to completion.
+    """
+    state, model_state = ft_async_eplb
+    failure = _fail_next_transfer(model_state)
+    state.step()
+    _wait_for(lambda: state.async_worker_recoverable_error is not None)
+    with pytest.raises(RuntimeError) as exc_info:
+        state.step()
+    assert exc_info.value.__cause__ is failure
+
+    reset_eplb_async_state(state)
+    assert state.async_worker_recoverable_error is None
+    _complete_rearrangement(state, model_state)
+
+
+def test_fault_tolerance_reset_drops_the_late_error_of_a_running_async_eplb_cycle(
+    ft_async_eplb,
+):
+    """FT recovery does not wait for a transfer cycle blocked on a failed peer.
+    The cycle ends after the reset with an error, which must not fault the
+    recovered engine at its next rearrangement.
+    """
+    state, model_state = ft_async_eplb
+    blocked, release = threading.Event(), threading.Event()
+
+    def block():
+        blocked.set()
+        release.wait()
+
+    _fail_next_transfer(model_state, block)
+    state.step()
+    try:
+        assert blocked.wait(60)
+        reset_eplb_async_state(state)
+    finally:
+        release.set()
+
+    _complete_rearrangement(state, model_state)
+    assert state.async_worker_recoverable_error is None
+
+
+@pytest.mark.parametrize("wait_fails", [False, True], ids=["queued", "wait-fails"])
+def test_async_eplb_keeps_original_rearrangement_epoch(
+    cpu_group, monkeypatch, caplog, wait_fails
+):
+    """A reset invalidates a queued signal and suppresses its late wait error."""
+    waiting, release = threading.Event(), threading.Event()
+    plans = []
+
+    class FailingDeviceEvent(torch.Event):
+        def wait(self, stream=None):
+            super().wait(stream)
+            if not waiting.is_set():
+                waiting.set()
+                assert release.wait(10)
+                raise RuntimeError("injected device wait failure")
+
+    class Policy(DefaultEplbPolicy):
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            plans.append(stats)
+            return old_global_expert_indices.flip(-1)
+
+    if wait_fails:
+        monkeypatch.setattr(torch, "Event", FailingDeviceEvent)
+    state = _State(Policy())
+    state.parallel_config.enable_fault_tolerance = True
+    state.is_async = True
+    model = _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
+    state.model_states["test"] = model
+    state.expert_load_window_size = len(model.expert_load_window)
+    state.expert_rearrangement_step_interval = 1
+    worker = threading.Thread(target=transfer_run_periodically, args=(state, None))
+    try:
+        state.step()
+        if wait_fails:
+            worker.start()
+            assert waiting.wait(10)
+        reset_eplb_async_state(state)
+        if wait_fails:
+            release.set()
+            expected_log = "continuing under fault tolerance"
+        else:
+            worker.start()
+            expected_log = "coordinated stop"
+        _wait_for(lambda: expected_log in caplog.text)
+        _complete_rearrangement(state, model)
+        assert len(plans) == 1
+    finally:
+        release.set()
+        state.async_worker_stop.set()
+        if worker.ident is not None:
+            worker.join(timeout=10)
+            assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("ft_async_eplb", [True], indirect=True, ids=["policy_fails"])
+def test_fault_tolerance_reset_keeps_the_error_that_ended_the_async_eplb_worker(
+    ft_async_eplb,
+):
+    """A policy process failure ends the worker thread even under fault
+    tolerance, and nothing restarts it. The FT reset must keep the error, so
+    step() raises it at the next rearrangement instead of reporting a healthy
+    EPLB with no worker.
+    """
+    state, _ = ft_async_eplb
+    state.step()
+    _wait_for(lambda: state.async_worker_fatal_error is not None)
+    reset_eplb_async_state(state)
+    state.step()
+    with pytest.raises(RuntimeError) as exc_info:
+        state.step()
+    assert isinstance(exc_info.value.__cause__, EplbPolicyProcessError)
