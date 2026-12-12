@@ -13,11 +13,8 @@ from typing import Any
 import torch  # noqa
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.system_utils import find_loaded_library
-
-logger = init_logger(__name__)
 
 # === export types and functions from cudart to Python ===
 # for the original cudart definition, please check
@@ -31,7 +28,7 @@ class cudaIpcMemHandle_t(ctypes.Structure):
     _fields_ = [("internal", ctypes.c_byte * 128)]
 
 
-@dataclass
+@dataclass(slots=True)
 class Function:
     name: str
     restype: Any
@@ -66,7 +63,7 @@ class CudaRTLibrary:
             cudaError_t,
             [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, cudaMemcpyKind],
         ),
-        # cudaError_t cudaIpcGetMemHandle ( cudaIpcMemHandle_t* handle, void* devPtr ) # noqa
+        # cudaError_t cudaIpcGetMemHandle ( cudaIpcMemHandle_t* handle, void* devPtr )
         Function(
             "cudaIpcGetMemHandle",
             cudaError_t,
@@ -78,6 +75,8 @@ class CudaRTLibrary:
             cudaError_t,
             [ctypes.POINTER(ctypes.c_void_p), cudaIpcMemHandle_t, ctypes.c_uint],
         ),
+        # cudaError_t cudaIpcCloseMemHandle ( void* devPtr )
+        Function("cudaIpcCloseMemHandle", cudaError_t, [ctypes.c_void_p]),
         # cudaError_t cudaHostRegister ( void* ptr, size_t size, unsigned int flags )
         Function(
             "cudaHostRegister",
@@ -86,11 +85,19 @@ class CudaRTLibrary:
         ),
         # cudaError_t cudaHostUnregister ( void* ptr )
         Function("cudaHostUnregister", cudaError_t, [ctypes.c_void_p]),
+        # cudaError_t cudaHostAlloc ( void** pHost, size_t size, unsigned int flags )
+        Function(
+            "cudaHostAlloc",
+            cudaError_t,
+            [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint],
+        ),
+        # cudaError_t cudaFreeHost ( void* ptr )
+        Function("cudaFreeHost", cudaError_t, [ctypes.c_void_p]),
         # cudaError_t cudaGetLastError ( void )
         Function("cudaGetLastError", cudaError_t, []),
     ]
 
-    # https://rocm.docs.amd.com/projects/HIPIFY/en/latest/tables/CUDA_Runtime_API_functions_supported_by_HIP.html # noqa
+    # https://rocm.docs.amd.com/projects/HIPIFY/en/latest/tables/CUDA_Runtime_API_functions_supported_by_HIP.html
     cuda_to_hip_mapping = {
         "cudaSetDevice": "hipSetDevice",
         "cudaDeviceSynchronize": "hipDeviceSynchronize",
@@ -102,8 +109,11 @@ class CudaRTLibrary:
         "cudaMemcpy": "hipMemcpy",
         "cudaIpcGetMemHandle": "hipIpcGetMemHandle",
         "cudaIpcOpenMemHandle": "hipIpcOpenMemHandle",
+        "cudaIpcCloseMemHandle": "hipIpcCloseMemHandle",
         "cudaHostRegister": "hipHostRegister",
         "cudaHostUnregister": "hipHostUnregister",
+        "cudaHostAlloc": "hipHostMalloc",
+        "cudaFreeHost": "hipHostFree",
         "cudaGetLastError": "hipGetLastError",
     }
 
@@ -158,6 +168,21 @@ class CudaRTLibrary:
     def cudaSetDevice(self, device: int) -> None:
         self.CUDART_CHECK(self.funcs["cudaSetDevice"](device))
 
+    def cudaStreamCreateWithFlags(self, flags: int) -> int:
+        """Create a stream on the current device; returns its raw handle.
+
+        Only used under NVIDIA Confidential Computing, so unlike
+        `exported_functions` it is resolved on use: ROCm and non-CC processes
+        never look it up.
+        """
+        create = self.lib.cudaStreamCreateWithFlags
+        create.restype = cudaError_t
+        create.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint]
+        stream = ctypes.c_void_p()
+        self.CUDART_CHECK(create(ctypes.byref(stream), flags))
+        assert stream.value is not None
+        return stream.value
+
     def cudaDeviceSynchronize(self) -> None:
         self.CUDART_CHECK(self.funcs["cudaDeviceSynchronize"]())
 
@@ -199,6 +224,9 @@ class CudaRTLibrary:
         )
         return devPtr
 
+    def cudaIpcCloseMemHandle(self, devPtr: ctypes.c_void_p) -> None:
+        self.CUDART_CHECK(self.funcs["cudaIpcCloseMemHandle"](devPtr))
+
     def cudaHostRegister(self, ptr: int, size: int, flags: int = 0) -> int:
         """Return the raw error code instead of raising, since callers can
         fall back to pageable memory. Drain a failure with cudaGetLastError."""
@@ -207,6 +235,16 @@ class CudaRTLibrary:
     def cudaHostUnregister(self, ptr: int) -> int:
         """Return the raw error code instead of raising."""
         return self.funcs["cudaHostUnregister"](ctypes.c_void_p(ptr))
+
+    def cudaHostAlloc(self, size: int, flags: int = 0) -> tuple[int, int]:
+        """Return (pointer, raw error code) instead of raising."""
+        ptr = ctypes.c_void_p()
+        error = self.funcs["cudaHostAlloc"](ctypes.byref(ptr), size, flags)
+        return ptr.value or 0, error
+
+    def cudaFreeHost(self, ptr: int) -> int:
+        """Return the raw error code instead of raising."""
+        return self.funcs["cudaFreeHost"](ctypes.c_void_p(ptr))
 
     def cudaGetLastError(self) -> int:
         """Return and clear the error pending on this thread."""
