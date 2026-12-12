@@ -44,6 +44,7 @@ from vllm.renderers.chat_utils import (
     load_chat_template,
     parse_chat_messages,
     parse_chat_messages_async,
+    validate_chat_template,
 )
 from vllm.renderers.chat_utils.content_parser import (
     PROMPT_EMBEDS_PLACEHOLDER_ID_PREFIX,
@@ -63,6 +64,7 @@ from vllm.utils.func_utils import supports_kw
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS, BaseRenderer
 from .inputs.preprocess import parse_dec_only_prompt
+from .types import LiteralChatTemplate
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Set
@@ -330,6 +332,13 @@ def resolve_chat_template(
 ) -> str | None:
     # 1st priority: The given chat template
     if chat_template is not None:
+        validate_chat_template(chat_template, check_path=False)
+        if isinstance(chat_template, LiteralChatTemplate):
+            templates = getattr(tokenizer, "chat_template", None)
+            if isinstance(templates, dict):
+                # HF also looks up names inside apply_chat_template.
+                while chat_template in templates:
+                    chat_template = "{{ '' }}" + chat_template
         # Resolve template names (e.g. "tool_use") to actual Jinja content
         # so that downstream kwargs detection can parse template variables.
         return tokenizer.get_chat_template(chat_template, tools=tools)
@@ -684,7 +693,7 @@ def _consolidate_system_messages(
 
 _CONTENT_FORMATS_MAXSIZE = 32
 _CONTENT_FORMATS = dict[
-    tuple[str | None, bool, str, str | None, str | None, bool],
+    tuple[str | None, bool, bool, str, str | None, str | None, bool],
     "ChatTemplateContentFormat",
 ]()
 """
@@ -707,6 +716,7 @@ def _resolve_chat_template_content_format(
 ) -> ChatTemplateContentFormat:
     cache_key = (
         chat_template,
+        isinstance(chat_template, LiteralChatTemplate),
         tools is None,
         tokenizer.name_or_path,
         model_config.revision,
@@ -1067,10 +1077,15 @@ def tokenize_prompt(
     *,
     want_offsets: bool = False,
 ) -> HfTokensPrompt:
-    """Tokenize text, preserving an optional mask for truncated echoes."""
-    # The mask identifies truncated text inputs even when no tokens were added.
-    want_special_tokens_mask = (
-        params.needs_detokenization and params.truncate_prompt_tokens is not None
+    """Tokenize text, preserving an optional mask for truncation and echoes."""
+    # With an explicit side, `TokenizeParams` truncates the prompt instead of
+    # the tokenizer and keeps the tokens that the mask marks as added, so the
+    # mask is needed only if the tokenizer adds special tokens. Echoes use it
+    # with or without a side: it identifies truncated text inputs even when no
+    # tokens were added.
+    want_special_tokens_mask = params.truncate_prompt_tokens is not None and (
+        params.needs_detokenization
+        or (params.truncation_side is not None and params.add_special_tokens)
     )
     kwargs = params.get_encode_kwargs()
     if want_offsets:
@@ -1156,6 +1171,18 @@ class BaseHfRenderer(BaseRenderer[_T]):
 
 class HfRenderer(BaseHfRenderer[HfTokenizer]):
     _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+
+    def resolve_chat_template(
+        self, tools: list[dict[str, Any]] | None = None
+    ) -> str | None:
+        """Resolve the configured HF template for the given tool definitions."""
+        config = self.chat_template_config
+        return resolve_chat_template(
+            self.get_tokenizer(),
+            config.chat_template if config is not None else None,
+            tools,
+            model_config=self.model_config,
+        )
 
     def __init__(
         self,

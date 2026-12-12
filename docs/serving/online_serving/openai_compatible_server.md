@@ -171,17 +171,30 @@ The following extra parameters are supported:
     --8<-- "vllm/entrypoints/openai/completion/protocol.py:completion-extra-params"
     ```
 
-#### Echo with prompt truncation
+#### Prompt truncation
 
-`truncate_prompt_tokens` and `truncation_side` are vLLM extensions. In the Python
-Completions API, when `echo=true` and `truncate_prompt_tokens` shortens a text
-prompt, with or without an explicit `truncation_side`, the echoed text is rebuilt
-from the retained tokens.
+`truncate_prompt_tokens` and `truncation_side` are vLLM extensions. With an explicit
+`truncation_side`, special tokens that the tokenizer adds to a text prompt (such as
+BOS) are kept and count toward `truncate_prompt_tokens`, unless there are more of
+them than the limit. Only the text is truncated. Token-ID and multimodal prompts
+are sliced without this exception.
+
+In the Python Completions API, when `echo=true` and `truncate_prompt_tokens` shortens
+a text prompt, with or without an explicit `truncation_side`, the echoed text is
+rebuilt from the retained tokens.
 When the tokenizer provides a special-tokens mask, tokenizer-added special tokens
 are omitted from the text and echoed logprobs; otherwise the retained token IDs
-are decoded as is. Special tokens supplied in the text are preserved. Model input
+are decoded as is. Special tokens typed into the prompt are truncated like the rest
+of the text, so they appear in the echo only if they survive truncation. Model input
 IDs, prompt-token usage and `return_token_ids` responses retain the full truncated
 token sequence.
+
+#### Echo with `return_token_ids`
+
+With `echo=true` and `return_token_ids=true`, the prompt is returned as
+`prompt_token_ids` and left out of `text`, so `token_ids` and `logprobs` cover
+the generated tokens only. Non-streaming responses still return the prompt
+logprobs in `prompt_logprobs`.
 
 ### Chat API
 
@@ -251,7 +264,7 @@ token IDs, so a separate `/tokenize` call is not needed.
 
 In addition to the OpenAI request fields, the Responses API forwards vLLM
 [sampling parameters](../../api/README.md#inference-parameters) such as `top_k`,
-`min_p`, `repetition_penalty`, `seed`, `stop`, and `ignore_eos` to the engine.
+`min_p`, `min_tokens`, `repetition_penalty`, `seed`, `stop`, and `ignore_eos` to the engine.
 
 #### Extra parameters
 

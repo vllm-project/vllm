@@ -42,9 +42,10 @@ pub struct WireLogprobs {
     /// `selected_token_ranks` for prompt logprobs. Rust keeps one neutral field
     /// because both payloads share the same wire representation.
     pub token_ranks: WireNdArray,
-    /// Preserved only for wire compatibility with batch-level Python tensors.
-    /// Scheduler-sliced per-request outputs should emit `None` here, and
-    /// the semantic Rust decoder rejects any other value.
+    /// Per-request start rows of a batch. Scheduler-sliced per-request outputs
+    /// emit `None` here, and the semantic Rust decoder rejects any other
+    /// value; `EngineCoreOutputs.packed_logprobs` sets it to each output's
+    /// first row.
     #[serde(default)]
     pub cu_num_generated_tokens: Option<Vec<usize>>,
     /// Device-only generation boundaries added to `LogprobsTensors` in

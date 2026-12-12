@@ -143,10 +143,9 @@ ROUTE_PAIRS = TP * GMAX * 2 * TOPK
 HALF_BYTES = (RS_PAIRS + AG_PAIRS + ROUTE_PAIRS) * 8
 # payload + flag layout of a parity half (bytes): RS / AG bf16 rows [rank][row][col],
 # then a flag pair a (rank, task)
-TASK_VEC = 48 // 8  # 16-byte vectors of a task's 48 columns
 EPOCH_MARKS = 4
 EPOCH_WORDS = EPOCH_MARKS + BLOCKS
-SITE_RS, SITE_AG, SITE_NORM, SITE_ROUTER, SITE_ROUTE, SITE_EPOCH = 1, 2, 3, 4, 5, 9
+SITE_RS, SITE_AG, SITE_ROUTER, SITE_ROUTE, SITE_EPOCH = 1, 2, 4, 5, 9
 EPOCH_LIMIT = (1 << 17) - (1 << 12)
 
 # the kernel and the common transport / sync code it inlines
@@ -172,7 +171,6 @@ LP_PAR = TP * SEAM_TASKS * GMAX * LP_SEG  # bytes of one inbox parity
 LP_RS = ERROR_BYTES + 2 * HALF_BYTES  # RS inbox [2][src][task][row][48]
 LP_AG = LP_RS + 2 * LP_PAR  # AG inbox [2][owner][task][row][48]
 LP_END = LP_AG + 2 * LP_PAR
-SENT_SIGN = -0x7FFF8000  # 0x80008000
 
 
 def peer_bytes() -> int:
@@ -791,8 +789,8 @@ def stage_rs_reduce(c, task):
 # completed at the kernel boundary. The consumers re-arm at their CTA's end, off the
 # critical path (re-arming twice measured no change). Loads, stores and sentinel helpers
 # of the common Lamport inbox (specialized_decode/mono/lamport.py).
-lp_ld32, lp_ld64, lp_st16 = lp.ld32, lp.ld64, lp.st16
-lp_sent, lp_canon, lp_triple_off = lp.sent_mask, lp.canon, lp.triple_off
+lp_st16 = lp.st16
+lp_canon, lp_triple_off = lp.canon, lp.triple_off
 
 
 def _ld16(base, dw):
@@ -819,10 +817,6 @@ def _err(c):
     """This launch's error word reader (the glue's peer buffer starts with the error
     record)."""
     return lambda: error_word(c["sym"])
-
-
-def lp_spin(c, load_all, pending, site):
-    return lp.spin(load_all, pending, _err(c), c["mb"].ticks, c["mb"].fail, site)
 
 
 def lp_probe(c, addr, wave_live):

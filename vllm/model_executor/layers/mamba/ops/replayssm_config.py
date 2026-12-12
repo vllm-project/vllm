@@ -3,9 +3,8 @@
 """Launch-config selection for the ReplaySSM decode kernels (Mamba2
 output_only and GDN).
 
-Mirrors `mamba_ssm.py`: a hard-coded heuristic per kernel, plus an
-`override` context manager for benchmarks/tests/config sweeps. Hardware is
-auto-detected (Blackwell vs not) so call sites need not thread it through.
+A hard-coded heuristic per kernel. Hardware is auto-detected (Blackwell vs
+not) so call sites need not thread it through.
 """
 
 import functools
@@ -20,10 +19,6 @@ def _is_blackwell() -> bool:
         return current_platform.is_device_capability_family(100)
     except Exception:
         return False
-
-
-# Per-kernel overrides keyed by the kernel name passed to get_replayssm_config.
-_overrides: dict[str, tuple] = {}
 
 
 def _dstate_tile(dstate: int, tile: int) -> int:
@@ -43,25 +38,110 @@ def _mamba2_output_only(dstate, L, is_blackwell):
 GDN_MAX_BUFFER_LEN = 32
 
 
-def _gdn_decode(is_blackwell):
-    # (block_v, num_warps, num_stages, nk); serving-batch optimum per device.
-    if is_blackwell:
-        return 128, 1, 3, 4
-    return 64, 1, 3, 2
+# GDN decode tiers keyed on (Blackwell, fp32 rings): ascending
+# (max decode rows x value heads, (block_v, num_warps, num_stages, nk)), the
+# last tier unbounded. Small batches need more programs, large ones narrow K
+# tiles; 16-bit rings move half the ring bytes and prefer other tiles. Tuned on
+# B200 and GB300 (Blackwell) and H100 and H200 (every other GPU).
+GDN_DECODE_TIERS = {
+    (True, True): (
+        (64, (16, 4, 1, 1)),
+        (192, (32, 2, 1, 2)),
+        (2048, (64, 2, 1, 4)),
+        (None, (64, 1, 1, 8)),
+    ),
+    (True, False): (
+        (128, (32, 4, 2, 1)),
+        (256, (32, 2, 3, 1)),
+        (4096, (64, 1, 2, 4)),
+        (None, (128, 1, 2, 8)),
+    ),
+    (False, True): (
+        (48, (16, 4, 2, 1)),
+        (192, (32, 2, 1, 2)),
+        (None, (64, 2, 1, 4)),
+    ),
+    (False, False): (
+        (192, (16, 1, 1, 1)),
+        (1024, (32, 1, 2, 2)),
+        (None, (64, 1, 3, 4)),
+    ),
+}
+
+
+def _gdn_decode(is_blackwell, fp32_rings, num_state_heads):
+    for max_heads, cfg in GDN_DECODE_TIERS[(is_blackwell, fp32_rings)]:
+        if max_heads is None or num_state_heads <= max_heads:
+            return cfg
+    raise AssertionError("the last GDN decode tier is unbounded")
+
+
+# GDN speculative verify (gdn_replayssm_verify) tiers: ascending (max verify
+# rows x value heads, config), the last tier unbounded. An fp32 state with up
+# to GDN_VERIFY_FP32_MAX_TOKENS tokens per row runs the fp32 kernel with
+# (block_v, block_k, block_k_fold, num_stages) once the grid fills the GPU;
+# below (config None), with longer rows and with 16-bit states (native
+# tensor-core dots), the whole-tile kernel is faster. Keyed on Blackwell:
+# tuned on B200 and H200 (every other GPU).
+GDN_VERIFY_FP32_MAX_TOKENS = 4
+GDN_VERIFY_FP32_TIERS = {
+    True: ((1023, None), (None, (128, 8, 8, 3))),
+    False: ((511, None), (1023, (64, 8, 8, 3)), (None, (128, 8, 8, 3))),
+}
+# Whole-tile kernel block_v, keyed on fp32 state (the same on B200 and H200);
+# None is the whole head. Wider tiles win once the grid fills the GPU; fp32
+# states keep lo tiles and fp32 rings in registers and stay at 64.
+GDN_VERIFY_TILE_TIERS = {
+    True: ((64, 32), (None, 64)),
+    False: ((64, 32), (128, 64), (None, None)),
+}
+
+
+def _tier(tiers, num_state_heads):
+    for max_heads, cfg in tiers:
+        if max_heads is None or num_state_heads <= max_heads:
+            return cfg
+    raise AssertionError("the last tier is unbounded")
+
+
+def _gdn_verify(
+    is_blackwell, num_state_heads, head_k_dim, head_v_dim, query_len, state_fp32
+):
+    # The fp32 kernel reads the history keys in K chunks of 16.
+    if state_fp32 and query_len <= GDN_VERIFY_FP32_MAX_TOKENS and head_k_dim >= 16:
+        cfg = _tier(GDN_VERIFY_FP32_TIERS[is_blackwell], num_state_heads)
+        if cfg is not None:
+            block_v, block_k, block_k_fold, num_stages = cfg
+            return ("fp32", min(block_v, head_v_dim), block_k, block_k_fold, num_stages)
+    tiers = GDN_VERIFY_TILE_TIERS[state_fp32]
+    return ("tile", min(_tier(tiers, num_state_heads) or head_v_dim, head_v_dim))
 
 
 def get_replayssm_config(kernel: str, **shape) -> tuple:
-    """Return the launch config for `kernel` (override > tuned default).
+    """Return the tuned launch config for `kernel`.
 
-    kernel: "mamba2_output_only" or "gdn_decode". `shape` carries the keying
-    dims (dstate; `L` for the buffer length, default 16); hardware is
-    auto-detected.
+    kernel: "mamba2_output_only", "gdn_decode" or "gdn_verify". `shape`
+    carries the keying dims (dstate; `L` for the buffer length, default 16; for
+    "gdn_decode", `fp32_rings` and `num_state_heads` = decode rows x value
+    heads; for "gdn_verify", `num_state_heads` = verify rows x value heads,
+    `head_k_dim`, `head_v_dim`, `query_len` = tokens per row and `state_fp32`,
+    returning `("fp32", block_v, block_k, block_k_fold, num_stages)` or
+    `("tile", block_v)`); hardware is auto-detected.
     """
-    if kernel in _overrides:
-        return _overrides[kernel]
     bw = _is_blackwell()
     if kernel == "mamba2_output_only":
         return _mamba2_output_only(shape["dstate"], shape.get("L", 16), bw)
     if kernel == "gdn_decode":
-        return _gdn_decode(bw)
+        return _gdn_decode(
+            bw, shape.get("fp32_rings", False), shape.get("num_state_heads", 0)
+        )
+    if kernel == "gdn_verify":
+        return _gdn_verify(
+            bw,
+            shape["num_state_heads"],
+            shape["head_k_dim"],
+            shape["head_v_dim"],
+            shape["query_len"],
+            shape["state_fp32"],
+        )
     raise ValueError(f"unknown ReplaySSM kernel config key: {kernel}")

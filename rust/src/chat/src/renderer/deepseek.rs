@@ -37,8 +37,20 @@ const FIM_BEGIN_TOKEN: &str = "<｜fim▁begin｜>";
 const FIM_HOLE_TOKEN: &str = "<｜fim▁hole｜>";
 const FIM_END_TOKEN: &str = "<｜fim▁end｜>";
 
-/// Special tokens the V4.1 template writes.
-const TEMPLATE_TOKENS: [&str; 9] = [
+/// Special tokens the V4 template writes.
+const V4_TEMPLATE_TOKENS: [&str; 7] = [
+    BOS_TOKEN,
+    EOS_TOKEN,
+    USER_SP_TOKEN,
+    ASSISTANT_SP_TOKEN,
+    THINKING_START_TOKEN,
+    THINKING_END_TOKEN,
+    DSML_TOKEN,
+];
+
+/// Special tokens the V4.1 template writes: V4's plus the system turn and the
+/// image placeholder, which V4's vocabulary lacks.
+const V41_TEMPLATE_TOKENS: [&str; 9] = [
     BOS_TOKEN,
     EOS_TOKEN,
     SYSTEM_SP_TOKEN,
@@ -87,6 +99,13 @@ pub(super) enum DsDialect {
 }
 
 impl DsDialect {
+    fn template_tokens(self) -> &'static [&'static str] {
+        match self {
+            Self::V4 => &V4_TEMPLATE_TOKENS,
+            Self::V41 => &V41_TEMPLATE_TOKENS,
+        }
+    }
+
     fn tool_calls_tag(self) -> &'static str {
         match self {
             Self::V4 => "tool_calls",
@@ -118,24 +137,18 @@ struct RenderedToolSchema<'a> {
     strict: Option<bool>,
 }
 
-/// Tokenizer for the V4.1 template tokens and the grounding tokens.
-pub(super) fn special_tokenizer(tokenizer: DynTokenizer) -> Result<SpecialTokenizer> {
-    SpecialTokenizer::new(tokenizer, &TEMPLATE_TOKENS, &GROUNDING_TOKENS)
+/// Tokenizer for the dialect's template tokens and the grounding tokens.
+pub(super) fn special_tokenizer(
+    tokenizer: DynTokenizer,
+    dialect: DsDialect,
+) -> Result<SpecialTokenizer> {
+    SpecialTokenizer::new(tokenizer, dialect.template_tokens(), &GROUNDING_TOKENS)
 }
 
 /// Fill-in-the-middle prompt, as vLLM's Python `DeepseekV4Renderer` renders a
 /// completions `suffix`.
 pub(super) fn render_completion_suffix(prompt: &str, suffix: &str) -> String {
     format!("{FIM_BEGIN_TOKEN}{prompt}{FIM_HOLE_TOKEN}{suffix}{FIM_END_TOKEN}")
-}
-
-/// Render one chat request into the final prompt string.
-pub(super) fn render_request(
-    request: &ChatRequest,
-    dialect: DsDialect,
-    reasoning: &ReasoningControl,
-) -> Result<Prompt> {
-    render_request_with_media_order(request, dialect, reasoning, None).map(|(prompt, _)| prompt)
 }
 
 /// Render one chat request and record media in placeholder order. With a

@@ -222,13 +222,19 @@ def test_mamba_checkpoint_admission_matches_allocation(
 
     admission_estimate = estimate(prompt_tokens, computed_tokens, True)
     allocation_estimate = estimate(prompt_tokens, computed_tokens, False)
-    assert request_id in manager._checkpoints
 
     free_before = pool.get_num_free_blocks()
     manager.allocate_new_blocks(request_id, prompt_tokens, prompt_tokens)
+    ckpt = manager.prepare_prefill_checkpoint(
+        None,
+        computed_tokens,
+        prompt_tokens,
+    )
     allocated = free_before - pool.get_num_free_blocks()
 
     assert admission_estimate == allocation_estimate == allocated
+    assert ckpt is not None
+    pool.free_blocks([ckpt[1]])
 
 
 @pytest.mark.parametrize("num_speculative_blocks", [1, 2, 3])
@@ -269,27 +275,32 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
         estimate = manager.get_num_blocks_to_allocate("r", end, [], start, start, end)
         free_before = pool.get_num_free_blocks()
         manager.allocate_new_blocks("r", end, end)
-        assert free_before - pool.get_num_free_blocks() == estimate
+        ckpt = manager.prepare_prefill_checkpoint(request, start, end)
         manager.cache_blocks(
             request,
             end,
             retention_interval=retention_interval,
             replay_boundaries=(5 * block_size,),
         )
+        assert free_before - pool.get_num_free_blocks() == estimate
         request.num_computed_tokens = end
+        return ckpt
 
-    step(0, first_chunk_blocks * block_size)
+    first_ckpt = step(0, first_chunk_blocks * block_size)
+    if first_ckpt is not None:
+        pool.free_blocks([first_ckpt[1]])
     speculative_blocks = manager.req_to_blocks["r"][-num_speculative_blocks:]
     manager.new_step_starts()
-    step(first_chunk_blocks * block_size, prompt_tokens)
+    ckpt = step(first_chunk_blocks * block_size, prompt_tokens)
 
-    checkpoint_position, checkpoint_idx = manager._checkpoints["r"]
-    checkpoint_block = manager.req_to_blocks["r"][checkpoint_idx]
-    assert all(
-        b.block_hash is None or b is checkpoint_block for b in speculative_blocks
-    )
+    assert ckpt is not None
+    offset, checkpoint_block = ckpt
+    checkpoint_position = first_chunk_blocks * block_size + offset
+    assert checkpoint_block not in manager.req_to_blocks["r"]
+    assert all(b.block_hash is None for b in speculative_blocks)
     block_hash = request.block_hashes[checkpoint_position // block_size - 1]
     assert pool.get_cached_block(block_hash, [0]) == [checkpoint_block]
+    pool.free_blocks([checkpoint_block])
 
 
 def get_sliding_window_manager(

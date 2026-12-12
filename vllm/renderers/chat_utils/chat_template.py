@@ -1,23 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from vllm.exceptions import VLLMValidationError
-
-from .types import ChatTemplateContentFormatOption
-
-
-@dataclass(slots=True)
-class ChatTemplateConfig:
-    chat_template: str | None = None
-    chat_template_content_format: ChatTemplateContentFormatOption = "auto"
-    trust_request_chat_template: bool = False
-    trust_request_mm_kwargs: bool = False
-    default_chat_template_kwargs: dict[str, Any] | None = None
 
 
 def has_request_chat_template(
@@ -29,12 +17,17 @@ def has_request_chat_template(
     )
 
 
-def validate_chat_template(chat_template: Path | str | None):
+def validate_chat_template(
+    chat_template: Path | str | None, *, check_path: bool = True
+) -> None:
     """Raises if the provided chat template appears invalid."""
     if chat_template is None:
         return
 
-    elif isinstance(chat_template, Path) and not chat_template.exists():
+    if not check_path and isinstance(chat_template, (Path, str)):
+        return
+
+    if isinstance(chat_template, Path) and not chat_template.exists():
         raise FileNotFoundError("the supplied chat template path doesn't exist")
 
     elif isinstance(chat_template, str):
