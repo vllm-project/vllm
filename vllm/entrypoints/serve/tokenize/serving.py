@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from fastapi import Request
 
@@ -172,7 +172,7 @@ class ServingTokenization(BaseServing):
             TokensPrompt(prompt_token_ids=request.tokens),
             tok_params,
         )
-        prompt_text = tok_prompt["prompt"]  # type: ignore[typeddict-item]
+        prompt_text = cast(TokensPrompt, tok_prompt)["prompt"]
 
         return DetokenizeResponse(prompt=prompt_text)
 

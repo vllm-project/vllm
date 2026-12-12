@@ -320,15 +320,13 @@ class PoolingIOProcessor:
     def _copy_prompt_for_render(prompt: DictPrompt) -> DictPrompt:
         # Copy top-level and nested dicts to avoid mutating caller arguments.
         if "encoder_prompt" in prompt:
-            enc_dec_prompt = cast(EncoderDecoderDictPrompt, prompt)
-            copied = dict(enc_dec_prompt)
-            copied["encoder_prompt"] = dict(enc_dec_prompt["encoder_prompt"])
-            decoder_prompt = enc_dec_prompt["decoder_prompt"]
-            if decoder_prompt is not None:
-                copied["decoder_prompt"] = dict(decoder_prompt)
-            return copied  # type: ignore[return-value]
+            copied = cast(EncoderDecoderDictPrompt, prompt).copy()
+            copied["encoder_prompt"] = copied["encoder_prompt"].copy()
+            if (decoder_prompt := copied["decoder_prompt"]) is not None:
+                copied["decoder_prompt"] = decoder_prompt.copy()
+            return copied
 
-        return dict(prompt)  # type: ignore[return-value]
+        return prompt.copy()
 
     def _params_to_seq(
         self,

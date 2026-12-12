@@ -117,32 +117,31 @@ async def init_generate_state(
         if "generate" in supported_tasks
         else None
     )
-    _chat_kwargs = dict(
-        engine_client=engine_client,
-        models=state.openai_serving_models,
-        response_role=args.response_role,
-        online_renderer=state.online_renderer,
-        request_logger=request_logger,
-        return_tokens_as_token_ids=args.return_tokens_as_token_ids,
-        enable_auto_tools=args.enable_auto_tool_choice,
-        exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
-        tool_parser=args.tool_call_parser,
-        tool_strict_level=args.tool_strict_level,
-        reasoning_parser=args.structured_outputs_config.reasoning_parser,
-        enable_prompt_tokens_details=args.enable_prompt_tokens_details,
-        enable_force_include_usage=args.enable_force_include_usage,
-        enable_log_outputs=args.enable_log_outputs,
-        enable_log_deltas=args.enable_log_deltas,
-        enable_per_request_metrics=args.enable_per_request_metrics,
-    )
-    state.openai_serving_chat = (
-        OpenAIServingChat(**_chat_kwargs) if "generate" in supported_tasks else None
-    )
-    state.openai_serving_chat_batch = (
-        OpenAIServingChatBatch(**_chat_kwargs)
-        if "generate" in supported_tasks
-        else None
-    )
+
+    def _chat_serving(cls: type[OpenAIServingChat]) -> OpenAIServingChat | None:
+        if "generate" not in supported_tasks:
+            return None
+        return cls(
+            engine_client=engine_client,
+            models=state.openai_serving_models,
+            response_role=args.response_role,
+            online_renderer=state.online_renderer,
+            request_logger=request_logger,
+            return_tokens_as_token_ids=args.return_tokens_as_token_ids,
+            enable_auto_tools=args.enable_auto_tool_choice,
+            exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
+            tool_parser=args.tool_call_parser,
+            tool_strict_level=args.tool_strict_level,
+            reasoning_parser=args.structured_outputs_config.reasoning_parser,
+            enable_prompt_tokens_details=args.enable_prompt_tokens_details,
+            enable_force_include_usage=args.enable_force_include_usage,
+            enable_log_outputs=args.enable_log_outputs,
+            enable_log_deltas=args.enable_log_deltas,
+            enable_per_request_metrics=args.enable_per_request_metrics,
+        )
+
+    state.openai_serving_chat = _chat_serving(OpenAIServingChat)
+    state.openai_serving_chat_batch = _chat_serving(OpenAIServingChatBatch)
     state.openai_serving_completion = (
         OpenAIServingCompletion(
             engine_client,

@@ -166,10 +166,7 @@ class BaseServing:
         """
         message_types: set[str] = set()
 
-        if not hasattr(request, "messages"):
-            return message_types
-
-        messages = request.messages
+        messages = getattr(request, "messages", None)
         if messages is None or isinstance(messages, (str, bytes)):
             return message_types
 
