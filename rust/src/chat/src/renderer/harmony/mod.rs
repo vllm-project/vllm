@@ -12,6 +12,7 @@
 mod format;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 use time::macros::format_description;
@@ -20,7 +21,7 @@ use vllm_text::tokenizer::DynTokenizer;
 use vllm_tokenizer::Tokenizer;
 
 use self::format::{DEFAULT_MODEL_IDENTITY, developer_text, system_text};
-use super::{ChatRenderer, RenderedPrompt};
+use super::{ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext};
 use crate::AssistantMessageExt as _;
 use crate::EffortValue;
 use crate::error::{Error, Result, invalid_messages};
@@ -314,6 +315,13 @@ impl HarmonyChatRenderer {
                 Err(Error::UnsupportedChatRole { role: role.clone() })
             }
         }
+    }
+
+    pub fn create(ctx: RendererContext<'_>) -> Result<DynChatRenderer> {
+        Ok(Arc::new(Self::new(
+            ctx.tokenizer,
+            ctx.default_chat_template_kwargs,
+        )?))
     }
 }
 

@@ -91,34 +91,6 @@ def get_ip() -> str:
     return "0.0.0.0"
 
 
-def test_loopback_bind(address: str, family: int) -> bool:
-    try:
-        s = socket.socket(family, socket.SOCK_DGRAM)
-        s.bind((address, 0))  # Port 0 = auto assign
-        s.close()
-        return True
-    except OSError:
-        return False
-
-
-def get_loopback_ip() -> str:
-    loopback_ip = envs.VLLM_LOOPBACK_IP
-    if loopback_ip:
-        return loopback_ip
-
-    # VLLM_LOOPBACK_IP is not set, try to get it based on network interface
-
-    if test_loopback_bind("127.0.0.1", socket.AF_INET):
-        return "127.0.0.1"
-    elif test_loopback_bind("::1", socket.AF_INET6):
-        return "::1"
-    else:
-        raise RuntimeError(
-            "Neither 127.0.0.1 nor ::1 are bound to a local interface. "
-            "Set the VLLM_LOOPBACK_IP environment variable explicitly."
-        )
-
-
 def is_valid_ipv6_address(address: str) -> bool:
     try:
         ipaddress.IPv6Address(address)
@@ -152,17 +124,6 @@ def get_distributed_init_method(ip: str, port: int) -> str:
 
 def get_file_store_init_method() -> str:
     return f"file://{tempfile.gettempdir()}/vllm_dist_{uuid4().hex}"
-
-
-def aiter_requires_tcp_store() -> bool:
-    """AITER custom all-reduce requires a pure-TCP default store (its IPC
-    metadata exchange asserts on `TCPStore`); the file:// rendezvous yields a
-    `FileStore` and trips that assertion. Prefer the TCP rendezvous
-    (pre-#50999) for ROCm + AITER custom AR until AITER accepts FileStore.
-    """
-    from vllm._aiter_ops import rocm_aiter_ops
-
-    return rocm_aiter_ops.is_custom_all_reduce_enabled()
 
 
 def get_tcp_uri(ip: str, port: int) -> str:

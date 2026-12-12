@@ -22,7 +22,7 @@ pub use error::{Result, TokenizerError};
 pub use hf::HuggingFaceTokenizer;
 pub use incremental::{DecodedText, IncrementalDecoder, TokenAnchor, TokenAttribution};
 pub use tekken::TekkenTokenizer;
-pub use tiktoken::TiktokenTokenizer;
+pub use tiktoken::{TiktokenOptions, TiktokenTokenizer};
 pub use unavailable::UnavailableTokenizer;
 
 /// Which added-vocabulary entries an encode call matches in its input.

@@ -270,6 +270,14 @@ class ECConnectorBase(ABC):
         """Provide a read-only query for each input's cached embedding count."""
         return
 
+    def set_waiting_lora_blocked(self, is_blocked: Callable[["Request"], bool]) -> None:
+        """Supply this step's LoRA eligibility query until metadata is built."""
+        return
+
+    def set_waiting_kv_lookup_blocked(self, request: "Request", blocked: bool) -> None:
+        """Report whether a waiting request's KV lookup is pending."""
+        return
+
     @abstractmethod
     def has_cache_item(
         self,
@@ -286,6 +294,21 @@ class ECConnectorBase(ABC):
 
         """
         pass
+
+    def get_cache_publication_rows(
+        self, request: "Request", input_id: int
+    ) -> int | None:
+        """Return the row count of a ready or incompatible publication entry.
+
+        This lookup does not acquire a pin. Return None when neither applies.
+        """
+        return None
+
+    def commit_cache_publication(
+        self, request: "Request", input_ids: list[int], start: int, end: int
+    ) -> None:
+        """Reserve publication entries used in the committed token range."""
+        return None
 
     def ensure_cache_available(
         self,
@@ -405,6 +428,10 @@ class ECConnectorBase(ABC):
         leave this as False.
         """
         return False
+
+    def request_shutdown(self) -> None:
+        """Called once when engine shutdown starts; stop idle keep-alive."""
+        return
 
     @classmethod
     def build_ec_connector_stats(

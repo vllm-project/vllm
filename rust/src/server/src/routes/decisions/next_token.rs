@@ -60,6 +60,8 @@ pub(super) struct ReadOptions {
     pub lora_request: Option<LoraRequest>,
     pub priority: i32,
     pub cache_salt: Option<String>,
+    /// The engine every read runs on, from `X-data-parallel-rank`.
+    pub data_parallel_rank: Option<u32>,
 }
 
 impl NextTokenReads {
@@ -271,8 +273,8 @@ fn chat_request(
         documents: None,
         cache_salt: options.cache_salt.clone(),
         add_special_tokens: false,
-        // Like Python, reads run on any engine and outside any session.
-        data_parallel_rank: None,
+        data_parallel_rank: options.data_parallel_rank,
+        // Like Python, reads run outside any session.
         session_id: None,
         lora_request: options.lora_request.clone(),
         return_prompt_text: false,

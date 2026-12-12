@@ -5,7 +5,7 @@ each page with the checkpoint's density router.
 
 Launch the vLLM server with the following command:
 
-vllm serve ibm-granite/granite-for-docling-500m \
+vllm serve ibm-granite/granite-docling-v2-500m \
     --trust-request-mm-kwargs --api-server-count 8 --gpu-memory-utilization 0.8
 
 Then run this script with the pages to convert:

@@ -27,12 +27,7 @@ if TYPE_CHECKING:
 
 
 class DeepseekV4GroupedWoAWithLoRA(ColumnParallelLinearWithLoRA):
-    """Adds each head group's adapter delta to the grouped `wo_a` projection.
-
-    All groups share LoRA-A; group `g` uses LoRA-B rows
-    `g * o_lora_rank : (g + 1) * o_lora_rank`, stored as its own buffer so
-    the kernels get a contiguous LoRA-B at a fixed address.
-    """
+    """Grouped `wo_a` shares LoRA-A and uses each head group's rows of LoRA-B."""
 
     def create_lora_weights(
         self,
@@ -54,41 +49,6 @@ class DeepseekV4GroupedWoAWithLoRA(ColumnParallelLinearWithLoRA):
                     device=self.device,
                 ),
             )
-        n_groups = cast("DeepseekV4GroupedWoA", self.base_layer).n_local_groups
-        lora_b = self.lora_b_stacked[0]
-        self.lora_b_stacked = torch.zeros(
-            n_groups,
-            *lora_b.shape[:2],
-            lora_b.shape[2] // n_groups,
-            lora_b.shape[3],
-            dtype=lora_b.dtype,
-            device=lora_b.device,
-        ).unbind(0)
-
-    def reset_lora(self, index: int):
-        self.lora_a_stacked[0][index] = 0
-        for lora_b in self.lora_b_stacked:
-            lora_b[index] = 0
-
-    def set_lora(
-        self,
-        index: int,
-        lora_a: torch.Tensor | list[torch.Tensor],
-        lora_b: torch.Tensor | list[torch.Tensor],
-    ):
-        assert isinstance(lora_a, torch.Tensor)
-        assert isinstance(lora_b, torch.Tensor)
-        self.reset_lora(index)
-        if self.tp_size > 1:
-            lora_a = self.slice_lora_a(lora_a)
-            lora_b = self.slice_lora_b(lora_b)
-        self.lora_a_stacked[0][index, 0, : lora_a.shape[0], : lora_a.shape[1]].copy_(
-            lora_a, non_blocking=True
-        )
-        group_size = self.lora_b_stacked[0].shape[2]
-        for group, rows in enumerate(lora_b.split(group_size)):
-            group_b = self.lora_b_stacked[group][index, 0]
-            group_b[: rows.shape[0], : rows.shape[1]].copy_(rows, non_blocking=True)
 
     def grouped_forward(
         self,
@@ -127,17 +87,11 @@ class DeepseekV4GroupedWoAWithLoRA(ColumnParallelLinearWithLoRA):
             nope_dim=nope_dim,
             rope_dim=rope_dim,
         )
-        for group in range(n_groups):
-            group_output = z[:, group].contiguous()
-            self.punica_wrapper.add_lora_linear(
-                group_output,
-                x[:, group].contiguous(),
-                self.lora_a_stacked,
-                (self.lora_b_stacked[group],),
-                1.0,
-                (o_lora_rank,),
-            )
-            z[:, group] = group_output
+        if n_groups == 1:
+            return self._apply_lora_to_output(x, z)
+        lora_a = self.lora_a_stacked[0].expand(-1, n_groups, -1, -1)
+        lora_b = self.lora_b_stacked[0][:, 0].unflatten(1, (n_groups, o_lora_rank))
+        self.punica_wrapper.add_lora_grouped_linear(z, x, lora_a, lora_b)
         return z
 
     @classmethod

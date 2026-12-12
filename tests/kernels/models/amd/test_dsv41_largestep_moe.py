@@ -170,6 +170,9 @@ def test_block_matches_fp64_reference(tp: int, rows: int, routing: str):
     stages, combine, shared scratch) against the float64 reference."""
     c = _Case(tp, rows, seed=1000 + rows + tp, routing=routing)
     got = c.block(c.x, c.topk, c.tw)
+    # A launcher still holding None recompiles on every call (178 ms a step).
+    for name in ("sort", "qx", "ug", "qh", "down", "combine"):
+        assert getattr(getattr(c.block, name), "_cf", None) is not None
     torch.accelerator.synchronize()
     want = R.routed_fp64(c.x, c.w13, c.w13_s, c.w2, c.w2_s, c.topk, c.tw, c.inter)
     assert torch.isfinite(got).all()

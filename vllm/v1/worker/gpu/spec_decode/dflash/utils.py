@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
+
+import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
@@ -10,6 +14,20 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
     maybe_share_target_embed,
     share_target_lm_head,
 )
+
+
+def with_draft_dtype(vllm_config: VllmConfig, dtype: torch.dtype) -> VllmConfig:
+    """A shallow copy of `vllm_config` whose model_config reports `dtype`.
+
+    The draft also reads target facts (layer count, vocab size) from this
+    model_config, so only its dtype is swapped."""
+    if vllm_config.model_config.dtype == dtype:
+        return vllm_config
+    model_config = copy.copy(vllm_config.model_config)
+    model_config.dtype = dtype
+    vllm_config = copy.copy(vllm_config)
+    vllm_config.model_config = model_config
+    return vllm_config
 
 
 def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
@@ -41,6 +59,10 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         load_config=get_draft_load_config(vllm_config),
     )
     draft_vllm_config = speculative_config.apply_draft_eplb_overrides(draft_vllm_config)
+    # Build the draft's weights and KV cache in its own dtype (see
+    # DFlashSpeculatorConfig.resolve_draft_dtype); a no-op when it matches the
+    # target's.
+    draft_vllm_config = with_draft_dtype(draft_vllm_config, draft_model_config.dtype)
     with set_model_tag("dflash_head"):
         dflash_model = get_model(
             vllm_config=draft_vllm_config, model_config=draft_model_config
@@ -60,11 +82,17 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     maybe_share_target_embed(dflash_model, draft_inner, target_inner)
 
     target_lm_head = get_target_lm_head(target_model, target_language_model)
-    share_target_lm_head(
+    shared_head = share_target_lm_head(
         dflash_model,
         target_lm_head,
         speculative_config.draft_lm_head_quantization,
         can_share=not getattr(dflash_model.config, "has_own_lm_head", False),
     )
+    if shared_head is not None:
+        # The shared head keeps the target's head dtype when the draft runs in
+        # its own dtype; DFlashSpeculator.to_head_dtype casts its input.
+        for module in dflash_model.modules():
+            if isinstance(module, LogitsProcessor):
+                module.head_dtype = vllm_config.model_config.head_dtype
 
     return dflash_model

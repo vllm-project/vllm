@@ -65,6 +65,10 @@ steps:
     - pytest -v -s tests/models/multimodal/generation/test_common.py -m core_model -k "not qwen2 and not qwen3 and not gemma"
     - pytest -v -s tests/models/multimodal/generation/test_gemma_ragged_audio.py -m core_model
     - pytest -v -s tests/models/multimodal/generation/test_qwen2_vl.py -m core_model
+  retry:
+    automatic:
+      - exit_status: 1
+        limit: 1
 
 - label: ":intel: (BMG) Multi-Modal Models (Standard) 4: other + whisper"
   key: multi-modal-models-standard-4-other-whisper

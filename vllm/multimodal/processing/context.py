@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -50,7 +50,7 @@ _profiling_media: ContextVar[bool] = ContextVar("_profiling_media", default=Fals
 
 
 @contextmanager
-def profiling_media() -> Iterator[None]:
+def profiling_media() -> Generator[None]:
     """Exclude internally generated profiling inputs from request limits."""
     token = _profiling_media.set(True)
     try:
@@ -524,7 +524,7 @@ class InputProcessingContext:
 
         if isinstance(output, BatchFeature):
             output_ = self._postprocess_output(output.data)
-            return BatchFeature(output_)  # type: ignore
+            return BatchFeature(output_)
 
         logger.warning_once(
             "%s did not return `BatchFeature`. "
@@ -533,7 +533,7 @@ class InputProcessingContext:
             type(hf_processor).__name__,
         )
 
-        return self._postprocess_output(output)  # type: ignore
+        return self._postprocess_output(output)
 
 
 class BaseProcessingInfo:

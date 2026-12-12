@@ -56,6 +56,15 @@ if missing:
 PY
 
 if python3 -c 'import sys, torch; sys.exit(torch.version.hip is not None)'; then
-    python3 "$root/tools/kv_connector_lock.py" verify \
-        "$root/requirements/test/kv_connectors_cuda.txt"
+    # docker/Dockerfile bakes the lock only into the x86_64 stable-PyTorch CUDA 13
+    # test image. Other CUDA 13 images (aarch64, or PyTorch nightly) install the
+    # release requirements, so check those instead of a lock built for another
+    # platform and PyTorch.
+    if python3 -c 'import platform, sys, torch; sys.exit(platform.machine() != "x86_64" or ".dev" in torch.__version__)'; then
+        python3 "$root/tools/kv_connector_lock.py" verify \
+            "$root/requirements/test/kv_connectors_cuda.txt"
+    else
+        python3 "$root/tools/kv_connector_lock.py" verify-release \
+            "$root/requirements/kv_connectors.txt"
+    fi
 fi

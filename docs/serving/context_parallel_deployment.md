@@ -55,6 +55,13 @@ For a model with `H` kv-heads, a request with `T` tokens in the context needs to
 
 Theoretically, it is possible to extend the dcp size beyond `tp_size / H` to further shard the KV cache and accelerate the decoding phase. However, since the number of query tokens is limited in decoding, it's unclear what should we do for the remaining `dcp_size - tp_size / H` GPUs for non-attention layers. For the sake of simplicity, dcp size is upper bounded by `tp_size / H`. If you want to further accelerate the decoding phase, you can consider increasing the `tp_size` first, and then increasing the dcp size.
 
+For an out-of-tree GQA model, set `supports_multi_kv_head_dcp = True` on the
+model class if its attention kernels and KV cache layout support DCP across
+multiple KV heads on every participating layer. Without PCP, the wider DCP
+size must divide TP and be a multiple of the number of TP replicas per KV
+head. For example, TP=16 and eight KV heads give two replicas per head. A
+model with this capability can also use DCP=4 or DCP=8.
+
 Note that kv cache can grow during decoding, and the sharding strategy needs to be carefully implemented. We use an interleaving strategy to shard the KV cache along the `T` dimension, so that kv cache for future tokens can be naturally sharded along the `T` dimension. This is proposed by [Chao Hong from Moonshot](https://github.com/youzhedian), and also explained in details in [this paper](http://arxiv.org/abs/2507.07120).
 
 Case study:

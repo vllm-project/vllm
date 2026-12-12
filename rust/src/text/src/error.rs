@@ -73,6 +73,10 @@ pub enum Error {
     TruncateUnsupportedWithMultimodal,
     #[error("invalid repetition detection params: {message}")]
     InvalidRepetitionDetection { message: String },
+    #[error("`{param}` is not supported with beam search.")]
+    UnsupportedWithBeamSearch { param: &'static str },
+    #[error("a beam search step returned no logprobs")]
+    BeamStepWithoutLogprobs,
     #[error("text request stream `{request_id}` closed before terminal output")]
     StreamClosedBeforeTerminalOutput { request_id: String },
     #[error(transparent)]
@@ -146,12 +150,13 @@ impl Error {
             Self::InvalidRepetitionDetection { .. } => {
                 ErrorKind::invalid_param("repetition_detection")
             }
+            Self::UnsupportedWithBeamSearch { param } => ErrorKind::invalid_param(param),
             Self::TokenizerUnavailable
             | Self::MinTokensExceedsMaxTokens { .. }
             | Self::GreedyParallelSampling { .. } => ErrorKind::invalid_request(),
-            Self::Tokenizer(_) | Self::StreamClosedBeforeTerminalOutput { .. } => {
-                ErrorKind::Internal
-            }
+            Self::Tokenizer(_)
+            | Self::StreamClosedBeforeTerminalOutput { .. }
+            | Self::BeamStepWithoutLogprobs => ErrorKind::Internal,
             Self::Llm(error) => match error {
                 // An empty tokenized prompt detected later, at request prepare
                 // time, surfaces through the transparent Llm wrapper.

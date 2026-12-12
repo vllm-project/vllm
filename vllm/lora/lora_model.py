@@ -221,11 +221,11 @@ class LoRAModel:
                 if (
                     "lora_embedding_A" in tensor_name
                     and model_vocab_size is not None
-                    and model_vocab_size != tensor.shape[1]
+                    and model_vocab_size < tensor.shape[1]
                 ):
                     raise RuntimeError(
-                        f"The embedding LoRA size({tensor.shape[1]}) must be consistent"
-                        f" with the base model's vocabulary size({model_vocab_size})."
+                        f"The embedding LoRA size({tensor.shape[1]}) must not exceed"
+                        f" the base model's vocabulary size({model_vocab_size})."
                     )
                 loras[module_name].lora_a = tensor.to(device=device, dtype=dtype)
                 if pin_memory:
@@ -314,7 +314,7 @@ class LoRAModel:
             # in the model it won’t error and model will be trained with A, B
             # loraified. C won’t exist in the safetensor but it will exist in
             # the target_modules of the adapter_config.json.
-            with safetensors.safe_open(lora_tensor_path, framework="pt") as f:  # type: ignore
+            with safetensors.safe_open(lora_tensor_path, framework="pt") as f:
                 # Load tensors if there are only expected modules.
                 cls._validate_lora_modules(
                     f.keys(),

@@ -320,7 +320,7 @@ class StatelessProcessGroup:
     def send_obj(self, obj: Any, dst: int):
         """Send an object to a destination rank."""
         self.expire_data()
-        key = f"send_to/{dst}/{self.send_dst_counter[dst]}"
+        key = f"send_to/{dst}/from/{self.rank}/{self.send_dst_counter[dst]}"
         self.store.set(key, pickle.dumps(obj))
         self.send_dst_counter[dst] += 1
         self.entries.append((key, time.time()))
@@ -336,11 +336,16 @@ class StatelessProcessGroup:
             else:
                 break
 
+    def _recv_obj_key(self, src: int) -> str:
+        return f"send_to/{self.rank}/from/{src}/{self.recv_src_counter[src]}"
+
+    def has_pending_obj(self, src: int) -> bool:
+        """Check whether the next object from this rank is ready to receive."""
+        return self.store.check([self._recv_obj_key(src)])
+
     def recv_obj(self, src: int) -> Any:
         """Receive an object from a source rank."""
-        obj = pickle.loads(
-            self.store.get(f"send_to/{self.rank}/{self.recv_src_counter[src]}")
-        )
+        obj = pickle.loads(self.store.get(self._recv_obj_key(src)))
         self.recv_src_counter[src] += 1
         return obj
 
