@@ -1071,7 +1071,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 }
             )
 
-        if self.use_sequence_parallel:
+        # MTP needs every HC stream. Otherwise reduce locally before gathering.
+        gather_after_head = (
+            self.use_sequence_parallel and self._mtp_hidden_buffer is None
+        )
+        if self.use_sequence_parallel and not gather_after_head:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
         if self._mtp_hidden_buffer is not None:
@@ -1086,6 +1090,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self.rms_norm_eps,
             self.hc_eps,
         )
+        if gather_after_head:
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
         hidden_states = self.norm(hidden_states)
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
