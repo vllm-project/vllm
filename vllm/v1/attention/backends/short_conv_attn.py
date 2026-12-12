@@ -15,6 +15,7 @@ from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
     CommonAttentionMetadata,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.mamba_attn import (
     BaseMambaAttentionMetadata,
@@ -24,7 +25,7 @@ from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
     mamba_get_block_table_tensor,
 )
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 
 class ShortConvAttentionBackend(AttentionBackend):
@@ -155,6 +156,11 @@ class PleShortConvAttentionBackend(ShortConvAttentionBackend):
         # The dilated PLE conv path has not been validated.
         return False
 
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        # See vllm/models/qwen4_exp/common/ops/ple.py::ple_conv().
+        return True
+
 
 class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
     metadata_cls = PleShortConvAttentionMetadata
@@ -164,6 +170,15 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
     reorder_batch_threshold: int = 1
     supports_update_block_table = False
     needs_causal_conv1d_metadata = False
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> int | None:
+        del kv_cache_spec
+        return max_decode_query_len(vllm_config)
 
     def __init__(
         self,

@@ -455,7 +455,7 @@ def _qsa_prepare_kernel(
                     + (first_position % STATE_SIZE) * state_cache_stride_token
                     + D
                 ).to(tl.pointer_type(tl.int64))
-                load_cached_position = ~first_in_chunk & state_block_valid
+                load_cached_position = valid & ~first_in_chunk & state_block_valid
                 cached_pos_t = tl.load(tail, mask=load_cached_position, other=0)
                 cached_pos_h = tl.load(tail + 1, mask=load_cached_position, other=0)
                 cached_pos_w = tl.load(tail + 2, mask=load_cached_position, other=0)
