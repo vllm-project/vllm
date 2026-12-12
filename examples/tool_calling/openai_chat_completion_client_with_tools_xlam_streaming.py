@@ -13,7 +13,9 @@ vllm serve --model Salesforce/xLAM-2-3b-fc-r --enable-auto-tool-choice --tool-ca
 This example demonstrates streaming tool calls with xLAM models.
 """
 
+import ast
 import json
+import operator
 import time
 
 from openai import OpenAI
@@ -28,9 +30,80 @@ def get_weather(location: str, unit: str):
     return f"Weather in {location} is 22 degrees {unit}."
 
 
+_MAX_EXPRESSION_LENGTH = 256
+_MAX_AST_NODES = 64
+_MAX_POW_BASE = 1_000_000
+_MAX_POW_EXPONENT = 100
+
+_BINARY_OPERATORS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_UNARY_OPERATORS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def _safe_eval_arithmetic(expression: str) -> int | float:
+    if not isinstance(expression, str):
+        raise ValueError("Expression must be a string")
+    expression = expression.strip()
+    if not expression:
+        raise ValueError("Expression must not be empty")
+    if len(expression) > _MAX_EXPRESSION_LENGTH:
+        raise ValueError(
+            f"Expression length exceeds maximum of {_MAX_EXPRESSION_LENGTH} characters"
+        )
+
+    tree = ast.parse(expression, mode="eval")
+    nodes = list(ast.walk(tree))
+    if len(nodes) > _MAX_AST_NODES:
+        raise ValueError(
+            f"Expression exceeds maximum complexity of {_MAX_AST_NODES} AST nodes"
+        )
+
+    def _eval_node(node: ast.AST) -> int | float:
+        if isinstance(node, ast.Expression):
+            return _eval_node(node.body)
+        if isinstance(node, ast.Constant):
+            if type(node.value) in (int, float):
+                return node.value
+            raise ValueError(f"Unsupported literal type: {type(node.value).__name__}")
+        if isinstance(node, ast.UnaryOp):
+            unary_op = _UNARY_OPERATORS.get(type(node.op))
+            if unary_op is None:
+                raise ValueError(
+                    f"Unsupported unary operator: {type(node.op).__name__}"
+                )
+            return unary_op(_eval_node(node.operand))
+        if isinstance(node, ast.BinOp):
+            bin_op = _BINARY_OPERATORS.get(type(node.op))
+            if bin_op is None:
+                raise ValueError(
+                    f"Unsupported binary operator: {type(node.op).__name__}"
+                )
+            left = _eval_node(node.left)
+            right = _eval_node(node.right)
+            if isinstance(node.op, ast.Pow) and (
+                abs(right) > _MAX_POW_EXPONENT
+                or (abs(left) > _MAX_POW_BASE and abs(right) > 1)
+            ):
+                raise ValueError("Exponentiation operands exceed safe limits")
+            return bin_op(left, right)
+        raise ValueError(f"Unsupported expression syntax: {type(node).__name__}")
+
+    return _eval_node(tree)
+
+
 def calculate_expression(expression: str):
     try:
-        result = eval(expression)
+        result = _safe_eval_arithmetic(expression)
         return f"The result of {expression} is {result}"
     except Exception as e:
         return f"Could not calculate {expression}: {e}"
@@ -70,7 +143,7 @@ tools = [
                 "properties": {
                     "expression": {
                         "type": "string",
-                        "description": "Mathematical expression to evaluate, needs to be a valid Python expression",
+                        "description": "Arithmetic expression to evaluate using numbers and +, -, *, /, //, %, ** operators (e.g., '25 * 17 + 31')",
                     }
                 },
                 "required": ["expression"],
@@ -169,9 +242,14 @@ def process_stream(response, tool_functions, original_query):
             try:
                 # Parse the JSON arguments
                 args = json.loads(function_args)
+                if not isinstance(args, dict):
+                    raise ValueError("Tool arguments must be a JSON object")
+                tool_fn = tool_functions.get(function_name)
+                if tool_fn is None:
+                    raise ValueError(f"Unknown tool function: {function_name}")
 
                 # Call the function with the arguments
-                function_result = tool_functions[function_name](**args)
+                function_result = tool_fn(**args)
                 print(
                     f"\n--- Function Result ({function_name}) ---\n{function_result}\n"
                 )
