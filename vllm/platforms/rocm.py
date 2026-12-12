@@ -1156,19 +1156,15 @@ class RocmPlatform(Platform):
         return _query_visible_gpu_from_amdsmi(_amdsmi_device_name, visible_device_id)
 
     @classmethod
-    @with_amdsmi_context
     def get_device_uuid(cls, device_id: int = 0) -> str:
-        physical_device_id = cls.device_id_to_physical_device_id(device_id)
+        visible_device_id = cls.logical_device_id_to_visible_device_id(device_id)
         try:
-            device = amdsmi_get_processor_handles()[physical_device_id]
-        except AmdSmiException as error:
-            logger.error("amdsmi device query failed ", exc_info=error)
-            return ""
-        try:
-            device_uuid = amdsmi_get_gpu_device_uuid(device)
+            return _query_visible_gpu_from_amdsmi(
+                amdsmi_get_gpu_device_uuid, visible_device_id
+            )
         except AmdSmiException as error:
             logger.error("amdsmi device uuid query failed ", exc_info=error)
-        return device_uuid
+            return ""
 
     @classmethod
     def get_device_total_memory(cls, device_id: int = 0) -> int:
@@ -1575,17 +1571,17 @@ class RocmPlatform(Platform):
         )
 
     @classmethod
-    @with_amdsmi_context
     def get_all_device_numa_nodes(cls) -> list[int] | None:
         """Get NUMA nodes for all visible GPU devices."""
         try:
-            handles = amdsmi_get_processor_handles()
             numa_nodes = []
             for device_id in range(cls.device_count()):
-                physical_device_id = cls.device_id_to_physical_device_id(device_id)
+                visible_device_id = cls.logical_device_id_to_visible_device_id(
+                    device_id
+                )
                 try:
-                    numa_node = amdsmi_topo_get_numa_node_number(
-                        handles[physical_device_id]
+                    numa_node = _query_visible_gpu_from_amdsmi(
+                        amdsmi_topo_get_numa_node_number, visible_device_id
                     )
                 except AmdSmiException as e:
                     logger.warning(

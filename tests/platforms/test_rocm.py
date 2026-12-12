@@ -23,14 +23,27 @@ class Gpu:
     device_id: str
     market_name: str
     vram: int
+    numa_node: int = 0
+
+    @property
+    def uuid(self) -> str:
+        return f"uuid-of-{self.bdf}"
 
 
 RX_9070 = Gpu("0000:65:00.0", "gfx1201", "0x7550", "AMD Radeon RX 9070", 16 << 30)
 RADEON_8060S = Gpu(
     "0000:c6:00.0", "gfx1151", "0x1586", "AMD Radeon 8060S Graphics", 1 << 30
 )
+# Two sockets with four GPUs each.
 MI300X_HOST = [
-    Gpu(f"0000:{bus:02x}:00.0", "gfx942", "0x74a1", "AMD Instinct MI300X", 192 << 30)
+    Gpu(
+        f"0000:{bus:02x}:00.0",
+        "gfx942",
+        "0x74a1",
+        "AMD Instinct MI300X",
+        192 << 30,
+        numa_node=bus // 0x50,
+    )
     for bus in range(0x10, 0x90, 0x10)
 ]
 
@@ -77,7 +90,14 @@ def host(rocm, monkeypatch):
     )
     monkeypatch.setattr(rocm, "amdsmi_get_gpu_memory_total", lambda gpu, _: gpu.vram)
     monkeypatch.setattr(rocm, "amdsmi_get_gpu_device_bdf", lambda gpu: gpu.bdf)
+    monkeypatch.setattr(rocm, "amdsmi_get_gpu_device_uuid", lambda gpu: gpu.uuid)
+    monkeypatch.setattr(
+        rocm, "amdsmi_topo_get_numa_node_number", lambda gpu: gpu.numa_node
+    )
     monkeypatch.setattr(rocm, "cuda_get_device_properties", cuda_get_device_properties)
+    monkeypatch.setattr(
+        rocm, "_rocm_device_count_stateless", lambda _: len(host.visible)
+    )
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     rocm.RocmPlatform.get_device_name.cache_clear()
     yield host
@@ -85,10 +105,11 @@ def host(rocm, monkeypatch):
 
 
 def test_uniform_host_does_not_query_cuda(rocm, host):
-    host.amdsmi = host.visible = MI300X_HOST
+    host.amdsmi = host.visible = MI300X_HOST[:4]
     assert rocm._get_gcn_arch() == "gfx942"
     assert rocm.RocmPlatform.get_device_name(3) == "AMD_Instinct_MI300X"
     assert rocm.RocmPlatform.get_device_total_memory(3) == 192 << 30
+    assert rocm.RocmPlatform.get_all_device_numa_nodes() == [0, 0, 0, 0]
     assert host.cuda_queries == []
 
 
@@ -98,8 +119,10 @@ def test_mixed_host_uses_visible_device(rocm, host):
     assert rocm._get_gcn_arch() == "gfx1151"
     assert rocm.RocmPlatform.get_device_name(0) == "AMD_Radeon_8060S"
     assert rocm.RocmPlatform.get_device_total_memory(0) == 1 << 30
+    assert rocm.RocmPlatform.get_device_uuid(0) == RADEON_8060S.uuid
     assert rocm.RocmPlatform.get_device_name(1) == "AMD_Radeon_RX9070XT"
     assert rocm.RocmPlatform.get_device_total_memory(1) == 16 << 30
+    assert rocm.RocmPlatform.get_device_uuid(1) == RX_9070.uuid
     # The queries run in a subprocess, CUDA stays uninitialized here.
     assert not any(query.init_cuda for query in host.cuda_queries)
 
@@ -111,6 +134,7 @@ def test_mixed_host_uses_device_selected_by_env(rocm, host, monkeypatch):
     assert rocm._get_gcn_arch() == "gfx1201"
     assert rocm.RocmPlatform.get_device_name(0) == "AMD_Radeon_RX9070XT"
     assert rocm.RocmPlatform.get_device_total_memory(0) == 16 << 30
+    assert rocm.RocmPlatform.get_device_uuid(0) == RX_9070.uuid
 
 
 def test_mixed_host_without_visible_device(rocm, host):
@@ -126,3 +150,9 @@ def test_daemonic_process_queries_cuda_directly(rocm, host, monkeypatch):
     assert rocm._get_gcn_arch() == "gfx1151"
     assert rocm.RocmPlatform.get_device_name(0) == "AMD_Radeon_8060S"
     assert all(query.init_cuda for query in host.cuda_queries)
+
+
+def test_numa_nodes_follow_visible_devices(rocm, host):
+    host.amdsmi = MI300X_HOST
+    host.visible = MI300X_HOST[4:] + MI300X_HOST[:4]
+    assert rocm.RocmPlatform.get_all_device_numa_nodes() == [1, 1, 1, 1, 0, 0, 0, 0]
