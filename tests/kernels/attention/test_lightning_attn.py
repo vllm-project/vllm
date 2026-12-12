@@ -356,6 +356,203 @@ def test_bailing_prefill_exports_state_at_checkpoint():
     assert error(out_ckpt) <= 2 * error(out)
 
 
+_BAILING_NULL_CKPT_GPU_VMM_SCRIPT = r"""
+import ctypes
+from types import SimpleNamespace
+import torch
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
+from vllm.model_executor.layers.mamba.linear.bailing_linear_attn import (
+    jit_linear_forward_prefix,
+    linear_attention_prefill_and_mix,
+)
+from vllm.utils.extensible_tensor import (
+    _VirtualBuffer,
+    granule_size,
+    uint8_tensor_from_ptr,
+)
+from vllm.utils.vmm_driver import _MEM_LOCATION_TYPE_DEVICE, _MemAccessDesc
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+torch.cuda.init()
+dev = 0
+gran = granule_size(dev)
+num_slots = 6
+buf = _VirtualBuffer(num_slots * gran, device_index=dev)
+try:
+    # Map slot 0 (NULL_BLOCK_ID) with hardware PROT_READ: any write to slot 0
+    # (even rewriting the same value) faults with CUDA_ERROR_ILLEGAL_ADDRESS.
+    buf._map_chunk_at(0, gran)
+    desc = _MemAccessDesc()
+    desc.location.type = _MEM_LOCATION_TYPE_DEVICE
+    desc.location.id = dev
+    desc.flags = 1  # CU_MEM_ACCESS_FLAGS_PROT_READ
+    buf._driver._check(
+        buf._driver._fns["set_access"](buf.base_ptr, gran, ctypes.byref(desc), 1)
+    )
+    buf.ensure_committed_range(gran, num_slots * gran)
+    raw = uint8_tensor_from_ptr(buf.base_ptr, num_slots * gran, dev)
+
+    heads, dim = 4, 64
+    kv_cache = torch.as_strided(
+        raw.view(torch.float32),
+        size=(num_slots, heads, dim, dim),
+        stride=(gran // 4, dim * dim, dim, 1),
+    )
+    torch.manual_seed(0)
+    kv_cache[1:].copy_(
+        0.01 * torch.randn(num_slots - 1, heads, dim, dim, device="cuda")
+    )
+    slope = 0.1 * torch.arange(1, heads + 1, dtype=torch.float32, device="cuda")
+
+    prefill_lens = [128, 128]
+    offsets = [64, 64]
+    slots = [1, 2]
+    ckpt_slots = [4, NULL_BLOCK_ID]
+    qkv = [
+        0.1 * torch.randn(sum(prefill_lens), heads, dim, device="cuda")
+        for _ in range(3)
+    ]
+    checkpoint = MambaPrefillCheckpointMetadata(
+        checkpoint_offsets=torch.tensor(offsets, dtype=torch.int32, device="cuda"),
+        state_indices=torch.tensor(ckpt_slots, dtype=torch.int32, device="cuda"),
+        offsets=offsets,
+    )
+    metadata = SimpleNamespace(
+        num_decodes=0,
+        num_prefills=len(prefill_lens),
+        num_decode_tokens=0,
+        query_start_loc=torch.tensor([0, 128, 256], dtype=torch.int32, device="cuda"),
+        state_indices_tensor_p=torch.tensor(slots, dtype=torch.int32, device="cuda"),
+        checkpoint=checkpoint,
+    )
+    out = linear_attention_prefill_and_mix(
+        qkv[0],
+        qkv[1],
+        qkv[2],
+        kv_cache,
+        torch.tensor(slots, dtype=torch.int32, device="cuda"),
+        metadata,
+        slope,
+        64,
+        decode_fn=lambda *_: torch.empty((0, heads * dim), device="cuda"),
+        prefix_fn=jit_linear_forward_prefix,
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(kv_cache[4]).all()
+    print("BAILING_VMM_OK")
+finally:
+    buf.free()
+"""
+
+_BAILING_NULL_CKPT_CPU_MPROTECT_SCRIPT = r"""
+import ctypes
+import mmap
+from types import SimpleNamespace
+import torch
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
+from vllm.model_executor.layers.mamba.linear.bailing_linear_attn import (
+    linear_attention_prefill_and_mix,
+)
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+ps = mmap.PAGESIZE
+num_slots, heads, dim = 5, 4, 32  # 4*32*32*4 = 16384 bytes = 4 pages per slot
+slot_bytes = heads * dim * dim * 4
+assert slot_bytes % ps == 0
+mm = mmap.mmap(-1, num_slots * slot_bytes, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+kv_cache = torch.frombuffer(mm, dtype=torch.float32).view(num_slots, heads, dim, dim)
+torch.manual_seed(0)
+kv_cache[1:].copy_(torch.randn(num_slots - 1, heads, dim, dim))
+
+# Mark slot 0 (NULL_BLOCK_ID) PROT_NONE: any read OR write triggers SIGSEGV.
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+assert libc.mprotect(ctypes.c_void_p(addr), ctypes.c_size_t(slot_bytes), 0) == 0
+
+
+def stub_prefix(q, k, v, state, slope_rate, block_size, layer_idx=None):
+    state.add_(0.5)
+    return q.transpose(0, 1).reshape(q.shape[1], -1)
+
+
+q = torch.randn(16, heads, dim)
+checkpoint = MambaPrefillCheckpointMetadata(
+    checkpoint_offsets=torch.tensor([4, 4], dtype=torch.int32),
+    state_indices=torch.tensor([3, NULL_BLOCK_ID], dtype=torch.int32),
+    offsets=[4, 4],
+)
+metadata = SimpleNamespace(
+    num_decodes=0,
+    num_prefills=2,
+    num_decode_tokens=0,
+    query_start_loc=torch.tensor([0, 8, 16], dtype=torch.int32),
+    state_indices_tensor_p=torch.tensor([1, 2], dtype=torch.int32),
+    checkpoint=checkpoint,
+)
+out = linear_attention_prefill_and_mix(
+    q,
+    q,
+    q,
+    kv_cache,
+    torch.tensor([1, 2], dtype=torch.int32),
+    metadata,
+    torch.ones(heads),
+    4,
+    decode_fn=lambda *_: torch.empty((0, heads * dim)),
+    prefix_fn=stub_prefix,
+)
+assert out.shape == (16, heads * dim)
+print("BAILING_MPROTECT_OK")
+_ = mm
+"""
+
+
+def test_bailing_prefill_null_checkpoint_zero_write_gpu_vmm():
+    """Writing back the same value to NULL_BLOCK_ID violates true NO-OP.
+
+    With slot 0 mapped hardware PROT_READ via CUDA VMM, a checkpoint row whose
+    state_index is NULL_BLOCK_ID must perform zero stores to slot 0.
+    """
+    import subprocess
+    import sys
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from vllm.utils.vmm_driver import get_vmm_driver
+
+    reason = get_vmm_driver().unusable_runtime_reason(0)
+    if reason is not None:
+        pytest.skip(f"CUDA VMM unavailable: {reason}")
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _BAILING_NULL_CKPT_GPU_VMM_SCRIPT],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"Expected zero GPU writes to PROT_READ NULL_BLOCK_ID slot 0:\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_bailing_prefill_null_checkpoint_zero_access_cpu_mprotect():
+    """On CPU with slot 0 marked PROT_NONE, exporting a NULL_BLOCK_ID checkpoint
+    must neither read nor write slot 0 (no SIGSEGV)."""
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _BAILING_NULL_CKPT_CPU_MPROTECT_SCRIPT],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"Expected zero CPU access to PROT_NONE NULL_BLOCK_ID slot 0 "
+        f"(rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
 @pytest.mark.parametrize("seq_len", [1, 63, 64, 65, 255, 256, 257, 300, 512, 769])
 @pytest.mark.parametrize("with_history", [False, True])
 @torch.inference_mode()
