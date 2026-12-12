@@ -199,10 +199,14 @@ class INCXPULinearBase(INCLinearScheme):
         if self.is_awq_packed:
             # AWQ: qweight [in, out // pack_factor] packed along output dim
             qweight = PackedvLLMParameter(
-                data=torch.empty(
+                data=self._alloc_qweight_data(
+                    (
+                        input_size_per_partition,
+                        output_size_per_partition // self.pack_factor,
+                    ),
+                    torch.int32,
                     input_size_per_partition,
-                    output_size_per_partition // self.pack_factor,
-                    dtype=torch.int32,
+                    output_size_per_partition,
                 ),
                 input_dim=0,
                 output_dim=1,
@@ -213,10 +217,14 @@ class INCXPULinearBase(INCLinearScheme):
         else:
             # GPTQ: qweight [in // pack_factor, out] packed along input dim
             qweight = PackedvLLMParameter(
-                data=torch.empty(
-                    input_size_per_partition // self.pack_factor,
+                data=self._alloc_qweight_data(
+                    (
+                        input_size_per_partition // self.pack_factor,
+                        output_size_per_partition,
+                    ),
+                    torch.int32,
+                    input_size_per_partition,
                     output_size_per_partition,
-                    dtype=torch.int32,
                 ),
                 input_dim=0,
                 output_dim=1,
@@ -252,6 +260,15 @@ class INCXPULinearBase(INCLinearScheme):
         layer.register_parameter("qweight", qweight)
         layer.register_parameter("scales", scales)
         layer.register_parameter("qzeros", qzeros)
+
+    def _alloc_qweight_data(
+        self,
+        shape: tuple[int, int],
+        dtype: torch.dtype,
+        in_features: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        return torch.empty(shape, dtype=dtype)
 
     def _convert_awq_qweight_to_gptq(self, qw: torch.Tensor) -> torch.Tensor:
         """Convert AWQ qweight [K, N // pf] to GPTQ qweight [K // pf, N].
@@ -354,11 +371,12 @@ class INCARKLinearMethod(INCXPULinearBase):
 
         from .inc_ark_ops import get_ark_state
 
-        is_available, error_str, _, quant_linear_cls = get_ark_state()
+        is_available, error_str, ark, quant_linear_cls = get_ark_state()
         if not is_available or quant_linear_cls is None:
             reason = error_str or "unknown error"
             raise ImportError(f"Failed to import auto_round_kernel. {reason}")
 
+        self.ark = ark
         self.quant_linear_cls = quant_linear_cls
 
     def create_weights(
@@ -383,6 +401,56 @@ class INCARKLinearMethod(INCXPULinearBase):
         layer.in_features = input_size_per_partition
         layer.out_features = sum(output_partition_sizes)
         layer.params_dtype = params_dtype
+        layer.ark_reserved_nbytes = layer.qweight.untyped_storage().nbytes()
+
+    def _alloc_qweight_data(
+        self,
+        shape: tuple[int, int],
+        dtype: torch.dtype,
+        in_features: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        probe = torch.empty(0, dtype=dtype)
+        if probe.device.type != "xpu":
+            return torch.empty(shape, dtype=dtype)
+        from auto_round_kernel.qlinear import BITS_DTYPE_MAPPING
+
+        packed_nbytes = self.ark.packed_weight_size(
+            probe,
+            out_features,
+            in_features,
+            self.group_size,
+            "int8",
+            BITS_DTYPE_MAPPING[self.weight_bits],
+            "fp16",
+            not self.sym,
+        )
+        qweight_nbytes = shape[0] * shape[1] * dtype.itemsize
+        if packed_nbytes <= qweight_nbytes:
+            return torch.empty(shape, dtype=dtype)
+        buffer = torch.empty(packed_nbytes, dtype=torch.int8)
+        return buffer[:qweight_nbytes].view(dtype).view(shape)
+
+    def _into_qweight_storage(
+        self, layer: torch.nn.Module, packed: torch.Tensor
+    ) -> torch.Tensor:
+        qweight = layer.qweight
+        storage = qweight.untyped_storage()
+        owned_nbytes = max(
+            qweight.numel() * qweight.element_size(),
+            getattr(layer, "ark_reserved_nbytes", 0),
+        )
+        if (
+            not packed.is_contiguous()
+            or not qweight.is_contiguous()
+            or packed.device != qweight.device
+            or qweight.storage_offset() != 0
+            or packed.nbytes > min(owned_nbytes, storage.nbytes())
+        ):
+            return packed
+        flat = torch.empty(0, dtype=torch.int8, device=qweight.device).set_(storage)
+        dst = flat[: packed.nbytes].view(packed.dtype).view(packed.shape)
+        return dst.copy_(packed)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if hasattr(layer, "input_size_per_partition"):
@@ -428,7 +496,8 @@ class INCARKLinearMethod(INCXPULinearBase):
 
         ark_linear.post_init()
 
-        replace_parameter(layer, "qweight", ark_linear.qweight.detach())
+        packed = self._into_qweight_storage(layer, ark_linear.qweight.detach())
+        replace_parameter(layer, "qweight", packed)
         layer.ark_bias = ark_linear.bias
         layer.ark_compute_type = ark_linear.cdt
         layer.ark_weight_type = ark_linear.wdt
