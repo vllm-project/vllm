@@ -110,7 +110,9 @@ def _make_runner(
         max_model_len=MAX_MODEL_LEN,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
         model_state=SimpleNamespace(max_encoder_len=0),
-        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=2048),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=4, max_num_active_seqs=None, max_num_batched_tokens=2048
+        ),
         kv_cache_config=KVCacheConfig(
             num_blocks=1024, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
         ),
@@ -732,23 +734,27 @@ def test_sizing_warmup_fills_token_budget_beyond_max_model_len(
 
 
 @pytest.mark.parametrize(
-    "max_num_reqs, max_model_len, num_draft_slots, expected_step",
+    "max_num_reqs, max_num_active_seqs, max_model_len, num_draft_slots, expected_step",
     [
         # A prompt in each of the 4 slots, the rest of the 2048-token budget
         # on the first ones, up to max_model_len - 1 each.
-        (4, MAX_MODEL_LEN, 0, ([1023, 1023, 1, 1], 0)),
+        (4, None, MAX_MODEL_LEN, 0, ([1023, 1023, 1, 1], 0)),
         # Each request also takes its draft slots from the budget.
-        (4, MAX_MODEL_LEN, 3, ([1023, 1011, 1, 1], 0)),
+        (4, None, MAX_MODEL_LEN, 3, ([1023, 1011, 1, 1], 0)),
         # Draft slots leave room for 510 one-token prompts next to the decode
         # request, as the scheduler would admit; the last token goes first.
-        (1024, MAX_MODEL_LEN, 3, ([2] + [1] * 509, 1)),
+        (1024, None, MAX_MODEL_LEN, 3, ([2] + [1] * 509, 1)),
+        # A DFlash/DSpark draft pass of 4 rows per request admits 512 of the
+        # 1024 slots, which the step must not exceed.
+        (1024, 512, MAX_MODEL_LEN, 0, ([1023, 515] + [1] * 510, 0)),
         # The full-budget step already holds a prompt in every slot.
-        (4, 514, 0, None),
+        (4, None, 514, 0, None),
     ],
 )
 def test_sizing_warmup_spreads_token_budget_over_every_request_slot(
     monkeypatch,
     max_num_reqs,
+    max_num_active_seqs,
     max_model_len,
     num_draft_slots,
     expected_step,
@@ -762,6 +768,7 @@ def test_sizing_warmup_spreads_token_budget_over_every_request_slot(
         get_vocab_size=lambda: 64, max_logprobs=0, use_mla=False
     )
     runner.max_num_reqs = max_num_reqs
+    runner.scheduler_config.max_num_active_seqs = max_num_active_seqs
     runner.max_model_len = max_model_len
     runner.speculative_config.max_num_new_slots_for_drafting = num_draft_slots
     measuring = False
