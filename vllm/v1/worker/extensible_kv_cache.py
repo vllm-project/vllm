@@ -4,6 +4,7 @@
 
 import copy
 import gc
+import math
 from bisect import bisect_right
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.device_allocator.alloc_conf import (
     EXPANDABLE_SEGMENTS,
@@ -648,6 +650,7 @@ def measure_kv_cache_bytes(
     torch_reserve_growth_bytes: int = 0,
     margin_floor_bytes: int = KV_CACHE_MARGIN_FLOOR_BYTES,
     margin_fraction: float = KV_CACHE_MARGIN_FRACTION,
+    torch_reserve_scale: float = 1.0,
 ) -> int:
     """Bytes the KV cache may occupy given the memory measured after warmup.
 
@@ -655,15 +658,22 @@ def measure_kv_cache_bytes(
     the cache gets the rest of the budget, capped by the device headroom (free
     memory plus the committed prefix) less a margin of
     `max(margin_floor_bytes, margin_fraction * transient_peak_bytes)`. The
-    larger of transient_peak_bytes and torch_reserve_growth_bytes is then kept
-    free in full. The margin guards physical memory, so it never reduces an
-    explicit budget that already leaves that much free.
+    larger of `transient_peak_bytes` and
+    `int(torch_reserve_growth_bytes * torch_reserve_scale)` is then kept free.
+    The margin guards physical memory, so it never reduces an explicit budget
+    that already leaves that much free.
     """
+    if not math.isfinite(torch_reserve_scale) or torch_reserve_scale < 0.0:
+        raise ValueError(
+            "torch_reserve_scale must be finite and >= 0.0, "
+            f"got {torch_reserve_scale!r}"
+        )
     non_kv_used = init_free_memory - free_memory - committed_bytes
     headroom = free_memory + committed_bytes
     margin = max(margin_floor_bytes, int(transient_peak_bytes * margin_fraction))
     available = min(requested_memory - non_kv_used, headroom - margin)
-    available -= max(transient_peak_bytes, torch_reserve_growth_bytes)
+    scaled_reserve_growth = int(torch_reserve_growth_bytes * torch_reserve_scale)
+    available -= max(transient_peak_bytes, scaled_reserve_growth)
     return max(available, 0)
 
 
@@ -688,12 +698,23 @@ def measure_kv_cache_blocks(
     torch.accelerator.empty_cache()
     free_memory = current_platform.free_device_memory(device)
     transient_peak = kv_cache.reserved_headroom_bytes
+    torch_reserve_scale = envs.VLLM_EXTENSIBLE_KV_CACHE_TORCH_RESERVE_SCALE
+    if torch_reserve_scale < 1.0:
+        logger.warning_once(
+            "VLLM_EXTENSIBLE_KV_CACHE_TORCH_RESERVE_SCALE=%s (< 1.0) reduces "
+            "the post-warmup torch reservation holdback; monitor for CUDA OOM "
+            "under peak prefill or speculative decoding concurrency.",
+            torch_reserve_scale,
+        )
+    scaled_reserve_growth = int(
+        kv_cache.torch_reserve_growth_bytes * torch_reserve_scale
+    )
     measured = dict(
         init_free_memory=init_free_memory,
         free_memory=free_memory,
         committed_bytes=kv_cache.physical_bytes,
         transient_peak_bytes=transient_peak,
-        torch_reserve_growth_bytes=kv_cache.torch_reserve_growth_bytes,
+        torch_reserve_growth_bytes=scaled_reserve_growth,
     )
     available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
     utilization = vllm_config.cache_config.gpu_memory_utilization
@@ -742,13 +763,15 @@ def measure_kv_cache_blocks(
     logger.info(
         "Memory after warmup: %s GiB free, %s GiB committed to the KV cache, "
         "%s GiB kept for transient activations (%s GiB allocated at peak, "
-        "%s GiB of torch reservation growth); %d KV cache blocks (%s GiB) "
-        "fit within the requested %s GiB. Torch may reserve up to %s GiB.",
+        "%s GiB of torch reservation growth, scaled by %.2f); "
+        "%d KV cache blocks (%s GiB) fit within the requested %s GiB. "
+        "Torch may reserve up to %s GiB.",
         format_gib(free_memory),
         format_gib(kv_cache.physical_bytes),
-        format_gib(max(transient_peak, kv_cache.torch_reserve_growth_bytes)),
+        format_gib(max(transient_peak, scaled_reserve_growth)),
         format_gib(transient_peak),
         format_gib(kv_cache.torch_reserve_growth_bytes),
+        torch_reserve_scale,
         num_blocks,
         format_gib(num_blocks * kv_cache.bytes_per_block),
         format_gib(requested_memory),

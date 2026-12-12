@@ -373,6 +373,7 @@ if TYPE_CHECKING:
     VLLM_USE_SIMPLE_KV_OFFLOAD: bool = False
     VLLM_USE_SPINLOOP_EXT: bool = False
     VLLM_SKIP_VERSION_SUFFIX: bool = False
+    VLLM_EXTENSIBLE_KV_CACHE_TORCH_RESERVE_SCALE: float = 1.0
 
 
 def get_default_cache_root():
@@ -2540,6 +2541,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
     ).upper(),
+    # Multiplier applied to torch_reserve_growth_bytes in extensible KV cache
+    # post-warmup sizing (default 1.0; values < 1.0 reduce reservation holdback).
+    "VLLM_EXTENSIBLE_KV_CACHE_TORCH_RESERVE_SCALE": lambda: float(
+        os.getenv("VLLM_EXTENSIBLE_KV_CACHE_TORCH_RESERVE_SCALE", "1.0")
+    ),
 }
 
 

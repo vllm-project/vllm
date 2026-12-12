@@ -1129,3 +1129,48 @@ def test_drafter_capture_writes_kv_only_to_the_null_block(
         speculative_config={"method": "mtp", "num_speculative_tokens": 3},
     ) as runner:
         runner.generate_greedy(["The capital of France is"], max_tokens=16)
+
+
+_RESERVE_SCALE_BASE_KWARGS = dict(
+    init_free_memory=90 << 30,
+    free_memory=30 << 30,
+    committed_bytes=4 << 30,
+    requested_memory=90 << 30,
+    transient_peak_bytes=2 << 30,
+    torch_reserve_growth_bytes=8 << 30,
+    margin_floor_bytes=1 << 30,
+    margin_fraction=0.75,
+)
+
+
+def test_measure_kv_cache_bytes_torch_reserve_scale():
+    """Verify torch_reserve_scale defaults to 1.0, reclaims reservation-growth
+    holdback down to transient_peak_bytes, and validates bad values."""
+    gib = 1 << 30
+    default_bytes = measure_kv_cache_bytes(**_RESERVE_SCALE_BASE_KWARGS)
+    assert default_bytes == measure_kv_cache_bytes(
+        **_RESERVE_SCALE_BASE_KWARGS, torch_reserve_scale=1.0
+    )
+    assert default_bytes == int(24.5 * gib)
+
+    assert measure_kv_cache_bytes(
+        **_RESERVE_SCALE_BASE_KWARGS, torch_reserve_scale=0.75
+    ) == int(26.5 * gib)
+    # transient_peak_bytes (2 GiB) is still withheld in full at scale=0.0.
+    assert measure_kv_cache_bytes(
+        **_RESERVE_SCALE_BASE_KWARGS, torch_reserve_scale=0.0
+    ) == int(30.5 * gib)
+
+    for bad_scale in (-0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="torch_reserve_scale"):
+            measure_kv_cache_bytes(
+                **_RESERVE_SCALE_BASE_KWARGS, torch_reserve_scale=bad_scale
+            )
+
+
+def test_env_torch_reserve_scale_parses_float(monkeypatch):
+    import vllm.envs as envs
+
+    monkeypatch.setenv("VLLM_EXTENSIBLE_KV_CACHE_TORCH_RESERVE_SCALE", "0.8")
+    scale = envs.VLLM_EXTENSIBLE_KV_CACHE_TORCH_RESERVE_SCALE
+    assert scale == pytest.approx(0.8)
