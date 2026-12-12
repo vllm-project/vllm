@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import multiprocessing
 import os
+import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -126,6 +128,87 @@ CustomMultiprocExecutorAsync = CustomMultiprocExecutor
 MODEL = "Qwen/Qwen3-0.6B"
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("delayed", [False, True])
+def test_generation_after_repeated_failed_rpc(vllm_runner, monkeypatch, delayed):
+    """Rejected RPCs must not block TP workers from the next generation."""
+    monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "20")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_CPU_OMP_THREADS_BIND", "nobind")
+    with multiprocessing.get_context("spawn").Manager() as manager:
+        release = manager.Event()
+        if not delayed:
+            release.set()
+
+        def reject(worker, release):
+            if worker.rank == 1:
+                assert release.wait(60), "Timed out waiting to release rank 1"
+            raise ValueError("rejected test RPC")
+
+        with vllm_runner(
+            MODEL,
+            tensor_parallel_size=2,
+            async_scheduling=False,
+            enforce_eager=True,
+            max_model_len=64,
+            max_num_seqs=1,
+            enable_prefix_caching=False,
+            kv_cache_memory_bytes=64 * 1024 * 1024,
+        ) as runner:
+            params = SamplingParams(temperature=0, max_tokens=4)
+            expected = runner.llm.generate(["Hello"], params)[0].outputs[0].token_ids
+            try:
+                for _ in range(11):
+                    with pytest.raises(Exception, match="rejected test RPC"):
+                        runner.llm.collective_rpc(reject, timeout=20, args=(release,))
+            finally:
+                release.set()
+            actual = runner.llm.generate(["Hello"], params)[0].outputs[0].token_ids
+            assert len(actual) == 4
+            assert actual == expected
+
+
+@pytest.mark.cpu_test
+def test_poll_preserves_newer_replies_after_failed_rpc(monkeypatch):
+    """Discard a late failure while retaining both replies to the next RPC."""
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("VLLM_CPU_OMP_THREADS_BIND", "nobind")
+    config = EngineArgs(
+        model=MODEL,
+        load_format="dummy",
+        tensor_parallel_size=2,
+        async_scheduling=False,
+        enforce_eager=True,
+        max_model_len=64,
+    ).create_engine_config()
+
+    with multiprocessing.get_context("spawn").Manager() as manager:
+        release = manager.Event()
+
+        def reject(worker, release):
+            if worker.rank == 1:
+                assert release.wait(60), "Timed out waiting to release rank 1"
+            raise ValueError("rejected test RPC")
+
+        def rank_of(worker):
+            return worker.rank
+
+        executor = MultiprocExecutor(config)
+        try:
+            with pytest.raises(RuntimeError, match="rejected test RPC"):
+                executor.collective_rpc(reject, timeout=20, args=(release,))
+            future = executor.collective_rpc(rank_of, timeout=20, non_block=True)
+            release.set()
+            deadline = time.monotonic() + 20
+            while not future.poll():
+                assert time.monotonic() < deadline, "RPC replies did not arrive"
+                future.wait_briefly((), deadline)
+            assert future.result() == [0, 1]
+        finally:
+            release.set()
+            executor.shutdown()
+
+
 def test_custom_executor_type_checking():
     with pytest.raises(ValueError):
         engine_args = EngineArgs(
@@ -219,6 +302,9 @@ class _FakeResponseMQ:
     def __init__(self, responses: list[tuple[int, Any, Any]]):
         self._responses = list(responses)
 
+    def readable(self) -> bool:
+        return bool(self._responses)
+
     def dequeue(self, timeout: float | None = None):
         return self._responses.pop(0)
 
@@ -256,6 +342,7 @@ def _make_failed_step_executor(enable_ft: bool) -> MultiprocExecutor:
         ),
     ]
     executor.futures_queue = deque()
+    executor._unread_reply_ids = {}
     return executor
 
 
