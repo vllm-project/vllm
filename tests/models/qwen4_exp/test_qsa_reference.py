@@ -2365,8 +2365,9 @@ def test_qsa_flashinfer_prefill_correctness(
 
 @requires_qsa_kernels
 @pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100),
-    reason="the fp8 kernel runs on sm_100/sm_103",
+    not current_platform.is_device_capability_family(90)
+    and not current_platform.is_device_capability_family(100),
+    reason="the fp8 kernel runs on sm_90 and sm_100/sm_103",
 )
 # Per-rank heads at TP1/2/4/8.
 @pytest.mark.parametrize(
@@ -2376,7 +2377,7 @@ def test_qsa_flashinfer_prefill_correctness(
 def test_qsa_fp8_kernel_correctness(
     num_query_heads: int, num_kv_heads: int, num_requests: int
 ) -> None:
-    """The Blackwell fp8 kernel matches the dense reference.
+    """The fp8 decode kernel matches the dense reference.
 
     An MTP-verify-shaped batch (num_requests x 4 rows) over the engine's fp8
     cache layout (each token's per-head K|V side by side, page 1920). Covers
