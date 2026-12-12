@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from vllm.config import CacheConfig
+from vllm.config import CacheConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.utils import warmup_rocm_skinny_gemm_workspaces
@@ -258,6 +258,19 @@ class KVBlockZeroer:
             self.zero_block_ids([0])
 
 
+def get_block_table_max_len(vllm_config: VllmConfig) -> int:
+    """Tokens a block table row must index: cross-attention indexes encoder
+    tokens, which can exceed the decoder's max_model_len."""
+    model_config = vllm_config.model_config
+    if not model_config.is_encoder_decoder:
+        return model_config.max_model_len
+    return max(
+        model_config.max_model_len,
+        vllm_config.scheduler_config.max_num_encoder_input_tokens,
+        getattr(model_config.hf_config, "max_source_positions", 0),
+    )
+
+
 @dataclass(eq=False, slots=True)
 class AttentionGroup:
     backend: type[AttentionBackend]
@@ -308,7 +321,9 @@ class AttentionGroup:
         builder_kwargs = {}
         if builder_cls.requires_block_table_width or self.kernel_block_size is not None:
             assert kv_cache_group is not None
-            max_num_blocks = kv_cache_group.max_num_blocks_per_req(vllm_config)
+            max_num_blocks = kv_cache_group.max_num_blocks_per_req(
+                vllm_config, get_block_table_max_len(vllm_config)
+            )
             width = get_block_table_width(max_num_blocks, self.kv_cache_spec.block_size)
             if kernel_block_size is not None:
                 width *= self.kv_cache_spec.block_size // kernel_block_size

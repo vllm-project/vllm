@@ -405,7 +405,7 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
     )
     vllm_config: Any = SimpleNamespace(
         cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
-        model_config=SimpleNamespace(max_model_len=1024),
+        model_config=SimpleNamespace(max_model_len=1024, is_encoder_decoder=False),
         scheduler_config=SimpleNamespace(max_num_seqs=2),
         parallel_config=SimpleNamespace(
             use_ubatching=False, decode_context_parallel_size=1
@@ -452,6 +452,69 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
         kv_cache_config=kv_cache_config,
     )
     assert attn_metadata == {"target": "Target"}
+
+
+def test_kernel_block_table_spans_encoder_decoder_block_tables(monkeypatch):
+    """Encoder-decoder block tables index encoder tokens past max_model_len, so
+    a backend with smaller kernel blocks (FlashInfer with an FP8 KV cache) must
+    get a kernel block table as wide, or mapping the block table fails."""
+
+    class Builder:
+        requires_block_table_width = False
+
+        def __init__(self, *_args):
+            pass
+
+        def get_cudagraph_support(self, *_args):
+            return AttentionCGSupport.ALWAYS
+
+    backend = SimpleNamespace(
+        __name__="Backend",
+        full_cls_name=lambda: "Backend",
+        get_supported_kernel_block_sizes=lambda _spec=None: [64],
+        get_supported_kernel_block_sizes_for_layers=lambda *_: [64],
+        get_builder_cls=lambda: Builder,
+    )
+    layer = SimpleNamespace(get_attn_backend=lambda: backend)
+    monkeypatch.setattr(
+        attn_utils,
+        "get_layers_from_vllm_config",
+        lambda _config, _type, names: dict.fromkeys(names, layer),
+    )
+    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
+    spec = new_kv_cache_spec(
+        block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["decoder"], spec)],
+    )
+    vllm_config: Any = SimpleNamespace(
+        cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+        model_config=SimpleNamespace(
+            max_model_len=512, is_encoder_decoder=True, hf_config=SimpleNamespace()
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=2, max_num_encoder_input_tokens=8192
+        ),
+        parallel_config=SimpleNamespace(
+            use_ubatching=False, decode_context_parallel_size=1
+        ),
+    )
+
+    attn_groups, _, kernel_block_sizes = attn_utils.init_attn_backend(
+        kv_cache_config, vllm_config, torch.device("cpu")
+    )
+    assert kernel_block_sizes == [64]
+    # The model runner's block tables cover the encoder input budget.
+    width = kv_cache_config.kv_cache_groups[0].block_table_width(vllm_config, 8192)
+    block_table = torch.arange(2 * width, dtype=torch.int32).view(2, width)
+    kernel_block_table = attn_groups[0][0].map_to_kernel_block_table(block_table)
+    torch.testing.assert_close(
+        kernel_block_table,
+        torch.stack([2 * block_table, 2 * block_table + 1], dim=-1).flatten(1),
+    )
 
 
 def test_varlen_cudagraph_unsupported_backend_checks_scoped_bounds():
@@ -1275,7 +1338,7 @@ class _TableBuilder:
 
 
 _VLLM_CONFIG = SimpleNamespace(
-    model_config=SimpleNamespace(max_model_len=8192),
+    model_config=SimpleNamespace(max_model_len=8192, is_encoder_decoder=False),
     scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
     parallel_config=SimpleNamespace(decode_context_parallel_size=1),
 )
