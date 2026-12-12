@@ -2,24 +2,24 @@ ARG BASE_IMAGE=ubuntu:22.04@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035b
 # Bump to rebuild the stack (changes its key and busts every layer); upstream drift alone never does.
 ARG REFRESH=2026-12-03
 ARG PYTHON_VERSION=3.14
-ARG TORCH_VERSION=2.14.0+rocm10.1.0
-ARG TORCHVISION_VERSION=0.29.2+rocm10.1.0
-ARG TORCHAUDIO_VERSION=2.11.1+rocm10.1.0
-ARG TRITON_BRANCH="669b31ac" # release/internal/3.8.x as of 09/29/2026
-ARG TRITON_VERSION=3.8.0+git669b31ac.rocm10.1.0
+ARG TORCH_VERSION=2.14.0+rocm10.3.0rc0
+ARG TORCHVISION_VERSION=0.29.2+rocm10.3.0rc0
+ARG TORCHAUDIO_VERSION=2.11.1+rocm10.3.0rc0
+ARG TRITON_BRANCH="0a6e13e6" # pinned by torch 2.14.0+rocm10.3.0rc0
+ARG TRITON_VERSION=3.9.0+git0a6e13e6.rocm10.3.0rc0
 ARG FA_BRANCH="4a948e9c"
 ARG FA_REPO="https://github.com/Dao-AILab/flash-attention.git"
 ARG AITER_BRANCH="v0.1.31.post1"
 ARG AITER_REPO="https://github.com/ROCm/aiter.git"
-ARG MORI_BRANCH="v1.2.4"
+ARG MORI_BRANCH="v1.2.5"
 ARG MORI_REPO="https://github.com/ROCm/mori.git"
 ARG ROCM_SYSTEMS_REPO="https://github.com/ROCm/rocm-systems.git"
-ARG ROCM_RUNTIME_COMMIT="4baa0670543683461635633d59c1f665c82a9fd8" # users/rasmith/10.1/hsa_gpu_edge_signal: the therock-10.1 tag plus the hsa_gpu_edge_signal series
+ARG ROCM_RUNTIME_COMMIT="e695de63c4e10754a8c11a88257929cb4bc85747" # users/mattwong/develop-1205-vllm-patch: rocm-systems develop plus DEBUG_CLR_FORCE_*DEV_SIGNALS and the ROCr InterceptQueue fixes
 
 # TheRock configuration
 ARG SITE_PACKAGES=/usr/local/lib/python${PYTHON_VERSION}/dist-packages
-ARG ROCM_RELEASE_WHEELS_MULTIARCH_URL="https://stable.repo.amd.com/rocm/whl-next/" # For pre-built GPU images, packages, etc.
-ARG ROCM_SDK_VERSION=10.1.0
+ARG ROCM_RELEASE_WHEELS_MULTIARCH_URL="https://rc.repo.amd.com/rocm/whl-next/" # For pre-built GPU images, packages, etc.
+ARG ROCM_SDK_VERSION=10.3.0rc0
 
 # Build configuration
 ARG PYTORCH_ROCM_ARCH="gfx90a;gfx942;gfx950;gfx1100;gfx1101;gfx1200;gfx1201;gfx1150;gfx1151"
@@ -46,6 +46,11 @@ ENV ROCM_PATH="$SDK_DEV" \
 ENV LD_LIBRARY_PATH="$SDK_DEV/lib:$SDK_DEV/lib/rocm_sysdeps/lib:$SDK_CORE/lib:$SDK_CORE/lib/rocm_sysdeps/lib"
 ENV PATH="$SDK_DEV/bin:$SDK_DEV/lib/llvm/bin:$SDK_CORE/bin:$PATH"
 ENV ROCSHMEM_DIR="$SDK_DEV"
+# rocThrust and hipCUB require libhipcxx, which the SDK ships only under include/hipccl; its
+# devel links expose thrust, hipcub and rocprim in include/ but not libhipcxx. torch's
+# CUDAExtension adds include/hipccl itself; CppExtensions (LMCache), CMake builds and AITER's
+# torch_exclude JIT modules do not.
+ENV CPLUS_INCLUDE_PATH="$SDK_DEV/include/hipccl"
 
 # Required for RCCL in ROCm7.1
 ENV HSA_NO_SCRATCH_RECLAIM=1
@@ -206,13 +211,13 @@ RUN mkdir -p /app/install && cp /app/aiter/dist/*.whl /app/install
 ### AMD SMI Build
 ###
 # rocm-sdk-core ships the amdsmi bindings as sources only, without packaging metadata.
-# Build them into a wheel with tools/vllm-rocm/amdsmi: a pyproject.toml, and a patch
-# so the loader finds the SDK's libamd_smi from outside the SDK tree.
+# Build them into a wheel with tools/vllm-rocm/amdsmi/pyproject.toml. The loader finds
+# the SDK's libamd_smi through _rocm_sdk_core on sys.path, so it works from outside the SDK tree.
 FROM base AS build_amdsmi
-COPY tools/vllm-rocm/amdsmi/amdsmi_wrapper.patch tools/vllm-rocm/amdsmi/pyproject.toml /app/amdsmi/
+COPY tools/vllm-rocm/amdsmi/pyproject.toml /app/amdsmi/
 RUN --mount=type=cache,target=/root/.cache/pip cd /app/amdsmi \
     && cp -r "${SDK_CORE}/share/amd_smi/amdsmi" . \
-    && patch --batch --forward -p1 --input=amdsmi_wrapper.patch \
+    && grep -q '^def _rocm_sdk_core_dir' amdsmi/amdsmi_wrapper.py \
     && pip wheel --no-deps --wheel-dir /app/install .
 
 
@@ -228,14 +233,16 @@ ARG ROCM_RUNTIME_COMMIT
 RUN apt-get update \
     && apt-get install -y --no-install-recommends g++ libdw-dev xxd libgl-dev libglx-dev \
     && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir CppHeaderParser
+RUN pip install --no-cache-dir cxxheaderparser
+# projects/hrr: clr includes hrr/hrr_api_args.h from it.
+# runtimes/api-headers: clr includes the ABCE headers from it.
 RUN git init -q /src && cd /src \
     && git remote add origin ${ROCM_SYSTEMS_REPO} \
     && git config core.sparseCheckout true \
     && git config remote.origin.promisor true \
     && git config remote.origin.partialclonefilter blob:none \
     && git sparse-checkout init --cone \
-    && git sparse-checkout set projects/rocr-runtime projects/clr projects/hip shared cmake \
+    && git sparse-checkout set projects/rocr-runtime projects/clr projects/hip projects/hrr runtimes/api-headers shared cmake \
     && git fetch --filter=blob:none --depth 1 origin ${ROCM_RUNTIME_COMMIT} \
     && git checkout -q FETCH_HEAD
 # libelf is taken from the SDK's own vendored sysdeps rather than apt -- the wheel image has no
@@ -299,12 +306,14 @@ COPY --from=wheels-build /app/debs /
 
 FROM base AS final
 ARG TRITON_VERSION
-LABEL ai.vllm.rocm.variant=rocm101
+LABEL ai.vllm.rocm.variant=rocm103
 
 # torch 2.13 implicitly attaches rocprofiler-sdk; its queue interposition hangs at HSA
 # teardown, so disable it. TODO: drop once ROCm's stock rocprofiler carries the fix.
 ENV ROCPROFILER_QUEUE_INTERPOSITION=0
-ENV DEBUG_CLR_DEVICE_ORDERING_EDGE=2
+# CLR turns device-memory signals off when a profiler tool is attached; keep them on.
+ENV DEBUG_CLR_FORCE_DEV_SIGNALS=1 \
+    DEBUG_CLR_FORCE_GRAPH_DEV_SIGNALS=1
 
 COPY --from=build_rocm_runtime /staging/lib/ ${SDK_DEV}/lib/
 # Hard link the patched library onto every stock file name, in both SDK trees, so that the
