@@ -1,126 +1,108 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import pydantic
+import json
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from contextlib import suppress
+
 from fastapi import Request
 from starlette.concurrency import iterate_in_threadpool
+from starlette.types import Message
 
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+_MAX_LOGGED_STREAM_CHARS = 2048
+_MAX_SSE_LOG_LINE_BYTES = 64 * 1024
 
 
 class SSEDecoder:
-    """Robust Server-Sent Events decoder for streaming responses."""
+    """Collect a bounded text preview for SSE debug logging."""
 
     def __init__(self):
-        self.buffer = ""
-        self.content_buffer = []
+        self._line = bytearray()
+        self._preview = ""
 
-    def decode_chunk(self, chunk: bytes) -> list[dict]:
-        """Decode a chunk of SSE data and return parsed events."""
-        import json
+    def _iter_data_lines(self, chunk: bytes) -> Iterator[bytes]:
+        start = 0
+        while start < len(chunk):
+            newline = chunk.find(b"\n", start)
+            end = len(chunk) if newline < 0 else newline
+            if len(self._line) + end - start > _MAX_SSE_LOG_LINE_BYTES:
+                raise ValueError("SSE line exceeds the logging limit")
+            self._line.extend(chunk[start:end])
+            if newline < 0:
+                return
+            if self._line.startswith(b"data:"):
+                yield bytes(self._line[5:]).strip()
+            self._line.clear()
+            start = newline + 1
 
-        try:
-            chunk_str = chunk.decode("utf-8")
-        except UnicodeDecodeError:
-            # Skip malformed chunks
-            return []
+    def feed(self, chunk: bytes) -> bool:
+        """Collect a text preview and report whether the stream sent `[DONE]`."""
+        for data in self._iter_data_lines(chunk):
+            if data == b"[DONE]":
+                return True
+            remaining = _MAX_LOGGED_STREAM_CHARS + 1 - len(self._preview)
+            if remaining and data:
+                self._preview += _extract_content_from_chunk(data)[:remaining]
+        return False
 
-        self.buffer += chunk_str
-        events = []
-
-        # Process complete lines
-        while "\n" in self.buffer:
-            line, self.buffer = self.buffer.split("\n", 1)
-            line = line.rstrip("\r")  # Handle CRLF
-
-            if line.startswith("data: "):
-                data_str = line[6:].strip()
-                if data_str == "[DONE]":
-                    events.append({"type": "done"})
-                elif data_str:
-                    try:
-                        event_data = json.loads(data_str)
-                        events.append({"type": "data", "data": event_data})
-                    except json.JSONDecodeError:
-                        # Skip malformed JSON
-                        continue
-
-        return events
-
-    def extract_content(self, event_data: dict) -> str:
-        """Extract content from event data."""
-        return _extract_content_from_chunk(event_data)
-
-    def add_content(self, content: str) -> None:
-        """Add content to the buffer."""
-        if content:
-            self.content_buffer.append(content)
-
-    def get_complete_content(self) -> str:
-        """Get the complete buffered content."""
-        return "".join(self.content_buffer)
+    def get_content_preview(self) -> str:
+        """Get the content preview."""
+        if len(self._preview) > _MAX_LOGGED_STREAM_CHARS:
+            return self._preview[:_MAX_LOGGED_STREAM_CHARS] + "...[truncated]"
+        return self._preview
 
 
-def _extract_content_from_chunk(chunk_data: dict) -> str:
-    """Extract content from a streaming response chunk."""
+def _extract_content_from_chunk(data: bytes) -> str:
+    """Extract text from the first chat or completion choice."""
     try:
-        from vllm.entrypoints.openai.chat_completion.protocol import (
-            ChatCompletionStreamResponse,
-        )
-        from vllm.entrypoints.openai.completion.protocol import (
-            CompletionStreamResponse,
-        )
+        chunk = json.loads(data)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return ""
 
-        # Try using Completion types for type-safe parsing
-        if chunk_data.get("object") == "chat.completion.chunk":
-            chat_response = ChatCompletionStreamResponse.model_validate(chunk_data)
-            if chat_response.choices and chat_response.choices[0].delta.content:
-                return chat_response.choices[0].delta.content
-        elif chunk_data.get("object") == "text_completion":
-            completion_response = CompletionStreamResponse.model_validate(chunk_data)
-            if completion_response.choices and completion_response.choices[0].text:
-                return completion_response.choices[0].text
-    except pydantic.ValidationError:
-        # Fallback to manual parsing
-        if "choices" in chunk_data and chunk_data["choices"]:
-            choice = chunk_data["choices"][0]
-            if "delta" in choice and choice["delta"].get("content"):
-                return choice["delta"]["content"]
-            elif choice.get("text"):
-                return choice["text"]
-    return ""
+    if not isinstance(chunk, dict):
+        return ""
+    choices = chunk.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return ""
+
+    choice = choices[0]
+    match chunk.get("object"):
+        case "chat.completion.chunk":
+            delta = choice.get("delta")
+            content = delta.get("content") if isinstance(delta, dict) else None
+        case "text_completion":
+            content = choice.get("text")
+        case _:
+            return ""
+    return content if isinstance(content, str) else ""
 
 
-def _log_streaming_response(response, response_body: list) -> None:
-    """Log streaming response with robust SSE parsing."""
-    sse_decoder = SSEDecoder()
+async def _log_streaming_response(
+    body: AsyncIterator[bytes | memoryview | Message],
+) -> AsyncGenerator[bytes | memoryview | Message, None]:
+    """Forward SSE chunks as they arrive and log a preview."""
+    decoder: SSEDecoder | None = SSEDecoder()
     chunk_count = 0
 
-    def buffered_iterator():
-        nonlocal chunk_count
-
-        for chunk in response_body:
-            chunk_count += 1
+    try:
+        async for chunk in body:
             yield chunk
-
-            # Parse SSE events from chunk
-            events = sse_decoder.decode_chunk(chunk)
-
-            for event in events:
-                if event["type"] == "data":
-                    content = sse_decoder.extract_content(event["data"])
-                    sse_decoder.add_content(content)
-                elif event["type"] == "done":
-                    # Log complete content when done
-                    full_content = sse_decoder.get_complete_content()
-                    if full_content:
-                        # Truncate if too long
-                        if len(full_content) > 2048:
-                            full_content = full_content[:2048] + "...[truncated]"
+            if decoder is None:
+                continue
+            chunk_count += 1
+            try:
+                if chunk_count == 1:
+                    logger.info("response_body={streaming_started}")
+                if isinstance(chunk, (bytes, memoryview)) and decoder.feed(
+                    bytes(chunk)
+                ):
+                    content = decoder.get_content_preview()
+                    if content:
                         logger.info(
                             "response_body={streaming_complete: content=%r, chunks=%d}",
-                            full_content,
+                            content,
                             chunk_count,
                         )
                     else:
@@ -128,10 +110,18 @@ def _log_streaming_response(response, response_body: list) -> None:
                             "response_body={streaming_complete: no_content, chunks=%d}",
                             chunk_count,
                         )
-                    return
+                    decoder = None
+            except Exception:
+                decoder = None
+                with suppress(Exception):
+                    logger.debug("Stopped logging SSE response", exc_info=True)
+    finally:
+        if close := getattr(body, "aclose", None):
+            await close()
 
-    response.body_iterator = iterate_in_threadpool(buffered_iterator())
-    logger.info("response_body={streaming_started: chunks=%d}", len(response_body))
+    if chunk_count == 0:
+        with suppress(Exception):
+            logger.info("response_body={<empty>}")
 
 
 def _log_non_streaming_response(response_body: list) -> None:
@@ -145,17 +135,16 @@ def _log_non_streaming_response(response_body: list) -> None:
 
 async def log_response(request: Request, call_next):
     response = await call_next(request)
+    media_type = response.headers.get("content-type", "").partition(";")[0]
+    if media_type.strip().lower() == "text/event-stream":
+        response.body_iterator = _log_streaming_response(response.body_iterator)
+        return response
+
     response_body = [section async for section in response.body_iterator]
     response.body_iterator = iterate_in_threadpool(iter(response_body))
-    # Check if this is a streaming response by looking at content-type
-    content_type = response.headers.get("content-type", "")
-    is_streaming = content_type == "text/event-stream; charset=utf-8"
 
-    # Log response body based on type
-    if not response_body:
-        logger.info("response_body={<empty>}")
-    elif is_streaming:
-        _log_streaming_response(response, response_body)
-    else:
+    if response_body:
         _log_non_streaming_response(response_body)
+    else:
+        logger.info("response_body={<empty>}")
     return response
