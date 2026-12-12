@@ -231,6 +231,8 @@ def boundary_parser_model(request, tmp_path_factory):
         ("minimax_m3", "<mm:think>", "</mm:think>", {}),
         ("k2_horizon", "<ifm|think>", "</ifm|think>", {}),
         ("kimi_k3", "<|open|>think<|sep|>", "<|close|>think<|sep|>", {}),
+        ("kimi_k3", "<|open|>think<|sep|>", "<|open|>response<|sep|>", {}),
+        ("kimi_k3", "<|open|>think<|sep|>", "<|close|>response<|sep|>", {}),
         (
             "kimi_k3",
             "<|open|>think<|sep|>",
