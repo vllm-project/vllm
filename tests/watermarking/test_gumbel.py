@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+
 import pytest
 import torch
 
@@ -90,8 +92,12 @@ def test_dual_key_detector_scores_each_token_against_both_keys():
     )
 
 
-@pytest.mark.parametrize("alpha", [0.2, 0.7])
-def test_dual_key_detector_weights_and_recalibrates_scores(alpha: float):
+@pytest.mark.parametrize(
+    ("alpha", "expected_p_value"), [(0.2, 0.834849312032689), (0.7, 0.938701516069539)]
+)
+def test_dual_key_detector_weights_and_recalibrates_scores(
+    alpha: float, expected_p_value: float
+):
     token_ids = [1, 2, 3, 4, 5]
     key_a = GumbelWatermarkDetector(
         key=derive_watermark_key(42, b"key_a"), deduplicate_contexts=False
@@ -103,14 +109,74 @@ def test_dual_key_detector_weights_and_recalibrates_scores(alpha: float):
         key=42, deduplicate_contexts=False, alpha=alpha
     ).detect(token_ids)
 
-    variance = (1 - alpha) ** 2 + alpha**2
-    expected_p_value = torch.special.gammaincc(
-        torch.tensor(dual.num_scored_tokens / variance, dtype=torch.float64),
-        torch.tensor(dual.score / variance, dtype=torch.float64),
-    ).item()
-
     assert dual.score == pytest.approx((1 - alpha) * key_a.score + alpha * key_b.score)
-    assert dual.p_value == pytest.approx(expected_p_value)
+    assert dual.num_scored_tokens == len(token_ids)
+    # Reference p-values come from offline high-precision Gamma convolution.
+    assert dual.p_value == pytest.approx(expected_p_value, rel=2e-9, abs=0)
+
+
+@pytest.mark.parametrize("score", [11.896320943327462, 25.0])
+def test_dual_key_detector_single_token_survival(score: float):
+    alpha = 0.1
+    # Convolution of two exponentials with different scales.
+    expected = (0.9 * math.exp(-score / 0.9) - 0.1 * math.exp(-score / 0.1)) / 0.8
+    detector = DualKeyGumbelWatermarkDetector(key=42, alpha=alpha)
+    assert detector._get_p_value(score, 1) == pytest.approx(expected, rel=1e-12, abs=0)
+
+
+def test_dual_key_detector_applies_threshold_to_weighted_tail():
+    detector = DualKeyGumbelWatermarkDetector(key=42)
+    result = detector.detect([2583])
+    assert result.num_scored_tokens == 1
+    assert result.p_value == pytest.approx(0.010819700695289492, rel=1e-12, abs=0)
+    assert not result.is_watermarked
+
+
+@pytest.mark.parametrize(
+    ("alpha", "expected"),
+    [(0.0, math.exp(-2)), (0.5, 5 * math.exp(-4)), (1.0, math.exp(-2))],
+)
+def test_dual_key_detector_exact_gamma_cases(alpha: float, expected: float):
+    detector = DualKeyGumbelWatermarkDetector(key=42, alpha=alpha)
+    assert detector._get_p_value(2.0, 1) == pytest.approx(expected, rel=1e-12, abs=0)
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "alpha", "score", "expected"),
+    [
+        # Offline 70-digit integration of one Gamma PDF against the other's SF.
+        (2, 0.25, 25.0, 2.5036783465237546e-13),
+        (16, 0.1, 26.0, 0.008568320661979835),
+        (64, 0.4995, 558.2651695306232, 5.645106453571e-312),
+        (64, 0.49999999, 113.0, 4.958900748898076e-13),
+        (64, 0.00000001, 130.0, 5.070387871246621e-11),
+        (256, 0.3, 353.8, 5.252509469892188e-13),
+        (4096, 0.1, 4517.0, 1.1468123086963682e-12),
+    ],
+)
+def test_dual_key_detector_matches_gamma_convolution(
+    num_tokens: int, alpha: float, score: float, expected: float
+):
+    p_value = DualKeyGumbelWatermarkDetector(key=42, alpha=alpha)._get_p_value(
+        score, num_tokens
+    )
+    swapped_p_value = DualKeyGumbelWatermarkDetector(
+        key=42, alpha=1 - alpha
+    )._get_p_value(score, num_tokens)
+    assert p_value == pytest.approx(expected, rel=2e-9, abs=0)
+    assert swapped_p_value == pytest.approx(p_value, rel=1e-12, abs=0)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 4096])
+def test_dual_key_detector_tail_decreases_with_score(num_tokens: int):
+    detector = DualKeyGumbelWatermarkDetector(key=42, alpha=0.1)
+    assert detector._get_p_value(0.0, num_tokens) == 1.0
+    p_values = [
+        detector._get_p_value(num_tokens + k * math.sqrt(num_tokens), num_tokens)
+        for k in (0, 1, 3, 7, 10)
+    ]
+    assert 0 < p_values[-1] < p_values[0] < 1
+    assert all(left > right for left, right in zip(p_values, p_values[1:]))
 
 
 def test_dual_key_detector_rejects_invalid_alpha():

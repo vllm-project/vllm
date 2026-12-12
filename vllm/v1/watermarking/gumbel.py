@@ -5,7 +5,9 @@
 
 import math
 import warnings
+from functools import cache
 
+import numpy as np
 import torch
 
 from vllm.config.watermarking import WatermarkPRFName, derive_watermark_key
@@ -38,6 +40,45 @@ def _gamma_survival_integer_shape(score: float, shape: int) -> float:
         sum(math.exp(term - max_log_term) for term in log_terms)
     )
     return min(1.0, math.exp(min(0.0, -score + log_sum)))
+
+
+@cache
+def _dual_key_quadrature() -> tuple[torch.Tensor, torch.Tensor]:
+    # Four Gauss-Legendre panels resolve the beta density and its tails.
+    nodes, weights = np.polynomial.legendre.leggauss(96)
+    nodes = (nodes + np.array([-3, -1, 1, 3])[:, None]) / 4
+    return torch.from_numpy(nodes.ravel()), torch.from_numpy(np.tile(weights, 4))
+
+
+_SMALL_GAMMA_TAIL = 1e-300
+
+
+def _gamma_quadrature_log_tail(
+    shape: int,
+    scaled_scores: torch.Tensor,
+    log_weights: torch.Tensor,
+    survival: torch.Tensor,
+) -> float:
+    log_survival = survival.log()
+    # gammaincc can underflow before its final tail probability would round to zero.
+    tiny = (survival < _SMALL_GAMMA_TAIL) & scaled_scores.isfinite()
+    scores = scaled_scores[tiny]
+    if scores.numel():
+        power = shape - 1
+        ratios = power / scores
+        log_leading_term = power * scores.log() - scores - math.lgamma(shape)
+        # The descending terms of the integer-shape Gamma tail decay at least
+        # geometrically. Bound the sum to skip tails that round to zero.
+        log_survival[tiny] = log_leading_term - torch.log1p(-ratios)
+        if torch.logsumexp(log_weights + log_survival, dim=0).item() < -746:
+            return 0.0
+        count = min(power, math.ceil(math.log(1e-16) / math.log(ratios.max().item())))
+        powers = torch.arange(
+            power, power - count, -1, dtype=scores.dtype, device=scores.device
+        )
+        terms = (powers[:, None] / scores).cumprod(dim=0)
+        log_survival[tiny] = log_leading_term + torch.log1p(terms.sum(dim=0))
+    return math.exp(torch.logsumexp(log_weights + log_survival, dim=0).item())
 
 
 class GumbelWatermarker(Watermarker):
@@ -290,14 +331,44 @@ class DualKeyGumbelWatermarkDetector(GumbelWatermarkDetector):
         return scores @ weights
 
     def _get_p_value(self, score: float, num_scored_tokens: int) -> float:
-        variance = (1 - self.alpha) ** 2 + self.alpha**2
-        if self.alpha in (0, 0.5, 1):
-            return _gamma_survival_integer_shape(
-                score / variance, round(num_scored_tokens / variance)
+        if num_scored_tokens <= 0 or score <= 0:
+            return 1.0
+        if self.alpha in (0, 1):
+            return _gamma_survival_integer_shape(score, num_scored_tokens)
+        if self.alpha == 0.5:
+            return _gamma_survival_integer_shape(2 * score, 2 * num_scored_tokens)
+
+        small_weight = min(self.alpha, 1 - self.alpha)
+        weight_difference = 1 - 2 * small_weight
+        if num_scored_tokens == 1:
+            # Factor the survival function of the sum of two exponentials.
+            scaled_score = score / (1 - small_weight)
+            correction = (small_weight / weight_difference) * -math.expm1(
+                -scaled_score * weight_difference / small_weight
             )
-        shape = torch.tensor(num_scored_tokens / variance, dtype=torch.float64)
-        scaled_score = torch.tensor(score / variance, dtype=torch.float64)
-        return torch.special.gammaincc(shape, scaled_score).item()
+            return math.exp(math.log1p(correction) - scaled_score)
+
+        # X + Y is Gamma(2n, 1) and independent of U = (X - Y) / (X + Y).
+        # Conditional on U, the weighted sum is Gamma(2n, (1 + delta * U) / 2).
+        nodes, quadrature_weights = _dual_key_quadrature()
+        power = num_scored_tokens - 1
+        # The density of U is proportional to (1 - U**2)**(n - 1).
+        # Beyond this radius the unnormalized density is below exp(-784).
+        nodes = nodes * min(1.0, 28.0 / math.sqrt(power))
+        log_density = power * torch.log1p(-nodes.square())
+        weights = quadrature_weights * log_density.exp()
+        weight_sum = weights.sum()
+        scales = 0.5 + (0.5 * weight_difference) * nodes
+        shape = 2 * num_scored_tokens
+        scaled_scores = score / scales
+        survival = torch.special.gammaincc(scales.new_tensor(shape), scaled_scores)
+        p_value = torch.dot(weights / weight_sum, survival).item()
+        if p_value < _SMALL_GAMMA_TAIL:
+            log_weights = quadrature_weights.log() + log_density - weight_sum.log()
+            return _gamma_quadrature_log_tail(
+                shape, scaled_scores, log_weights, survival
+            )
+        return min(1.0, p_value)
 
 
 def _validate_context_width(context_width: int) -> None:

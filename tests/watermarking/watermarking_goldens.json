@@ -161,8 +161,8 @@
       "detection": {
         "is_watermarked": true,
         "num_scored_tokens": 64,
-        "p_value": 1.992980086016679e-45,
-        "p_value_ratio": 1.992980086016679e-43,
+        "p_value": 2.8188942264880263e-43,
+        "p_value_ratio": 2.8188942264880263e-41,
         "score": 225.7747505052879
       },
       "generation": [
@@ -425,8 +425,8 @@
       "detection": {
         "is_watermarked": true,
         "num_scored_tokens": 64,
-        "p_value": 1.8470318032902688e-53,
-        "p_value_ratio": 1.847031803290269e-51,
+        "p_value": 2.159093371955206e-49,
+        "p_value_ratio": 2.159093371955206e-47,
         "score": 223.92630745713234
       },
       "generation": [
@@ -557,8 +557,8 @@
       "detection": {
         "is_watermarked": false,
         "num_scored_tokens": 8,
-        "p_value": 0.06466135597575498,
-        "p_value_ratio": 21.55378532525166,
+        "p_value": 0.06538667164282341,
+        "p_value_ratio": 21.79555721427447,
         "score": 12.18687159016856
       },
       "generation": [
@@ -765,8 +765,8 @@
       "detection": {
         "is_watermarked": true,
         "num_scored_tokens": 64,
-        "p_value": 1.593394558888888e-36,
-        "p_value_ratio": 1.593394558888888e-34,
+        "p_value": 1.5195928653897905e-35,
+        "p_value_ratio": 1.5195928653897904e-33,
         "score": 165.81381375991106
       },
       "generation": [
@@ -897,8 +897,8 @@
       "detection": {
         "is_watermarked": true,
         "num_scored_tokens": 13,
-        "p_value": 0.002750266035191537,
-        "p_value_ratio": 0.2750266035191537,
+        "p_value": 0.003035619973965361,
+        "p_value_ratio": 0.30356199739653605,
         "score": 23.896456918277966
       },
       "generation": [
@@ -1013,8 +1013,8 @@
       "detection": {
         "is_watermarked": true,
         "num_scored_tokens": 47,
-        "p_value": 8.656644652657153e-07,
-        "p_value_ratio": 8.656644652657152e-05,
+        "p_value": 1.1741531863828364e-06,
+        "p_value_ratio": 0.00011741531863828363,
         "score": 82.86886159792212
       },
       "generation": [
