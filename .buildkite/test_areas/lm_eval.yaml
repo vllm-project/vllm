@@ -67,6 +67,7 @@ steps:
   - tests/watermarking/test_watermarking_e2e.py
   - vllm/config/vllm.py
   - vllm/config/watermarking.py
+  - vllm/model_executor/models/qwen3_dflash2.py
   - vllm/sampling_params.py
   - vllm/v1/engine/core.py
   - vllm/v1/engine/input_processor.py
