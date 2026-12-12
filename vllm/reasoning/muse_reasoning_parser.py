@@ -183,11 +183,34 @@ class MuseReasoningParser(ReasoningParser):
         never flips the phase.
         """
         try:
-            text = self.model_tokenizer.decode(input_ids)
+            text = self._decode_scoped_tail(input_ids)
         except Exception:
             return False
         remainder = self._tool_channel_remainder(text)
         return _FUNCTION_CALLS_OPEN in remainder or "<atem:invoke" in remainder
+
+    def _decode_scoped_tail(self, input_ids: Sequence[int]) -> str:
+        """Decode only the tail that `_tool_channel_remainder` reads.
+        A long prompt costs ~60 ms to decode, twice per request. The scoping reads
+        only the text after the last non-assistant `<|start|>` role header
+        (Glimmer: the last `<|start|>assistant`), so decode back from the end in
+        pieces that start at `<|start|>` until the tail holds that header.
+        Pieces split at a special token decode to the same text as the whole.
+        """
+        tok = self.model_tokenizer
+        start_id = tok.convert_tokens_to_ids("<|start|>")
+        tail, end = "", len(input_ids)
+        for i in range(end - 1, -1, -1):
+            if input_ids[i] == start_id:
+                piece = tok.decode(input_ids[i:end])
+                tail, end = piece + tail, i
+                if (
+                    _ASSISTANT_TURN_OPEN in piece
+                    if self._glimmer_compat
+                    else _MUSE_OTHER_ROLE_RE.search(piece)
+                ):
+                    return tail
+        return tok.decode(input_ids[:end]) + tail
 
     def is_reasoning_end_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
