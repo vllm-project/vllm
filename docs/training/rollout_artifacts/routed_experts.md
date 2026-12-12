@@ -75,6 +75,8 @@ A later turn of a session reuses its prefix only on the engine that holds the pr
 - the prefix-cache hit rate falls as replicas or load grow and is not reproducible across runs;
 - a KV store shared between replicas does not fill the gap: the scheduler refuses an external KV hit that reaches past `routed_experts_prompt_start` unless this engine holds the rows of every loaded block.
 
+When the engine rejects an external hit, it can still resume from its local GPU prefix, including a checkpoint inside the last physical KV block.
+
 Route every request of a session (a multi-turn rollout, or a group of samples sharing a prompt) to the same engine:
 
 - Put a session ID on each request and have the router map it to an engine with consistent hashing (a hash ring or rendezvous hashing), so adding or removing an engine remaps only its share of sessions.
