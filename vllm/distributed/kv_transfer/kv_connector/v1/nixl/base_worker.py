@@ -59,6 +59,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     ReqMeta,
     TransferHandle,
     compute_nixl_compatibility_hash,
+    get_nixl_compatibility_factors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
@@ -1141,14 +1142,21 @@ class NixlBaseConnectorWorker:
                     self.enforce_compat_hash
                     and handshake_payload.compatibility_hash != self.compat_hash
                 ):
+                    local_factors = get_nixl_compatibility_factors(
+                        self.vllm_config,
+                        self._compat_backend_name(),
+                        transfer_mode=self._TRANSFER_MODE,
+                    )
                     raise RuntimeError(
                         f"NIXL compatibility hash mismatch. "
                         f"Local: {self.compat_hash}, "
                         f"Remote: {handshake_payload.compatibility_hash}. "
                         f"Prefill and decode instances have incompatible "
                         f"configurations. This may be due to: different vLLM versions,"
-                        f" models, dtypes, KV cache layouts, attention backends, etc. "
-                        f"Both instances must use identical configurations."
+                        f" models, model revisions, dtypes, KV cache layouts, attention"
+                        f" backends, etc. Local factors: {local_factors}. The remote"
+                        f" logs its factors with VLLM_LOGGING_LEVEL=DEBUG. "
+                        f"Both instances must use identical configurations. "
                         f"Disable this check using "
                         f'--kv-transfer-config \'{{"kv_connector_extra_config": '
                         f'{{"enforce_handshake_compat": false}}}}\''

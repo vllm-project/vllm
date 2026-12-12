@@ -25,6 +25,7 @@ import numpy as np
 import pytest
 import ray
 import torch
+from huggingface_hub import ResolvedRevision
 from transformers import DeepseekV2Config
 
 from tests.v1.attention.utils import dense_kv_cache_views
@@ -4950,6 +4951,67 @@ def test_speculative_config_compatibility_hash(
     remote_config = create_vllm_config()
     _set_test_speculative_config(local_config)
     _set_test_speculative_config(remote_config, **remote_overrides)
+
+    local_hash = compute_nixl_compatibility_hash(local_config, "FLASH_ATTN")
+    remote_hash = compute_nixl_compatibility_hash(remote_config, "FLASH_ATTN")
+
+    assert (local_hash == remote_hash) is should_match
+
+
+@pytest.mark.parametrize(
+    "remote_overrides,should_match",
+    [
+        ({}, True),
+        ({"revision": "rev-b"}, False),
+        ({"code_revision": "code-rev-b"}, False),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_model_revision_compatibility_hash(
+    remote_overrides: dict[str, Any], should_match: bool
+):
+    # Prefill and decode loaded from the same model ID but different
+    # revisions must not exchange KV, even when every shape factor matches.
+    local_config = create_vllm_config()
+    remote_config = create_vllm_config()
+    local_config.model_config.revision = "rev-a"
+    remote_config.model_config.revision = "rev-a"
+    for name, value in remote_overrides.items():
+        setattr(remote_config.model_config, name, value)
+
+    local_hash = compute_nixl_compatibility_hash(local_config, "FLASH_ATTN")
+    remote_hash = compute_nixl_compatibility_hash(remote_config, "FLASH_ATTN")
+
+    assert (local_hash == remote_hash) is should_match
+
+
+@pytest.mark.parametrize(
+    "local_rev,remote_rev,should_match",
+    [
+        # Unpinned: the default branch's commit moves with every Hub push.
+        (ResolvedRevision("a" * 40), ResolvedRevision("b" * 40), True),
+        # Pinned to the same branch, but it moved between the two launches.
+        (
+            ResolvedRevision("a" * 40, initial="main"),
+            ResolvedRevision("b" * 40, initial="main"),
+            False,
+        ),
+        (
+            ResolvedRevision("a" * 40, initial="v1"),
+            ResolvedRevision("a" * 40, initial="v1"),
+            True,
+        ),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_resolved_revision_compatibility_hash(
+    local_rev: ResolvedRevision, remote_rev: ResolvedRevision, should_match: bool
+):
+    # Only a pinned --revision takes part, compared as the resolved commit.
+    local_config = create_vllm_config()
+    remote_config = create_vllm_config()
+    local_config.model_config.revision = local_rev
+    remote_config.model_config.revision = remote_rev
 
     local_hash = compute_nixl_compatibility_hash(local_config, "FLASH_ATTN")
     remote_hash = compute_nixl_compatibility_hash(remote_config, "FLASH_ATTN")
