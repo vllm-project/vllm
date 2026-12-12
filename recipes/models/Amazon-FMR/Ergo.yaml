@@ -6,7 +6,7 @@ meta:
   provider: "Amazon FMR"
   description: "1.1T-parameter MoE (55B active): 256 non-gated ReLU² experts (top-8) + one shared expert with per-expert output RMSNorm, GQA attention with sliding window on 3 of every 4 layers, and a separately released DSpark draft."
   date_added: 2026-12-01
-  date_updated: 2026-12-03
+  date_updated: 2026-12-10
   tasks:
     - text
   performance_headline: "~200 output tok/s/GPU at 100 tok/s/user (1K in / 1K out) with DSpark on two 4-GPU GB300 trays (DP2 x TP4)"
@@ -16,13 +16,14 @@ meta:
     gb300: verified
     gb200: verified
     b300: verified
+    b200: verified
     h200: verified
     mi350x: verified
     mi355x: supported
 
 model:
   model_id: "Amazon-FMR/Ergo"
-  min_vllm_version: "nightly"
+  min_vllm_version: "0.36.0"
   nightly_required: true
   docker_image: "vllm/vllm-openai:amazon-fmr-ergo"
   install:
@@ -80,6 +81,7 @@ variants:
       - gb300
       - gb200
       - b300
+      - b200
       - h200
     # Routed experts ~1.08T params at 4.25 bits (~575 GB) plus the BF16
     # remainder with the shared expert replicated per GPU (~245 GB on 8 GPUs,
@@ -168,6 +170,25 @@ hardware_overrides: {}
 strategy_overrides: {}
 
 presets:
+  b200_tp8:
+    label: "TP8, EP8 (1 node)"
+    hardware: b200
+    strategy: single_node_tep
+    variants: [default]
+    default: true
+    description: "MXFP4 on eight B200 GPUs with TP8 attention, EP8 experts, BF16 KV cache, and the Python frontend."
+    source:
+      label: "AWS P6-B200 topology reference"
+      href: "https://github.com/awslabs/accelerated-compute-tutorials/blob/599053fcb1a6e97bababa36aa9e95c7b50edb15e/docs/en/ai-infra/model-recipes/ergo/p6-b200.md#5-serving"
+      key: b300_tp8
+      revision: 599053fcb1a6e97bababa36aa9e95c7b50edb15e
+    select:
+      frontend: python
+      features: { tool_calling: true, reasoning: true, spec_decoding: false }
+    runbook: |
+      The AWS reference uses the same image tag, checkpoint and TP8/EP8 topology with Rust, MegaMoE, FP8 KV cache and DSpark. This preset uses Python, the default Marlin experts and BF16 KV cache, with DSpark off.
+
+      The Ergo image reached Ready on eight B200 GPUs with a configured context limit of 1,048,576 tokens. A short chat request returned the expected Ergo function call. The context limit and throughput were outside the scope of this serving check.
   b300_tp8:
     label: "TP8, EP8, FP8 KV (1 node)"
     hardware: b300
@@ -431,9 +452,11 @@ notes:
       The ROCm configuration uses six draft tokens and Triton attention for the draft. The NVIDIA draft KV pool option is unavailable in this image.
 
 guide: |
-  ## Runtime
+  ## Prerequisites
 
-  Use the dedicated Ergo image `vllm/vllm-openai:amazon-fmr-ergo` until Ergo support is in a vLLM release. The tag is multi-arch: x86_64 (B300, H200) and arm64 (GB300, GB200).
+  Use the dedicated Ergo image `vllm/vllm-openai:amazon-fmr-ergo` until Ergo support is in a vLLM release. The tag is multi-arch: x86_64 (B200, B300, H200) and arm64 (GB300, GB200).
+
+  The B200 preset needs one node with eight B200 GPUs and the `Amazon-FMR/Ergo` MXFP4 checkpoint. It uses the Python frontend with the Ergo tool and reasoning parsers enabled.
 
   ## Overview
 
@@ -451,7 +474,7 @@ guide: |
 
   ## Tokenizer
 
-  The repos ship `tokenizer.json`, `tokenizer_config.json` and `tokenizer.model`, so no `--tokenizer` flag is needed. The Rust frontend, which this recipe uses, loads `tokenizer.json`; the Python side reads `tokenizer.model`. Control tokens such as `<ctrl100>` spelled in text never encode to that token (`split_special_tokens`, on by default for Ergo). To serve with the Python frontend, set `VLLM_USE_RUST_FRONTEND=0`.
+  The repos ship `tokenizer.json`, `tokenizer_config.json` and `tokenizer.model`, so no `--tokenizer` flag is needed. The Rust frontend loads `tokenizer.json`, and the Python frontend reads `tokenizer.model`. Control tokens such as `<ctrl100>` spelled in text never encode to that token (`split_special_tokens`, on by default for Ergo).
 
   ## References
 
