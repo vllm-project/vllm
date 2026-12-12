@@ -122,6 +122,7 @@ from .utils import (
 )
 from .vision import (
     get_fp8_padded_hidden_size,
+    get_padded_intermediate_size,
     get_vit_attn_backend,
     is_vit_use_data_parallel,
     run_dp_sharded_mrope_vision_model,
@@ -653,12 +654,17 @@ class Qwen2_5_VisionTransformer(nn.Module):
             dtype=torch.get_default_dtype(),
         )
 
+        mlp_hidden_dim = vision_config.intermediate_size
+        if quant_config is None:
+            mlp_hidden_dim = get_padded_intermediate_size(mlp_hidden_dim, self.tp_size)
+        self.mlp_padding = mlp_hidden_dim - vision_config.intermediate_size
+
         self.blocks = nn.ModuleList(
             [
                 Qwen2_5_VisionBlock(
                     dim=self.hidden_size,
                     num_heads=self.num_heads,
-                    mlp_hidden_dim=vision_config.intermediate_size,
+                    mlp_hidden_dim=mlp_hidden_dim,
                     act_fn=get_act_and_mul_fn(
                         vision_config.hidden_act,
                         compile_native=not current_platform.is_rocm(),
@@ -1091,7 +1097,18 @@ class Qwen2_5_VisionTransformer(nn.Module):
         hidden_states = hidden_states[reverse_indices, :]
         return hidden_states
 
+    def _pad_mlp_weight(self, name: str, weight: torch.Tensor) -> torch.Tensor:
+        if ".mlp.down_proj.weight" in name:
+            return F.pad(weight, (0, self.mlp_padding))
+        if ".mlp.gate_proj." in name or ".mlp.up_proj." in name:
+            return F.pad(weight, (0, 0) * (weight.dim() - 1) + (0, self.mlp_padding))
+        return weight
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self.mlp_padding:
+            weights = (
+                (name, self._pad_mlp_weight(name, weight)) for name, weight in weights
+            )
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 

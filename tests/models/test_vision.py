@@ -19,6 +19,7 @@ from vllm.model_executor.models.kimi_k25_vit import (
 )
 from vllm.model_executor.models.vision import (
     get_load_balance_assignment,
+    get_padded_intermediate_size,
     resolve_visual_encoder_outputs,
     run_dp_sharded_mrope_vision_model,
     run_dp_sharded_vision_model,
@@ -54,6 +55,14 @@ def test_resolve_visual_encoder_outputs(
         max_possible_layers=max_possible_layers,
     )
     assert torch.equal(torch.tensor(expected_features), output_tensor)
+
+
+@pytest.mark.parametrize(
+    ("intermediate_size", "tp_size", "expected"),
+    [(3420, 1, 3456), (3420, 4, 3584), (4304, 1, 4304)],
+)
+def test_get_padded_intermediate_size(intermediate_size, tp_size, expected):
+    assert get_padded_intermediate_size(intermediate_size, tp_size) == expected
 
 
 class SimpleLinearModel(torch.nn.Module):
