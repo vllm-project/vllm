@@ -67,3 +67,17 @@ def test_awq_dequantize(qweight_rows, qweight_cols, group_size):
     torch.testing.assert_close(
         out, awq_dequantize_torch(qweight, scales, zeros, group_size), atol=0, rtol=0
     )
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.ops._C, "awq_dequantize"),
+    reason="AWQ is not supported on this GPU type.",
+)
+def test_awq_dequantize_rejects_strided_qweight():
+    """The kernel indexes qweight as dense rows, so a column slice of a wider
+    tensor must be rejected instead of dequantizing the wrong words."""
+    wide = torch.randint(0, 2**31 - 1, (128, 32), dtype=torch.int32, device="cuda")
+    scales = torch.rand(2, 16 * 8, dtype=torch.float16, device="cuda")
+    zeros = torch.randint(0, 2**31 - 1, (2, 16), dtype=torch.int32, device="cuda")
+    with pytest.raises(RuntimeError, match="qweight must be contiguous"):
+        torch.ops._C.awq_dequantize(wide[:, :16], scales, zeros, 0, 0, 0)

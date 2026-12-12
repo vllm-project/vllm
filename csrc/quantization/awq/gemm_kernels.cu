@@ -409,6 +409,11 @@ torch::stable::Tensor awq_dequantize(torch::stable::Tensor _kernel,
                                      torch::stable::Tensor _zeros,
                                      int64_t split_k_iters, int64_t thx,
                                      int64_t thy) {
+  // The kernel indexes all three tensors as dense rows.
+  STD_TORCH_CHECK(_kernel.is_contiguous(), "qweight must be contiguous");
+  STD_TORCH_CHECK(_scaling_factors.is_contiguous(),
+                  "scales must be contiguous");
+  STD_TORCH_CHECK(_zeros.is_contiguous(), "zeros must be contiguous");
   int in_c = _kernel.size(0);
   int qout_c = _kernel.size(1);
   int out_c = qout_c * 8;
