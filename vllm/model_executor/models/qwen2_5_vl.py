@@ -47,8 +47,8 @@ from vllm.compilation.decorators import (
     should_torch_compile_mm_encoder,
     support_torch_compile,
 )
-from vllm.config import VllmConfig
-from vllm.config.multimodal import VideoDummyOptions
+from vllm.config import ModelConfig, VllmConfig
+from vllm.config.multimodal import MultiModalConfig, VideoDummyOptions
 from vllm.distributed import parallel_state
 from vllm.distributed import utils as dist_utils
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
@@ -1235,6 +1235,163 @@ class Qwen2_5_VLMultiModalProcessor(Qwen2VLMultiModalProcessor):
         ]
 
 
+class Qwen2_5_VLEncoderCudaGraphMixin(Qwen2VLEncoderCudaGraphMixin):
+    """Encoder CUDA graph support for models using `Qwen2_5_VisionTransformer`.
+
+    Hosts must set `visual`, `model_config` and `multimodal_config`.
+    """
+
+    model_config: ModelConfig
+    multimodal_config: MultiModalConfig
+
+    def _get_encoder_cudagraph_modalities(self) -> list[str]:
+        return ["image", "video"]
+
+    def get_encoder_cudagraph_config(self):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphConfig,
+        )
+
+        modalities = self._get_encoder_cudagraph_modalities()
+        max_frames = self.get_max_frames_per_video() if "video" in modalities else 1
+        padding_logics = MMEncoderAttention.get_cu_seqlens_padding_logics(
+            self.visual.attn_backend, "cu_seqlens", "cu_window_seqlens"
+        )
+        return EncoderCudaGraphConfig(
+            modalities=modalities,
+            buffer_keys=[
+                "pixel_values",
+                "rotary_pos_emb_cos",
+                "rotary_pos_emb_sin",
+                "window_index",
+                "reverse_indices",
+                "cu_seqlens",
+                "cu_window_seqlens",
+                "max_seqlen_full",
+                "max_seqlen_window",
+                "sequence_lengths_full",
+                "sequence_lengths_window",
+            ],
+            padding_logics=padding_logics,
+            out_hidden_size=self.visual.out_hidden_size,
+            max_frames_per_video=max_frames,
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        mm_registry = MULTIMODAL_REGISTRY
+        info = mm_registry.get_processing_info(self.model_config)
+        assert isinstance(info, Qwen2VLProcessingInfo)
+        max_frames_per_video = info.get_num_frames_with_most_features(
+            seq_len=self.model_config.max_model_len,
+            num_videos=self.multimodal_config.get_limit_per_prompt("video"),
+        )
+        return max_frames_per_video
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        spatial_merge_size = self.visual.spatial_merge_size
+        max_window_seqs_per_batch = self.visual.get_encoder_cudagraph_max_window_seqs(
+            token_budget, max_batch_size, max_frames_per_batch
+        )
+        # Use ceil here (not floor) so total captured capacity is never smaller
+        # than token_budget when token_budget is not divisible by max_batch_size
+        # (e.g., 324 budget with max_batch_size=8). Floor under-allocates
+        # input_buffer and can fail replay copy for valid single-item batches.
+        per_mm_item_output = (token_budget + max_batch_size - 1) // max_batch_size
+
+        frames_per_item = max_frames_per_batch // max_batch_size
+        if frames_per_item > 1:
+            # Build the capture grid using a video-format layout so that
+            # cu_seqlens is sized for video replays from the start.
+            # cu_seqlens has one entry per attention sequence (one per frame),
+            # so using T > 1 per item makes the buffer large enough without
+            # relying solely on padding.
+            # Ceiling ensures frames_per_item * tokens_per_frame >= per_mm_item_output
+            # so the pixel_values buffer covers any valid single-item replay.
+            tokens_per_frame = (
+                per_mm_item_output + frames_per_item - 1
+            ) // frames_per_item
+            # Video-format grid_config (T=frames_per_item).
+            grid_config = [
+                [
+                    frames_per_item,
+                    spatial_merge_size,
+                    tokens_per_frame * spatial_merge_size,
+                ]
+                for _ in range(max_batch_size)
+            ]
+        else:
+            # Image-format grid_config (T=1).
+            grid_config = [
+                [1, spatial_merge_size, per_mm_item_output * spatial_merge_size]
+                for _ in range(max_batch_size)
+            ]
+
+        # Create dummy pixel_values; uint8 when normalization is fused
+        # on-device. Contents are overwritten before every replay.
+        patch_embed = self.visual.patch_embed
+        in_channels = patch_embed.proj.in_channels
+        patch_size = patch_embed.patch_size
+        temporal_patch_size = patch_embed.temporal_patch_size
+        total_patches = sum(t * h * w for t, h, w in grid_config)
+        flattened_patch_size = (
+            in_channels * temporal_patch_size * patch_size * patch_size
+        )
+        dummy_pixel_values = torch.zeros(
+            total_patches,
+            flattened_patch_size,
+            device=device,
+            dtype=self.visual.input_norm.input_dtype or dtype,
+        )
+
+        # Override max_seqlen with a safe upper bound for capture.
+        # max_seqlen.item() gets baked into the CUDA graph (not replayed),
+        # so the capture value must cover any replay scenario.
+        # Worst case: 1 item consuming the full budget ->
+        # seq_len = token_budget * spatial_merge_size^2.
+        # For window-attention, each local window is bounded by fixed geometry:
+        # (window_size / patch_size / spatial_merge_size)^2 windows in merged
+        # token space, multiplied by spatial_merge_size^2 to map back to the
+        # unmerged sequence length used by attention kernels.
+        vit_merger_window_size = (
+            self.visual.window_size
+            // self.visual.spatial_merge_size
+            // self.visual.patch_size
+        )
+        max_seqlen_window_override = vit_merger_window_size**2 * (spatial_merge_size**2)
+        metadata = self.visual.prepare_encoder_metadata(
+            grid_config,
+            max_batch_size=max_batch_size,
+            max_frames_per_batch=max_frames_per_batch,
+            max_window_seqs_per_batch=max_window_seqs_per_batch,
+            max_seqlen_override=token_budget * (spatial_merge_size**2),
+            max_seqlen_window_override=max_seqlen_window_override,
+            device=device,
+        )
+
+        # Just use image-modality dummy input_buffer for capturing, since it's also
+        # compatible for video inputs (has the same shape: [num_patches, C*T*P*P]).
+        values = metadata | {
+            "pixel_values": dummy_pixel_values,
+        }
+
+        return EncoderCudaGraphCaptureInputs(
+            values=values,
+        )
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     Qwen2_5_VLMultiModalProcessor,
     info=Qwen2_5_VLProcessingInfo,
@@ -1243,7 +1400,7 @@ class Qwen2_5_VLMultiModalProcessor(Qwen2VLMultiModalProcessor):
 class Qwen2_5_VLForConditionalGeneration(
     nn.Module,
     SupportsMultiModal,
-    Qwen2VLEncoderCudaGraphMixin,
+    Qwen2_5_VLEncoderCudaGraphMixin,
     SupportsLoRA,
     SupportsPP,
     SupportsQuant,
@@ -1713,157 +1870,13 @@ class Qwen2_5_VLForConditionalGeneration(
                 multimodal_embeddings += tuple(video_embeddings)
         return multimodal_embeddings
 
-    # -- SupportsEncoderCudaGraph protocol methods --
-
-    def get_encoder_cudagraph_config(self):
-        from vllm.v1.worker.encoder_cudagraph_defs import (
-            EncoderCudaGraphConfig,
-        )
-
+    def _get_encoder_cudagraph_modalities(self) -> list[str]:
         # NOTE: With EVS pruning enabled, multimodal embeddings are post-processed
         # (append positions for image and prune+append positions for video) in
         # embed_multimodal(). The encoder CUDA graph path bypasses that postprocess
         # hook, so disable CUDA graph for all modalities to avoid inconsistent
         # embedding formats between eager and cudagraph paths.
-        modalities = [] if self.is_multimodal_pruning_enabled else ["image", "video"]
-
-        max_frames = self.get_max_frames_per_video() if "video" in modalities else 1
-        padding_logics = MMEncoderAttention.get_cu_seqlens_padding_logics(
-            self.visual.attn_backend, "cu_seqlens", "cu_window_seqlens"
-        )
-        return EncoderCudaGraphConfig(
-            modalities=modalities,
-            buffer_keys=[
-                "pixel_values",
-                "rotary_pos_emb_cos",
-                "rotary_pos_emb_sin",
-                "window_index",
-                "reverse_indices",
-                "cu_seqlens",
-                "cu_window_seqlens",
-                "max_seqlen_full",
-                "max_seqlen_window",
-                "sequence_lengths_full",
-                "sequence_lengths_window",
-            ],
-            padding_logics=padding_logics,
-            out_hidden_size=self.visual.out_hidden_size,
-            max_frames_per_video=max_frames,
-        )
-
-    def get_max_frames_per_video(self) -> int:
-        mm_registry = MULTIMODAL_REGISTRY
-        info = mm_registry.get_processing_info(self.model_config)
-        assert isinstance(info, Qwen2VLProcessingInfo)
-        max_frames_per_video = info.get_num_frames_with_most_features(
-            seq_len=self.model_config.max_model_len,
-            num_videos=self.multimodal_config.get_limit_per_prompt("video"),
-        )
-        return max_frames_per_video
-
-    def prepare_encoder_cudagraph_capture_inputs(
-        self,
-        token_budget: int,
-        max_batch_size: int,
-        max_frames_per_batch: int,
-        device: torch.device,
-        dtype: torch.dtype,
-        path: str = "default",
-        axis_keys: tuple[Hashable, ...] | None = None,
-    ):
-        from vllm.v1.worker.encoder_cudagraph_defs import (
-            EncoderCudaGraphCaptureInputs,
-        )
-
-        spatial_merge_size = self.visual.spatial_merge_size
-        max_window_seqs_per_batch = self.visual.get_encoder_cudagraph_max_window_seqs(
-            token_budget, max_batch_size, max_frames_per_batch
-        )
-        # Use ceil here (not floor) so total captured capacity is never smaller
-        # than token_budget when token_budget is not divisible by max_batch_size
-        # (e.g., 324 budget with max_batch_size=8). Floor under-allocates
-        # input_buffer and can fail replay copy for valid single-item batches.
-        per_mm_item_output = (token_budget + max_batch_size - 1) // max_batch_size
-
-        frames_per_item = max_frames_per_batch // max_batch_size
-        if frames_per_item > 1:
-            # Build the capture grid using a video-format layout so that
-            # cu_seqlens is sized for video replays from the start.
-            # cu_seqlens has one entry per attention sequence (one per frame),
-            # so using T > 1 per item makes the buffer large enough without
-            # relying solely on padding.
-            # Ceiling ensures frames_per_item * tokens_per_frame >= per_mm_item_output
-            # so the pixel_values buffer covers any valid single-item replay.
-            tokens_per_frame = (
-                per_mm_item_output + frames_per_item - 1
-            ) // frames_per_item
-            # Video-format grid_config (T=frames_per_item).
-            grid_config = [
-                [
-                    frames_per_item,
-                    spatial_merge_size,
-                    tokens_per_frame * spatial_merge_size,
-                ]
-                for _ in range(max_batch_size)
-            ]
-        else:
-            # Image-format grid_config (T=1).
-            grid_config = [
-                [1, spatial_merge_size, per_mm_item_output * spatial_merge_size]
-                for _ in range(max_batch_size)
-            ]
-
-        # Create dummy pixel_values; uint8 when normalization is fused
-        # on-device. Contents are overwritten before every replay.
-        patch_embed = self.visual.patch_embed
-        in_channels = patch_embed.proj.in_channels
-        patch_size = patch_embed.patch_size
-        temporal_patch_size = patch_embed.temporal_patch_size
-        total_patches = sum(t * h * w for t, h, w in grid_config)
-        flattened_patch_size = (
-            in_channels * temporal_patch_size * patch_size * patch_size
-        )
-        dummy_pixel_values = torch.zeros(
-            total_patches,
-            flattened_patch_size,
-            device=device,
-            dtype=self.visual.input_norm.input_dtype or dtype,
-        )
-
-        # Override max_seqlen with a safe upper bound for capture.
-        # max_seqlen.item() gets baked into the CUDA graph (not replayed),
-        # so the capture value must cover any replay scenario.
-        # Worst case: 1 item consuming the full budget ->
-        # seq_len = token_budget * spatial_merge_size^2.
-        # For window-attention, each local window is bounded by fixed geometry:
-        # (window_size / patch_size / spatial_merge_size)^2 windows in merged
-        # token space, multiplied by spatial_merge_size^2 to map back to the
-        # unmerged sequence length used by attention kernels.
-        vit_merger_window_size = (
-            self.visual.window_size
-            // self.visual.spatial_merge_size
-            // self.visual.patch_size
-        )
-        max_seqlen_window_override = vit_merger_window_size**2 * (spatial_merge_size**2)
-        metadata = self.visual.prepare_encoder_metadata(
-            grid_config,
-            max_batch_size=max_batch_size,
-            max_frames_per_batch=max_frames_per_batch,
-            max_window_seqs_per_batch=max_window_seqs_per_batch,
-            max_seqlen_override=token_budget * (spatial_merge_size**2),
-            max_seqlen_window_override=max_seqlen_window_override,
-            device=device,
-        )
-
-        # Just use image-modality dummy input_buffer for capturing, since it's also
-        # compatible for video inputs (has the same shape: [num_patches, C*T*P*P]).
-        values = metadata | {
-            "pixel_values": dummy_pixel_values,
-        }
-
-        return EncoderCudaGraphCaptureInputs(
-            values=values,
-        )
+        return [] if self.is_multimodal_pruning_enabled else ["image", "video"]
 
     def forward(
         self,
