@@ -721,6 +721,7 @@ class EngineCore:
         if not self.scheduler.has_requests():
             return {}, False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        self._publish_post_schedule_stats()
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
@@ -750,6 +751,10 @@ class EngineCore:
             and len(batch_queue) < self.batch_queue_size
             and self._handle_inputs_while_waiting(batch_queue[-1][0], stop_on_add=True)
         )
+
+    def _publish_post_schedule_stats(self) -> None:
+        """Hook for subclasses to publish live scheduler stats before execution."""
+        return
 
     def _wait_for_output(self, future: Future[Any]) -> Any:
         """Wait for a step's model output, meanwhile handling inputs if possible."""
@@ -800,6 +805,7 @@ class EngineCore:
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            self._publish_post_schedule_stats()
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -1381,6 +1387,7 @@ class EngineCoreProc(EngineCore):
 
     ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
     addresses: EngineZmqAddresses
+    _uses_live_dp_lb_stats = False
     # Whether _report_idle() last reported the engine as idle.
     _reported_idle = False
 
@@ -1448,7 +1455,13 @@ class EngineCoreProc(EngineCore):
             # Only publish request queue stats to coordinator for "internal"
             # and "hybrid" LB modes.
             self.publish_dp_lb_stats = internal_dp_balancing
+            self._uses_live_dp_lb_stats = internal_dp_balancing and not isinstance(
+                self, DPEngineCoreProc
+            )
             self.last_counts = (0, 0)
+            self._lb_stats_lock = threading.Lock()
+            self._pending_add_count = 0
+            self._last_sched_counts: tuple[int, int, float] = (0, 0, 0.0)
 
             self.addresses = addresses
             self.process_input_queue_block = True
@@ -1887,18 +1900,50 @@ class EngineCoreProc(EngineCore):
 
         raise SystemExit
 
-    def _maybe_publish_request_counts(self):
-        if not self.publish_dp_lb_stats:
-            return
+    def _publish_post_schedule_stats(self) -> None:
+        # Publish updated running/waiting counts immediately after scheduling
+        # so internal/hybrid DP load balancing observes in-flight prefill load
+        # during long-running steps (e.g. long prefills or single-step prefill).
+        self._maybe_publish_request_counts()
 
-        # Publish our request counts (if they've changed).
-        counts = self.scheduler.get_request_counts()
+    def _publish_lb_stats_locked(
+        self, num_running: int, num_waiting: int, kv_cache_usage: float
+    ) -> None:
+        counts = (num_running, num_waiting)
         if counts != self.last_counts:
             self.last_counts = counts
             stats = SchedulerStats(
-                *counts, kv_cache_usage=self.scheduler.get_kv_cache_usage()
+                num_running, num_waiting, kv_cache_usage=kv_cache_usage
             )
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
+
+    def _maybe_publish_request_counts(self):
+        if self._uses_live_dp_lb_stats:
+            self._publish_live_request_counts()
+
+    def _publish_live_request_counts(self, *, dispatched_add: bool = False) -> None:
+        # Publish our request counts (if they've changed), also accounting for
+        # ADD requests already queued by the input socket thread.
+        num_running, num_waiting = self.scheduler.get_request_counts()
+        kv_usage = self.scheduler.get_kv_cache_usage()
+        with self._lb_stats_lock:
+            if dispatched_add:
+                # Update the scheduler snapshot in the same critical section
+                # that removes the ADD from the socket thread's pending count.
+                self._pending_add_count -= 1
+            self._last_sched_counts = (num_running, num_waiting, kv_usage)
+            self._publish_lb_stats_locked(
+                num_running, num_waiting + self._pending_add_count, kv_usage
+            )
+
+    def _enqueue_add_with_lb_stats(self, request: tuple[Request, int]) -> None:
+        with self._lb_stats_lock:
+            self._pending_add_count += 1
+            running, waiting, kv_usage = self._last_sched_counts
+            self._publish_lb_stats_locked(
+                running, waiting + self._pending_add_count, kv_usage
+            )
+        self.input_queue.put_nowait((EngineCoreRequestType.ADD, request))
 
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
@@ -2051,6 +2096,11 @@ class EngineCoreProc(EngineCore):
                     # Some kinds of request must wait until the step completes.
                     if req[0] in _INPUTS_HANDLED_DURING_STEP:
                         self._handle_client_request(*req)
+                        if (
+                            self._uses_live_dp_lb_stats
+                            and req[0] == EngineCoreRequestType.ABORT
+                        ):
+                            self._publish_live_request_counts()
                         if stop_on_add and req[0] == EngineCoreRequestType.ADD:
                             return True
                     else:
@@ -2076,10 +2126,16 @@ class EngineCoreProc(EngineCore):
         if request_type == EngineCoreRequestType.WAKEUP:
             return
         elif request_type == EngineCoreRequestType.ADD:
-            req, request_wave = request
-            if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
-                return
-            self.add_request(req, request_wave)
+            try:
+                req, request_wave = request
+                if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(
+                    req
+                ):
+                    return
+                self.add_request(req, request_wave)
+            finally:
+                if self._uses_live_dp_lb_stats:
+                    self._publish_live_request_counts(dispatched_add=True)
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
         elif request_type == EngineCoreRequestType.UTILITY:
@@ -2416,8 +2472,13 @@ class EngineCoreProc(EngineCore):
                             # aborting in the scheduler is idempotent.
                             self.aborts_queue.put_nowait(request)
 
-                    # Push to input queue for core busy loop.
-                    self.input_queue.put_nowait((request_type, request))
+                    if (
+                        self._uses_live_dp_lb_stats
+                        and request_type == EngineCoreRequestType.ADD
+                    ):
+                        self._enqueue_add_with_lb_stats(request)
+                    else:
+                        self.input_queue.put_nowait((request_type, request))
 
     def process_output_sockets(
         self, output_paths: list[str], coord_output_path: str | None, engine_index: int
@@ -2905,6 +2966,10 @@ class DPEngineCoreProc(EngineCoreProc):
                     self.engines_running = True
         else:
             super()._handle_client_request(request_type, request)
+
+    def _publish_post_schedule_stats(self) -> None:
+        # Lockstep DP publishes wave/step-stamped counts at loop boundaries.
+        return
 
     def _maybe_publish_request_counts(self):
         if not self.publish_dp_lb_stats:
