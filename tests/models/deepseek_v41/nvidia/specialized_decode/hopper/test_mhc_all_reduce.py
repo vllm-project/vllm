@@ -249,3 +249,45 @@ def test_sm90_mhc_all_reduce():
         if os.path.exists(skip_path):
             with open(skip_path) as f:
                 pytest.skip(f.read())
+
+
+def _check_prefill_projection(rank: int, port: str) -> None:
+    from tests.utils import init_test_distributed_environment
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed import cleanup_dist_env_and_memory
+    from vllm.model_executor.layers.linear import RowParallelLinear
+    from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter
+
+    torch.accelerator.set_device_index(rank)
+    with set_current_vllm_config(VllmConfig()), torch.inference_mode():
+        init_test_distributed_environment(2, 1, rank, port, local_rank=rank)
+        try:
+            with torch.device("cuda", rank):
+                proj = RowParallelLinear(
+                    16, 16, bias=True, params_dtype=torch.float32, return_bias=False
+                )
+                proj.weight.fill_(rank + 1)
+                proj.bias.fill_(3)
+                for rows in (13, 16):
+                    x = (
+                        torch.arange(rows, dtype=torch.float32)
+                        .repeat(8, 1)
+                        .T.contiguous()
+                    )
+                    full = proj(x)
+                    assert isinstance(full, torch.Tensor)
+                    sharded = sp_reduce_scatter(proj.forward_partial(x))
+                    padded = torch.nn.functional.pad(full, (0, 0, 0, rows % 2))
+                    assert torch.equal(sharded, padded.chunk(2)[rank])
+        finally:
+            cleanup_dist_env_and_memory()
+
+
+@pytest.mark.distributed(num_gpus=2)
+@pytest.mark.skipif(current_platform.device_count() < 2, reason="requires two GPUs")
+def test_prefill_projection_preserves_bias_and_padded_token_rows():
+    from vllm.utils.network_utils import get_open_port
+
+    torch.multiprocessing.spawn(
+        _check_prefill_projection, args=(str(get_open_port()),), nprocs=2
+    )

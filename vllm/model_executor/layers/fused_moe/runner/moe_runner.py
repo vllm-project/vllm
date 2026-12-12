@@ -57,6 +57,7 @@ from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
 )
 from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
 from vllm.model_executor.utils import refill_derived
+from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter, sp_shard
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     _USE_LAYERNAME,
@@ -509,8 +510,10 @@ class MoERunner(MoERunnerInterface):
         states: torch.Tensor,
         trunc_size: int | None,
         output_is_reduced: bool | None = None,
+        *,
+        shard_output: bool = False,
     ) -> torch.Tensor:
-        """All-reduce the combined output if needed.
+        """Reduce the combined output, optionally retaining only local token rows.
 
         This is the "late" all-reduce path. When neither fused nor shared
         output was individually reduced, the combined sum is all-reduced
@@ -536,7 +539,12 @@ class MoERunner(MoERunnerInterface):
             and (self.moe_config.tp_size > 1 or self.moe_config.ep_size > 1)
             and not output_is_reduced
         ):
-            states = tensor_model_parallel_all_reduce(states)
+            if shard_output:
+                states = sp_reduce_scatter(states)
+            else:
+                states = tensor_model_parallel_all_reduce(states)
+        elif shard_output:
+            states = sp_shard(states)
 
         return states[..., :trunc_size] if trunc_size is not None else states
 
@@ -763,6 +771,24 @@ class MoERunner(MoERunnerInterface):
         1. pytorch cannot handle union types in custom op signatures so
            _moe_forward and _moe_forward_shared must be split.
         """
+        return self.forward_with_output_layout(
+            hidden_states,
+            router_logits,
+            input_ids,
+            shared_experts_input,
+            shard_output=False,
+        )
+
+    def forward_with_output_layout(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        shared_experts_input: torch.Tensor | None = None,
+        *,
+        shard_output: bool,
+    ) -> torch.Tensor:
+        """Run the experts and optionally retain only the local token rows."""
         # Apply transform for routed experts (e.g., latent projection for
         # latent MoE). When the caller pre-applies the routed input transform
         # outside the runner (e.g. to overlap it on a separate stream), it
@@ -849,11 +875,16 @@ class MoERunner(MoERunnerInterface):
                 fused_output if shared_output is None else shared_output + fused_output
             )
 
+        # Zero-expert residuals have full rows and must be added before slicing.
+        shard_after_zero = shard_output and isinstance(self.router, ZeroExpertRouter)
         result = self._maybe_reduce_final_output(
-            result, og_hidden_dim_post_xform, fused_output_is_reduced
+            result,
+            og_hidden_dim_post_xform,
+            fused_output_is_reduced,
+            shard_output=shard_output and not shard_after_zero,
         )
-
-        return self._maybe_add_zero_expert_output(result)
+        result = self._maybe_add_zero_expert_output(result)
+        return sp_shard(result) if shard_after_zero else result
 
     @property
     def do_naive_dispatch_combine(self) -> bool:
