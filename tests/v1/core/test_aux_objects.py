@@ -109,6 +109,7 @@ def _worker(store):
     worker._capturer = Mock()
     worker._writer = AuxObjectWriter(store, timeout_s=600.0)
     worker._runs = {}
+    worker._step_trace = None
     worker._generation = 0
     worker._step_metadata = None
     worker._pending_outputs = []
