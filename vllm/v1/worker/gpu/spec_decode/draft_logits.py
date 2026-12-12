@@ -24,9 +24,9 @@ def draft_logits_row(req_state_idx, row_mapping_ptr):
     """
     row = req_state_idx
     if row_mapping_ptr is not None:
-        row = tl.load(
-            row_mapping_ptr + req_state_idx, mask=req_state_idx >= 0, other=-1
-        )
+        is_valid = req_state_idx >= 0
+        safe_idx = tl.where(is_valid, req_state_idx, 0)
+        row = tl.where(is_valid, tl.load(row_mapping_ptr + safe_idx), -1)
     return row.to(tl.int64)
 
 

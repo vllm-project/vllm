@@ -15,6 +15,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
 )
 from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.dspark import speculator as speculator_module
@@ -305,7 +306,10 @@ class _TransitionDraft:
         return draft_ids
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() or (current_platform.is_cpu() and HAS_TRITON)),
+    reason="requires CUDA or CPU with Triton",
+)
 @pytest.mark.parametrize(
     ("logits_dtype", "bias_dtype", "greedy", "reduced_vocab", "transform", "fused"),
     [
@@ -323,10 +327,10 @@ def test_markov_chain_matches_adding_bias_first(
 ):
     """Whether or not the Gumbel kernel adds the Markov bias, the chain draws the
     same tokens and caches the same logits as adding the bias before sampling."""
-    device = torch.device("cuda")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     # The last row is a padding slot; 2049 leaves a partial last block. Rounding
     # the sum to the logits dtype only shows on near-tied draws, hence the rows.
-    num_reqs, num_steps, vocab = 1024, 3, 2049
+    num_reqs, num_steps, vocab = (64 if device.type == "cpu" else 1024), 3, 2049
     target_vocab = vocab + 100 if reduced_vocab else vocab
     torch.manual_seed(0)
     base_logits = torch.randn(
