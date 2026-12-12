@@ -1557,3 +1557,56 @@ def test_b12x_compressed_csf_scales_match_decoded_scales(
             torch.testing.assert_close(
                 output, apply(False, tokens), rtol=0, atol=tolerance[tokens]
             )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA swizzling")
+@pytest.mark.parametrize("gated", [True, False])
+@pytest.mark.parametrize("use_a16", [True, False])
+def test_native_b12x_checkpoint_conversion_after_same_address_update(
+    gated: bool, use_a16: bool
+) -> None:
+    layer = torch.nn.Module()
+    w13 = torch.empty((2, 256 if gated else 128, 64), dtype=torch.uint8, device="cuda")
+    w13_scale = torch.empty((2, w13.shape[1], 8), dtype=torch.uint8, device="cuda")
+    w2 = torch.zeros((2, 128, 64), dtype=torch.uint8, device="cuda")
+    w2_scale = torch.ones((2, 128, 8), dtype=torch.uint8, device="cuda")
+    scale = torch.ones(2, device="cuda")
+    addresses = (w13.data_ptr(), w13_scale.data_ptr())
+    for replacement in (1, 7):
+        w13[:, :128].fill_(replacement)
+        w13[:, 128:].fill_(replacement + 1)
+        w13_scale[:, :128].fill_(replacement + 2)
+        w13_scale[:, 128:].fill_(replacement + 3)
+        expected = prepare_nvfp4_moe_layer_for_b12x(
+            w13.clone(),
+            w13_scale.clone().view(torch.float8_e4m3fn),
+            scale,
+            scale,
+            w2,
+            w2_scale.view(torch.float8_e4m3fn),
+            scale,
+            scale,
+            gated,
+            reorder_w13=True,
+        )
+        actual = nvfp4_oracle.convert_to_nvfp4_moe_kernel_format(
+            NvFp4MoeBackend.B12X,
+            layer,
+            w13,
+            w13_scale.view(torch.float8_e4m3fn),
+            scale,
+            scale,
+            w2,
+            w2_scale.view(torch.float8_e4m3fn),
+            scale,
+            scale,
+            gated,
+            use_a16=use_a16,
+        )
+        for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
+            assert torch.equal(
+                actual_tensor.view(torch.uint8), expected_tensor.view(torch.uint8)
+            )
+        assert (w13.data_ptr(), w13_scale.data_ptr()) == addresses
+        assert torch.all(w13[:, :128] == replacement)
+        assert torch.all(w13_scale[:, :128] == replacement + 2)

@@ -527,6 +527,10 @@ class B12xExperts(mk.FusedMoEExpertsModular):
                 "b12x MoE with compressed CSF scales does not support weight reloading"
             )
         self._source_parameters_released = False
+        if self._quant_mode in ("nvfp4", "w4a8_nvfp4") and getattr(
+            layer, "_b12x_nvfp4_kernel_order", False
+        ):
+            self._w13_layout = "w13"
         self._refresh_quant_config(layer)
         prepared = self._prepare_experts(
             w1=layer.w13_weight,
