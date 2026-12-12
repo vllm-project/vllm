@@ -30,8 +30,8 @@ from vllm.benchmarks.lib.endpoint_request_func import (
     async_request_openai_audio,
     async_request_openai_chat_completions,
     async_request_openai_completions,
+    async_request_openai_responses,
 )
-from vllm.benchmarks.serve import _get_server_metrics_results
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -267,6 +267,64 @@ def _run(
 
 @pytest.mark.parametrize(
     "endpoint_id,request_func,api_url,chat",
+    [
+        *STREAMING_ENDPOINTS,
+        (
+            "responses",
+            async_request_openai_responses,
+            "http://test/v1/responses",
+            False,
+        ),
+    ],
+    ids=[e[0] for e in STREAMING_ENDPOINTS] + ["responses"],
+)
+def test_token_timestamps_follow_http_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint_id: str,
+    request_func,
+    api_url: str,
+    chat: bool,
+) -> None:
+    """Complete events in the same read share a timestamp, including after a split."""
+    tick = 0.125
+    monkeypatch.setattr(
+        request_func_module, "time", _FakeTime(_ScriptedClock(tick=tick))
+    )
+    if endpoint_id == "responses":
+        event_type = "response.output_text.delta"
+        tokens = [
+            f"event: {event_type}\n".encode()
+            + _sse({"type": event_type, "delta": f"tok{i} "})
+            for i in range(4)
+        ]
+        trailer = b"event: response.completed\n" + _sse(
+            {
+                "type": "response.completed",
+                "response": {"usage": {"input_tokens": 7, "output_tokens": 4}},
+            }
+        )
+    else:
+        tokens = [_token_chunk(i, chat=chat) for i in range(4)]
+        trailer = _usage_chunk(4) + b"data: [DONE]\n\n"
+
+    split = len(tokens[2]) // 2
+    chunks = [
+        (0.0, tokens[0] + tokens[1] + tokens[2][:split]),
+        (0.0, tokens[2][split:] + tokens[3]),
+        (0.0, trailer),
+    ]
+    output = _run(request_func, api_url, endpoint_id, chunks, 4)
+
+    assert output.generated_text == "tok0 tok1 tok2 tok3 "
+    assert output.output_tokens == 4
+    assert output.ttft == tick
+    assert output.itl == [0.0, tick, 0.0]
+    assert output.latency == 2 * tick
+    assert output.latency - output.ttft == sum(output.itl)
+
+
+@pytest.mark.parametrize(
+    "endpoint_id,request_func,api_url,chat",
     STREAMING_ENDPOINTS[:2],
     ids=[e[0] for e in STREAMING_ENDPOINTS[:2]],
 )
@@ -313,6 +371,8 @@ def test_server_metrics_tolerate_unavailable_values(data: dict[str, Any]) -> Non
 
 
 def test_server_metrics_results_preserve_alignment() -> None:
+    from vllm.benchmarks.serve import _get_server_metrics_results
+
     outputs = [
         RequestFuncOutput(server_queue_time=0.1, server_ttft=0.2),
         RequestFuncOutput(),
