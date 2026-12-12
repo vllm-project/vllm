@@ -22,7 +22,10 @@ from vllm.v1.worker.gpu.block_table import BlockTables, make_slot_mappings
 from vllm.v1.worker.gpu.cp_utils import cp_local_slot
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.model_states.interface import (
+    ModelSpecificAttnMetadata,
+    ModelState,
+)
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
@@ -34,9 +37,23 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 logger = init_logger(__name__)
+
+
+class _DraftReplayAttnMetadata(ModelSpecificAttnMetadata):
+    """Forwards per-request SWA replay_start to draft metadata builders."""
+
+    def __init__(self, replay_start: torch.Tensor) -> None:
+        self.replay_start = replay_start
+
+    def get_extra_attn_kwargs(
+        self, attn_metadata_builder: Any, num_reqs: int
+    ) -> dict[str, Any]:
+        if hasattr(attn_metadata_builder, "set_draft_replay_start"):
+            return {"replay_start": self.replay_start[:num_reqs]}
+        return {}
 
 
 class DFlashSpeculator(DraftModelSpeculator):
@@ -162,6 +179,10 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         self.query_cudagraph_manager: DFlashCudaGraphManager | None = None
         self.draft_kv_cache_group_id: int = -1
+        # Fixed-address replay_start buffer for eager/piecewise SWA draft metadata.
+        self._replay_start = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=device
+        )
 
     @property
     def attn_vllm_config(self) -> VllmConfig:
@@ -264,6 +285,8 @@ class DFlashSpeculator(DraftModelSpeculator):
         )
         if self._num_rejected is not None:
             self._num_rejected[:num_reqs].copy_(num_rejected[:num_reqs])
+            if num_reqs < num_graph_reqs:
+                self._num_rejected[num_reqs:num_graph_reqs].zero_()
         if dummy_run:
             # Dummy block tables are placeholders: write no context K/V.
             self._context_slot_mappings[:, :num_context].fill_(PAD_SLOT_ID)
@@ -700,7 +723,16 @@ class DFlashSpeculator(DraftModelSpeculator):
             batch_sync.num_tokens_across_dp if batch_sync is not None else None
         )
 
-        if batch_desc.cg_mode == CUDAGraphMode.FULL:
+        is_full_cudagraph = batch_desc.cg_mode == CUDAGraphMode.FULL
+        get_replay_start = getattr(
+            getattr(self, "model_state", None), "get_draft_replay_start", None
+        )
+        draft_replay_start = (
+            get_replay_start(input_batch, num_reqs, dummy_run=dummy_run)
+            if get_replay_start is not None
+            else None
+        )
+        if is_full_cudagraph:
             assert batch_desc.num_reqs is not None
             self._prepare_graph_replay(
                 input_batch,
@@ -719,11 +751,20 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
             self._precompute_context_kv(0, num_target_tokens, dummy_run)
 
-        is_full_cudagraph = batch_desc.cg_mode == CUDAGraphMode.FULL
         # During FULL cudagraph with a model that supports decode metadata updates,
         # the metadata update is captured in the graph, and we can skip the full
         # build below.
         if not (is_full_cudagraph and self.supports_decode_metadata_update):
+            model_specific_attn_metadata = None
+            if draft_replay_start is not None:
+                num_reqs_padded = batch_desc.num_reqs or num_reqs
+                if num_reqs > 0:
+                    self._replay_start[:num_reqs].copy_(draft_replay_start[:num_reqs])
+                if num_reqs < num_reqs_padded:
+                    self._replay_start[num_reqs:num_reqs_padded].zero_()
+                model_specific_attn_metadata = _DraftReplayAttnMetadata(
+                    self._replay_start
+                )
             draft_attn_metadata = self._build_uniform_attn_metadata(
                 num_reqs=num_reqs,
                 batch_desc=batch_desc,
@@ -731,8 +772,17 @@ class DFlashSpeculator(DraftModelSpeculator):
                 seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
                 step=self.num_query_per_req,
                 causal=self._group_causal,
+                model_specific_attn_metadata=model_specific_attn_metadata,
             )
         else:
+            assert batch_desc.num_reqs is not None
+            for groups in self.attn_groups:
+                for group in groups_with_metadata_builders(groups):
+                    builder = group.get_metadata_builder()
+                    if hasattr(builder, "set_draft_replay_start"):
+                        builder.set_draft_replay_start(
+                            draft_replay_start, num_reqs, batch_desc.num_reqs
+                        )
             self._map_kernel_block_tables()
 
         # DFlash processes all speculative tokens in one forward pass,
@@ -923,16 +973,25 @@ def _prepare_dflash_inputs_kernel(
     ctx_pos_idx = ctx_start + tl.where(is_ctx, j, 0)
     ctx_pos = tl.load(target_positions_ptr + ctx_pos_idx, mask=is_valid_ctx, other=0)
     ctx_block_num = ctx_pos // (block_size * CP_SIZE)
-    ctx_block_num = tl.minimum(ctx_block_num, block_table_stride - 1)
+    ctx_in_bounds = (
+        is_valid_ctx
+        & (ctx_pos >= 0)
+        & (ctx_pos < max_model_len)
+        & (ctx_block_num >= 0)
+        & (ctx_block_num < block_table_stride)
+    )
+    safe_ctx_block_num = tl.where(ctx_in_bounds, ctx_block_num, 0)
     ctx_block_id = tl.load(
-        block_table_ptr + req_idx * block_table_stride + ctx_block_num,
-        mask=is_valid_ctx,
+        block_table_ptr
+        + req_idx.to(tl.int64) * block_table_stride
+        + safe_ctx_block_num,
+        mask=ctx_in_bounds,
         other=0,
     ).to(tl.int64)
     # Block 0 is the null block. Old sliding-window context positions can map
-    # to it after eviction; rejected suffix rows are invalid context as well.
-    # Neither kind of row may write draft KV into physical block 0.
-    ctx_resident = is_valid_ctx & (ctx_block_id != 0)
+    # to it after eviction; rejected suffix rows and out-of-range positions are
+    # invalid context as well. None of them may write draft KV into a live block.
+    ctx_resident = ctx_in_bounds & (ctx_block_id > 0)
     local_ctx_slot = cp_local_slot(
         ctx_pos,
         ctx_block_id,
@@ -963,17 +1022,23 @@ def _prepare_dflash_inputs_kernel(
     input_id = tl.where(is_bonus, bonus_token, parallel_drafting_token_id)
 
     q_block_num = query_pos // (block_size * CP_SIZE)
-    q_block_num = tl.minimum(q_block_num, block_table_stride - 1)
+    q_in_bounds = (
+        is_query
+        & (query_pos >= 0)
+        & (query_pos < max_model_len)
+        & (q_block_num >= 0)
+        & (q_block_num < block_table_stride)
+    )
+    safe_q_block_num = tl.where(q_in_bounds, q_block_num, 0)
     q_block_id = tl.load(
-        block_table_ptr + req_idx * block_table_stride + q_block_num,
-        mask=is_query,
+        block_table_ptr + req_idx.to(tl.int64) * block_table_stride + safe_q_block_num,
+        mask=q_in_bounds,
         other=0,
     ).to(tl.int64)
-    # A null block is never a writable cache slot. This can occur when a
-    # sliding-window block table contains evicted/global padding entries.
-    # Neither is a position past the context limit: its clamped block lookup
-    # would land on the slot of an earlier position.
-    q_resident = is_query & (q_block_id != 0) & (query_pos < max_model_len)
+    # A null block or out-of-range position (e.g. query_pos >= max_model_len or
+    # q_block_num >= block_table_stride) is never a writable cache slot; never
+    # clamp onto the last live block.
+    q_resident = q_in_bounds & (q_block_id > 0)
     local_q_slot = cp_local_slot(
         query_pos,
         q_block_id,
@@ -992,7 +1057,7 @@ def _prepare_dflash_inputs_kernel(
 
     tl.store(out_input_ids_ptr + query_idx, input_id, mask=is_query)
     tl.store(out_is_padding_ptr + query_idx, False, mask=is_query)
-    clamped_query_pos = tl.minimum(query_pos, max_model_len - 1)
+    clamped_query_pos = tl.maximum(tl.minimum(query_pos, max_model_len - 1), 0)
     tl.store(out_query_positions_ptr + query_idx, clamped_query_pos, mask=is_query)
     tl.store(out_query_slot_mapping_ptr + query_idx, q_slot, mask=is_query)
 
