@@ -81,7 +81,10 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
 from vllm.model_executor.layers.quantization.inc import INCConfig
-from vllm.model_executor.layers.utils import cuda_unquantized_gemm
+from vllm.model_executor.layers.utils import (
+    cuda_unquantized_gemm,
+    rocm_unquantized_gemm_impl,
+)
 from vllm.model_executor.model_loader.weight_utils import (
     sharded_weight_loader,
 )
@@ -144,6 +147,18 @@ GDN_AITER_FUSED_DECODE_AVAILABLE = (
 if GDN_AITER_FUSED_DECODE_AVAILABLE:
     from aiter.ops.triton.gated_delta_net.fused_gdn_decode_qkvz import (
         fused_gdn_decode_qkvz as gdn_aiter_fused_gdn_decode_qkvz,
+    )
+
+GDN_AITER_IN_PROJ_DUAL_SPLITK_AVAILABLE = (
+    GDN_AITER_FUSED_DECODE_AVAILABLE
+    and rocm_aiter_ops.is_fused_gdn_in_proj_dual_splitk_available()
+)
+MAX_FUSED_IN_PROJ_QKVZBA_TOKENS = 64
+GDN_IN_PROJ_BA_SPLITS = 10
+
+if GDN_AITER_IN_PROJ_DUAL_SPLITK_AVAILABLE:
+    from aiter.ops.triton.gemm.fused.fused_gemm_a16w16_dual_splitk import (
+        fused_gemm_a16w16_dual_splitk as gdn_aiter_in_proj_dual_splitk,
     )
 
 logger = init_logger(__name__)
@@ -891,6 +906,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         fused_gdn_gated_rms_norm: (
             Callable[..., torch.Tensor | QuantizedActivation] | None
         ) = None,
+        fuse_in_proj_qkvzba: bool = False,
         norm_eps: float | None = None,
         a_log_dtype: torch.dtype = torch.float32,
     ) -> None:
@@ -934,45 +950,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # QKV
         self.conv_dim = self.key_dim * 2 + self.value_dim
         self.conv1d = self.create_conv_proj(prefix)
-
-        # projection of the input hidden states
-        # Qwen3-Next and Qwen3.5 has a different qkv_proj layout,
-        # we need to create qkvz_proj adaptively here.
-        # When create_in_proj_qkvz is False (e.g. LoRA enabled in Qwen3.5),
-        # in_proj_qkv and in_proj_z are created separately instead.
-        self.in_proj_qkvz = self.create_qkvz_proj(
-            hidden_size=self.hidden_size,
-            key_dim=self.key_dim,
-            value_dim=self.value_dim,
-            quant_config=self.quant_config,
-            prefix=f"{prefix}.in_proj_qkvz",
-        )
-
-        # ba_proj doesn't support blockwise fp8 quantization.
-        # Qwen3-Next and Qwen3.5 have different in_proj_ba checkpoint
-        # layouts, so we use a factory method to create the projection.
-        self.in_proj_ba = self.create_ba_proj(
-            hidden_size=self.hidden_size,
-            num_v_heads=self.num_v_heads,
-            quant_config=self.quant_config,
-            prefix=f"{prefix}.in_proj_ba",
-        )
-        self.disable_tp_for_ba_proj = self.maybe_disable_tp(self.quant_config)
-        # Opt-in, for callers outside torch.compile (compiled callers would need a
-        # custom op or Dynamo stream tracing; not validated). Plain cuBLAS ba GEMM only:
-        # FlashInfer GEMMs share a process-wide workspace. Off with ubatching and LoRA.
-        self._ba_stream = None
-        ba_method = getattr(self.in_proj_ba, "quant_method", None)
-        if (
-            overlap_ba_proj
-            and current_platform.is_cuda()
-            and isinstance(ba_method, UnquantizedLinearMethod)
-            and ba_method._gemm_impl is cuda_unquantized_gemm
-            and not vllm_config.parallel_config.use_ubatching
-            and vllm_config.lora_config is None
-        ):
-            self._ba_stream = aux_stream()
-            self._ba_events = (torch.cuda.Event(), torch.cuda.Event())
 
         # selective projection used to make dt, B and C input dependent
 
@@ -1036,6 +1013,63 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.conv1d.weight.new_zeros(self.conv1d.weight.shape[0]),
                 persistent=False,
             )
+
+        # projection of the input hidden states
+        # Qwen3-Next and Qwen3.5 has a different qkv_proj layout,
+        # we need to create qkvz_proj adaptively here.
+        # When create_in_proj_qkvz is False (e.g. LoRA enabled in Qwen3.5),
+        # in_proj_qkv and in_proj_z are created separately instead.
+        self.fuse_in_proj_qkvzba = (
+            fuse_in_proj_qkvzba and self._can_fuse_in_proj_qkvzba(vllm_config)
+        )
+        if self.fuse_in_proj_qkvzba:
+            self.in_proj_qkvzba = MergedColumnParallelLinear(
+                input_size=self.hidden_size,
+                output_sizes=[self.key_dim, self.key_dim, self.value_dim]
+                + [self.value_dim, self.num_v_heads, self.num_v_heads],
+                bias=False,
+                quant_config=self.quant_config,
+                prefix=f"{prefix}.in_proj_qkvzba",
+            )
+        else:
+            self.in_proj_qkvz = self.create_qkvz_proj(
+                hidden_size=self.hidden_size,
+                key_dim=self.key_dim,
+                value_dim=self.value_dim,
+                quant_config=self.quant_config,
+                prefix=f"{prefix}.in_proj_qkvz",
+            )
+
+            # ba_proj doesn't support blockwise fp8 quantization.
+            # Qwen3-Next and Qwen3.5 have different in_proj_ba checkpoint
+            # layouts, so we use a factory method to create the projection.
+            self.in_proj_ba = self.create_ba_proj(
+                hidden_size=self.hidden_size,
+                num_v_heads=self.num_v_heads,
+                quant_config=self.quant_config,
+                prefix=f"{prefix}.in_proj_ba",
+            )
+        self.disable_tp_for_ba_proj = self.maybe_disable_tp(self.quant_config)
+        # Opt-in, for callers outside torch.compile (compiled callers would need a
+        # custom op or Dynamo stream tracing; not validated). Plain cuBLAS ba GEMM only:
+        # FlashInfer GEMMs share a process-wide workspace. Off with ubatching and LoRA.
+        self._ba_stream = None
+        ba_method = (
+            None
+            if self.fuse_in_proj_qkvzba
+            else getattr(self.in_proj_ba, "quant_method", None)
+        )
+        if (
+            overlap_ba_proj
+            and current_platform.is_cuda()
+            and isinstance(ba_method, UnquantizedLinearMethod)
+            and ba_method._gemm_impl is cuda_unquantized_gemm
+            and not vllm_config.parallel_config.use_ubatching
+            and vllm_config.lora_config is None
+        ):
+            self._ba_stream = aux_stream()
+            self._ba_events = (torch.cuda.Event(), torch.cuda.Event())
+
         self.vllm_config = vllm_config
         # The FlashInfer, Triton/FLA and SYCL prefills emit mid-prefill states,
         # so a prefix-cache checkpoint needs no split prefill. SYCL writes them
@@ -1284,6 +1318,29 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if not supports_fused_mtp_decode():
             return "torch.ops._C.fused_gdn_decode_post_conv_mtp is not built"
         return None
+
+    def _can_fuse_in_proj_qkvzba(self, vllm_config: VllmConfig) -> bool:
+        return (
+            GDN_AITER_IN_PROJ_DUAL_SPLITK_AVAILABLE
+            and self.use_aiter_fused_gdn_decode
+            and not self.gqa_interleaved_layout
+            and self.quant_config is None
+            and vllm_config.lora_config is None
+            and self.speculative_config is None
+        )
+
+    def _project_qkvz_ba_rocm(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.fuse_in_proj_qkvzba:
+            qkvz, _ = self.in_proj_qkvz(hidden_states)
+            ba, _ = self.in_proj_ba(hidden_states)
+            return qkvz, ba
+        return gdn_in_proj_qkvzba(
+            hidden_states,
+            self.in_proj_qkvzba.weight,
+            2 * self.num_v_heads // self.tp_size,
+        )
 
     def create_conv_proj(self, prefix: str) -> ColumnParallelLinear:
         conv = ColumnParallelLinear(
@@ -1615,10 +1672,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and not self.enable_fused_gdn_spec_decode
         ):
             num_tokens = hidden_states.size(0)
-            projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
-            projected_states_ba, _ = self.in_proj_ba(hidden_states)
+            projected_states_qkvz, projected_states_ba = self._project_qkvz_ba_rocm(
+                hidden_states
+            )
             projected_states_qkvz = projected_states_qkvz.view(num_tokens, -1)
-            projected_states_ba = projected_states_ba.view(num_tokens, -1)
             core_attn_out = torch.empty(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
                 dtype=hidden_states.dtype,
@@ -2248,13 +2305,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         assert isinstance(attn_metadata, GDNAttentionMetadata)
 
-        if (
+        decode_only = (
             attn_metadata.spec_sequence_masks is None
             and attn_metadata.num_prefills == 0
             and attn_metadata.num_decodes > 0
             and not is_conv_state_dim_first()
             and not self.use_replayssm
-        ):
+        )
+        if ba.dim() == 3 and not decode_only:
+            qkvz, ba = qkvz.contiguous(), ba.sum(0).to(qkvz.dtype)
+        if decode_only:
             if self.use_aiter_fused_gdn_decode:
                 return self._forward_core_decode_aiter_fused(
                     qkvz=qkvz,
@@ -3204,7 +3264,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         gdn_aiter_fused_gdn_decode_qkvz(
             qkvz[:num_tokens],
-            ba[:num_tokens],
+            ba[..., :num_tokens, :],
             conv_state,
             self.kv_cache[1],
             attn_metadata.non_spec_state_indices_tensor[:num_tokens],  # type: ignore[index]
@@ -3540,6 +3600,30 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             output_gate[:num_actual_tokens],
             core_attn_out[:num_actual_tokens],
         )
+
+
+def gdn_in_proj_qkvzba(
+    x: torch.Tensor, weight: torch.Tensor, ba_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """(qkvz, ba) from the merged [q, k, v, z, b, a] weight. Up to
+    MAX_FUSED_IN_PROJ_QKVZBA_TOKENS tokens one dual split-K GEMM writes both, with
+    ba as [GDN_IN_PROJ_BA_SPLITS, T, ba_size] fp32 partials; above it two GEMMs."""
+    qkvz_size = weight.size(0) - ba_size
+    if x.size(0) > MAX_FUSED_IN_PROJ_QKVZBA_TOKENS:
+        return (
+            rocm_unquantized_gemm_impl(x, weight[:qkvz_size]),
+            rocm_unquantized_gemm_impl(x, weight[qkvz_size:]),
+        )
+    qkvzba = x.new_empty(x.size(0), weight.size(0))
+    _, ba_partials = gdn_aiter_in_proj_dual_splitk(
+        x,
+        weight,
+        ba_size,
+        y=qkvzba,
+        skip_reduce2=True,
+        num_ksplit2=GDN_IN_PROJ_BA_SPLITS,
+    )
+    return qkvzba[:, :qkvz_size], ba_partials
 
 
 @eager_break_during_capture
