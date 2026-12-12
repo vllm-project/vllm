@@ -33,6 +33,9 @@ class AuxOutputConfig:
     """Keyword arguments of the object store's `create`, e.g.
     `MooncakeAuxObjectStore.create`."""
 
+    step_trace_dir: str | None = None
+    """Directory for an optional worker trace of routed-expert rows."""
+
     @model_validator(mode="after")
     def _check_object_key_prefix(self) -> Self:
         prefix = self.object_key_prefix
@@ -54,5 +57,6 @@ class AuxOutputConfig:
             "object_key_prefix",
             "object_store",
             "object_store_extra_config",
+            "step_trace_dir",
         }
         return get_compile_factors(self, ignored_factors)

@@ -206,6 +206,7 @@ def _make_worker(
         max_concurrent_batches,
     )
     worker._requests = {}
+    worker._step_trace = None
     worker._generation = 0
     worker._step_metadata = None
     worker._pending_outputs = []

@@ -32,6 +32,7 @@ from vllm.distributed.aux_output_connector.routed_experts import (
     publish_routed_experts,
     routed_experts_keys,
 )
+from vllm.distributed.aux_output_connector.step_trace import RoutedExpertsStepTrace
 from vllm.distributed.aux_output_connector.store import (
     BackgroundBlockObjectStore,
     BlockObjectStore,
@@ -219,6 +220,10 @@ class AuxOutputWorkerConnector(ABC):
         bind_routed_experts_capturer(model, capturer)
         self._capturer = capturer
         self._vllm_config = vllm_config
+        trace_dir = vllm_config.aux_output_config.step_trace_dir
+        self._step_trace = (
+            RoutedExpertsStepTrace(trace_dir, capturer.dp_rank) if trace_dir else None
+        )
         self._generation = 0
         self._step_metadata: AuxOutputConnectorMetadata | None = None
         # Steps whose asynchronous copy has not been consumed yet. The engine
@@ -240,9 +245,24 @@ class AuxOutputWorkerConnector(ABC):
     def _track_output(self, pending: PendingAuxOutput) -> None:
         """Record a new step output of the requests it covers."""
 
-    @abstractmethod
     def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
         """Commit one consumed R3 snapshot and build request outputs."""
+        if (trace := self._step_trace) is not None:
+            assert (
+                pending.routed_experts is not None and pending.num_rejected is not None
+            ), "auxiliary output CPU copy was not enqueued"
+            trace.append(
+                pending.routed_experts,
+                pending.request_ids,
+                pending.token_starts,
+                pending.query_start_loc,
+                pending.num_rejected,
+            )
+        return self._process_output(pending)
+
+    @abstractmethod
+    def _process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
+        """Deliver the rows that belong to each request."""
 
     @abstractmethod
     def _apply_metadata(self, metadata: AuxOutputConnectorMetadata) -> None:
@@ -297,6 +317,8 @@ class AuxOutputWorkerConnector(ABC):
             self._apply_metadata(metadata)
 
     def close(self) -> None:
+        if self._step_trace is not None:
+            self._step_trace.close()
         with self._lock:
             self._pending_outputs.clear()
             self._close_output_storage()
@@ -350,7 +372,7 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         for request_id in pending.request_ids:
             self._requests[request_id].pending_outputs += 1
 
-    def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
+    def _process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
         """Commit one consumed R3 snapshot and build request outputs.
 
         Request teardown deferred by begin_step is completed here once no
@@ -592,7 +614,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             request_id: self._runs[request_id] for request_id in pending.request_ids
         }
 
-    def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
+    def _process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
         """Add one consumed R3 snapshot to the runs it covers and write the
         objects whose rows are all there. Returns no rows."""
         with self._lock:
