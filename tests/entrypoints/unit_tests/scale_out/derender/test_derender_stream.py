@@ -1403,6 +1403,30 @@ async def test_stream_role_and_echo_match_chat_completion(
     assert second.content == plain_second.content
 
 
+@pytest.mark.asyncio
+async def test_pooled_replay_completes_split_utf8(renderer, tokenizer):
+    online_renderer = OnlineRenderer(
+        renderer.model_config,
+        renderer,
+        request_logger=None,
+        enable_auto_tools=True,
+        tool_parser="hermes",
+    )
+    dr = OnlineDerenderer(online_renderer)
+    *history, last = tokenizer.encode("Hello 🪶", add_special_tokens=False)
+    assert tokenizer.decode(history).endswith("\ufffd")
+    state = DerenderStreamState(
+        output_token_ids=history, output_chunk_lens=[1] * len(history)
+    )
+    chunk, _ = await dr.derender_chat_stream(
+        model=MODEL_NAME,
+        generate_chunk=_make_stream_chunk([last], finish_reason="stop"),
+        state=state,
+        chat_request=_chat_request(),
+    )
+    assert chunk.choices[0].delta.content == "🪶"
+
+
 class TestDerenderChatStreamParsed:
     """derender_chat_stream: parser branch (replay + parse_delta) exercised
     against the deterministic `_FakeParser` so these pin OnlineDerenderer's
