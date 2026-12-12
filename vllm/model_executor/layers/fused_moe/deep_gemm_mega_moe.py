@@ -208,16 +208,17 @@ MEGA_MOE_MXFP4_SM90 = replace(
         ScaleDesc(torch.float32, False, GroupShape(1, 128)),
         symmetric=True,
     ),
-    activations=frozenset({"swiglu"}),
     sm90=True,
 )
 # Block-FP8 routed and shared experts on SM90, lossless (no MXFP8 requant).
+# DeepGEMM runs SiTU on SM90 with FP4 routed weights only.
 MEGA_MOE_FP8_BLOCK_SM90 = replace(
     MEGA_MOE_MXFP4_SM90,
     name="fp8_block_sm90",
     mma_type="fp8xfp8",
     routed=_FP8_BLOCK_WEIGHT,
     shared=(_FP8_BLOCK_WEIGHT,),
+    activations=frozenset({"swiglu"}),
 )
 
 
