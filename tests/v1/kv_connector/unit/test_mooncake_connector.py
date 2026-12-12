@@ -35,6 +35,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     mooncake_utils,
     transfer_engine_registry,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.cache_layout import (
+    SeparateLayerCacheLayout,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     _SHARED_REGION_GROUP_ID,
     KVConnectorRole,
@@ -2832,6 +2835,107 @@ def test_register_kv_caches(layout: KVCacheLayout, separate_kv_head_groups: bool
             assert worker.kv_block_len_per_layer == [spec.page_size_bytes] * 2
             assert worker.registered_layer_names == list(kv_caches)
             assert worker.registered_layer_indices == [0, 1]
+
+
+def test_register_kv_caches_accepts_separate_layer_tensors():
+    """A layer split into separate tensors registers one region per tensor."""
+    spec = AttentionSpec(
+        block_size=maybe_update_block_size(16),
+        num_kv_heads=4,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    layer_names = [
+        "model.layers.0.self_attn",
+        "model.layers.1.self_attn",
+    ]
+    with mooncake_register_worker(_make_test_kv_cache_config()) as (worker, reg):
+        for layer_name in layer_names:
+            worker._layer_specs[layer_name] = spec
+        kv_caches = {}
+        expected_ptrs = []
+        for layer_name in layer_names:
+            k_cache = torch.zeros(
+                (2, spec.block_size, spec.num_kv_heads, spec.head_size),
+                dtype=spec.dtype,
+            )
+            v_cache = torch.zeros_like(k_cache)
+            kv_caches[layer_name] = (k_cache, v_cache)
+            expected_ptrs += [k_cache.data_ptr(), v_cache.data_ptr()]
+
+        with patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake."
+            "mooncake_connector.get_layer_cache_layout",
+            return_value=SeparateLayerCacheLayout(),
+        ):
+            worker.register_kv_caches(kv_caches)
+
+        reg.assert_called_once()
+        registered_ptrs, _ = reg.call_args[0]
+        assert registered_ptrs == expected_ptrs
+        assert worker.kv_caches_base_addr == expected_ptrs
+        component_bytes = spec.page_size_bytes // 2
+        assert worker.kv_block_len_per_layer == [component_bytes] * 4
+
+
+def test_register_kv_caches_uses_component_payload_length():
+    """Components sharing a page copy their payload, not the page stride."""
+    spec = AttentionSpec(
+        block_size=maybe_update_block_size(16),
+        num_kv_heads=4,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    layer_name = "model.layers.0.self_attn"
+    num_blocks = 2
+    payload_bytes = spec.block_size * spec.num_kv_heads * spec.head_size * 2
+    page_bytes = 2 * payload_bytes
+    page_elems = page_bytes // 2
+    payload_elems = payload_bytes // 2
+
+    raw = torch.zeros(num_blocks * page_elems, dtype=torch.float16)
+    shape = (num_blocks, spec.block_size, spec.num_kv_heads, spec.head_size)
+    dense = (
+        spec.block_size * spec.num_kv_heads * spec.head_size,
+        spec.num_kv_heads * spec.head_size,
+        spec.head_size,
+        1,
+    )
+
+    def page_view(offset_elems: int) -> torch.Tensor:
+        return torch.as_strided(
+            raw,
+            shape,
+            (page_elems, *dense[1:]),
+            storage_offset=offset_elems,
+        )
+
+    k_cache = page_view(0)
+    v_cache = page_view(payload_elems)
+
+    with mooncake_register_worker(_make_test_kv_cache_config()) as (worker, reg):
+        worker._layer_specs[layer_name] = spec
+        with patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake."
+            "mooncake_connector.get_layer_cache_layout",
+            return_value=SeparateLayerCacheLayout(),
+        ):
+            worker.register_kv_caches({layer_name: (k_cache, v_cache)})
+
+        reg.assert_called_once()
+        registered_ptrs, registered_lens = reg.call_args[0]
+        assert registered_ptrs == [raw.data_ptr()]
+        assert registered_lens == [raw.nbytes]
+        assert worker.kv_caches_base_addr == [k_cache.data_ptr(), v_cache.data_ptr()]
+        assert worker.block_len_per_layer == [page_bytes, page_bytes]
+        assert worker.kv_block_len_per_layer == [payload_bytes, payload_bytes]
+        storage_end = raw.data_ptr() + raw.nbytes
+        for base, stride, payload in zip(
+            worker.kv_caches_base_addr,
+            worker.block_len_per_layer,
+            worker.kv_block_len_per_layer,
+        ):
+            assert base + (num_blocks - 1) * stride + payload <= storage_end
 
 
 def test_register_noncontiguous_packed_allows_matching_pp():
