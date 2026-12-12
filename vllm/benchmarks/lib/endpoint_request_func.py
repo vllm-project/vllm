@@ -107,6 +107,7 @@ class RequestFuncOutput:
     client_queue_time: float = 0.0
     server_queue_time: float | None = None
     server_ttft: float | None = None
+    spec_decode_counts: dict[str, int] | None = None
     input_audio_duration: float = 0.0  # in seconds
     num_input_sequences: int = 1
 
@@ -127,6 +128,21 @@ def _update_server_metrics(
     # The server sends metrics only on the final streaming usage chunk.
     output.server_queue_time = to_seconds(metrics.get("queue_time_ms"))
     output.server_ttft = to_seconds(metrics.get("time_to_first_token_ms"))
+    spec = metrics.get("speculative_decoding")
+    if isinstance(spec, dict):
+        # Servers can expose different summary versions. Keep available counts
+        # without retaining the potentially long per-step arrays.
+        counts = {
+            key: spec[key]
+            for key in (
+                "num_spec_steps",
+                "num_draft_tokens",
+                "num_verified_draft_tokens",
+                "num_accepted_draft_tokens",
+            )
+            if type(spec.get(key)) is int
+        }
+        output.spec_decode_counts = counts or None
 
 
 class RequestFunc(Protocol):

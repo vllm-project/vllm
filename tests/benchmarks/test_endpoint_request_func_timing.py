@@ -336,6 +336,35 @@ def test_server_metrics_results_preserve_alignment() -> None:
 
 @pytest.mark.parametrize(
     "endpoint_id,request_func,api_url,chat",
+    STREAMING_ENDPOINTS[:2],
+    ids=[e[0] for e in STREAMING_ENDPOINTS[:2]],
+)
+def test_server_spec_decode_counts_preserve_alignment(
+    endpoint_id, request_func, api_url, chat
+) -> None:
+    counts = {
+        "num_spec_steps": 4,
+        "num_draft_tokens": 8,
+        "num_verified_draft_tokens": 6,
+        "num_accepted_draft_tokens": 2,
+    }
+    zeros = dict.fromkeys(counts, 0)
+    outputs = []
+    for summary in ({**counts, "per_step_accepted": [0, 1, 0, 1]}, None, zeros):
+        chunks = _build_stream(1, chat=chat, metrics={"speculative_decoding": summary})
+        outputs.append(_run(request_func, api_url, endpoint_id, chunks, 1))
+
+    # A usage chunk can be followed by an in-stream error.
+    chunks.insert(-1, (0.0, _error_chunk()))
+    failed = _run(request_func, api_url, endpoint_id, chunks, 1, expect_success=False)
+    assert not failed.success
+    assert _get_server_metrics_results([*outputs, failed]) == {
+        "spec_decode_request_counts": [counts, None, zeros, None]
+    }
+
+
+@pytest.mark.parametrize(
+    "endpoint_id,request_func,api_url,chat",
     STREAMING_ENDPOINTS,
     ids=[e[0] for e in STREAMING_ENDPOINTS],
 )
