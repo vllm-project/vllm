@@ -85,7 +85,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             logger.error("Error with model %s", error_check_ret)
             return error_check_ret
 
-        self._preflight()
+        self._preflight(len(request.messages))
 
         renderer = self.online_renderer
 
