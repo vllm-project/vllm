@@ -16,6 +16,7 @@ import requests
 import vllm.envs as envs
 from vllm.connections import (
     HTTPConnection,
+    HTTPRedirectNotAllowedError,
     HTTPResponseSizeExceededError,
     MediaFetchDeadlineExceededError,
     MediaRequestDownloadBudget,
@@ -34,6 +35,13 @@ _CHUNK_SIZE = 64 * 1024
 
 class _MediaHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
+        if self.path.startswith("/redirect"):
+            self.send_response(302)
+            if self.path == "/redirect":
+                self.send_header("Location", "/small")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path == "/drip":
             self.send_response(200)
             self.send_header("Content-Length", "100")
@@ -84,6 +92,7 @@ def local_media_server() -> Generator[str, None, None]:
 
 class _SyncResponse:
     def __init__(self, chunks: list[bytes | Exception]) -> None:
+        self.status_code = 200
         self.headers: dict[str, str] = {}
         self._chunks = chunks
         self.content_accessed = False
@@ -128,6 +137,7 @@ class _AsyncContent:
 
 class _AsyncResponse:
     def __init__(self, chunks: list[bytes | Exception]) -> None:
+        self.status = 200
         self.content = _AsyncContent(chunks)
         self.content_length = None
         self.read = AsyncMock(
@@ -226,6 +236,43 @@ def test_media_connector_deadline_interrupts_slow_stream(
         connector.fetch_image(f"{local_media_server}/drip")
 
     assert time.monotonic() - start < 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("path", "allow_redirects"),
+    [("/redirect", False), ("/redirect-no-location", True)],
+    ids=["redirects-off", "no-location"],
+)
+async def test_get_bytes_refuses_a_final_3xx(
+    local_media_server: str, use_async: bool, path: str, allow_redirects: bool
+) -> None:
+    """A 3xx that is not followed must not come back as an empty media body."""
+    connection = HTTPConnection(reuse_client=False)
+    url = f"{local_media_server}{path}"
+    try:
+        with pytest.raises(HTTPRedirectNotAllowedError, match="HTTP 302 redirect"):
+            if use_async:
+                await connection.async_get_bytes(url, allow_redirects=allow_redirects)
+            else:
+                connection.get_bytes(url, allow_redirects=allow_redirects)
+    finally:
+        if connection._async_client is not None:
+            await connection._async_client.close()
+
+
+def test_media_connector_refuses_a_redirect_when_redirects_are_off(
+    monkeypatch: pytest.MonkeyPatch, local_media_server: str
+) -> None:
+    monkeypatch.setattr(envs, "VLLM_MEDIA_URL_ALLOW_REDIRECTS", False)
+    connector = MediaConnector(connection=HTTPConnection(reuse_client=False))
+
+    with pytest.raises(
+        VLLMUnprocessableEntityError,
+        match="HTTP 302 redirect; media URL redirects are not allowed",
+    ):
+        connector.fetch_image(f"{local_media_server}/redirect")
 
 
 @pytest.mark.asyncio
