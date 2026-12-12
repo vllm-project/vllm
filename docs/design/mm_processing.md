@@ -91,6 +91,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `eagle2.5-vl`              | `Eagle2_5_VLForConditionalGeneration`         | `nvidia/Eagle2.5-8B`                                  |
 | `embeddinggemma-2`         | `EmbeddingGemma2Model`                        | `google/embeddinggemma-2`                             |
 | `gemma-3`                  | `Gemma3ForConditionalGeneration`              | `google/gemma-3-4b-it`, etc.                          |
+| `gemma-3n`                 | `Gemma3nForConditionalGeneration`             | `google/gemma-3n-E2B-it`, etc.                        |
 | `gemma-4`                  | `Gemma4ForConditionalGeneration`              | `google/gemma-4-E2B-it`, etc.                         |
 | `glm-4v`                   | `Glm4vForConditionalGeneration`               | `zai-org/GLM-4.1V-9B-Thinking`, etc.                  |
 | `glm-ocr`                  | `GlmOcrForConditionalGeneration`              | `zai-org/GLM-OCR`                                     |

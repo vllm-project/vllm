@@ -22,6 +22,7 @@ from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.inputs import MultiModalDataDict, PromptType, TextPrompt
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -567,6 +568,7 @@ class Gemma3nForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsTranscription
 ):
     supported_languages = ISO639_1_SUPPORTED_LANGS
+    supports_mm_device_do_normalize = True
 
     packed_modules_mapping = {
         "qkv_proj": [
@@ -606,6 +608,9 @@ class Gemma3nForConditionalGeneration(
 
         with self._mark_tower_model(vllm_config, "image"):
             self.vision_tower = AutoModel.from_config(config=config.vision_config)
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             self.embed_vision = Gemma3nMultimodalEmbedder(
                 config.vision_config, config.text_config
             )
@@ -690,7 +695,9 @@ class Gemma3nForConditionalGeneration(
         self,
         image_input: Gemma3nImageInputs,
     ) -> list[torch.Tensor]:
-        pixel_values = image_input["pixel_values"]
+        pixel_values = self.input_norm(
+            image_input["pixel_values"], self.vision_tower.dtype
+        )
         vision_outputs = self.vision_tower(
             pixel_values=pixel_values, do_pooling=False, return_dict=True
         ).last_hidden_state
