@@ -33,11 +33,11 @@ kernel but not wired yet (it needs a group-quantizing cache-write op).
 """
 
 import functools
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+import regex as re
 import torch
 
 from vllm.config import VllmConfig
@@ -787,18 +787,19 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             metadata,
         )
         metadata.state = metadata.prefill_state = self.state
+        tables = getattr(self, "_h20_tables", None)
         if (
-            getattr(self, "_h20_tables", None) is not None
+            tables is not None
             and metadata.prefill is None
             and metadata.topk_start == 0
             and common_attn_metadata.max_query_len <= 4
-            and 24 <= num_decode_rows <= len(self._h20_tables[0])
+            and 24 <= num_decode_rows <= len(tables[0])
         ):
             metadata.h20_layers = self._h20_layers
             metadata.h20_decode = (
                 common_attn_metadata.seq_lens,
                 common_attn_metadata.query_start_loc,
-                *self._h20_tables,
+                *tables,
             )
         if plan_prefill_separately:
             assert self.prefill_state is not None and self._batch_rows is not None
