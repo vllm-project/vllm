@@ -73,6 +73,7 @@ from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.mem_utils import device_memory_info
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -212,6 +213,10 @@ class DiffusionGemmaForConditionalGeneration(
 
     supports_mm_device_do_normalize = True
 
+    # Same as Gemma4: image ranges wider than the sliding window are clamped
+    # in the kernel, so compute_mm_prefix_ranges must not drop them.
+    mm_prefix_clamp_sliding_window: bool = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.decoder.self_conditioning.": "self_conditioning.",
@@ -296,10 +301,15 @@ class DiffusionGemmaForConditionalGeneration(
         # Use maybe_prefix to ensure correct weight name prefixes for
         # quantization. The quantization config uses hf_to_vllm_mapper to
         # match checkpoint weight names to model parameter names.
+        # With use_bidirectional_attention="vision", only sliding layers see
+        # images bidirectionally; otherwise all layers opt into mm_prefix.
+        full_attention_mm_prefix = (
+            getattr(text_config, "use_bidirectional_attention", None) != "vision"
+        )
         self.model = Gemma4Model(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
-            full_attention_mm_prefix=True,
+            full_attention_mm_prefix=full_attention_mm_prefix,
         )
 
         self.lm_head = ParallelLMHead(
@@ -1061,8 +1071,30 @@ class DiffusionGemmaModelState(ModelState):
             num_reqs = input_batch.num_reqs
             num_tokens = input_batch.num_tokens
 
-        query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
+        query_start_loc_cpu = torch.from_numpy(
+            input_batch.query_start_loc_np[: num_reqs + 1]
+        )
+        query_start_loc_gpu = input_batch.query_start_loc[: num_reqs + 1]
         max_query_len = input_batch.num_scheduled_tokens.max().item()
+        seq_lens_cpu_upper_bound = input_batch.seq_lens_cpu_upper_bound
+
+        req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
+        if (
+            self.supports_mm_inputs
+            and self.encoder_cache is not None
+            and self.model_config.is_mm_prefix_lm
+        ):
+            mm_features = self.encoder_cache.mm_features
+            hf_text_config = self.model_config.hf_text_config
+            req_doc_ranges = compute_mm_prefix_ranges(
+                [mm_features.get(req_id, ()) for req_id in input_batch.req_ids],
+                sliding_window=self.model_config.get_sliding_window(),
+                clamp_sliding_window=getattr(
+                    self.model, "mm_prefix_clamp_sliding_window", False
+                )
+                or getattr(hf_text_config, "mm_prefix_clamp_sliding_window", False),
+                span_pad=getattr(self.model, "mm_prefix_span_leading_pad_modulus", 0),
+            )
 
         # Per-request causal mode: encoder (commit) = causal,
         # denoise = bidirectional. Pass GPU tensor so the attention
@@ -1083,7 +1115,7 @@ class DiffusionGemmaModelState(ModelState):
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_tokens=num_tokens,
-            query_start_loc_gpu=input_batch.query_start_loc,
+            query_start_loc_gpu=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
             max_query_len=max_query_len,
             seq_lens=input_batch.seq_lens,
@@ -1091,6 +1123,9 @@ class DiffusionGemmaModelState(ModelState):
             block_tables=block_tables,
             slot_mappings=slot_mappings,
             kv_cache_config=kv_cache_config,
+            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+            is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),
+            mm_req_doc_ranges=req_doc_ranges,
             causal=causal,
         )
 
