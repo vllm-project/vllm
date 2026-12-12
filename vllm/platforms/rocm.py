@@ -641,6 +641,40 @@ def _get_invalid_reasons(
     return invalid_reasons
 
 
+def _maybe_enable_rccl_graph_mixing(vllm_config: "VllmConfig") -> None:
+    """Default `NCCL_GRAPH_MIXING_SUPPORT=1` for draft-model speculative
+    decoding with CUDA graphs.
+
+    RCCL defaults it to 0 (NCCL: 1), which does not support launching a
+    collective outside a graph while a replayed graph's collective on the same
+    communicator is in flight. Draft-model speculative decoding mixes the two
+    every step, which can deadlock the ranks. Model-free methods (ngram,
+    suffix) keep RCCL's default.
+    """
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+        DraftModelSpeculatorConfig,
+    )
+
+    if "NCCL_GRAPH_MIXING_SUPPORT" in os.environ:
+        return
+    spec_config = vllm_config.speculative_config
+    if (
+        spec_config is None
+        # Model-free speculators also carry a draft_model_config (the target's).
+        or not isinstance(spec_config.speculator_config, DraftModelSpeculatorConfig)
+        or vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+        or vllm_config.parallel_config.world_size_across_dp <= 1
+    ):
+        return
+    os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "1"
+    logger.info_once(
+        "Setting NCCL_GRAPH_MIXING_SUPPORT=1: CUDA graphs with a draft model "
+        "mix graph-captured and eager collectives, which can deadlock RCCL "
+        "with its default of 0."
+    )
+
+
 class RocmPlatform(Platform):
     _enum = PlatformEnum.ROCM
     device_name: str = "rocm"
@@ -1223,6 +1257,8 @@ class RocmPlatform(Platform):
                 sdma_picks_epv1=not on_gfx1250(),
                 validated_arch=on_gfx950() or on_gfx1250(),
             )
+
+        _maybe_enable_rccl_graph_mixing(vllm_config)
 
     @classmethod
     def verify_model_arch(cls, model_arch: str) -> None:
