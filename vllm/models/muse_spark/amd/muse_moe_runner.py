@@ -397,6 +397,15 @@ class _RouteOutputHandoff:
 class MuseSparkTritonExperts(_RouteOutputHandoff, TritonExperts):
     """Triton experts that expose unweighted GEMM2 output per route."""
 
+    # Set by `--monokernel` on TP8 (mono/fused_layer.py): route kernels for
+    # small calls; they take `apply`'s arguments and return False to decline.
+    decode_routes: Callable[..., bool] | None = None
+
+    def apply(self, *args, **kwargs):
+        if self.decode_routes is None or not self.decode_routes(self, *args, **kwargs):
+            return super().apply(*args, **kwargs)
+        return None
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
