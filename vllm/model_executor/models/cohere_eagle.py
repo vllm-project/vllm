@@ -151,10 +151,12 @@ class EagleCohereForCausalLM(CohereForCausalLM):
         nn.Module.__init__(self)
         assert vllm_config.speculative_config is not None
         self.config = vllm_config.speculative_config.draft_model_config.hf_config
+        skip_prefixes: dict[str, str | None] = {"lm_head": None}
         if self.config.tie_word_embeddings:
-            self.hf_to_vllm_mapper = self.hf_to_vllm_mapper | WeightsMapper(
-                orig_to_new_prefix={"model.embed_tokens.": None}
-            )
+            skip_prefixes["model.embed_tokens."] = None
+        self.hf_to_vllm_mapper = self.hf_to_vllm_mapper | WeightsMapper(
+            orig_to_new_prefix=skip_prefixes
+        )
         target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
         self.model = CohereEagleModel(
             vllm_config=vllm_config,
