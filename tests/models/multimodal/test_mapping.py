@@ -26,6 +26,12 @@ from ..registry import _MULTIMODAL_EXAMPLE_MODELS, HF_EXAMPLE_MODELS
             "model.language_model.layers.0.mlp.up_proj.weight",
         ),
         (
+            "qwen3_5",
+            "Qwen3_5ForConditionalGeneration",
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.mlp.up_proj.weight",
+        ),
+        (
             "cosmos3",
             "Cosmos3ForConditionalGeneration",
             "embed_tokens.weight",
