@@ -209,6 +209,55 @@ class _OfflineServing(BeamSearchOfflineMixin):
 
 
 @pytest.mark.asyncio
+async def test_offline_beam_search_does_not_duplicate_grammar_beam():
+    """With ignore_eos, a beam whose grammar ends on EOS is returned once."""
+    eos = _Tokenizer.eos_token_id
+    prompt: TokensInput = {"type": "token", "prompt_token_ids": [2]}
+    template = await anext(
+        _EngineClient().generate(prompt, SamplingParams(watermarking=False))
+    )
+
+    class Offline(_OfflineServing):
+        _beam_search_step = BeamSearchOfflineMixin._beam_search_step
+
+        def _init_beam_search_structured_output(self, structured_outputs, tokenizer):
+            return MagicMock(), ("regex", ".*"), torch.zeros((1, 1))
+
+        def _build_beam_sampling_params(
+            self, beams, base_params, backend, structured_output_key, bitmask
+        ):
+            # Like xgrammar: token 11 completes the grammar, which then only
+            # allows EOS and is terminated once it has accepted EOS.
+            return [
+                None
+                if beam.tokens[-1] == eos
+                else (base_params, [11] if len(beam.tokens) == 1 else [eos])
+                for beam in beams
+            ]
+
+        def _render_and_run_requests(self, prompts, params, output_type, **kwargs):
+            results = []
+            for prompt in prompts:
+                tokens = prompt["prompt_token_ids"]
+                result = copy.deepcopy(template)
+                result.prompt_token_ids = tokens
+                token = 11 if len(tokens) == 1 else eos
+                result.outputs[0].logprobs = [{token: Logprob(-0.5)}]
+                results.append(result)
+            return results
+
+    params = BeamSearchParams(
+        beam_width=2,
+        max_tokens=4,
+        ignore_eos=True,
+        structured_outputs=StructuredOutputsParams(regex=".*"),
+        watermarking=False,
+    )
+    outputs = Offline().beam_search([cast(TokensPrompt, prompt)], params)
+    assert [beam.tokens for beam in outputs[0].sequences] == [[2, 11, eos]]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("offline", [False, True])
 @pytest.mark.parametrize("config_eos", [None, 11, [0, 11]])
 @pytest.mark.parametrize("ignore_eos", [False, True])
