@@ -9,6 +9,7 @@ from typing import Any
 import vllm.envs as envs
 from vllm.config.mm_tensor_refs import MMTensorRefsConfig
 from vllm.exceptions import RetryableRequestError
+from vllm.logger import init_logger
 from vllm.multimodal.tensor_transport import (
     MMTensorTransportError,
     ObjectStorageMMReader,
@@ -16,11 +17,15 @@ from vllm.multimodal.tensor_transport import (
 )
 from vllm.utils.import_utils import PlaceholderModule
 
+logger = init_logger(__name__)
+
 try:
     import boto3
     import botocore.config
     import botocore.exceptions
-except ImportError:
+except Exception as exc:
+    if not isinstance(exc, ImportError):
+        logger.warning("boto3 failed to import", exc_info=True)
     boto3 = PlaceholderModule("boto3")  # type: ignore[assignment]
     botocore = PlaceholderModule("botocore")  # type: ignore[assignment]
 
