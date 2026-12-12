@@ -106,7 +106,7 @@ def _make_runner(**overrides: Any) -> Any:
         set_disabled=lambda *_: None,
         post_forward=lambda *_, **__: None,
         close=lambda: None,
-        add_kv_checksums=lambda output: output,
+        finish_output=lambda output: output,
     )
     runner.eplb = eplb.EPLBController(runner.parallel_config, runner.device)
     runner.jit_warmup_registry = JitWarmupRegistry(runner.vllm_config)

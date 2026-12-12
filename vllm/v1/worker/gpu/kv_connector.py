@@ -31,7 +31,7 @@ from vllm.v1.outputs import (
     KVConnectorOutput,
     ModelRunnerOutput,
 )
-from vllm.v1.worker.gpu.async_utils import AsyncKVChecksumOutput, KVChecksumCopy
+from vllm.v1.worker.gpu.async_utils import KVChecksumCopy
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -85,11 +85,11 @@ class KVConnector:
     def record_mrope_position_delta(self, req_id: str, delta: int) -> None:
         pass
 
-    def add_kv_checksums(
+    def finish_output(
         self, output: ModelRunnerOutput | AsyncModelRunnerOutput
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        """`output`, made to wait for the KV checksums of the last
-        `post_forward`, which its KV connector output carries."""
+        """`output`, of the step of the last `post_forward`, with its KV
+        connector output finished when it is collected."""
         return output
 
     def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:
@@ -110,18 +110,45 @@ class KVConnector:
     def close(self) -> None:
         pass
 
-    def transfer_results_taker(
-        self,
-    ) -> Callable[[ModelRunnerOutput], None] | None:
-        """For an output whose step's GPU work is pending: a function that adds
-        transfers finished meanwhile to it once that work is done."""
-        return None
-
     def set_disabled(self, disabled: bool) -> None:
         pass
 
     def reset_capture_state(self) -> None:
         pass
+
+
+class AsyncKVConnectorOutput(AsyncModelRunnerOutput):
+    """An output whose KV connector output is finished when it is collected:
+    `finish` adds what the connector found meanwhile and returns the copies of
+    its loads' KV checksums, waited for along with the step's own."""
+
+    def __init__(
+        self,
+        output: ModelRunnerOutput | AsyncModelRunnerOutput,
+        kv_checksums: KVChecksumCopy | None,
+        finish: Callable[[KVConnectorOutput | None], list[KVChecksumCopy]]
+        | None = None,
+    ):
+        self.output = output
+        self.kv_checksums = kv_checksums
+        self.finish = finish
+
+    def get_output(self) -> ModelRunnerOutput:
+        try:
+            if isinstance(self.output, AsyncModelRunnerOutput):
+                return self.output.get_output()
+            return self.output
+        finally:
+            # Also on failure, as the KV output is then salvaged.
+            copies = self.finish(self.get_kv_connector_output()) if self.finish else []
+            # Copies are ordered on one stream; the step's own and the last
+            # found later cover the others.
+            for kv_copy in (self.kv_checksums, *copies[-1:]):
+                if kv_copy is not None:
+                    kv_copy.copy_event.synchronize()
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self.output.get_kv_connector_output()
 
 
 class ActiveKVConnector(KVConnector):
@@ -163,11 +190,10 @@ class ActiveKVConnector(KVConnector):
         # with polling they are also looked for between steps.
         self._channel: KVConnectorChannelSender | None = None
         self._polls = self.kv_connector.supports_transfer_polling
-        # Steps reported by post_forward(), the last one whose post_forward()
-        # sent a step-bound report, and the last one whose output has a taker.
+        # Steps reported by post_forward(), and the last one whose
+        # post_forward() sent a step-bound report.
         self._num_steps = 0
         self._last_bound_step = 0
-        self._last_taker_step = 0
         # Copies of the KV checksums of loads found by polls, each with the step
         # after whose post_forward() it was queued.
         self._polled_checksums = deque[tuple[int, KVChecksumCopy]]()
@@ -294,19 +320,12 @@ class ActiveKVConnector(KVConnector):
         if self._mrope_position_deltas:
             output.mrope_position_deltas = self._mrope_position_deltas
             self._mrope_position_deltas = {}
-        copies: list[KVChecksumCopy] = []
-        if self._last_taker_step < self._num_steps:
-            # Without a taker, this output carries the polled loads' checksums.
-            copies = self._take_polled_checksums(self._num_steps)
         kv_checksums = self._checksum(transfer_results, finished_req_ids)
         if kv_checksums is not None:
-            copies.append(kv_checksums)
-        if copies:
             # Every post_forward's checksums must reach an output.
             assert self._kv_checksums is None
-            # Copies are ordered on one stream: the last covers the others.
-            self._kv_checksums = copies[-1]
-            output.kv_checksums = [kv_copy.record for kv_copy in copies]
+            self._kv_checksums = kv_checksums
+            output.kv_checksums = [kv_checksums.record]
         if not defer_finalize:
             self.kv_connector.clear_connector_metadata()
         return output
@@ -333,13 +352,15 @@ class ActiveKVConnector(KVConnector):
         # Copied on their own event, so other outputs do not wait for them.
         return KVChecksumCopy(pending, current_stream(), self._output_copy_stream)
 
-    def add_kv_checksums(
+    def finish_output(
         self, output: ModelRunnerOutput | AsyncModelRunnerOutput
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         kv_checksums, self._kv_checksums = self._kv_checksums, None
-        if kv_checksums is None:
+        polls = self._polls and self._channel is not None and not self._disabled
+        if kv_checksums is None and not polls:
             return output
-        return AsyncKVChecksumOutput(output, kv_checksums)
+        finish = partial(self._finish_kv_output, self._num_steps) if polls else None
+        return AsyncKVConnectorOutput(output, kv_checksums, finish)
 
     def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:
         if self._disabled:
@@ -398,14 +419,9 @@ class ActiveKVConnector(KVConnector):
             with self._checksums_lock:
                 self._polled_checksums.append((self._num_steps, kv_checksums))
 
-    def transfer_results_taker(self) -> Callable[[ModelRunnerOutput], None] | None:
-        if not self._polls or self._disabled:
-            return None
-        # Created before the post_forward() of the output's step.
-        self._last_taker_step = self._num_steps + 1
-        return partial(self._poll_for_output, self._last_taker_step)
-
-    def _poll_for_output(self, step: int, output: ModelRunnerOutput) -> None:
+    def _finish_kv_output(
+        self, step: int, kv_output: KVConnectorOutput | None
+    ) -> list[KVChecksumCopy]:
         # With the uniproc executor or sync scheduling the model thread waited
         # for the GPU instead of polling between RPCs: what finished meanwhile
         # is applied with this output, unless a later step's output must be
@@ -417,19 +433,16 @@ class ActiveKVConnector(KVConnector):
         if polled:
             self.poll()
         taken = self._take_polled_checksums(step)
-        if not polled and not taken:
-            return
-        kv_output = output.kv_connector_output
-        assert self._channel is not None and kv_output is not None
-        if polled and self._last_bound_step <= step:
-            kv_output.kv_report_fence = self._channel.fence
-        if taken:
-            kv_output.kv_checksums = [
-                *(kv_output.kv_checksums or ()),
-                *(kv_copy.record for kv_copy in taken),
-            ]
-            # Copies are ordered on one stream: the last covers the others.
-            taken[-1].copy_event.synchronize()
+        if kv_output is not None:
+            if polled and self._last_bound_step <= step:
+                assert self._channel is not None
+                kv_output.kv_report_fence = self._channel.fence
+            if taken:
+                kv_output.kv_checksums = [
+                    *(kv_output.kv_checksums or ()),
+                    *(kv_copy.record for kv_copy in taken),
+                ]
+        return taken
 
     def _take_polled_checksums(self, step: int) -> list[KVChecksumCopy]:
         """Take the copies of polled loads' KV checksums that no earlier output

@@ -30,6 +30,7 @@ from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
     KVConnectorOutput,
+    ModelRunnerOutput,
 )
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
@@ -229,6 +230,13 @@ def _empty_output():
     return output
 
 
+def _collect(output: ModelRunnerOutput | AsyncModelRunnerOutput):
+    """The KV connector output of a step output, as the engine core gets it."""
+    if isinstance(output, AsyncModelRunnerOutput):
+        output = output.get_output()
+    return output.kv_connector_output
+
+
 def _sync_load_step(connector: ActiveKVConnector, block_id: int) -> KVConnectorOutput:
     """Run a step whose sync loads fail to load `block_id`."""
     backend = _backend(connector)
@@ -267,9 +275,9 @@ def test_failed_output_keeps_kv_checksums(monkeypatch: pytest.MonkeyPatch):
     failed_output = Mock(spec=AsyncModelRunnerOutput)
     failed_output.get_output.side_effect = RuntimeError("bad step")
     failed_output.get_kv_connector_output.return_value = kv_output
-    output = connector.add_kv_checksums(failed_output)
+    output = connector.finish_output(failed_output)
     with pytest.raises(RuntimeError, match="bad step"):
-        output.get_output()
+        _collect(output)
     kv_copy.copy_event.synchronize.assert_called_once_with()
     salvaged = output.get_kv_connector_output()
     assert salvaged is not None and salvaged.kv_checksums == ["record"]
@@ -310,21 +318,18 @@ def test_polled_checksums_ride_the_output_of_the_step_they_follow(
         KVConnectorTransferResults(),
         KVConnectorTransferResults(finished_recving={"b"}),
     )
-    takes = []
+    outputs = []
     for _ in range(2):
         connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
         assert connector.next_poll_time() is None
-        take = connector.transfer_results_taker()
-        assert take is not None
-        takes.append(take)
-        connector.post_forward(set())
+        output = _empty_output()
+        output.kv_connector_output = connector.post_forward(set())
+        outputs.append(connector.finish_output(output))
         assert connector.next_poll_time() is not None
         connector.poll()
 
-    for take, kv_copy in zip(takes, copies):
-        output = _empty_output()
-        take(output)
-        kv_output = output.kv_connector_output
+    for output, kv_copy in zip(outputs, copies):
+        kv_output = _collect(output)
         assert kv_output is not None and kv_output.kv_checksums == [kv_copy.record]
         kv_copy.copy_event.synchronize.assert_called_once()
 
@@ -341,15 +346,15 @@ def test_failed_output_keeps_polled_checksums(monkeypatch: pytest.MonkeyPatch):
     failed_output = object.__new__(AsyncOutput)
     failed_output.copy_event = Mock()
     failed_output.copy_event.synchronize.side_effect = RuntimeError("bad step")
-    failed_output.take_kv_transfer_results = connector.transfer_results_taker()
     failed_output.model_runner_output = _empty_output()
     failed_output.model_runner_output.kv_connector_output = connector.post_forward(
         set()
     )
+    output = connector.finish_output(failed_output)
     connector.poll()
 
     with pytest.raises(RuntimeError, match="bad step"):
-        connector.add_kv_checksums(failed_output).get_output()
+        _collect(output)
     salvaged = failed_output.get_kv_connector_output()
     assert salvaged is not None
     assert salvaged.kv_checksums == [copy.record for copy in copies]
@@ -376,9 +381,9 @@ def test_no_forward_leaves_checksum_wait_to_output_reader(
         _scheduler_output(False, has_pending_kv_transfers=True)
     )
     copies[0].copy_event.synchronize.assert_not_called()
-    async_output = connector.add_kv_checksums(output)
-    assert isinstance(async_output, kv_connector_module.AsyncKVChecksumOutput)
-    kv_output = async_output.get_output().kv_connector_output
+    async_output = connector.finish_output(output)
+    assert isinstance(async_output, kv_connector_module.AsyncKVConnectorOutput)
+    kv_output = _collect(async_output)
     copies[0].copy_event.synchronize.assert_called_once()
     assert kv_output is not None and kv_output.kv_checksums == [copies[0].record]
 
@@ -585,15 +590,14 @@ def test_output_polls_only_on_model_thread(
         KVConnectorTransferResults(finished_recving={"a"}),
     )
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
-    take = connector.transfer_results_taker()
-    assert take is not None
-    connector.post_forward(set())
-
     output = _empty_output()
+    output.kv_connector_output = connector.post_forward(set())
+    finishing = connector.finish_output(output)
+
     if on_model_thread:
-        take(output)
+        _collect(finishing)
     else:
-        thread = threading.Thread(target=take, args=(output,))
+        thread = threading.Thread(target=_collect, args=(finishing,))
         thread.start()
         thread.join()
     assert output.kv_connector_output is not None
@@ -615,13 +619,12 @@ def test_output_poll_waits_for_a_later_steps_report(monkeypatch: pytest.MonkeyPa
         KVConnectorTransferResults(finished_recving={"a"}),
     )
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
-    take = connector.transfer_results_taker()
-    assert take is not None
-    connector.post_forward(set())
+    output = _empty_output()
+    output.kv_connector_output = connector.post_forward(set())
+    finishing = connector.finish_output(output)
     next_kv_output = _sync_load_step(connector, 7)
 
-    output = _empty_output()
-    take(output)
+    _collect(finishing)
     assert output.kv_connector_output is not None
     assert output.kv_connector_output.kv_report_fence is None
     assert next_kv_output.kv_report_fence == {0: 1}
@@ -630,22 +633,24 @@ def test_output_poll_waits_for_a_later_steps_report(monkeypatch: pytest.MonkeyPa
     assert reports[1].finished_recving == {"a"}
 
 
-def test_no_transfer_results_taker_when_disabled_or_not_polling(
+def test_nothing_to_finish_when_disabled_or_not_polling(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Warmup outputs are never collected."""
+    """Warmup outputs are never collected, and without polling or KV checksums
+    an output has nothing to finish."""
     # set_disabled() changes the global connector.
     monkeypatch.setattr(
         kv_connector_module.kv_transfer_state, "_KV_CONNECTOR_AGENT", None
     )
+    output = _empty_output()
     connector, _ = _worker_end(monkeypatch)
     connector.set_disabled(True)
-    assert connector.transfer_results_taker() is None
+    assert connector.finish_output(output) is output
     connector.set_disabled(False)
-    assert connector.transfer_results_taker() is not None
+    assert connector.finish_output(output) is not output
 
     connector, _ = _worker_end(monkeypatch, polls=False)
-    assert connector.transfer_results_taker() is None
+    assert connector.finish_output(output) is output
 
 
 def test_connector_reads_old_kv_before_block_reuse(
