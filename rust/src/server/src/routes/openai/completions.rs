@@ -89,7 +89,8 @@ pub async fn completions(
     )?;
     let prepared =
         prepare_completion_request(body, &lora_resolution, request_context, state.as_ref())?;
-    validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)?;
+    validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)
+        .map_err(|message| ApiError::invalid_request(message, Some("n")))?;
     for prompt in &prepared.prompts {
         validate_max_output_tokens(
             "max_tokens",

@@ -368,6 +368,7 @@ mod tests {
             Ok(pb::GenerateResponse {
                 prompt_info: Some(pb::PromptInfo::default()),
                 outputs: None,
+                ..Default::default()
             }),
             Ok(pb::GenerateResponse {
                 prompt_info: None,
@@ -381,6 +382,7 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
+                ..Default::default()
             }),
         ]
     }

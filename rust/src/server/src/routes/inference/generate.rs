@@ -115,7 +115,8 @@ pub async fn generate(
     }
 
     let api_server_options = state.api_server_options;
-    validate_n_limit(prepared.n.get(), api_server_options.max_n_sequences)?;
+    validate_n_limit(prepared.n.get(), api_server_options.max_n_sequences)
+        .map_err(|message| ApiError::invalid_request(message, Some("n")))?;
 
     let stream = prepared.stream;
     let created = unix_timestamp();

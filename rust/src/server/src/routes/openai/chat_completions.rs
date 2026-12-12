@@ -85,7 +85,8 @@ pub async fn chat_completions(
         .await;
 
     let prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
-    validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)?;
+    validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)
+        .map_err(|message| ApiError::invalid_request(message, Some("n")))?;
     validate_max_output_tokens(
         "max_completion_tokens",
         prepared.chat_request.sampling_params.max_tokens,
