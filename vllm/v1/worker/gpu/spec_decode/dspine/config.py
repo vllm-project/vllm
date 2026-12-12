@@ -7,3 +7,4 @@ class DSpineSpeculatorConfig(DFlash2SpeculatorConfig):
     speculator_class = (
         "vllm.v1.worker.gpu.spec_decode.dspine.speculator.DSpineSpeculator"
     )
+    supported_options = frozenset()
