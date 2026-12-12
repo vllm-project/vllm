@@ -229,6 +229,8 @@ The Realtime API provides WebSocket-based streaming audio transcription, allowin
 
 Audio must be sent as base64-encoded PCM16 audio at 16kHz sample rate, mono channel.
 
+Send every event as a JSON text frame. The server answers a binary frame, such as raw PCM, with an `error` event whose code is `invalid_frame`, and keeps the session open.
+
 ### Protocol Overview
 
 1. Client connects to `ws://host/v1/realtime`
