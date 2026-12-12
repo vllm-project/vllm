@@ -418,8 +418,11 @@ class PPHandler:
         self.queue[-1] = recv
         # The first receive initializes pp_broadcast; deferring it can block an
         # activation send on a peer that has not joined yet.
-        immediate = not self._broadcast_ready or not isinstance(
-            self.broadcasts["sampled"], NcclBroadcast
+        # CPU broadcasts block the host and must also precede the next send.
+        immediate = (
+            self.device.type == "cpu"
+            or not self._broadcast_ready
+            or not isinstance(self.broadcasts["sampled"], NcclBroadcast)
         )
         self._broadcast_ready = True
         self._post_recvs(len(self.queue) if immediate else 1)
