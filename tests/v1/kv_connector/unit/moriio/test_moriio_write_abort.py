@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio import moriio_engine
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     ROLE,
     LayerTransferPlan,
+    MoRIIOAgentMetadata,
     MoRIIOConnectorMetadata,
     MoRIIOMode,
     RemoteAllocInfo,
@@ -69,8 +70,13 @@ def _setup(*, mamba=False, empty=False):
         _completed_consumer_notifications=set(),
         _completed_notification_owners={},
         get_engine_name_with_dp=lambda engine, dp: f"{engine}_dp{dp}",
+        _has_mamba=mamba,
+        layer_to_group={"layer": 0},
         _is_mamba_layer=lambda layer: mamba,
-        _get_built_session=lambda engine: ([SimpleNamespace(batch_write=submit)], None),
+        _get_built_session=lambda engine: (
+            [SimpleNamespace(batch_write=submit)],
+            MoRIIOAgentMetadata(engine, b"", [], 1, 8, "test"),
+        ),
     )
     vars(wrapper).update(async_wait_reqid=lambda: None)
     writer = worker._writer = MoRIIOWriter(worker)
@@ -87,6 +93,7 @@ def _setup(*, mamba=False, empty=False):
         7000,
         "127.0.0.2",
         remote_tp_size=1,
+        num_prompt_tokens=8,
     )
 
     def prepare(*args, **kwargs):
@@ -104,7 +111,7 @@ def _setup(*, mamba=False, empty=False):
         _prepare_transfer_plan=prepare,
         _prepare_mamba_transfer_plans=lambda *args: [prepare()],
     )
-    allocation = RemoteAllocInfo([[2]])
+    allocation = RemoteAllocInfo([[2]], num_prompt_tokens=8)
     wrapper.done_remote_allocate_req_dict[meta.transfer_id] = allocation
     return SimpleNamespace(
         worker=worker,

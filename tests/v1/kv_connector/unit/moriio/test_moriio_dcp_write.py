@@ -319,6 +319,7 @@ def _write_task(name: str, prefill_blocks: list[int], mapping) -> WriteTask:
         transfer_id="t",
         dst_engine_id="decode",
         local_block_ids=[prefill_blocks],
+        num_prompt_tokens=len(prefill_blocks) * BLOCK_SIZE,
         remote_block_ids_hint=None,
         layer_name=name,
         event=SimpleNamespace(synchronize=lambda: None),
@@ -391,7 +392,9 @@ def _run_write(
 
         worker._get_built_session = get_built_session  # type: ignore[method-assign]
         info = RemoteAllocInfo(
-            block_ids=[list(decode_blocks)], num_skip_blocks=num_skip_blocks
+            block_ids=[list(decode_blocks)],
+            num_skip_blocks=num_skip_blocks,
+            num_prompt_tokens=num_prefill_blocks * BLOCK_SIZE,
         )
         worker.moriio_wrapper = SimpleNamespace(
             done_remote_allocate_req_dict={"t": info},
@@ -499,7 +502,7 @@ def test_write_skips_the_decode_prefix_cache_hit(monkeypatch, interleave):
 
 def test_write_refuses_decode_allocation_short_of_its_blocks(monkeypatch):
     monkeypatch.setattr(moriio_engine, "get_role", lambda: ROLE.CONSUMER)
-    with pytest.raises(ValueError, match="allocated 1"):
+    with pytest.raises(moriio_engine.WriteCoverageError, match="allocated 1"):
         _run_write(1, 4, 4, num_prefill_blocks=5, decode_blocks=[3], interleave=1)
 
 
@@ -617,12 +620,15 @@ def test_refused_write_handshake_fails_the_request_on_every_decode_rank(
     assert {task.layer_name for task in tasks} >= {"mla1", "mla2"}
 
     wrapper.done_remote_allocate_req_dict["t"] = RemoteAllocInfo(
-        block_ids=[[7, 8]], decode_dp_rank=0
+        block_ids=[[7, 8]], decode_dp_rank=0, num_prompt_tokens=2 * BLOCK_SIZE
     )
     written = []
     if targets_connected:
         worker.remote_moriio_metadata = dict.fromkeys(handshakes)
-        worker._get_built_session = lambda engine_id: ([engine_id], None)  # type: ignore[method-assign]
+        worker._get_built_session = lambda engine_id: (  # type: ignore[method-assign]
+            [engine_id],
+            _decode_metadata(1, 1),
+        )
         writer._prepare_transfer_plan = lambda *args, **kwargs: SimpleNamespace(
             transfer_sizes=[64]
         )
