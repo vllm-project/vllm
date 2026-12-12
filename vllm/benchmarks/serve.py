@@ -2229,11 +2229,22 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     else:
         tokenizer_id = args.tokenizer if args.tokenizer is not None else model_id
         tokenizer_mode = args.tokenizer_mode
-        tokenizer = get_tokenizer(
-            tokenizer_id,
-            tokenizer_mode=tokenizer_mode,
-            trust_remote_code=args.trust_remote_code,
-        )
+        try:
+            tokenizer = get_tokenizer(
+                tokenizer_id,
+                tokenizer_mode=tokenizer_mode,
+                trust_remote_code=args.trust_remote_code,
+            )
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"Failed to initialize the tokenizer from {tokenizer_id!r}. "
+                "The benchmark client loads the tokenizer from --tokenizer when "
+                "it is set, otherwise from --model. If --model is the name the "
+                "server was started with (for example a --served-model-name "
+                "alias, or a local checkpoint path that only exists inside the "
+                "server container), pass --tokenizer with a Hugging Face repo "
+                "id or a local path that is visible from this host."
+            ) from exc
 
     # Validate dataset name/path
     if args.dataset_name is None:
