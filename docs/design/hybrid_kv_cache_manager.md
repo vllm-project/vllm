@@ -166,7 +166,7 @@ For simplicity, we assume `block_size=1` in this section.
 
 The block pool uses a dict similar to `tuple(block_hash, group_id) -> block` to cache the full blocks. Each group can cache a different set of positions for the same request.
 
-A hybrid model can resume at a position only when every prefix-cacheable group has the blocks it needs there. The block pool indexes these positions as prefix nodes while requests are running.
+A hybrid model can resume at a position only when every prefix-cacheable group has the blocks it needs there. The coordinator can index these positions as checkpoints as soon as the corresponding forward pass completes.
 
 ### Case 0: full attention only models
 
@@ -195,14 +195,11 @@ A sliding-window lookup can search from right to left and stop at the first comp
 
 ### Hybrid models
 
-After the groups cache their blocks, the coordinator checks each newly covered boundary. A prefix node records two lists of block hashes.
+A `CheckpointNode` records a token position, its parent and children, and one row per KV cache group. Each row stores only the blocks added since the parent. The group's `first_block` index tells lookup how far back to follow the parent links.
 
-- `subtree_blocks` holds complete full-attention blocks since the parent. Descendants inherit this history.
-- `node_blocks` holds the blocks needed at this position, including Mamba state, the required sliding windows and any partial attention tail. Overlapping windows can reference the same block.
+For example, with 16-token blocks and a two-block window, a checkpoint at 48 needs full attention from 0, window blocks from 16, and the Mamba state at 48. If the parent is at 32, the child adds just one block per group. A partial tail belongs to the child because it cannot inherit a complete block at that position.
 
-Lookup searches the request's hashes backwards for the longest indexed prefix. It follows the parent links to collect the history and uses only the selected node's own state. A cache hit at the request's limit needs no further search.
-
-If the request extends beyond the node, the coordinator checks block hashes for a longer match. A previously invalidated range may have been refilled. Stores can also supply individual blocks without a local prefix node.
+Lookup starts at the longest matching checkpoint. It can still check individual hashes beyond that point for a longer match or a shared prefix. Single-group full attention and sliding windows use direct lookup, as do long overlapping windows under dense retention.
 
 For example, suppose two prompts share 48 tokens and the first request saved Mamba states at 32 and 64. The node at 64 covers the attention block ending at 48, but its state includes tokens where the prompts differ. The second request resumes at 32. The scheduler can use the match at 48 to save state there for a later request.
 
@@ -210,9 +207,9 @@ For example, suppose two prompts share 48 tokens and the first request saved Mam
 
 ### Eviction of completed prefixes
 
-Only completed turns set eviction priority. Intermediate nodes created during prefill can serve hits without counting as separate turns for rollback.
+Live requests and transfers hold active references. Checkpoints hold separate cache references. An idle block can be recycled only once no checkpoint needs it.
 
-Under memory pressure, the allocator can reclaim the free blocks used only by one prefix. Removing an intermediate checkpoint transfers its full-attention dependencies to the surviving children. In the example below, B is a branch point and normally skipped during prefix eviction. Explicitly invalidating its checkpoint still leaves C and D usable.
+The allocator takes free blocks first. Under pressure, it retires checkpoints and reclaims idle blocks that lose their last cache reference. Removing an intermediate checkpoint passes the required full-attention history and overlapping window blocks to each surviving child. In the example below, B is protected while it has two children. Explicitly invalidating B's Mamba state still leaves C and D usable.
 
 ![After checkpoint B is invalidated, C and D inherit the shared attention blocks between A and B.](../assets/design/hybrid_kv_cache_manager/hybrid-prefix-eviction.png)
 

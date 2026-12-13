@@ -13,6 +13,7 @@ import torch
 
 from tests.v1.core.test_prefix_caching import make_kv_cache_manager, make_request
 from tests.v1.core.utils import new_kv_cache_group
+from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
@@ -410,6 +411,7 @@ def test_hybrid_mamba_align_partial_hash_hit():
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
+        enable_kv_cache_events=True,
         hash_block_size=hash_block_size,
     )
 
@@ -428,10 +430,22 @@ def test_hybrid_mamba_align_partial_hash_hit():
     assert partial_mamba_block is not None
     assert partial_mamba_block[0].block_hash_num_tokens == 6
 
+    stored = [
+        event
+        for event in manager.take_events()
+        if isinstance(event, BlockStored) and event.group_idx == 1
+    ]
+    assert stored[-1].token_ids == [2, 2]
+
     req1 = make_request("1", [0, 0, 1, 1, 2, 2, 3, 3], hash_block_size, sha256)
+    req1.kv_cache_report_mode = "full"
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req1)
     assert num_computed == 6
     assert [len(group) for group in computed_blocks.blocks] == [3, 2]
+    # Only the partial checkpoint was reused. The preceding block is null.
+    full, mamba = manager.take_events()
+    assert isinstance(full, BlockStored) and full.token_ids == req1.all_token_ids[:6]
+    assert mamba == stored[-1]
 
     new_blocks = manager.allocate_slots(req1, 2, num_computed, computed_blocks)
     assert new_blocks is not None
@@ -454,38 +468,14 @@ def test_hybrid_mamba_align_partial_hash_hit():
     assert manager.get_blocks("1").blocks[1][1].block_hash_num_tokens == 8
 
 
-def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue():
+@pytest.mark.parametrize("full_block_size", [2, 4])
+def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue(full_block_size):
     hash_block_size = 2
-    block_size = 2 * hash_block_size
-    kv_cache_config = KVCacheConfig(
-        num_blocks=24,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["full"],
-                AttentionSpec(
-                    block_size=hash_block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            ),
-            new_kv_cache_group(
-                ["mamba"],
-                MambaSpec(
-                    block_size=block_size,
-                    shapes=(1, 1),
-                    dtypes=(torch.float32,),
-                ),
-                MambaManager.config(enable_prefix_caching=True),
-            ),
-        ],
-    )
-    manager = make_kv_cache_manager(
-        kv_cache_config=kv_cache_config,
-        max_model_len=8192,
-        enable_caching=True,
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
         hash_block_size=hash_block_size,
+        full_block_size=full_block_size,
+        mamba_block_size=4,
     )
 
     req0 = make_request("0", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
@@ -502,6 +492,9 @@ def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue():
     assert manager.get_blocks("0").get_block_ids()[1][1] == partial_mamba_block_id
 
     req0.num_computed_tokens = 6
+    manager.coordinator.cache_checkpoints(req0)
+    cache = manager.block_pool.checkpoint_cache
+    node = cache.nodes[partial_mamba_hash]
     req0.append_output_token_ids([3])
     new_blocks = manager.allocate_slots(req0, 1)
     assert new_blocks is not None
@@ -525,6 +518,16 @@ def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue():
     assert get_block_hash(moved[0].block_hash) == partial_mamba_hash
     assert get_group_id(moved[0].block_hash) == 1
     assert moved[0].block_hash_num_tokens == 6
+    assert node.blocks[1][-1] is moved[0]
+
+    # Filling the attention block preserves the first six tokens.
+    req0.num_computed_tokens = 7
+    manager.new_step_starts()
+    assert manager.allocate_slots(req0, 1) is not None
+    assert cache.nodes[partial_mamba_hash] is node
+    assert node.blocks[0][-1].block_hash_num_tokens == (
+        8 if full_block_size == 4 else 6
+    )
 
 
 def test_partial_hit_then_internal_checkpoint_uses_distinct_mamba_blocks():
@@ -614,6 +617,7 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
     assert partial_hit is not None
     assert partial_hit[0] is checkpoint_block
     assert checkpoint_block.block_hash_num_tokens == 112
+    assert checkpoint_block.cache_ref_cnt == 0
     full_hash = request.block_hashes[96 // hash_block_size - 1]
     assert manager.block_pool.get_cached_block(full_hash, [1]) is None
     assert drain_boundary_state_offloads(manager) == {
@@ -621,6 +625,13 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
     }
 
     manager.block_pool.free_blocks(retained)
+    request.num_computed_tokens = request.num_tokens
+    manager.coordinator.cache_checkpoints(request)
+    assert checkpoint_block.cache_ref_cnt == 1
+    assert (
+        checkpoint_block.block_id
+        not in manager.block_pool.checkpoint_cache.eviction_order
+    )
     manager.free(request)
     manager.new_step_starts()
     replay = make_request("replay", list(range(120)), hash_block_size, sha256)
@@ -1864,6 +1875,7 @@ def test_hybrid_partial_hash_truncates_full_attention_hit_length():
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
+        enable_kv_cache_events=True,
         hash_block_size=hash_block_size,
     )
     pool = manager.block_pool
@@ -1900,9 +1912,15 @@ def test_hybrid_partial_hash_truncates_full_attention_hit_length():
         block_size=block_size,
     )
 
+    manager.take_events()
+    req.kv_cache_report_mode = "full"
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req)
     assert num_computed == 6
     assert [len(group) for group in computed_blocks.blocks] == [2, 2]
+    # The second attention block is cached at 8, with no alias at 6.
+    attention, mamba = manager.take_events()
+    assert isinstance(attention, BlockStored) and attention.token_ids == [0, 0, 1, 1]
+    assert isinstance(mamba, BlockStored) and mamba.token_ids == [2, 2]
 
 
 def test_cow_retained_blocks_returned_for_release():
@@ -3265,6 +3283,7 @@ def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
     assert manager.estimate_cached_tokens(request) == 48
     ckpt_hash = request.block_hashes[48 // hash_block_size - 1]
     assert manager.block_pool.get_cached_block(ckpt_hash, [1]) is not None
+    assert ckpt_hash not in manager.block_pool.checkpoint_cache.nodes
 
     manager.free(request)
     assert manager.block_pool.get_cached_block(ckpt_hash, [1]) is None

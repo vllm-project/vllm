@@ -146,7 +146,10 @@ def find_common_state_hit(
             if alignment_tokens < block_size
             else min(num_blocks, checked_from[group_idx])
         )
-        for block_idx in range(end_block - 1, start_block - 1, -1):
+        # Probe the oldest required block first. A miss rules out every
+        # shorter prefix that still includes that block in its window.
+        checked_from[group_idx] = start_block
+        for block_idx in range(start_block, end_block):
             block_end = min(hit_length, (block_idx + 1) * block_size)
             block_hash = block_hashes[block_end // hash_block_size - 1]
             blocks = block_pool.get_cached_block(block_hash, group_ids)
@@ -163,7 +166,6 @@ def find_common_state_hit(
                     hit_blocks[group_id] = [block_pool.null_block] * num_blocks
                 hit_blocks[group_id][block_idx] = block
         else:
-            checked_from[group_idx] = start_block
             if group_idx == 0 and not first_hit_length:
                 first_hit_length = hit_length
             group_idx += 1

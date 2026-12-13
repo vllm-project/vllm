@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -566,25 +566,30 @@ class SingleTypeKVCacheManager:
         self._pending_cow_copies = []
         return pending_copies
 
-    def get_cached_block_hashes(
-        self, block_hashes: list[BlockHash], start_block: int, num_tokens: int
-    ) -> list[BlockHashWithGroupId] | None:
-        """Return the cached keys covering this range, including a partial tail."""
+    def get_cached_blocks(
+        self, request: Request, start_block: int, num_tokens: int
+    ) -> list[KVCacheBlock] | None:
+        """Return cached blocks covering this range, including a partial tail."""
         size = self.block_size
         hash_size = self.block_pool.hash_block_size
-        cached = self.block_pool.cached_block_hash_to_block
-        keys = []
-        for start in range(start_block * size, num_tokens, size):
-            end = min(start + size, num_tokens) // hash_size
+        table = self.req_to_blocks.get(request.request_id, ())
+        blocks = []
+        for i in range(start_block, cdiv(num_tokens, size)):
+            end = (i + 1) * size
             key = make_block_hash_with_group_id(
-                block_hashes[end - 1], self.kv_cache_group_id
+                request.block_hashes[min(end, num_tokens) // hash_size - 1],
+                self.kv_cache_group_id,
             )
-            block = cached.get_one_block(key)
-            if block is None or block.block_hash is None:
-                return None
-            # Overlapping windows can share the same key object.
-            keys.append(block.block_hash if block.block_hash == key else key)
-        return keys
+            # Prefer the request's copy. Detached states and retired window
+            # blocks may only be available through the hash index.
+            if end <= num_tokens and i < len(table) and table[i].block_hash == key:
+                block = table[i]
+            else:
+                block = self.block_pool.cached_block_hash_to_block.get_one_block(key)
+                if block is None:
+                    return None
+            blocks.append(block)
+        return blocks
 
     def cache_blocks_on_free(
         self, request: Request, start_block: int, end_block: int
@@ -593,22 +598,16 @@ class SingleTypeKVCacheManager:
         if end_block > self.num_cached_block.get(request.request_id, 0):
             return
         blocks = self.req_to_blocks[request.request_id]
-        # A previous checkpoint may cover either end of the window, even
-        # after its blocks leave the request table. Cache only new runs.
-        for i in range(start_block, end_block + 1):
-            if i < end_block and not blocks[i].is_null and blocks[i].block_hash is None:
-                continue
-            if start_block < i:
-                self.block_pool.cache_full_blocks(
-                    request=request,
-                    blocks=blocks,
-                    num_cached_blocks=start_block,
-                    num_full_blocks=i,
-                    block_size=self.block_size,
-                    kv_cache_group_id=self.kv_cache_group_id,
-                    materialized=True,
-                )
-            start_block = i + 1
+        self.block_pool.cache_full_blocks(
+            request=request,
+            blocks=blocks,
+            num_cached_blocks=start_block,
+            num_full_blocks=end_block,
+            block_size=self.block_size,
+            kv_cache_group_id=self.kv_cache_group_id,
+            block_mask=[b.block_hash is None for b in blocks[start_block:end_block]],
+            materialized=True,
+        )
 
     def estimate_cached_tokens(self, request_id: str) -> int:
         """Estimate the longest hashed token prefix for `request_id`."""
@@ -1703,10 +1702,8 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
         if self.prefix_caching:
-            # Mapping from request ID to the index of the block
-            # allocated in the previous step
-            self.last_state_block_idx: dict[str, int] = {}
             self._num_retired_blocks: dict[str, int] = {}
+            # Only states past their last read can be reclaimed under pressure.
             self._decode_resume_blocks: dict[str, int] = {}
             # The set of the requests that have been allocated blocks
             self._allocated_block_reqs: set[str] = set()
@@ -1765,74 +1762,62 @@ class MambaManager(SingleTypeKVCacheManager):
 
         return mask
 
-    def _remove_blocks_in_range(
-        self, request_id: str, first_block: int, last_block: int
-    ) -> None:
-        if not self.prefix_caching:
-            return super()._remove_blocks_in_range(request_id, first_block, last_block)
-        blocks = self.req_to_blocks.get(request_id, [])
-        first_block = max(first_block, self._num_retired_blocks.get(request_id, 0))
-        last_block = min(last_block, len(blocks))
-        if first_block >= last_block:
-            return
-        freed: list[KVCacheBlock] = []
-        resume_idx = self._decode_resume_blocks.get(request_id)
-        # Mamba prefill leaves null gaps between states awaiting retirement.
-        for i in range(last_block - 1, first_block - 1, -1):
-            if i == resume_idx or blocks[i].is_null:
-                continue
-            freed.append(blocks[i])
-            blocks[i] = self._null_block
-        if freed:
-            self.block_pool.free_blocks(freed)
-        # Keep a held pin inside the range so it is retired once superseded.
-        self._num_retired_blocks[request_id] = (
-            resume_idx
-            if resume_idx is not None and first_block <= resume_idx < last_block
-            else last_block
-        )
-
     def remove_skipped_blocks(
         self,
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
     ) -> None:
-        if self.keep_decode_resume_state and num_prompt_tokens is not None:
-            resume_idx = self._decode_resume_block_idx(
+        if not self.prefix_caching:
+            return super().remove_skipped_blocks(
                 request_id, processed_computed_tokens, num_prompt_tokens
             )
-            blocks = self.req_to_blocks.get(request_id, [])
-            if (
-                resume_idx is not None
-                and resume_idx < len(blocks)
-                and not blocks[resume_idx].is_null
-            ):
-                # Hold one common-boundary state; `_remove_blocks_in_range`
-                # retires the previous one and the states in between.
-                self._decode_resume_blocks[request_id] = resume_idx
-        super().remove_skipped_blocks(
-            request_id, processed_computed_tokens, num_prompt_tokens
+        blocks = self.req_to_blocks.get(request_id)
+        if not blocks:
+            return
+        first = self._num_retired_blocks.get(request_id, 0)
+        skipped = self.get_num_skipped_tokens(processed_computed_tokens)
+        end = min(skipped // self.block_size, len(blocks))
+        if first >= end:
+            return
+
+        # Prefill leaves gaps. Scan past them, retaining at most one state
+        # for a follow-up turn at the last boundary shared by all groups.
+        resume = self._decode_resume_blocks.get(request_id)
+        if self.keep_decode_resume_state and num_prompt_tokens is not None:
+            latest = self._decode_resume_block_idx(
+                request_id, processed_computed_tokens, num_prompt_tokens
+            )
+            if latest is not None and latest < len(blocks) and latest != resume:
+                self._decode_resume_blocks.pop(request_id, None)
+                resume = latest
+
+        freed = []
+        for i in range(end - 1, first - 1, -1):
+            if i == resume:
+                self._decode_resume_blocks[request_id] = i
+            elif not blocks[i].is_null:
+                freed.append(blocks[i])
+                blocks[i] = self._null_block
+        if freed:
+            self.block_pool.free_blocks(freed)
+        # Revisit the retained state when a later boundary supersedes it.
+        self._num_retired_blocks[request_id] = self._decode_resume_blocks.get(
+            request_id, end
         )
-        if self.prefix_caching:
-            # `last_state_block_idx` refers to the block index allocated two steps ago.
-            # The block allocated in the previous step is used to copy Mamba states
-            # into the block allocated in the current step; the earlier block is
-            # no longer needed and should be freed here.
-            last_state_block_idx = self.last_state_block_idx.get(request_id)
-            # Blocks allocated during prefill may be non-contiguous. Use
-            # `last_state_block_idx` to free the appropriate block and replace it
-            # with a null block.
-            if (
-                last_state_block_idx is not None
-                and last_state_block_idx != self._decode_resume_blocks.get(request_id)
-                and last_state_block_idx
-                < cdiv(processed_computed_tokens, self.block_size) - 1
-            ):
-                blocks = self.req_to_blocks[request_id]
-                if blocks[last_state_block_idx] != self._null_block:
-                    self.block_pool.free_blocks([blocks[last_state_block_idx]])
-                    blocks[last_state_block_idx] = self._null_block
+
+    def reclaimable_decode_states(self) -> Iterator[str]:
+        """Yield requests whose retained state has no other readers."""
+        for request_id, index in self._decode_resume_blocks.items():
+            if self.block_pool.is_block_writable(self.req_to_blocks[request_id][index]):
+                yield request_id
+
+    def pop_decode_state(self, request_id: str) -> KVCacheBlock:
+        index = self._decode_resume_blocks.pop(request_id)
+        blocks = self.req_to_blocks[request_id]
+        block = blocks[index]
+        blocks[index] = self._null_block
+        return block
 
     @staticmethod
     def _is_prefill_chunk(
@@ -2021,18 +2006,6 @@ class MambaManager(SingleTypeKVCacheManager):
             blocks_allocated = request_id in self._allocated_block_reqs
 
             if num_required_blocks > prev_block_len:
-                # Record the last state block
-                if blocks_allocated:
-                    # We always save the running state at the last
-                    # (1 + num_speculative_blocks) block
-                    self.last_state_block_idx[request_id] = (
-                        prev_block_len - 1 - self.num_speculative_blocks
-                    )
-                elif prev_block_len > 0:
-                    # When a new request hits the prefix cache, the last block
-                    # saves the hit state.
-                    self.last_state_block_idx[request_id] = prev_block_len - 1
-
                 num_skipped_blocks = (
                     num_required_blocks - self.num_speculative_blocks - 1
                 )
@@ -2217,7 +2190,6 @@ class MambaManager(SingleTypeKVCacheManager):
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         if self.prefix_caching:
             self._allocated_block_reqs.discard(request_id)
-            self.last_state_block_idx.pop(request_id, None)
             self._num_retired_blocks.pop(request_id, None)
             self._decode_resume_blocks.pop(request_id, None)
             self._mid_block_states.pop(request_id, None)
@@ -2238,7 +2210,7 @@ class MambaManager(SingleTypeKVCacheManager):
             if (
                 pending_ckpt := self._pending_prefill_checkpoints.pop(request_id, None)
             ) is not None:
-                self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
+                self.block_pool.evict_blocks({pending_ckpt[1].block_id})
                 self.block_pool.free_blocks([pending_ckpt[1]])
         return super().pop_blocks_for_free(request_id)
 

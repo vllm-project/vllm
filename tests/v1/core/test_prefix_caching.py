@@ -83,7 +83,12 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from .utils import mamba_layer, new_kv_cache_group, sliding_window_layer
+from .utils import (
+    get_free_blocks,
+    mamba_layer,
+    new_kv_cache_group,
+    sliding_window_layer,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -916,10 +921,7 @@ def test_hisparse_import_promotion_keeps_cached_prefixes():
     assert allocate_external_prefix(manager, imported, num_tokens + 1) is not None
     coordinator = get_hisparse_coordinator(manager)
     pool = coordinator.gpu_pool
-    num_cached = sum(
-        block.block_hash is not None
-        for block in pool.free_block_queue.get_all_free_blocks()
-    )
+    num_cached = sum(block.block_hash is not None for block in get_free_blocks(pool))
     assert num_cached > coordinator.read_from_host_watermark
     # Other requests hold every uncached block above the read-from-host watermark.
     pool.get_new_blocks(
@@ -2011,10 +2013,7 @@ def test_hisparse_host_synced_pages_release_in_write_completion_order():
         for request_id, page_idx in pages
         for device_manager in coordinator.device_managers
     ]
-    free_ids = [
-        block.block_id
-        for block in manager.block_pool.free_block_queue.get_all_free_blocks()
-    ]
+    free_ids = [block.block_id for block in get_free_blocks(manager.block_pool)]
     assert free_ids[-len(expected) :] == expected
 
 
@@ -2037,10 +2036,7 @@ def test_hisparse_freed_request_write_backs_are_reused_newest_first():
     written_back = [
         block_id for transfer in transfers for block_id in transfer.device_block_ids
     ]
-    free_ids = [
-        block.block_id
-        for block in manager.block_pool.free_block_queue.get_all_free_blocks()
-    ]
+    free_ids = [block.block_id for block in get_free_blocks(manager.block_pool)]
     assert free_ids[: len(written_back)] == written_back[::-1]
 
 
@@ -2619,14 +2615,13 @@ def test_prefill(hash_fn):
     manager.free(req1)
 
     # All blocks should be available.
-    assert free_block_queue.num_free_blocks == 10
+    assert manager.block_pool.get_num_free_blocks() == 10
     # The order should be
     # [partial without hashes from req1 and req0 (5, 4) - prepended for immediate reuse]
     # [unallocated (6, 7, 8, 9, 10)]
     # [common (3, 2, 1)]
-    assert [
-        b.block_id for b in manager.block_pool.free_block_queue.get_all_free_blocks()
-    ] == [5, 4, 6, 7, 8, 9, 10, 3, 2, 1]
+    free_ids = [b.block_id for b in get_free_blocks(manager.block_pool)]
+    assert free_ids == [5, 4, 6, 7, 8, 9, 10, 3, 2, 1]
 
     # Cache hit in the common prefix when the original block is already free.
     # Incomplete 1 block (6 tokens)
@@ -2642,8 +2637,6 @@ def test_prefill(hash_fn):
     )
     assert blocks is not None and blocks.get_block_ids() == ([5],)  # reuse partial [5]
 
-    # Although we only have 6 free blocks, we have 8 blocks in
-    # the free block queue due to lazy removal.
     assert free_block_queue.num_free_blocks == 6
     assert all([b.ref_cnt == 0 for b in free_block_queue.get_all_free_blocks()])
     assert len([b for b in free_block_queue.get_all_free_blocks()]) == 6
@@ -3072,11 +3065,19 @@ def test_live_common_prefix_requires_entire_window():
     for _ in range(2):
         assert manager.allocate_slots(request, 32) is not None
         request.num_computed_tokens += 32
+        request.num_in_flight_tokens += 32
         manager.new_step_starts()
 
+    # Both chunks have hashes, but only the completed chunk owns cache references.
+    cache = manager.block_pool.checkpoint_cache
+    assert not cache.nodes
+    request.num_in_flight_tokens -= 32
+    manager.coordinator.cache_checkpoints(request)
+    assert set(cache.nodes) == {request.block_hashes[1]}
+    request.num_in_flight_tokens -= 32
+    manager.coordinator.cache_checkpoints(request)
+
     probe = make_request("probe", list(range(65)), 16, sha256)
-    cache = manager.block_pool.prefix_cache
-    assert cache is not None
     assert set(cache.nodes) == set(request.block_hashes[1::2])
     blocks, hit, shared = manager.get_computed_blocks(probe)
     assert (hit, shared) == (64, 0)
@@ -3297,8 +3298,11 @@ def test_sliding_window_same_step_duplicate_keeps_warm_hit():
     manager.new_step_starts()
     blocks, num_computed, _ = manager.get_computed_blocks(warm)
     assert manager.allocate_slots(warm, len(prompt), num_computed, blocks)
+    warm.num_computed_tokens = len(prompt)
+    manager.coordinator.cache_checkpoints(warm)
     warm_conv_block = manager.get_blocks(warm.request_id).blocks[1][2]
     assert warm_conv_block.block_hash is not None
+    assert warm_conv_block.cache_ref_cnt == 1
 
     # Step 2: a request that skips cache reads publishes a duplicate physical
     # block under the same hash.
@@ -3329,6 +3333,7 @@ def test_sliding_window_same_step_duplicate_keeps_warm_hit():
 
     # Evicting the warm block exposes the same-step duplicate, which must wait.
     manager.evict_blocks({warm_conv_block.block_id})
+    assert dup_conv_block.cache_ref_cnt == 0
     deferred = make_request("deferred", prompt, block_size, sha256)
     blocks, num_computed, _ = manager.get_computed_blocks(deferred)
     assert num_computed == 3 * block_size
@@ -3555,14 +3560,13 @@ def test_prefill_plp():
     manager.free(req1)
 
     # All blocks should be available.
-    assert manager.block_pool.free_block_queue.num_free_blocks == 10
+    assert manager.block_pool.get_num_free_blocks() == 10
     # The order should be
     # [partial without hashes from req1 and req0 (5, 4) - prepended for immediate reuse]
     # [unallocated (6, 7, 8, 9, 10)]
     # [common (3, 2, 1)]
-    assert [
-        b.block_id for b in manager.block_pool.free_block_queue.get_all_free_blocks()
-    ] == [5, 4, 6, 7, 8, 9, 10, 3, 2, 1]
+    free_ids = [b.block_id for b in get_free_blocks(manager.block_pool)]
+    assert free_ids == [5, 4, 6, 7, 8, 9, 10, 3, 2, 1]
 
     # Request #2 is a prompt-logprobs request:
     # NO cache hit in the common prefix; duplicates request #0 cached blocks
@@ -3692,14 +3696,12 @@ def test_evict():
 
     manager.free(req0)
     # partial blocks (without hash) at head, other at tail (LRU policy):
-    assert [
-        b.block_id for b in manager.block_pool.free_block_queue.get_all_free_blocks()
-    ] == [6, 10, 5, 4, 3, 2, 1]
+    free_ids = [b.block_id for b in get_free_blocks(manager.block_pool)]
+    assert free_ids == [6, 10, 5, 4, 3, 2, 1]
     manager.free(req1)
-    assert manager.block_pool.free_block_queue.num_free_blocks == 10
-    assert [
-        b.block_id for b in manager.block_pool.free_block_queue.get_all_free_blocks()
-    ] == [6, 10, 5, 4, 3, 2, 1, 9, 8, 7]
+    assert manager.block_pool.get_num_free_blocks() == 10
+    free_ids = [b.block_id for b in get_free_blocks(manager.block_pool)]
+    assert free_ids == [6, 10, 5, 4, 3, 2, 1, 9, 8, 7]
 
     # Touch the first 2 blocks.
     req2 = make_request("2", list(range(2 * 16 + 3)), block_size, sha256)
@@ -3710,7 +3712,7 @@ def test_evict():
         req2, 3, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
     assert blocks is not None and blocks.get_block_ids() == ([6],)
-    assert manager.block_pool.free_block_queue.num_free_blocks == 7
+    assert manager.block_pool.get_num_free_blocks() == 7
 
 
 def test_hash_block_correct_reuse():
@@ -4308,7 +4310,8 @@ def test_prefill_not_enough_free_blocks_with_computed_blocks():
     # Req3 is Req2 + 3 new blocks, so the first 6 blocks are computed,
     # but it cannot be allocated due to insufficient free blocks (2).
     # In this case, the ref_cnt of the computed blocks should not be changed.
-    assert manager.block_pool.free_block_queue.num_free_blocks == 5
+    assert manager.block_pool.get_num_free_blocks() == 5
+    assert manager.block_pool.free_block_queue.num_free_blocks == 2
     req3 = make_request("3", common_token_ids * 3, block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req3)
     assert computed_blocks.blocks[0] == block_part1
@@ -4395,8 +4398,8 @@ def test_prefix_cache_stats_disabled():
     assert manager.prefix_cache_stats is None
 
 
-def test_maybe_evict_cached_block():
-    pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+def test_evict_blocks_with_duplicate_hashes():
+    pool = BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=16)
     block_hash0 = make_block_hash_with_group_id(BlockHash(b"10"), 1000)
     block_hash1 = make_block_hash_with_group_id(BlockHash(b"20"), 2000)
     block_hash2 = make_block_hash_with_group_id(BlockHash(b"30"), 3000)
@@ -4407,33 +4410,31 @@ def test_maybe_evict_cached_block():
         # block3 had the exact same block_hash as the first block
         block_hash0,
     ]
-    assert len(pool.blocks) == len(block_hashes)
-    # Manually add all blocks to cached_blocks
-    for block, block_hash in zip(pool.blocks, block_hashes):
+    blocks = pool.get_new_blocks(len(block_hashes))
+    for block, block_hash in zip(blocks, block_hashes):
         block.set_block_hash(block_hash)
         pool.cached_block_hash_to_block.insert(block_hash, block)
 
-    block0, block1, block2, block3 = pool.blocks
+    block0, block1, block2, block3 = blocks
     cache = pool.cached_block_hash_to_block
-    # Only bytes and block ids, and explicitly untracked: never traversed by GC.
     assert not gc.is_tracked(cache._cache)
-    assert cache._cache == {block_hash0: 0, block_hash1: 1, block_hash2: 2}
-    assert cache._dup_ids == {block_hash0: {0: None, 3: None}}
+    assert cache._cache == {block_hash0: 1, block_hash1: 2, block_hash2: 3}
+    assert cache._dup_ids == {block_hash0: {1: None, 4: None}}
     # Evict block1
-    pool._maybe_evict_cached_block(block1)
-    assert cache._cache == {block_hash0: 0, block_hash2: 2}
-    assert cache._dup_ids == {block_hash0: {0: None, 3: None}}
+    pool.evict_blocks({block1.block_id})
+    assert cache._cache == {block_hash0: 1, block_hash2: 3}
+    assert cache._dup_ids == {block_hash0: {1: None, 4: None}}
     # Evict block0: block_hash0 entry should NOT be removed, as block3
     # also use the same hash
-    pool._maybe_evict_cached_block(block0)
-    assert cache._cache == {block_hash0: 3, block_hash2: 2}
+    pool.evict_blocks({block0.block_id})
+    assert cache._cache == {block_hash0: 4, block_hash2: 3}
     assert cache.get_one_block(block_hash0) is block3
     assert cache._dup_ids == {}
     # Evict block2
-    pool._maybe_evict_cached_block(block2)
-    assert cache._cache == {block_hash0: 3}
+    pool.evict_blocks({block2.block_id})
+    assert cache._cache == {block_hash0: 4}
     # Evict block3
-    pool._maybe_evict_cached_block(block3)
+    pool.evict_blocks({block3.block_id})
     assert cache._cache == {}
 
 
@@ -4877,7 +4878,7 @@ def test_block_removed_event_group_idx(group_id: int):
     num_tokens = block_size * 2
 
     # null block + 4 usable; allocate all 4, cache 2, free all, re-allocate
-    # all 4 so the 2 cached blocks are forced through _maybe_evict_cached_block.
+    # all 4 to force eviction of the 2 cached blocks.
     pool = BlockPool(
         num_gpu_blocks=5,
         enable_caching=True,
@@ -4920,6 +4921,24 @@ def test_block_removed_event_group_idx(group_id: int):
         assert event.group_idx == group_id
 
 
+def test_sparse_block_events():
+    pool = BlockPool(
+        4, enable_caching=True, hash_block_size=4, enable_kv_cache_events=True
+    )
+    req = make_request("sparse", list(range(12)), 4, sha256)
+    pool.cache_full_blocks(
+        req, pool.get_new_blocks(3), 0, 3, 4, 0, block_mask=[True, False, True]
+    )
+
+    first, last = pool.take_events()
+    assert isinstance(first, BlockStored) and isinstance(last, BlockStored)
+    assert first.token_ids == req.all_token_ids[:4]
+    assert last.token_ids == req.all_token_ids[8:]
+    assert last.parent_block_hash == kv_cache_utils.maybe_convert_block_hash(
+        req.block_hashes[1]
+    )
+
+
 def test_emit_cached_block_events():
     """emit_cached_block_events emits one BlockStored for already-cached
     (reused) prefix blocks, carrying the correct group_idx /
@@ -4951,7 +4970,7 @@ def test_emit_cached_block_events():
 
     pool.emit_cached_block_events(
         request=req,
-        num_cached_blocks=num_cached_blocks,
+        block_indices=range(num_cached_blocks),
         block_size=block_size,
         kv_cache_group_id=kv_cache_group_id,
     )
@@ -5000,7 +5019,7 @@ def test_emit_cached_block_events_disabled():
 
     pool.emit_cached_block_events(
         request=req,
-        num_cached_blocks=3,
+        block_indices=range(3),
         block_size=block_size,
         kv_cache_group_id=0,
     )
@@ -5009,7 +5028,7 @@ def test_emit_cached_block_events_disabled():
 
 
 def test_emit_cached_block_events_zero_cached():
-    """No events are emitted when num_cached_blocks == 0."""
+    """No events are emitted for an empty range."""
     block_size = 4
     pool = BlockPool(
         num_gpu_blocks=8,
@@ -5026,7 +5045,7 @@ def test_emit_cached_block_events_zero_cached():
 
     pool.emit_cached_block_events(
         request=req,
-        num_cached_blocks=0,
+        block_indices=range(0),
         block_size=block_size,
         kv_cache_group_id=0,
     )
@@ -6673,9 +6692,7 @@ def test_swa_free_split_keeps_cached_tail_ahead_of_scratch():
 
     manager.free(req)
 
-    order = [
-        b.block_id for b in manager.block_pool.free_block_queue.get_all_free_blocks()
-    ]
+    order = [b.block_id for b in get_free_blocks(manager.block_pool)]
     pos = {bid: i for i, bid in enumerate(order)}
     # Every scratch block is recycled before every retained block.
     assert max(pos[bid] for bid in uncached_ids) < min(pos[bid] for bid in cached_ids)
@@ -6972,9 +6989,10 @@ def test_mamba_shared_prefix_reuse_under_zero_retention():
             req1.shared_prefix_boundary = boundary
         # Simulate the Marconi chunk: schedule up to the junction (boundary - nc).
         manager.allocate_slots(req1, boundary - nc, nc, cb)
+        req1.num_computed_tokens = boundary
+        manager.coordinator.cache_checkpoints(req1)
 
-        cache = manager.block_pool.prefix_cache
-        assert cache is not None
+        cache = manager.block_pool.checkpoint_cache
         assert (req1.block_hashes[1] in cache.nodes) == (pin or retention is None)
 
         # req2 shares the same prefix: does it reuse the cached junction?
@@ -7053,8 +7071,7 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead, gr
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
     assert num_computed_tokens == 6 * block_size
     assert [len(blocks) for blocks in computed_blocks.blocks] == [6] * len(groups)
-    assert pool.prefix_cache is not None
-    assert req0.block_hashes[5] in pool.prefix_cache.nodes
+    assert req0.block_hashes[5] in pool.checkpoint_cache.nodes
     if "sliding_window" in groups:
         window = computed_blocks.blocks[2]
         assert [b.is_null for b in window] == [True] * 4 + [False] * 2
@@ -7075,6 +7092,7 @@ def test_swa_sparse_retention_on_deferred_free(interval, computed, expected_hit)
     assert manager.allocate_slots(req, 17) is not None
     req.num_computed_tokens = 17
     for token in range(17, computed):
+        manager.coordinator.cache_checkpoints(req)
         req.append_output_token_ids(token)
         assert manager.allocate_slots(req, 1) is not None
         req.num_computed_tokens += 1
@@ -7090,9 +7108,14 @@ def test_swa_sparse_retention_on_deferred_free(interval, computed, expected_hit)
     # Either way the final window is missing only [16, 32).
     stored = [e for e in manager.take_events() if isinstance(e, BlockStored)]
     assert [e.token_ids for e in stored] == [list(range(16, 32))]
-    cache = manager.block_pool.prefix_cache
-    assert cache is not None
-    assert list(cache.eviction_order) == [req.block_hashes[expected_hit // 16 - 1]]
+    cache = manager.block_pool.checkpoint_cache
+    expected = [req.block_hashes[0], req.block_hashes[expected_hit // 16 - 1]]
+    if expected_hit < 48:
+        # Attention extends beyond the committed window.
+        tail = manager.block_pool.get_cached_block(req.block_hashes[2], [0])
+        assert tail is not None
+        expected.insert(0, tail[0].block_id)
+    assert list(cache.eviction_order) == expected
     replay = make_request("1", list(range(49)), 16, sha256)
     _, hit, _ = manager.get_computed_blocks(replay)
     assert hit == expected_hit
@@ -7171,6 +7194,44 @@ def test_mamba_decode_retains_only_latest_common_boundary(
         num_hash_lookahead_tokens=lookahead,
     )
     assert manager.get_computed_blocks(divergent)[1] == 48
+
+
+def test_reclaim_decode_state_before_preemption():
+    """Only a retired, exclusively held state can fund a running request."""
+    manager = _make_hybrid_manager(["full", "mamba", "mamba"], retention_interval=0)
+    pool = manager.block_pool
+    first = make_request("a", list(range(16)), 16, sha256)
+    second = make_request("b", [20] * 16, 16, sha256)
+    for req in (first, second):
+        assert manager.allocate_slots(req, 16) is not None
+        req.num_computed_tokens = 16
+        req.status = RequestStatus.RUNNING
+    for token in range(16, 34):
+        first.append_output_token_ids(token)
+        assert manager.allocate_slots(first, 1) is not None
+        first.num_computed_tokens += 1
+
+    # The next decode step needs three blocks. Leave only one free.
+    second.append_output_token_ids(99)
+    rows = manager.get_blocks("a").blocks[1:]
+    retained = [row[1] for row in rows]
+    live = [row[2] for row in rows]
+    other = pool.get_new_blocks(pool.get_num_free_blocks() - 1)
+    manager.kv_transfer_req_ids.add("a")
+    assert manager.allocate_slots(second, 1) is None
+    manager.kv_transfer_req_ids.remove("a")
+    pool.touch(retained[:1])
+    assert manager.allocate_slots(second, 1) is None
+    pool.free_blocks(retained[:1])
+    assert [row[1] for row in rows] == retained
+
+    assert manager.allocate_slots(second, 1) is not None
+    assert all(row[1].is_null for row in rows)
+    assert [row[2] for row in rows] == live
+    pool.free_blocks(other)
+    manager.free(first)
+    manager.free(second)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 
 
 @pytest.mark.parametrize(
@@ -7699,6 +7760,7 @@ def _run_finished_request(
         assert manager.allocate_slots(request, end - num_computed, *prefix_hit)
         prefix_hit = ()
         request.num_computed_tokens = num_computed = end
+        manager.coordinator.cache_checkpoints(request)
     request.status = RequestStatus.FINISHED_STOPPED
     manager.free(request)
     return hit
@@ -7710,7 +7772,7 @@ def _evict_one_prefix(pool: BlockPool) -> None:
     pool.free_blocks(allocated)
 
 
-def test_mamba_deprioritize_superseded_state():
+def test_mamba_evict_oldest_prefix_before_superseded_state():
     """Evict only the unreferenced states of a superseded prefix."""
     block_size = 16
     manager = _make_hybrid_manager(
@@ -7731,48 +7793,61 @@ def test_mamba_deprioritize_superseded_state():
     turn3 = make_request("t3", [1] * 40 + [2] * 40 + [3] * 40, block_size, sha256)
     assert _run_finished_request(manager, turn3, [112, 120]) == 80
 
-    free = pool.free_block_queue.get_all_free_blocks()
-    num_uncached = sum(b.block_hash is None for b in free)
+    num_uncached = pool.free_block_queue.num_free_blocks
     assert num_uncached > 0
     pool.get_new_blocks(num_uncached)
     assert pool.get_cached_block(turn1.block_hashes[1], [1, 2]) is not None
 
-    # Keep turn2 for rollback and the older, unrelated prefix in the cache.
-    pool.get_new_blocks(2)
+    # Age takes precedence over the position of turn1 within its prefix.
+    _evict_one_prefix(pool)
+    assert pool.get_cached_block(older.block_hashes[1], [0, 1, 2, 3]) is None
+    assert pool.get_cached_block(turn1.block_hashes[1], [1, 2]) is not None
+    pool.get_new_blocks(pool.free_block_queue.num_free_blocks + 2)
     assert pool.get_cached_block(turn1.block_hashes[1], [1]) is None
     assert pool.get_cached_block(turn1.block_hashes[1], [2]) is None
     assert pool.get_cached_block(turn1.block_hashes[1], [3]) == held
     assert pool.get_cached_block(turn2.block_hashes[4], [1, 2, 3]) is not None
-    assert pool.get_cached_block(older.block_hashes[1], [0, 1, 2, 3]) is not None
 
     pool.free_blocks(held)
-    assert pool.free_block_queue.get_all_free_blocks()[-1] is held[0]
+    # Once its last reader leaves, the superseded state is evicted first.
+    assert pool.get_new_blocks(1) == held
 
 
 @pytest.mark.parametrize(
-    "groups", [["full", "sliding_window"], ["full", "sliding_window", "mamba"]]
+    ("groups", "turns", "evicted"),
+    [
+        (["full", "sliding_window"], (64, 80, 96), 16),
+        (["full", "sliding_window", "mamba"], (64, 80, 96), 48),
+        # Both 16 and 32 must retire before the first window block is free.
+        (["full", "sliding_window"], (16, 64, 80), 16),
+    ],
 )
-def test_deprioritize_only_superseded_window_blocks(groups):
-    """Advancing one block preserves the overlap with the rollback window."""
+def test_evict_oldest_window_first(groups, turns, evicted):
+    """Evict the older prefix first, then retire windows from the front."""
     manager = _make_hybrid_manager(groups)
-    older = make_request("older", [9] * 64, 16, sha256)
-    _run_finished_request(manager, older, [64])
-    for end in (64, 80, 96):
+    older = make_request("older", [9] * 16, 16, sha256)
+    _run_finished_request(manager, older, [16])
+    for end in turns:
         request = make_request(str(end), list(range(end)), 16, sha256)
         _run_finished_request(manager, request, [end])
 
     pool = manager.block_pool
-    _evict_one_prefix(pool)
     hashes = request.block_hashes
-    assert pool.get_cached_block(hashes[2], [1]) is None
-    assert pool.get_cached_block(hashes[3], [0, 1]) is not None
-    assert pool.get_cached_block(older.block_hashes[3], [0, 1]) is not None
-    if len(groups) == 3:
-        assert pool.get_cached_block(hashes[3], [2]) is None
+    if "mamba" in groups:
+        # The first two window blocks precede the first Mamba checkpoint.
+        pool.get_new_blocks(pool.free_block_queue.num_free_blocks + 2)
+    _evict_one_prefix(pool)
+    assert pool.get_cached_block(older.block_hashes[0], [0, 1]) is None
+    assert pool.get_cached_block(hashes[evicted // 16 - 1], [1])
+    _evict_one_prefix(pool)
+    assert pool.get_cached_block(hashes[evicted // 16 - 1], [1]) is None
+    assert pool.get_cached_block(hashes[evicted // 16], [0, 1]) is not None
+    if "mamba" in groups:
+        assert pool.get_cached_block(hashes[turns[0] // 16 - 1], [2]) is None
 
 
 @pytest.mark.parametrize("offloaded", [False, True])
-def test_evict_leaf_reclaims_only_its_exclusive_blocks(offloaded):
+def test_evict_old_checkpoint_reclaims_only_its_exclusive_blocks(offloaded):
     manager = _make_hybrid_manager(["full", "sliding_window", "mamba"])
     for end in (64, 80):
         request = make_request(str(end), list(range(end)), 16, sha256)
@@ -7782,21 +7857,135 @@ def test_evict_leaf_reclaims_only_its_exclusive_blocks(offloaded):
     hashes = request.block_hashes
     leaf = pool.get_cached_block(hashes[4], [0, 1, 2])
     assert leaf is not None
-    count = pool.get_num_uncached_free_blocks(pool.num_gpu_blocks) + 1
     if offloaded:
-        # A block selected before node eviction must not be handed out twice.
+        # Offloading one block must preserve the checkpoint's eviction order.
         pool.touch(leaf[:1])
         pool.free_blocks(leaf[:1], evict_first=True)
-        count += 1
+
+    # Neither prefix needs the first two sliding-window blocks.
+    count = pool.get_num_uncached_free_blocks(pool.num_gpu_blocks) + 2
     allocated = pool.get_new_blocks(count)
-    assert len({b.block_id for b in allocated}) == count
-    assert pool.get_num_uncached_free_blocks(pool.num_gpu_blocks) == (
-        1 if offloaded else 2
-    )
-    for group in range(3):
-        assert pool.get_cached_block(hashes[4], [group]) is None
-    assert pool.get_cached_block(hashes[3], [0, 1, 2]) is not None
-    assert pool.get_cached_block(hashes[2], [0, 1]) is not None
+    assert all(pool.get_cached_block(h, [1]) is None for h in hashes[:2])
+    assert pool.get_cached_block(hashes[4], [0, 1, 2]) == leaf
+    candidate = next(pool.checkpoint_cache.iter_eviction_candidates())
+    allocated.extend(pool.get_new_blocks(1))
+    assert allocated[-1] is candidate
+    assert len({b.block_id for b in allocated}) == count + 1
+    assert pool.get_num_uncached_free_blocks(pool.num_gpu_blocks) == 1
+    assert pool.get_cached_block(hashes[2], [0]) is not None
+    assert pool.get_cached_block(hashes[2], [1]) is None
+    assert pool.get_cached_block(hashes[3], [2]) is None
+    assert pool.get_cached_block(hashes[3], [0, 1]) is not None
+    assert pool.get_cached_block(hashes[4], [0, 1, 2]) == leaf
+
+
+def test_checkpoint_recency_on_reuse():
+    """Only an admitted hit should refresh the checkpoint's eviction order."""
+    manager = _make_hybrid_manager(["full", "mamba"])
+    for token in (1, 2):
+        request = make_request(str(token), [token] * 16, 16, sha256)
+        _run_finished_request(manager, request, [16])
+
+    reuse = make_request("reuse", [1] * 17, 16, sha256)
+    probe = make_request("probe", [2] * 17, 16, sha256)
+    blocks, hit, _ = manager.get_computed_blocks(reuse)
+    assert hit == 16
+    assert manager.allocate_slots(reuse, 1, hit, blocks) is not None
+    manager.free(reuse)
+    assert manager.get_computed_blocks(probe)[1] == 16
+
+    _evict_one_prefix(manager.block_pool)
+    assert manager.get_computed_blocks(reuse)[1] == 16
+    assert manager.get_computed_blocks(probe)[1] == 0
+
+
+@pytest.mark.parametrize("groups", [["full"], ["full", "mamba"]])
+def test_checkpoint_reuse_refreshes_only_the_matched_prefix(groups):
+    manager = _make_hybrid_manager(groups)
+    original = make_request("original", list(range(48)), 16, sha256)
+    other = make_request("other", [99] * 16, 16, sha256)
+    _run_finished_request(manager, original, [16, 32, 48])
+    _run_finished_request(manager, other, [16])
+
+    reuse = make_request("reuse", list(range(32)) + [99], 16, sha256)
+    blocks, hit, _ = manager.get_computed_blocks(reuse)
+    assert hit == 32
+    assert manager.allocate_slots(reuse, 1, hit, blocks) is not None
+    manager.free(reuse)
+
+    pool = manager.block_pool
+    _evict_one_prefix(pool)
+    assert pool.get_cached_block(original.block_hashes[2], [0]) is None
+    assert pool.get_cached_block(other.block_hashes[0], [0])
+    _evict_one_prefix(pool)
+    assert pool.get_cached_block(other.block_hashes[0], [0]) is None
+    assert manager.get_computed_blocks(reuse)[1] == 32
+    assert pool.get_cached_block(original.block_hashes[0], [len(groups) - 1])
+
+
+def test_checkpoint_eviction_refills_free_queue():
+    manager = _make_hybrid_manager(["full", "sliding_window", "mamba"])
+    request = make_request("prompt", list(range(32)), 16, sha256)
+    _run_finished_request(manager, request, [32])
+    pool = manager.block_pool
+    queue = pool.free_block_queue
+    available = pool.get_num_free_blocks()
+    assert available == pool.num_gpu_blocks - 1
+    assert all(b.block_hash is None for b in queue.get_all_free_blocks())
+
+    allocated = pool.get_new_blocks(queue.num_free_blocks)
+    assert pool.get_cached_block(request.block_hashes[1], [0, 1, 2])
+    assert queue.num_free_blocks == 0
+    assert pool.get_num_free_blocks() == available - len(allocated)
+
+    # The only checkpoint releases more blocks than the allocation needs.
+    allocated.extend(pool.get_new_blocks(1))
+    assert pool.get_cached_block(request.block_hashes[1], [0, 1, 2]) is None
+    assert queue.num_free_blocks == available - len(allocated) > 0
+    assert all(b.block_hash is None for b in queue.get_all_free_blocks())
+    pool.free_blocks(allocated)
+    assert queue.num_free_blocks == available
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [
+        ["mamba"],
+        ["sliding_window", "mamba"],
+        ["sliding_window", "sliding_window_large"],
+        ["full", "sliding_window"],
+        ["full", "mamba"],
+        ["full", "sliding_window", "mamba"],
+    ],
+)
+def test_evict_old_state_preserves_latest_checkpoint(groups):
+    """Retire an old checkpoint without losing the latest resumable window."""
+    manager = _make_hybrid_manager(groups)
+    request = make_request("prompt", list(range(97)), 16, sha256)
+    _run_finished_request(manager, request, [32, 64, 96, 97])
+    _evict_one_prefix(manager.block_pool)
+    assert manager.get_computed_blocks(request)[1] == 96
+
+
+@pytest.mark.parametrize("groups", [["full"], ["full", "full"]])
+def test_evict_full_attention_from_tail_of_oldest_prefix(groups):
+    """The newly exposed leaf keeps the age of the original prefix."""
+    manager = _make_hybrid_manager(groups)
+    request = make_request("prompt", list(range(64)), 16, sha256)
+    other = make_request("other", [99] * 64, 16, sha256)
+    _run_finished_request(manager, request, [64])
+    _run_finished_request(manager, other, [64])
+
+    pool = manager.block_pool
+    _evict_one_prefix(pool)
+    group_ids = list(range(len(groups)))
+    assert pool.get_cached_block(request.block_hashes[3], [group_ids[-1]]) is None
+    assert pool.get_cached_block(request.block_hashes[2], group_ids) is not None
+    assert manager.get_computed_blocks(request)[1] == 48
+
+    _evict_one_prefix(pool)
+    assert pool.get_cached_block(other.block_hashes[3], group_ids) is not None
+    assert manager.get_computed_blocks(request)[1] == 32
 
 
 def test_evict_shared_window_block_invalidates_both_prefixes():
@@ -7806,22 +7995,37 @@ def test_evict_shared_window_block_invalidates_both_prefixes():
         _run_finished_request(manager, request, [end])
 
     pool = manager.block_pool
-    cache = pool.prefix_cache
-    assert cache is not None
+    cache = pool.checkpoint_cache
     assert set(cache.nodes) == set(request.block_hashes)
-    assert list(cache.eviction_order) == request.block_hashes[3:5]
+    assert list(cache.eviction_order) == request.block_hashes
     shared = pool.get_cached_block(request.block_hashes[3], [1])
     assert shared is not None
     pool.evict_blocks({shared[0].block_id})
     assert set(cache.nodes) == set(request.block_hashes[:3])
-    assert not cache.eviction_order
+    # The remaining blocks at 64 and 80 can now be evicted individually.
+    at_64 = pool.get_cached_block(request.block_hashes[3], [0])
+    at_80 = pool.get_cached_block(request.block_hashes[4], [0, 1])
+    assert at_64 is not None and at_80 is not None
+    order = list(cache.eviction_order)
+    assert order[-3:] == request.block_hashes[:3]
+    assert set(order[:-3]) == {block.block_id for block in at_64 + at_80}
     assert manager.get_computed_blocks(request)[1] == 48
+
+    # Losing the first window block invalidates 16 and 32, but 48 needs
+    # only the second and third blocks.
+    first_window = pool.get_cached_block(request.block_hashes[0], [1])
+    assert first_window is not None
+    pool.evict_blocks({first_window[0].block_id})
+    assert set(cache.nodes) == {request.block_hashes[2]}
+    blocks, hit, _ = manager.get_computed_blocks(request)
+    assert hit == 48
+    assert [b.is_null for b in blocks.blocks[1]] == [True, False, False]
 
     first = pool.get_cached_block(request.block_hashes[0], [0])
     assert first is not None
     pool.evict_blocks({first[0].block_id})
     assert not cache.nodes
-    assert not cache.prefixes_by_block_hash
+    assert all(block.cache_ref_cnt == 0 for block in pool.blocks)
     assert manager.get_computed_blocks(request)[1] == 0
 
     # Restoring just the missing attention block makes the surviving
@@ -7873,10 +8077,10 @@ def test_mamba_deprioritize_preempted_request_keeps_old_state(status):
     manager.new_step_starts()
     assert manager.allocate_slots(turn3, 32, hit, blocks)
     turn3.num_computed_tokens = 112
+    manager.coordinator.cache_checkpoints(turn3)
     # Preempted or aborted: free without deprioritizing turn1's state.
     turn3.status = status
-    cache = manager.block_pool.prefix_cache
-    assert cache is not None
+    cache = manager.block_pool.checkpoint_cache
     previous = set(cache.nodes)
     order = list(cache.eviction_order)
     manager.free(turn3)
@@ -7893,10 +8097,11 @@ def test_mamba_deprioritize_preempted_request_keeps_old_state(status):
 
 @pytest.mark.parametrize("num_children", [1, 2])
 def test_evicted_prefix_history_survives_until_last_child_leaves(num_children):
-    manager = _make_hybrid_manager(["full", "mamba", "mamba"], retention_interval=0)
+    manager = _make_hybrid_manager(
+        ["full", "mamba", "mamba", "sliding_window_large"], retention_interval=0
+    )
     pool = manager.block_pool
-    cache = pool.prefix_cache
-    assert cache is not None
+    cache = pool.checkpoint_cache
     root = make_request("root", [1] * 40, 16, sha256)
     assert _run_finished_request(manager, root, [32, 40]) == 0
     keys = [root.block_hashes[1]]
@@ -7909,17 +8114,31 @@ def test_evicted_prefix_history_survives_until_last_child_leaves(num_children):
         assert state is not None
         pool.evict_blocks({state[0].block_id})
         probe = make_request("probe", list(child.all_token_ids) + [0], 16, sha256)
-        assert manager.get_computed_blocks(probe)[1] == 80
+        blocks, hit, _ = manager.get_computed_blocks(probe)
+        assert hit == 80
+        assert [b.is_null for b in blocks.blocks[3]] == [True] + [False] * 4
 
-    history = make_block_hash_with_group_id(keys[0], 0)
-    assert cache.prefixes_by_block_hash[history] == {keys[0]}
+    # Both children need the full history, but only the last block of
+    # the root's window. They inherit it until the root is removed.
+    cached = pool.get_cached_block(keys[0], [0, 3])
+    assert cached is not None
+    history, window = cached
+    assert history.cache_ref_cnt == window.cache_ref_cnt == 1
+    assert cache.nodes[keys[0]].blocks[0][-1] is history
+    assert cache.nodes[keys[0]].blocks[3][-1] is window
+    assert all(len(cache.nodes[key].blocks[3]) == 3 for key in keys[1:])
     for i, key in enumerate(keys):
         blocks = pool.get_cached_block(key, [1, 2])
         assert blocks is not None
         pool.evict_blocks({blocks[0].block_id})
         assert key not in cache.nodes
-        assert cache.prefixes_by_block_hash.get(history, set()) == set(keys[i + 1 :])
-    assert not cache.prefixes_by_block_hash
+        assert history.cache_ref_cnt == window.cache_ref_cnt == len(keys) - i - 1
+        for child_key in keys[i + 1 :]:
+            child_blocks = cache.nodes[child_key].blocks
+            assert child_blocks[0][1] is history
+            assert child_blocks[3][0] is window
+            assert len(child_blocks[3]) == 4
+    assert all(block.cache_ref_cnt == 0 for block in pool.blocks)
     assert pool.get_cached_block(keys[0], [0]) is not None
 
 
@@ -7951,13 +8170,18 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     assert pool.get_cached_block(older.block_hashes[1], [1]) is None
     assert pool.get_cached_block(root_a.block_hashes[1], [1]) is not None
 
-    # Advancing branch_d -> f (linear chain b -> d -> f) deprioritizes b.
+    # Advancing b -> d -> f refreshes the entire branch, leaving c older.
     branch_f = make_request(
         "f", [1] * 40 + [2] * 40 + [4] * 40 + [6] * 40, block_size, sha256
     )
     assert _run_finished_request(manager, branch_f, [144, 160]) == 112
+    # The intermediate state at 64 precedes the completed turn at 80.
     _evict_one_prefix(pool)
-    assert pool.get_cached_block(branch_b.block_hashes[4], [1]) is None
+    assert pool.get_cached_block(branch_c.block_hashes[3], [1]) is None
+    assert pool.get_cached_block(branch_c.block_hashes[4], [1]) is not None
+    _evict_one_prefix(pool)
+    assert pool.get_cached_block(branch_c.block_hashes[4], [1]) is None
+    assert pool.get_cached_block(branch_b.block_hashes[3], [1]) is not None
     assert pool.get_cached_block(root_a.block_hashes[1], [1]) is not None
 
 

@@ -165,6 +165,8 @@ def test_mamba_decode_checkpoint_publication(
         DraftTokenIds([request.request_id], [draft_tokens])
     )
     decode = scheduler.schedule()
+    cache = scheduler.kv_cache_manager.block_pool.checkpoint_cache
+    assert not cache.nodes
     assert decode.num_scheduled_tokens[request.request_id] == 1 + num_speculative_tokens
     assert len(decode.scheduled_spec_decode_tokens.get(request.request_id, [])) == (
         num_speculative_tokens
@@ -211,6 +213,7 @@ def test_mamba_decode_checkpoint_publication(
     )
     _, cached_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
     assert cached_tokens == (block_size if outcome in ("accepted", "finished") else 0)
+    assert len(cache.nodes) == cached_tokens // block_size
 
 
 def test_scheduled_encoder_input_stats_output_embeddings():
@@ -4877,9 +4880,7 @@ def assert_scheduler_empty(scheduler: Scheduler):
         )
         == 0
     )
-    num_free_blocks = (
-        scheduler.kv_cache_manager.block_pool.free_block_queue.num_free_blocks
-    )
+    num_free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     assert num_free_blocks == (scheduler.kv_cache_manager.block_pool.num_gpu_blocks - 1)
 
     # NOTE(rob): just the ref count on blocks will be 0. The hash

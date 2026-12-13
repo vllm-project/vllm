@@ -551,7 +551,7 @@ class Scheduler(SchedulerInterface):
         self._aborted_kv_loads: set[str] = set()
         # Requests with an async KV load in progress or blocks held for a send.
         # Workers poll for finished transfers while it is non-empty.
-        self._kv_transfer_req_ids: set[str] = set()
+        self._kv_transfer_req_ids = self.kv_cache_manager.kv_transfer_req_ids
 
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
@@ -2802,6 +2802,11 @@ class Scheduler(SchedulerInterface):
             prefill_stats = None
             watermarking = None
             status_before_stop = request.status
+            can_cache = (
+                self.kv_cache_manager.enable_caching
+                and not output_is_stale
+                and status_before_stop == RequestStatus.RUNNING
+            )
 
             # Check for stop and update request status.
             if new_token_ids:
@@ -2809,17 +2814,12 @@ class Scheduler(SchedulerInterface):
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
                 )
-                if (
-                    not output_is_stale
-                    and status_before_stop == RequestStatus.RUNNING
-                    and (
-                        has_output_placeholders
-                        or self.num_spec_tokens > 0
-                        or (
-                            self.has_mamba_layers
-                            and not self.scheduler_config.async_scheduling
-                            and self.cache_config.enable_prefix_caching
-                        )
+                if can_cache and (
+                    has_output_placeholders
+                    or self.num_spec_tokens > 0
+                    or (
+                        self.has_mamba_layers
+                        and not self.scheduler_config.async_scheduling
                     )
                 ):
                     # Publish finalized states before retirement or completion.
@@ -2842,6 +2842,10 @@ class Scheduler(SchedulerInterface):
                 # a consumed prompt also means every item in it was encoded.
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
+
+            # A prefill chunk can complete checkpoints without sampling a token.
+            if can_cache:
+                self.kv_cache_manager.coordinator.cache_checkpoints(request)
 
             if new_token_ids and not self.structured_output_manager.accept_tokens(
                 request, new_token_ids
@@ -4128,6 +4132,7 @@ class Scheduler(SchedulerInterface):
             # This will cache the blocks iff caching is enabled.
             self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
 
+        self.kv_cache_manager.coordinator.cache_checkpoints(request)
         # DSV41 SWA bounded replay recomputes the tail of a hit loaded without
         # its window, or of a failed load, which may have lost it; the replay
         # covers the last token. Otherwise a full prompt hit re-computes that

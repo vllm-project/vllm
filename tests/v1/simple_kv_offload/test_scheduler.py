@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import pytest
 import torch
 
-from tests.v1.core.utils import uniform_spec
+from tests.v1.core.utils import get_free_blocks, uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import (
     as_single_stage,
@@ -3509,14 +3509,14 @@ def test_gpu_prefix_hit_refreshes_cpu_mamba_boundary() -> None:
     cpu_pool.free_blocks([*attention, *mamba])
     cpu_pool.free_blocks(newer)
 
-    lru_before = cpu_pool.free_block_queue.get_all_free_blocks()
+    lru_before = get_free_blocks(cpu_pool)
     assert sched.get_num_new_matched_tokens(req, 2 * block_size) == (0, False)
-    assert cpu_pool.free_block_queue.get_all_free_blocks() == lru_before
+    assert get_free_blocks(cpu_pool) == lru_before
     sched.update_state_after_alloc(
         req, KVCacheBlocks(blocks=([], [])), num_external_tokens=0
     )
 
-    lru_order = cpu_pool.free_block_queue.get_all_free_blocks()
+    lru_order = get_free_blocks(cpu_pool)
     assert lru_order[-3:] == [mamba[1], attention[1], attention[0]]
     assert lru_order.index(mamba[0]) < lru_order.index(newer[0])
 

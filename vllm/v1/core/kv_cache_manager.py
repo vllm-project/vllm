@@ -189,6 +189,12 @@ class KVCacheManager:
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
+        self.kv_transfer_req_ids: set[str] = set()
+        self._decode_state_managers = tuple(
+            m
+            for m in self.coordinator.single_type_managers
+            if isinstance(m, MambaManager) and m.keep_decode_resume_state
+        )
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -365,7 +371,9 @@ class KVCacheManager:
             and self.enable_kv_cache_events
             and getattr(request, "kv_cache_report_mode", "incremental") == "full"
         ):
-            self.coordinator.emit_cached_block_events(request, computed_blocks)
+            self.coordinator.emit_cached_block_events(
+                request, computed_blocks, num_new_computed_tokens
+            )
 
         # The junction to pin is where the lagging sparse-retention group stops
         # (``num_new_computed_tokens``) plus the uncached shared prefix -- i.e.
@@ -426,6 +434,28 @@ class KVCacheManager:
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
+
+    def _reclaim_decode_states(self, needed: int, *, admission: bool = False) -> int:
+        """Drop retained decode checkpoints before preempting running requests."""
+        # On admission, leave room for a decode step (one state per group
+        # and one more block). A running request can use the last spare.
+        reserve = len(self._decode_state_managers) + 1 if admission else 0
+        candidates: dict[str, list[MambaManager]] = {}
+        for manager in self._decode_state_managers:
+            for request_id in manager.reclaimable_decode_states():
+                if request_id not in self.kv_transfer_req_ids:
+                    candidates.setdefault(request_id, []).append(manager)
+        if sum(map(len, candidates.values())) < needed + reserve:
+            return 0
+
+        # Once a checkpoint loses a group, the other states cannot resume it.
+        blocks = []
+        for request_id, managers in candidates.items():
+            blocks.extend(m.pop_decode_state(request_id) for m in managers)
+            if len(blocks) >= needed:
+                break
+        self.block_pool.free_blocks(blocks)
+        return len(blocks)
 
     def allocate_slots(
         self,
@@ -604,22 +634,19 @@ class KVCacheManager:
                 required_blocks - self.block_pool.get_num_free_blocks()
             )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
-                return None
+                if not self._reclaim_decode_states(
+                    full_sequence_shortfall, admission=True
+                ):
+                    return None
+                full_sequence_shortfall = 0
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
         num_tokens_need_slot = min(
             num_tokens_main_model + num_lookahead_tokens, self.max_model_len
         )
 
-        # Free the blocks that are skipped during the attention computation
-        # (e.g., tokens outside the sliding window).
-        # We can do this even if we cannot schedule this request due to
-        # insufficient free blocks.
-        # Should call this function before allocating new blocks to reduce
-        # the number of evicted blocks.
-        # Free on the processed-token basis: in-flight steps' attention windows
-        # still read blocks below the optimistic boundary, and rejected spec
-        # tokens can roll it back.
+        # Even a failed allocation can release skipped blocks. Only retire
+        # processed tokens, since in-flight steps can still read their windows.
         self.coordinator.remove_skipped_blocks(
             request.request_id,
             max(0, total_computed_tokens - request.num_in_flight_tokens),
@@ -646,6 +673,8 @@ class KVCacheManager:
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
             deficit = max(deficit, full_sequence_shortfall)
+        if deficit > 0 and request.status == RequestStatus.RUNNING:
+            deficit -= self._reclaim_decode_states(deficit)
         # Blocks taken by the hook could evict this request's untouched hits.
         if deficit > 0 and (
             self.reclaim_blocks is None
@@ -662,6 +691,9 @@ class KVCacheManager:
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
+            if num_new_computed_tokens:
+                end = num_local_computed_tokens // self.block_pool.hash_block_size
+                self.block_pool.checkpoint_cache.touch(request.block_hashes[end - 1])
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
             self.coordinator.allocate_new_computed_blocks(

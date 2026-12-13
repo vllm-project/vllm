@@ -16,7 +16,10 @@ from vllm.distributed.kv_events import (
     BlockStored,
     KVCacheEvent,
 )
-from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    get_offload_candidates,
+    yield_req_data,
+)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
@@ -615,34 +618,30 @@ class SimpleCPUOffloadScheduler:
         list[str],
         list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None,
     ]:
-        """Offload cached GPU blocks near eviction.
-
-        Walks the GPU free queue from its head, counting blocks that are
-        free-or-offloaded (safe for the allocator to evict). Stops when
-        target_free blocks are covered or CPU capacity is reached.
-        """
+        """Offload cached GPU blocks near eviction up to available CPU capacity."""
         gpu_pool = self._gpu_block_pool
         if gpu_pool is None or self._target_free <= 0:
             return [], [], [], None
 
-        free_queue = gpu_pool.free_block_queue
         cpu_pool = self.cpu_block_pool
         num_cpu_free = cpu_pool.get_num_free_blocks()
+        if not num_cpu_free:
+            return [], [], [], None
 
         gpu_ids: list[int] = []
 
-        for covered, node in enumerate(free_queue.iter_blocks_after(None)):
-            if covered >= self._target_free or len(gpu_ids) >= num_cpu_free:
+        for block in get_offload_candidates(gpu_pool, self._target_free):
+            if len(gpu_ids) >= num_cpu_free:
                 break
 
-            bhash = node.block_hash
+            bhash = block.block_hash
 
             if (
                 bhash is not None
-                and not node.is_null
+                and not block.is_null
                 and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
             ):
-                gpu_ids.append(node.block_id)
+                gpu_ids.append(block.block_id)
 
         # Batch-allocate CPU blocks.
         if gpu_ids:

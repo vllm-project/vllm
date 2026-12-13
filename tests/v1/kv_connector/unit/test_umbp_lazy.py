@@ -12,7 +12,7 @@ import pytest
 import torch
 
 import vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler as umbp_scheduler
-from tests.v1.core.utils import new_kv_cache_group
+from tests.v1.core.utils import get_free_blocks, new_kv_cache_group
 from tests.v1.kv_connector.umbp_test_utils import (
     _hybrid_kv_cache_config,
     _kv_cache_config,
@@ -150,16 +150,12 @@ def _key(scheduler, request: Request, index: int = 0) -> str:
 
 
 def _free_queue(pool: BlockPool) -> list[int]:
-    return [block.block_id for block in pool.free_block_queue.iter_blocks_after(None)]
+    return [block.block_id for block in get_free_blocks(pool)]
 
 
 def _take_empty_blocks(pool: BlockPool) -> None:
     """Allocate every uncached free block, as a busy engine would."""
-    empty = [
-        block
-        for block in pool.free_block_queue.iter_blocks_after(None)
-        if block.block_hash is None
-    ]
+    empty = [block for block in get_free_blocks(pool) if block.block_hash is None]
     pool.get_new_blocks(len(empty))
 
 

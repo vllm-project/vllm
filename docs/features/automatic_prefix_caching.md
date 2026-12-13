@@ -37,11 +37,11 @@ Under sparse retention, vLLM saves the last complete decode checkpoint before re
 
 A follow-up turn can resume there only if every group has the state it needs, including the full sliding window. If any required block has already been recycled, lookup falls back to an earlier complete prefix.
 
-### Superseded Mamba state eviction
+### Checkpoint eviction
 
-When a conversation advances, vLLM prefers to reclaim older checkpoints before the most recent turn and its immediate predecessor. This gives a retry that changes the last turn a chance to reuse the previous one. Branch points also get priority because several continuations may reuse them.
+With sparse retention, vLLM prefers to reclaim older checkpoints before the most recent turn and its immediate predecessor. This gives a retry that changes the last turn a chance to reuse the previous one. Branch points also get priority because several continuations may reuse them.
 
-Under memory pressure, vLLM can evict several free blocks belonging to one completed prefix together. It preserves blocks that another cached prefix still needs. These preferences do not reserve capacity. If no eligible prefix can supply blocks, allocation falls back to the free block queue. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
+vLLM uses free blocks before evicting cached prefixes. When it retires a checkpoint, blocks needed by other checkpoints remain available for reuse. Under pressure, it can also release a previous decode state retained for a future turn once the running request and any transfers no longer need it. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
 
 ### FlashInfer ReplaySSM
 

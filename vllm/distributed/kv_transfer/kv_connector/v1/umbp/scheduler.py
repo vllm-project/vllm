@@ -15,6 +15,7 @@ from typing import Any, cast
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
+from vllm.distributed.kv_transfer.kv_connector.utils import get_offload_candidates
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -90,26 +91,6 @@ def _decode_lazy_block_hash(
     group_id = get_group_id(block_hash_with_group)
     block_hash = get_block_hash(block_hash_with_group)
     return group_id, block_hash, codec.key(block_hash, group_id)
-
-
-def _free_to_cached_front(pool: BlockPool, block_ids: Sequence[int]) -> None:
-    """Free blocks so they are the first cached blocks the pool evicts.
-
-    Core keeps uncached blocks at the front of the free queue, to be reused
-    first. `evict_first` alone would put these blocks ahead of them and drop a
-    prefix-cache hit while empty blocks are still free.
-    """
-    queue = pool.free_block_queue
-    uncached = 0
-    for block in queue.iter_blocks_after(None):
-        if block.block_hash is not None:
-            break
-        uncached += 1
-    front = queue.popleft_n(uncached)
-    pool.free_blocks(
-        (pool.blocks[block_id] for block_id in block_ids), evict_first=True
-    )
-    queue.prepend_n(front)
 
 
 @dataclass(slots=True)
@@ -1013,7 +994,7 @@ class UMBPStoreConnectorScheduler:
         observed_keys: set[str] = set()
         expanded_chains: dict[int, int] = {}
         visited_by_group: dict[int, int] = {}
-        unhashed = 0
+        unhashed = pool.get_num_uncached_free_blocks(self._lazy_target_blocks)
         walked: list[KVCacheBlock] = []
         window_position: dict[int, int] = {}
         in_flight_keys = {
@@ -1042,9 +1023,8 @@ class UMBPStoreConnectorScheduler:
             seen_keys.add(key)
             candidates.append((block, key, group_id, block_hash))
 
-        for covered, block in enumerate(pool.free_block_queue.iter_blocks_after(None)):
-            if covered >= self._lazy_target_blocks:
-                break
+        blocks = get_offload_candidates(pool, self._lazy_target_blocks)
+        for covered, block in enumerate(blocks):
             if block.is_null or block.block_hash is None:
                 unhashed += 1
                 continue
@@ -1109,7 +1089,7 @@ class UMBPStoreConnectorScheduler:
             "UMBP lazy scan target=%d free=%d unhashed=%d walked=%d "
             "keys_by_group=%s candidates=%d",
             self._lazy_target_blocks,
-            getattr(pool.free_block_queue, "num_free_blocks", -1),
+            pool.get_num_free_blocks(),
             unhashed,
             len(walked),
             tuple(sorted(visited_by_group.items())),
@@ -1851,7 +1831,10 @@ class UMBPStoreConnectorScheduler:
                 )
                 if event.lazy_window_block_ids:
                     # These were picked because they were next to be evicted.
-                    _free_to_cached_front(pool, event.lazy_window_block_ids)
+                    pool.free_blocks(
+                        (pool.blocks[i] for i in event.lazy_window_block_ids),
+                        evict_first=True,
+                    )
             if self.enable_kv_cache_events:
                 self._queue_event_objects(event)
         self._reconcile_kv_events()
