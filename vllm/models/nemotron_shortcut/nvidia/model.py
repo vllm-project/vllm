@@ -709,13 +709,8 @@ class NemotronShortcutTextModel(nn.Module):
             self.sdsa_buffers = allocate_sdsa_buffers(vllm_config, config.index_topk)
 
         # The replay cursors that every GDP layer shares under --use-replayssm.
-        # Prefix caching moves and saves states from cursors committed right
-        # after sampling; without it the commit stays in the forward's graph.
-        cache_config = vllm_config.cache_config
         self.gdp_replay_trackers = (
-            GdpReplayTrackers(commit_after_sampling=cache_config.enable_prefix_caching)
-            if cache_config.use_replayssm
-            else None
+            GdpReplayTrackers() if vllm_config.cache_config.use_replayssm else None
         )
 
         def get_layer(prefix: str):

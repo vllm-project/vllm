@@ -53,60 +53,6 @@ def _reference_commit(base, hist_len, bank, prev_query_len, accepted, modulus):
     return base, hist_len + accepted, bank
 
 
-def test_commit_follows_the_op_contract_over_many_steps():
-    generator = torch.Generator().manual_seed(0)
-    modulus, tokens = 12, 8
-    trackers = _bound_trackers(NUM_BLOCKS, modulus)
-    slots = torch.tensor([3, 5, 9], dtype=torch.int32)
-    expected = {int(s): (0, 0, 0) for s in slots}
-    prev_query_len = {int(s): 0 for s in slots}
-    for _ in range(200):
-        query_lens = torch.randint(1, tokens + 1, (3,), generator=generator)
-        accepted = torch.minimum(
-            torch.randint(1, tokens + 1, (3,), generator=generator),
-            torch.tensor([max(prev_query_len[int(s)], 1) for s in slots]),
-        )
-        base, hist_len, bank = trackers.commit(slots, accepted, query_lens)
-        for row, slot in enumerate(slots.tolist()):
-            expected[slot] = _reference_commit(
-                *expected[slot], prev_query_len[slot], int(accepted[row]), modulus
-            )
-            prev_query_len[slot] = int(query_lens[row])
-            assert (int(base[row]), int(hist_len[row]), int(bank[row])) == (
-                expected[slot]
-            )
-            # The op's bounds: banked history fits one bank of 8 + T slots.
-            assert int(hist_len[row]) <= 8 + tokens
-            assert 0 <= int(base[row]) < modulus
-
-
-def test_commit_skips_reset_blocks_and_records_query_lengths():
-    trackers = _bound_trackers(NUM_BLOCKS, 4)
-    trackers.hist_len[2], trackers.prev_query_len[2] = 5, 4
-    trackers.hist_len[3], trackers.prev_query_len[3] = 5, 4
-    trackers.reset(torch.tensor([3], dtype=torch.int32))
-
-    slots = torch.tensor([2, 3], dtype=torch.int32)
-    _, hist_len, _ = trackers.commit(
-        slots, torch.tensor([2, 2]), torch.tensor([4, 1], dtype=torch.int32)
-    )
-
-    assert hist_len.tolist() == [7, 0]
-    assert trackers.prev_query_len[slots.long()].tolist() == [4, 1]
-
-
-def test_padding_rows_touch_only_the_null_block():
-    trackers = _bound_trackers(NUM_BLOCKS, 4)
-    trackers.hist_len[1:] = 3
-    trackers.prev_query_len[1:] = 2
-    before = trackers.hist_len[1:].clone()
-
-    trackers.commit(torch.zeros(4, dtype=torch.int32), torch.ones(4), torch.ones(4))
-    trackers.reset(torch.zeros(4, dtype=torch.int32))
-
-    assert torch.equal(trackers.hist_len[1:], before)
-
-
 def _publishing_step():
     """Trackers after a planned step of six decode rows, in three layers (two
     in group A, one in group B, so block ids differ per group, and an
@@ -115,7 +61,6 @@ def _publishing_step():
     (base, hist_len, bank), tokens run, tokens kept, tokens computed after
     the step, and the step's live column."""
     trackers = GdpReplayTrackers()
-    trackers.commit_after_sampling = True
     for layer in range(3):
         trackers.register(f"layer{layer}")
     trackers.bind(torch.zeros(40, 12, 4))
@@ -197,14 +142,6 @@ def test_the_commit_after_sampling_publishes_crossed_block_boundaries():
     assert trackers.trackers[:, 13].tolist() == [1, 3, 0, 0]
     assert trackers.trackers[:, 14].tolist() == [0, 5, 0, 0]
     assert trackers.trackers[:, 15].tolist() == [0, 4, 0, 0]
-
-
-def test_only_the_commit_after_sampling_can_publish():
-    trackers, publish, num_sampled = _publishing_step()
-    trackers.commit_after_sampling = False
-
-    with pytest.raises(RuntimeError, match="after sampling"):
-        trackers.commit_sampled(num_sampled, 7, publish)
 
 
 def _flashinfer_gdp_conv_replay_materialize(
@@ -322,7 +259,6 @@ def _migrating_step(pools: bool = True):
     A's plus 20. Per batch row: group A's columns, and the request's column
     of the last step and of this one."""
     trackers = GdpReplayTrackers()
-    trackers.commit_after_sampling = True
     for layer in range(3):
         trackers.register(f"layer{layer}")
     trackers.bind(torch.zeros(40, 12, 4))
@@ -386,14 +322,6 @@ def test_a_request_that_changes_blocks_takes_its_state_along():
             for src, dst in [(4, 5), (7, 6), (16, 17), (16, 18)]:
                 want[dst + offset] = old[src + offset]
             assert torch.equal(state, want), (layer, state)
-
-
-def test_only_the_commit_after_sampling_can_migrate():
-    trackers, step = _migrating_step(pools=False)
-    trackers.commit_after_sampling = False
-
-    with pytest.raises(RuntimeError, match="after sampling"):
-        trackers.migrate(*step)
 
 
 def test_every_gdp_layer_needs_a_kv_cache_group():
@@ -690,14 +618,13 @@ def test_the_forwards_first_layer_plans_every_group():
     trackers = _bound_trackers(NUM_BLOCKS, 8)
     groups = [SimpleNamespace(), SimpleNamespace()]
     loc = torch.tensor([0, 4, 5], dtype=torch.int32)
-    steps = trackers.commit_step(
+    steps = trackers.plan_step(
         groups,
         [
             torch.tensor([5, 7], dtype=torch.int32),
             torch.tensor([2, 9], dtype=torch.int32),
         ],
         loc,
-        torch.ones(2, dtype=torch.int32),
         tokens=4,
         padded=3,
         num_rows=5,
@@ -721,16 +648,17 @@ def test_the_cursors_live_at_the_first_groups_blocks():
         torch.tensor([9], dtype=torch.int32),
     )
     for _ in range(3):
-        trackers.commit_step(
+        trackers.plan_step(
             [SimpleNamespace(), SimpleNamespace()],
             [first, second],
             torch.tensor([0, 4], dtype=torch.int32),
-            torch.tensor([2], dtype=torch.int32),
             tokens=4,
             padded=1,
             num_rows=4,
         )
-    assert trackers.hist_len[5] == 4 and trackers.prev_query_len[5] == 4
+        assert trackers.prev_query_len[5] == 4
+        trackers.commit_sampled(torch.tensor([2], dtype=torch.int32), 1)
+    assert trackers.hist_len[5] == 6 and trackers.prev_query_len[5] == 0
     assert not trackers.trackers[:, 9].any()
 
 
@@ -742,11 +670,10 @@ def test_every_planned_input_starts_16_byte_aligned(padded):
     for layer in range(3):
         trackers.register(f"layer{layer}")
     trackers.bind(torch.zeros(NUM_BLOCKS, 8, 4))
-    steps = trackers.commit_step(
+    steps = trackers.plan_step(
         [SimpleNamespace() for _ in range(3)],
         [torch.tensor([5 + g], dtype=torch.int32) for g in range(3)],
         torch.tensor([0, 4], dtype=torch.int32),
-        torch.ones(1, dtype=torch.int32),
         tokens=4,
         padded=padded,
         num_rows=4,
@@ -774,23 +701,21 @@ class _Pool:
         self.free.insert(0, block)
 
 
-@pytest.mark.parametrize("after_sampling", [False, True], ids=["forward", "sampled"])
 @pytest.mark.parametrize("seed", [0, 1, 2])
 @pytest.mark.parametrize("num_groups,tokens", [(4, 4), (4, 8), (3, 2), (1, 4)])
 def test_every_group_gets_its_requests_cursors_over_many_steps(
-    seed, num_groups, tokens, after_sampling
+    seed, num_groups, tokens
 ):
     """Requests arrive (every group resets its new blocks, as the prefill
     does), finish and free blocks that later go to any group, sit out steps and
     change batch order; ragged windows and padding rows. Every group's plan
-    carries its own blocks and the request's cursors by the op's rule, whether
-    a step is committed at the next forward or right after sampling (the
-    runner then passes every batch row, prefill rows after the planned ones)."""
+    carries its own blocks and the request's cursors by the op's rule, each
+    step committed right after sampling (the runner passes every batch row,
+    prefill rows after the planned ones)."""
     rng = random.Random(seed)
     modulus = 4 + 4 * ((tokens + 3) // 4)
     num_blocks = 1 + num_groups * 24
     trackers = _bound_trackers(num_blocks, modulus)
-    trackers.commit_after_sampling = after_sampling
     pool = _Pool(num_blocks, rng)
     live: dict[int, dict] = {}
     next_request = 0
@@ -821,7 +746,7 @@ def test_every_group_gets_its_requests_cursors_over_many_steps(
         loc = torch.zeros(batch + 1, dtype=torch.int32)
         loc[1:] = torch.tensor(valid).cumsum(0)
         padded = batch + rng.choice([0, 0, 1, 3])
-        steps = trackers.commit_step(
+        steps = trackers.plan_step(
             [SimpleNamespace() for _ in range(num_groups)],
             [
                 torch.tensor(
@@ -830,18 +755,16 @@ def test_every_group_gets_its_requests_cursors_over_many_steps(
                 for g in range(num_groups)
             ],
             loc,
-            torch.tensor(accepted, dtype=torch.int32),
             tokens,
             padded,
             int(loc[-1]),
         )
         kept = [rng.randint(1, v) for v in valid]
-        if after_sampling:
-            prefill_rows = rng.choice([0, 2])
-            trackers.commit_sampled(
-                torch.tensor(kept + [7] * prefill_rows, dtype=torch.int32),
-                batch + prefill_rows,
-            )
+        prefill_rows = rng.choice([0, 2])
+        trackers.commit_sampled(
+            torch.tensor(kept + [7] * prefill_rows, dtype=torch.int32),
+            batch + prefill_rows,
+        )
         for row, request in enumerate(requests):
             state = live[request]
             state["expected"] = _reference_commit(
@@ -918,9 +841,9 @@ def test_gate_params_are_the_loaded_parameters(forward_context):
 def test_spec_rows_take_whole_in_proj_rows(forward_context, fake_op):
     first, second = _replay_group(num_spec=3)
     trackers = first.gdp_replay_trackers
-    # Block 5 committed 3 tokens last step; block 7 is due to flush.
-    trackers.base[5], trackers.hist_len[5], trackers.prev_query_len[5] = 1, 3, 4
-    trackers.base[7], trackers.hist_len[7], trackers.prev_query_len[7] = 2, 9, 4
+    # The op reads the cursors the last commit left.
+    trackers.base[5], trackers.hist_len[5] = 1, 3
+    trackers.base[7], trackers.hist_len[7], trackers.ring_bank[7] = 2, 9, 1
     metadata = _spec_metadata([5, 7], [4, 4], [2, 3], num_spec=3)
     projected = _projected(8)
 
@@ -943,9 +866,8 @@ def test_spec_rows_take_whole_in_proj_rows(forward_context, fake_op):
         assert x.shape == (8, 704 * HEADS) and ab.shape == (8, 4 * HEADS)
         assert x.stride() == ab.stride() == projected.stride()
         assert slots.tolist() == [5, 7] and args[10] is slots
-        # Block 5: 3 + 2 accepted; block 7 flushed: base 2 + 9 mod 8 rows, bank 1.
-        assert base.tolist() == [1, 3]
-        assert hist_len.tolist() == [5, 3]
+        assert base.tolist() == [1, 2]
+        assert hist_len.tolist() == [3, 9]
         assert kwargs["hist_bank"].tolist() == [0, 1]
         assert valid_len.tolist() == [4, 4]
         assert kwargs["null_block_id"] == 0 and kwargs["zero_inactive_out"]
@@ -957,8 +879,8 @@ def test_spec_rows_take_whole_in_proj_rows(forward_context, fake_op):
         # The op starts under in_proj's tail, and out_proj may start its
         # prologue while the op finishes.
         assert kwargs["pdl"] and kwargs["launch_dependents"]
-    # The second layer read the committed trackers without committing again.
-    assert trackers.hist_len[[5, 7]].tolist() == [5, 3]
+    # The forward only reads the cursors; the runner commits after sampling.
+    assert trackers.hist_len[[5, 7]].tolist() == [3, 9]
     assert torch.equal(core_out.flatten(), torch.arange(8 * HEADS * 64).to(core_out))
 
 
@@ -977,12 +899,10 @@ def test_ragged_windows_are_padded_for_the_op(forward_context, fake_op):
     assert torch.equal(core_out, full[[0, 1, 2, 3, 4]])
 
 
-@pytest.mark.parametrize("accepted,hist_len", [(None, 3), (2, 4)])
-def test_decode_and_prefill_rows_without_spec(
-    forward_context, fake_op, monkeypatch, accepted, hist_len
-):
-    """A plain decode row commits what its previous step accepted: one token
-    without drafts (no counts in the metadata), else the given count."""
+def test_decode_and_prefill_rows_without_spec(forward_context, fake_op, monkeypatch):
+    """A step with no drafts: the decode row replays from its cursors, the
+    prefill row starts its block over."""
+    hist_len = 2
     first, _ = _replay_group(num_spec=0)
     trackers = first.gdp_replay_trackers
     trackers.hist_len[7], trackers.prev_query_len[7] = 4, 1
@@ -1005,11 +925,9 @@ def test_decode_and_prefill_rows_without_spec(
         prefill_query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
         prefill_state_indices=torch.tensor([7], dtype=torch.int32),
         prefill_has_initial_state=torch.tensor([False]),
-        num_accepted_tokens=(
-            None if accepted is None else torch.tensor([accepted, 1], dtype=torch.int32)
-        ),
+        num_accepted_tokens=None,
     )
-    trackers.hist_len[5], trackers.prev_query_len[5] = 2, 1
+    trackers.hist_len[5] = hist_len
     projected = _projected(4)
 
     core_out = _run(first, metadata, projected)
@@ -1242,13 +1160,13 @@ def test_one_plan_per_step_serves_every_group_and_layer(forward_context, monkeyp
     ]
     _bind(mixers)
     plans = []
-    real_commit_step = trackers.commit_step
+    real_plan_step = trackers.plan_step
 
     def counted(*args, **kwargs):
         plans.append(1)
-        return real_commit_step(*args, **kwargs)
+        return real_plan_step(*args, **kwargs)
 
-    monkeypatch.setattr(trackers, "commit_step", counted)
+    monkeypatch.setattr(trackers, "plan_step", counted)
     previous_seeds: set[int] = set()
     for step in range(6):
         metadatas = [

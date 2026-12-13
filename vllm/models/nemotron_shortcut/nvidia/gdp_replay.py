@@ -19,14 +19,14 @@ group. They are kept once, at the request's block in the first group (the
 group of the model's first GDP layer); block ids are unique across groups, so
 that column belongs to the request alone.
 
-Each step, one kernel commits the previous step and plans this step's op
-inputs for every group (`GdpReplayStep`). The model launches it at the start
-of its forward, before any in_proj, so no layer's in_proj -> replay op PDL
-chain has it in between; a GDP layer that runs without that plan makes it
-itself. Every GDP layer reads its group's plan. The same launch draws the step's
-stochastic-rounding seeds, one per GDP layer. The commit sits in the forward,
-where the attention metadata carries the previous step's accepted counts, so
-the bookkeeping stays inside a captured CUDA graph.
+Each step, one kernel plans the op inputs for every group (`GdpReplayStep`)
+and draws the step's stochastic-rounding seeds, one per GDP layer. The model
+launches it at the start of its forward, before any in_proj, so no layer's
+in_proj -> replay op PDL chain has it in between; a GDP layer that runs
+without that plan makes it itself. After sampling, the model runner commits
+the step's accepted counts (`commit_sampled`) and, with prefix caching,
+publishes states at block boundaries; before the next forward it moves
+requests that changed blocks (`migrate`).
 """
 
 from collections.abc import Callable, Mapping, Sequence
@@ -107,18 +107,15 @@ def _copy_slots(
 @triton.jit(
     do_not_specialize=[
         "st0", "st1", "st2", "st3", "st4", "st5", "st6", "st7",
-        "out_stride", "batch", "padded", "write_dst",
+        "capacity", "out_stride", "batch", "padded", "write_dst",
     ]
 )  # fmt: skip
-def _commit_step_kernel(
+def _plan_step_kernel(
     sp0, st0, sp1, st1, sp2, st2, sp3, st3,
     sp4, st4, sp5, st5, sp6, st6, sp7, st7,
     loc_ptr,
-    accepted_ptr,
-    base_ptr,
-    hist_ptr,
-    bank_ptr,
-    prev_ptr,
+    trackers_ptr,
+    capacity,
     plan_ptr,
     slots_out_ptr,
     out_stride,
@@ -130,31 +127,26 @@ def _commit_step_kernel(
     step_batch_ptr,
     batch,
     padded,
-    modulus,
     NUM_GROUPS: tl.constexpr,
-    COMMIT: tl.constexpr,
-    COMMIT_NOW: tl.constexpr,
+    FIRST_CHUNK: tl.constexpr,
     NUM_SEEDS: tl.constexpr,
     SEED_BLOCK: tl.constexpr,
     TOKENS: tl.constexpr,
     TOKEN_BLOCK: tl.constexpr,
-    FLUSH_MIN: tl.constexpr,
     NULL_BLOCK_ID: tl.constexpr,
     BLOCK: tl.constexpr,
 ):  # fmt: skip
-    """`GdpReplayTrackers.commit` and the step's op inputs for up to 8
-    KV-cache groups, whose slot columns are sp0..sp7 (strides st0..st7). With
-    COMMIT (the first chunk of groups), it also commits the cursors at group
-    0's slots, writes the shared plan rows (valid_len, base, hist_len,
-    ring_bank) at plan_ptr, the ragged-window map if `write_dst`, and draws
-    the step's NUM_SEEDS seeds. Group g's slots go to slots_out_ptr + g *
-    out_stride. Without COMMIT_NOW the previous step was already committed
-    after sampling (`commit_sampled`): it only plans, and records the step's
-    rows for that commit at step_slots_ptr / step_batch_ptr."""
+    """The step's op inputs for up to 8 KV-cache groups, whose slot columns
+    are sp0..sp7 (strides st0..st7). With FIRST_CHUNK (the first 8 groups),
+    it also writes the shared plan rows (valid_len, base, hist_len, ring_bank)
+    at plan_ptr, the ragged-window map if `write_dst`, and the step's NUM_SEEDS
+    seeds, and records the step's rows at step_slots_ptr / step_batch_ptr for
+    the commit after sampling (`commit_sampled`). Group g's slots go to
+    slots_out_ptr + g * out_stride."""
     rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = rows < batch
     inside = rows < padded
-    if COMMIT:
+    if FIRST_CHUNK:
         if tl.program_id(0) == 0:
             # Fresh seeds every step: Philox of a per-process key at offsets
             # step * NUM_SEEDS + i, so no seed repeats across steps or layers.
@@ -167,26 +159,14 @@ def _commit_step_kernel(
             tl.store(seeds_ptr + 2 * i, seeds, mask=i < NUM_SEEDS)
         start = tl.load(loc_ptr + rows, mask=live, other=0)
         valid = tl.load(loc_ptr + rows + 1, mask=live, other=0) - start
-        if COMMIT_NOW:
-            accepted = tl.load(accepted_ptr + rows, mask=live, other=0)
         slot = tl.load(sp0 + rows * st0, mask=live, other=NULL_BLOCK_ID).to(tl.int64)
-        base = tl.load(base_ptr + slot, mask=live, other=0)
-        hist = tl.load(hist_ptr + slot, mask=live, other=0)
-        bank = tl.load(bank_ptr + slot, mask=live, other=0)
-        if COMMIT_NOW:
-            committed = tl.load(prev_ptr + slot, mask=live, other=0) > 0
-            flush = committed & (hist >= FLUSH_MIN)
-            base = tl.where(flush, (base + hist) % modulus, base)
-            bank = tl.where(flush, bank ^ 1, bank)
-            hist = tl.where(committed, tl.where(flush, 0, hist) + accepted, hist)
-            tl.store(base_ptr + slot, base, mask=live)
-            tl.store(hist_ptr + slot, hist, mask=live)
-            tl.store(bank_ptr + slot, bank, mask=live)
-        else:
-            tl.store(step_slots_ptr + rows, slot.to(tl.int32), mask=live)
-            if tl.program_id(0) == 0:
-                tl.store(step_batch_ptr, batch)
-        tl.store(prev_ptr + slot, valid, mask=live)
+        base = tl.load(trackers_ptr + slot, mask=live, other=0)
+        hist = tl.load(trackers_ptr + capacity + slot, mask=live, other=0)
+        bank = tl.load(trackers_ptr + 2 * capacity + slot, mask=live, other=0)
+        tl.store(step_slots_ptr + rows, slot.to(tl.int32), mask=live)
+        if tl.program_id(0) == 0:
+            tl.store(step_batch_ptr, batch)
+        tl.store(trackers_ptr + 3 * capacity + slot, valid, mask=live)
         tl.store(plan_ptr + rows, valid, mask=inside)
         tl.store(plan_ptr + out_stride + rows, base, mask=inside)
         tl.store(plan_ptr + 2 * out_stride + rows, hist, mask=inside)
@@ -595,7 +575,7 @@ class GdpReplayTrackers:
     """The replay cursors of every request, sized when the cache binds, and
     the step's stochastic-rounding seeds, one per GDP layer."""
 
-    def __init__(self, commit_after_sampling: bool = False) -> None:
+    def __init__(self) -> None:
         self.trackers = torch.empty(4, 0, dtype=torch.int32)
         """base, hist_len, ring_bank and prev_query_len, one row each, so a
         reset is one kernel."""
@@ -616,12 +596,6 @@ class GdpReplayTrackers:
         self._group_layers: list[str] | None = None
         """One layer per KV-cache group, the first layer's group first."""
         self._no_dst = torch.empty(1, dtype=torch.int64)
-        self.commit_after_sampling = commit_after_sampling
-        """Commit each step right after sampling (`commit_sampled`, called by
-        the model runner) instead of at the start of the next forward, as
-        prefix caching needs: its migration and publish read committed
-        cursors. Otherwise the commit in the forward costs less: it runs in the
-        step's CUDA graph, with no launch of its own."""
         self.step_slots = torch.zeros(0, dtype=torch.int32)
         """The last plan's slot per row (first group), for `commit_sampled`."""
         self.step_batch = torch.zeros(1, dtype=torch.int32)
@@ -793,62 +767,23 @@ class GdpReplayTrackers:
         copies it to the device with a blocking memcpy."""
         self.trackers.index_fill_(1, slots.long(), 0)
 
-    def commit(
-        self,
-        slots: torch.Tensor,
-        num_accepted: torch.Tensor,
-        query_lens: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Apply the previous step's accepted counts at the requests' `slots`
-        and record this step's query lengths. Returns this step's `base`,
-        `hist_len` and `ring_bank` per row, the op's inputs. The PyTorch
-        reference of `_commit_step_kernel`, and its CPU path.
-
-        `num_accepted[r]` is the number of tokens row r kept from its previous
-        step (accepted drafts plus the target token); it is ignored for blocks
-        with nothing to commit.
-        """
-        index = slots.long()
-        base = self.base[index]
-        hist_len = self.hist_len[index]
-        ring_bank = self.ring_bank[index]
-        committed = self.prev_query_len[index] > 0
-
-        flush = committed & (hist_len >= FLUSH_MIN)
-        base = torch.where(flush, (base + hist_len) % self.base_modulus, base)
-        ring_bank = ring_bank ^ flush.to(ring_bank.dtype)
-        hist_len = torch.where(
-            committed,
-            torch.where(flush, 0, hist_len) + num_accepted.to(hist_len.dtype),
-            hist_len,
-        )
-
-        self.base[index] = base
-        self.hist_len[index] = hist_len
-        self.ring_bank[index] = ring_bank
-        self.prev_query_len[index] = query_lens.to(torch.int32)
-        return base, hist_len, ring_bank
-
-    def commit_step(
+    def plan_step(
         self,
         metadatas: Sequence[object],
         slots: Sequence[torch.Tensor],
         query_start_loc: torch.Tensor,
-        num_accepted: torch.Tensor,
         tokens: int,
         padded: int,
         num_rows: int,
     ) -> list[GdpReplayStep]:
-        """Commit the previous step and plan this step's op inputs for every
-        KV-cache group, `padded` rows of `tokens`-wide windows over `num_rows`
-        scheduled tokens; group g's slots are `slots[g]` (the first group's
-        hold the cursors). Called once per step, by the model's planning op or
-        else the forward's first GDP layer; each group's plan is kept on its
-        metadata for its layers."""
+        """Plan this step's op inputs for every KV-cache group, `padded` rows
+        of `tokens`-wide windows over `num_rows` scheduled tokens; group g's
+        slots are `slots[g]` (the first group's hold the cursors). Called once
+        per step, by the model's planning op or else the forward's first GDP
+        layer; each group's plan is kept on its metadata for its layers."""
         num_groups = len(slots)
         batch = slots[0].size(0)
         loc = query_start_loc[: batch + 1].contiguous()
-        num_accepted = num_accepted.contiguous()
         device = slots[0].device
         # valid_len, base, hist_len, ring_bank, then each group's slots: rows
         # of one allocation, each starting 16-B aligned as gdp_conv_replay
@@ -860,21 +795,14 @@ class GdpReplayTrackers:
             torch.empty(num_rows, dtype=torch.int64, device=device) if ragged else None
         )
         if device.type == "cuda":
-            self._launch(slots, loc, num_accepted, out, row, dst, tokens, batch, padded)
+            self._launch(slots, loc, out, row, dst, tokens, batch, padded)
         else:
             valid = (loc[1:] - loc[:-1]).to(torch.int32)
-            if self.commit_after_sampling:
-                index = slots[0].long()
-                committed = (
-                    self.base[index],
-                    self.hist_len[index],
-                    self.ring_bank[index],
-                )
-                self.prev_query_len[index] = valid
-                self.step_slots[:batch] = slots[0]
-                self.step_batch[0] = batch
-            else:
-                committed = self.commit(slots[0].contiguous(), num_accepted, valid)
+            index = slots[0].long()
+            committed = (self.base[index], self.hist_len[index], self.ring_bank[index])
+            self.prev_query_len[index] = valid
+            self.step_slots[:batch] = slots[0]
+            self.step_batch[0] = batch
             out.zero_()
             for tensor, live in zip(out[:4], (valid, *committed), strict=True):
                 tensor[:batch] = live
@@ -909,8 +837,8 @@ class GdpReplayTrackers:
             steps.append(step)
         return steps
 
-    def _launch(self, slots, loc, num_accepted, out, row, dst, tokens, batch, padded):
-        """`_commit_step_kernel` over every group: one launch for up to 8
+    def _launch(self, slots, loc, out, row, dst, tokens, batch, padded):
+        """`_plan_step_kernel` over every group: one launch for up to 8
         groups, one more per further 8."""
         block = 128
         num_seeds = self.seeds.size(0)
@@ -922,14 +850,11 @@ class GdpReplayTrackers:
                 # block-table column. Unused pointers repeat the last group.
                 group_slots = chunk[min(g, len(chunk) - 1)]
                 pointers += [group_slots, group_slots.stride(0)]
-            _commit_step_kernel[(triton.cdiv(padded, block),)](
+            _plan_step_kernel[(triton.cdiv(padded, block),)](
                 *pointers,
                 loc,
-                num_accepted,
-                self.base,
-                self.hist_len,
-                self.ring_bank,
-                self.prev_query_len,
+                self.trackers,
+                self.base.numel(),
                 out,
                 out[4 + first],
                 row,
@@ -941,15 +866,12 @@ class GdpReplayTrackers:
                 self.step_batch,
                 batch,
                 padded,
-                self.base_modulus,
                 NUM_GROUPS=len(chunk),
-                COMMIT=first == 0,
-                COMMIT_NOW=not self.commit_after_sampling,
+                FIRST_CHUNK=first == 0,
                 NUM_SEEDS=num_seeds,
                 SEED_BLOCK=max(2, triton.next_power_of_2(num_seeds)),
                 TOKENS=tokens,
                 TOKEN_BLOCK=triton.next_power_of_2(tokens),
-                FLUSH_MIN=FLUSH_MIN,
                 NULL_BLOCK_ID=NULL_BLOCK_ID,
                 BLOCK=block,
             )
@@ -969,15 +891,8 @@ class GdpReplayTrackers:
         With `publish` (prefix caching), a row whose kept tokens reached a
         block boundary also publishes its state there into the boundary's
         block (`gdp_conv_replay_materialize`), whose trackers then read zero.
-        Only after sampling are both the boundary and the committed trackers
-        known; a commit in the next forward would also miss a finishing
-        request's last step. On CPU (tests) it plans the publish only."""
-        if publish is not None and not self.commit_after_sampling:
-            raise RuntimeError(
-                "GDP replay publishes prefix-cache states only when it commits "
-                "after sampling (commit_after_sampling)"
-            )
-        if not self.commit_after_sampling or self.base.numel() == 0 or num_rows == 0:
+        On CPU (tests) it plans the publish only."""
+        if self.base.numel() == 0 or num_rows == 0:
             return
         if self.base.device.type != "cuda":
             self._commit_sampled_cpu(num_sampled, num_rows, publish)
@@ -1032,16 +947,8 @@ class GdpReplayTrackers:
         takes its replay page (every GDP layer's, in its group's table) and
         its cursors along; a new one starts with zero cursors. Its block
         changes only when it crosses a block boundary, since a step's last
-        token picks the block; a shorter step can move it back.
-
-        Only with the commit after sampling: the previous step is committed,
-        and vLLM resets a moving request's accepted count, which the commit
-        in the forward would read. On CPU (tests), a PyTorch reference."""
-        if not self.commit_after_sampling:
-            raise RuntimeError(
-                "GDP replay migrates prefix-cache states only when it commits "
-                "after sampling (commit_after_sampling)"
-            )
+        token picks the block; a shorter step can move it back. On CPU
+        (tests), a PyTorch reference."""
         if self.base.numel() == 0 or num_rows == 0:
             return
         tables = self._group_tables(block_tables)

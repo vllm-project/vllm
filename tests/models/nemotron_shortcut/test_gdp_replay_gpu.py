@@ -204,9 +204,11 @@ def test_replay_matches_the_cake_decode_path(forward_context, g_clamp):
 
         error = (replay_out.float() - cake_out.float()).norm()
         assert error <= 3e-2 * cake_out.float().norm(), f"step {step}: {error}"
+        # What the step kept: replay commits it now, CAKE at its next step.
         num_accepted = torch.randint(
             1, TOKENS + 1, (BATCH,), dtype=torch.int32, device="cuda"
         )
+        trackers.commit_sampled(num_accepted, BATCH)
         # A flush moves the history to the other bank.
         flushes += int(trackers.ring_bank[1]) != bank
         bank = int(trackers.ring_bank[1])
@@ -373,6 +375,7 @@ def _decode(mixer: NemotronShortcutGDPMixer, steps) -> tuple[list[torch.Tensor],
         out = out.cuda()
         mixer._gdn_metadata = _returning(_metadata(blocks, accepted))
         mixer._forward_replay(rows.clone(), out)
+        trackers.commit_sampled(accepted, batch)
         outs.append(out)
         flushes += int(trackers.ring_bank[1]) != bank
         bank = int(trackers.ring_bank[1])
@@ -487,26 +490,22 @@ def _ragged_dst(loc: torch.Tensor, tokens: int) -> list[int]:
     ]
 
 
-@pytest.mark.parametrize("after_sampling", [False, True], ids=["forward", "sampled"])
 @pytest.mark.parametrize("num_groups", [1, 4, 11])
 @pytest.mark.parametrize("tokens,padded", [(4, 5), (8, 3), (1, 7)])
-def test_commit_step_kernel_matches_the_reference(
-    num_groups, tokens, padded, after_sampling
-):
-    """The commit-and-plan kernel against `GdpReplayTrackers.commit` over many
-    steps with flushes, ragged windows and padding rows: the cursors at the
-    first group's blocks, every group's slots read as a block-table column,
-    the ragged-window map, and a fresh seed per GDP layer every step (11
-    groups take a second launch). With the commit after sampling, the plan
-    kernel only plans and `_commit_sampled_kernel` commits each step (two
-    trailing batch rows stand for prefill rows); the plans must not change."""
+def test_plan_and_commit_kernels_match_the_reference(num_groups, tokens, padded):
+    """The plan kernel and the commit after sampling against the CPU
+    reference over many steps with flushes, ragged windows and padding rows:
+    the cursors at the first group's blocks, every group's slots read as a
+    block-table column, the ragged-window map, a fresh seed per GDP layer
+    every step (11 groups take a second launch), and two trailing batch rows
+    that stand for prefill rows."""
     generator = torch.Generator().manual_seed(tokens)
     num_layers, conv_rows, batch = 6, 12, min(padded, 3)
     num_blocks = 1 + num_groups * batch
     kernel, reference = GdpReplayTrackers(), GdpReplayTrackers()
-    kernel.commit_after_sampling = after_sampling
     for layer in range(num_layers):
         kernel.register(f"layer{layer}")
+        reference.register(f"layer{layer}")
     kernel.bind(torch.zeros(num_blocks, conv_rows, 1, device="cuda"))
     reference.bind(torch.zeros(num_blocks, conv_rows, 1))
     # Group g holds blocks 1 + g * batch + r; the cursors live at group 0's.
@@ -516,78 +515,37 @@ def test_commit_step_kernel_matches_the_reference(
     ]
     # The spec block tables' first columns, as the layers pass them: strided.
     columns = [s.unsqueeze(1).repeat(1, tokens + 1).cuda()[:, 0] for s in slots]
-    # Each step's windows, and what the next step commits for them.
-    valids, accepteds = [], []
-    prev = torch.zeros(batch, dtype=torch.int64)
-    for _ in range(65):
-        valids.append(torch.randint(1, tokens + 1, (batch,), generator=generator))
-        accepteds.append(
-            torch.minimum(
-                torch.randint(1, tokens + 1, (batch,), generator=generator),
-                prev.clamp(min=1),
-            ).to(torch.int32)
-        )
-        prev = valids[-1].to(torch.int64)
     seen_seeds: set[int] = set()
     for step_index in range(64):
-        valid, accepted = valids[step_index], accepteds[step_index]
+        valid = torch.randint(1, tokens + 1, (batch,), generator=generator)
+        kept = torch.minimum(
+            torch.randint(1, tokens + 1, (batch,), generator=generator), valid
+        )
         loc = torch.zeros(batch + 1, dtype=torch.int32)
         loc[1:] = valid.cumsum(0)
         num_rows = int(loc[-1])
-        steps = kernel.commit_step(
-            [SimpleNamespace() for _ in range(num_groups)],
-            columns,
-            loc.cuda(),
-            accepted.cuda(),
-            tokens,
-            padded,
-            num_rows,
-        )
-        if after_sampling:
-            sampled = torch.cat([accepteds[step_index + 1], torch.full((2,), 7)])
-            # Every other step from a view one element in: the kernel is
-            # compiled once and must not assume an aligned `num_sampled`.
-            offset = step_index % 2
-            buffer = torch.zeros(batch + 2 + offset, dtype=torch.int32, device="cuda")
-            buffer[offset:] = sampled.to(torch.int32)
-            kernel.commit_sampled(buffer[offset:], batch + 2)
-        base, hist_len, bank = reference.commit(
-            slots[0], accepted, valid.to(torch.int32)
-        )
-        live = slice(0, batch)
-        for group_slots, step in zip(slots, steps):
-            assert step.slots[live].cpu().tolist() == group_slots.tolist()
-            assert step.valid_len[live].cpu().tolist() == valid.tolist()
-            assert step.base[live].cpu().tolist() == base.tolist()
-            assert step.hist_len[live].cpu().tolist() == hist_len.tolist()
-            assert step.ring_bank[live].cpu().tolist() == bank.tolist()
-            # Padding rows: the null block, nothing to run.
-            assert not step.slots[batch:].any() and not step.valid_len[batch:].any()
+        groups = [SimpleNamespace() for _ in range(num_groups)]
+        steps = kernel.plan_step(groups, columns, loc.cuda(), tokens, padded, num_rows)
+        expected = reference.plan_step(groups, slots, loc, tokens, padded, num_rows)
+        for step, want in zip(steps, expected):
+            for name in ("slots", "valid_len", "base", "hist_len", "ring_bank"):
+                assert torch.equal(getattr(step, name).cpu(), getattr(want, name))
         if num_rows == batch * tokens:
             assert steps[0].dst is None
         else:
             assert steps[0].dst is not None
             assert steps[0].dst.cpu().tolist() == _ragged_dst(loc, tokens)
-        if after_sampling:
-            # One step ahead of the reference, which commits at the next plan.
-            ahead = GdpReplayTrackers()
-            ahead.bind(torch.zeros(num_blocks, conv_rows, 1))
-            ahead.trackers.copy_(reference.trackers)
-            ahead.commit(slots[0], accepteds[step_index + 1], valid.to(torch.int32))
-            ahead.prev_query_len[slots[0].long()] = 0
-            names = ("base", "hist_len", "ring_bank", "prev_query_len")
-            for name in names:
-                torch.testing.assert_close(
-                    getattr(kernel, name).cpu(), getattr(ahead, name)
-                )
-        else:
-            for name in ("base", "hist_len", "ring_bank", "prev_query_len"):
-                torch.testing.assert_close(
-                    getattr(kernel, name).cpu(), getattr(reference, name)
-                )
-        if after_sampling:
-            compiled = kernel._compiled
-            assert compiled and all(compiled.values()), "the commit took the JIT launch"
+        sampled = torch.cat([kept, torch.full((2,), 7)]).to(torch.int32)
+        # Every other step from a view one element in: the kernel is compiled
+        # once and must not assume an aligned `num_sampled`.
+        offset = step_index % 2
+        buffer = torch.zeros(batch + 2 + offset, dtype=torch.int32, device="cuda")
+        buffer[offset:] = sampled
+        kernel.commit_sampled(buffer[offset:], batch + 2)
+        reference.commit_sampled(sampled, batch + 2)
+        torch.testing.assert_close(kernel.trackers.cpu(), reference.trackers)
+        compiled = kernel._compiled
+        assert compiled and all(compiled.values()), "the commit took the JIT launch"
         drawn = kernel.seeds[:, 0].cpu().tolist()
         assert all(0 <= s < 2**32 for s in drawn)
         assert len(set(drawn)) == num_layers and not set(drawn) & seen_seeds
@@ -680,6 +638,8 @@ def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context):
                 mixer._forward_replay(projected, out)
             finally:
                 torch.cuda.set_sync_debug_mode(0)
+            assert mixer.gdp_replay_trackers is not None
+            mixer.gdp_replay_trackers.commit_sampled(accepted[step], BATCH)
             outs.append(out)
         runs.append((outs, [t.clone() for t in mixer.kv_cache]))
     (in_place_outs, in_place_cache), (gathered_outs, gathered_cache) = runs
@@ -807,11 +767,11 @@ def _compiled_variants(kernel) -> int | None:
     return sum(len(entry[0]) for entry in caches.values())
 
 
-def test_commit_step_kernel_compiles_once_for_every_batch():
+def test_plan_step_kernel_compiles_once_for_every_batch():
     """Row counts, strides and the window layout are not specialized: an eager
     step whose batch or ragged windows warmup's captured steps did not cover
     must not compile mid-serving."""
-    from vllm.models.nemotron_shortcut.nvidia.gdp_replay import _commit_step_kernel
+    from vllm.models.nemotron_shortcut.nvidia.gdp_replay import _plan_step_kernel
 
     trackers = GdpReplayTrackers()
     trackers.register("layer0")
@@ -830,19 +790,17 @@ def test_commit_step_kernel_compiles_once_for_every_batch():
             .cuda()[:, 0]
             for g in range(2)
         ]
-        accepted = torch.ones(batch, dtype=torch.int32, device="cuda")
-        trackers.commit_step(
+        trackers.plan_step(
             [SimpleNamespace(), SimpleNamespace()],
             slots,
             loc.cuda(),
-            accepted,
             TOKENS,
             padded,
             int(loc[-1]),
         )
 
     step(16, 16, ragged=False)
-    before = _compiled_variants(_commit_step_kernel)
+    before = _compiled_variants(_plan_step_kernel)
     if before is None:
         pytest.skip("this Triton does not expose its compile cache")
     for batch, padded, ragged in (
@@ -853,7 +811,7 @@ def test_commit_step_kernel_compiles_once_for_every_batch():
         (16, 16, True),
     ):
         step(batch, padded, ragged)
-    assert _compiled_variants(_commit_step_kernel) == before
+    assert _compiled_variants(_plan_step_kernel) == before
 
 
 def _compiled_replay_kernels() -> int | None:
@@ -900,7 +858,7 @@ def test_a_rebind_to_the_committed_prefix_compiles_nothing(forward_context):
         pytest.skip("this FlashInfer does not expose its compile caches")
     mixer.kv_cache = tuple(pool[: 1 + BATCH] for pool in capacity)
     step()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert _compiled_replay_kernels() == compiled
 
 
@@ -953,7 +911,6 @@ def _publish_case(seed: int, device: str):
     ids[:, rows, live_col] = full[:, rows, live_col]
 
     trackers = GdpReplayTrackers()
-    trackers.commit_after_sampling = True
     for layer in range(6):
         trackers.register(f"layer{layer}")
     trackers.bind(torch.zeros(num_blocks, conv_rows, 1, device=device))
@@ -1048,7 +1005,6 @@ def test_a_published_block_continues_like_the_live_request(forward_context):
     mixer = _replay_mixer(HEADS, "gdp_publish", weights, 8)
     trackers = mixer.gdp_replay_trackers
     assert trackers is not None
-    trackers.commit_after_sampling = True
     trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache)
     trackers.initialize_kv_cache(make_kv_cache_config([mixer.prefix]))
     checkpoint = (torch.randn(HEADS, 64, 128, device="cuda") * 0.05).half()
@@ -1136,7 +1092,7 @@ def test_a_published_block_continues_like_the_live_request(forward_context):
             live[family][0] = target
             position[family][0] = position[family][1]
             assert position[family][0] == 16
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     # Every step after the first replayed the captured materialize launch.
     assert trackers._materialize_graph, "materialize was not captured"
 
@@ -1219,7 +1175,6 @@ def _migrate_case(seed: int, device: str):
     dst_cols[request] = dst_col.to(torch.int32)
 
     trackers = GdpReplayTrackers()
-    trackers.commit_after_sampling = True
     for layer in range(6):
         trackers.register(f"layer{layer}")
     trackers.bind(torch.zeros(num_blocks, 12, 1, device=device))
@@ -1286,7 +1241,6 @@ def test_a_moved_request_continues_bitwise_like_one_that_stayed(forward_context)
     for mixer in (stayer, mover):
         trackers = mixer.gdp_replay_trackers
         assert trackers is not None
-        trackers.commit_after_sampling = True
         trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache)
         trackers.initialize_kv_cache(make_kv_cache_config([mixer.prefix]))
         mixer.kv_cache[1][1] = checkpoint
@@ -1384,7 +1338,6 @@ def test_a_hit_prefills_from_the_published_block(forward_context):
     mixer = _replay_mixer(HEADS, "gdp_hit", weights, 3)
     trackers = mixer.gdp_replay_trackers
     assert trackers is not None
-    trackers.commit_after_sampling = True
     trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache)
     trackers.initialize_kv_cache(make_kv_cache_config([mixer.prefix]))
     width = _width(HEADS)
@@ -1440,7 +1393,7 @@ def test_a_hit_prefills_from_the_published_block(forward_context):
     for window in windows:
         outputs.append(decode(3, window))
         trackers.commit_sampled(ints(TOKENS), 1)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     history = torch.cat([prompt, *kept])
     own = [suffix, *windows]

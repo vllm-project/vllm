@@ -190,9 +190,10 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
     # The same prompts: a greedy flip in the first turn must not change what
     # the later requests are compared on.
     baseline, _, uncached, _, launches = _turns(tmp_path, False, prompts)
-    # Without prefix caching the commit stays in the forward.
-    (names, capture_failed), _ = launches
-    assert not names and not capture_failed, launches
+    # Without prefix caching the runner only commits after sampling.
+    (names, capture_failed), served = launches
+    assert names == ["commit"] and not capture_failed, launches
+    assert served == launches[0], launches
     assert uncached == [0, 0, 0, 0]
 
     check_logprobs_close(

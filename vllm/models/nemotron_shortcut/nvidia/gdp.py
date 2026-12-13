@@ -799,7 +799,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         return result
 
     def plan_replay_step(self) -> None:
-        """Commit the previous step and plan this one for every KV-cache group.
+        """Plan this step for every KV-cache group.
 
         The model calls this at the start of its forward, ahead of the first
         GDP layer's in_proj (`nemotron_shortcut_gdp_plan`), so the bookkeeping
@@ -820,35 +820,25 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         tokens per request."""
         assert md.spec_state_indices_tensor is not None
         assert md.spec_query_start_loc is not None
-        assert md.num_accepted_tokens is not None
         batch = md.num_spec_decodes
         return self._replay_step(
             md,
             lambda m: m.spec_state_indices_tensor[:batch, 0],
             md.spec_query_start_loc,
-            md.num_accepted_tokens[:batch],
             tokens=self.num_spec + 1,
             num_rows=md.num_spec_decode_tokens,
         )
 
     def _decode_step(self, md: GDNAttentionMetadata) -> GdpReplayStep:
-        """The step's op inputs for plain decode rows, one token each. With
-        spec decode on, decoding rows are spec rows, so only warmup batches
-        get here; still commit what each row's previous step accepted, not an
-        assumed single token."""
+        """The step's op inputs for plain decode rows, one token each: a step
+        in which no request drafts (warmup, or one-token chunks)."""
         assert md.non_spec_state_indices_tensor is not None
         batch = md.num_decodes
         device = md.non_spec_state_indices_tensor.device
-        num_accepted = (
-            md.num_accepted_tokens[:batch]
-            if md.num_accepted_tokens is not None
-            else torch.ones(batch, dtype=torch.int32, device=device)
-        )
         return self._replay_step(
             md,
             lambda m: m.non_spec_state_indices_tensor[:batch],
             torch.arange(batch + 1, dtype=torch.int32, device=device),
-            num_accepted,
             tokens=1,
             num_rows=md.num_decode_tokens,
         )
@@ -858,13 +848,12 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         md: GDNAttentionMetadata,
         slots_of: Callable[[GDNAttentionMetadata], torch.Tensor],
         query_start_loc: torch.Tensor,
-        num_accepted: torch.Tensor,
         tokens: int,
         num_rows: int,
     ) -> GdpReplayStep:
         """This step's op inputs for this layer's KV-cache group. The forward's
-        first GDP layer commits the previous step and plans every group in one
-        launch; `slots_of` gives a group's slot column from its metadata."""
+        first GDP layer plans every group in one launch; `slots_of` gives a
+        group's slot column from its metadata."""
         trackers = self.gdp_replay_trackers
         assert trackers is not None
         step = trackers.step_of(md)
@@ -878,11 +867,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         batches = self._replay_batches(tokens)
         i = bisect.bisect_left(batches, batch)
         padded = batches[i] if i < len(batches) else batch
-        steps = trackers.commit_step(
+        steps = trackers.plan_step(
             groups,
             [slots_of(group) for group in groups],
             query_start_loc,
-            num_accepted,
             tokens,
             padded,
             num_rows,
