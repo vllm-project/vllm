@@ -344,13 +344,10 @@ class Cosmos3EdgeProcessingInfo(Qwen3VLProcessingInfo):
 
 
 class Cosmos3EdgeMultiModalProcessor(Qwen3VLMultiModalProcessor):
-    @staticmethod
-    def _expands_only_video_token(_hf_processor: ProcessorMixin) -> bool:
-        # Cosmos renders each video as a full
-        # <|vision_start|><|video_pad|><|vision_end|> placeholder, and its
-        # reference processor replaces that entire triplet with timestamped,
-        # per-frame vision sequences.
-        return False
+    # The HF processor replaced the chat template's outer
+    # `<|vision_start|>`/`<|vision_end|>` before Transformers 5.25 too.
+    # TODO: remove once Transformers 5.25 is the minimum supported version.
+    _expands_only_video_token = False
 
 
 class Cosmos3EdgeDummyInputsBuilder(Qwen3VLDummyInputsBuilder):

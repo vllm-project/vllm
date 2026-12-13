@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi import Request
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.generate.generative_scoring.serving import (
@@ -343,6 +344,33 @@ class TestGeneration:
         assert len(result.data) == 2
         for item_result in result.data:
             assert 0.0 <= item_result.score <= 1.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("header,expected_rank", [(None, None), ("3", 3)])
+    async def test_data_parallel_rank_reaches_every_item(self, header, expected_rank):
+        """The X-data-parallel-rank header pins every item's read to that rank."""
+        mock_engine = _create_mock_engine()
+        serving = _create_serving(mock_engine)
+        ranks = []
+
+        async def mock_generate(*args, data_parallel_rank=None, **kwargs):
+            ranks.append(data_parallel_rank)
+            yield _create_mock_request_output({1234: -0.5, 5678: -2.0})
+
+        mock_engine.generate = mock_generate
+        request = GenerativeScoringRequest(
+            model=MODEL_NAME,
+            query=[100, 101],
+            items=[[200], [300]],
+            label_token_ids=[1234, 5678],
+        )
+        headers = [] if header is None else [(b"x-data-parallel-rank", header.encode())]
+        result = await serving.create_generative_scoring(
+            request, Request({"type": "http", "headers": headers})
+        )
+
+        assert isinstance(result, GenerativeScoringResponse)
+        assert ranks == [expected_rank] * 2
 
     @pytest.mark.asyncio
     async def test_missing_read_returns_server_error_without_traceback(

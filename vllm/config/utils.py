@@ -416,9 +416,9 @@ def get_compile_factors(config: ConfigT, ignored_factors: set[str]) -> CompileFa
     return factors
 
 
-def hash_factors(items: dict[str, object]) -> str:
+def hash_factors(items: Mapping[str, object]) -> str:
     """Return a SHA-256 hex digest of the canonical items structure."""
-    return hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(dict(items), sort_keys=True).encode()).hexdigest()
 
 
 @dataclass

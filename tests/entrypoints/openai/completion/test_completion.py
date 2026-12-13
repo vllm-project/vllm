@@ -131,22 +131,26 @@ async def test_completion_truncation_side_controls_prompt_truncation(
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("max_tokens", [0, 3])
 @pytest.mark.parametrize(
-    "prompt,keep,expected",
+    "prompt,keep,truncation_side,expected",
     [
-        ("Hello, my name is", 4, "Hello, my"),
-        ("</s>Hello, my name is", 4, "</s>Hello,"),
-        ("Hello, my name is", 1, ""),
+        ("Hello, my name is", 4, "right", "Hello, my"),
+        ("</s>Hello, my name is", 4, "right", "</s>Hello,"),
+        ("Hello, my name is", 1, "right", ""),
+        # Unset leaves truncation to the tokenizer, which defaults to the left.
+        ("Hello, my name is", 4, None, " my name is"),
+        ("Hello, my name is", 1, None, ""),
     ],
 )
 async def test_truncated_echo_excludes_only_added_special_tokens(
     client: openai.AsyncOpenAI,
     prompt: str,
     keep: int,
+    truncation_side: str | None,
     expected: str,
     stream: bool,
     max_tokens: int,
 ) -> None:
-    extra_body = {"truncate_prompt_tokens": keep, "truncation_side": "right"}
+    extra_body = {"truncate_prompt_tokens": keep, "truncation_side": truncation_side}
     generated = await client.completions.create(
         model="facebook/opt-125m",
         prompt=prompt,
@@ -155,7 +159,12 @@ async def test_truncated_echo_excludes_only_added_special_tokens(
         extra_body={**extra_body, "return_token_ids": True},
     )
     tokenizer = get_tokenizer("facebook/opt-125m")
-    assert generated.choices[0].prompt_token_ids == tokenizer.encode(prompt)[:keep]
+    expected_ids = (
+        tokenizer.encode(prompt)[:keep]
+        if truncation_side
+        else tokenizer.encode(prompt, truncation=True, max_length=keep)
+    )
+    assert generated.choices[0].prompt_token_ids == expected_ids
     assert generated.usage is not None
     assert generated.usage.prompt_tokens == keep
     response = await client.completions.create(
@@ -786,6 +795,28 @@ async def test_batch_completions(client: openai.AsyncOpenAI, model_name: str):
             choice = chunk.choices[0]
             texts[choice.index] += choice.text
         assert texts[0] == texts[1]
+
+
+@pytest.mark.asyncio
+async def test_beam_search_completion(client: openai.AsyncOpenAI):
+    """Beam search returns `n` distinct beams; usage counts the prompt once."""
+    completion = await client.completions.create(
+        model=MODEL_NAME,
+        prompt="The capital of France is",
+        n=3,
+        max_tokens=8,
+        temperature=0.0,
+        extra_body={"use_beam_search": True, "return_token_ids": True},
+    )
+    choices = completion.model_dump()["choices"]
+    assert [choice["index"] for choice in choices] == [0, 1, 2]
+    beams = [tuple(choice["token_ids"]) for choice in choices]
+    assert len(set(beams)) == 3
+
+    usage = completion.usage
+    assert usage.prompt_tokens == len(choices[0]["prompt_token_ids"])
+    assert usage.completion_tokens == sum(map(len, beams))
+    assert usage.total_tokens == usage.prompt_tokens + usage.completion_tokens
 
 
 @pytest.mark.asyncio

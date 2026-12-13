@@ -47,12 +47,23 @@ class _SpeculativeConfig:
 
 
 @dataclass(slots=True)
+class _EPLBConfig:
+    initial_placement: str | None = None
+
+
+@dataclass(slots=True)
+class _ParallelConfig:
+    eplb_config: _EPLBConfig = field(default_factory=_EPLBConfig)
+
+
+@dataclass(slots=True)
 class _VllmConfig:
     attention_config: _AttentionConfig
     kernel_config: _KernelConfig
     cache_config: _CacheConfig
     speculative_config: _SpeculativeConfig
     load_config: LoadConfig = field(default_factory=LoadConfig)
+    parallel_config: _ParallelConfig = field(default_factory=_ParallelConfig)
 
 
 def _config(target_backend: str, draft_backend: str | None) -> _VllmConfig:
