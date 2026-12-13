@@ -341,7 +341,9 @@ class ECTieringManager:
             self._pending_read_identifiers.remove(identifier)
             if completion.success:
                 self._primary.mark_ready(identifier)
-                if self._prefetch_waiters.get(identifier):
+                if self._prefetch_waiters.get(identifier) and (
+                    self._primary.get(identifier) is not None
+                ):
                     self._primary.pin(identifier)
                     self._prefetch_holds.add(identifier)
             else:
