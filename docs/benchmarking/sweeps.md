@@ -215,6 +215,8 @@ vllm bench sweep startup \
 
 Control the variables to plot via `--var-x` and `--var-y`, optionally applying `--filter-by` and `--bin-by` to the values. The plot is organized according to `--fig-by`, `--row-by`, `--col-by`, and `--curve-by`.
 
+For boolean columns, `--filter-by 'enable_prefix_caching!=false'` selects only runs that explicitly record `true`. Both `==` and `!=` exclude runs where the parameter is missing or null.
+
 Example commands for visualizing [Workload Explorer](#workload-explorer) results:
 
 ```bash

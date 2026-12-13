@@ -78,8 +78,12 @@ class PlotEqualTo(PlotFilterBase):
 class PlotNotEqualTo(PlotFilterBase):
     @override
     def apply(self, df: "pd.DataFrame") -> "pd.DataFrame":
-        target = _parse_filter_target(df[self.var], self.target)
-        return df[df[self.var] != target]
+        series = df[self.var]
+        target = _parse_filter_target(series, self.target)
+        mask = series != target
+        if isinstance(target, bool):
+            mask &= series.notna()
+        return df[mask]
 
 
 @dataclass(slots=True)
