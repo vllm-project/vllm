@@ -137,6 +137,8 @@ class MooncakeXferResponse(
     # A pull answer: the prefiller's regions when the reader asked for them,
     # and the blocks it resolved for this wave.
     metadata: MooncakeXferMetadata | None = None
+    # Older peers and native transfer failures do not confirm write drain.
+    failures_settled: bool = False
     # D may omit the layout once P acknowledges its layout_id.
     layout_id: int = 0
     covered_layers: list[str] = msgspec.field(default_factory=list)
