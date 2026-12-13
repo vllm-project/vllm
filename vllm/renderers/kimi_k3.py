@@ -8,7 +8,6 @@ from transformers import PreTrainedTokenizerBase
 from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TextPrompt, TokensPrompt
-from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
@@ -41,19 +40,18 @@ _K31_THINKING_EFFORTS = ("low", "medium", "high", "max")
 
 
 def _merge_k3_media_io_kwargs(
-    media_io_kwargs: dict[str, dict[str, Any]] | None,
-    video_defaults: dict[str, Any] | None = None,
-) -> dict[str, dict[str, Any]] | None:
-    defaults = _K3_MEDIA_IO_DEFAULTS
-    if video_defaults:
-        defaults = {**defaults, "video": video_defaults}
-    merged = merge_media_io_kwargs(defaults, media_io_kwargs)
-    if merged and video_defaults:
-        # The frame plan must use the checkpoint config, not a request's.
-        merged["video"] = {
-            **merged["video"],
-            "media_proc_cfg": video_defaults["media_proc_cfg"],
-        }
+    defaults: dict[str, dict[str, Any]],
+    overrides: dict[str, dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    overrides = overrides or {}
+    merged = {
+        modality: {**defaults.get(modality, {}), **overrides.get(modality, {})}
+        for modality in defaults.keys() | overrides.keys()
+    }
+    if video := defaults.get("video"):
+        # The frame plan is owned by the checkpoint, not the server or a request.
+        merged["video"]["video_backend"] = video["video_backend"]
+        merged["video"]["media_proc_cfg"] = video["media_proc_cfg"]
     return merged
 
 
@@ -251,11 +249,18 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         )
 
     @cached_property
-    def _video_media_io_defaults(self) -> dict[str, Any] | None:
-        if self.mm_processor is None:
-            return None
-        get_kwargs = getattr(self.mm_processor.info, "get_video_loader_kwargs", None)
-        return get_kwargs() if get_kwargs is not None else None
+    def _k3_media_io_defaults(self) -> dict[str, dict[str, Any]]:
+        get_kwargs = getattr(
+            getattr(self.mm_processor, "info", None), "get_video_loader_kwargs", None
+        )
+        if get_kwargs is None or not (video := get_kwargs()):
+            return _K3_MEDIA_IO_DEFAULTS
+        return {**_K3_MEDIA_IO_DEFAULTS, "video": video}
+
+    def _get_default_media_io_kwargs(self) -> dict[str, dict[str, Any]] | None:
+        return _merge_k3_media_io_kwargs(
+            self._k3_media_io_defaults, super()._get_default_media_io_kwargs()
+        )
 
     def _apply_chat_template(
         self,
@@ -323,7 +328,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             self.model_config,
             content_format="openai",
             media_io_kwargs=_merge_k3_media_io_kwargs(
-                params.media_io_kwargs, self._video_media_io_defaults
+                self._k3_media_io_defaults, params.media_io_kwargs
             ),
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
@@ -348,7 +353,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             self.model_config,
             content_format="openai",
             media_io_kwargs=_merge_k3_media_io_kwargs(
-                params.media_io_kwargs, self._video_media_io_defaults
+                self._k3_media_io_defaults, params.media_io_kwargs
             ),
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
