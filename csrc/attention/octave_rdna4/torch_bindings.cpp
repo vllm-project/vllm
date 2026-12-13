@@ -11,6 +11,7 @@
 #include <cmath>
 #include <optional>
 
+#include "core/registration.h"
 #include "kernels.h"
 
 namespace octave_rdna4 {
@@ -430,3 +431,8 @@ TORCH_LIBRARY_FRAGMENT(_C, ops) {
   ops.impl("octave_rdna4_decode_sparse", at::kCUDA, &decode_sparse);
 }
 }  // namespace octave_rdna4
+
+// Set by CMakeLists.txt when octave_torch_bindings.cpp is not built.
+#ifdef VLLM_OCTAVE_RDNA4_REGISTER_EXTENSION
+REGISTER_EXTENSION(TORCH_EXTENSION_NAME)
+#endif

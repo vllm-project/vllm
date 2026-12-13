@@ -123,12 +123,15 @@ ENV PYTHONPATH=${SITE_PACKAGES}/_rocm_sdk_core/share/amd_smi
 # (same +rocm... suffix) or the C++ ops break at import (ABI skew). The rocm
 # sdk version is derived from torch's own dependency pin unless overridden,
 # which keeps the set consistent and avoids pip backtracking.
-RUN pip install --pre --index-url "${ROCM_WHEEL_INDEX}" \
+# PYTORCH_ROCM_ARCH may list several ;-separated arches;
+# each becomes a device-<arch> extra.
+RUN EXTRAS=$(echo "${PYTORCH_ROCM_ARCH}" | tr ';' '\n' | sed 's/^/device-/' | paste -sd, -) && \
+    pip install --pre --index-url "${ROCM_WHEEL_INDEX}" \
     --extra-index-url https://pypi.org/simple \
-    "torch[device-gfx1250]==${TORCH_VERSION}" \
-    "torchvision[device-gfx1250]==${TORCHVISION_VERSION}" \
+    "torch[${EXTRAS}]==${TORCH_VERSION}" \
+    "torchvision[${EXTRAS}]==${TORCHVISION_VERSION}" \
     "torchaudio==${TORCHAUDIO_VERSION}" \
-    "rocm[libraries,devel,device-gfx1250]==${ROCM_SDK_VERSION}" && \
+    "rocm[libraries,devel,${EXTRAS}]==${ROCM_SDK_VERSION}" && \
     rocm-sdk init
  
 # Torch runtime deps that may not be published on the ROCm wheel index;
