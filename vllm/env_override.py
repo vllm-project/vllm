@@ -94,66 +94,12 @@ def _maybe_set_cuda_compatibility_path():
     os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(new_paths)
 
 
-def _maybe_promote_torch_symbols_for_rocm():
-    """Put libtorch_cpu.so in the global symbol scope on ROCm, for GPU profiling.
-
-    Must run before 'import torch'. libkineto advertises itself to
-    rocprofiler-sdk by exporting rocprofiler_configure from libtorch_cpu.so,
-    and rocprofiler-sdk looks for that symbol exactly once, from a lazy
-    initializer that runs *during* 'import torch'. CPython loads extension
-    modules RTLD_LOCAL, so unless something has already placed the symbol in
-    the global scope the lookup misses and no client is ever registered.
-
-    The failure is silent and total: no queue interception, so roctracer
-    yields no GPU records, while torch.profiler still writes a complete
-    CPU-only trace and reports success.
-
-    Best effort. If the library cannot be loaded early we leave the process
-    exactly as it would have been, losing only GPU tracing.
-
-    Skipped when HSA_TOOLS_LIB is set (an external HSA profiling tool is
-    active).  Loading libtorch_cpu.so with RTLD_GLOBAL pulls
-    libhsa-runtime64 into the global symbol scope, which prevents the
-    external tool's OnLoad callback from firing — resulting in zero GPU
-    kernel records captured.
-    """
-    if _get_torch_version_attr("hip") is None:
-        return
-    if os.environ.get("HSA_TOOLS_LIB"):
-        return
-    try:
-        import ctypes
-        import glob
-
-        torch_root = _get_torch_root()
-        if not torch_root:
-            return
-        lib = os.path.join(torch_root, "lib", "libtorch_cpu.so")
-        if not os.path.exists(lib):
-            return
-        try:
-            ctypes.CDLL(lib, mode=ctypes.RTLD_GLOBAL)
-        except OSError:
-            # Some ROCm wheel layouts leave a stale RUNPATH in libtorch_cpu.so,
-            # so a dependency that resolves once torch has set things up does
-            # not resolve for a standalone load. Satisfy it by search, then
-            # retry; give up quietly if it is not where we expect.
-            site_root = os.path.dirname(torch_root)
-            deps = glob.glob(
-                os.path.join(
-                    site_root, "_rocm_sdk_*", "lib", "*", "lib", "librocm-openblas.so.*"
-                )
-            )
-            if not deps:
-                return
-            ctypes.CDLL(deps[0], mode=ctypes.RTLD_LOCAL)
-            ctypes.CDLL(lib, mode=ctypes.RTLD_GLOBAL)
-    except Exception:
-        return
-
-
 _maybe_set_cuda_compatibility_path()
-_maybe_promote_torch_symbols_for_rocm()
+
+# ROCm: a parent that used the GPU exports ROCPROFILER_REGISTER_LIBRARY, which
+# makes rocprofiler-sdk initialize before torch's profiler can register with it.
+if _get_torch_version_attr("hip") and not os.environ.get("ROCP_TOOL_LIBRARIES"):
+    os.environ.setdefault("ROCPROFILER_REGISTER_FORCE_LOAD", "0")
 
 import torch
 

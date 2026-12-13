@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import heapq
 import time
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -57,6 +58,8 @@ class RetentionLeases:
         # every edge is then idempotent, so a repeated insert or a chunk that
         # leaves twice cannot skew it, and a gauge read never walks the leases.
         self._retained_resident: set[OffloadKey] = set()
+        # (action_type, outcome) -> count for vllm:kv_offload_hint_actions.
+        self._action_outcomes: Counter[tuple[str, str]] = Counter()
 
     def _unlink(self, key: OffloadKey, lease_id: str) -> None:
         lease_ids = self._key_to_leases[key]
@@ -131,6 +134,7 @@ class RetentionLeases:
                 self._compact_expiry_heap()
         # A refresh also covers keys this turn added to the session.
         for key, chunk in resident:
+            assert not chunk.invalidated
             if key not in lease.keys:
                 lease.keys.add(key)
                 self._key_to_leases.setdefault(key, set()).add(lease_id)
@@ -156,7 +160,8 @@ class RetentionLeases:
         hints = req_context.kv_hints
         if hints is None:
             return _NO_INVALIDATIONS
-        actions = parse_cpu_actions(hints)
+        actions = parse_cpu_actions(hints, req_context.session_id)
+        self._action_outcomes.update(actions.outcomes)
         if actions.invalidations:
             # An expired lease holds no keys, even before on_schedule_end
             # sweeps it.
@@ -184,10 +189,17 @@ class RetentionLeases:
         now = time.monotonic()
         self.sweep_expired(now)
         resident = [
-            (key, chunk) for key in keys if (chunk := self._policy.get(key)) is not None
+            (key, chunk)
+            for key in keys
+            if (chunk := self._policy.get(key)) is not None and not chunk.invalidated
         ]
         for lease_id, ttl_s in retains.items():
             self._grant(lease_id, resident, now + ttl_s)
+
+    def take_action_outcomes(self) -> Counter[tuple[str, str]]:
+        """Return the action outcomes collected since the last call."""
+        outcomes, self._action_outcomes = self._action_outcomes, Counter()
+        return outcomes
 
     def on_key_inserted(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         """Restore `lease_cnt` on a re-stored key of a live lease.

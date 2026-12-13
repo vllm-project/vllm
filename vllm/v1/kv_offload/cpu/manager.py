@@ -378,9 +378,14 @@ class CPUOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
         return self._prepare_store(
-            keys, req_context, allow_partial=True, record_stored=True
+            keys,
+            req_context,
+            allow_partial=True,
+            record_stored=True,
+            drain=drain,
         )
 
     def _prepare_store(
@@ -389,6 +394,7 @@ class CPUOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         allow_partial: bool = False,
+        drain: bool = False,
         record_stored: bool = False,
     ) -> PrepareStoreOutput | None:
         keys = list(keys)
@@ -403,16 +409,12 @@ class CPUOffloadingManager(OffloadingManager):
         # aged out; the threshold applies only to new store candidates.
         keys_to_store: list[OffloadKey] = []
         ready_existing_keys: list[OffloadKey] = []
-        evictable_existing_keys: set[OffloadKey] = set()
         for key in keys:
             chunk = self._policy.get(key)
             if chunk is None:
                 keys_to_store.append(key)
-            else:
-                if chunk.is_ready and not chunk.invalidated:
-                    ready_existing_keys.append(key)
-                if chunk.ref_cnt == 0:
-                    evictable_existing_keys.add(key)
+            elif chunk.is_ready and not chunk.invalidated:
+                ready_existing_keys.append(key)
 
         if self.counts is not None:
             admitted_keys: list[OffloadKey] = []
@@ -450,13 +452,21 @@ class CPUOffloadingManager(OffloadingManager):
                 evicted_keys=[],
             )
 
+        # Chunks from the original input are excluded from eviction candidates:
+        # a chunk that was already stored must remain in the cache after this call.
+        protected = set(keys)
+        if drain:
+            # A drain extends the request's stored prefix; evicting that
+            # prefix would make the stored suffix unreachable.
+            protected |= state.inserted_keys
+
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
-            # Offered chunks are not evicted, so they are not room for the offer.
+            # Protected chunks are not evicted, so they are not room for the offer.
             num_storable_keys = (
                 self._get_num_free_chunks()
                 + self._num_evictable_cache_chunks
-                - len(evictable_existing_keys)
+                - sum(1 for key in protected if self.is_evictable(key))
             )
             if len(keys_to_store) > num_storable_keys:
                 # Store the lowest positions, so that the groups stay aligned.
@@ -502,10 +512,6 @@ class CPUOffloadingManager(OffloadingManager):
                 return None
             # There is a still a chance for eviction failure as some of the
             # idle chunks might be in the protected list.
-
-            # Chunks from the original input are excluded from eviction candidates:
-            # a chunk that was already stored must remain in the cache after this call.
-            protected = set(keys)
             evicted = self._policy.evict(num_chunks_to_evict, protected)
             if evicted is None:
                 return None
@@ -773,5 +779,10 @@ class CPUOffloadingManager(OffloadingManager):
                 self.stores_skipped_in_current_batch,
             )
             self.stores_skipped_in_current_batch = 0
+
+        for labels, count in self._retention.take_action_outcomes().items():
+            stats.increase_counter(
+                CPUOffloadingMetrics.HINT_ACTIONS, count, labelvalues=labels
+            )
 
         return stats

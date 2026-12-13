@@ -18,6 +18,10 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_wNa16 import (  # noqa
     WNA16_SUPPORTED_BITS,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
+    should_ignore_layer,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -33,22 +37,43 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
         # RoutedExperts was made by combining multiple Linears so need to
         # make sure quantization config for Linear can target it
         quant_config._add_fused_moe_to_target_scheme_map()
-        unfused_names = [
-            f"{layer_name}.0.{proj_name}"
-            for proj_name in (
+        projection_names = [
+            name
+            for name in (
                 layer.ckpt_gate_proj_name,
                 layer.ckpt_up_proj_name,
                 layer.ckpt_down_proj_name,
             )
+            if name is not None
         ]
         # TODO: refactor this to use expert_mapping and check all layer numbers
+        unfused_names = [f"{layer_name}.0.{name}" for name in projection_names]
         all_scheme_dicts = [
             quant_config.get_scheme_dict(layer, name) for name in unfused_names
         ]
-        scheme_dict = all_scheme_dicts.pop()
+        if all(scheme is None for scheme in all_scheme_dicts) and not any(
+            should_ignore_layer(
+                name,
+                ignore=quant_config.ignore,
+                fused_mapping=quant_config.packed_modules_mapping,
+            )
+            for name in unfused_names
+        ):
+            # Stacked checkpoints target modules without a per-expert index.
+            gate_up = {
+                ("gate_proj", "up_proj"): "gate_up_proj",
+                ("w1", "w3"): "w13",
+            }.get((layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name))
+            if gate_up is not None:
+                projection_names = [gate_up, layer.ckpt_down_proj_name]
+            all_scheme_dicts = [
+                quant_config.get_scheme_dict(layer, f"{layer_name}.{name}")
+                for name in projection_names
+            ]
 
-        # multiple schemes found
-        if not all([cur_dict == scheme_dict for cur_dict in all_scheme_dicts]):
+        # Include ignored/unmatched projections (None) in the uniformity check.
+        scheme_dict = all_scheme_dicts[0]
+        if any(scheme != scheme_dict for scheme in all_scheme_dicts):
             raise ValueError(
                 "All MoE projections need to have same "
                 "quantization scheme but found multiple"
@@ -85,7 +110,9 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
                 CompressedTensorsW4A4Mxfp4MoEMethod,
             )
 
-            return CompressedTensorsW4A4Mxfp4MoEMethod(layer.moe_config)
+            return CompressedTensorsW4A4Mxfp4MoEMethod(
+                layer.moe_config, activation_key=kMxfp4Dynamic
+            )
 
         if quant_config._is_mxfp8(weight_quant):
             from .compressed_tensors_moe_w8a8_mxfp8 import (
