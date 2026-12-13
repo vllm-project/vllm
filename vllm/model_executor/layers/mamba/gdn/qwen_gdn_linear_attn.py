@@ -5,9 +5,9 @@
 import functools
 import itertools
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from types import ModuleType
-from typing import Literal
+from typing import Literal, Self
 
 import torch
 from einops import rearrange
@@ -38,6 +38,7 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.abstract import (
+    ReplaySSMPlan,
     get_mamba_prefill_checkpoint_alignment,
     get_mamba_prefill_checkpoint_grid,
 )
@@ -61,6 +62,10 @@ from vllm.model_executor.layers.mamba.ops.gather_initial_states import (
 from vllm.model_executor.layers.mamba.ops.gdn_prefill_conv import (
     gdn_prefill_conv,
     gdn_prefill_conv_supported,
+)
+from vllm.model_executor.layers.mamba.ops.gdn_replayssm import (
+    gdn_replayssm_materialize,
+    gdn_replayssm_verify,
 )
 from vllm.model_executor.layers.mamba.ops.hip_gdn_chunk import (
     chunk_gdn_hip_fwd,
@@ -106,11 +111,14 @@ from vllm.utils.torch_utils import (
     aux_stream,
     direct_register_custom_op,
 )
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import (
     FLASHINFER_GDN_CHECKPOINT_ALIGNMENT,
+    GDNAttentionBackend,
     GDNAttentionMetadata,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.worker.replayssm_utils import _cuda_i64_ptrs, _cuda_i64_slot_strides
 from vllm.v1.worker.workspace import current_workspace_manager
 
 # Optional ROCm AITER Triton kernels for the GDN decode path.
@@ -466,6 +474,16 @@ def _resolve_gdn_prefill_backend(
         )
 
     if not current_platform.is_cuda():
+        return backend, "triton"
+
+    if envs.VLLM_BATCH_INVARIANT:
+        # Only the FLA chunks are per-request; FlashInfer is not covered.
+        if backend not in ("auto", "triton"):
+            logger.warning_once(
+                "VLLM_BATCH_INVARIANT=1 replaces the requested GDN prefill backend "
+                "'%s' with 'triton'.",
+                backend,
+            )
         return backend, "triton"
 
     supports_flashinfer = False
@@ -848,8 +866,19 @@ class ChunkGatedDeltaRule(CustomOp):
         return o, final_state
 
 
+class QwenGDNAttentionBackend(GDNAttentionBackend):
+    """GDN_ATTN for the Qwen layer, the only one made batch-invariant."""
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return current_platform.is_cuda()
+
+
 @PluggableLayer.register("qwen_gated_delta_net_attention")
 class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        return QwenGDNAttentionBackend
+
     def get_state_shape(
         self,
     ) -> tuple[tuple[int, ...], ...]:
@@ -1072,8 +1101,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self._checkpoint_exporter = MambaPrefillCheckpointExporter(
                 state_len=self.conv_kernel_size - 1
             )
+        # Decodes must take the same kernels with or without prefills alongside.
         self.enable_packed_recurrent_decode = (
-            envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE and self.beta_scale == 1.0
+            envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
+            and self.beta_scale == 1.0
+            and not envs.VLLM_BATCH_INVARIANT
         )
         # Off by default; the Qwen3.5 NVIDIA variant passes a fused gated RMS
         # norm that reads z strided from the packed qkvz projection and
@@ -1106,8 +1138,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Cached-decode kernel (reuses the engine-level mamba_* flags). When
         # enabled, the GDN page adds the d/k/g rings and the int32 ring trackers
         # (ring_start, num_committed), and the non-spec decode branch decodes
-        # through fused_recurrent_gated_delta_rule_replayssm.
+        # through fused_recurrent_gated_delta_rule_replayssm. With speculative
+        # decoding the verify window instead replays through
+        # gdn_replayssm_verify, and the runner commits the ring trackers.
         self.use_replayssm = self.cache_config.use_replayssm
+        self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
+        if envs.VLLM_BATCH_INVARIANT and (self.num_spec > 0 or self.use_replayssm):
+            raise ValueError(
+                "VLLM_BATCH_INVARIANT=1 does not support speculative decoding or "
+                "ReplaySSM with GDN_ATTN layers."
+            )
         if self.use_replayssm and (
             reason := self._replayssm_unsupported_reason(vllm_config, self.beta_scale)
         ):
@@ -1129,8 +1169,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     ) -> str | None:
         if beta_scale != 1.0:
             return "does not support scaled beta (linear_allow_neg_eigval)"
-        if vllm_config.num_speculative_tokens > 0:
-            return "does not support speculative decoding yet"
+        if vllm_config.num_speculative_tokens + 1 > 8:
+            return "verifies at most 8 tokens per step (num_speculative_tokens <= 7)"
         if vllm_config.mamba_config.backend != MambaBackendEnum.TRITON:
             return "requires --mamba-backend triton"
         if vllm_config.mamba_config.enable_stochastic_rounding:
@@ -1138,6 +1178,47 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if vllm_config.cache_config.replayssm_buffer_len > GDN_MAX_BUFFER_LEN:
             return f"requires --replayssm-buffer-len <= {GDN_MAX_BUFFER_LEN}"
         return None
+
+    def make_replayssm_materializer(
+        self, layers: Sequence[Self], plan: ReplaySSMPlan
+    ) -> Callable[[int], None]:
+        # Per layer: the state's and the d, k and g rings' base pointers and
+        # slot strides.
+        tables: list[torch.Tensor] = []
+        for idx in range(1, 5):
+            states = [layer.kv_cache[idx] for layer in layers]
+            tables += [_cuda_i64_ptrs(states), _cuda_i64_slot_strides(states)]
+        state, d_ring, k_ring = self.kv_cache[1:4]
+        state_dtype, ring_dtype = state.dtype, d_ring.dtype
+        num_v_heads, head_v_dim, head_k_dim = state.shape[1:]
+        num_k_heads, ring_buffer_len = k_ring.size(1), d_ring.size(2)
+
+        def materialize(num_reqs: int) -> None:
+            gdn_replayssm_materialize(
+                *tables,
+                *plan,
+                num_reqs=num_reqs,
+                state_dtype=state_dtype,
+                ring_dtype=ring_dtype,
+                num_k_heads=num_k_heads,
+                num_v_heads=num_v_heads,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                ring_buffer_len=ring_buffer_len,
+            )
+
+        return materialize
+
+    def replayssm_prefilling_rows(
+        self, attn_metadata: object, num_reqs: int
+    ) -> torch.Tensor:
+        assert isinstance(attn_metadata, GDNAttentionMetadata)
+        # Speculative verify rows replay the rings; every other row ran the
+        # prefill kernels, which rewrite the live checkpoint.
+        masks = attn_metadata.spec_sequence_masks_cpu
+        if masks is None:
+            return torch.ones(num_reqs, dtype=torch.bool, device="cpu")
+        return ~masks[:num_reqs]
 
     def _aiter_fused_gdn_decode_unsupported_reason(
         self, vllm_config: VllmConfig
@@ -1172,6 +1253,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def get_cache_checkpoint_alignment(self) -> int | None:
         return self._checkpoint_alignment
+
+    def get_prefill_chunk_alignment(self) -> int:
+        # The FLA chunks start at each prefill chunk's first token.
+        return FLA_CHUNK_SIZE if envs.VLLM_BATCH_INVARIANT else 1
 
     @functools.cached_property
     def _exports_checkpoints(self) -> bool:
@@ -1209,6 +1294,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     def _fused_gdn_decode_unsupported_reason(
         self, vllm_config: VllmConfig
     ) -> str | None:
+        if self.cache_config.use_replayssm and self.speculative_config is not None:
+            return "ReplaySSM verifies speculative tokens through its own kernel"
         conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()[:2]
         if (
             self.beta_scale != 1.0
@@ -2348,12 +2435,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 ],
                 num_accepted_tokens=num_accepted_tokens,
                 query_start_loc=spec_query_start_loc,
-                max_query_len=spec_state_indices_tensor.size(-1),
+                # ReplaySSM keeps one state slot per request instead of one per
+                # verified token.
+                max_query_len=self.num_spec + 1
+                if self.use_replayssm
+                else spec_state_indices_tensor.size(-1),
                 validate_data=False,
             )
 
         # 1.2: Process the remaining part
         conv_input_non_spec = mixed_qkv_non_spec
+        num_decode_tokens = attn_metadata.num_decode_tokens
         prefill_post_conv = None
         if (
             attn_metadata.num_prefills > 0
@@ -2363,6 +2455,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and gdn_prefill_conv_supported(
                 mixed_qkv, conv_weights, conv_state, self.head_k_dim, self.head_v_dim
             )
+            and not envs.VLLM_BATCH_INVARIANT
         ):
             # Pure prefill: conv + post-conv prep in one kernel.
             assert mixed_qkv_non_spec is not None
@@ -2386,6 +2479,37 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 head_dim=self.head_k_dim,
                 output_g_exp=self.gdn_prefill_backend == "flashinfer",
                 beta_scale=self.beta_scale,
+            )
+        elif attn_metadata.convolve_decodes_separately:
+            # Decodes use the decode conv kernel, as in a decode-only step.
+            assert mixed_qkv_non_spec is not None
+            assert non_spec_state_indices_tensor is not None
+            decode_in = mixed_qkv_non_spec[:num_decode_tokens]
+            mixed_qkv_non_spec = torch.cat(
+                [
+                    causal_conv1d_update(
+                        decode_in,
+                        conv_state,
+                        conv_weights,
+                        self.conv1d.bias,
+                        self.activation,
+                        conv_state_indices=non_spec_state_indices_tensor[
+                            :num_decode_tokens
+                        ],
+                        out=torch.empty_like(decode_in),
+                    ),
+                    causal_conv1d_fn(
+                        mixed_qkv_non_spec[num_decode_tokens:].transpose(0, 1),
+                        conv_weights,
+                        self.conv1d.bias,
+                        activation=self.activation,
+                        conv_states=conv_state,
+                        has_initial_state=attn_metadata.prefill_has_initial_state,
+                        cache_indices=attn_metadata.prefill_state_indices,
+                        query_start_loc=attn_metadata.prefill_query_start_loc,
+                        metadata=attn_metadata,
+                    ).transpose(0, 1),
+                ]
             )
         elif attn_metadata.num_prefills > 0:
             assert mixed_qkv_non_spec is not None
@@ -2443,7 +2567,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             mixed_qkv_non_spec = None
 
-        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
+        # ReplaySSM reads q/k/v straight from the packed conv output.
+        query_spec, key_spec, value_spec = (
+            (None, None, None)
+            if self.use_replayssm
+            else self.rearrange_mixed_qkv(mixed_qkv_spec)
+        )
 
         # Split mixed non-spec-decode+prefill to process independently
         split_non_spec = (
@@ -2451,7 +2580,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and attn_metadata.num_prefills > 0
             and attn_metadata.num_decodes > 0
         )
-        num_decode_tokens = attn_metadata.num_decode_tokens
         # AITER's fused prefill when it takes the batch (q/k/v are then raw
         # conv output views).
         fused_prefill = None
@@ -2559,7 +2687,44 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 2. Recurrent attention
 
         # 2.1: Process the multi-query part
-        if spec_sequence_masks is not None:
+        spec_in_place = False
+        if spec_sequence_masks is not None and self.use_replayssm:
+            assert spec_state_indices_tensor is not None
+            assert spec_query_start_loc is not None
+            assert mixed_qkv_spec is not None
+            assert self.replayssm_buffer_len is not None
+            spec_in_place = mixed_qkv_non_spec is None
+            num_spec_tokens = mixed_qkv_spec.size(0)
+            spec_out = (
+                core_attn_out[:num_spec_tokens]
+                if spec_in_place
+                else core_attn_out.new_empty(num_spec_tokens, *core_attn_out.shape[1:])
+            )
+            num_spec_decodes = attn_metadata.num_spec_decodes
+            kv_cache = self.kv_cache
+            # Column 0 holds the live checkpoint slot. The runner advances the
+            # ring trackers after rejection sampling.
+            gdn_replayssm_verify(
+                mixed_qkv_spec,
+                a_spec,
+                b_spec,
+                self.A_log,
+                self.dt_bias,
+                kv_cache[1],
+                kv_cache[2],
+                kv_cache[3],
+                kv_cache[4],
+                self._replayssm_ring_start,
+                self._replayssm_prev_num_accepted,
+                spec_state_indices_tensor[:num_spec_decodes, 0],
+                spec_query_start_loc[: num_spec_decodes + 1],
+                spec_out,
+                max_query_len=self.num_spec + 1,
+                logical_window=self.replayssm_buffer_len,
+                scale=self.head_k_dim**-0.5,
+            )
+            core_attn_out_spec, last_recurrent_state = spec_out.unsqueeze(0), None
+        elif spec_sequence_masks is not None:
             core_attn_out_spec, last_recurrent_state = (
                 fused_sigmoid_gating_delta_rule_update(
                     A_log=self.A_log,
@@ -2740,7 +2905,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             # Init cache (FlashInfer updates it in place)
             if self.gdn_prefill_backend != "flashinfer":
                 scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
-            if self.use_replayssm and self._plans_replayssm_decode:
+            if (
+                self.use_replayssm
+                and not self.use_replayssm_trackers
+                and self._plans_replayssm_decode
+            ):
                 # Cached decode appends to the ring that prefill leaves empty.
                 self._replayssm_ring_start.index_fill_(
                     0, prefill_state_indices.long(), 0
@@ -2785,7 +2954,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
             )
         elif spec_sequence_masks is not None:
-            core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
+            if not spec_in_place:
+                assert core_attn_out_spec is not None
+                core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
         elif not prefill_in_place:
             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
 
