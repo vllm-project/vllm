@@ -71,7 +71,8 @@ def read_jsonl(filename: str) -> Generator[dict, None, None]:
 
 def get_answer_value(answer_str: str) -> Decimal | None:
     """Return the last numeric candidate as a plain decimal, or `None` if invalid."""
-    candidates = _NUMBER_CANDIDATE.findall(answer_str.replace("−", "-"))
+    normalized = answer_str.replace("−", "-").replace("-$", "-").replace("+$", "+")
+    candidates = _NUMBER_CANDIDATE.findall(normalized)
     if not candidates or not _PLAIN_DECIMAL.fullmatch(candidates[-1]):
         return None
     return Decimal(candidates[-1].replace(",", ""))

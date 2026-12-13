@@ -15,6 +15,8 @@ from . import gsm8k_eval
         ("We started at 30.\n#### -10", Decimal("-10")),
         ("The balance is −10.", Decimal("-10")),
         ("The total is $+1,234.50.", Decimal("1234.5")),
+        ("The balance is −$1,234.50.", Decimal("-1234.50")),
+        ("$7-$2", Decimal("2")),
         ("Final: -.75", Decimal("-0.75")),
         ("#### −0.00", Decimal("0")),
         ("#### 0005", Decimal("5")),
@@ -38,6 +40,8 @@ def test_get_answer_value(response: str, expected: Decimal | None) -> None:
     [
         ("#### 5.00", "5", 1.0, 0.0),
         ("#### -5", "5", 0.0, 0.0),
+        ("The balance is -$5.00", "-5", 1.0, 0.0),
+        ("The balance is -$5.00", "5", 0.0, 0.0),
         ("#### 10", "-10", 0.0, 0.0),
         ("#### 5.7", "7", 0.0, 0.0),
         ("#### 9007199254740992.0000000001", "9007199254740992", 0.0, 0.0),
