@@ -1914,12 +1914,14 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             )
         use_mm_prefix = num_mm_tokens > 0
 
+        reorder_batch_threshold = self.reorder_batch_threshold
+        assert reorder_batch_threshold is not None
         route_decode = not dynamic_causal and (causal or self.use_xqa)
         if route_decode:
             num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
                 split_decodes_and_prefills(
                     common_attn_metadata,
-                    decode_threshold=self.reorder_batch_threshold,
+                    decode_threshold=reorder_batch_threshold,
                     require_uniform=not (
                         self.use_xqa or self.use_trtllm_gen_varlen_decode
                     ),
@@ -1944,7 +1946,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # Step 1: Decide which dispatch modes to use:
         # - Prefill (FI native or TRTLLM)
         # - Decode (FI native, XQA, or trtllm-gen)
-        uses_spec_reorder = self.reorder_batch_threshold > 1
+        uses_spec_reorder = reorder_batch_threshold > 1
         # Page sizes >= 128 must use trtllm-gen; force it for prefill too.
         prefill_force_trtllm = (
             True if page_size >= 128 else self.attention_config.use_trtllm_attention
@@ -2350,7 +2352,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     # CPU placeholders may underestimate query lengths;
                     # use a safe upper bound.
                     q_len_per_req = min(
-                        common_attn_metadata.max_query_len, self.reorder_batch_threshold
+                        common_attn_metadata.max_query_len, reorder_batch_threshold
                     )
                     # Always pass GPU offsets so a graph captured with uniform
                     # query lengths can replay batches with variable query lengths.

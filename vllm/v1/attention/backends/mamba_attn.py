@@ -450,6 +450,7 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         decode_threshold = (
             self.reorder_batch_threshold if num_accepted_tokens is not None else 1
         )
+        assert decode_threshold is not None
 
         # FULL-CG dispatch is shape-based, so one-token prefills with
         # prior Mamba state can replay a decode graph while `is_prefilling`
