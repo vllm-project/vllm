@@ -2285,6 +2285,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),
     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
+    "WeMMVideoForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
+    "WeMMVideoMoeForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,
     "ZayaForCausalLM": ZayaForCausalLMConfig,
 }
