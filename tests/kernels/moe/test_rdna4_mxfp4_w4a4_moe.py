@@ -748,6 +748,22 @@ def test_rdna4_mxfp4_prefill_token_limit_covers_every_buffer(default_vllm_config
     assert rows * inter // 2 < 2**31 <= (rows + top_k) * inter // 2
 
 
+@flydsl_only
+def test_has_flydsl_needs_the_flydsl_apis(monkeypatch):
+    """A FlyDSL installation without `flydsl.expr` counts as none, so the
+    experts keep the emulation instead of failing to build."""
+    import sys
+
+    from vllm.utils import import_utils
+
+    monkeypatch.setitem(sys.modules, "flydsl.expr", None)
+    import_utils._has_module.cache_clear()
+    try:
+        assert not import_utils.has_flydsl()
+    finally:
+        import_utils._has_module.cache_clear()
+
+
 def _span_scales(s, w_span):
     """Weight scales drawn from 120..123 spread over 124 - w_span .. 124, both
     ends in every fourth column."""

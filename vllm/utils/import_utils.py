@@ -656,8 +656,9 @@ def has_mori() -> bool:
 
 
 def has_flydsl() -> bool:
-    """Whether the optional `flydsl` package is available."""
-    return _has_module("flydsl")
+    """Whether the optional `flydsl` package and the APIs vLLM's FlyDSL
+    kernels use (`flydsl.compiler`, `flydsl.expr`) are available."""
+    return _has_module("flydsl.compiler") and _has_module("flydsl.expr")
 
 
 # First release with single-node CCO windows (ROCm/mori#704).
