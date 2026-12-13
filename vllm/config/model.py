@@ -738,6 +738,7 @@ class ModelConfig:
             hf_overrides_kw=hf_overrides_kw,
             hf_overrides_fn=hf_overrides_fn,
             token=self.hf_token,
+            model_impl=self.model_impl,
         )
         self.hf_config = hf_config
         if dict_overrides:

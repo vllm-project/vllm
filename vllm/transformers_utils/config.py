@@ -19,6 +19,7 @@ from huggingface_hub.utils import HFValidationError, validate_repo_id
 from safetensors.torch import _TYPES as _SAFETENSORS_TO_TORCH_DTYPE
 from transformers import GenerationConfig, PreTrainedConfig
 from transformers.configuration_utils import ALLOWED_LAYER_TYPES
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 from transformers.models.auto.image_processing_auto import get_image_processor_config
 from transformers.models.auto.modeling_auto import (
     MODEL_MAPPING_NAMES,
@@ -391,6 +392,7 @@ class HFConfigParser(ConfigParserBase):
         kwargs["local_files_only"] = huggingface_hub.constants.HF_HUB_OFFLINE
         trust_remote_code |= kwargs.get("trust_remote_code", False)
         kwargs = without_trust_remote_code(kwargs)
+        model_impl = kwargs.pop("model_impl", "auto")
         config_dict, _ = PreTrainedConfig.get_config_dict(
             model,
             revision=revision,
@@ -517,6 +519,16 @@ class HFConfigParser(ConfigParserBase):
 
             kwargs.setdefault("name_or_path", str(model))
             config = CONFIG_MAPPING[model_type].from_dict(config_dict, **kwargs)
+        elif (
+            model_impl == "transformers"
+            and model_type in _CONFIG_REGISTRY
+            and (config_name := CONFIG_MAPPING_NAMES.get(model_type))
+        ):
+            # The Transformers modeling backend reads Transformers' own class, which
+            # `CONFIG_MAPPING` no longer returns once vLLM's class is registered
+            kwargs.setdefault("name_or_path", str(model))
+            config_class = getattr(transformers, config_name)
+            config = config_class.from_dict(config_dict, **kwargs)
         elif model_type in _SPECULATIVE_DECODING_CONFIGS:
             config_class = _CONFIG_REGISTRY[model_type]
             config = config_class.from_pretrained(

@@ -4,6 +4,7 @@
 
 import ast
 import contextlib
+import json
 import os
 import tempfile
 from collections import Counter
@@ -70,6 +71,7 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
     RowvLLMParameter,
 )
+from vllm.transformers_utils.config import _CONFIG_REGISTRY
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from ...conftest import HfRunner, VllmRunner
@@ -1030,6 +1032,35 @@ def test_attention_scale_rejects_unresolvable_expression():
 
     with pytest.raises(ValueError, match="Cannot resolve attention scaling expression"):
         fuser.scale(Attention())
+
+
+@pytest.mark.parametrize(
+    ("model_type", "architecture"),
+    [
+        # Transformers' config class renames the architecture
+        ("minicpm5_moe", "MiniCPM5MoEForCausalLM"),
+        ("ergo", "ErgoForCausalLM"),
+    ],
+)
+def test_backend_for_natively_implemented_model(
+    monkeypatch, tmp_path, model_type: str, architecture: str
+):
+    """The native implementation stays the default, with vLLM's own config class
+    and breakable CUDA graphs. The backend gets the config class its modeling
+    code reads and is compiled like any other backend model."""
+    monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
+    config = build_model(model_type).config
+    config_dict = config.to_dict() | {"architectures": [architecture]}
+    (tmp_path / "config.json").write_text(json.dumps(config_dict))
+
+    native = ModelConfig(str(tmp_path))
+    assert native.architecture == architecture
+    assert type(native.hf_config) is _CONFIG_REGISTRY[model_type]
+
+    backend = ModelConfig(str(tmp_path), model_impl="transformers")
+    assert type(backend.hf_config) is type(config)
+    vllm_config = VllmConfig(model_config=backend)
+    assert not vllm_config.compilation_config.use_breakable_cudagraph
 
 
 class _ImageOnlyMRoPEModel:

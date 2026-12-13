@@ -909,7 +909,8 @@ class VllmConfig:
 
     def _uses_breakable_cudagraph_by_default(self) -> bool:
         model_config = self.model_config
-        if model_config is None:
+        # Only vLLM's own implementations of the listed architectures need it
+        if model_config is None or model_config.using_transformers_backend():
             return False
 
         architectures = set(model_config.architectures)
