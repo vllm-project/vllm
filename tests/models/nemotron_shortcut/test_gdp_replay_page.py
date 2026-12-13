@@ -57,7 +57,7 @@ def test_replay_page_has_the_op_shapes(heads, tp_size, num_spec):
 @pytest.mark.parametrize("tokens", range(1, 9))
 def test_ring_sizes_match_flashinfer(tokens):
     replay = pytest.importorskip("flashinfer.gdp_conv_replay_decode")
-    assert gdp_replay_ring_slots(tokens) == replay.ring_slots(tokens, "banked")
+    assert gdp_replay_ring_slots(tokens) == replay.hist_slots(tokens, "banked")
     assert gdp_replay_conv_rows(tokens) == replay.conv_state_rows(tokens)
 
 
