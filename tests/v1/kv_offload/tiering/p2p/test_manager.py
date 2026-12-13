@@ -2819,7 +2819,7 @@ class TestConnectionDeathMidTransfer:
         # data-plane peer fault on the same poll tick so A disconnects, binds
         # and finalizes job 77 into _pending_store_results, and reaps B:2.
         conn_to_b = mgr_a._sessions["B:2"]._conn
-        assert conn_to_b is not None
+        assert isinstance(conn_to_b, _LoopbackConnection)
         conn_to_b._inbox.append(
             {
                 TYPE_KEY: FetchMsg.TYPE,
