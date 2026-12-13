@@ -33,6 +33,13 @@ from vllm.platforms import current_platform
 RDNA4_MXFP4_DECODE_MAX_TOKENS = 64
 
 
+def _worker_on_rdna4() -> bool:
+    """Whether this worker's GPU is RDNA4. The oracle reads the platform's
+    architecture, which is the first GPU's, and a worker may run on another."""
+    props = torch.cuda.get_device_properties(torch.accelerator.current_device_index())
+    return props.gcnArchName.split(":")[0] in ("gfx1200", "gfx1201")
+
+
 def _kernel_layout(*tensors: torch.Tensor) -> bool:
     """Whether the tensors are contiguous and 16-byte aligned, as the kernel
     reads them."""
@@ -49,7 +56,9 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
         # The kernel covers H and top_k * inter with 64-value slices, at most
         # two per lane, and sums a top-k slot's slices within one wave.
         supported = (
-            self.ocp_mx_scheme == OCP_MX_Scheme.w_mxfp4_a_mxfp4
+            current_platform.is_rocm()
+            and _worker_on_rdna4()
+            and self.ocp_mx_scheme == OCP_MX_Scheme.w_mxfp4_a_mxfp4
             and moe_config.in_dtype == torch.bfloat16
             and moe_config.activation == MoEActivation.SILU
             and self.activation_config.clamp_limit is None

@@ -127,6 +127,37 @@ def test_quark_ocp_mx_moe_uses_rdna4_experts_for_w4a4_only(
         assert method.experts_cls is OCP_MXQuantizationEmulationTritonExperts
 
 
+@rdna4_only
+@pytest.mark.parametrize("arch", ["gfx1201", "gfx942:sramecc+:xnack-"])
+def test_rdna4_experts_check_the_worker_gpu(arch, monkeypatch, default_vllm_config):
+    """The oracle reads the first GPU's architecture. On a host that also has
+    a CDNA GPU, a worker on it must keep the emulation."""
+    from types import SimpleNamespace
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.config import ocp_mx_moe_quant_config
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4Mxfp4W4A4Experts,
+    )
+
+    E, H, inter = 8, 256, 128
+    u8 = dict(dtype=torch.uint8, device="cuda")
+    quant_config = ocp_mx_moe_quant_config(
+        "mxfp4",
+        w1_scale=torch.full((E, 2 * inter, H // 32), 127, **u8),
+        w2_scale=torch.full((E, H, inter // 32), 127, **u8),
+        weight_dtype="mxfp4",
+    )
+    moe_config = make_dummy_moe_config(
+        num_experts=E, experts_per_token=2, hidden_dim=H, intermediate_size=inter
+    )
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(gcnArchName=arch)
+    )
+    experts = RDNA4Mxfp4W4A4Experts(moe_config, quant_config)
+    assert experts.decode_max_tokens == (64 if arch == "gfx1201" else 0)
+
+
 def _mxfp4_weights(E, rows, cols, gen):
     w = torch.randint(0, 256, (E, rows, cols // 2), dtype=torch.uint8, generator=gen)
     s = torch.randint(120, 124, (E, rows, cols // 32), dtype=torch.uint8, generator=gen)
