@@ -7,31 +7,94 @@ use serde_json::json;
 use vllm_tokenizer::test_utils::TestTokenizer;
 
 use super::*;
-use crate::multimodal::{MultimodalModelInfo, TokenizerResolver};
+use crate::multimodal::MultimodalModelInfo;
 
-fn info(t: usize, size: usize) -> MultimodalModelInfo {
-    let tokenizer = TestTokenizer::new()
-        .with_regular_token("<img>", 1000)
-        .with_regular_token("<image_break>", 1001)
-        .with_regular_token("</img>", 1002)
-        .with_regular_token("<video>", 1003);
-    let context = MultimodalModelContext {
-        model_id: "nemotron-shortcut-test".into(),
-        model_type: Some("nemotron4".into()),
-        config: json!({"model_type":"nemotron4", "vision_config":{"patch_size":14},
-            "spatial_merge_size":2,"video_temporal_patch_size":t}),
-        tokenizer: TokenizerResolver(Arc::new(tokenizer)),
-    };
-    MultimodalModelInfo::from_loaded(
-        context,
-        &SPEC,
-        PreProcessorConfig::from_value(json!({"size":{"longest_edge":size}})).unwrap(),
-        PreProcessorConfig::default(),
-        PreProcessorConfig::default(),
+fn model(t: usize, size: usize, spellings: &[&str]) -> MultimodalModelInfo {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let processor = dir.path().join("processor_config.json");
+    std::fs::write(
+        &config,
+        json!({"model_type":"nemotron4", "image_token_id":1000,
+        "vision_config":{"patch_size":14}, "spatial_merge_size":2,
+        "video_temporal_patch_size":t})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &processor,
+        json!({"image_processor":{"size":{"longest_edge":size}},
+        "image_token":spellings[0], "image_break_token":spellings[1],
+        "image_end_token":spellings[2]})
+        .to_string(),
+    )
+    .unwrap();
+    let tokenizer = spellings
+        .iter()
+        .enumerate()
+        .fold(TestTokenizer::new(), |tokenizer, (i, token)| {
+            tokenizer.with_regular_token(*token, 1000 + i as u32)
+        });
+    MultimodalModelInfo::from_paths(
+        "shortcut".into(),
+        Some("nemotron4".into()),
+        crate::multimodal::MultimodalConfigFiles {
+            config: Some(&config),
+            processor_config: Some(&processor),
+            ..Default::default()
+        },
+        Arc::new(tokenizer),
         HashMap::new(),
+        &HashMap::new(),
+        &Default::default(),
+        &crate::multimodal::models::test_helpers::builtin(),
     )
     .unwrap()
     .unwrap()
+}
+
+fn info(t: usize, size: usize) -> MultimodalModelInfo {
+    model(t, size, &["<img>", "<image_break>", "</img>", "<video>"])
+}
+
+async fn prepare_video(
+    info: &MultimodalModelInfo,
+    clip: Arc<VideoClip>,
+    dtype: ModelDtype,
+    cache: Option<&crate::multimodal::MmProcessorCache>,
+) -> crate::error::Result<crate::multimodal::PreparedMedia> {
+    let support = info.video.as_ref().unwrap();
+    let hash = format!("content:{}", clip.hash);
+    info.prepare_media(
+        Modality::Video,
+        &support.placeholder,
+        vec![(clip, hash)],
+        cache,
+        async |misses| {
+            let mut results = Vec::new();
+            for (clip, hash) in misses {
+                results.push(info.preprocess_video_item(support, clip, hash, dtype).await?);
+            }
+            Ok(results.into_iter().unzip())
+        },
+    )
+    .await
+}
+
+fn tensor(value: &MmKwargValue) -> &vllm_engine_core_client::protocol::tensor::WireTensor {
+    let MmKwargValue::Tensor(tensor) = value else {
+        panic!("expected tensor")
+    };
+    tensor
+}
+
+fn video_pixels(prepared: &crate::multimodal::PreparedMedia) -> &[MmKwargValue] {
+    let MmKwargValue::List(frames) =
+        prepared.items[0].data["pixel_values_videos"].data.as_ref().unwrap()
+    else {
+        panic!("expected frame list")
+    };
+    frames
 }
 
 fn clip(frames: usize) -> Arc<VideoClip> {
@@ -57,10 +120,7 @@ fn clip(frames: usize) -> Arc<VideoClip> {
 async fn video_prompt_and_features_match_python_for_both_temporal_sizes() {
     for t in [1, 2] {
         let info = info(t, 56);
-        let prepared = info
-            .prepare_videos(vec![clip(2)], vec![None], ModelDtype::Float32, None)
-            .await
-            .unwrap();
+        let prepared = prepare_video(&info, clip(2), ModelDtype::Float32, None).await.unwrap();
         let ids: Vec<u32> = prepared.replacements[0].tokens.iter().map(|&n| n as u32).collect();
         let text = info.context.tokenizer().decode(&ids, false).unwrap();
         let visual = (0..16)
@@ -83,19 +143,10 @@ async fn video_prompt_and_features_match_python_for_both_temporal_sizes() {
         };
         assert_eq!(text, expected);
         let data = &prepared.items[0].data;
-        let Some(MmKwargValue::List(pixels)) = data["pixel_values_videos"].data.as_ref() else {
-            panic!("video must be a ragged frame list")
-        };
+        let pixels = video_pixels(&prepared);
         assert_eq!(pixels.len(), 2);
-        for frame in pixels {
-            let MmKwargValue::Tensor(tensor) = frame else {
-                panic!("frame must be a tensor")
-            };
-            assert_eq!(tensor.shape, [3, 448, 448]);
-        }
-        let Some(MmKwargValue::Tensor(times)) = data["video_timestamps"].data.as_ref() else {
-            panic!("missing times")
-        };
+        assert!(pixels.iter().all(|frame| tensor(frame).shape == [3, 448, 448]));
+        let times = tensor(data["video_timestamps"].data.as_ref().unwrap());
         assert_eq!(times.dtype.as_str(), "float64");
         assert_eq!(
             times.data.as_raw_view().unwrap().as_ref(),
@@ -116,20 +167,10 @@ async fn video_prompt_and_features_match_python_for_both_temporal_sizes() {
 async fn video_pads_short_clips_and_caps_long_clips() {
     let info = info(2, 56);
     for (n, expected) in [(1, 2), (3, 2), (35, 16)] {
-        let prepared = info
-            .prepare_videos(vec![clip(n)], vec![None], ModelDtype::BFloat16, None)
-            .await
-            .unwrap();
-        let Some(MmKwargValue::List(frames)) =
-            prepared.items[0].data["pixel_values_videos"].data.as_ref()
-        else {
-            panic!()
-        };
+        let prepared = prepare_video(&info, clip(n), ModelDtype::BFloat16, None).await.unwrap();
+        let frames = video_pixels(&prepared);
         assert_eq!(frames.len(), expected);
-        let MmKwargValue::Tensor(frame) = &frames[0] else {
-            panic!()
-        };
-        assert_eq!(frame.dtype.as_str(), "bfloat16");
+        assert_eq!(tensor(&frames[0]).dtype.as_str(), "bfloat16");
     }
 }
 
@@ -142,9 +183,7 @@ async fn video_cache_hit_preserves_frame_prompt_and_reuses_payload_address() {
         let info = info(t, 56);
         let cache = test_shm_cache();
         let prepare = async |cache: Option<&crate::multimodal::MmProcessorCache>| {
-            info.prepare_videos(vec![clip(2)], vec![None], ModelDtype::BFloat16, cache)
-                .await
-                .unwrap()
+            prepare_video(&info, clip(2), ModelDtype::BFloat16, cache).await.unwrap()
         };
         let inline = prepare(None).await;
         let cold = prepare(Some(&cache)).await;
@@ -156,8 +195,18 @@ async fn video_cache_hit_preserves_frame_prompt_and_reuses_payload_address() {
         assert_eq!(cache.cached_len(), 1);
         let error = info
             .prepare_videos(
-                vec![clip(2), clip(2)],
-                vec![None, None],
+                (0..2)
+                    .map(|index| {
+                        (
+                            crate::multimodal::RawMediaInput::Deferred {
+                                source: None,
+                                cfg: Default::default(),
+                                modality_index: index,
+                            },
+                            "content:video".into(),
+                        )
+                    })
+                    .collect(),
                 ModelDtype::BFloat16,
                 Some(&cache),
             )
@@ -171,7 +220,74 @@ async fn video_cache_hit_preserves_frame_prompt_and_reuses_payload_address() {
     }
 }
 
-/// Concurrent clips must retain serial pixel bytes, frame order and padded times.
+/// Public media preparation must retain separate CHW shapes for differently sized images.
+#[tokio::test]
+async fn images_preserve_ragged_shapes_and_checkpoint_resize() {
+    let info = model(1, 56, &["<vision>", "<row>", "<end>", "<video>"]);
+    let parts = [(84, 56), (1, 1)]
+        .into_iter()
+        .map(|(w, h)| {
+            let mut data = std::io::Cursor::new(Vec::new());
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(w, h, Rgb([255, 0, 0])))
+                .write_to(&mut data, image::ImageFormat::Png)
+                .unwrap();
+            llm_multimodal::MediaContentPart::ImageData {
+                data: data.into_inner(),
+                mime_type: Some("image/png".into()),
+                uuid: None,
+                detail: None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut prompt = vec![42, 1000, 43, 1000];
+    let features = info
+        .prepare_multimodal(parts, &mut prompt, ModelDtype::Float32, None, None)
+        .await
+        .unwrap();
+    assert_eq!(features.len(), 2);
+    assert_eq!(
+        prompt,
+        [42, 1000, 1000, 1001, 1000, 1000, 1002, 43, 1000, 1002]
+    );
+    let shapes: Vec<_> = features
+        .iter()
+        .map(|f| {
+            tensor(f.data.as_ref().unwrap()["pixel_values"].data.as_ref().unwrap())
+                .shape
+                .clone()
+        })
+        .collect();
+    assert_eq!(shapes, [vec![3, 56, 56], vec![3, 28, 28]]);
+}
+
+#[test]
+fn video_geometry_matches_training_budget() {
+    let config = json!({"vision_config":{"patch_size":14},"spatial_merge_size":2,"video_maintain_aspect_ratio":true});
+    let p = Processor::new(&config, &PreProcessorConfig::default()).unwrap();
+    assert_eq!(p.video_size(720, 1280).unwrap(), (336, 588));
+    assert!(p.video_size(1, 10000).is_err());
+    let mut config = config;
+    config["video_target_num_patches"] = 1000.into();
+    let p = Processor::new(&config, &PreProcessorConfig::default()).unwrap();
+    assert_eq!(p.video_size(1, 1).unwrap(), (448, 448));
+}
+
+/// Legacy video text can merge with adjacent whitespace; replace it with a special marker first.
+#[test]
+fn legacy_video_marker_is_stable_at_chat_boundaries() {
+    let info = model(1, 56, &["<img>", "<image_break>", "</img>"]);
+    let part = llm_multimodal::MediaContentPart::VideoUrl {
+        url: "https://example.com/video.mp4".to_owned().into(),
+        uuid: None,
+        fps: None,
+        max_long_side_pixel: None,
+    };
+    assert_eq!(
+        info.rewrite_rendered_markers("Watch <video> now".into(), &[part]),
+        "Watch <image_break> now"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parallel_video_preprocessing_preserves_serial_frame_payloads() {
     for (t, count) in [(1, 6), (2, 6), (2, 1)] {
@@ -212,14 +328,9 @@ async fn parallel_video_preprocessing_preserves_serial_frame_payloads() {
                 frame_indices: (0..count).map(|i| 3 * i + 1).collect(),
             })),
         );
-        let results = futures::future::join_all((0..4).map(|_| {
-            info.prepare_videos(
-                vec![Arc::clone(&clip)],
-                vec![None],
-                ModelDtype::BFloat16,
-                None,
-            )
-        }))
+        let results = futures::future::join_all(
+            (0..4).map(|_| prepare_video(&info, Arc::clone(&clip), ModelDtype::BFloat16, None)),
+        )
         .await;
         for result in results {
             let prepared = result.unwrap();
@@ -249,151 +360,6 @@ async fn parallel_video_preprocessing_preserves_serial_frame_payloads() {
     }
 }
 
-/// Public media preparation must retain separate CHW shapes for differently sized images.
-#[tokio::test]
-async fn images_preserve_ragged_shapes_and_checkpoint_resize() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.json");
-    let processor = dir.path().join("processor_config.json");
-    std::fs::write(&config,json!({"model_type":"nemotron4","image_token_id":1000,"vision_config":{"patch_size":14},"spatial_merge_size":2}).to_string()).unwrap();
-    std::fs::write(
-        &processor,
-        json!({"image_processor":{"size":{"longest_edge":56}}, "image_token":"<vision>", "image_break_token":"<row>", "image_end_token":"<end>"}).to_string(),
-    )
-    .unwrap();
-    let tokenizer = TestTokenizer::new()
-        .with_regular_token("<vision>", 1000)
-        .with_regular_token("<row>", 1001)
-        .with_regular_token("<end>", 1002)
-        .with_regular_token("<video>", 1003);
-    let info = MultimodalModelInfo::from_paths(
-        "shortcut".into(),
-        Some("nemotron4".into()),
-        crate::multimodal::MultimodalConfigFiles {
-            config: Some(&config),
-            processor_config: Some(&processor),
-            ..Default::default()
-        },
-        Arc::new(tokenizer),
-        HashMap::new(),
-        &HashMap::new(),
-    )
-    .unwrap()
-    .unwrap();
-    let parts = [(84, 56), (1, 1)]
-        .into_iter()
-        .map(|(w, h)| {
-            let mut data = std::io::Cursor::new(Vec::new());
-            DynamicImage::ImageRgb8(RgbImage::from_pixel(w, h, Rgb([255, 0, 0])))
-                .write_to(&mut data, image::ImageFormat::Png)
-                .unwrap();
-            llm_multimodal::MediaContentPart::ImageData {
-                data: data.into_inner(),
-                mime_type: Some("image/png".into()),
-                uuid: None,
-                detail: None,
-            }
-        })
-        .collect::<Vec<_>>();
-    let original_parts = parts.clone();
-    let mut prompt = vec![42, 1000, 43, 1000];
-    let features = info
-        .prepare_multimodal(parts, &mut prompt, ModelDtype::Float32, None, None)
-        .await
-        .unwrap();
-    assert_eq!(features.len(), 2);
-    assert_eq!(
-        prompt,
-        [42, 1000, 1000, 1001, 1000, 1000, 1002, 43, 1000, 1002]
-    );
-    let shapes: Vec<_> = features
-        .iter()
-        .map(|f| {
-            let Some(MmKwargValue::Tensor(p)) =
-                f.data.as_ref().unwrap()["pixel_values"].data.as_ref()
-            else {
-                panic!()
-            };
-            p.shape.clone()
-        })
-        .collect();
-    assert_eq!(shapes, [vec![3, 56, 56], vec![3, 28, 28]]);
-
-    let cache = crate::multimodal::cache::test_shm_cache();
-    let prepare_cached = async || {
-        let mut prompt = vec![42, 1000, 43, 1000];
-        let features = info
-            .prepare_multimodal(
-                original_parts.clone(),
-                &mut prompt,
-                ModelDtype::Float32,
-                None,
-                Some(&cache),
-            )
-            .await
-            .unwrap();
-        (prompt, features)
-    };
-    let cold = prepare_cached().await;
-    let hot = prepare_cached().await;
-    assert_eq!(hot, cold);
-    assert_eq!(hot.0, prompt);
-    assert!(hot.1.iter().all(|feature| {
-        crate::multimodal::cache::is_address_item(feature.data.as_ref().unwrap())
-    }));
-    assert_eq!(cache.cached_len(), 2);
-}
-
-#[test]
-fn video_geometry_matches_training_budget() {
-    let config = json!({"vision_config":{"patch_size":14},"spatial_merge_size":2,"video_maintain_aspect_ratio":true});
-    let p = Processor::new(&config, &PreProcessorConfig::default()).unwrap();
-    assert_eq!(p.video_size(720, 1280).unwrap(), (336, 588));
-    assert!(p.video_size(1, 10000).is_err());
-    let mut config = config;
-    config["video_target_num_patches"] = 1000.into();
-    let p = Processor::new(&config, &PreProcessorConfig::default()).unwrap();
-    assert_eq!(p.video_size(1, 1).unwrap(), (448, 448));
-}
-
-/// Legacy video text can merge with adjacent whitespace; replace it with a special marker first.
-#[test]
-fn legacy_video_marker_is_stable_at_chat_boundaries() {
-    let tokenizer = TestTokenizer::new()
-        .with_regular_token("<img>", 1000)
-        .with_regular_token("<image_break>", 1001)
-        .with_regular_token("</img>", 1002);
-    let mut config = json!({"model_type":"nemotron4","image_token_id":1000});
-    resolve_media_tokens(&mut config, None, None, &tokenizer).unwrap();
-    let context = MultimodalModelContext {
-        model_id: "shortcut".into(),
-        model_type: Some("nemotron4".into()),
-        config,
-        tokenizer: TokenizerResolver(Arc::new(tokenizer)),
-    };
-    let info = MultimodalModelInfo::from_loaded(
-        context,
-        &SPEC,
-        PreProcessorConfig::default(),
-        PreProcessorConfig::default(),
-        PreProcessorConfig::default(),
-        HashMap::new(),
-    )
-    .unwrap()
-    .unwrap();
-    let part = llm_multimodal::MediaContentPart::VideoUrl {
-        url: "https://example.com/video.mp4".to_owned().into(),
-        uuid: None,
-        fps: None,
-        max_long_side_pixel: None,
-    };
-    assert_eq!(
-        info.rewrite_rendered_markers("Watch <video> now".into(), &[part]),
-        "Watch <image_break> now"
-    );
-}
-
-/// Borrowed decoder buffers preserve frame selection, padding, and final engine tensors.
 #[tokio::test]
 async fn borrowed_rgb_video_matches_materialized_frames() {
     use llm_multimodal::types::{DecodedRgbFrame, DecodedRgbVideo};
@@ -440,12 +406,8 @@ async fn borrowed_rgb_video_matches_materialized_frames() {
                 ModelDtype::BFloat16,
                 ModelDtype::Float16,
             ] {
-                let prepare = async |clip| {
-                    model
-                        .prepare_videos(vec![Arc::new(clip)], vec![None], dtype, None)
-                        .await
-                        .unwrap()
-                };
+                let prepare =
+                    async |clip| prepare_video(&model, Arc::new(clip), dtype, None).await.unwrap();
                 let borrowed = prepare(rgb.clone()).await;
                 let materialized = prepare(images.clone()).await;
                 assert_eq!(

@@ -27,14 +27,13 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s v1/attention
-      --ignore=v1/attention/test_cuda_backend_probe_errors.py
-      --ignore=v1/attention/test_deepseek_v4_rocm_adaptive.py
-      --ignore-glob="v1/attention/test_rocm*.py"
-      --ignore-glob="v1/attention/test_flashinfer*.py"
-      --ignore=v1/attention/test_mla_backends.py
-      --ignore=v1/attention/test_sparse_mla_backends.py
+      'pytest -v -s tests/v1/attention
+      --ignore=tests/v1/attention/test_cuda_backend_probe_errors.py
+      --ignore=tests/v1/attention/test_deepseek_v4_rocm_adaptive.py
+      --ignore-glob="tests/v1/attention/test_rocm*.py"
+      --ignore-glob="tests/v1/attention/test_flashinfer*.py"
+      --ignore=tests/v1/attention/test_mla_backends.py
+      --ignore=tests/v1/attention/test_sparse_mla_backends.py
       '
 - label: ":intel: (BMG) V1 Attention MLA"
   key: v1-attention-mla-intel
@@ -62,7 +61,6 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s
-      v1/attention/test_mla_backends.py
-      v1/attention/test_sparse_mla_backends.py'
+      'pytest -v -s
+      tests/v1/attention/test_mla_backends.py
+      tests/v1/attention/test_sparse_mla_backends.py'

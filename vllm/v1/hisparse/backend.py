@@ -58,10 +58,10 @@ class HiSparseBackend:
     def import_event(self, device: torch.device, handle: Any) -> Any:
         raise NotImplementedError
 
-    def gather_resident_rows(
+    def gather_device_rows(
         self, source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor
     ) -> None:
-        """Copy resident rows into staging without changing their payload format."""
+        """Copy device rows into staging without changing their payload format."""
         rows = row_ids.to(torch.long).clamp_min(0)
         block_size = source.shape[1]
         payload = source[rows // block_size, rows % block_size]
@@ -126,6 +126,18 @@ class CUDAHiSparseBackend(HiSparseBackend):
         from vllm import _custom_ops as ops
 
         ops.swap_blocks_batch(src, dst, sizes)
+
+
+class ROCmHiSparseBackend(CUDAHiSparseBackend):  # unref: ignore[unused-class]
+    """The CUDA backend through HIP, with one private host pool per rank.
+
+    Local TP ranks do not share one host pool: on ROCm 10 (HIP 7.15) a wait
+    on an interprocess event returns before an earlier async device-to-host
+    copy on the recording stream completes, so readers could see partial
+    mirror writes. Each rank registers its own contiguous pool instead.
+    """
+
+    supports_shared_host_pool = False
 
 
 def get_hisparse_backend() -> HiSparseBackend:
