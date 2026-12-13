@@ -1497,6 +1497,9 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                     NUM_TOPK_TOKENS=topk_indices.shape[1],
                 )
 
+        # A single tensor here: only the DCP branch asks for
+        # (indices, counts), and it unpacks them.
+        assert not isinstance(topk_indices, tuple)
         num_tokens = q.shape[0]
         chunk_tokens = fp8_mixed_batch_chunk_tokens(q.shape[1])
         if num_tokens <= chunk_tokens:
