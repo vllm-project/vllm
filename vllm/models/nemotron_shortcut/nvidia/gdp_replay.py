@@ -603,10 +603,7 @@ class GdpReplayTrackers:
         self._group_layers: list[str] | None = None
         """One layer per KV-cache group, the first layer's group first."""
         self._no_dst = torch.empty(1, dtype=torch.int64)
-        self.commit_after_sampling = (
-            os.environ.get("VLLM_GDP_REPLAY_COMMIT", "after_sampling")
-            == "after_sampling"
-        )
+        self.commit_after_sampling = gdp_replay_commits_after_sampling()
         """Commit each step right after sampling (`commit_sampled`, called by
         the model runner) instead of at the start of the next forward."""
         self.step_slots = torch.zeros(0, dtype=torch.int32)
@@ -1338,6 +1335,14 @@ class GdpReplayTrackers:
         return getattr(metadata, _STEP, None)
 
 
+def gdp_replay_commits_after_sampling() -> bool:
+    """Whether the trackers commit each step right after sampling (the
+    default) rather than at the start of the next forward
+    (`VLLM_GDP_REPLAY_COMMIT=forward`)."""
+    commit = os.environ.get("VLLM_GDP_REPLAY_COMMIT", "after_sampling")
+    return commit == "after_sampling"
+
+
 def validate_gdp_replay(vllm_config: VllmConfig) -> None:
     """Reject configurations FlashInfer's `gdp_conv_replay` cannot run."""
     model_config = vllm_config.model_config
@@ -1373,10 +1378,12 @@ def validate_gdp_replay(vllm_config: VllmConfig) -> None:
             "tokens (at most 8 tokens per step); got "
             f"{vllm_config.num_speculative_tokens}"
         )
-    if cache_config.enable_prefix_caching:
+    # Prefix caching moves states between blocks before the forward and saves
+    # them at block boundaries after sampling, both from committed trackers.
+    if cache_config.enable_prefix_caching and not gdp_replay_commits_after_sampling():
         raise ValueError(
-            "GDP replay does not support prefix caching yet; "
-            "use --no-enable-prefix-caching"
+            "GDP replay supports prefix caching only with the commit after "
+            "sampling (VLLM_GDP_REPLAY_COMMIT=after_sampling)"
         )
     # The op takes BF16 activations and a BF16 conv ring.
     if model_config.dtype != torch.bfloat16 or cache_config.mamba_cache_dtype not in (

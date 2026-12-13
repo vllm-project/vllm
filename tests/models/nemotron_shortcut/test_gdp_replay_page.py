@@ -216,7 +216,6 @@ def test_validator_accepts_a_supported_config(sm100):
         ({"tp_size": 16}, "even number of GDP heads per TP rank"),
         ({"num_spec": 8}, "1 to 7 speculative tokens"),
         ({"num_spec": 0}, "needs speculative decoding"),
-        ({"prefix_caching": True}, "does not support prefix caching"),
         ({"dtype": torch.float16}, "bfloat16 model and conv cache"),
         ({"conv_cache_dtype": "float32"}, "bfloat16 model and conv cache"),
         ({"pp_size": 2}, "pipeline_parallel_size=1"),
@@ -228,6 +227,18 @@ def test_validator_accepts_a_supported_config(sm100):
 def test_validator_rejects_what_the_op_cannot_run(sm100, overrides, match):
     with pytest.raises(ValueError, match=match):
         validate_gdp_replay(_vllm_config(**overrides))
+
+
+def test_validator_takes_prefix_caching_with_the_commit_after_sampling(
+    sm100, monkeypatch
+):
+    """Prefix caching's migration and publish run from the trackers committed
+    after sampling; the commit in the forward has neither."""
+    validate_gdp_replay(_vllm_config(prefix_caching=True))
+    monkeypatch.setenv("VLLM_GDP_REPLAY_COMMIT", "forward")
+    validate_gdp_replay(_vllm_config())
+    with pytest.raises(ValueError, match="prefix caching only with the commit"):
+        validate_gdp_replay(_vllm_config(prefix_caching=True))
 
 
 def test_validator_rejects_other_gpus(monkeypatch):
