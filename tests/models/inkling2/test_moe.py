@@ -11,15 +11,19 @@ import torch
 from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.platforms import current_platform
 
+_cuda_sm12x = (
+    current_platform.is_cuda() and current_platform.is_device_capability_family(120)
+)
+
 _is_rocm = current_platform.is_rocm()
 if not (
     current_platform.is_device_capability_family(100)
     or current_platform.is_device_capability(90)
-    or current_platform.is_device_capability_family(120)
+    or _cuda_sm12x
     or (_is_rocm and is_supported_rocm_arch())
 ):
     pytest.skip(
-        "Inkling2 MoE requires Hopper, Blackwell, gfx942 or gfx950",
+        "Inkling2 MoE requires Hopper, Blackwell, gfx942, gfx950 or RDNA4",
         allow_module_level=True,
     )
 
@@ -33,7 +37,6 @@ from vllm.models.inkling2.nvidia.ops.moe_sm90 import (  # noqa: E402
     HummingExperts,
     select_experts,
 )
-from vllm.models.inkling2.nvidia.ops.nvfp4 import nvfp4_quantize  # noqa: E402
 from vllm.triton_utils import tl, tldevice, triton  # noqa: E402
 
 if TYPE_CHECKING:
@@ -45,13 +48,18 @@ moe_module: ModuleType
 _activation: ModuleType
 route_module: ModuleType
 bmm_module: ModuleType
+nvfp4_bmm: ModuleType | None
+nvfp4_ops: ModuleType | None
 if _is_rocm:
     import vllm.models.inkling2.amd.moe as moe_module
     import vllm.models.inkling2.amd.ops.activation as _activation
     import vllm.models.inkling2.amd.ops.moe as route_module
+    import vllm.models.inkling2.amd.ops.nvfp4 as nvfp4_ops
+    import vllm.models.inkling2.amd.ops.nvfp4_bmm as nvfp4_bmm
     import vllm.models.inkling2.amd.ops.triton_bmm as bmm_module
     from vllm.models.inkling2.amd.ops.linear import linear_k_groups
     from vllm.models.inkling2.amd.ops.mxfp8 import mxfp8_quantize
+    from vllm.models.inkling2.amd.ops.nvfp4 import nvfp4_quantize
 else:
     import vllm.models.inkling2.nvidia.moe as moe_module
     import vllm.models.inkling2.nvidia.ops.activation as _activation
@@ -59,22 +67,30 @@ else:
     import vllm.models.inkling2.nvidia.ops.trtllm_bmm as bmm_module
     from vllm.models.inkling2.nvidia.ops.linear import linear_k_groups
     from vllm.models.inkling2.nvidia.ops.mxfp8 import mxfp8_quantize
+    from vllm.models.inkling2.nvidia.ops.nvfp4 import nvfp4_quantize
+
+    nvfp4_bmm = None
+    nvfp4_ops = None
 _div_rn = _activation._div_rn
 _sigmoid_approx = _activation._sigmoid_approx
 swiglu_quantize = _activation.swiglu_quantize
-route = route_module.route
 
-# ROCm runs MXFP8 experts only, in the checkpoint's layout (rows not shuffled,
-# weight scales not swizzled), on token tiles of 16 rows or more.
-FORMATS = ["mxfp8"] if _is_rocm else ["nvfp4", "mxfp8"]
+# ROCm runs the experts in the checkpoint's layout (rows not shuffled, weight
+# scales not swizzled), on token tiles of 16 rows or more.
+FORMATS = ["nvfp4", "mxfp8"]
+# ROCm's activation modes: quantized as declared, and bf16.
+A16 = [False, True] if _is_rocm else [False]
 MIN_TILE = 16 if _is_rocm else 8
 TILES = [tile for tile in (8, 16, 32, 64, 128, 256) if tile >= MIN_TILE]
 # Rows per expert; on ROCm also experts spanning several token tiles.
-COUNTS = [[3, 0, 17, 1], [257, 0, 129, 1]] if _is_rocm else [[3, 0, 17, 1]]
+COUNTS = [[3, 0, 17, 1]]
+if _is_rocm:
+    # Larger tiles, and few rows per expert (the bf16 activations' GEMV).
+    COUNTS += [[257, 0, 129, 1], [1, 0, 4, 2], [1, 0, 1, 1]]
 _IS_ROCM = tl.constexpr(_is_rocm)
-requires_nvfp4 = pytest.mark.skipif(
+requires_shuffled_rows = pytest.mark.skipif(
     not current_platform.is_cuda(),
-    reason="NVFP4 experts and their shuffled rows are CUDA-only",
+    reason="The shuffled NVFP4 rows are CUDA-only",
 )
 
 E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
@@ -114,7 +130,6 @@ def random_mxfp8(*shape: int) -> tuple[torch.Tensor, torch.Tensor]:
     return values, scales.to(torch.uint8)
 
 
-@requires_nvfp4
 def test_nvfp4_quantize_picks_better_of_four_and_six():
     """Each 16-block keeps whichever of the 6.0/4.0 scale candidates
     reconstructs it with the smaller absolute error (fouroversix_mae)."""
@@ -212,8 +227,7 @@ def _unswizzled_scales(scales: torch.Tensor, rows: torch.Tensor, tile: int):
 
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("tile", [MIN_TILE, 128])
-# ROCm's few-row programs take 256 columns: Small's experts, not Mini's.
-@pytest.mark.parametrize("n", [2304] if _is_rocm else [1152, 2304])
+@pytest.mark.parametrize("n", [1152, 2304])
 def test_situ_quantize_matches_separate_quantization(fmt: str, tile: int, n: int):
     """The fused SiTU quantization equals quantizing the bf16 SiTU output:
     bitwise values and scales, and for NVFP4 the row amax times the weight
@@ -229,21 +243,16 @@ def test_situ_quantize_matches_separate_quantization(fmt: str, tile: int, n: int
     nvfp4 = fmt == "nvfp4"
     w_amax = torch.rand(num_experts, device="cuda") + 0.5 if nvfp4 else None
     w_denominator = torch.tensor([2688.0], device="cuda") if nvfp4 else None
-    if _is_rocm:
-        values, scales = swiglu_quantize(
-            x, gammas, 4.0, 25.0, (routed, num_routed), tile
-        )
-    else:
-        values, scales, row_scales = swiglu_quantize(
-            x,
-            gammas,
-            4.0,
-            25.0,
-            (routed, num_routed, cta_expert),
-            tile,
-            w_amax,
-            w_denominator,
-        )
+    values, scales, row_scales = swiglu_quantize(
+        x,
+        gammas,
+        4.0,
+        25.0,
+        (routed, num_routed, cta_expert),
+        tile,
+        w_amax,
+        w_denominator,
+    )
 
     y = torch.empty((num_rows, n), dtype=torch.bfloat16, device="cuda")
     _situ_reference_kernel[(num_rows, n // 128)](
@@ -259,12 +268,18 @@ def test_situ_quantize_matches_separate_quantization(fmt: str, tile: int, n: int
     else:
         ref_values, ref_scales = mxfp8_quantize(y[rows])
     assert torch.equal(values[rows].view(torch.uint8), ref_values.view(torch.uint8))
-    assert torch.equal(
-        _unswizzled_scales(scales, rows, tile), ref_scales.view(torch.uint8)
+    assert scales is not None
+    # ROCm's NVFP4 block scales are row-major.
+    row_major = _is_rocm and nvfp4
+    actual_scales = (
+        scales[rows].view(torch.uint8)
+        if row_major
+        else _unswizzled_scales(scales, rows, tile)
     )
+    assert torch.equal(actual_scales, ref_scales.view(torch.uint8))
 
 
-@requires_nvfp4
+@requires_shuffled_rows
 def test_shuffle_rows_matches_flashinfer():
     from flashinfer import shuffle_matrix_a
 
@@ -274,29 +289,31 @@ def test_shuffle_rows_matches_flashinfer():
 
 
 requires_packed_experts = pytest.mark.skipif(
-    not (
-        _is_rocm
-        or use_sm100_kernels()
-        or current_platform.is_device_capability_family(120)
-    ),
+    not (_is_rocm or use_sm100_kernels() or _cuda_sm12x),
     reason="Packed activation expert GEMMs (SM100, SM12x or ROCm)",
 )
 
 
 @requires_packed_experts
+@pytest.mark.parametrize("a16", A16)
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("tile", TILES)
 @pytest.mark.parametrize("n,k", [(256, 1024), (2304, 1152), (1152, 2304)])
 @pytest.mark.parametrize("counts", COUNTS)
 def test_bmm_matches_dequantized_matmul(
-    fmt: str, tile: int, n: int, k: int, counts: list[int]
+    fmt: str, tile: int, n: int, k: int, counts: list[int], a16: bool
 ):
     """Expert GEMM over tile-padded expert segments equals an fp64 matmul of
-    the dequantized operands, scaled per row (NVFP4) and rounded to bf16."""
+    the dequantized operands, scaled per row (NVFP4) and rounded to bf16.
+    With `a16` (ROCm), of bf16 activations and the dequantized weights
+    scaled per expert (NVFP4)."""
     torch.manual_seed(0)
     nvfp4 = fmt == "nvfp4"
     random_q = random_nvfp4 if nvfp4 else random_mxfp8
     weight, weight_scale = random_q(len(counts), n, k)
+    if a16:
+        _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4)
+        return
     if _is_rocm:
         plan = bmm_module.expert_plan(sum(counts), 1, len(counts), tile)
     else:
@@ -319,7 +336,12 @@ def test_bmm_matches_dequantized_matmul(
         device="cuda",
     )
     swizzle = swizzle_block_scales if tile >= 128 else r8c4_block_scales
-    if _is_rocm:
+    if _is_rocm and nvfp4:
+        assert nvfp4_bmm is not None and row_scale is not None
+        out = nvfp4_bmm.bmm(
+            act, act_scale, row_scale, weight, weight_scale, tiles, plan
+        )
+    elif _is_rocm:
         out = bmm_module.bmm(act, swizzle(act_scale), weight, weight_scale, tiles, plan)
     else:
         if use_sm100_kernels():
@@ -348,6 +370,51 @@ def test_bmm_matches_dequantized_matmul(
     ref = torch.einsum("rk,rnk->rn", a, w)
     if row_scale is not None:
         ref = ref * row_scale[index, None].double()
+    ref = ref.bfloat16().float()
+    torch.testing.assert_close(
+        out[index].float(), ref, atol=1e-3 * ref.abs().max().item(), rtol=1e-2
+    )
+
+
+def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
+    assert nvfp4_bmm is not None
+    plan = bmm_module.expert_plan(sum(counts), 1, len(counts), tile)
+    act = torch.randn(plan.rows, k, device="cuda").bfloat16()
+    expert_scale = torch.rand(len(counts), device="cuda") + 0.5 if nvfp4 else None
+    experts, limits, rows, start = [], [], [], 0
+    for expert, count in enumerate(counts):
+        for t in range(-(-count // tile)):
+            experts.append(expert)
+            limits.append(min(start + (t + 1) * tile, start + count))
+        rows += [(start + i, expert) for i in range(count)]
+        start += -(-count // tile) * tile
+    num_tiles = len(experts)
+    pad = [0] * (plan.max_ctas - num_tiles)
+    tiles = torch.tensor(
+        experts + pad + limits + pad + [num_tiles, start],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    # Layout rows read reversed activation rows, as a gather.
+    row_index = torch.arange(plan.rows, device="cuda").flip(0).int()
+    out = nvfp4_bmm.bmm_a16(
+        act,
+        weight,
+        weight_scale,
+        expert_scale,
+        tiles,
+        plan,
+        row_index,
+        max_rows=max(counts),
+    )
+    dequant = dequant_nvfp4 if nvfp4 else dequant_mxfp8
+    index = torch.tensor([r for r, _ in rows], device="cuda")
+    expert = torch.tensor([e for _, e in rows], device="cuda")
+    a = act.double()[row_index.long()[index]]
+    w = dequant(weight, weight_scale).double()[expert]
+    ref = torch.einsum("rk,rnk->rn", a, w)
+    if expert_scale is not None:
+        ref = ref * expert_scale[expert, None].double()
     ref = ref.bfloat16().float()
     torch.testing.assert_close(
         out[index].float(), ref, atol=1e-3 * ref.abs().max().item(), rtol=1e-2
@@ -491,6 +558,26 @@ def test_routing_quantizes_tokens_into_their_rows(dist_init, fmt: str, tokens: i
     moe = _build_moe(fmt, _random_moe_weights(fmt))
     x = torch.randn(tokens, 512, device="cuda").bfloat16()
     plan = moe.experts.plan(tokens)
+    if _is_rocm and fmt == "nvfp4":
+        # ROCm quantizes each NVFP4 token once (`nvfp4_quantize`, covered by
+        # its own tests); the gate/up GEMM gathers the token of each row.
+        (src2dst, _, _, tiles), quantized = _route(moe, x, plan)
+        assert quantized is None
+        routed = src2dst >= 0
+        rows = src2dst[routed].long()
+        token = torch.arange(src2dst.numel(), device="cuda")[routed] // 8
+        experts = moe.experts
+        _, _, amax = nvfp4_quantize(x)
+        assert nvfp4_bmm is not None
+        row_index, row_scale = nvfp4_bmm.layout_rows(
+            src2dst, amax, tiles, *experts.scales("w13"), 8, plan
+        )
+        assert torch.equal(row_index[rows].long(), token)
+        w_amax = experts.w13_weight_amax[tiles[rows // plan.tile].long()]
+        denominator = experts.w13_weight_outer_scale_denominator.item()
+        ref_row_scales = (amax[token] * w_amax) * (1.0 / (1536.0 * denominator))
+        torch.testing.assert_close(row_scale[rows], ref_row_scales, atol=0, rtol=0)
+        return
     (src2dst, _, _, tiles), (values, scales, *row_scales) = _route(moe, x, plan)
     routed = src2dst >= 0
     rows = src2dst[routed].long()
@@ -520,7 +607,25 @@ def _route(
     is_padding: torch.Tensor | None = None,
 ):
     gate, experts = moe.gate, moe.experts
-    return route(
+    if _is_rocm:
+        from vllm.models.inkling2.amd.ops.moe import route as amd_route
+
+        return amd_route(
+            x,
+            gate.weight,
+            gate.bias,
+            gate.counters,
+            experts.counts,
+            gate.topk,
+            gate.route_scale,
+            experts.expert_bounds,
+            plan,
+            is_padding,
+            quantize=not experts.nvfp4,
+        )
+    from vllm.models.inkling2.nvidia.ops.moe import route as nvidia_route
+
+    return nvidia_route(
         x,
         gate.weight,
         gate.bias,
@@ -530,7 +635,7 @@ def _route(
         gate.route_scale,
         experts.expert_bounds,
         plan,
-        *(() if _is_rocm else experts.scales("w13")),
+        *experts.scales("w13"),
         is_padding,
     )
 
@@ -547,6 +652,21 @@ def test_linear_k_groups_fp32(tokens: int, hidden: int):
     torch.testing.assert_close(out, x.double() @ w.double().T, check_dtype=False)
 
 
+@pytest.mark.skipif(_is_rocm, reason="the ROCm linear_k_groups takes no bias")
+@pytest.mark.parametrize("tokens", [1, 33, 4000])
+@pytest.mark.parametrize("hidden", [64, 1152, 4608])
+def test_linear_k_groups_bias(tokens: int, hidden: int):
+    """The bias is added in fp32, before the output is rounded to bf16."""
+    from vllm.models.inkling2.nvidia.ops.linear import linear_k_groups
+
+    torch.manual_seed(0)
+    x = torch.randn(tokens, hidden, device="cuda").bfloat16()
+    w = (torch.randn(384, hidden, device="cuda") * 0.02).bfloat16()
+    bias = torch.randn(384, device="cuda").bfloat16()
+    out = linear_k_groups(x, w, torch.bfloat16, bias)
+    assert torch.equal(out, (linear_k_groups(x, w) + bias.float()).bfloat16())
+
+
 def _moe_reference(
     moe: "Inkling2MoE", weights: dict[str, torch.Tensor], x: torch.Tensor, cfg
 ) -> torch.Tensor:
@@ -560,9 +680,8 @@ def _moe_reference(
         cfg.route_scale,
     )
     exp = moe.experts
-    # ROCm's experts are MXFP8.
-    nvfp4 = not _is_rocm and exp.nvfp4
-    quantize = _is_rocm or exp.sm100 or exp.sm120
+    nvfp4 = exp.nvfp4
+    quantize = not exp.bf16_activations if _is_rocm else exp.sm100 or exp.sm120
 
     def linear(a, name, e):
         prefix = f"experts.{name}_weight"
@@ -629,25 +748,45 @@ def _random_moe_weights(fmt: str) -> dict[str, torch.Tensor]:
     return weights
 
 
-def _build_moe(fmt: str, weights: dict[str, torch.Tensor]) -> "Inkling2MoE":
-    args = (MOE_CONFIG,) if _is_rocm else (MOE_CONFIG, fmt)
-    with torch.device("cuda"):
-        moe = moe_module.Inkling2MoE(*args)
+def _build_moe(
+    fmt: str, weights: dict[str, torch.Tensor], a16: bool = False
+) -> "Inkling2MoE":
+    """The MoE layer; on ROCm with bf16 activations (`a16`) or the quantized
+    activations of the checkpoint."""
+    if _is_rocm:
+        from vllm.config import VllmConfig, set_current_vllm_config
+        from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+        from vllm.model_executor.layers.quantization.online.base import (
+            OnlineQuantizationConfig,
+        )
+
+        act = None if a16 else ("nvfp4_per_token" if fmt == "nvfp4" else "mxfp8")
+        vllm_config = VllmConfig(
+            quant_config=OnlineQuantizationConfig(
+                QuantizationConfigArgs(moe=QuantSpec(activation=act))
+            )
+        )
+        with set_current_vllm_config(vllm_config), torch.device("cuda"):
+            moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
+        assert moe.experts.bf16_activations == a16
+    else:
+        with torch.device("cuda"):
+            moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
     for name, param in moe.named_parameters():
         param.weight_loader(param, weights[name])
     # ROCm runs the experts in the checkpoint's layout.
-    if not _is_rocm:
-        moe.experts.process_weights_after_loading()
+    moe.experts.process_weights_after_loading()
     return moe
 
 
+@pytest.mark.parametrize("a16", A16)
 @pytest.mark.parametrize("fmt", FORMATS)
-@pytest.mark.parametrize("tokens", [5, 33])
-def test_moe_layer_matches_reference(dist_init, fmt: str, tokens: int):
+@pytest.mark.parametrize("tokens", [3, 5, 33])
+def test_moe_layer_matches_reference(dist_init, fmt: str, tokens: int, a16: bool):
     """Full layer (TP=1) vs. a per-token loop over dequantized experts, with
     fused (few tokens) and separate routing."""
     weights = _random_moe_weights(fmt)
-    moe = _build_moe(fmt, weights)
+    moe = _build_moe(fmt, weights, a16)
     x = torch.randn(tokens, 512, device="cuda").bfloat16()
     out = moe(x)
     ref = _moe_reference(moe, weights, x, MOE_CONFIG)
@@ -704,7 +843,7 @@ def test_humming_experts_reload_in_place(dist_init, monkeypatch, fmt: str):
 
 @pytest.mark.parametrize(
     "tokens",
-    [1, 8, 33, 1024] if current_platform.is_device_capability_family(120) else [],
+    [1, 8, 33, 1024] if _cuda_sm12x else [],
 )
 def test_humming_nvfp4_preserves_quantized_experts(dist_init, tokens: int):
     """Repacked W4A4 experts reuse checkpoint storage and preserve graph output."""
@@ -773,15 +912,16 @@ def test_gemm_operands_span_128kib(dist_init, monkeypatch, fmt: str):
         assert backed >= bmm_module.MIN_OPERAND_BYTES, (tensor.shape, backed)
 
 
+@pytest.mark.parametrize("a16", A16)
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("tokens", [5, 64])
-def test_token_tiles_match(dist_init, monkeypatch, fmt: str, tokens: int):
+def test_token_tiles_match(dist_init, monkeypatch, fmt: str, tokens: int, a16: bool):
     """Every token tile (R8c4 and R128c4 scales, one or several tiles per
     expert; on ROCm, 256 rows as two 128-row sub-tiles) gives bitwise the
     same output."""
     weights = _random_moe_weights(fmt)
     weights["gate.bias"][:6] += 1.0
-    moe = _build_moe(fmt, weights)
+    moe = _build_moe(fmt, weights, a16)
     x = torch.randn(tokens, 512, device="cuda").bfloat16()
 
     def run(tile: int) -> torch.Tensor:
@@ -794,6 +934,50 @@ def test_token_tiles_match(dist_init, monkeypatch, fmt: str, tokens: int):
         torch.testing.assert_close(run(tile), expected, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not _is_rocm, reason="ROCm expert kernels")
+@pytest.mark.parametrize("a16", A16)
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_new_token_counts_reuse_compiled_kernels(dist_init, fmt: str, a16: bool):
+    """Batches of new sizes within one token tile run the kernels compiled
+    for the first: no per-batch value is a constexpr (each new size would
+    compile kernels, seconds per prefill)."""
+    moe = _build_moe(fmt, _random_moe_weights(fmt), a16)
+    assert nvfp4_bmm is not None and nvfp4_ops is not None
+    kernels = [
+        route_module._fused_route_kernel,
+        route_module._route_tokens_kernel,
+        bmm_module._mxfp8_bmm_kernel,
+        _activation._situ_quantize_kernel,
+        nvfp4_ops._nvfp4_quantize_kernel,
+        nvfp4_bmm._a16_gemm_kernel,
+        nvfp4_bmm._a16_gemv_kernel,
+        nvfp4_bmm._nvfp4_gemm_kernel,
+    ]
+
+    def compiled() -> int:
+        return sum(len(cache[0]) for k in kernels for cache in k.device_caches.values())
+
+    # Within each tile (and the decode GEMV's power-of-two rows): the fused
+    # (<= 4 and 5..16 tokens) and separate routing paths.
+    for sizes in ([3, 4], [7, 16], [70, 97, 113], [200, 233, 301], [900, 1500, 2047]):
+        moe(torch.randn(sizes[0], 512, device="cuda").bfloat16())
+        torch.accelerator.synchronize()
+        before = compiled()
+        for tokens in sizes[1:]:
+            moe(torch.randn(tokens, 512, device="cuda").bfloat16())
+        torch.accelerator.synchronize()
+        assert compiled() == before, f"recompiled for token counts {sizes[1:]}"
+    if fmt == "nvfp4" and not a16:
+        # M=1, non-16-aligned, and 16-aligned rows share one nvfp4_quantize variant.
+        nvfp4_quantize(torch.randn(1, 512, device="cuda").bfloat16())
+        torch.accelerator.synchronize()
+        before = compiled()
+        for rows in (3, 16):
+            nvfp4_quantize(torch.randn(rows, 512, device="cuda").bfloat16())
+        torch.accelerator.synchronize()
+        assert compiled() == before, "nvfp4_quantize recompiled across M=1/3/16"
+
+
 def _nan_filled(empty):
     def wrapper(*args, **kwargs):
         out = empty(*args, **kwargs)
@@ -802,16 +986,17 @@ def _nan_filled(empty):
     return wrapper
 
 
+@pytest.mark.parametrize("a16", A16)
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("tokens", [64, 4097])
 def test_moe_expert_parallel_matches_single_rank(
-    dist_init, monkeypatch, fmt: str, tokens: int
+    dist_init, monkeypatch, fmt: str, tokens: int, a16: bool
 ):
     """EP=4, emulated on one GPU, sums to the EP=1 output. Buffers start as
     NaN, so reading rows of experts a rank does not own would show up."""
     weights = _random_moe_weights(fmt)
     x = torch.randn(tokens, 512, device="cuda").bfloat16()
-    expected = _build_moe(fmt, weights)(x)
+    expected = _build_moe(fmt, weights, a16)(x)
 
     ranks = []
     for rank in range(4):
@@ -821,7 +1006,7 @@ def test_moe_expert_parallel_matches_single_rank(
         monkeypatch.setattr(
             moe_module, "get_tensor_model_parallel_world_size", lambda: 4
         )
-        ranks.append(_build_moe(fmt, weights))
+        ranks.append(_build_moe(fmt, weights, a16))
     partials: list[torch.Tensor] = []
 
     def all_reduce(partial: torch.Tensor) -> torch.Tensor:
@@ -844,15 +1029,16 @@ def test_moe_expert_parallel_matches_single_rank(
     torch.testing.assert_close(actual, expected, atol=4 * 2**-9 * scale, rtol=1e-2)
 
 
+@pytest.mark.parametrize("a16", A16)
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("tokens, padded", [(5, 8), (33, 48), (200, 256), (2100, 2304)])
 def test_padding_tokens_route_to_no_expert(
-    dist_init, monkeypatch, fmt: str, tokens: int, padded: int
+    dist_init, monkeypatch, fmt: str, tokens: int, padded: int, a16: bool
 ):
     """CUDA graph padding rows (`is_padding` of the forward context) take no
     expert rows and come out zero, even when they hold NaNs; the real rows
     match the unpadded batch bitwise. Covers the fused and scatter routing."""
-    moe = _build_moe(fmt, _random_moe_weights(fmt))
+    moe = _build_moe(fmt, _random_moe_weights(fmt), a16)
     x = torch.randn(padded, 512, device="cuda").bfloat16()
     x[tokens:] = float("nan")
     expected = moe(x[:tokens])
@@ -872,39 +1058,10 @@ def test_padding_tokens_route_to_no_expert(
     torch.testing.assert_close(out[:tokens], expected, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not _is_rocm, reason="ROCm routing and expert kernels")
-def test_new_token_counts_reuse_compiled_kernels(dist_init):
-    """Batches of new sizes within one token tile run the routing and expert
-    kernels compiled for the first: no per-batch value is a constexpr or a
-    specialized argument (each new size would compile kernels, up to a
-    second per prefill)."""
-    moe = _build_moe("mxfp8", _random_moe_weights("mxfp8"))
-    kernels = [
-        route_module._fused_route_kernel,
-        route_module._route_tokens_kernel,
-        bmm_module._mxfp8_bmm_kernel,
-        _activation._situ_quantize_kernel,
-    ]
-
-    def compiled() -> int:
-        return sum(len(cache[0]) for k in kernels for cache in k.device_caches.values())
-
-    # Within each tile: the fused (up to 16 tokens) and the separate routing.
-    for sizes in ([3, 7, 16], [70, 97, 113], [200, 233, 301], [900, 1500, 2047]):
-        moe(torch.randn(sizes[0], 512, device="cuda").bfloat16())
-        torch.accelerator.synchronize()
-        before = compiled()
-        for tokens in sizes[1:]:
-            moe(torch.randn(tokens, 512, device="cuda").bfloat16())
-        torch.accelerator.synchronize()
-        assert compiled() == before, f"recompiled for token counts {sizes[1:]}"
-
-
-@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @pytest.mark.parametrize("hidden", [512, 2304, 4608])
 def test_combine_supports_mini_hidden_width(hidden):
     """Sum routed rows in slot order, including absent experts and a 256 tail."""
-    from vllm.models.inkling2.nvidia.ops.moe import combine
+    combine = route_module.combine
 
     torch.manual_seed(42)
     down = torch.randn(16, hidden, device="cuda").bfloat16()
@@ -918,3 +1075,111 @@ def test_combine_supports_mini_hidden_width(hidden):
     torch.testing.assert_close(
         combine(down, rows, 8, torch.bfloat16), ref.bfloat16(), atol=0, rtol=0
     )
+
+
+@pytest.mark.skipif(not _is_rocm, reason="ROCm activation overrides")
+def test_rocm_activation_override(dist_init, monkeypatch):
+    """ROCm experts read `--quantization-config` (`moe.activation` and
+    per-layer `targets`) and reject unsupported activation precisions."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.models.inkling2.quant_config import Inkling2QuantConfig
+
+    def make_vllm_config(args: QuantizationConfigArgs | None) -> VllmConfig:
+        quant_config = Inkling2QuantConfig({"model": {"parameter_groups": []}})
+        if args is not None:
+            quant_config.online_quantization_config = OnlineQuantizationConfig(args)
+        return VllmConfig(quant_config=quant_config)
+
+    def build_a16(
+        fmt: str,
+        args: QuantizationConfigArgs | None = None,
+        prefix: str = "model.layers.0.mlp",
+    ) -> bool:
+        with set_current_vllm_config(make_vllm_config(args)):
+            return moe_module.Inkling2MoE(
+                MOE_CONFIG, fmt, prefix=prefix
+            ).experts.bf16_activations
+
+    # GPU defaults when no override is configured.
+    for is_mi3xx, expected_nvfp4, expected_mxfp8 in (
+        (True, True, False),
+        (False, True, True),
+    ):
+        monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda v=is_mi3xx: v)
+        assert build_a16("nvfp4") is expected_nvfp4
+        assert build_a16("mxfp8") is expected_mxfp8
+
+    # Global `moe.activation` overrides (including explicit `null` for bf16).
+    monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: True)
+    null_args = QuantizationConfigArgs(moe=QuantSpec(activation=None))
+    assert build_a16("nvfp4", null_args) is True
+    assert build_a16("mxfp8", null_args) is True
+
+    monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: False)
+    nvfp4_args = QuantizationConfigArgs(moe=QuantSpec(activation="nvfp4_per_token"))
+    mxfp8_args = QuantizationConfigArgs(moe=QuantSpec(activation="mxfp8"))
+    assert build_a16("nvfp4", nvfp4_args) is False
+    assert build_a16("mxfp8", mxfp8_args) is False
+
+    # Mismatched or unsupported activation keys fail loudly.
+    with pytest.raises(ValueError, match="nvfp4_per_token"):
+        build_a16("mxfp8", nvfp4_args, prefix="model.layers.20.mlp")
+    with pytest.raises(ValueError, match="mxfp8"):
+        build_a16("nvfp4", mxfp8_args, prefix="model.layers.0.mlp")
+    bad_args = QuantizationConfigArgs(moe=QuantSpec(activation="fp8_per_token"))
+    for fmt in ("nvfp4", "mxfp8"):
+        with pytest.raises(ValueError, match="fp8_per_token"):
+            build_a16(fmt, bad_args)
+
+    # Per-layer `targets` override one format on mixed NVFP4/MXFP8 checkpoints.
+    nvfp4_layers = QuantizationConfigArgs(
+        targets={
+            r"re:.*layers\.([0-9]|1[0-9])\.mlp\.experts": QuantSpec(
+                activation="nvfp4_per_token"
+            )
+        }
+    )
+    assert build_a16("nvfp4", nvfp4_layers, prefix="model.layers.0.mlp") is False
+    assert build_a16("mxfp8", nvfp4_layers, prefix="model.layers.20.mlp") is True
+
+    monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: True)
+    assert build_a16("nvfp4", nvfp4_layers, prefix="model.layers.0.mlp") is False
+    assert build_a16("mxfp8", nvfp4_layers, prefix="model.layers.20.mlp") is False
+
+    both_layers = QuantizationConfigArgs(
+        targets={
+            r"re:.*layers\.([0-9]|1[0-9])\.mlp\.experts": QuantSpec(
+                activation="nvfp4_per_token"
+            ),
+            r"re:.*layers\.2[0-3]\.mlp\.experts": QuantSpec(activation=None),
+        }
+    )
+    assert build_a16("nvfp4", both_layers, prefix="model.layers.0.mlp") is False
+    assert build_a16("mxfp8", both_layers, prefix="model.layers.20.mlp") is True
+
+    # Global `ignore` excludes layers from `moe.activation`, falling back to defaults.
+    ignored_mxfp8 = QuantizationConfigArgs(
+        moe=QuantSpec(activation="nvfp4_per_token"),
+        ignore=[r"re:.*layers\.2[0-3]\.mlp\.experts"],
+    )
+    monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: False)
+    assert build_a16("nvfp4", ignored_mxfp8, prefix="model.layers.0.mlp") is False
+    assert build_a16("mxfp8", ignored_mxfp8, prefix="model.layers.20.mlp") is True
+    monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: True)
+    assert build_a16("mxfp8", ignored_mxfp8, prefix="model.layers.20.mlp") is False
+
+    # Unsupported weight / Hadamard requests (direct or via target shorthands) fail.
+    for bad_spec in (
+        QuantizationConfigArgs(moe=QuantSpec(weight="mxfp4")),
+        QuantizationConfigArgs(
+            moe=QuantSpec(weight="mxfp4", activation="nvfp4_per_token")
+        ),
+        QuantizationConfigArgs(moe=QuantSpec(hadamard_size=32, activation=None)),
+        QuantizationConfigArgs(targets={r"re:.*layers\.0\.mlp\.experts": "mxfp4"}),
+    ):
+        with pytest.raises(ValueError):
+            build_a16("nvfp4", bad_spec, prefix="model.layers.0.mlp")
