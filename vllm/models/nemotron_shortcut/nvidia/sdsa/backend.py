@@ -881,6 +881,10 @@ class SdsaAttentionImpl(AttentionImpl):
         # NVFP4 decode rows attend straight from the cache (nvfp4_native.py);
         # a host-side refusal turns it off for the layer.
         self.nvfp4_native = self.nvfp4_kv
+        if self.nvfp4_native:
+            from vllm.models.nemotron_shortcut.nvidia.sdsa import nvfp4_native
+
+            nvfp4_native.check_supported(topk_indices_buffer.shape[1])
         if self.dcp_world_size > 1:
             if kv_cache_dtype not in ("auto", "bfloat16", "nvfp4"):
                 raise NotImplementedError(

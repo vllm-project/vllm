@@ -504,6 +504,31 @@ def test_nvfp4_kv_matches_reference(drafts, native, workspace_init) -> None:
     assert impl.decode_fmha_rows == 0  # type: ignore[attr-defined]
 
 
+def test_nvfp4_native_refuses_a_top_k_it_cannot_cover() -> None:
+    """Decode from the NVFP4 cache covers a row's Top-K in power-of-two chunks,
+    so a Top-K of 1000 must fail when the layer is built, not leave slots
+    unwritten at run time."""
+    worker = worker_config(20, 20480, 307, "nvfp4")
+    with (
+        torch.device("cuda"),
+        set_current_vllm_config(worker),
+        pytest.raises(ValueError, match="power-of-two Top-K"),
+    ):
+        backend.SdsaAttentionImpl(
+            num_heads=20,
+            head_size=HEAD,
+            scale=HEAD**-0.5,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="nvfp4",
+            topk_indices_buffer=torch.empty(307, 1000, dtype=torch.int32),
+            valid_counts_buffer=torch.empty(307, dtype=torch.int32),
+            indexer_name="test.sdsa.indexer",
+            sdsa_config=SdsaConfig(indexer_dtype="nvfp4"),
+        )
+
+
 @pytest.mark.parametrize("top_k", [2048, 512])
 @pytest.mark.parametrize(
     ("pattern", "spec"),

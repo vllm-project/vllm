@@ -370,6 +370,18 @@ def _combine_kernel(
         tl.store(Lse + row * H + h, lse)
 
 
+def check_supported(top_k: int) -> None:
+    """Raise ValueError unless decode() covers Top-K rows of `top_k` keys: a
+    power of two of at least _MAX_SPLITS, so that the slot chunks (1024 or 512
+    keys, or all of them) and the splits' shares divide it exactly. Another
+    Top-K would leave slots unwritten, and the attention would read stale ones."""
+    if top_k < _MAX_SPLITS or top_k & (top_k - 1):
+        raise ValueError(
+            "SDSA decode from the NVFP4 cache needs a power-of-two Top-K of at "
+            f"least {_MAX_SPLITS}, not {top_k}"
+        )
+
+
 def decode(
     query: torch.Tensor,
     kv: tuple[torch.Tensor, torch.Tensor],
