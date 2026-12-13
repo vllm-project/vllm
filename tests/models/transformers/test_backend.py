@@ -67,7 +67,10 @@ from vllm.model_executor.models.transformers.fusers.attention import (
     VLLM_MM_ENCODER_ATTN_IMPL,
 )
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
-from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
+from vllm.model_executor.models.transformers.utils import (
+    has_bidirectional_attention,
+    infer_dynamic_arg_dims,
+)
 from vllm.model_executor.models.utils import (
     ShardId,
     StageMissingLayer,
@@ -590,6 +593,17 @@ def test_pooling(
     )
 
 
+@pytest.mark.parametrize(
+    "model_type,expected",
+    [("bert", True), ("llama", False), ("deberta", True), ("deberta-v2", True)],
+)
+def test_bidirectional_attention(model_type, expected):
+    config = AutoConfig.for_model(model_type, num_hidden_layers=1)
+    with torch.device("meta"):
+        model = AutoModel.from_config(config)
+    assert has_bidirectional_attention(model) is expected
+
+
 DEBERTA_V1 = dict(talking_head=True, max_relative_positions=8)
 DEBERTA_V2_BUCKETED = dict(
     share_att_key=True,
@@ -602,10 +616,12 @@ DEBERTA_V2_BUCKETED = dict(
 @pytest.mark.parametrize(
     "model_type,modes,options,lengths,dtype",
     [
+        ("deberta", "p2c|c2p", {}, [32, 3, 3, 1], torch.float32),
         ("deberta", "p2c|c2p", DEBERTA_V1, [32, 3, 3, 1], torch.float32),
         ("deberta-v2", None, {}, [3, 3], torch.float32),
         ("deberta-v2", "c2p", {}, [32], torch.float32),
         ("deberta-v2", "p2c", {}, [3, 1], torch.float32),
+        ("deberta-v2", "p2c|c2p", {}, [32, 3, 3, 1], torch.float32),
         *(
             ("deberta-v2", "p2c|c2p", DEBERTA_V2_BUCKETED, [32, 3, 3, 1], dtype)
             for dtype in (torch.float32, torch.float16, torch.bfloat16)
@@ -614,7 +630,7 @@ DEBERTA_V2_BUCKETED = dict(
 )
 @torch.inference_mode()
 def test_deberta_packed_encoder_matches_hf(
-    tmp_path, tp_init, model_type, modes, options, lengths, dtype
+    tmp_path, tp_init, mocker, model_type, modes, options, lengths, dtype
 ):
     """One packed encoder pass must match running each prompt in isolation."""
     from tests.models.test_utils import raise_if_cuda_sync
@@ -667,8 +683,10 @@ def test_deberta_packed_encoder_matches_hf(
     model.model.encoder.register_forward_pre_hook(
         lambda _, args: shapes.append(args[0].shape[:2])
     )
+    sdpa = mocker.spy(nn.functional, "scaled_dot_product_attention")
     with raise_if_cuda_sync() if device == "cuda" else contextlib.nullcontext():
         actual = forward(sequence_lengths_cpu=torch.tensor(lengths, device="cpu"))
+    assert sdpa.called == (modes == "p2c|c2p" and not options.get("talking_head"))
     assert shapes == [(1, n)]
     atol = 1e-5 if device == "cpu" else 3e-2 if dtype == torch.bfloat16 else 3e-3
     torch.testing.assert_close(actual[:n], expected, atol=atol, rtol=atol)

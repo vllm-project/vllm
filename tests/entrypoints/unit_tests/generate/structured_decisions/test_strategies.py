@@ -1074,7 +1074,10 @@ async def test_d3_rejects_instructions(d3):
 @pytest.fixture
 def gliner2(request):
     config = ModelConfig(
-        model="fastino/GLiNER2.5-Decide", dtype="float32", max_model_len=71
+        model="fastino/GLiNER2.5-Decide",
+        model_impl="transformers",
+        dtype="float32",
+        max_model_len=71,
     )
     renderer = renderer_from_config(VllmConfig(model_config=config))
     request.addfinalizer(renderer.shutdown)

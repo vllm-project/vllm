@@ -1135,7 +1135,7 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
             vllm_config.cache_config.enable_prefix_caching = False
 
 
-class DebertaModelConfig(VerifyAndUpdateConfig):
+class PackedEncoderConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
@@ -1146,20 +1146,15 @@ class DebertaModelConfig(VerifyAndUpdateConfig):
                 "Packed DeBERTa encoders require tensor_parallel_size=1 and "
                 "pipeline_parallel_size=1."
             )
-        if not vllm_config.model_config.enforce_eager:
-            # Packed attention groups depend on prompt boundaries, not just token count.
-            logger.info("DeBERTa: disabling model compilation and CUDA graphs.")
-            vllm_config.compilation_config.mode = CompilationMode.NONE
-            vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-        if vllm_config.cache_config.enable_prefix_caching:
-            logger.info("DeBERTa: disabling prefix caching (bidirectional prefill).")
-            vllm_config.cache_config.enable_prefix_caching = False
-        if vllm_config.scheduler_config.enable_chunked_prefill:
-            logger.info("DeBERTa: disabling chunked prefill (bidirectional prefill).")
-            vllm_config.scheduler_config.enable_chunked_prefill = False
+        vllm_config.model_config._use_packed_encoder = True
+        # Grouping depends on full prompt boundaries, not just the token count.
+        vllm_config.compilation_config.mode = CompilationMode.NONE
+        vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+        vllm_config.cache_config.enable_prefix_caching = False
+        vllm_config.scheduler_config.enable_chunked_prefill = False
 
 
-class Gliner2DecideConfig(DebertaModelConfig):
+class Gliner2DecideConfig(PackedEncoderConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         config = model_config.hf_config
@@ -2336,14 +2331,20 @@ class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
             kernel.linear_backend = "flashinfer_cutedsl"
 
 
+# Checkpoint hooks that also apply when --model-impl transformers is forced.
+TRANSFORMERS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
+    "DebertaModel": PackedEncoderConfig,
+    "DebertaV2Model": PackedEncoderConfig,
+    "Gliner2ForSchemaExtraction": Gliner2DecideConfig,
+}
+
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
+    **TRANSFORMERS_CONFIG_MAP,
     "AliceAIForCausalLM": AliceAIForCausalLMConfig,
     "ClefFlashForJointSchema": Qwen3_5ForConditionalGenerationConfig,
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
     "ColQwen3_5": ColQwen3_5Config,
     "D3ForSequenceClassification": D3ForSequenceClassificationConfig,
-    "DebertaModel": DebertaModelConfig,
-    "DebertaV2Model": DebertaModelConfig,
     "DeepseekV4ForCausalLM": DeepseekV4ForCausalLMConfig,
     "DeepseekV4ForConditionalGeneration": DeepseekV4ForCausalLMConfig,
     "DeepseekV41ForCausalLM": DeepseekV4ForCausalLMConfig,
@@ -2358,7 +2359,6 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Gemma4ForConditionalGeneration": Gemma4ForConditionalGenerationConfig,
     "Gemma4ForSlotDecision": Gemma4ForSlotDecisionConfig,
     "Gemma4UnifiedForConditionalGeneration": Gemma4Config,
-    "Gliner2ForSchemaExtraction": Gliner2DecideConfig,
     "Glm5NextForCausalLM": Glm5NextModelConfig,
     "Glm5NextForConditionalGeneration": Glm5NextModelConfig,
     "GlmMoeDsaForCausalLM": GlmMoeDsaForCausalLM,

@@ -515,8 +515,13 @@ def decoder_mutates_inputs_embeds(
 
 
 def has_bidirectional_attention(model: nn.Module) -> bool:
-    """Whether any of the attention layers in `model` has `is_causal=False`."""
-    return any(not getattr(module, "is_causal", True) for module in model.modules())
+    """Whether any attention layer in `model` is bidirectional."""
+    flags = [m.is_causal for m in model.modules() if hasattr(m, "is_causal")]
+    if flags:
+        return not all(flags)
+    # Disentangled encoders build their own bidirectional mask.
+    encoder = getattr(model, "encoder", None)
+    return hasattr(encoder, "get_rel_pos") and hasattr(encoder, "get_attention_mask")
 
 
 def get_default_seq_pooling_type(model_config: "ModelConfig") -> "SequencePoolingType":

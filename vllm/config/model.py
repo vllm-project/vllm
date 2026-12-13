@@ -1017,6 +1017,7 @@ class ModelConfig:
             # can be correctly capped to sliding window size
             self.hf_text_config.sliding_window = None
 
+        self._use_packed_encoder = False
         # Avoid running try_verify_and_update_config multiple times
         self.config_updated = False
         self._try_verify_and_update_model_config()
@@ -1700,9 +1701,12 @@ class ModelConfig:
 
         from vllm.model_executor.models.config import (
             MODELS_CONFIG_MAP,
+            TRANSFORMERS_CONFIG_MAP,
         )
 
         cls = MODELS_CONFIG_MAP.get(architecture, None)
+        if cls is None and self.model_impl == "transformers" and self.architectures:
+            cls = TRANSFORMERS_CONFIG_MAP.get(self.architectures[0])
         if cls is not None:
             cls.verify_and_update_model_config(self)
 
