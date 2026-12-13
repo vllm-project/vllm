@@ -4,7 +4,7 @@ sequence
     sequence
       `\n`
       token `<think>`
-      tokens excluding [`</think>`]
+      tokens excluding [`</think>`, `<tool_call>`]
       token `</think>`
       `\n`
   json({ answer: string })
