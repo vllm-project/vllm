@@ -4438,17 +4438,18 @@ def test_get_and_verify_max_len_without_length_key(max_model_len, expected_max_l
         # sarvam-105b: declares factor 40 but only serves 131072 of it
         ("deepseek_yarn", 40.0, 32768),
         ("deepseek_llama_scaling", 40.0, 32768),
-        # Non-YaRN scaling still multiplies
+        # Gemma 4 conversions with `factor` declare the extended window
+        ("proportional", 8.0, 32768),
+        # Other scaling still multiplies
         ("linear", 4.0, 131072),
     ],
 )
-def test_get_and_verify_max_len_yarn_is_already_scaled(
-    rope_type, factor, expected_max_len
-):
-    """YaRN variants must not re-apply `factor` to max_position_embeddings.
+def test_get_and_verify_max_len_already_scaled(rope_type, factor, expected_max_len):
+    """YaRN variants and proportional RoPE must not re-apply `factor` to
+    max_position_embeddings.
 
     Transformers treats max_position_embeddings as the final context length
-    for every YaRN variant, so scaling it again overstates the limit and lets
+    for these types, so scaling it again overstates the limit and lets
     requests past the end of the cos/sin cache.
     """
     from transformers import PreTrainedConfig
