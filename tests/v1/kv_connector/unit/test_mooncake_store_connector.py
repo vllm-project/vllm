@@ -1166,41 +1166,82 @@ def test_lookup_key_client_discard_clears_state():
     gate.set()  # release the executor so the worker thread can drain
 
 
-def test_store_answers_pending_until_the_lookup_arrives():
-    """An async lookup answers PENDING until rank 0 replies, then per key."""
+def _async_lookup_store() -> tuple[MooncakeKVStore, worker.LookupKeyClient, MagicMock]:
+    """A store over a real `lookup_async` lookup client, the client, and the
+    socket that stands in for rank 0."""
     vllm_config = create_vllm_config(
         kv_connector="MooncakeStoreConnector",
         kv_role="kv_both",
         kv_connector_extra_config={"lookup_async": True},
     )
-    client = MagicMock(selective_lease=False)
-    store = MooncakeKVStore(vllm_config, client)
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+        "worker.make_zmq_socket"
+    ) as mock_make_socket:
+        client = worker.LookupKeyClient(vllm_config)
+    return MooncakeKVStore(vllm_config, client), client, mock_make_socket.return_value
 
-    client.lookup.return_value = None
+
+def _answered_lookup(store: MooncakeKVStore, keys: list[KVKey]) -> list[LookupResult]:
+    """Poll the store until rank 0 has answered the lookup."""
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        results = list(store.lookup("r1", keys, _HASHES[:3]))
+        if results != [LookupResult.PENDING] * len(keys):
+            return results
+        time.sleep(0.005)
+    raise AssertionError("lookup remained pending")
+
+
+def _sent_mode_and_keys(sock: MagicMock) -> tuple[bytes, list[list[int]]]:
+    frames = sock.send_multipart.call_args[0][0]
+    return frames[1], protocol.decode_keys(frames[4]).tolist()
+
+
+def test_store_answers_pending_until_the_lookup_arrives():
+    """An async lookup answers PENDING until rank 0 replies, then per key. It
+    leases what it finds, so a load sends no lease."""
+    store, client, sock = _async_lookup_store()
+    gate = threading.Event()
+    sock.recv.side_effect = _gated_recv(gate)
+
     assert store.lookup("r1", _keys(), _HASHES[:3]) == [LookupResult.PENDING] * 3
-    client.lookup.return_value = _FOUND
-    assert store.lookup("r1", _keys(), _HASHES[:3]) == [
+    gate.set()
+    assert _answered_lookup(store, _keys()) == [
         LookupResult.HIT,
         LookupResult.HIT,
         LookupResult.MISS,
     ]
-    client.lookup.assert_called_with("r1", _keys(), _HASHES[:3], non_block=True)
-    # The lookup leased what it found.
+    assert _sent_mode_and_keys(sock)[0] == protocol.LOOKUP_MODE
     assert store.prepare_load("r1", _keys(32), _HASHES[:3]) == [True, True]
-    client.lease.assert_not_called()
+    assert sock.send_multipart.call_count == 1
+    client.close()
 
 
-def test_selective_lease_reports_which_planned_keys_it_kept():
-    """With selective leases, a load leases exactly its keys and reports the
-    ones evicted since the probe."""
-    client = MagicMock(selective_lease=True)
-    store = MooncakeKVStore(_make_vllm_config(), client)
+def test_selective_lease_reports_which_planned_keys_it_kept(monkeypatch):
+    """With selective leases, a lookup only probes, and a load leases exactly
+    its keys and reports the ones evicted since the probe."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store, client, sock = _async_lookup_store()
+    sock.recv.return_value = _PRESENT
+    assert _answered_lookup(store, _keys()) == [
+        LookupResult.HIT,
+        LookupResult.HIT,
+        LookupResult.MISS,
+    ]
+    assert _sent_mode_and_keys(sock)[0] == protocol.PROBE_MODE
 
-    client.lease.return_value = None
-    assert store.prepare_load("r1", _keys(), _HASHES[:3]) is None
-    client.lease.return_value = [True, True, False]
-    assert store.prepare_load("r1", _keys(), _HASHES[:3]) == [True, True, False]
-    client.lease.assert_called_with("r1", _keys(), _HASHES[:3], non_block=False)
+    gate = threading.Event()
+    sock.recv.side_effect = _gated_recv(gate, protocol.encode_presence([True, False]))
+    assert store.prepare_load("r1", _keys(32), _HASHES[:3]) is None
+    gate.set()
+    deadline = time.monotonic() + 5.0
+    while (kept := store.prepare_load("r1", _keys(32), _HASHES[:3])) is None:
+        assert time.monotonic() < deadline, "lease remained pending"
+        time.sleep(0.005)
+    assert kept == [True, False]
+    assert _sent_mode_and_keys(sock) == (protocol.LEASE_MODE, [[0, 0, 16], [0, 16, 32]])
+    client.close()
 
 
 def test_protocol_tags_are_distinct_and_non_empty():

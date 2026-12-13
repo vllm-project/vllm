@@ -277,9 +277,6 @@ class KVCacheCoordinator(ABC):
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
-        self.dcp_world_sizes = tuple(
-            manager.dcp_world_size for manager in self.single_type_managers
-        )
 
     def get_num_blocks_to_allocate(
         self,
@@ -867,7 +864,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             block_hashes,
             max_cache_hit_length,
             alignment_tokens=self._cache_hit_alignment_tokens,
-            dcp_world_sizes=self.dcp_world_sizes,
+            dcp_world_sizes=[m.dcp_world_size for m in self.single_type_managers],
             num_request_tokens=num_request_tokens,
         )
 
