@@ -25,6 +25,7 @@ from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import Tool, ToolParser
 from vllm.tool_parsers.utils import (
+    _TYPE_ALIASES,
     coerce_to_schema_type,
     extract_types_from_schema,
     find_tool_name,
@@ -146,7 +147,8 @@ class K2HorizonToolParser(ToolParser):
     def _base_arg_type(arg_type: str | None) -> str | None:
         if not arg_type:
             return None
-        return arg_type.split("[", 1)[0].strip().lower()
+        base = arg_type.split("[", 1)[0].strip().lower()
+        return _TYPE_ALIASES.get(base, base)
 
     @staticmethod
     def _coerce_json_value(value: Any, schema: Any) -> Any:
@@ -167,7 +169,11 @@ class K2HorizonToolParser(ToolParser):
         explicit_type: str | None,
     ) -> Any:
         explicit_base = cls._base_arg_type(explicit_type)
-        target_types = extract_types_from_schema(schema)
+        target_types = [
+            _TYPE_ALIASES.get(key, key)
+            for t in extract_types_from_schema(schema)
+            for key in [t.strip().lower()]
+        ]
         if isinstance(schema, dict):
             if explicit_base in target_types and len(set(target_types)) > 1:
                 target_types = [explicit_base]

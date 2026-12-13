@@ -354,3 +354,98 @@ def test_named_tool_resolves_custom_choice():
         tool_choice={"type": "custom", "name": "emit_command"},
     )
     assert K2HorizonToolParser._named_tool(request) == "emit_command"
+
+
+def _typed_xml_call(name: str, arguments: list[tuple[str, str, str]]) -> str:
+    parts = [f"<ifm|tool_call>{name}"]
+    for key, arg_type, value in arguments:
+        parts.append(
+            f"<ifm|arg_key>{key}</ifm|arg_key>"
+            f"<ifm|arg_type>{arg_type}</ifm|arg_type>"
+            f"<ifm|arg_value>{value}</ifm|arg_value>"
+        )
+    parts.append("</ifm|tool_call>")
+    return "".join(parts)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("prop_schema", "explicit_type", "raw_value", "expected"),
+    [
+        ({"anyOf": [{"type": "integer"}, {"type": "string"}]}, "str", "123", "123"),
+        ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "str", "null", "null"),
+        ({"anyOf": [{"type": "boolean"}, {"type": "integer"}]}, "bool", "1", True),
+        (
+            {"anyOf": [{"type": "array"}, {"type": "string"}]},
+            "str",
+            "[1, 2]",
+            "[1, 2]",
+        ),
+        (
+            {"anyOf": [{"type": "array"}, {"type": "string"}]},
+            "list[int]",
+            " [1, 2] ",
+            [1, 2],
+        ),
+        (
+            {"anyOf": [{"type": "object"}, {"type": "string"}]},
+            "dict[str, int]",
+            ' {"a": 1} ',
+            {"a": 1},
+        ),
+        ({"type": ["Integer", "String"]}, "string", "42", "42"),
+    ],
+)
+def test_xml_typed_normalizes_type_aliases_for_union_schemas(
+    tokenizer, streaming, prop_schema, explicit_type, raw_value, expected
+):
+    request = _request("xml_typed").model_copy(deep=True)
+    assert request.tools is not None
+    parameters = request.tools[0].function.parameters
+    assert parameters is not None
+    parameters["properties"]["query"] = prop_schema
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+    output = _group(_typed_xml_call("lookup", [("query", explicit_type, raw_value)]))
+
+    if streaming:
+        content, calls = _collect_stream(parser, request, output)
+        assert content == ""
+        assert len(calls) == 1
+        actual = calls[0][1]["query"]
+    else:
+        result = parser.extract_tool_calls(output, request)
+        assert result.tools_called
+        actual = json.loads(result.tool_calls[0].function.arguments)["query"]
+
+    assert actual == expected
+    assert type(actual) is type(expected)
+
+
+def test_xml_preserves_whitespace_for_string_type_aliases(tokenizer):
+    # Undeclared argument with explicit Python alias `str` in xml_typed mode
+    typed_request = _request("xml_typed")
+    typed_parser = K2HorizonToolParser(tokenizer, typed_request.tools)
+    typed_result = typed_parser.extract_tool_calls(
+        _group(_typed_xml_call("lookup", [("extra", "str", "  padded  ")])),
+        typed_request,
+    )
+    assert typed_result.tools_called
+    assert json.loads(typed_result.tool_calls[0].function.arguments) == {
+        "extra": "  padded  "
+    }
+
+    # Declared schema using string alias `text` in xml mode
+    xml_request = _request("xml").model_copy(deep=True)
+    assert xml_request.tools is not None
+    parameters = xml_request.tools[0].function.parameters
+    assert parameters is not None
+    parameters["properties"]["query"] = {"type": "text"}
+    xml_parser = K2HorizonToolParser(tokenizer, xml_request.tools)
+    xml_result = xml_parser.extract_tool_calls(
+        _group(_xml_call("lookup", [("query", "  padded  ")])),
+        xml_request,
+    )
+    assert xml_result.tools_called
+    assert json.loads(xml_result.tool_calls[0].function.arguments) == {
+        "query": "  padded  "
+    }
