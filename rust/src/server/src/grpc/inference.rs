@@ -9,8 +9,7 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{Stream, StreamExt as _, pin_mut};
 use thiserror_ext::AsReport as _;
 use tonic::{Request, Response, Status};
-use tracing::{Span, info, info_span, warn};
-use tracing_futures::Instrument as _;
+use tracing::{Instrument as _, Span, info, info_span, warn};
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_llm::current_unix_timestamp_secs;
@@ -21,6 +20,7 @@ use vllm_text::{
 use super::convert::{self, ResponseOpts};
 use super::{InferenceServer, pb};
 use crate::state::AppState;
+use crate::utils::InstrumentStreamExt as _;
 
 pub(crate) type InferenceGrpcService = InferenceServer<InferenceServiceImpl>;
 
@@ -221,6 +221,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             spec_decode_metrics: collected.spec_decode_metrics,
             weight_versions: collected.weight_versions,
             routed_experts: collected.routed_experts.map(Box::new),
+            aux_objects: collected.aux_objects,
             timestamps: collected.timestamps,
         };
 
@@ -283,7 +284,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             request_span.clone(),
             started_at,
         )
-        .instrument(request_span);
+        .instrument_stream(request_span);
         Ok(Response::new(Box::pin(response_stream)))
     }
 }
@@ -449,6 +450,7 @@ mod tests {
             spec_decode_metrics: None,
             weight_versions: None,
             routed_experts: None,
+            aux_objects: None,
             timestamps: Default::default(),
         };
         let events = stream::iter([Ok(delta(1, None)), Ok(delta(2, Some(finished)))]);

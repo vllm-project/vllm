@@ -238,8 +238,16 @@ class Ernie4_5_VLMoeForConditionalGenerationConfig(VerifyAndUpdateConfig):
 class Gemma3TextModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        import transformers
+        from packaging.version import Version
+
         hf_config = model_config.hf_config
         hf_config.is_causal = not hf_config.use_bidirectional_attention
+        # Transformers 5.27+ stores the inclusive radius, vLLM uses an exclusive bound
+        if hf_config.use_bidirectional_attention and Version(
+            transformers.__version__
+        ).release >= (5, 27):
+            hf_config.sliding_window += 1
 
 
 class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
@@ -492,10 +500,10 @@ class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
         compilation = vllm_config.compilation_config
         breakable = is_breakable_cudagraph_enabled()
         if not vllm_config.model_config.enforce_eager:
-            if compilation.mode not in (None, CompilationMode.NONE):
+            if compilation.mode:
                 raise ValueError("Unlimited-OCR-2 currently requires compile mode NONE")
             compilation.mode = CompilationMode.NONE
-            if compilation.cudagraph_mode is None:
+            if config_utils.is_runtime_default(compilation.cudagraph_mode):
                 compilation.cudagraph_mode = (
                     CUDAGraphMode.FULL_AND_PIECEWISE
                     if breakable
@@ -624,7 +632,8 @@ class Gemma4Config(VerifyAndUpdateConfig):
             backend = AttentionBackendEnum.TRITON_ATTN
             if (
                 vllm_config.cache_config.cache_dtype == "nvfp4"
-                and MODELS_CONFIG_MAP.get(model_config.architecture) is Gemma4Config
+                and MODELS_CONFIG_MAP.get(model_config.architecture)
+                in (Gemma4Config, Gemma4ForConditionalGenerationConfig)
             ):
                 backend = AttentionBackendEnum.FLASHINFER
             vllm_config.attention_config.backend = backend
@@ -633,6 +642,18 @@ class Gemma4Config(VerifyAndUpdateConfig):
                 "%s. FA4 is unavailable for this configuration, forcing %s backend.",
                 head_dims,
                 backend.name,
+            )
+
+
+class Gemma4ForConditionalGenerationConfig(Gemma4Config):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        if getattr(model_config.hf_config, "vision_config", None) is None:
+            raise ValueError(
+                f"The Gemma 4 checkpoint {model_config.model!r} has no vision tower "
+                "(`vision_config` is null), so it cannot be loaded as "
+                "Gemma4ForConditionalGeneration. To load its text-only model, pass "
+                """`--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'`."""
             )
 
 
@@ -1009,20 +1030,6 @@ class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
         if ERGO_STRICT_THINKING not in processors:
             model_config.logits_processors = [*processors, ERGO_STRICT_THINKING]
 
-    @staticmethod
-    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        # The per-expert output norm hooks into TRTLLM-Gen on SM100; on other
-        # CUDA GPUs the MXFP4 auto pick (Humming on SM90) has no hook, so use
-        # Marlin.
-        kernel_config = vllm_config.kernel_config
-        if (
-            vllm_config.model_config.quantization == "mxfp4"
-            and kernel_config.moe_backend == "auto"
-            and current_platform.is_cuda()
-            and not current_platform.is_device_capability_family(100)
-        ):
-            kernel_config.moe_backend = "marlin"
-
 
 class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
     """Route MXFP4-checkpointed Kimi-K3 MoE experts to the MXFP4 interface.
@@ -1095,9 +1102,21 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         # The prompt attends bidirectionally during prefill, so its KV is not a
         # causal function of the prefix.
-        if vllm_config.scheduler_config.enable_chunked_prefill:
+        scheduler_config = vllm_config.scheduler_config
+        if scheduler_config.enable_chunked_prefill:
             logger.info("HRM-Text: disabling chunked prefill (non-causal prefill).")
-            vllm_config.scheduler_config.enable_chunked_prefill = False
+            scheduler_config.enable_chunked_prefill = False
+        # As EngineArgs does with chunked prefill off, raise the step budget to
+        # --max-model-len so a full prompt fits in one step.
+        max_model_len = vllm_config.model_config.max_model_len
+        if scheduler_config.max_num_batched_tokens < max_model_len:
+            logger.info(
+                "HRM-Text: raising max_num_batched_tokens from %d to %d: each "
+                "prompt is prefilled in one step.",
+                scheduler_config.max_num_batched_tokens,
+                max_model_len,
+            )
+            scheduler_config.max_num_batched_tokens = max_model_len
         if vllm_config.cache_config.enable_prefix_caching:
             logger.info("HRM-Text: disabling prefix caching (non-causal prefill).")
             vllm_config.cache_config.enable_prefix_caching = False
@@ -1256,6 +1275,17 @@ class JinaVLForSequenceClassificationConfig(VerifyAndUpdateConfig):
             pooler_config.logit_mean = 2.65
 
 
+class KananaVDecideModelConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # The checkpoint reads up to max_length tokens, below
+        # max_position_embeddings; an explicit --max-model-len wins.
+        if model_config.original_max_model_len is None:
+            model_config.max_model_len = min(
+                model_config.max_model_len, model_config.hf_config.max_length
+            )
+
+
 class Lfm3VlForConditionalGenerationConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1388,6 +1418,70 @@ class MiniMaxM3SparseForConditionalGenerationConfig(MiniMaxM3SparseConfig):
                 f"top-level {', '.join(misplaced)} would be ignored. Pass them as "
                 f"--hf-overrides '{json.dumps(suggested)}'."
             )
+
+
+class NemotronDecisionConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        from .nemotron_packed_layout import check_read_keys
+
+        config = model_config.hf_config
+        config.is_causal = False
+        # A read key with a wrong value or spelling stops the server.
+        check_read_keys(config)
+        # The Ministral3 checkpoint keeps its Llama 4 query scaling in RoPE.
+        rope = config.rope_parameters
+        if (beta := rope.get("llama_4_scaling_beta")) is not None:
+            config.llama_4_scaling = {
+                "beta": beta,
+                "original_max_position_embeddings": rope[
+                    "original_max_position_embeddings"
+                ],
+            }
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from .nemotron_packed_layout import (
+            ATTENTION_LAYOUT,
+            NO_QUESTIONS,
+            OWN_QUESTION,
+            NemotronPackedReadValidator,
+            NemotronPlainReadValidator,
+            attention_layout,
+            cannot_pack,
+        )
+
+        model_config = vllm_config.model_config
+        # Every prompt token can attend to the final question and mask.
+        vllm_config.cache_config.enable_prefix_caching = False
+        vllm_config.scheduler_config.enable_chunked_prefill = False
+        layout = attention_layout(model_config.hf_config)
+        reason = cannot_pack(vllm_config)
+        if reason is None:
+            logger.info(
+                "NemotronForDecision runs packed reads and reads a request "
+                "without a layout as %s %s.",
+                ATTENTION_LAYOUT,
+                layout,
+            )
+        elif layout == NO_QUESTIONS:
+            raise ValueError(
+                f"NemotronForDecision cannot run packed reads: {reason}. "
+                f"--hf-overrides.{ATTENTION_LAYOUT} {OWN_QUESTION} serves "
+                "without them."
+            )
+        else:
+            logger.info("NemotronForDecision does not run packed reads: %s.", reason)
+        # A request's segment lengths are checked when it is admitted.
+        validator = (
+            NemotronPackedReadValidator
+            if reason is None
+            else NemotronPlainReadValidator
+        )
+        name = f"{validator.__module__}:{validator.__name__}"
+        processors = list(model_config.logits_processors or ())
+        if name not in processors:
+            model_config.logits_processors = [*processors, name]
 
 
 class NemotronShortcutConfig(VerifyAndUpdateConfig):
@@ -1709,6 +1803,29 @@ class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
             config.is_causal = is_causal
 
 
+class OmniEVIEConfig(Qwen3_5ForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        mm_config = model_config.get_multimodal_config()
+        if mm_config.mm_encoder_attn_backend not in (
+            None,
+            AttentionBackendEnum.TORCH_SDPA,
+        ):
+            raise ValueError("OmniEVIE requires mm_encoder_attn_backend=TORCH_SDPA.")
+        if mm_config.mm_encoder_attn_dtype is not None:
+            raise ValueError("OmniEVIE does not support mm_encoder_attn_dtype.")
+        mm_config.mm_encoder_attn_backend = AttentionBackendEnum.TORCH_SDPA
+
+        hf_config = model_config.hf_config
+        # Only the full-attention layers are bidirectional.
+        hf_config.is_causal = False
+        model_config.hf_text_config.is_causal = False
+        hf_config.matryoshka_dimensions = hf_config.head_dims
+        hf_config.embedding_size = max(hf_config.head_dims)
+
+
 class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
     """Apply the contract declared by a Decision 3.0 `decision_config.json`."""
 
@@ -1951,26 +2068,6 @@ class Gemma4ForSlotDecisionConfig(Gemma4Config):
         scheduler_config.disable_hybrid_kv_cache_manager = False
 
 
-class SnowflakeGteNewModelConfig(VerifyAndUpdateConfig):
-    @staticmethod
-    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
-        config = model_config.hf_config
-
-        assert config.__class__.__name__ == "GteConfig"
-        assert config.hidden_act == "gelu"
-
-        config.hidden_act = "geglu"
-
-        head_dim = config.hidden_size // config.num_attention_heads
-        rotary_dim = getattr(config, "rotary_emb_dim", head_dim)
-        config.rope_parameters["partial_rotary_factor"] = rotary_dim / head_dim
-        config.rotary_kwargs = {
-            "head_size": head_dim,
-            "max_position": config.max_position_embeddings,
-            "rope_parameters": config.rope_parameters,
-        }
-
-
 class VoyageQwen3BidirectionalEmbedModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1989,10 +2086,125 @@ class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
         compilation_config = vllm_config.compilation_config
-        if compilation_config.mode is None:
+        if config_utils.is_runtime_default(compilation_config.mode):
             compilation_config.mode = CompilationMode.NONE
-        if compilation_config.cudagraph_mode is None:
+        if config_utils.is_runtime_default(compilation_config.cudagraph_mode):
             compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+
+
+class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
+    """Serving defaults for ZAYA1.5 diffusion checkpoints (a `single_forward` block in
+    their config), each applied only to a setting left unset. ZAYA1 checkpoints
+    keep vLLM's defaults."""
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # Online FP8 (128x128 block) routed experts for an unquantized checkpoint
+        # on SM90+ and MI300X; MI355X runs its own FP8 HIP experts.
+        hf_config = model_config.hf_config
+        if (
+            not hasattr(hf_config, "single_forward")
+            or model_config.quantization is not None
+            or model_config.quantization_config is not None
+            or getattr(hf_config, "quantization_config", None) is not None
+        ):
+            return
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx942
+
+            if not on_gfx942():
+                return
+        elif not current_platform.has_device_capability(90):
+            return
+        from vllm.config.quantization import resolve_quantization_config
+
+        model_config.quantization = "online"
+        model_config.quantization_config = resolve_quantization_config(
+            "online", {"moe": {"weight": "fp8_per_block_static"}}
+        )
+        logger.info_once(
+            "ZAYA1: online FP8 (128x128 block) quantization of the routed "
+            "experts; pass --quantization to choose otherwise."
+        )
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        if not hasattr(vllm_config.model_config.hf_config, "single_forward"):
+            return
+        from vllm.config.compilation import CUDAGraphMode
+        from vllm.utils.deep_gemm import is_deep_gemm_supported
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        kernel = vllm_config.kernel_config
+        attention = vllm_config.attention_config
+        compilation = vllm_config.compilation_config
+        parallel = vllm_config.parallel_config
+        spec = vllm_config.speculative_config
+        single_forward = spec is not None and spec.method in (
+            "single_forward",
+            "double_forward",
+        )
+        sm100 = current_platform.is_device_capability_family(100)
+
+        if (
+            kernel.moe_backend == "auto"
+            and vllm_config.model_config.quantization == "online"
+            and (sm100 or current_platform.is_device_capability(90))
+            and is_deep_gemm_supported()
+        ):
+            if not sm100:
+                kernel.moe_backend = "deep_gemm"
+            elif (
+                parallel.tensor_parallel_size == 1
+                and not parallel.enable_expert_parallel
+                and not envs.VLLM_BATCH_INVARIANT
+            ):
+                # `ZayaTrtllmMxFp8MoE` up to 4096 rows, DeepGEMM above.
+                kernel.moe_backend = "flashinfer_trtllm"
+            else:
+                kernel.moe_backend = "deep_gemm_mega_moe"
+        if kernel.moe_backend in ("deep_gemm_mega_moe", "flashinfer_trtllm"):
+            # Whether the FusedMoE layers run depends on the batch size.
+            compilation.fast_moe_cold_start = False
+
+        if attention.backend is None and current_platform.is_rocm():
+            # vLLM's ROCm default (ROCM_ATTN) decodes much slower here.
+            attention.backend = (
+                AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
+                if envs.VLLM_ROCM_USE_AITER
+                else AttentionBackendEnum.TRITON_ATTN
+            )
+        elif attention.backend is None and single_forward:
+            attention.backend = AttentionBackendEnum.FLASH_ATTN
+        if (
+            single_forward
+            and current_platform.is_rocm()
+            and compilation.cudagraph_mode is None
+        ):
+            # The ROCm canvas and joint kernels run inside the decode graphs.
+            compilation.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+        if all(
+            getattr(compilation, name) is None
+            for name in (
+                "cudagraph_capture_sizes",
+                "max_cudagraph_capture_size",
+                "prefill_cudagraph_capture_token_sizes",
+                "max_prefill_cudagraph_capture_tokens",
+                "decode_cudagraph_capture_request_sizes",
+                "max_decode_cudagraph_capture_requests",
+            )
+        ):
+            # Graphs for every scheduled step size: steps past the platform's
+            # prefill cap (8,192 or 512 tokens) run eagerly, far slower here.
+            compilation.max_prefill_cudagraph_capture_tokens = (
+                vllm_config.scheduler_config.max_num_batched_tokens
+            )
+            compilation.max_decode_cudagraph_capture_requests = (
+                vllm_config.scheduler_config.max_num_seqs
+            )
+        if kernel.linear_backend == "auto" and sm100 and not envs.VLLM_BATCH_INVARIANT:
+            # FlashInfer's CuTeDSL BF16 GEMM for the dense linears.
+            kernel.linear_backend = "flashinfer_cutedsl"
 
 
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
@@ -2010,7 +2222,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Ernie4_5_VLMoeForConditionalGeneration": Ernie4_5_VLMoeForConditionalGenerationConfig,  # noqa: E501
     "Gemma3TextModel": Gemma3TextModelConfig,
     "Gemma4ForCausalLM": Gemma4Config,
-    "Gemma4ForConditionalGeneration": Gemma4Config,
+    "Gemma4ForConditionalGeneration": Gemma4ForConditionalGenerationConfig,
     "Gemma4ForSlotDecision": Gemma4ForSlotDecisionConfig,
     "Gemma4UnifiedForConditionalGeneration": Gemma4Config,
     "Glm5NextForCausalLM": Glm5NextModelConfig,
@@ -2019,12 +2231,12 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "GptOssForCausalLM": GptOssForCausalLMConfig,
     "HrmTextForCausalLM": HrmTextForCausalLMConfig,
     "LongcatFlashNgramForCausalLM": LongcatFlashNgramForCausalLMConfig,
-    "GteModel": SnowflakeGteNewModelConfig,
     "GteForSequenceClassification": GteNewModelConfig,
     "GteNewForSequenceClassification": GteNewModelConfig,
     "GteNewModel": GteNewModelConfig,
     "JinaForRanking": JinaForRankingConfig,
     "JinaVLForRanking": JinaVLForSequenceClassificationConfig,
+    "KananaVDecideModel": KananaVDecideModelConfig,
     "KimiK3ForConditionalGeneration": KimiK3ForConditionalGenerationConfig,
     "KimiK3MTPModel": KimiK3ForConditionalGenerationConfig,
     "KimiK31ForConditionalGeneration": KimiK3ForConditionalGenerationConfig,
@@ -2042,6 +2254,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
     "Nemotron4ForConditionalGeneration": NemotronShortcutConfig,
+    "NemotronForDecision": NemotronDecisionConfig,
     "NemotronHForCausalLM": NemotronHForCausalLMConfig,
     "NemotronHPuzzleForCausalLM": NemotronHForCausalLMConfig,
     "NemotronH_Nano_VL_V2": NemotronHNanoVLV2Config,
@@ -2054,6 +2267,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "NemotronLabsDiffusionForCausalLM": NemotronLabsDiffusionForBlockDiffusionConfig,
     "NemotronLabsDiffusionModel": NemotronLabsDiffusionForBlockDiffusionConfig,
     "NomicBertModel": NomicBertModelConfig,
+    "OmniEVIEBackbone": OmniEVIEConfig,
     "PixtralForConditionalGeneration": PixtralForConditionalGenerationConfig,
     "Qwen2ForProcessRewardModel": Qwen2ForProcessRewardModelConfig,
     "Qwen2ForRewardModel": Qwen2ForRewardModelConfig,
@@ -2072,6 +2286,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,
+    "ZayaForCausalLM": ZayaForCausalLMConfig,
 }
 
 
