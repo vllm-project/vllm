@@ -3,7 +3,7 @@
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Sequence
 from math import lcm
-from typing import Any, NamedTuple, Self
+from typing import TYPE_CHECKING, NamedTuple, Protocol, Self
 
 import torch
 
@@ -13,7 +13,41 @@ from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.selector import get_mamba_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig, MambaSpec
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.mamba_utils import PrefixCachePublish
+
+
+class MambaStateHook(Protocol):
+    """Model-owned bookkeeping of Mamba layers' recurrent states (GDP replay's
+    trackers), shared by the model's layers, which the model state calls."""
+
+    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
+        """Record the layers' KV-cache groups."""
+
+    def block_copy_tensors(self) -> Sequence[torch.Tensor]:
+        """Per-block tensors that the scheduler's block copies also move."""
+
+    def migrate(
+        self,
+        idx_mapping: torch.Tensor,
+        src_cols: torch.Tensor,
+        dst_cols: torch.Tensor,
+        block_tables: Sequence[torch.Tensor],
+        num_rows: int,
+    ) -> None:
+        """Before the forward, with prefix caching: move the states of
+        requests whose step runs in another block."""
+
+    def commit_sampled(
+        self,
+        num_sampled: torch.Tensor,
+        num_rows: int,
+        publish: "PrefixCachePublish | None" = None,
+    ) -> None:
+        """After sampling: commit each row's kept tokens and, with `publish`,
+        save states at the block boundaries they reached."""
 
 
 class ReplaySSMPlan(NamedTuple):
@@ -43,13 +77,9 @@ class MambaBase(AttentionLayerBase):
     use_replayssm_trackers: bool = False
     replayssm_buffer_len: int | None = None
     requires_grid_checkpoint_alignment: bool = False
-    # Model-owned bookkeeping of the layer's recurrent state (GDP replay's
-    # trackers), shared by the model's layers: the model runner hands it each
-    # step's sampled counts right after sampling (`commit_sampled`). With
-    # prefix caching it commits the step there, moves the layer's states
-    # between blocks in place of the generic copies, and saves them at the
-    # block boundaries a step reached (`publish=PrefixCachePublish`).
-    state_hook: Any = None
+    # Set when the model keeps the layer's recurrent-state bookkeeping itself;
+    # it then also moves the layer's states in place of the generic copies.
+    state_hook: MambaStateHook | None = None
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         """View a raw `[B, 1, 1, C]` int8 page view as the layer's states
