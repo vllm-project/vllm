@@ -4805,6 +4805,42 @@ async def test_far_worker_cancel_idle_and_inflight():
         assert w.get_finished()[0] == {"p-req-1"}
 
 
+@pytest.mark.asyncio
+async def test_far_worker_cancel_before_event_wakes_waiter_with_error():
+    sync_started, release_sync = threading.Event(), threading.Event()
+    event = SimpleNamespace(
+        synchronize=lambda: (sync_started.set(), release_sync.wait(5))
+    )
+    cancel = MooncakeConnectorMetadata()
+    cancel.reqs_not_processed = {"xfer-1"}
+    with (
+        _far_mc_worker() as (w, sock, pull_meta),
+        patch.object(w, "_send_blocks") as mock_send,
+    ):
+        pull = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_meta))
+        await asyncio.sleep(0.01)
+        arm = asyncio.create_task(
+            w._arm_send_reqs({"p-req-1": ("xfer-1", [[10, 11]])}, event)
+        )
+        assert await asyncio.to_thread(sync_started.wait, 5)
+        await w.record_send_reqs(cancel)
+        # Reusing the transfer ID must not let the old waiter send stale blocks.
+        retry_meta = SendBlockMeta("p-retry", "xfer-1", [[30, 31]], asyncio.Event())
+        w.reqs_need_send["xfer-1"] = retry_meta
+        try:
+            await asyncio.wait_for(pull, timeout=5)
+            mock_send.assert_not_called()
+            resp = w._xfer_resp_decoder.decode(sock.send_multipart.call_args.args[0][1])
+            assert resp.status == MooncakeXferResponseStatus.FINISH
+            assert resp.err_reqs == ["d-req-1"]
+            assert resp.err_msg and "cancelled" in resp.err_msg
+            assert w.get_finished()[0] == {"p-req-1"}
+        finally:
+            release_sync.set()
+            await asyncio.wait_for(arm, timeout=5)
+        assert not retry_meta.ready.is_set()
+
+
 @pytest.mark.cpu_test
 def test_far_hybrid_mla_mamba_falls_back_to_request_finished():
     cfg = create_vllm_config(kv_connector="MooncakeConnector", kv_role="kv_producer")
