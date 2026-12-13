@@ -209,7 +209,7 @@ def render_inkling_messages(
                     reasoning_content,
                 )
 
-        for kind, text in _iter_render_parts(message.get("content")):
+        for kind, text in _iter_render_parts(_message_content(message)):
             _append_message(input_ids, tokenizer, role, kind, text)
 
         if role == "assistant":
@@ -311,6 +311,21 @@ def _append_message(
         raise ValueError(f"unsupported Inkling render part kind: {kind!r}")
 
     input_ids.append(tokenizer.encode_special(END_MESSAGE))
+
+
+def _message_content(message: Mapping[str, Any]) -> Any:
+    """Message content, falling back to an assistant refusal.
+
+    OpenAI assistant history may carry the response only in the top-level
+    `refusal` field with absent, null, or empty `content`; render that text
+    instead of dropping the turn. Non-empty content always wins.
+    """
+    content = message.get("content")
+    if not content and message.get("role") == "assistant":
+        refusal = message.get("refusal")
+        if isinstance(refusal, str) and refusal:
+            return refusal
+    return content
 
 
 def _iter_render_parts(content: Any) -> Iterator[tuple[str, str]]:
@@ -548,6 +563,7 @@ def continuation_prefix(message: Mapping[str, Any]) -> str | None:
     if (
         message.get("role") != "assistant"
         or not isinstance(content, str)
+        or message.get("refusal")
         or message.get("tool_calls")
         or _assistant_reasoning(message)
     ):
@@ -560,7 +576,7 @@ def _inkling2_blocks(
     role: str,
     tool_call_id_to_name: dict[str, str],
 ) -> list[tuple[str, str, str | None]]:
-    content = message.get("content")
+    content = _message_content(message)
     if role != "assistant":
         return [(kind, text, None) for kind, text in _iter_inkling2_parts(content)]
 
