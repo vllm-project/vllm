@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <cstdlib>
 
 #ifdef USE_ROCM
@@ -702,11 +703,13 @@ __global__ void concat_and_cache_ds_mla_kernel(
       *reinterpret_cast<const uint64_t*>(result);
 }
 
-template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
+template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt,
+          bool ALIGNED>
 __global__ void indexer_k_quant_and_cache_kernel(
     const scalar_t* __restrict__ k,  // [num_tokens, head_dim]
     cache_t* __restrict__ kv_cache,  // [num_blocks, block_size, cache_stride]
     const int64_t* __restrict__ slot_mapping,  // [num_tokens]
+    const int64_t k_stride,                    // stride for each token in k
     const int head_dim,                        // dimension of each head
     const int quant_block_size,                // quantization block size
     const int cache_block_size,                // cache block size
@@ -729,12 +732,21 @@ __global__ void indexer_k_quant_and_cache_kernel(
     return;
   }
 
-  float2 k_val = (reinterpret_cast<const float2*>(
-      k))[(token_idx * head_dim + head_dim_idx) / VEC_SIZE];
-  scalar_t* k_val_ptr = reinterpret_cast<scalar_t*>(&k_val);
+  const int64_t k_offset = token_idx * k_stride + head_dim_idx;
+  alignas(float2) scalar_t k_vals[VEC_SIZE];
+  if constexpr (ALIGNED && sizeof(scalar_t) * VEC_SIZE == sizeof(float2)) {
+    *reinterpret_cast<float2*>(k_vals) =
+        *reinterpret_cast<const float2*>(k + k_offset);
+  } else {
+#pragma unroll
+    for (int i = 0; i < VEC_SIZE; i++) {
+      k_vals[i] = k[k_offset + i];
+    }
+  }
   float amax = 0.0f;
+#pragma unroll
   for (int i = 0; i < VEC_SIZE; i++) {
-    amax = fmaxf(amax, fabsf(float(k_val_ptr[i])));
+    amax = fmaxf(amax, fabsf(float(k_vals[i])));
   }
 
   // Reduced amax
@@ -754,9 +766,10 @@ __global__ void indexer_k_quant_and_cache_kernel(
 
   const int64_t dst_offset =
       block_idx * cache_block_stride + block_offset * head_dim + head_dim_idx;
+#pragma unroll
   for (int i = 0; i < VEC_SIZE; i++) {
     kv_cache[dst_offset + i] =
-        fp8::scaled_convert<cache_t, scalar_t, kv_dt>(k_val_ptr[i], scale);
+        fp8::scaled_convert<cache_t, scalar_t, kv_dt>(k_vals[i], scale);
   }
   if (threadIdx.x == 0) {
     const int64_t dst_scale_idx =
@@ -2057,23 +2070,53 @@ void cp_gather_and_upconvert_nvfp4_kv_cache(
 #endif
 }
 
-// Macro to dispatch the kernel based on the data type.
-#define CALL_INDEXER_K_QUANT_AND_CACHE(KV_T, CACHE_T, KV_DTYPE)               \
-  vllm::indexer_k_quant_and_cache_kernel<KV_T, CACHE_T, KV_DTYPE>             \
-      <<<grid, block, 0, stream>>>(                                           \
-          reinterpret_cast<KV_T*>(k.data_ptr()),                              \
-          reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),                    \
-          slot_mapping.const_data_ptr<int64_t>(), head_dim, quant_block_size, \
-          cache_block_size, cache_block_stride, use_ue8m0, use_mx_scale);
+// Macro to dispatch the kernel based on the data type and input alignment.
+#define CALL_INDEXER_K_QUANT_AND_CACHE(KV_T, CACHE_T, KV_DTYPE)              \
+  do {                                                                       \
+    if (is_aligned) {                                                        \
+      vllm::indexer_k_quant_and_cache_kernel<KV_T, CACHE_T, KV_DTYPE, true>  \
+          <<<grid, block, 0, stream>>>(                                      \
+              reinterpret_cast<const KV_T*>(k.data_ptr()),                   \
+              reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),               \
+              slot_mapping.const_data_ptr<int64_t>(), k_stride, head_dim,    \
+              quant_block_size, cache_block_size, cache_block_stride,        \
+              use_ue8m0, use_mx_scale);                                      \
+    } else {                                                                 \
+      vllm::indexer_k_quant_and_cache_kernel<KV_T, CACHE_T, KV_DTYPE, false> \
+          <<<grid, block, 0, stream>>>(                                      \
+              reinterpret_cast<const KV_T*>(k.data_ptr()),                   \
+              reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),               \
+              slot_mapping.const_data_ptr<int64_t>(), k_stride, head_dim,    \
+              quant_block_size, cache_block_size, cache_block_stride,        \
+              use_ue8m0, use_mx_scale);                                      \
+    }                                                                        \
+  } while (0)
 
 void indexer_k_quant_and_cache(
     torch::stable::Tensor& k,         // [num_tokens, head_dim]
     torch::stable::Tensor& kv_cache,  // [num_blocks, block_size, cache_stride]
-    torch::stable::Tensor& slot_mapping,  // [num_tokens]
+    torch::stable::Tensor& slot_mapping,  // [num_tokens] or [num_actual_tokens]
     int64_t quant_block_size,             // quantization block size
     const std::string& scale_fmt) {
-  int num_tokens = k.size(0);
+  STD_TORCH_CHECK(k.dim() == 2, "k must be 2D");
+  STD_TORCH_CHECK(kv_cache.dim() == 3, "kv_cache must be 3D");
+  STD_TORCH_CHECK(slot_mapping.dim() == 1, "slot_mapping must be 1D");
+  STD_TORCH_CHECK(slot_mapping.is_contiguous(),
+                  "slot_mapping must be contiguous");
+  STD_TORCH_CHECK(k.stride(1) == 1, "k must be contiguous in dim 1");
+  STD_TORCH_CHECK(
+      kv_cache.stride(2) == 1 &&
+          (kv_cache.size(1) <= 1 || kv_cache.stride(1) == kv_cache.size(2)),
+      "kv_cache must be contiguous within each block");
+  STD_TORCH_CHECK(k.size(0) >= slot_mapping.size(0),
+                  "k.size(0) must be >= slot_mapping.size(0)");
+
+  // NOTE: In vLLM V1, k.size(0) can be larger than slot_mapping.size(0)
+  // because k may include padding for CUDA graphs, while slot_mapping does not.
+  // Match concat_and_cache_mla by using slot_mapping.size(0).
+  int num_tokens = slot_mapping.size(0);
   int head_dim = k.size(1);
+  int64_t k_stride = k.stride(0);
   int cache_block_size = kv_cache.size(1);
   int64_t cache_block_stride = kv_cache.stride(0);
   // "mxfp8" stores the ue8m0 scale as four packed UE8M0 bytes, the MX scales
@@ -2087,10 +2130,20 @@ void indexer_k_quant_and_cache(
                   "k and kv_cache must be on the same device");
   STD_TORCH_CHECK(k.device() == slot_mapping.device(),
                   "k and slot_mapping must be on the same device");
-  STD_TORCH_CHECK(head_dim % quant_block_size == 0,
+  STD_TORCH_CHECK(quant_block_size > 0 && head_dim % quant_block_size == 0,
                   "head_dim must be divisible by quant_block_size");
 
+  if (num_tokens == 0 || head_dim == 0) {
+    return;
+  }
+
   constexpr int vec_size = 4;
+  const int64_t k_element_size = k.element_size();
+  const bool is_aligned =
+      k_element_size * vec_size == static_cast<int64_t>(sizeof(float2)) &&
+      reinterpret_cast<std::uintptr_t>(k.data_ptr()) % alignof(float2) == 0 &&
+      (k_stride * k_element_size) % static_cast<int64_t>(alignof(float2)) == 0;
+
   dim3 grid(num_tokens, (head_dim + quant_block_size * vec_size - 1) /
                             (quant_block_size * vec_size));
   dim3 block(32, vec_size);
