@@ -762,6 +762,8 @@ class ChunkGatedDeltaRule(CustomOp):
         use_qk_l2norm_in_kernel: bool = True,
         core_attn_out: torch.Tensor | None = None,
         aiter_prefill_metadata: object | None = None,
+        ssm_state_indices: torch.Tensor | None = None,
+        has_initial_state: torch.Tensor | None = None,
     ):
         return fla_chunk_gated_delta_rule(
             q=q,
@@ -776,6 +778,8 @@ class ChunkGatedDeltaRule(CustomOp):
             chunk_offsets=chunk_offsets,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             core_attn_out=core_attn_out,
+            ssm_state_indices=ssm_state_indices,
+            has_initial_state=has_initial_state,
         )
 
     def forward_cutedsl(
@@ -2056,6 +2060,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
 
         try:
+            inplace_triton_prefill = (
+                self.gdn_prefill_backend == "triton"
+                and type(self.chunk_gated_delta_rule) is ChunkGatedDeltaRule
+            )
+            state_args = {}
+            if inplace_triton_prefill or (
+                self.gdn_prefill_backend != "flashinfer" and self._exports_checkpoints
+            ):
+                state_args = dict(
+                    ssm_state_indices=torch.full(
+                        (1,), NULL_BLOCK_ID, device=device, dtype=torch.int32
+                    ),
+                    has_initial_state=torch.zeros(1, device=device, dtype=torch.bool),
+                )
             self.chunk_gated_delta_rule(
                 q=q,
                 k=k,
@@ -2069,6 +2087,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 chunk_offsets=chunk_offsets,
                 use_qk_l2norm_in_kernel=False,
                 aiter_prefill_metadata=aiter_prefill_metadata,
+                **(state_args if inplace_triton_prefill else {}),
             )
             if self.gdn_prefill_backend == "flashinfer":
                 self._warmup_flashinfer_prefill_variants(q, k, v, g, beta, state)
@@ -2089,6 +2108,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     use_qk_l2norm_in_kernel=False,
                     checkpoint_state=checkpoint_state[:1],
                     checkpoint_offsets=torch.zeros(1, device=device, dtype=torch.int32),
+                    **state_args,
                 )
         except Exception:
             logger.warning(
@@ -2120,6 +2140,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 chunk_indices,
                 chunk_offsets,
                 aiter_prefill_metadata,
+                state_args,
             )
 
         torch.accelerator.empty_cache()
@@ -2862,6 +2883,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 if split_non_spec
                 else non_spec_slice
             )
+            state_in_place = False
+            last_recurrent_state: torch.Tensor | None = None
             if self.gdn_prefill_backend == "flashinfer":
                 prefill_out = (
                     None if prefill_slice is None else core_attn_out[prefill_slice]
@@ -2879,6 +2902,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     output=prefill_out,
                 )
                 prefill_in_place = prefill_out is not None
+                state_in_place = True
             elif fused_prefill is not None and attn_metadata.checkpoint is not None:
                 assert fused_prefill_pool is not None
                 core_attn_out_non_spec = self._forward_fused_prefill_with_checkpoints(
@@ -2896,19 +2920,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
                 last_recurrent_state = fused_prefill_pool
             elif attn_metadata.checkpoint is not None:
-                core_attn_out_non_spec, last_recurrent_state = (
-                    self._forward_triton_prefill_with_checkpoints(
-                        query_non_spec,
-                        key_non_spec,
-                        value_non_spec,
-                        g_non_spec,
-                        beta_non_spec,
-                        attn_metadata,
-                        ssm_state=ssm_state,
-                        conv_state=conv_state,
-                        conv_input=conv_input_non_spec,
-                    )
+                core_attn_out_non_spec = self._forward_triton_prefill_with_checkpoints(
+                    query_non_spec,
+                    key_non_spec,
+                    value_non_spec,
+                    g_non_spec,
+                    beta_non_spec,
+                    attn_metadata,
+                    ssm_state=ssm_state,
+                    conv_state=conv_state,
+                    conv_input=conv_input_non_spec,
                 )
+                state_in_place = True
             elif fused_prefill is not None:
                 # One FlyDSL kernel for l2norm, prepare, state scan and output.
                 assert fused_prefill_pool is not None
@@ -2925,9 +2948,21 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
                 last_recurrent_state = pool
             else:
-                initial_state = gather_initial_states(
-                    ssm_state, prefill_state_indices, prefill_has_initial_state
+                state_in_place = (
+                    self.gdn_prefill_backend == "triton"
+                    and type(self.chunk_gated_delta_rule) is ChunkGatedDeltaRule
                 )
+                state_args = {}
+                if state_in_place:
+                    initial_state = ssm_state
+                    state_args = dict(
+                        ssm_state_indices=prefill_state_indices,
+                        has_initial_state=prefill_has_initial_state,
+                    )
+                else:
+                    initial_state = gather_initial_states(
+                        ssm_state, prefill_state_indices, prefill_has_initial_state
+                    )
                 prefill_out = (
                     core_attn_out[prefill_slice].unsqueeze(0)
                     if self.gdn_prefill_backend == "aiter_flydsl"
@@ -2951,10 +2986,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     use_qk_l2norm_in_kernel=False,
                     core_attn_out=prefill_out,
                     aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
+                    **state_args,
                 )
                 prefill_in_place = prefill_out is not None
-            # Init cache (FlashInfer updates it in place)
-            if self.gdn_prefill_backend != "flashinfer":
+            if not state_in_place:
+                assert last_recurrent_state is not None
                 scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
             if (
                 self.use_replayssm
@@ -3184,13 +3220,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         ssm_state: torch.Tensor,
         conv_state: torch.Tensor,
         conv_input: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         """Triton/FLA chunked prefill that exports the batch's internal
         prefill checkpoints.
 
         The kernel stores each checkpoint's recurrent state in a per-sequence
         buffer, which the exporter moves into the checkpoint block together
-        with the conv window. Returns the output and the rows' final states.
+        with the conv window.
         """
         assert self.gdn_prefill_backend in ("triton", "aiter_flydsl")
         checkpoint = attn_metadata.checkpoint
@@ -3199,25 +3235,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert attn_metadata.prefill_has_initial_state is not None
         assert attn_metadata.non_spec_query_start_loc is not None
         assert conv_input is not None
-        initial_state = gather_initial_states(
-            ssm_state,
-            attn_metadata.prefill_state_indices,
-            attn_metadata.prefill_has_initial_state,
-        )
         num_rows = checkpoint.checkpoint_offsets.shape[0]
         (checkpoint_state,) = current_workspace_manager().get_simultaneous(
             self._checkpoint_buffer_spec
         )
         checkpoint_state = checkpoint_state[:num_rows]
         # The prefill kernel runs the trailing checkpoint rows.
-        first = num_rows - initial_state.shape[0]
-        core_out, final_state = fla_chunk_gated_delta_rule(
+        first = num_rows - attn_metadata.prefill_state_indices.shape[0]
+        core_out, _ = fla_chunk_gated_delta_rule(
             q=q,
             k=k,
             v=v,
             g=g,
             beta=beta,
-            initial_state=initial_state,
+            initial_state=ssm_state,
             output_final_state=True,
             cu_seqlens=attn_metadata.prefill_query_start_loc,
             chunk_indices=attn_metadata.chunk_indices,
@@ -3225,6 +3256,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_qk_l2norm_in_kernel=False,
             checkpoint_state=checkpoint_state[first:],
             checkpoint_offsets=checkpoint.checkpoint_offsets[first:],
+            ssm_state_indices=attn_metadata.prefill_state_indices,
+            has_initial_state=attn_metadata.prefill_has_initial_state,
         )
         self._checkpoint_exporter.export(
             checkpoint,
@@ -3234,7 +3267,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             recurrent_state=ssm_state,
             cu_seqlens=attn_metadata.non_spec_query_start_loc,
         )
-        return core_out, final_state
+        return core_out
 
     def _forward_core_decode_aiter(
         self,

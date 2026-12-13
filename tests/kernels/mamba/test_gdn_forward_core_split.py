@@ -29,6 +29,10 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.platforms import current_platform
+from vllm.third_party.flash_linear_attention.ops import (
+    chunk_gated_delta_rule,
+    fused_post_conv_prep,
+)
 from vllm.third_party.flash_linear_attention.ops.index import (
     prepare_chunk_indices,
     prepare_chunk_offsets,
@@ -36,6 +40,7 @@ from vllm.third_party.flash_linear_attention.ops.index import (
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 
 pytestmark = pytest.mark.skipif(
@@ -260,6 +265,83 @@ def test_forward_core_split_matches_unified(
     )
 
 
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_triton_prefill_updates_padded_state_cache(dist_init, state_dtype):
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    cfg = _make_vllm_config("qwen", "triton")
+    cfg.cache_config.mamba_ssm_cache_dtype = str(state_dtype).removeprefix("torch.")
+    config = cfg.model_config.hf_text_config
+    h, hv = config.linear_num_key_heads, config.linear_num_value_heads
+    k, v = config.linear_key_head_dim, config.linear_value_head_dim
+    conv_dim = 2 * h * k + hv * v
+    conv_shape, ssm_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
+        1, h, hv, k, v, 4, 0
+    )
+    seq_len = 13
+    batch = BatchSpec(
+        seq_lens=[seq_len, seq_len + 37, seq_len], query_lens=[seq_len] * 3
+    )
+    common = create_common_attn_metadata(batch, BLOCK_SIZE, device)
+    slots = torch.tensor([3, 1, NULL_BLOCK_ID], dtype=torch.int32, device=device)
+    block_table = slots[:, None].expand_as(common.block_table_tensor).contiguous()
+    common = common.replace(block_table_tensor=block_table)
+    builder = GDNAttentionMetadataBuilder(
+        MambaSpec(
+            block_size=BLOCK_SIZE,
+            shapes=(conv_shape, ssm_shape),
+            dtypes=(torch.bfloat16, state_dtype),
+        ),
+        [PREFIX],
+        cfg,
+        device,
+    )
+    with set_current_vllm_config(cfg):
+        meta = builder.build(0, common)
+    assert builder.gdn_prefill_backend == "triton"
+    conv = torch.zeros(5, *conv_shape, dtype=torch.bfloat16, device=device)
+    state = torch.randn(5, *ssm_shape, dtype=state_dtype, device=device) * 0.1
+    pool = torch.empty(5, 2, *ssm_shape, dtype=state_dtype, device=device)[:, 0]
+    pool.copy_(state)
+    a_log = torch.full((hv,), -8.0, device=device)
+    dt_bias = torch.zeros_like(a_log)
+    conv_weight = torch.zeros(conv_dim, 1, 4, dtype=torch.bfloat16, device=device)
+    conv_weight[..., -1] = 1
+    mixed_qkv = torch.randn(3 * seq_len, conv_dim, dtype=torch.bfloat16, device=device)
+    a = torch.zeros(3 * seq_len, hv, dtype=torch.bfloat16, device=device)
+    layer = _build_layer(cfg, "qwen", conv, pool, a_log, dt_bias, conv_weight)
+    out = _run_forward_core(layer, cfg, meta, mixed_qkv, a, a)
+
+    # The convolution's last tap is 1 and its other taps are zero.
+    stop = 2 * seq_len
+    q, key, value, g, beta = fused_post_conv_prep(
+        conv_output=torch.nn.functional.silu(mixed_qkv[:stop]),
+        a=a[:stop],
+        b=a[:stop],
+        A_log=layer.A_log,
+        dt_bias=layer.dt_bias,
+        num_k_heads=h,
+        head_k_dim=k,
+        head_v_dim=v,
+        apply_l2norm=True,
+    )
+    assert meta.prefill_query_start_loc is not None
+    expected, final_state = chunk_gated_delta_rule(
+        *(x.unsqueeze(0) for x in (q, key, value, g, beta)),
+        initial_state=torch.stack((torch.zeros_like(state[1]), state[1])),
+        output_final_state=True,
+        cu_seqlens=meta.prefill_query_start_loc[:3],
+    )
+    untouched = [NULL_BLOCK_ID, 2, 4]
+    assert torch.equal(pool[untouched], state[untouched])
+    assert layer.kv_cache[1] is pool
+    torch.testing.assert_close(
+        pool[slots[:2]], final_state.to(state_dtype), atol=3e-3, rtol=2e-2
+    )
+    torch.testing.assert_close(out[:stop], expected.squeeze(0), atol=3e-3, rtol=2e-2)
+
+
 @requires_flashinfer_gdn
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
@@ -272,8 +354,7 @@ def test_forward_core_split_matches_unified(
 def test_flashinfer_prefill_correctness(
     dist_init, state_dtype, num_decodes, prefill_lens
 ):
-    """FlashInfer reads and writes the prefill states in place in the cache,
-    Triton/FLA, the reference, gathers and scatters them. Every other prefill
+    """Compare FlashInfer's cache updates with Triton/FLA. Every other prefill
     is fresh: it starts from the zero state, not from the stale state in its
     slot. The slots outside the batch, such as the null slot, keep their
     contents."""
