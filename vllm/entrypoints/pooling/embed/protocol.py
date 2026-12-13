@@ -178,6 +178,7 @@ class EmbeddingBatchChatInputRequest(EmbeddingBatchChatRequest):
     @model_validator(mode="before")
     @classmethod
     def normalize_input_messages(cls, data):
+        data = _validate_list_length(data, "input", item_type=list)
         if not isinstance(data, dict):
             return data
 
@@ -192,11 +193,6 @@ class EmbeddingBatchChatInputRequest(EmbeddingBatchChatRequest):
         normalized["messages"] = input_data
         return normalized
 
-    @model_validator(mode="before")
-    @classmethod
-    def validate_input_length(cls, data):
-        return _validate_list_length(data, "input", item_type=list)
-
 
 _CHAT_ONLY_FIELDS = frozenset(EmbeddingChatRequest.model_fields).difference(
     EmbeddingCompletionRequest.model_fields
@@ -204,6 +200,7 @@ _CHAT_ONLY_FIELDS = frozenset(EmbeddingChatRequest.model_fields).difference(
 
 
 def _validate_embedding_request(data: Any, handler: ValidatorFunctionWrapHandler):
+    _validate_list_length(data, "input", "messages", item_type=list)
     if isinstance(data, dict) and "input" in data and "messages" not in data:
         input_data = data["input"]
         try:

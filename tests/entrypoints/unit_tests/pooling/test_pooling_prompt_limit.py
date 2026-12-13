@@ -15,11 +15,13 @@ from vllm import envs
 from vllm.entrypoints.pooling.classify.protocol import (
     ClassificationCompletionRequest,
 )
+from vllm.entrypoints.pooling.embed import protocol as embed_protocol
 from vllm.entrypoints.pooling.embed.protocol import (
     CohereEmbedRequest,
     EmbeddingBatchChatInputRequest,
     EmbeddingBatchChatRequest,
     EmbeddingChatRequest,
+    EmbeddingCompletionRequest,
     EmbeddingRequest,
 )
 from vllm.entrypoints.pooling.pooling.protocol import (
@@ -212,6 +214,42 @@ class TestEmbedPromptLimit:
         )
         assert isinstance(req, EmbeddingChatRequest)
         assert len(req.messages) == 6
+
+    @pytest.mark.parametrize(
+        "validate",
+        [
+            TypeAdapter(EmbeddingRequest).validate_python,
+            EmbeddingBatchChatInputRequest.model_validate,
+        ],
+    )
+    def test_batch_chat_rejected_before_inspecting_conversations(
+        self, monkeypatch, validate
+    ):
+        monkeypatch.setenv("VLLM_MAX_COMPLETION_PROMPTS", "2")
+        _clear_envs_cache()
+        inspected = []
+        is_chat_messages = embed_protocol._is_chat_messages
+        monkeypatch.setattr(
+            embed_protocol,
+            "_is_chat_messages",
+            lambda value: inspected.append(value) or is_chat_messages(value),
+        )
+        conversations = [[{"role": "user", "content": str(i)}] for i in range(3)]
+
+        with pytest.raises(VLLMValidationError) as exc_info:
+            validate({"model": "m", "input": conversations})
+        assert exc_info.value.parameter == "input"
+        assert not any(conv in inspected for conv in conversations)
+
+    def test_token_id_lists_unaffected(self, monkeypatch):
+        monkeypatch.setenv("VLLM_MAX_COMPLETION_PROMPTS", "2")
+        _clear_envs_cache()
+        adapter = TypeAdapter(EmbeddingRequest)
+
+        req = adapter.validate_python({"model": "m", "input": [[1, 2], [3, 4]]})
+        assert isinstance(req, EmbeddingCompletionRequest)
+        with pytest.raises(VLLMValidationError, match="input list length 3"):
+            adapter.validate_python({"model": "m", "input": [[1, 2], [3, 4], [5, 6]]})
 
     @pytest.mark.parametrize(
         ("field", "item"),
