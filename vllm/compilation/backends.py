@@ -512,8 +512,9 @@ def _sink_layout_copies(graph: fx.GraphModule, splitting_ops: list[str]) -> None
     On a non-contiguous view they copy. As a subgraph output the copy is always
     written to memory; next to its user Inductor fuses it into the user's kernel
     (e.g. an attention output gate reshaped before attention and applied after).
-    A call moves only if nothing in between may write the tensor it reads and
-    its first user can fuse it (not a splitting op, an allocation or the output).
+    A call moves only if it copies, nothing in between may write the tensor it
+    reads and its first user can fuse it (not a splitting op, an allocation or
+    the output).
     """
     for node in reversed(list(graph.graph.nodes)):
         if node.op != "call_method" or node.target not in (
@@ -530,6 +531,7 @@ def _sink_layout_copies(graph: fx.GraphModule, splitting_ops: list[str]) -> None
         storage = _storage(node.args[0])
         if (
             storage is not None
+            and _storage(node) != storage
             and first_user.op != "output"
             and not should_split(first_user, splitting_ops)
             and not _is_empty_allocation_node(first_user)

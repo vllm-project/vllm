@@ -200,18 +200,20 @@ def test_consecutive_ops_in_split():
 
 
 @pytest.mark.parametrize(
-    "write",
+    "chunk_dim, write",
     [
-        None,
-        lambda x: x.mul_(2),
-        lambda x: torch.ops.aten.add(x, 1, out=x),
-        lambda x: torch.nn.functional.relu(x, inplace=True),
+        (-1, None),
+        (-1, lambda x: x.mul_(2)),
+        (-1, lambda x: torch.ops.aten.add(x, 1, out=x)),
+        (-1, lambda x: torch.nn.functional.relu(x, inplace=True)),
+        (0, None),
     ],
-    ids=["none", "inplace_method", "packet_out", "inplace_arg"],
+    ids=["none", "inplace_method", "packet_out", "inplace_arg", "view"],
 )
-def test_layout_copy_moved_to_consumer_subgraph(write):
+def test_layout_copy_moved_to_consumer_subgraph(chunk_dim, write):
     """A reshape that copies a non-contiguous view and is only used after the
-    split runs in its user's subgraph, unless its input may be written first."""
+    split runs in its user's subgraph, unless its input may be written first.
+    A reshape of a contiguous chunk is a view and stays."""
     captured_graph = None
 
     def capturing_backend(gm: fx.GraphModule, example_inputs: list) -> fx.GraphModule:
@@ -220,7 +222,7 @@ def test_layout_copy_moved_to_consumer_subgraph(write):
         return gm
 
     def model_fn(x: torch.Tensor) -> torch.Tensor:
-        q, gate = x.view(4, 2, 8).chunk(2, dim=-1)
+        q, gate = x.view(4, 2, 8).chunk(2, dim=chunk_dim)
         gate = gate.reshape(4, 8)
         if write is not None:
             write(x)
@@ -237,8 +239,8 @@ def test_layout_copy_moved_to_consumer_subgraph(write):
     def has_reshape(item):
         return any(node.target == "reshape" for node in item.graph.graph.nodes)
 
-    written = write is not None
-    assert [has_reshape(item) for item in split_items] == [written, False, not written]
+    moved = chunk_dim == -1 and write is None
+    assert [has_reshape(item) for item in split_items] == [not moved, False, moved]
     torch.testing.assert_close(split_gm(x.clone())[0], expected)
 
 
