@@ -90,8 +90,6 @@ from .utils import (
     spec_decode_needs_target_embed,
 )
 
-KVCache = tuple[torch.Tensor, torch.Tensor]
-
 
 def _should_use_sequence_parallel(vllm_config: VllmConfig) -> bool:
     config = vllm_config.model_config.hf_text_config
@@ -174,12 +172,15 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                 quant_config,
                 f"{prefix}.shared_expert.down_proj",
             )
-            self.replicate_shared_expert = _should_replicate_misaligned_shared_expert(
+            replicate_misaligned = _should_replicate_misaligned_shared_expert(
                 config.shared_expert_intermediate_size,
                 self.tp_size,
                 shared_expert_group_size,
                 parallel_config.enable_expert_parallel,
                 self.is_sequence_parallel,
+            )
+            self.replicate_shared_expert = (
+                self._run_shared_expert_outside_moe(vllm_config) or replicate_misaligned
             )
         if self.tp_size > config.num_experts:
             raise ValueError(
@@ -260,6 +261,11 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             if self.shared_expert is None
             else None,
         )
+
+    def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
+        """Subclasses return True to run the shared expert next to, not inside,
+        the fused MoE (as for a replicated shared expert)."""
+        return False
 
     def forward(
         self,
@@ -707,7 +713,9 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
             enable_eplb=parallel_config.enable_eplb,
         )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], config.hidden_size
+            ["hidden_states", "residual"],
+            config.hidden_size,
+            sequence_parallel=self.use_sequence_parallel,
         )
 
         if get_pp_group().is_last_rank:
@@ -743,10 +751,8 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
             residual = intermediate_tensors["residual"]
 
         full_num_tokens = positions.shape[-1]
-        if self.use_sequence_parallel:
+        if self.use_sequence_parallel and get_pp_group().is_first_rank:
             hidden_states = sequence_parallel_chunk(hidden_states)
-            if residual is not None:
-                residual = sequence_parallel_chunk(residual)
 
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
         for layer_idx, layer in enumerate(
@@ -763,11 +769,6 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
             )
 
         if not get_pp_group().is_last_rank:
-            if self.use_sequence_parallel:
-                # PP transport expects full-token tensors replicated across TP ranks.
-                packed = torch.cat([hidden_states, residual], dim=-1)
-                packed = tensor_model_parallel_all_gather(packed, 0)[:full_num_tokens]
-                hidden_states, residual = packed.chunk(2, dim=-1)
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )

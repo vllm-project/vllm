@@ -290,6 +290,35 @@ def test_abort_during_kv_transfer():
     assert_scheduler_empty(scheduler)
 
 
+def test_pending_kv_transfers_until_send_finishes():
+    """Workers are told to poll while finished requests' blocks await a send."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    request = create_request(
+        block_size=block_size,
+        max_tokens=1,
+        num_tokens=block_size * 2,
+        do_remote_decode=True,
+    )
+    scheduler.add_request(request)
+    scheduler_output = scheduler.schedule()
+    assert not scheduler_output.has_pending_kv_transfers
+
+    scheduler.update_from_output(
+        scheduler_output, create_model_runner_output(reqs=[request])
+    )
+    assert request.is_finished()
+    scheduler_output = scheduler.schedule()
+    assert scheduler_output.has_pending_kv_transfers
+
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(reqs=[], finished_sending={request.request_id}),
+    )
+    assert not scheduler.schedule().has_pending_kv_transfers
+
+
 def _host_buffer_scheduler(scheduler: Scheduler) -> NixlBaseConnectorScheduler:
     """Turn on host-buffer save in `scheduler`'s NIXL connector."""
     connector = scheduler.get_kv_connector()
@@ -538,6 +567,7 @@ def test_host_buffer_save_hybrid_mamba_prefix_caching_copies_new_blocks():
             new_blocks = out.scheduled_new_reqs[0].block_ids
         else:
             (new_blocks,) = out.scheduled_cached_reqs.new_block_ids
+            assert new_blocks is not None
         attn_table, ssm_table = scheduler.kv_cache_manager.get_block_ids(req_id)
         end = request.num_computed_tokens
         assert attn == attn_table[start // block_size : -(-end // block_size)]
