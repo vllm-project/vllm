@@ -1,31 +1,133 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from transformers import FalconH1Config
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
+    mamba_layer,
     sliding_window_layer,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     _layer_mapping,
+    _mamba2_mapping,
     _opaque_fallback_mapping,
     _RankContext,
     _verify_tiling,
     derive_canonical_mappings,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    _replicated_bc_layout,
+)
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     KVCacheSpec,
+    KVCacheTensor,
     KVQuantMode,
+    MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
+from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalPageMapping, CopyRun
+from vllm.v1.kv_offload.cpu.worker import _build_copy_plan
 
 NUM_BLOCKS = 3
+
+
+@pytest.mark.parametrize("source_tp", [1, 2])
+def test_replicated_mamba2_file_page(source_tp, ds_conv_layout):
+    """The two native B/C copies consume one pair of regions on disk."""
+    heads, dim, state, rows = 4, 2, 4, 3
+    hf = FalconH1Config(
+        mamba_n_heads=heads,
+        mamba_d_ssm=heads * dim,
+        mamba_d_head=dim,
+        mamba_d_state=state,
+        mamba_d_conv=rows + 1,
+        mamba_n_groups=1,
+        num_key_value_heads=2,
+        head_dim=4,
+    )
+    x = torch.arange(heads * dim * rows, dtype=torch.bfloat16).reshape(-1, rows)
+    b = (torch.arange(state * rows, dtype=torch.bfloat16) + 50).reshape(-1, rows)
+    c = b + 30
+    ssm = torch.arange(heads * dim * state, dtype=torch.float32).reshape(
+        heads, dim, state
+    )
+
+    def native(tp, rank):
+        parts = (x.chunk(tp)[rank], b, c, ssm.chunk(tp)[rank])
+        return torch.cat([v.view(torch.int8).flatten() for v in parts])
+
+    expected = native(1, 0)
+    disk = torch.full_like(expected, -1)
+    formats = []
+    for store, tp in ((True, source_tp), (False, 3 - source_tp)):
+        attn = AttentionSpec(
+            block_size=16, num_kv_heads=2 // tp, head_size=4, dtype=torch.bfloat16
+        )
+        layer = mamba_layer(
+            block_size=16,
+            shapes=(
+                ((heads // tp) * dim + 2 * state, rows),
+                (heads // tp, dim, state),
+            ),
+            dtypes=(x.dtype, ssm.dtype),
+            page_size_padded=attn.page_size_bytes,
+            enable_prefix_caching=True,
+        )
+        spec = layer.spec
+        assert isinstance(spec, MambaSpec)
+        page = spec.page_size_bytes
+        groups = [
+            make_kv_cache_group(["a"], attn),
+            make_kv_cache_group(["m"], layer),
+        ]
+        allocs = [
+            KVCacheTensor(NUM_BLOCKS * page, g.layer_names, NUM_BLOCKS * page, page)
+            for g in groups
+        ]
+        cache = KVCacheConfig(
+            num_blocks=NUM_BLOCKS, kv_cache_groups=groups, kv_cache_tensors=allocs
+        )
+        formats.append(_replicated_bc_layout(hf, cache, tp))
+        # With TP2, a genuinely sharded two-group model has the same local shape.
+        other = FalconH1Config(**{**hf.to_dict(), "mamba_n_groups": 2})
+        assert _replicated_bc_layout(other, cache, tp) is None
+        shifted = replace(
+            cache, kv_cache_tensors=[allocs[0], replace(allocs[1], offset=4)]
+        )
+        assert _replicated_bc_layout(hf, shifted, tp) is None
+        mappings = []
+        for rank in range(tp):
+            storage = torch.full((NUM_BLOCKS, page), -9, dtype=torch.int8)
+            local = storage[:, : spec.real_page_size_bytes].unsqueeze(1).unsqueeze(1)
+            mapping = _mamba2_mapping(spec, local, NUM_BLOCKS, _ctx(rank, tp))
+            assert mapping is not None
+            mappings.append(mapping)
+            plan = _build_copy_plan(
+                CanonicalKVCacheRef(0, spec.real_page_size_bytes, mapping), store
+            )
+            reference = native(tp, rank)
+            if store:
+                storage[1, : len(reference)] = reference
+            src, dst = (storage[1], disk) if store else (disk, storage[1])
+            for a, z, n in zip(
+                plan.frag_offsets_src, plan.frag_offsets_dst, plan.frag_sizes
+            ):
+                a, z, n = int(a), int(z), int(n)
+                dst[z : z + n] = src[a : a + n]
+            if not store:
+                assert torch.equal(storage[1, : len(reference)], reference)
+                assert (storage[1, len(reference) :] == -9).all()
+        _verify_tiling("m", mappings)
+        assert torch.equal(disk, expected)
+    assert formats[0] is not None and formats[0] == formats[1]
 
 
 def _ctx(rank, tp=1, dcp=1, pcp=1, interleave=1, total=None, heads=2):

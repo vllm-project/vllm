@@ -10,6 +10,7 @@ import pytest
 import zmq
 from tqdm import tqdm
 
+from tests.utils import multi_gpu_test
 from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch
@@ -21,7 +22,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
-from vllm.v1.metrics.reader import Gauge
+from vllm.v1.metrics.reader import Counter, Gauge
 
 # The offloaded block size must stay a whole number of GPU blocks.
 CPU_BLOCK_SIZES: int
@@ -841,6 +842,79 @@ def _poll_until(condition, timeout_s: float, what: str) -> None:
 def _num_fs_tier_files(root_dir) -> int:
     """Chunks the fs tier has finished writing."""
     return sum(1 for _ in root_dir.rglob("*.bin"))
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize("producer_tp", [1, 2])
+def test_mamba2_canonical_fs_cross_tp(
+    tmp_path, monkeypatch, ds_conv_layout, producer_tp
+):
+    """A fresh consumer must read the other topology's recurrent checkpoint."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "LBNHC")
+    block_size = 2048
+    prefix = [200 + i % 701 for i in range(2 * block_size)]
+    for tp in (producer_tp, 3 - producer_tp):
+        writing = tp == producer_tp
+        llm = LLM(
+            model="tiiuae/Falcon-H1-0.5B-Base",
+            revision="59fb76e8c5d3fc7441b062be638e1ba0afd5c687",
+            dtype="bfloat16",
+            tensor_parallel_size=tp,
+            distributed_executor_backend="mp",
+            enforce_eager=True,
+            async_scheduling=False,
+            enable_prefix_caching=True,
+            max_model_len=6144,
+            max_num_batched_tokens=block_size,
+            max_num_seqs=1,
+            block_size=block_size,
+            num_gpu_blocks_override=16,
+            disable_log_stats=False,
+            gpu_memory_utilization=0.18,
+            mamba_cache_dtype="bfloat16",
+            mamba_ssm_cache_dtype="float32",
+            attention_config={"backend": "TRITON_ATTN"},
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "spec_name": "TieringOffloadingSpec",
+                    "canonical_layout": True,
+                    "cpu_bytes_to_use": 512 << 20,
+                    "access_mode": "write" if writing else "read",
+                    "secondary_tiers": [{"type": "fs", "root_dir": str(tmp_path)}],
+                },
+            ),
+        )
+        try:
+            result = llm.generate(
+                [TokensPrompt(prompt_token_ids=prefix + [7])],
+                SamplingParams(temperature=0, max_tokens=1),
+                use_tqdm=False,
+            )[0]
+            if writing:
+                assert result.num_cached_tokens == 0
+
+                def stored(engine=llm.llm_engine):
+                    engine.step()
+                    return _num_fs_tier_files(tmp_path) >= 3
+
+                _poll_until(
+                    stored, timeout_s=60, what="attention and Mamba2 file stores"
+                )
+            else:
+                assert result.num_cached_tokens == len(prefix)
+                llm.llm_engine.do_log_stats()
+                assert any(
+                    isinstance(m, Counter)
+                    and m.name == "vllm:kv_offload_tiering_read_bytes"
+                    and m.value > 0
+                    for m in llm.get_metrics()
+                )
+        finally:
+            llm.llm_engine.engine_core.shutdown()
 
 
 def test_tiering_cache_reset_resumes_promotions_on_idle_engine(

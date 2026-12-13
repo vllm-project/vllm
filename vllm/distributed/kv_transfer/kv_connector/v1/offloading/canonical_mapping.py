@@ -9,7 +9,7 @@ heads, all block_size * dcp * pcp tokens, in the worker's page encoding.
 Uncertifiable layers get an opaque fallback mapping (fail closed).
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -90,7 +90,7 @@ def _coalesce_runs(runs: list[CopyRun]) -> tuple[CopyRun, ...]:
             and run.canonical_stride == run.fragment_size
         ):
             size = run.fragment_size * run.num_fragments
-            run = CopyRun(run.local_offset, run.canonical_offset, size, 1, size, size)
+            run = CopyRun.contiguous(run.local_offset, run.canonical_offset, size)
         prev = out[-1] if out else None
         if (
             prev is not None
@@ -100,9 +100,7 @@ def _coalesce_runs(runs: list[CopyRun]) -> tuple[CopyRun, ...]:
             and prev.canonical_offset + prev.fragment_size == run.canonical_offset
         ):
             size = prev.fragment_size + run.fragment_size
-            out[-1] = CopyRun(
-                prev.local_offset, prev.canonical_offset, size, 1, size, size
-            )
+            out[-1] = CopyRun.contiguous(prev.local_offset, prev.canonical_offset, size)
         else:
             out.append(run)
     return tuple(out)
@@ -269,8 +267,12 @@ def _layer_mapping(
     kv_cache: torch.Tensor | list[torch.Tensor] | None,
     num_blocks: int,
     ctx: _RankContext,
+    *,
+    replicated_mamba2: bool = False,
 ) -> CanonicalPageMapping | None:
     """Certified mapping for one layer at one rank, or None (fail closed)."""
+    if replicated_mamba2 and isinstance(spec, MambaSpec):
+        return _mamba2_mapping(spec, kv_cache, num_blocks, ctx)
     if not isinstance(spec, AttentionSpec):
         return None
     bs = spec.block_size
@@ -334,16 +336,63 @@ def _opaque_fallback_mapping(
     page_size_bytes: int, num_ranks: int, rank: int
 ) -> CanonicalPageMapping:
     """Fallback: place the worker's page whole at a worker-exclusive offset."""
-    run = CopyRun(
-        0, rank * page_size_bytes, page_size_bytes, 1, page_size_bytes, page_size_bytes
-    )
     return CanonicalPageMapping(
         canonical_page_size_bytes=num_ranks * page_size_bytes,
         local_page_size_bytes=page_size_bytes,
-        runs=(run,),
+        runs=(CopyRun.contiguous(0, rank * page_size_bytes, page_size_bytes),),
         num_writers=1,
         writer_index=0,
         parallelism_agnostic=False,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Mamba2PageMapping(CanonicalPageMapping):
+    owned_runs: tuple[CopyRun, ...]
+
+    @property
+    def store_runs(self) -> tuple[CopyRun, ...]:
+        return self.owned_runs
+
+
+def _mamba2_mapping(
+    spec: MambaSpec,
+    raw: torch.Tensor | list[torch.Tensor] | None,
+    num_blocks: int,
+    ctx: _RankContext,
+) -> CanonicalPageMapping | None:
+    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
+        derive_mamba_conv_split,
+    )
+
+    if (
+        not isinstance(raw, torch.Tensor)
+        or raw.dtype != torch.int8
+        or tuple(raw.shape) != (num_blocks, 1, 1, spec.real_page_size_bytes)
+        or raw.stride(0) != spec.page_size_bytes
+        or raw.stride(-1) != 1
+        or raw.storage_offset() % 4
+    ):
+        return None
+    split = derive_mamba_conv_split(spec, ctx.tp_size)
+    conv, ssm = split.ssm_sizes
+    x = split.proj_bytes[0]
+    bc = conv - x
+    tp, rank = ctx.tp_size, ctx.tp_rank
+    # DS pages contain [x, B, C, SSM]. x and SSM are head-sharded;
+    # each rank needs the same B/C, only rank zero writes them.
+    x_run = CopyRun.contiguous(0, rank * x, x)
+    bc_run = CopyRun.contiguous(x, tp * x, bc)
+    ssm_run = CopyRun.contiguous(conv, tp * x + bc + rank * ssm, ssm)
+    reads = _coalesce_runs([x_run, bc_run, ssm_run])
+    return _Mamba2PageMapping(
+        canonical_page_size_bytes=(x + ssm) * tp + bc,
+        local_page_size_bytes=conv + ssm,
+        runs=reads,
+        num_writers=1,
+        writer_index=0,
+        parallelism_agnostic=True,
+        owned_runs=reads if rank == 0 else (x_run, ssm_run),
     )
 
 
@@ -383,7 +432,7 @@ def _verify_tiling(layer_name: str, per_rank: list[CanonicalPageMapping]) -> Non
         stored: list[tuple[int, int]] = []
         for mapping in per_rank:
             if mapping.is_writer(block_id):
-                stored += _run_intervals(mapping.runs, canonical=True)
+                stored += _run_intervals(mapping.store_runs, canonical=True)
         stored.sort()
         assert _is_exact_partition(stored, size), (
             f"writers of block {block_id} do not tile the canonical page "
@@ -391,18 +440,12 @@ def _verify_tiling(layer_name: str, per_rank: list[CanonicalPageMapping]) -> Non
         )
 
 
-def _unpadded_page_size(spec: KVCacheSpec) -> int | None:
-    if isinstance(spec, AttentionSpec):
-        return spec.unpadded_page_size_bytes
-    if isinstance(spec, MambaSpec):
-        return replace(spec, page_size_padded=None).page_size_bytes
-    return None
-
-
 def derive_canonical_mappings(
     vllm_config: "VllmConfig",
     kv_cache_config: KVCacheConfig,
     kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
+    *,
+    replicated_mamba2: bool = False,
 ) -> dict[str, CanonicalPageMapping]:
     """Per-layer canonical page mappings for this worker.
 
@@ -416,8 +459,8 @@ def derive_canonical_mappings(
     if parallel_config.world_size != group_size:
         return {}
 
-    def ctx(rank: int) -> _RankContext:
-        return _RankContext(
+    contexts = [
+        _RankContext(
             tp_size=tp_size,
             dcp_size=parallel_config.decode_context_parallel_size,
             pcp_size=pcp_size,
@@ -425,6 +468,8 @@ def derive_canonical_mappings(
             total_kv_heads=vllm_config.model_config.get_total_num_kv_heads(),
             rank=rank,
         )
+        for rank in range(group_size)
+    ]
 
     my_rank = parallel_config.rank
     num_blocks = kv_cache_config.num_blocks
@@ -432,20 +477,22 @@ def derive_canonical_mappings(
     mappings: dict[str, CanonicalPageMapping] = {}
     for kv_cache_group in kv_cache_config.kv_cache_groups:
         for layer_name, spec in kv_cache_group.kv_cache_specs.items():
+            if not isinstance(spec, (AttentionSpec, MambaSpec)):
+                continue
+            raw = kv_caches.get(layer_name)
             per_rank: list[CanonicalPageMapping] = []
-            for rank in range(group_size):
+            for ctx in contexts:
                 mapping = _layer_mapping(
-                    spec, kv_caches.get(layer_name), num_blocks, ctx(rank)
+                    spec, raw, num_blocks, ctx, replicated_mamba2=replicated_mamba2
                 )
                 if mapping is None:
                     break
                 per_rank.append(mapping)
             if len(per_rank) != group_size:
-                page = _unpadded_page_size(spec)
-                if page is None:
-                    continue
                 per_rank = [
-                    _opaque_fallback_mapping(page, group_size, rank)
+                    _opaque_fallback_mapping(
+                        spec.real_page_size_bytes, group_size, rank
+                    )
                     for rank in range(group_size)
                 ]
             _verify_tiling(layer_name, per_rank)

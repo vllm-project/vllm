@@ -127,7 +127,8 @@ def _build_copy_plan(ref: CanonicalKVCacheRef, device_to_cpu: bool) -> CopyPlan:
     local: list[int] = []
     canonical: list[int] = []
     sizes: list[int] = []
-    for run in mapping.runs:
+    runs = mapping.store_runs if device_to_cpu else mapping.runs
+    for run in runs:
         for i in range(run.num_fragments):
             local.append(run.local_offset + i * run.local_stride)
             canonical.append(run.canonical_offset + i * run.canonical_stride)
