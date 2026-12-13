@@ -55,35 +55,34 @@ impl MultimodalModelInfo {
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Video))?;
 
-        let compute =
-            async |misses: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>| {
-                let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
-                let clips = futures::future::try_join_all(inputs.into_iter().zip(&hashes).map(
-                    |(input, key)| async move {
-                        let (raw, cfg) = input
-                            .resolve_bytes(Modality::Video, |s| {
-                                self.media_connector.fetch_video_bytes(s)
-                            })
-                            .await?;
-                        let clip =
-                            self.media_connector.decode_video(raw.bytes, cfg, raw.source).await?;
-                        debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
-                        Ok::<_, crate::error::Error>(clip)
-                    },
-                ))
-                .await?;
-                let mut computed = Vec::with_capacity(clips.len());
-                for (clip, mm_hash) in clips.into_iter().zip(hashes) {
-                    computed.push(
-                        self.preprocess_video_item(support, clip, mm_hash, model_dtype).await?,
-                    );
-                }
-                Ok(computed.into_iter().unzip())
-            };
+        let compute = |misses: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>| async move {
+            let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+            let clips = futures::future::try_join_all(inputs.into_iter().zip(&hashes).map(
+                |(input, key)| async move {
+                    let (raw, cfg) = input
+                        .resolve_bytes(Modality::Video, |s| {
+                            self.media_connector.fetch_video_bytes(s)
+                        })
+                        .await?;
+                    let clip =
+                        self.media_connector.decode_video(raw.bytes, cfg, raw.source).await?;
+                    debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
+                    Ok::<_, crate::error::Error>(clip)
+                },
+            ))
+            .await?;
+            let mut computed = Vec::with_capacity(clips.len());
+            for (clip, mm_hash) in clips.into_iter().zip(hashes) {
+                computed
+                    .push(self.preprocess_video_item(support, clip, mm_hash, model_dtype).await?);
+            }
+            Ok(computed.into_iter().unzip())
+        };
         self.prepare_media(
             Modality::Video,
             &support.placeholder,
             sources,
+            model_dtype,
             mm_cache,
             compute,
         )
