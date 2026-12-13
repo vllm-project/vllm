@@ -256,9 +256,10 @@ class _TargetGuard(TorchDispatchMode):
     (`tolist()` or `numpy()` of a CPU tensor, a raw kernel launch) go
     unseen."""
 
-    def __init__(self, sink: _PlanSink):
+    def __init__(self, sink: _PlanSink, in_place: bool = False):
         super().__init__()
         self.sink = sink
+        self.in_place = in_place
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
@@ -274,6 +275,20 @@ class _TargetGuard(TorchDispatchMode):
             # copy_(target, x) and friends write the target but read only x
             read = args[1:] if packet in _CONSTANT_WRITES else args
             self._check_reads(packet, pytree.arg_tree_leaves(*read, **kwargs))
+            if (
+                self.in_place
+                and packet is torch.ops.aten.copy_
+                and len(args) >= 2
+                and isinstance(args[0], torch.Tensor)
+                and _storage_key(args[0]) in self.sink.targets.by_storage
+            ):
+                # Under in_place=True, the traced copy_ from the incoming
+                # TraceTensor did not run for real, so a follow-up non-trace
+                # copy_ into a checkpoint target (e.g. `param.copy_(fn(param))`
+                # in a post-load transform) would overwrite live unpatched
+                # weights. Skip the write: `_check_reads` above already marked
+                # the name a fallback.
+                return args[0]
         return func(*args, **kwargs)
 
     def _check_reads(self, packet: Any, leaves: list) -> None:
@@ -290,7 +305,10 @@ class _TargetGuard(TorchDispatchMode):
 
 
 def _bake(
-    model: torch.nn.Module, metas: dict[str, "ParamMeta"], targets: Targets
+    model: torch.nn.Module,
+    metas: dict[str, "ParamMeta"],
+    targets: Targets,
+    in_place: bool = False,
 ) -> _PlanSink:
     """Trace `load_weights` over every name, in one pass. A name that stops
     the loader (a value read, an op that fails on meta) unwinds the model's
@@ -311,7 +329,7 @@ def _bake(
 
     start = 0
     try:
-        with torch.no_grad(), _TargetGuard(sink):
+        with torch.no_grad(), _TargetGuard(sink, in_place=in_place):
             while start < len(names):
                 try:
                     model.load_weights(weights(names[start:]))
@@ -340,12 +358,16 @@ class Traced:
 
 
 def trace_loads(
-    model: torch.nn.Module, metas: dict[str, "ParamMeta"], targets: Targets
+    model: torch.nn.Module,
+    metas: dict[str, "ParamMeta"],
+    targets: Targets,
+    *,
+    in_place: bool = False,
 ) -> Traced:
     """Bake all names (see `_bake`). A name that stopped the loader falls
     back; what it recorded before stopping is dropped."""
     try:
-        sink = _bake(model, metas, targets)
+        sink = _bake(model, metas, targets, in_place=in_place)
     except Exception as e:
         raise RuntimeError(f"load plan: tracing load_weights failed: {e!r}") from e
     reasons = dict(sink.stops)

@@ -995,3 +995,15 @@ def test_check_sparse_plannable(case, refusal):
     else:
         with pytest.raises(RuntimeError, match=refusal):
             check_sparse_plannable(model)
+
+
+def test_in_place_planning_preserves_unpatched_composed_parameter():
+    """Tracing a loader that transforms its destination in place (e.g.
+    `A.copy_(w); A.copy_(-exp(A))`) under `in_place=True` marks the name a
+    fallback without mutating the live parameter."""
+    make, shapes = _single(lambda p, w: (p.copy_(w), p.copy_(-torch.exp(p.float()))))
+    model = _cold_start(make, {"layer.weight": torch.zeros(4, dtype=BF16)})
+    assert model.layer.weight.tolist() == [-1.0] * 4
+    plan = plan_loads(model, _metadata(shapes), in_place=True)
+    assert plan.get_dest("layer.weight") is None
+    assert model.layer.weight.tolist() == [-1.0] * 4

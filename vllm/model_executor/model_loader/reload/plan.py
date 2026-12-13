@@ -167,7 +167,7 @@ def plan_loads(
     # the trace loads nothing: keep it out of the update's completeness record
     loaded = model.__dict__.pop("_loaded_params", None)
     try:
-        traced = trace_loads(model, metas, targets)
+        traced = trace_loads(model, metas, targets, in_place=in_place)
     finally:
         if loaded is not None:
             model._loaded_params = loaded
@@ -261,9 +261,15 @@ class SparsePlan:
     def __init__(self, plan: LoadPlan):
         self.plan = plan
         self._flat: dict[tuple[int, torch.dtype], torch.Tensor] = {}
-        self._writes: dict[str, list[tuple[tuple, int]]] = {}  # (geometry, offset)
+        # None: fallback; []: not needed on this rank; non-empty: (geometry, offset)
+        self._writes: dict[str, list[tuple[tuple, int]] | None] = {}
         for name, entry in plan.entries.items():
-            for box, dst in plan.get_dest(name) or ():
+            dest = plan.get_dest(name)
+            if dest is None:
+                self._writes[name] = None
+                continue
+            writes: list[tuple[tuple, int]] = []
+            for box, dst in dest:
                 storage = dst.untyped_storage()
                 key = (storage.data_ptr(), dst.dtype)
                 if key not in self._flat:
@@ -273,9 +279,8 @@ class SparsePlan:
                     )
                 geometry = (key, *_merge_box(entry.shape, box))
                 geometry += _merge_strided(tuple(dst.shape), dst.stride())
-                self._writes.setdefault(name, []).append(
-                    (geometry, dst.storage_offset())
-                )
+                writes.append((geometry, dst.storage_offset()))
+            self._writes[name] = writes
 
     @torch.no_grad()
     def apply(
@@ -287,17 +292,17 @@ class SparsePlan:
         fallbacks: list[CheckpointWeightPatch] = []
         names: set[str] = set()
         for patch in patches:
-            writes = self._writes.get(patch.name)
-            fallback = self.plan.entries[patch.name].writes is None
-            if not (writes or fallback) or not patch.values.numel():
+            writes = self._writes[patch.name]
+            if writes == [] or not patch.values.numel():
                 continue  # not needed on this rank
             if patch.name in names:  # applied after the earlier patch of the name
                 self._flush(model, groups, fallbacks)
                 names.clear()
             names.add(patch.name)
-            if fallback:
+            if writes is None:
                 fallbacks.append(patch)
-            for geometry, offset in writes or ():
+                continue
+            for geometry, offset in writes:
                 groups.setdefault(geometry, []).append(
                     (offset, patch.indices, patch.values)
                 )
@@ -333,10 +338,13 @@ class SparsePlan:
 
     def _scatter(self, geometry: tuple, writes: list) -> None:
         key, shape, box, dst_shape, dst_stride = geometry
-        index = torch.cat([i for _, i, _ in writes]).long()  # bounds may pass 2**31
-        values = torch.cat([v for _, _, v in writes])
-        offset: int | torch.Tensor = writes[0][0]
-        if len(writes) > 1:
+        if len(writes) == 1:
+            offset: int | torch.Tensor = writes[0][0]
+            index = writes[0][1].long()  # bounds may pass 2**31
+            values = writes[0][2]
+        else:
+            index = torch.cat([i for _, i, _ in writes]).long()
+            values = torch.cat([v for _, _, v in writes])
             offset = torch.repeat_interleave(
                 torch.tensor([o for o, _, _ in writes], device=index.device),
                 torch.tensor([len(i) for _, i, _ in writes], device=index.device),

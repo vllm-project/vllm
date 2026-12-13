@@ -296,6 +296,7 @@ class SparseNCCLWeightTransferEngine(
                     received.append(values)
                 # After a failure, keep receiving so every broadcast is matched.
                 if failure is not None:
+                    del indices, values, values_by_dtype, received
                     continue
                 try:
                     patches = [
@@ -324,6 +325,10 @@ class SparseNCCLWeightTransferEngine(
                     # Otherwise the traceback keeps the batch's tensors alive.
                     traceback.clear_frames(e.__traceback__)
                     failure = e
+                finally:
+                    # Drop the batch's views before the next broadcast allocates.
+                    patches = []
+                    del indices, values, values_by_dtype, received
         if failure is not None:
             raise failure
 
