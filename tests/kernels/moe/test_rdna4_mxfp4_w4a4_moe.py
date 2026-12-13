@@ -31,6 +31,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp6E3M2Dynamic,
 )
 from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_flydsl
 
 
 def _on_rdna4() -> bool:
@@ -42,6 +43,7 @@ def _on_rdna4() -> bool:
 
 
 rdna4_only = pytest.mark.skipif(not _on_rdna4(), reason="Requires gfx1200/gfx1201")
+flydsl_only = pytest.mark.skipif(not has_flydsl(), reason="Requires FlyDSL")
 
 
 @pytest.mark.parametrize("activation_key", [kMxfp4Dynamic, None])
@@ -351,9 +353,11 @@ def _spy_kernel(monkeypatch):
 
 
 def _spy_prefill(monkeypatch):
+    calls = []
+    if not has_flydsl():
+        return calls
     from vllm.model_executor.layers.fused_moe.experts import rdna4_mxfp4_w4a4_moe_flydsl
 
-    calls = []
     moe = rdna4_mxfp4_w4a4_moe_flydsl.mxfp4_moe
 
     def spy(*args):
@@ -400,8 +404,9 @@ def test_rdna4_mxfp4_experts_match_emulation(
     ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, *args)
 
     # The decode kernel runs batches of 1 to 64 tokens; the prefill kernels,
-    # which tile H by 256 and inter by 128 and run without EP, larger ones.
-    prefill = H % 256 == 0 and inter % 128 == 0 and routing != "ep"
+    # which need FlyDSL, tile H by 256 and inter by 128 and run without EP,
+    # larger ones.
+    prefill = has_flydsl() and H % 256 == 0 and inter % 128 == 0 and routing != "ep"
     decode = M <= 64
     assert calls == ([M] if decode else [])
     assert prefill_calls == ([M] if prefill and not decode else [])
@@ -521,7 +526,7 @@ def test_rdna4_mxfp4_experts_extreme_e8m0_scales(
     # The decode kernel takes E8M0 weight scales up to 252, the prefill
     # kernels up to 248.
     assert calls == ([1] if M == 1 and scale <= 252 else [])
-    assert prefill_calls == ([M] if M > 64 and scale <= 248 else [])
+    assert prefill_calls == ([M] if M > 64 and has_flydsl() and scale <= 248 else [])
     assert (ref[:, 0] == expected).all()
     _assert_bitwise_equal(out, ref)
 
@@ -619,6 +624,26 @@ def test_moe_mxfp4_decode_rdna4_rejects_tensors_on_other_devices():
 
 
 @rdna4_only
+@torch.inference_mode()
+def test_rdna4_mxfp4_experts_without_flydsl_run_the_emulation(monkeypatch):
+    """Without FlyDSL, batches of more than 64 tokens run the emulation."""
+    from vllm.model_executor.layers.fused_moe.experts import rdna4_mxfp4_w4a4_moe
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    monkeypatch.setattr(rdna4_mxfp4_w4a4_moe, "has_flydsl", lambda: False)
+    init_workspace_manager(torch.accelerator.current_device_index())
+    args = _inputs(80, 16, 1024, 128, 4, "topk", seed=0)
+    calls = _spy_kernel(monkeypatch)
+    prefill_calls = _spy_prefill(monkeypatch)
+    out = _run_moe(rdna4_mxfp4_w4a4_moe.RDNA4Mxfp4W4A4Experts, True, *args)
+    ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, *args)
+
+    assert calls == prefill_calls == []
+    _assert_bitwise_equal(out, ref)
+
+
+@rdna4_only
+@flydsl_only
 @torch.inference_mode()
 def test_rdna4_mxfp4_prefill_in_cuda_graph_with_padding_rows(monkeypatch):
     """A 72-token batch padded to an 80-row CUDA graph, replayed with new
@@ -719,6 +744,7 @@ def _gate_up_chained(a_scale, w_scale, topk_ids, numel, top_k, bm):
 
 
 @rdna4_only
+@flydsl_only
 @pytest.mark.parametrize("w_span", [3, 11, 12])
 @pytest.mark.parametrize("spread", [0, 24])
 @torch.inference_mode()
