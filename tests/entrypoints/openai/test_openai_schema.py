@@ -5,6 +5,7 @@ from argparse import Namespace
 from typing import Final
 
 import pytest
+import requests
 import schemathesis
 from fastapi.testclient import TestClient
 from hypothesis import HealthCheck, settings
@@ -28,6 +29,7 @@ from ...utils import RemoteOpenAIServer
 
 MODEL_NAME = "HuggingFaceTB/SmolVLM-256M-Instruct"
 MAXIMUM_IMAGES = 2
+MAX_NUM_SEQS = 5
 _ROCM_TIMEOUT_MULTIPLIER = 3 if current_platform.is_rocm() else 1
 DEFAULT_TIMEOUT_SECONDS: Final[int] = 10 * _ROCM_TIMEOUT_MULTIPLIER
 LONG_TIMEOUT_SECONDS: Final[int] = 60 * _ROCM_TIMEOUT_MULTIPLIER
@@ -111,15 +113,53 @@ def server():
         "--max-model-len",
         "2048",
         "--max-num-seqs",
-        "5",
+        str(MAX_NUM_SEQS),
         "--enforce-eager",
-        "--trust-remote-code",
         "--limit-mm-per-prompt",
         json.dumps({"image": MAXIMUM_IMAGES}),
     ]
+    # A fuzzed `n` above `--max-num-seqs` waits in the queue for longer than
+    # the request timeout, so reject it instead.
+    env = {"VLLM_MAX_N_SEQUENCES": str(MAX_NUM_SEQS)}
 
-    with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
+    with RemoteOpenAIServer(MODEL_NAME, args, env_dict=env) as remote_server:
         yield remote_server
+
+
+_MESSAGE = {"role": "user", "content": "Hi"}
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "field"),
+    [
+        ("v1/completions", {"prompt": "Hi", "max_tokens": 1}, "top_k"),
+        ("v1/completions", {"prompt": "Hi", "max_tokens": 1}, "stream_interval"),
+        ("v1/chat/completions", {"messages": [_MESSAGE], "max_tokens": 1}, "top_k"),
+        (
+            "v1/chat/completions",
+            {"messages": [_MESSAGE], "max_tokens": 1},
+            "stream_interval",
+        ),
+        (
+            "v1/chat/completions/batch",
+            {"messages": [[_MESSAGE]], "max_tokens": 1},
+            "top_k",
+        ),
+        ("v1/messages", {"messages": [_MESSAGE], "max_tokens": 1}, "top_k"),
+        ("v1/responses", {"input": "Hi", "max_output_tokens": 1}, "top_k"),
+    ],
+)
+def test_out_of_range_int_is_a_client_error(server, path, body, field):
+    """Ints above the int64 range used to pass validation and then fail to
+    serialize for the engine, so the server answered with an empty 500."""
+    body = {"model": MODEL_NAME, **body}
+    url = server.url_for(path)
+
+    accepted = requests.post(url, json={**body, field: 2**63 - 1}, timeout=60)
+    assert accepted.status_code == 200, accepted.text
+
+    rejected = requests.post(url, json={**body, field: 2**64}, timeout=60)
+    assert rejected.status_code == 400, rejected.text
 
 
 @pytest.fixture(scope="module")
@@ -149,6 +189,21 @@ def get_schema(server):
 
 
 schema = schemathesis.pytest.from_fixture("get_schema")
+
+
+def test_streamed_line_separator_stays_in_one_sse_event(get_schema):
+    """JSON keeps U+2028 unescaped and SSE only breaks lines on CR and LF, so a
+    chunk holding it must still validate as one event."""
+    case = get_schema["/v1/chat/completions"]["POST"].Case(
+        body={
+            "model": MODEL_NAME,
+            "messages": [_MESSAGE],
+            "stream": True,
+            "structured_outputs": {"choice": ["\u2028"]},
+        },
+        headers={"Content-Type": "application/json"},
+    )
+    case.call_and_validate(timeout=LONG_TIMEOUT_SECONDS)
 
 
 @schemathesis.hook
@@ -234,17 +289,25 @@ def test_openapi_stateless(case: schemathesis.Case):
         ("POST", "/inference/v1/generate"): LONG_TIMEOUT_SECONDS,
     }.get(key, DEFAULT_TIMEOUT_SECONDS)
 
+    expected_server_error_status = {
+        # SmolVLM does not support either decision endpoint.
+        "/v1/systemone": 501,
+        "/v1/decisions": 501,
+        # Tiny fuzzed timeout_s values (e.g. 5e-324) legitimately return
+        # 503 probe_timeout.
+        "/health_generate": 503,
+    }.get(case.operation.path)
     # No need to verify SSL certificate for localhost
-    unsupported_decisions = case.operation.path in {
-        "/v1/systemone",
-        "/v1/decisions",
-    }
     response = case.call_and_validate(
         verify=False,
         timeout=timeout,
         headers={"Content-Type": "application/json"},
-        excluded_checks=[not_a_server_error] if unsupported_decisions else None,
+        excluded_checks=(
+            [not_a_server_error] if expected_server_error_status is not None else None
+        ),
     )
-    if unsupported_decisions:
-        # SmolVLM does not support either decision endpoint.
-        assert response.status_code < 500 or response.status_code == 501
+    if expected_server_error_status is not None:
+        assert (
+            response.status_code < 500
+            or response.status_code == expected_server_error_status
+        )

@@ -4,7 +4,7 @@ meta:
   provider: "BharatGen"
   description: "BharatGen's hybrid-MoE reasoning model for English, Hindi and 21 Indian languages, with thinking traces and Hermes-style tool calling"
   date_added: 2026-09-20
-  date_updated: 2026-09-20
+  date_updated: 2026-12-07
   tasks:
     - text
   performance_headline: "17B total / 2.4B active parameters; the full BF16 checkpoint serves at TP1 on a single H100 or a single 48 GB L40S"
@@ -22,7 +22,6 @@ model:
   active_parameters: "2.4B"
   context_length: 32768
   base_args:
-    - "--trust-remote-code"
     - "--async-scheduling"
 
 features:
@@ -84,15 +83,13 @@ guide: |
     [PR #38000](https://github.com/vllm-project/vllm/pull/38000) and the
     tensor-parallel attention-head fix landed in
     [PR #39707](https://github.com/vllm-project/vllm/pull/39707); both ship in
-    v0.20.0. Nothing extra needs to be installed.
-  - **`--trust-remote-code` is required.** vLLM implements the model natively
-    (`vllm/model_executor/models/param2moe.py`), but `model_type: param2moe` is
-    not registered with Transformers, so the config still loads from the repo's
-    `configuration_param2moe.py`.
+    v0.20.0.
+  - **Transformers:** 5.25.0 or newer, which implements `param2moe` natively.
+    vLLM serves the model through its Transformers modeling backend, so
+    `--trust-remote-code` is not needed.
   - **Hardware:** one GPU is enough. The BF16 weights are ~34.3 GB, so an H100
     80GB leaves ample room for the 32,768-token KV cache. A single 48 GB
-    **L40S** also runs the same configuration: at the default
-    `--gpu-memory-utilization 0.9` roughly 8–9 GB remains for KV, and this
+    **L40S** also runs the same configuration: at least 8–9 GB remains for KV, and this
     model's KV cache is small (21 layers × 8 KV heads × 64 head dim ≈ 42 KB per
     token), so about 6 concurrent sequences fit at the full 32,768-token
     window — more if you cap `--max-model-len`.
@@ -105,7 +102,6 @@ guide: |
 
   ```bash
   vllm serve bharatgenai/Param2-17B-A2.4B-Thinking \
-    --trust-remote-code \
     --async-scheduling \
     --tensor-parallel-size 1 \
     --enable-auto-tool-choice \
