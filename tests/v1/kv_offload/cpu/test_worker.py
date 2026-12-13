@@ -286,6 +286,7 @@ def _bare_handler(device_to_cpu: bool = True):
     handler._buffer_pool = []
     handler._engine = FakeCopyEngine()
     handler._fatal = None
+    handler._quarantined = []
     return handler
 
 
@@ -324,9 +325,11 @@ def test_fatal_submit_error_disables_the_direction() -> None:
     handler._stream_pool = [stream]
 
     assert _submit(handler, 7) is True
-    # A store only touches CPU memory, so its job is drained as a failure.
-    assert handler.get_finished() == [TransferResult(job_id=7, success=False)]
+    assert handler.get_finished() == [
+        TransferResult(job_id=7, success=False, fatal=True)
+    ]
     assert not handler._transfers
+    assert len(handler._quarantined) == 1
 
     # The direction refuses new work; the memory stays alive until shutdown.
     assert _submit(handler, 8) is False
@@ -335,7 +338,7 @@ def test_fatal_submit_error_disables_the_direction() -> None:
     assert handler.cpu_tensors
 
 
-def test_fatal_poll_error_keeps_transfers_unreported() -> None:
+def test_fatal_poll_error_reports_fatal_and_quarantines() -> None:
     handler = _bare_handler(device_to_cpu=False)
     handler.cpu_tensors = [torch.zeros(1, dtype=torch.int8)]
     failing = MagicMock()
@@ -348,19 +351,22 @@ def test_fatal_poll_error_keeps_transfers_unreported() -> None:
     handler._transfers = deque([failing, queued])
     handler._job_transfers = {7: failing, 8: queued}
 
-    # Their copies may still be landing, so neither may be reported finished.
-    assert handler.get_finished() == []
-    assert [t.failed for t in handler._transfers] == [True, True]
-    assert handler._job_transfers == {7: failing, 8: queued}
+    assert handler.get_finished() == [
+        TransferResult(job_id=7, success=False, fatal=True),
+        TransferResult(job_id=8, success=False, fatal=True),
+    ]
+    assert not handler._transfers
+    assert not handler._job_transfers
+    assert len(handler._quarantined) == 2
     assert _submit(handler, 9) is False
     with pytest.raises(TimeoutError, match="peer stalled"):
         handler.shutdown()
     assert handler.cpu_tensors
-    assert len(handler._transfers) == 2
+    assert len(handler._quarantined) == 2
 
 
 def test_fatal_wait_error_disables_the_direction() -> None:
-    handler = _bare_handler()
+    handler = _bare_handler(device_to_cpu=False)
     handler.cpu_tensors = [torch.zeros(1, dtype=torch.int8)]
     transfer = MagicMock()
     transfer.failed = False
@@ -389,9 +395,26 @@ def test_fatal_store_direction_reports_its_jobs_failed() -> None:
     handler._transfers = deque([stuck])
     handler._job_transfers = {7: stuck}
 
-    assert handler.get_finished() == [TransferResult(job_id=7, success=False)]
+    assert handler.get_finished() == [
+        TransferResult(job_id=7, success=False, fatal=True)
+    ]
     assert not handler._transfers
     assert not handler._job_transfers
+    assert len(handler._quarantined) == 1
+
+
+def test_wait_does_not_raise_a_fatal_store() -> None:
+    handler = _bare_handler()
+    handler._fatal = TimeoutError("peer stalled")
+    transfer = MagicMock()
+    transfer.failed = False
+    transfer.num_bytes = 8
+    handler._job_transfers = {7: transfer}
+
+    handler.wait({7})
+
+    assert transfer.failed
+    assert transfer.num_bytes == 0
 
 
 def test_wait_ignores_a_fatal_for_other_handlers_jobs() -> None:
@@ -525,8 +548,11 @@ def test_get_finished_contains_non_runtime_errors() -> None:
     broken.stream.done.side_effect = AttributeError("no such op")
     handler._transfers.append(broken)
 
-    assert handler.get_finished() == []
-    assert handler._transfers
+    assert handler.get_finished() == [
+        TransferResult(job_id=5, success=False, fatal=True)
+    ]
+    assert not handler._transfers
+    assert len(handler._quarantined) == 1
     assert _submit(handler, 6) is False
     with pytest.raises(AttributeError, match="no such op"):
         handler.shutdown()
@@ -544,8 +570,10 @@ def test_submit_contains_non_runtime_errors() -> None:
 
     assert _submit(handler, 7) is True
     assert stream.aborted == 0
-    assert handler.get_finished() == []
-    assert handler._transfers
+    assert handler.get_finished() == [
+        TransferResult(job_id=7, success=False, fatal=True)
+    ]
+    assert len(handler._quarantined) == 1
     assert _submit(handler, 8) is False
     with pytest.raises(AttributeError, match="no such op"):
         handler.shutdown()

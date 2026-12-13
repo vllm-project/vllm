@@ -1454,6 +1454,7 @@ class TieringOffloadingManager(OffloadingManager):
         *,
         trigger: StoreTrigger,
         success: bool = True,
+        fatal: bool = False,
     ) -> None:
         """Mark chunks as done storing from GPU to primary tier.
 
@@ -1472,8 +1473,19 @@ class TieringOffloadingManager(OffloadingManager):
             req_context: Per-request context forwarded to primary.prepare_read().
             trigger: The trigger given to the matching prepare_store().
             success: Whether the GPU→primary transfer succeeded.
+            fatal: Whether the workers gave up; its chunks are quarantined.
 
         """
+        req_id = req_context.req_id
+        state = self._req_state[req_id]
+        if fatal:
+            # Hold the primary chunks: a late write may still reach them.
+            self.primary_tier.quarantine_store(keys)
+            assert state.pending_primary_stores > 0
+            state.pending_primary_stores -= 1
+            self._maybe_finalize_request(req_id)
+            return
+
         # Step 1: Complete store in primary tier (makes chunks loadable)
         dropped_keys = self.primary_tier.complete_store(
             keys, req_context, trigger=trigger, success=success
@@ -1481,8 +1493,6 @@ class TieringOffloadingManager(OffloadingManager):
         if success:
             self._pin_for_plans(keys)
 
-        req_id = req_context.req_id
-        state = self._req_state[req_id]
         if success and dropped_keys:
             # Invalidated keys were dropped instead of stored.
             dropped = set(dropped_keys)
@@ -1675,6 +1685,18 @@ class TieringOffloadingManager(OffloadingManager):
     @override
     def on_step_end(self, context: StepEndContext) -> StepResult:
         for transfer in context.transfers:
+            if transfer.fatal:
+                if transfer.trigger is not None:
+                    self.complete_store(
+                        transfer.keys,
+                        transfer.req_context,
+                        trigger=transfer.trigger,
+                        success=False,
+                        fatal=True,
+                    )
+                # A fatal load keeps its pins: the copy may still read the
+                # source chunks, so complete_load() must not release them.
+                continue
             if transfer.trigger is None:
                 self.complete_load(transfer.keys, transfer.req_context)
             else:

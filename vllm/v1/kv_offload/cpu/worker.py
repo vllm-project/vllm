@@ -588,6 +588,9 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         # touched may still land, so the direction stops taking work and the
         # error is re-raised on shutdown with the memory kept alive.
         self._fatal: Exception | None = None
+        # Transfers whose memory is quarantined after a fatal error. Their
+        # streams and batches must stay alive until the process exits.
+        self._quarantined: list[Transfer] = []
 
     @property
     def _direction_name(self) -> str:
@@ -666,18 +669,18 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         return True
 
     def get_finished(self) -> list[TransferResult]:
-        # A fatal load may still write its destination blocks, so its jobs must
-        # stay unreported. A fatal store only leaves bytes in CPU memory, which
-        # the manager drops, so its jobs are reported failed to drain them.
-        if self._fatal is not None and not self.device_to_cpu:
-            return []
         results: list[TransferResult] = []
         while self._transfers:
             transfer = self._transfers[0]
             if self._fatal is not None:
+                # Report the job so the scheduler drains it, but hold its memory:
+                # the copy may still land after the mechanism gave up.
                 self._transfers.popleft()
                 self._job_transfers.pop(transfer.job_id, None)
-                results.append(TransferResult(job_id=transfer.job_id, success=False))
+                self._quarantined.append(transfer)
+                results.append(
+                    TransferResult(job_id=transfer.job_id, success=False, fatal=True)
+                )
                 continue
             try:
                 if not transfer.stream.done():
@@ -702,10 +705,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                     self._direction_name,
                 )
                 self._fatal = self._fatal or e
-                for stuck in self._transfers:
-                    stuck.failed = True
-                    stuck.num_bytes = 0
-                break
+                continue
 
             self._transfers.popleft()
             self._job_transfers.pop(transfer.job_id, None)
@@ -759,7 +759,9 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 self._fatal = self._fatal or e
                 transfer.failed = True
                 transfer.num_bytes = 0
-        if matched and self._fatal is not None:
+        # A fatal load must fail its wait before the request runs on unloaded
+        # KV. A fatal store only loses cache data, so its jobs drain instead.
+        if matched and self._fatal is not None and not self.device_to_cpu:
             raise self._fatal
 
     def shutdown(self) -> None:

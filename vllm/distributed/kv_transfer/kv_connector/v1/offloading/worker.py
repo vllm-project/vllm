@@ -336,7 +336,9 @@ class OffloadingConnectorWorker:
             job_id = transfer_result.job_id
             is_load = job_id in self._load_jobs
             if not transfer_result.success:
-                self._connector_worker_meta.mark_completed(job_id, success=False)
+                self._connector_worker_meta.mark_completed(
+                    job_id, success=False, fatal=transfer_result.fatal
+                )
                 req_id = self._load_jobs.pop(job_id, None)
                 if is_load and req_id is None:
                     # Its request already ran this step on the unloaded KV,
