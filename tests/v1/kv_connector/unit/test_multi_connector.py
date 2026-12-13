@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.utils import (
+    create_scheduler,
     create_vllm_config,
     maybe_update_block_size,
     set_mtp_config,
@@ -1139,6 +1140,10 @@ def test_multi_connector_overrides_all_base_methods():
         "role",
         "has_connector_metadata",
         "get_kv_connector_kv_cache_events",
+        # MultiConnector does not support process checkpoints yet.
+        "supports_checkpoint",
+        "checkpoint_prepare",
+        "checkpoint_restore",
     }
 
     base_members = {
@@ -1539,6 +1544,37 @@ def test_multi_connector_role_follows_children(
     )
     assert config.is_kv_consumer is consumer
     assert config.is_kv_producer is producer
+
+
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize(
+    ("kv_role", "bidirectional", "expected"),
+    [
+        ("kv_consumer", False, True),
+        ("kv_producer", False, False),
+        ("kv_producer", True, True),
+    ],
+)
+def test_nixl_has_unordered_loads(multi, kv_role, bidirectional, expected):
+    connector = "NixlConnector"
+    extra_config = {"bidirectional_kv_xfer": bidirectional}
+    if multi:
+        child = {
+            "kv_connector": connector,
+            "kv_role": kv_role,
+            "kv_connector_extra_config": extra_config,
+        }
+        connector = "MultiConnector"
+        extra_config = {"connectors": [child]}
+    scheduler = create_scheduler(
+        create_vllm_config(
+            kv_connector=connector,
+            kv_role=kv_role,
+            kv_connector_extra_config=extra_config,
+        )
+    )
+    assert scheduler.connector is not None
+    assert scheduler.connector.has_unordered_loads is expected
 
 
 @pytest.mark.skipif(

@@ -39,6 +39,9 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     get_marlin_workspace,
     marlin_moe_intermediate_size,
 )
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    mxfp8_e4m3_quant_dequant,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Static128BlockSym,
@@ -50,6 +53,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt4StaticAsym,
     kInt8Static,
     kMxfp4Static,
+    kMxfp8Dynamic,
     kMxfp8Static,
     kNvfp4Static,
 )
@@ -516,6 +520,31 @@ def batched_fused_marlin_moe(
 
 
 class MarlinExpertsBase(mk.FusedMoEExpertsModular):
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
+            prepare_moe_mxfp4_layer_for_marlin,
+        )
+
+        return prepare_moe_mxfp4_layer_for_marlin(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -538,6 +567,9 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
             max_num_tokens=max_num_tokens,
             num_dispatchers=num_dispatchers,
         )
+        # Round the inputs of both GEMMs to MXFP8 values when the experts were
+        # trained against MXFP8 activations.
+        self.emulate_mxfp8_activations = moe_config.qat_activation_key == kMxfp8Dynamic
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -607,6 +639,22 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
             return scalar_types.float8_e4m3fn.id
         else:
             raise NotImplementedError("Unsupported quantization type.")
+
+    def _maybe_emulate_act_quant(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.emulate_mxfp8_activations:
+            return x
+        return mxfp8_e4m3_quant_dequant(x)
+
+    def activation(
+        self,
+        activation: MoEActivation,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        **kwargs,
+    ) -> None:
+        super().activation(activation, output, input, **kwargs)
+        if self.emulate_mxfp8_activations:
+            mxfp8_e4m3_quant_dequant(output, out=output)
 
     def moe_problem_size(
         self,
@@ -720,6 +768,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
         assert self.w1_scale is not None
         assert self.w2_scale is not None
 
+        hidden_states = self._maybe_emulate_act_quant(hidden_states)
         hooked = self._uses_post_gemm2_hook(hidden_states.shape[0])
         ctx = self._lora_context
         if hooked and (apply_router_weight_on_input or ctx is not None):
@@ -958,6 +1007,7 @@ class BatchedMarlinExperts(MarlinExpertsBase):
         apply_router_weight_on_input: bool,
     ):
         assert expert_tokens_meta is not None, "Num valid tokens per batch is required"
+        hidden_states = self._maybe_emulate_act_quant(hidden_states)
 
         def activation_func(
             act: MoEActivation,
