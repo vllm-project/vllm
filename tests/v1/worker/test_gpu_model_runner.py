@@ -561,9 +561,8 @@ def test_reload_weights_path_replaces_object_storage_source(monkeypatch):
 
 def test_reload_weights_reloads_in_checkpoint_draft_first(monkeypatch):
     """Disk reload reloads an in-checkpoint draft (e.g. MTP) before the target,
-    inside draft_context() and with draft config overrides active, passing
-    draft_model_config separately so VllmConfig.__post_init__ never validates
-    or mutates parallel_config against the draft."""
+    inside draft_context() with draft overrides active, passing draft
+    model_config and load_config separately without calling replace()."""
     from contextlib import contextmanager
 
     from vllm.v1.worker.gpu import model_runner as mrv2
@@ -572,17 +571,10 @@ def test_reload_weights_reloads_in_checkpoint_draft_first(monkeypatch):
     target_model = nn.Module()
     draft_model = nn.Module()
     draft_load_cfg = SimpleNamespace(tag="draft_load")
-    target_model_cfg = SimpleNamespace(model="org/model")
     draft_model_cfg = SimpleNamespace(model="org/model")
-    override_cfg = SimpleNamespace(
-        model_config=target_model_cfg,
-        load_config=SimpleNamespace(tag="target_load"),
-        speculative_config=None,
-        overridden=True,
-    )
+    override_cfg = SimpleNamespace(overridden=True)
     target_cfg = SimpleNamespace(
-        model_config=target_model_cfg,
-        load_config=SimpleNamespace(tag="target_load"),
+        model_config=SimpleNamespace(model="org/model"),
         speculative_config=SimpleNamespace(
             draft_model_config=draft_model_cfg,
             prefill_context_kv_only=False,
@@ -610,21 +602,23 @@ def test_reload_weights_reloads_in_checkpoint_draft_first(monkeypatch):
         is_ckpt,
         *,
         model_config=None,
+        load_config=None,
     ):
         events.append(
-            ("reload", model, vllm_config, model_config, weights_path, is_ckpt)
+            (
+                "reload",
+                model,
+                vllm_config,
+                model_config,
+                load_config,
+                weights_path,
+                is_ckpt,
+            )
         )
-
-    replace_kwargs: list[dict] = []
-
-    def fake_replace(cfg, **kw):
-        replace_kwargs.append(kw)
-        return SimpleNamespace(**{**vars(cfg), **kw})
 
     monkeypatch.setattr(mrv2, "reload_weights", fake_reload)
     monkeypatch.setattr(mrv2, "get_draft_load_config", lambda cfg: draft_load_cfg)
     monkeypatch.setattr(mrv2, "set_current_vllm_config", fake_set_cfg)
-    monkeypatch.setattr(mrv2, "replace", fake_replace)
 
     runner = object.__new__(mrv2.GPUModelRunner)
     runner.vllm_config = target_cfg
@@ -639,44 +633,38 @@ def test_reload_weights_reloads_in_checkpoint_draft_first(monkeypatch):
         runner, weights_path="/new/ckpt", is_checkpoint_format=True
     )
 
-    assert events[0] == ("enter_draft_ctx",)
-    assert events[1][0] == "enter_cfg"
-    draft_cfg_used = events[1][1]
-    assert draft_cfg_used.overridden is True
-    assert replace_kwargs == [{"load_config": draft_load_cfg}]
-    assert draft_cfg_used.model_config is target_model_cfg
-    assert draft_cfg_used.load_config is draft_load_cfg
-    assert events[2] == (
-        "reload",
-        draft_model,
-        draft_cfg_used,
-        draft_model_cfg,
-        "/new/ckpt",
-        True,
-    )
-    assert events[3] == ("exit_cfg",)
-    assert events[4] == ("exit_draft_ctx",)
-    assert events[5] == (
-        "reload",
-        target_model,
-        target_cfg,
-        None,
-        "/new/ckpt",
-        True,
-    )
-    assert events[6] == ("on_replaced",)
+    assert events == [
+        ("enter_draft_ctx",),
+        ("enter_cfg", override_cfg),
+        (
+            "reload",
+            draft_model,
+            override_cfg,
+            draft_model_cfg,
+            draft_load_cfg,
+            "/new/ckpt",
+            True,
+        ),
+        ("exit_cfg",),
+        ("exit_draft_ctx",),
+        ("reload", target_model, target_cfg, None, None, "/new/ckpt", True),
+        ("on_replaced",),
+    ]
 
 
-def test_reload_weights_explicit_model_config_does_not_touch_vllm_model_config(
-    monkeypatch,
-):
-    """Passing `model_config=` to `reload_weights` updates and forwards that
-    config to the loader and `finish_reload` without mutating
-    `vllm_config.model_config`."""
-    loader = DefaultModelLoader(LoadConfig(load_format="auto"))
+def test_reload_weights_explicit_configs_do_not_touch_vllm_config(monkeypatch):
+    """Passing `model_config=` and `load_config=` to `reload_weights` forwards
+    both to the loader and `finish_reload` without mutating `vllm_config`."""
+    draft_load_cfg = LoadConfig(load_format="auto")
+    loader = DefaultModelLoader(draft_load_cfg)
     loader.get_all_weights = Mock(return_value=[])
-    monkeypatch.setattr(reload_inplace_module, "get_model_loader", lambda _: loader)
+    loader_cfgs: list[object] = []
 
+    def fake_get_loader(lc):
+        loader_cfgs.append(lc)
+        return loader
+
+    monkeypatch.setattr(reload_inplace_module, "get_model_loader", fake_get_loader)
     finished: list[object] = []
     monkeypatch.setattr(
         reload_inplace_module,
@@ -698,7 +686,7 @@ def test_reload_weights_explicit_model_config_does_not_touch_vllm_model_config(
     )
     vllm_config = SimpleNamespace(
         model_config=target_mc,
-        load_config=SimpleNamespace(device="cpu"),
+        load_config=LoadConfig(load_format="dummy"),
         device_config=SimpleNamespace(device="cpu"),
         lora_config=None,
     )
@@ -715,8 +703,10 @@ def test_reload_weights_explicit_model_config_does_not_touch_vllm_model_config(
         weights_path="/new/ckpt",
         is_checkpoint_format=True,
         model_config=draft_mc,
+        load_config=draft_load_cfg,
     )
 
+    assert loader_cfgs == [draft_load_cfg]
     loader.get_all_weights.assert_called_once_with(draft_mc, model)
     assert finished == [draft_mc]
     assert (draft_mc.model, draft_mc.model_weights, draft_mc.revision) == (

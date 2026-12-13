@@ -666,11 +666,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and draft_config.model == vllm_config.model_config.model
         ):
             draft_vllm_config = spec.apply_draft_overrides(vllm_config)
-            draft_load_config = get_draft_load_config(draft_vllm_config)
-            if draft_load_config is not draft_vllm_config.load_config:
-                draft_vllm_config = replace(
-                    draft_vllm_config, load_config=draft_load_config
-                )
             with self.draft_context(), set_current_vllm_config(draft_vllm_config):
                 reload_weights(
                     draft_vllm_config,
@@ -679,6 +674,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     weights_path,
                     is_checkpoint_format,
                     model_config=draft_config,
+                    load_config=get_draft_load_config(draft_vllm_config),
                 )
         reload_weights(
             vllm_config, model, weights_iterator, weights_path, is_checkpoint_format

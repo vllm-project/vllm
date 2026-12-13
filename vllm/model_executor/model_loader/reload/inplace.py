@@ -48,6 +48,7 @@ def reload_weights(
     is_checkpoint_format: bool,
     *,
     model_config: ModelConfig | None = None,
+    load_config: LoadConfig | None = None,
 ) -> None:
     """Reload a model's weights in place from a weights iterator, or else
     through the model loader's `reload_model`.
@@ -65,8 +66,8 @@ def reload_weights(
             provided. Use path of original model if neither is provided.
         is_checkpoint_format: set to False if weights have already been
             processed into kernel format (repacking, renaming, etc.)
-        model_config: optional override for `vllm_config.model_config` (e.g.
-            when reloading a draft model without replacing `vllm_config.model_config`).
+        model_config: optional override for `vllm_config.model_config`.
+        load_config: optional override for `vllm_config.load_config`.
 
     """
     for module in model.modules():
@@ -81,6 +82,7 @@ def reload_weights(
             weights_iterator,
             is_checkpoint_format,
             model_config=model_config,
+            load_config=load_config,
         )
         return
 
@@ -100,7 +102,7 @@ def reload_weights(
         model_config.model_weights = ""
         model_config.revision = None
 
-    model_loader = _get_reload_loader(model, vllm_config.load_config)
+    model_loader = _get_reload_loader(model, load_config or vllm_config.load_config)
     model_loader.reload_model(
         vllm_config, model_config, model, is_checkpoint_format=is_checkpoint_format
     )
@@ -127,10 +129,11 @@ def reload_weights_from_iterator(
     is_checkpoint_format: bool,
     *,
     model_config: ModelConfig | None = None,
+    load_config: LoadConfig | None = None,
 ) -> None:
     """Reload a model's weights in place from `(name, tensor)` pairs."""
     model_config = model_config or vllm_config.model_config
-    load_config = vllm_config.load_config
+    load_config = load_config or vllm_config.load_config
     weights_to_load = {
         name.replace(".base_layer.", ".") if vllm_config.lora_config else name
         for name, _ in model.named_parameters()
