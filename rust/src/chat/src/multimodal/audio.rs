@@ -93,12 +93,49 @@ mod tests {
     use super::super::tests::from_context;
     use super::super::{MultimodalModelContext, TokenizerResolver, item};
     use super::*;
+    use crate::request::{ChatContentPart, ChatMessage, ChatRequest};
+    use crate::{ChatRenderer, InklingChatRenderer};
 
     const AUDIO_PAD_ID: u32 = 151_676;
+    const INKLING_IMAGE_MARKER_ID: u32 = 200_005;
+    const INKLING_IMAGE_EMBED_ID: u32 = 200_054;
+    const INKLING_END_MESSAGE_ID: u32 = 200_010;
     const INKLING_AUDIO_MARKER_ID: u32 = 200_020;
+    const INKLING_AUDIO_END_ID: u32 = 200_043;
     const INKLING_AUDIO_EMBED_ID: i32 = 200_053;
     const INKLING_AUDIO_SOFT_PLACEHOLDER: &str = "<|unused_200053|>";
     const INKLING_IMAGE_SOFT_PLACEHOLDER: &str = "<|unused_200054|>";
+    /// 41x2 RGBA PNG.
+    const INKLING_TEST_IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACkAAAACCAYAAADFC/UDAAAAF0lEQVR4nGM8wcDAwMDAwDaYMRPDEAAA6bUBvJDJE7sAAAAASUVORK5CYII=";
+
+    /// Inkling's media and framing tokens, enough for both the multimodal spec
+    /// and the native renderer.
+    fn inkling_tokenizer() -> TestTokenizer {
+        [
+            ("<|message_user|>", 200_000),
+            ("<|message_model|>", 200_001),
+            ("<|message_system|>", 200_002),
+            ("<|message_tool|>", 200_003),
+            ("<|content_text|>", 200_004),
+            ("<|content_image|>", INKLING_IMAGE_MARKER_ID),
+            ("<|content_model_end_sampling|>", 200_006),
+            ("<|content_thinking|>", 200_008),
+            ("<|end_message|>", INKLING_END_MESSAGE_ID),
+            ("<|content_audio_input|>", INKLING_AUDIO_MARKER_ID),
+            ("<|content_xml|>", 200_024),
+            ("<|audio_end|>", INKLING_AUDIO_END_ID),
+            ("<|content_invoke_tool_json|>", 200_049),
+            (
+                INKLING_AUDIO_SOFT_PLACEHOLDER,
+                INKLING_AUDIO_EMBED_ID as u32,
+            ),
+            (INKLING_IMAGE_SOFT_PLACEHOLDER, INKLING_IMAGE_EMBED_ID),
+        ]
+        .into_iter()
+        .fold(TestTokenizer::new(), |tokenizer, (token, id)| {
+            tokenizer.with_regular_token(token, id)
+        })
+    }
 
     fn inkling_info(decoder_dmodel: serde_json::Value) -> MultimodalModelInfo {
         let config = serde_json::json!({
@@ -114,19 +151,11 @@ mod tests {
                 "dmel_max_value": 2.0
             }
         });
-        let tokenizer = TestTokenizer::new()
-            .with_regular_token("<|content_image|>", 200_005)
-            .with_regular_token("<|content_audio_input|>", INKLING_AUDIO_MARKER_ID)
-            .with_regular_token(
-                INKLING_AUDIO_SOFT_PLACEHOLDER,
-                INKLING_AUDIO_EMBED_ID as u32,
-            )
-            .with_regular_token(INKLING_IMAGE_SOFT_PLACEHOLDER, 200_054);
         let context = MultimodalModelContext {
             model_id: "inkling-test".to_string(),
             model_type: Some("inkling_mm_model".to_string()),
             config,
-            tokenizer: TokenizerResolver(Arc::new(tokenizer)),
+            tokenizer: TokenizerResolver(Arc::new(inkling_tokenizer())),
         };
 
         from_context(
@@ -415,5 +444,71 @@ mod tests {
             Some(MmKwargValue::Tensor(tensor))
                 if tensor.dtype.as_str() == "int64" && tensor.shape.is_empty()
         ));
+    }
+
+    /// The native Inkling renderer's media blocks expand with the resolved
+    /// model spec into the Python processor's prompt: each marker kept as a
+    /// structural token, followed by one embedded pad per feature token.
+    #[tokio::test]
+    async fn native_renderer_media_blocks_expand_like_python_processor() {
+        let info = inkling_info(serde_json::json!(1024));
+        let renderer =
+            InklingChatRenderer::new(Arc::new(inkling_tokenizer()), Default::default()).unwrap();
+        let request = ChatRequest {
+            messages: vec![ChatMessage::user(vec![
+                ChatContentPart::image_url(INKLING_TEST_IMAGE),
+                ChatContentPart::audio_url("data:audio/wav;base64,"),
+            ])],
+            ..ChatRequest::for_test()
+        };
+        let mut tokens = renderer.render(&request).unwrap().prompt.into_token_ids().unwrap();
+        let media = vec![
+            MediaContentPart::ImageUrl {
+                url: INKLING_TEST_IMAGE.to_string().into(),
+                detail: None,
+                uuid: None,
+                max_long_side_pixel: None,
+            },
+            MediaContentPart::AudioData {
+                data: wav_i16_mono(16_000, &[0; 1_600]),
+                mime_type: Some("audio/wav".to_string()),
+                uuid: None,
+            },
+        ];
+
+        let features = info
+            .prepare_multimodal(media, &mut tokens, ModelDtype::BFloat16, None, None)
+            .await
+            .unwrap();
+
+        let [image, audio] = [&features[0], &features[1]].map(|feature| {
+            let position = &feature.mm_position;
+            let is_embed = position.is_embed.as_ref().unwrap().data.as_raw_view().unwrap();
+            let is_embed = is_embed.iter().map(|&byte| byte != 0).collect::<Vec<_>>();
+            (position.offset, is_embed)
+        });
+        // The processors' feature counts for the 41x2 image and the 0.1 s clip.
+        let (image_pads, audio_pads) = (2, 2);
+        let message_user = 200_000;
+        let user_start = tokens.iter().position(|&token| token == message_user).unwrap();
+        let expected = [
+            vec![message_user, INKLING_IMAGE_MARKER_ID],
+            vec![INKLING_IMAGE_EMBED_ID; image_pads],
+            vec![
+                INKLING_END_MESSAGE_ID,
+                message_user,
+                INKLING_AUDIO_MARKER_ID,
+            ],
+            vec![INKLING_AUDIO_EMBED_ID as u32; audio_pads],
+            vec![INKLING_AUDIO_END_ID, INKLING_END_MESSAGE_ID, 200_001],
+        ]
+        .concat();
+        assert_eq!(tokens[user_start..], expected);
+        let marker_then_pads = |pads| [vec![false], vec![true; pads]].concat();
+        assert_eq!(image, (user_start + 1, marker_then_pads(image_pads)));
+        assert_eq!(
+            audio,
+            (user_start + image_pads + 4, marker_then_pads(audio_pads))
+        );
     }
 }

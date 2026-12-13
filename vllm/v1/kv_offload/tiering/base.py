@@ -162,6 +162,8 @@ class JobResult:
     successful_keys: Collection[OffloadKey] | None = None
     transfer_time: float | None = None
     transfer_bytes: int | None = None
+    # `time.monotonic()` when the job finished; None means when it was polled.
+    finished_at: float | None = None
     # Only applicable to failed promotion jobs. Set when the tier's I/O may
     # still write into the primary chunks of the failed keys: the manager fails
     # those keys now but defers releasing their chunks to the free pool until
