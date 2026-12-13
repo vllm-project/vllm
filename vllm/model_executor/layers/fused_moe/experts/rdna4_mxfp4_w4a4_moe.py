@@ -128,7 +128,9 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
                     )
                     logger.info_once(
                         "W4A4 MXFP4 MoE batches of more than %d tokens run FlyDSL "
-                        "grouped GEMMs.",
+                        "grouped GEMMs on the FP4 weights: the emulation, and its "
+                        "dequantization on the fly, runs only the calls neither "
+                        "these nor the decode kernel take.",
                         RDNA4_MXFP4_DECODE_MAX_TOKENS,
                     )
 

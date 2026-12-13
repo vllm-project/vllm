@@ -4,14 +4,15 @@
 FlyDSL prefill kernels against the OCP MX emulation experts they replace on
 RDNA4.
 
-On W4A4 MXFP4 layers the kernels must return the emulation's output bit for
-bit. Both GEMMs multiply E2M1 values under power-of-two scales; with weight
-scales in [2^-7, 2^-4] and these activations their sums fit in fp32's 24-bit
-significand, so the order of summation does not change them, and what remains
-are the bf16 and MXFP4 roundings the kernels reproduce. Where the sums do
-round, the prefill kernels are checked against an exact model of their
-summation order. The one-hot layers put single products at extreme E8M0
-scales and in MXFP4 groups whose scales are far apart.
+Both GEMMs multiply E2M1 values under power-of-two scales, and the kernels
+round where the emulation rounds; only the order of the fp32 additions
+differs. Where the fp32 sums are exact, as with weight scales in [2^-7, 2^-4]
+and these activations, the kernels must return the emulation's output bit for
+bit. Where partial sums round, the order can change the result: the prefill
+kernels are checked against an exact model of their order, and one test shows
+an output that differs from the emulation's. The one-hot layers put single
+products at extreme E8M0 scales and in MXFP4 groups whose scales are far
+apart.
 """
 
 import pytest
