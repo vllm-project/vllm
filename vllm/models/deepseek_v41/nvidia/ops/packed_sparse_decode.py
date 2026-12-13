@@ -85,9 +85,11 @@ def merge_slot_indices(
 
     Args:
         indices: ``[num_reqs * slots, width]`` int32 global KV slots, ``-1``
-            invalid; request ``r`` owns rows ``r * slots`` onward.
+            invalid; request ``r`` owns rows ``r * slots`` onward. Valid keys
+            within each slot row are assumed unique so any key appears at most
+            ``slots`` times across a request.
         lens: ``[num_reqs * slots]`` int32, valid prefix length of each row.
-        slots: query rows per request.
+        slots: query rows per request (1..8, one bit per slot in ``uint8``).
 
     Returns:
         ``(indices [num_reqs, 1, W], mask [num_reqs, 1, W], lens [num_reqs])``
@@ -95,6 +97,8 @@ def merge_slot_indices(
         ``mask`` says whether slot ``s`` attends that key.
 
     """
+    if not 1 <= slots <= 8:
+        raise ValueError(f"slots must be in [1, 8] for uint8 row masks, got {slots}")
     num_reqs = indices.shape[0] // slots
     width = indices.shape[-1]
     out_width = triton.cdiv(slots * width, 64) * 64

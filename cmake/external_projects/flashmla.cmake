@@ -19,7 +19,7 @@ else()
   FetchContent_Declare(
         flashmla
         GIT_REPOSITORY https://github.com/luoyuctl/FlashMLA
-        GIT_TAG 16dfb55922d6fc187129ba28d6104e751acfd27a
+        GIT_TAG 6a36bb6e4d0aca1e6628c0b2516eb8c2f6fb3607
         GIT_PROGRESS TRUE
         CONFIGURE_COMMAND ""
         BUILD_COMMAND ""

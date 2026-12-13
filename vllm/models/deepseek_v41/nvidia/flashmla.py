@@ -289,7 +289,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             "allocate one for this layer type."
         )
 
-        # Pack only when every decode request is exactly 1 + K tokens wide.
+        # Pack only when every decode request is exactly 1 + K tokens wide
+        # (each request has <= _pack_slots tokens, so equality implies uniform width).
         if (
             self._pack_spec_decode
             and num_decodes > 0
