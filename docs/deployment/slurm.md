@@ -99,7 +99,8 @@ sleep 20
 ray status --address="$HEAD_IP:$RAY_PORT"
 
 # Serve with the Ray executor. Two nodes with four GPUs each give TP=8.
-srun --nodes=1 --ntasks=1 -w "$HEAD_NODE" \
+# Without --overlap, Slurm waits for the Ray head step to exit.
+srun --overlap --nodes=1 --ntasks=1 -w "$HEAD_NODE" \
   vllm serve "$MODEL_PATH" \
     --served-model-name "$SERVED_NAME" \
     --tensor-parallel-size 8 \
