@@ -30,7 +30,6 @@ from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
     Medium,
-    OffloadingCounterMetadata,
     OffloadingEvent,
     OffloadingMetricMetadata,
     OffloadKey,
@@ -48,11 +47,11 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.fs.checksum import ChecksumFailureCounter, probe_xattr
 from vllm.v1.kv_offload.tiering.fs.io import (
     batch_load_block,
     batch_store_block,
     probe_o_direct,
-    probe_xattr,
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
 
@@ -60,8 +59,6 @@ if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
 
 logger = init_logger(__name__)
-
-CHECKSUM_FAILURES = "vllm:kv_offload_tiering_checksum_failures"
 
 # How long a load worker waits on the manager lock between drain checks.
 _MANAGER_LOCK_POLL_S: float = 0.5
@@ -98,11 +95,7 @@ class FileSystemTierManager(SecondaryTierManager):
     ) -> dict[str, OffloadingMetricMetadata]:
         if not extra_config.get("checksum_blocks", False):
             return {}
-        return {
-            CHECKSUM_FAILURES: OffloadingCounterMetadata(
-                documentation="Number of blocks that failed checksum verification."
-            )
-        }
+        return ChecksumFailureCounter.metric_definitions()
 
     def __init__(
         self,
@@ -177,9 +170,6 @@ class FileSystemTierManager(SecondaryTierManager):
         # count their keys; stores count the blocks actually written (set by
         # the pool worker, same ordering as _load_progress).
         self._job_block_counts: dict[JobId, int] = {}
-        # Load jobs that failed checksum verification (as _load_progress).
-        self._checksum_failed_jobs: set[JobId] = set()
-        self._stats = OffloadingConnectorStats()
 
         self._block_size: int = self.block_size_bytes
 
@@ -219,6 +209,7 @@ class FileSystemTierManager(SecondaryTierManager):
             )
 
         self._checksum_blocks = checksum_blocks
+        self._checksum_failures = ChecksumFailureCounter()
         if checksum_blocks and not probe_xattr(os.path.dirname(config_path)):
             raise ValueError(
                 f"checksum_blocks is enabled for the '{tier_type}' KV offload "
@@ -307,8 +298,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 # under the GIL once the finished queue hands back this job.
                 num_succeeded = getattr(exc, "num_succeeded", 0)
                 self._load_progress[job_id] = num_succeeded
-                if getattr(exc, "checksum_failed", False):
-                    self._checksum_failed_jobs.add(job_id)
+                self._checksum_failures.observe(exc)
                 # Surfaces errno (e.g. EMFILE "Too many open files") for both
                 # the C and Python load paths.
                 logger.debug(
@@ -356,9 +346,6 @@ class FileSystemTierManager(SecondaryTierManager):
                     )
             load_keys = self._load_job_keys.pop(finished.job_id, None)
             num_succeeded = self._load_progress.pop(finished.job_id, 0)
-            if finished.job_id in self._checksum_failed_jobs:
-                self._checksum_failed_jobs.discard(finished.job_id)
-                self._stats.increase_counter(CHECKSUM_FAILURES)
             if load_keys is not None and not finished.success:
                 # A batched load stops at the first bad block and reports how
                 # many loaded before it. Those earlier blocks are kept in the
@@ -391,10 +378,7 @@ class FileSystemTierManager(SecondaryTierManager):
 
     @override
     def get_stats(self) -> OffloadingConnectorStats | None:
-        if self._stats.is_empty():
-            return None
-        stats, self._stats = self._stats, OffloadingConnectorStats()
-        return stats
+        return self._checksum_failures.take_stats()
 
     @override
     def take_events(self) -> Iterable[OffloadingEvent]:
