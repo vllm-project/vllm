@@ -715,15 +715,16 @@ def test_cpu_experts_int8_unaligned_intermediate_size(
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_select_experts_softmax_without_renormalization(dtype):
     logits = torch.tensor([[0.0, -1.0, -6.0, -8.0]])
+    offsets = torch.tensor([[-16.0], [0.0], [16.0]])
     weights, ids = select_experts(
-        hidden_states=torch.empty(1, 0),
-        router_logits=(logits + 16).to(dtype),
+        hidden_states=torch.empty(3, 0),
+        router_logits=(logits + offsets).to(dtype),
         top_k=2,
         use_grouped_topk=False,
         renormalize=False,
     )
 
-    expected = logits.softmax(dim=-1).gather(1, ids.long())
+    expected = logits.softmax(dim=-1).expand(3, -1).gather(1, ids.long())
     torch.testing.assert_close(weights, expected)
 
 
