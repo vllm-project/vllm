@@ -60,6 +60,15 @@ def redact_sensitive_args(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def redact_sensitive_namespace(args: Namespace) -> Namespace:
+    """Return a copy of `args` with the sensitive values that are set redacted."""
+    redacted = Namespace(**vars(args))
+    for field in _SENSITIVE_ARG_FIELDS:
+        if getattr(redacted, field, None) is not None:
+            setattr(redacted, field, "***")
+    return redacted
+
+
 def get_non_default_args(args: Namespace | EngineArgs) -> dict[str, Any]:
     from vllm.entrypoints.common.cli_args import make_arg_parser
     from vllm.utils.argparse_utils import FlexibleArgumentParser
