@@ -194,8 +194,7 @@ def maybe_offload_embeddings(model: nn.Module, prefix: str = "") -> None:
                 for key, p in module.named_parameters()
             ):
                 logger.warning_once(
-                    "Skipping %s because it shares weights with the output head. "
-                    "Select lm_head explicitly to offload the shared weights.",
+                    "Skipping %s because it shares weights with the output head.",
                     name,
                 )
             continue
