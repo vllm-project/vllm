@@ -666,7 +666,7 @@ _POSSIBLE_NVFP4_KERNELS: dict[PlatformEnum, list[type[NvFp4LinearKernel]]] = {
         HummingNvFp4LinearKernel,
     ],
     PlatformEnum.ROCM: [
-        Rdna3FlydslNvFp4LinearKernel,  # gfx1151 only
+        Rdna3FlydslNvFp4LinearKernel,
         EmulationNvFp4LinearKernel,
     ],
 }
@@ -1441,10 +1441,10 @@ def init_nvfp4_linear_kernel(
     possible = list(_POSSIBLE_NVFP4_KERNELS.get(platform, []))
     if (
         platform == PlatformEnum.ROCM
-        and not Rdna3FlydslNvFp4LinearKernel.is_gfx1151_device()
+        and not Rdna3FlydslNvFp4LinearKernel.is_supported_device()
     ):
         if linear_backend == "flydsl":
-            raise ValueError("FlyDSL NVFP4 requires gfx1151")
+            raise ValueError("FlyDSL NVFP4 requires gfx1100 or gfx1151")
         possible.remove(Rdna3FlydslNvFp4LinearKernel)
     if use_a16:
         possible = [kernel for kernel in possible if kernel in a16_kernels]

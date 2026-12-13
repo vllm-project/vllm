@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from typing import NamedTuple
 
 from vllm.utils.math_utils import cdiv
 
@@ -30,6 +31,8 @@ class NvFp4GemmConfig:
     workgroup_split_k: int = 1
     palette_in_lds: bool = False
     paired_weight_loads: bool = False
+    packed_stage_offset: bool = False
+    scale_cache_modifier: int | None = None
 
     @property
     def group_threads(self) -> int:
@@ -49,6 +52,29 @@ class NvFp4RowSplitConfig:
     split_row: int
     bulk: NvFp4GemmConfig
     tail: NvFp4GemmConfig
+
+
+class Schedule(NamedTuple):
+    config: NvFp4GemmConfig | NvFp4RowSplitConfig | None
+    chunk_rows: int = 0
+    batched: bool = False
+
+
+@lru_cache(maxsize=512)
+def select_schedule(
+    m: int, n: int, k: int, num_cu: int, *, gfx1100: bool, aligned: bool, bf16: bool
+) -> Schedule:
+    """Use measured RX 7900 XTX schedules only for matching BF16 inputs."""
+    if gfx1100 and num_cu == 48 and aligned and bf16:
+        from .gfx1100 import SCHEDULES
+
+        measured = SCHEDULES.get((m, n, k))
+        if measured is not None:
+            return measured
+    config = select_config(m, n, k, num_cu, bf16_aligned=aligned and bf16)
+    if config is None and aligned:
+        return Schedule(None, *select_decoded_matmul_config(m, n, k, num_cu))
+    return Schedule(config)
 
 
 def _split_k(

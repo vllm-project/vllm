@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Fused NVFP4 tile decode and wave32 WMMA on gfx1151."""
+"""Fused NVFP4 tile decode and wave32 WMMA on RDNA 3."""
 
 from collections.abc import Callable
 
@@ -9,7 +9,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import gpu, scf
+from flydsl._mlir.dialects import gpu, llvm, scf
 
 from vllm.utils.math_utils import cdiv
 
@@ -142,6 +142,7 @@ def _rdna3_nvfp4_wmma(
     WAVE_GROUPS_N: fx.Constexpr,
     K_UNROLL: fx.Constexpr,
     RIGHT_CACHE_MODIFIER: fx.Constexpr,
+    PACKED_STAGE_OFFSET: fx.Constexpr,
     LEFT_CACHE_MODIFIER: fx.Constexpr,
     LEFT_IN_REGISTERS: fx.Constexpr,
     RIGHT_IN_REGISTERS: fx.Constexpr,
@@ -464,6 +465,52 @@ def _rdna3_nvfp4_wmma(
                 b_register_codes[2 * slot + 1] = words[1]
                 b_register_scale_bytes[slot] = scale
 
+    def load_packed_bits(ptr, lane_offset, stage_offset, bits):
+        result_type = ir.IntegerType.get_signless(bits)
+        return llvm.call_intrinsic(
+            result_type,
+            f"llvm.amdgcn.raw.ptr.buffer.load.i{bits}",
+            [
+                fx.rocdl.get_buffer_rsrc(ptr),
+                fx.Int32(lane_offset).ir_value(),
+                fx.Int32(stage_offset).ir_value(),
+                fx.Int32(RIGHT_CACHE_MODIFIER).ir_value(),
+            ],
+            [],
+            [],
+        )
+
+    def copy_scalar_stage(tile_k, group_in_stage, packed_bytes, scale_bytes, pair):
+        # Each packed N64 x K64 tile contains 256 K16 scale groups.
+        n_tiles_per_block = 64 // GROUP_TILE_N
+        col_block = output_group_col // n_tiles_per_block
+        local_columns = output_group_col % n_tiles_per_block * GROUP_TILE_N
+        stage_groups = (
+            col_block * fx.ceildiv(SCALE_ROWS, 4).value + tile_k
+        ) * 256 + local_columns * 4
+        if fx.const_expr(pair):
+            packed_bits = 128
+            scale_bits = 16
+        else:
+            packed_bits = 64
+            scale_bits = 8
+        packed = load_packed_bits(
+            fx.get_iter(b_packed_buffer),
+            group_in_stage * 8,
+            stage_groups * 8,
+            packed_bits,
+        )
+        scales = load_packed_bits(
+            fx.get_iter(b_scale_buffer), group_in_stage, stage_groups, scale_bits
+        )
+        vec_type = ir.VectorType.get([packed_bits // 8], ir.IntegerType.get_signless(8))
+        packed_bytes.store(fx.Vector(llvm.bitcast(vec_type, packed), dtype=fx.Uint8))
+        if fx.const_expr(pair):
+            scale_bytes[0] = fx.Uint16(scales).to(fx.Uint8)
+            scale_bytes[1] = (fx.Uint16(scales) >> fx.Uint16(8)).to(fx.Uint8)
+        else:
+            scale_bytes[0] = fx.Uint8(scales)
+
     def load_tiled_stage(tile_k, repacked_words, repacked_scales):
         for load in fx.range_constexpr(LOADS_PER_THREAD):
             group_id = (
@@ -480,7 +527,18 @@ def _rdna3_nvfp4_wmma(
             )
             if valid:
                 slot = load * groups_per_load
-                if fx.const_expr(groups_per_load == 2):
+                if fx.const_expr(PACKED_STAGE_OFFSET):
+                    packed = fx.make_rmem_tensor(8 * groups_per_load, fx.Uint8)
+                    scales = fx.make_rmem_tensor(groups_per_load, fx.Uint8)
+                    copy_scalar_stage(
+                        tile_k, group_id, packed, scales, groups_per_load == 2
+                    )
+                    words = packed.load().bitcast(fx.Uint32)
+                    for word in fx.range_constexpr(2 * groups_per_load):
+                        repacked_words[2 * slot + word] = words[word]
+                    for i in fx.range_constexpr(groups_per_load):
+                        repacked_scales[slot + i] = scales[i]
+                elif fx.const_expr(groups_per_load == 2):
                     coord = (
                         0,
                         0,
@@ -878,6 +936,7 @@ def _launch_nvfp4_wmma(
     WAVE_GROUPS_N: fx.Constexpr,
     K_UNROLL: fx.Constexpr,
     RIGHT_CACHE_MODIFIER: fx.Constexpr,
+    PACKED_STAGE_OFFSET: fx.Constexpr,
     LEFT_CACHE_MODIFIER: fx.Constexpr,
     LEFT_IN_REGISTERS: fx.Constexpr,
     RIGHT_IN_REGISTERS: fx.Constexpr,
@@ -913,6 +972,7 @@ def _launch_nvfp4_wmma(
         WAVE_GROUPS_N=WAVE_GROUPS_N,
         K_UNROLL=K_UNROLL,
         RIGHT_CACHE_MODIFIER=RIGHT_CACHE_MODIFIER,
+        PACKED_STAGE_OFFSET=PACKED_STAGE_OFFSET,
         LEFT_CACHE_MODIFIER=LEFT_CACHE_MODIFIER,
         LEFT_IN_REGISTERS=LEFT_IN_REGISTERS,
         RIGHT_IN_REGISTERS=RIGHT_IN_REGISTERS,
@@ -1000,6 +1060,7 @@ def packed_wmma(
         WAVE_GROUPS_N=config.wave_groups_n,
         K_UNROLL=config.k_unroll,
         RIGHT_CACHE_MODIFIER=config.right_cache_modifier,
+        PACKED_STAGE_OFFSET=config.packed_stage_offset,
         LEFT_CACHE_MODIFIER=config.left_cache_modifier,
         LEFT_IN_REGISTERS=config.left_in_registers,
         RIGHT_IN_REGISTERS=config.right_in_registers,

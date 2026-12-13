@@ -19,8 +19,7 @@ from .rdna3.config import (
     NVFP4_GROUP_SIZE,
     NvFp4GemmConfig,
     NvFp4RowSplitConfig,
-    select_config,
-    select_decoded_matmul_config,
+    select_schedule,
 )
 
 _SUPPORTED_ACTIVATION_DTYPES = (torch.bfloat16, torch.float16)
@@ -101,6 +100,12 @@ def _run_fused_gemm(
         packed_wmma(x, weight, scales, table, out, config)
 
 
+@cache
+def _is_gfx1100(device: torch.device) -> bool:
+    arch = torch.cuda.get_device_properties(device).gcnArchName
+    return arch.partition(":")[0] == "gfx1100"
+
+
 def _rdna3_nvfp4_gemm(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -113,23 +118,20 @@ def _rdna3_nvfp4_gemm(
     if m == 0:
         return x.new_empty((m, out_features))
     aligned = x.storage_offset() % 8 == 0
-    config = select_config(
+    config, chunk_rows, batched = select_schedule(
         m,
         out_features,
         k,
         num_cu,
-        bf16_aligned=aligned and x.dtype == torch.bfloat16,
+        gfx1100=_is_gfx1100(x.device),
+        aligned=aligned,
+        bf16=x.dtype == torch.bfloat16,
     )
     table = tables[0 if x.dtype == torch.bfloat16 else 1]
     with torch.accelerator.device_index(x.device.index):
         if config is None:
             from .rdna3.dequant import matmul_decoded
 
-            chunk_rows, batched = (
-                select_decoded_matmul_config(m, out_features, k, num_cu)
-                if aligned
-                else (0, False)
-            )
             return matmul_decoded(
                 x,
                 weight,
@@ -172,14 +174,14 @@ class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
     """Dense software NVFP4 with fused half-precision matmul."""
 
     @staticmethod
-    def is_gfx1151_device() -> bool:
-        from vllm.platforms.rocm import on_gfx1151
+    def is_supported_device() -> bool:
+        from vllm.platforms.rocm import on_gfx1100, on_gfx1151
 
         # Keep early capability probes free of HIP context initialization.
         if torch.cuda.is_initialized():
             arch = torch.cuda.get_device_properties("cuda").gcnArchName
-            return arch.partition(":")[0] == "gfx1151"
-        return on_gfx1151()
+            return arch.partition(":")[0] in ("gfx1100", "gfx1151")
+        return on_gfx1100() or on_gfx1151()
 
     @classmethod
     def is_supported(
@@ -187,8 +189,8 @@ class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
     ) -> tuple[bool, str | None]:
         if not current_platform.is_rocm():
             return False, "FlyDSL NVFP4 requires ROCm"
-        if not cls.is_gfx1151_device():
-            return False, "FlyDSL NVFP4 requires gfx1151"
+        if not cls.is_supported_device():
+            return False, "FlyDSL NVFP4 requires gfx1100 or gfx1151"
         if not _has_flydsl():
             return False, "FlyDSL NVFP4 requires flydsl >= 0.4.1"
         return True, None

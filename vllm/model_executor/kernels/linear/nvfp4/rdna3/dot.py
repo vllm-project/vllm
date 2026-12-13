@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Fused NVFP4 decode and BF16 pair dots for small row tiles on gfx1151."""
+"""Fused NVFP4 decode and BF16 pair dots for small row tiles on RDNA 3."""
 
 from collections.abc import Callable
 
@@ -67,6 +67,7 @@ def _rdna3_nvfp4_dot(
     WAVES_PER_GROUP_N: fx.Constexpr,
     K_UNROLL: fx.Constexpr,
     RIGHT_CACHE_MODIFIER: fx.Constexpr,
+    SCALE_CACHE_MODIFIER: fx.Constexpr,
     LEFT_CACHE_MODIFIER: fx.Constexpr,
     LANES_PER_COLUMN: fx.Constexpr,
 ):
@@ -158,7 +159,7 @@ def _rdna3_nvfp4_dot(
         fx.rocdl.BufferCopy64b(RIGHT_CACHE_MODIFIER), fx.Uint8
     )
     load_scale = fx.make_copy_atom(
-        fx.rocdl.BufferCopy8b(RIGHT_CACHE_MODIFIER), fx.Uint8
+        fx.rocdl.BufferCopy8b(SCALE_CACHE_MODIFIER), fx.Uint8
     )
     load_palette = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Int32)
     store_c = fx.make_copy_atom(fx.rocdl.BufferCopy16b(), fx.BFloat16)
@@ -409,6 +410,7 @@ def _launch_nvfp4_dot(
     WAVES_PER_GROUP_N: fx.Constexpr,
     K_UNROLL: fx.Constexpr,
     RIGHT_CACHE_MODIFIER: fx.Constexpr,
+    SCALE_CACHE_MODIFIER: fx.Constexpr,
     LEFT_CACHE_MODIFIER: fx.Constexpr,
     LANES_PER_COLUMN: fx.Constexpr,
 ):
@@ -429,6 +431,7 @@ def _launch_nvfp4_dot(
         WAVES_PER_GROUP_N=WAVES_PER_GROUP_N,
         K_UNROLL=K_UNROLL,
         RIGHT_CACHE_MODIFIER=RIGHT_CACHE_MODIFIER,
+        SCALE_CACHE_MODIFIER=SCALE_CACHE_MODIFIER,
         LEFT_CACHE_MODIFIER=LEFT_CACHE_MODIFIER,
         LANES_PER_COLUMN=LANES_PER_COLUMN,
     ).launch(
@@ -474,6 +477,9 @@ def packed_bf16_dot(
         WAVES_PER_GROUP_N=config.waves_per_group_n,
         K_UNROLL=config.k_unroll,
         RIGHT_CACHE_MODIFIER=config.right_cache_modifier,
+        SCALE_CACHE_MODIFIER=config.scale_cache_modifier
+        if config.scale_cache_modifier is not None
+        else config.right_cache_modifier,
         LEFT_CACHE_MODIFIER=config.left_cache_modifier,
         LANES_PER_COLUMN=config.lanes_per_column,
     )

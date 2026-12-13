@@ -999,9 +999,35 @@ def test_nvfp4_dense_emulation(
     assert torch.equal(layer.weight_scale.view(torch.uint8), original_scale)
 
 
+def test_gfx1100_measured_nvfp4_schedules():
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
+        NvFp4GemmConfig,
+        Schedule,
+        select_config,
+        select_schedule,
+    )
+
+    def select(m, n, k, cu=48, gfx1100=True, aligned=True, bf16=True):
+        return select_schedule(m, n, k, cu, gfx1100=gfx1100, aligned=aligned, bf16=bf16)
+
+    assert select(8192, 576, 7168) == Schedule(None, 512, True)
+    assert select(8192, 5120, 2048) == Schedule(None)
+    shape = (128, 5120, 2048)
+    config = select(*shape).config
+    assert isinstance(config, NvFp4GemmConfig) and config.packed_stage_offset
+    for cu, gfx1100, aligned, bf16 in [
+        (48, False, True, True),
+        (40, True, True, True),
+        (48, True, False, True),
+        (48, True, True, False),
+    ]:
+        expected = select_config(*shape, cu, bf16_aligned=aligned and bf16)
+        assert select(*shape, cu, gfx1100, aligned, bf16).config == expected
+
+
 @pytest.mark.skipif(
     not Rdna3FlydslNvFp4LinearKernel.is_supported()[0],
-    reason="requires gfx1151 and FlyDSL",
+    reason="requires gfx1100 or gfx1151 and FlyDSL",
 )
 @pytest.mark.parametrize(
     ("checkpoint_format", "use_a16", "dtype", "n", "k", "rows"),
@@ -1014,6 +1040,24 @@ def test_nvfp4_dense_emulation(
             160,
             3,
             id="compressed-tensors-w4a4",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            5120,
+            2048,
+            128,
+            id="gfx1100-packed-stage",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            576,
+            7168,
+            8192,
+            id="gfx1100-decoded-batched",
         ),
         pytest.param(
             "compressed-tensors", True, torch.float16, 96, 1280, 3, id="split-k-w4a16"
