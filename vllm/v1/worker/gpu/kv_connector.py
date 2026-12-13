@@ -438,16 +438,18 @@ class ActiveKVConnector(KVConnector):
         )
         if polled:
             self.poll()
+        if kv_output is None:
+            # Polled checksums wait for an output that can carry them.
+            return []
+        if polled and self._last_bound_step <= step:
+            assert self._channel is not None
+            kv_output.kv_report_fence = self._channel.fence
         taken = self._take_polled_checksums(step)
-        if kv_output is not None:
-            if polled and self._last_bound_step <= step:
-                assert self._channel is not None
-                kv_output.kv_report_fence = self._channel.fence
-            if taken:
-                kv_output.kv_checksums = [
-                    *(kv_output.kv_checksums or ()),
-                    *(kv_copy.record for kv_copy in taken),
-                ]
+        if taken:
+            kv_output.kv_checksums = [
+                *(kv_output.kv_checksums or ()),
+                *(kv_copy.record for kv_copy in taken),
+            ]
         return taken
 
     def _take_polled_checksums(self, step: int) -> list[KVChecksumCopy]:

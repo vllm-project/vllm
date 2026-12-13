@@ -388,6 +388,27 @@ def test_no_forward_leaves_checksum_wait_to_output_reader(
     assert kv_output is not None and kv_output.kv_checksums == [copies[0].record]
 
 
+def test_polled_checksums_wait_for_an_output_with_kv_output(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Checksums of a load polled while an output without a KV connector output
+    is collected, such as the shared empty output of a worker that has sent no
+    report yet, ride the next output."""
+    connector, _channel, copies = _checksum_connector(
+        monkeypatch,
+        KVConnectorTransferResults(),
+        KVConnectorTransferResults(finished_recving={"a"}),
+    )
+    scheduler_output = _scheduler_output(False, has_pending_kv_transfers=True)
+    output = connector.no_forward(scheduler_output)
+    assert output is EMPTY_MODEL_RUNNER_OUTPUT
+    assert _collect(connector.wrap_output(output)) is None
+
+    kv_output = _collect(connector.wrap_output(connector.no_forward(scheduler_output)))
+    copies[0].copy_event.synchronize.assert_called_once()
+    assert kv_output is not None and kv_output.kv_checksums == [copies[0].record]
+
+
 def test_results_reach_the_engine_through_the_channel(
     monkeypatch: pytest.MonkeyPatch,
 ):
