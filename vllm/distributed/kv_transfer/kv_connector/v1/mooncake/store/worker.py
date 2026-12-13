@@ -1604,11 +1604,11 @@ class MooncakeStoreWorker:
 
         store = MooncakeDistributedStore()
         if store_config.mode == "dummy-client":
-            self.store = MooncakeDummyStore(store, store_config)
+            store = MooncakeDummyStore(store, store_config)
         else:
             local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
             setup_mooncake_store(store, store_config, local_hostname)
-            self.store = store
+        self.store = store
 
         preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
         self.preferred_segment = preferred_segment
