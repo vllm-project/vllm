@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from tests.v1.spec_decode.utils import fake_speculative_config
-from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
+from vllm.config import CUDAGraphMode, ParallelConfig, ParallelGroup, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
@@ -25,10 +25,9 @@ from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
 def _make_config(cudagraph_mode: CUDAGraphMode):
     return SimpleNamespace(
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
             prefill_context_parallel_size=2,
-            decode_context_parallel_size=1,
-            pipeline_parallel_size=1,
+            distributed_executor_backend="mp",
             dcp_comm_backend="ag_rs",
         ),
         model_config=SimpleNamespace(
@@ -47,7 +46,6 @@ def _make_capture_manager(block_table: torch.Tensor):
         input_block_tables=(block_table,),
         num_kv_cache_groups=1,
         block_sizes=(2,),
-        cp_interleave=1,
     )
     manager = PCPManager(
         pcp_world_size=2,
@@ -107,7 +105,6 @@ def test_sharded_decode_piecewise_graph_padding():
         pcp_rank=0,
         device=torch.device("cpu"),
         shard_decode_requests=True,
-        dcp_world_size=1,
     )
 
     layout = manager._build_batch_layout(
@@ -194,7 +191,6 @@ def test_graph_padding_cannot_be_smaller_than_largest_pcp_rank():
         pcp_rank=0,
         device=torch.device("cpu"),
         shard_decode_requests=True,
-        dcp_world_size=1,
     )
 
     with pytest.raises(ValueError, match="smaller than the largest rank-local batch"):
@@ -302,11 +298,10 @@ def _profile_desc(batch: InputBatch) -> BatchExecutionDescriptor:
 @pytest.mark.parametrize("moe_gathers_tokens", [False, True])
 @pytest.mark.parametrize("is_profile", [False, True])
 def test_prepare_inputs_for_capture_or_profile_partition_gate(
-    monkeypatch, is_profile, moe_gathers_tokens
+    is_profile, moe_gathers_tokens
 ):
     """Only a memory profile whose MoE keeps tokens rank-local is sharded.
     Capture and MoE-gathering profiles keep the full dummy extent."""
-    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
     manager = PCPManager(
         pcp_world_size=2,
         pcp_rank=0,
@@ -399,9 +394,8 @@ def test_make_dummy_is_prefill_contract(is_prefill: bool):
 
 
 @pytest.mark.parametrize("pcp_rank", [0, 1])
-def test_profile_partition_shards_prefill_chunks_per_rank(monkeypatch, pcp_rank):
+def test_profile_partition_shards_prefill_chunks_per_rank(pcp_rank):
     """Each rank profiles the same DualChunkSwap chunks a real prefill runs."""
-    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
     manager = PCPManager(
         pcp_world_size=2,
         pcp_rank=pcp_rank,
@@ -474,7 +468,6 @@ def test_dummy_prefill_positions_preserve_seq_lens(monkeypatch, pcp_rank):
 def test_profile_partition_keeps_global_extent_for_sampling(monkeypatch):
     """Sampling restores the global extent, while the drafter runs on the
     rank-local batch."""
-    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
     manager = PCPManager(
         pcp_world_size=2,
         pcp_rank=0,
@@ -513,20 +506,12 @@ def test_profile_partition_keeps_global_extent_for_sampling(monkeypatch):
     assert restored.shape[0] == dummy.num_tokens
 
 
-def test_block_table_rebind_updates_interleave():
-    manager, block_tables = _make_capture_manager(torch.ones((4, 2), dtype=torch.int32))
-    final_block_tables = SimpleNamespace(**vars(block_tables))
-    final_block_tables.cp_interleave = 64
-
-    manager.set_block_tables(final_block_tables)
-
-    assert manager._block_tables is final_block_tables
-    assert manager.cp_interleave == 64
-
-
 def test_dummy_context_updates_pcp_local_block_tables():
     global_block_table = torch.full((4, 4), -1, dtype=torch.int32)
-    manager, block_tables = _make_capture_manager(global_block_table)
+    manager, initial = _make_capture_manager(global_block_table[:, :1])
+    block_tables = SimpleNamespace(**vars(initial))
+    block_tables.input_block_tables = (global_block_table,)
+    manager.set_block_tables(block_tables)
     input_batch = InputBatch.make_dummy(
         num_reqs=2,
         num_tokens=2,
@@ -588,7 +573,6 @@ def _partition(batch: InputBatch, world: int, dcp: int):
             pcp_rank=rank,
             device=torch.device("cpu"),
             shard_decode_requests=dcp == 1,
-            dcp_world_size=dcp,
             max_num_reqs=batch.num_reqs,
             max_num_tokens=batch.num_tokens,
         )
@@ -631,7 +615,6 @@ def test_sharded_decode_layout_selects_owner_kv_for_replication(monkeypatch):
         pcp_rank=0,
         device=torch.device("cpu"),
         shard_decode_requests=True,
-        dcp_world_size=1,
     )
     manager._build_batch_layout(
         num_scheduled_tokens=np.array([1, 1, 1], dtype=np.int32),
@@ -720,9 +703,7 @@ def test_dcp_ranks_publish_same_requests_and_full_extents(lens, computed, rows, 
 @pytest.mark.parametrize("query_len", [1, 2, 3, 5, 6, 9])
 def test_dcp_replicates_prefills_too_short_to_split(query_len):
     """A prefill that cannot fill 2*pcp chunks is replicated, not split."""
-    manager = PCPManager(
-        2, 0, torch.device("cpu"), shard_decode_requests=False, dcp_world_size=2
-    )
+    manager = PCPManager(2, 0, torch.device("cpu"), shard_decode_requests=False)
     layout = manager._layout(np.array([query_len]), np.array([True]))
     for rank in range(2):
         assert list(zip(*layout.rows(rank))) == [(0, 0, query_len)]
@@ -738,7 +719,6 @@ def test_pcp_first_chunk_row_is_never_short(pcp_world_size, query_len):
         0,
         torch.device("cpu"),
         shard_decode_requests=False,
-        dcp_world_size=pcp_world_size,
     )
     layout = manager._layout(np.array([query_len]), np.array([True]))
     charged_per_rank = []
@@ -770,8 +750,6 @@ def test_partition_defers_dcp_metadata_to_post_partition_batch():
         shard_decode_requests=False,
         max_num_reqs=4,
         max_num_tokens=8,
-        dcp_world_size=2,
-        dcp_rank=0,
     )
 
     global_buffers = InputBuffers(4, 8, device)
@@ -854,19 +832,22 @@ def test_moe_padding_matches_pcp_all_gather(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("pcp_world_size", "dcp_world_size", "expected"),
-    [(1, 1, False), (2, 1, True), (2, 2, False)],
+    ("pcp_world_size", "dcp_world_size", "indexer_dcp", "expected"),
+    [(1, 1, 1, False), (2, 1, 1, True), (2, 2, 1, False), (2, 1, 2, False)],
 )
 def test_parallel_config_manages_decode_sharding(
-    pcp_world_size: int, dcp_world_size: int, expected: bool
+    pcp_world_size: int, dcp_world_size: int, indexer_dcp: int, expected: bool
 ):
     parallel_config = ParallelConfig(
         prefill_context_parallel_size=pcp_world_size,
         decode_context_parallel_size=dcp_world_size,
+        decode_context_parallel_group_sizes={"indexer": indexer_dcp},
         distributed_executor_backend="ray",
     )
 
     assert parallel_config.pcp_shard_decode_requests is expected
+    for group in ParallelGroup:
+        assert parallel_config.for_group(group).pcp_shard_decode_requests is expected
 
 
 def test_dspark_speculator_preserves_physical_pcp_topology(tmp_path, monkeypatch):

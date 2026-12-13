@@ -21,8 +21,7 @@ import numpy as np
 import torch
 
 from vllm.config import get_current_vllm_config
-from vllm.distributed import get_dcp_group
-from vllm.logger import init_logger
+from vllm.distributed import get_max_dcp_group
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
@@ -36,12 +35,10 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 
-logger = init_logger(__name__)
-
 # Indexer key formats (fp8 or MXFP4): 16-byte aligned values, one 4-byte scale.
 INDEX_SCALE_BYTES = 4
 
-GatheredContextPlanner = Callable[..., "GatheredContext | None"]
+GatheredContextPlanner = Callable[..., "GatheredContext"]
 
 
 def _sections(token_bytes: int, index: bool) -> tuple[tuple[int, int], ...]:
@@ -150,7 +147,7 @@ def _workspace(vllm_config: "VllmConfig", device: torch.device) -> _Workspace:
     global _workspace_buffer
     if _workspace_buffer is None:
         nbytes = workspace_pages(vllm_config) * PAGE_TOKENS * sum(_regions(vllm_config))
-        group = get_dcp_group().device_group
+        group = get_max_dcp_group().device_group
         assert symm_mem is not None
         storage = symm_mem.empty(nbytes, dtype=torch.uint8, device=device)
         handle = symm_mem.rendezvous(storage, group.group_name)
@@ -212,6 +209,16 @@ def reserve_gathered_context(mla_layer: "MLAAttention", device: torch.device) ->
 
 
 @dataclass
+class _Push:
+    """Requests that fit together in the symmetric workspace."""
+
+    block_table: torch.Tensor
+    seq_lens: torch.Tensor
+    page_starts: torch.Tensor
+    output_pages: slice
+
+
+@dataclass
 class GatheredContext:
     """One step's plan to gather one cache's shards of a set of requests."""
 
@@ -222,11 +229,8 @@ class GatheredContext:
     offset: int
     pages: int
     rank: int
-    # The pushed requests' rows of the DCP-local block table, int32 sequence
-    # lengths, and workspace pages.
-    push_block_table: torch.Tensor
-    push_seq_lens: torch.Tensor
-    push_pages: torch.Tensor
+    interleave: int
+    pushes: list[_Push]
     # Most local 64-token pages of any pushed request on any rank.
     max_local_pages: int
     # int32 [num_reqs, width]: workspace page of each row's request's 64-token
@@ -246,35 +250,40 @@ class GatheredContext:
         )
 
     def gather(self, cache: torch.Tensor) -> torch.Tensor:
-        """Push this rank's shard of the requests of one layer's DCP-local
-        `cache` into every rank's workspace, once peers stopped reading the
-        previous layer, and return the workspace's view once every shard
-        landed."""
-        # The view rendezvouses the workspace in if nothing reserved it: every
-        # rank gathers the same layer at the same point of the step.
+        """Push this rank's KV shards into every rank's workspace."""
+        from vllm.v1.attention.ops.gathered_context.gather import (
+            DCP_CONTEXT_PUSH_KERNEL,
+        )
+
         view = self.view(cache)
         buffer = _workspace_buffer
         assert buffer is not None
-        buffer.handle.barrier()
-        if self.max_local_pages:
-            # gather imports cutlass, so import it only when used.
-            from vllm.v1.attention.ops.gathered_context.gather import (
-                DCP_CONTEXT_PUSH_KERNEL,
-            )
-
-            DCP_CONTEXT_PUSH_KERNEL(
-                cache=cache.view(torch.uint8),
-                sections=self.sections,
-                block_table=self.push_block_table,
-                seq_lens=self.push_seq_lens,
-                dst_block_table=self.push_pages,
-                max_local_pages=self.max_local_pages,
-                dst_addrs=buffer.peer_ptrs,
-                dst_offset=self.offset,
-                rank=self.rank,
-            )
-        buffer.handle.barrier()
-        return view
+        # Usually the whole step fits in the workspace. For several long
+        # cached prefixes, save each push before reusing its pages.
+        result = view
+        if len(self.pushes) > 1:
+            pages = self.pushes[-1].output_pages.stop
+            result = view.new_empty((pages, *view.shape[1:]))
+        for push in self.pushes:
+            buffer.handle.barrier()  # Peers finished reading the previous push.
+            if self.max_local_pages:
+                DCP_CONTEXT_PUSH_KERNEL(
+                    cache=cache.view(torch.uint8),
+                    sections=self.sections,
+                    block_table=push.block_table,
+                    seq_lens=push.seq_lens,
+                    page_starts=push.page_starts,
+                    max_local_pages=self.max_local_pages,
+                    dst_addrs=buffer.peer_ptrs,
+                    dst_offset=self.offset,
+                    rank=self.rank,
+                    interleave=self.interleave,
+                )
+            buffer.handle.barrier()
+            if result is not view:
+                dst = result[push.output_pages]
+                dst.copy_(view[: dst.shape[0]])
+        return result
 
 
 def _upload(
@@ -298,10 +307,10 @@ def _plan(
     world: int,
     rank: int,
     device: torch.device,
-) -> GatheredContext | None:
-    """The context of the rows after `num_decodes` of a rank-local batch, or
-    None when their requests do not fit the workspace. Every rank pushes its
-    shard of each of their requests: under PCP, of the requests of the batch's
+    interleave: int = 1,
+) -> GatheredContext:
+    """The context of the rows after `num_decodes` of a rank-local batch.
+    Every rank pushes its shard of the requests of the batch's
     rows; under attention PCP, of the requests of the step's
     (`step_metadata`) rows after `num_decodes`, `row_requests` mapping the
     batch's rows to the step's. Every rank derives the same pages."""
@@ -329,13 +338,29 @@ def _plan(
         push_block_table = step_metadata.block_table_tensor[step_reqs]
     pages = -(-seq_lens.astype(np.int64) // PAGE_TOKENS)
     max_pages = workspace_pages(vllm_config)
-    if pages.sum() > max_pages:
-        return None
     # Columns past a request's pages are never addressed.
     width = -(-int(pages.max()) // TABLE_PAGES_ALIGN) * TABLE_PAGES_ALIGN
-    push_pages = (np.cumsum(pages) - pages)[:, None] + np.arange(width)
-    block_table = np.zeros((num_reqs, width), dtype=np.int64)
-    block_table[num_decodes:] = push_pages[requests]
+    ends = np.cumsum(pages)
+    starts = ends - pages
+    block_table = np.zeros((num_reqs, width), dtype=np.int32)
+    block_table[num_decodes:] = starts[requests, None] + np.arange(width)
+
+    pushes = []
+    start = offset = 0
+    while start < len(pages):
+        stop = int(ends.searchsorted(offset + max_pages, side="right"))
+        assert stop > start  # Each request fits alone.
+        end = int(ends[stop - 1])
+        rows = slice(start, stop)
+        pushes.append(
+            _Push(
+                block_table=push_block_table[rows],
+                seq_lens=_upload(seq_lens[rows], torch.int32, device),
+                page_starts=_upload(starts[rows] - offset, torch.int32, device),
+                output_pages=slice(offset, end),
+            )
+        )
+        start, offset = stop, end
     mla_bytes, _ = _regions(vllm_config)
     return GatheredContext(
         vllm_config=vllm_config,
@@ -344,43 +369,44 @@ def _plan(
         offset=max_pages * PAGE_TOKENS * mla_bytes if index else 0,
         pages=max_pages,
         rank=rank,
-        push_block_table=push_block_table,
-        push_seq_lens=_upload(seq_lens, torch.int32, device),
-        push_pages=_upload(push_pages, torch.int32, device),
-        # Rank 0 holds the most tokens: ceil(seq_len / world).
-        max_local_pages=-(-int(seq_lens.max()) // (world * PAGE_TOKENS)),
+        interleave=interleave,
+        pushes=pushes,
+        max_local_pages=cdiv(
+            cdiv(int(seq_lens.max()), world * interleave) * interleave, PAGE_TOKENS
+        ),
         block_table=_upload(block_table, torch.int32, device),
     )
 
 
 def make_gathered_context_planner(
     spec: KVCacheSpec, vllm_config: "VllmConfig", device: torch.device
-) -> GatheredContextPlanner | None:
-    """The step planner of a metadata builder whose prefill rows gather their
-    context under DCP, or None when the gathered context cannot hold the
-    builder's cache."""
+) -> GatheredContextPlanner:
+    """Plan prefill gathers for this builder's sharded cache."""
     token_bytes = _token_bytes(spec)
     if not token_bytes:
-        logger.warning_once(
+        raise NotImplementedError(
             "The DCP gathered context needs one-byte MLA caches in blocks of "
             "whole 64-token pages, and an fp8 or MXFP4 indexer cache."
         )
-        return None
     # gather imports cutlass, so import it only when used.
     from vllm.v1.attention.ops.gathered_context.gather import DCP_CONTEXT_PUSH_KERNEL
 
     assert isinstance(spec, MLAAttentionSpec)
     index = spec.cache_role is SparseCacheRole.INDEXER
-    world = get_dcp_group().world_size
+    group = get_max_dcp_group()
+    interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
     DCP_CONTEXT_PUSH_KERNEL.register_warmup(
-        world=world, sections=_sections(token_bytes, index)
+        world=group.world_size,
+        sections=_sections(token_bytes, index),
+        interleave=interleave,
     )
     return partial(
         _plan,
         vllm_config=vllm_config,
         token_bytes=token_bytes,
         index=index,
-        world=world,
-        rank=get_dcp_group().rank_in_group,
+        world=group.world_size,
+        rank=group.rank_in_group,
+        interleave=interleave,
         device=device,
     )

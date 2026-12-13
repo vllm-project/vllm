@@ -9,6 +9,7 @@ import torch
 from tests.v1.attention.utils import create_vllm_config
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import ParallelGroup, SpeculativeConfig
+from vllm.distributed import get_dcp_group
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadataBuilder,
 )
@@ -757,7 +758,7 @@ def test_indexer_builder_deepseek_v4_compressed_slot_mapping_uses_num_states():
 @pytest.mark.parametrize("compress_ratio", [1, 4])
 @pytest.mark.parametrize("pcp,dcp", [(1, 1), (4, 1), (1, 4), (4, 4)])
 def test_indexer_prefill_budget_matches_compressed_workspace(
-    dist_init, compress_ratio, pcp, dcp
+    dist_init, monkeypatch, compress_ratio, pcp, dcp
 ):
     """The chunker budget is in compressed rows, like the K-gather workspace."""
     max_model_len = 1024
@@ -781,6 +782,7 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
     vllm_config.parallel_config.tensor_parallel_size = max(1, dcp // pcp)
     vllm_config.parallel_config.prefill_context_parallel_size = pcp
     vllm_config.parallel_config.decode_context_parallel_size = dcp
+    monkeypatch.setattr(get_dcp_group(ParallelGroup.INDEXER), "world_size", dcp)
     vllm_config.parallel_config.cp_kv_cache_interleave_size = compress_ratio
     group = new_kv_cache_group(["layer"], kv_cache_spec)
     max_num_blocks = group.max_num_blocks_per_req(vllm_config, max_model_len)
@@ -794,6 +796,7 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
     )
 
     workspace_rows = get_max_prefill_buffer_size(vllm_config) // compress_ratio
+    assert builder.dcp_world_size == dcp
     assert builder.max_prefill_buffer_size == workspace_rows
 
     # Overflows the workspace unless the chunker splits.

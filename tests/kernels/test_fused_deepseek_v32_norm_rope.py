@@ -428,10 +428,9 @@ def test_fused_norm_rope_packed_indexer_block_stride(cfg: ModelConfig):
 
 
 @pytest.mark.parametrize("cfg", MODEL_CONFIGS, ids=MODEL_IDS)
-def test_fused_norm_rope_materializes_qk_without_local_cache_slots(
-    cfg: ModelConfig,
-):
-    """DCP non-owner ranks still need valid query shards for query AllGather."""
+@pytest.mark.parametrize("owner", [None, "mla", "indexer"])
+def test_fused_norm_rope_independent_cache_slots(cfg: ModelConfig, owner):
+    """DCP needs Q and K on every rank, but each cache writes only its slots."""
     torch.manual_seed(7)
     dev = "cuda"
     num_tokens = 4
@@ -452,7 +451,8 @@ def test_fused_norm_rope_materializes_qk_without_local_cache_slots(
         1, max_pos, cfg.kv_lora + cfg.rope_dim, device=dev, dtype=torch.bfloat16
     )
     idx_row = cfg.index_head_dim + cfg.index_head_dim // 128 * 4
-    idx_cache = torch.zeros(1, max_pos, idx_row, device=dev, dtype=torch.uint8)
+    # A guard block catches writes to the -1 sentinel.
+    idx_cache = torch.zeros(2, max_pos, idx_row, device=dev, dtype=torch.uint8)
     no_local_slots = torch.full((num_tokens,), -1, device=dev, dtype=torch.int64)
     topk = torch.full((num_tokens, 2048), 7, device=dev, dtype=torch.int32)
     kv_out = torch.empty_like(kv_c)
@@ -474,8 +474,9 @@ def test_fused_norm_rope_materializes_qk_without_local_cache_slots(
         EPS,
         cos_sin,
         topk,
-        slot_mapping=no_local_slots,
-        indexer_k_cache=idx_cache,
+        slot_mapping=pos if owner == "mla" else no_local_slots,
+        indexer_slot_mapping=pos if owner == "indexer" else no_local_slots,
+        indexer_k_cache=idx_cache[1:],
         mla_kv_cache=mla_cache,
         mla_kv_cache_dtype="auto",
         mla_k_scale=None,
@@ -492,8 +493,9 @@ def test_fused_norm_rope_materializes_qk_without_local_cache_slots(
         rope(k_pe.float(), pos, cos_sin, interleave=True),
         "k_pe RoPE without local slots",
     )
-    assert not mla_cache.any(), "non-owner rank wrote the MLA KV cache"
-    assert not idx_cache.any(), "non-owner rank wrote the indexer KV cache"
+    assert bool(mla_cache.any()) == (owner == "mla")
+    assert bool(idx_cache[1].any()) == (owner == "indexer")
+    assert not idx_cache[0].any()
     assert (topk == -1).all(), "topk buffer not cleared on non-owner rank"
 
 

@@ -889,13 +889,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 self.q_head_size,
             )
             self.workspace_specs.append((self.prefill_workspace_shape, torch.bfloat16))
-            prefill_heads = num_heads
-            if self.dcp_world_size > self.pcp_world_size > 1:
-                # Under PCP+DCP the query is gathered across TP.
-                prefill_heads *= vllm_config.parallel_config.tensor_parallel_size
-            padded_head_rows = max_tokens * round_up(
-                prefill_heads, self.prefill_padding
-            )
+            padded_head_rows = max_tokens * round_up(num_heads, self.prefill_padding)
             if self.use_attention_pcp and not self.fp8_use_mixed_batch:
                 padded_head_rows = max(
                     padded_head_rows,
@@ -910,7 +904,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 for shape in (
                     (padded_head_rows * self.q_head_size,),
                     (padded_head_rows * self.kv_lora_rank,),
-                    (max_tokens, prefill_heads, self.kv_lora_rank),
+                    (max_tokens, num_heads, self.kv_lora_rank),
                 )
             )
         # Reserve capacity without retaining views that prevent old storage

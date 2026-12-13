@@ -29,7 +29,6 @@ import torch.distributed as dist
 
 from vllm.config.parallel import ParallelGroup
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -42,10 +41,10 @@ from vllm.v1.attention.ops.cp_common import DirectCPWorkspace, direct_cp_enabled
 from vllm.v1.attention.ops.pcp import zigzag_layout
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
-logger = init_logger(__name__)
-
 if TYPE_CHECKING:
     from vllm.config import CompilationConfig, VllmConfig
+    from vllm.v1.attention.backend import AttentionMetadataBuilder
+    from vllm.v1.attention.ops.gathered_context.context import GatheredContextPlanner
 
 ATTENTION_ONLY = frozenset({ParallelGroup.ATTENTION})
 
@@ -332,35 +331,51 @@ def token_sharded_groups(layer: object) -> frozenset[ParallelGroup]:
     return getattr(layer, "token_sharded_groups", frozenset())
 
 
-def make_rank_local_planner(
-    vllm_config: "VllmConfig", layer_names: list[str]
-) -> Callable[[CommonAttentionMetadata], AttentionPCPBatch | None] | None:
-    """Plan only this builder's layers. Indexers normally score local rows
-    in place, but some gather the top-k back into token order."""
+def make_prefill_planners(
+    builder: "AttentionMetadataBuilder", dcp_world_size: int
+) -> tuple[
+    Callable[[CommonAttentionMetadata], AttentionPCPBatch | None] | None,
+    "GatheredContextPlanner | None",
+]:
+    """Plan this builder's prefill rows and the KV they attend."""
+    from vllm.v1.attention.ops.gathered_context import context
+
+    vllm_config = builder.vllm_config
     layers = vllm_config.compilation_config.static_forward_context
-    own = [layers.get(name) for name in layer_names]
-    if not own:
-        return None
-    groups = frozenset.intersection(*map(token_sharded_groups, own))
+    own = [layers.get(name) for name in builder.layer_names]
+    groups = (
+        frozenset.intersection(*map(token_sharded_groups, own)) if own else frozenset()
+    )
+
+    # Model-wide PCP already split the rows. Both kinds of PCP need the
+    # complete context when this cache is sharded.
+    plan_context = None
+    if (
+        dcp_world_size > 1
+        and (groups or vllm_config.parallel_config.prefill_context_parallel_size > 1)
+        and current_platform.is_cuda()
+    ):
+        plan_context = context.make_gathered_context_planner(
+            builder.kv_cache_spec, vllm_config, builder.device
+        )
     if not groups:
-        return None
+        return None, plan_context
+
+    # Indexers normally score local rows in place, but some gather the top-k
+    # back into token order.
     exchange_tokens = any(
         getattr(layer, "parallel_group", None) is ParallelGroup.ATTENTION
         or getattr(layer, "gather_attention_pcp_topk", False)
         for layer in own
     )
-    gathered = vllm_config.parallel_config.decode_context_parallel_size > 1
 
     def plan(cam: CommonAttentionMetadata) -> AttentionPCPBatch | None:
-        from vllm.v1.attention.ops.gathered_context import context
-
-        # The rows attend a gathered context, which must fit.
-        pages = context.workspace_pages(vllm_config) if gathered else None
+        pages = context.workspace_pages(vllm_config) if plan_context else None
         return build_attention_pcp_batch(
             cam, vllm_config, groups, pages, exchange_tokens=exchange_tokens
         )
 
-    return plan
+    return plan, plan_context
 
 
 @triton.jit
@@ -457,12 +472,6 @@ def allocate_attention_pcp_buffers(
 ) -> None:
     """Allocate the worst-case exchange buffers, if the attention layers' PCP
     group has symmetric memory. `num_heads` are a TP rank's."""
-    logger.info_once(
-        "Sharding sparse MLA prefill steps of >= %d tokens across %d TP ranks by "
-        "token (-pcp.attention).",
-        vllm_config.attention_config.sparse_mla_attention_pcp_min_tokens,
-        get_pcp_group(ParallelGroup.ATTENTION).world_size,
-    )
     global _workspace
     group = get_pcp_group(ParallelGroup.ATTENTION)
     if _workspace is not None or not direct_cp_enabled(group, torch.bfloat16, None):
