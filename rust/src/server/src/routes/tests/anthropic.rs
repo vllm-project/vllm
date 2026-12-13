@@ -534,6 +534,42 @@ async fn messages_render_matches_the_prompt_messages_prefills() {
     engine_task.finish().await;
 }
 
+/// A final assistant turn that calls a tool is closed history, so its calls stay
+/// in the prompt; only a turn with text alone is continued as a prefill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_render_keeps_tool_calls_of_a_final_assistant_turn() {
+    let backend = hf_chat_backend(REASONING_TEMPLATE).await;
+    let mut render_app = build_render_router(Arc::new(RenderState {
+        model: "backend-model".to_string(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
+        max_model_len: None,
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        chat: ChatRequestProcessor::new(backend, None, None),
+        lora_modules: Vec::new(),
+    }));
+    for (assistant, expected) in [
+        (
+            json!([{"type": "text", "text": "Checking."},
+                {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}}]),
+            "unset|unset|user::Weather?;assistant::Checking.;get_weather(call_1);",
+        ),
+        (
+            json!([{"type": "text", "text": "Checking."}]),
+            "unset|unset|user::Weather?;assistant::Checking.",
+        ),
+    ] {
+        let body = json!({"model": "render-model", "max_tokens": 64,
+            "tools": [weather_tool()], "tool_choice": {"type": "none"},
+            "messages": [{"role": "user", "content": "Weather?"},
+                {"role": "assistant", "content": assistant}]});
+        let (status, rendered) = post_json(&mut render_app, "/v1/messages/render", body).await;
+        assert_eq!(status, StatusCode::OK, "{rendered}");
+        let rendered_ids: Vec<u32> = serde_json::from_value(rendered["token_ids"].clone()).unwrap();
+        assert_eq!(rendered_ids, token_ids(expected), "{expected}");
+    }
+}
+
 #[tokio::test]
 async fn messages_render_forwards_stop_sequences() {
     let mut render_app = test_render_app();

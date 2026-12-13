@@ -223,12 +223,14 @@ class ARCCachePolicy(CachePolicy):
         selected: set[OffloadKey] = set()
         # Stack of (request state, stop_pos) being drained tail-first, active
         # state ids to guard against synthetic cross-request position cycles,
-        # per-state cursor index below which entries are unvisited, and
-        # per-entry resume iterators over a suspended shared key's owners.
+        # per-state cursor index below which entries are unvisited, per-entry
+        # resume iterators over a suspended shared key's owners, and shared
+        # keys whose owners have already been fully scanned on this pass.
         draining: list[tuple[_RunningT1Keys, int | None]] = []
         active_states: set[int] = set()
         cursors: dict[int, int] = {}
         owner_iters: dict[tuple[int, int], Iterator[tuple[str, int]]] = {}
+        owners_scanned: set[OffloadKey] = set()
 
         def next_candidate(
             entries: Iterator[tuple[OffloadKey, ChunkStatus]], retained: bool
@@ -270,12 +272,7 @@ class ARCCachePolicy(CachePolicy):
                     if key in selected:
                         idx = next_idx
                         continue
-                    chunk = self.t1[key]
-                    if (
-                        chunk.ref_cnt == 0
-                        and key not in protected
-                        and chunk.retained == retained
-                    ):
+                    if key not in owners_scanned:
                         owners = self._running.get(key)
                         if owners is not None and len(owners) > 1:
                             entry_key = (state_id, next_idx)
@@ -294,6 +291,13 @@ class ARCCachePolicy(CachePolicy):
                                 cursors[state_id] = idx
                                 break
                             owner_iters.pop(entry_key, None)
+                            owners_scanned.add(key)
+                    chunk = self.t1[key]
+                    if (
+                        chunk.ref_cnt == 0
+                        and key not in protected
+                        and chunk.retained == retained
+                    ):
                         cursors[state_id] = next_idx
                         selected.add(key)
                         return key, chunk
@@ -334,6 +338,7 @@ class ARCCachePolicy(CachePolicy):
                 active_states.clear()
                 cursors.clear()
                 owner_iters.clear()
+                owners_scanned.clear()
 
             while len(candidates) < n:
                 entry = None
