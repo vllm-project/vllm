@@ -1929,3 +1929,120 @@ class TestModelHookOnSplitLoad:
         assert model.hook_saw == []
         engine.finish_weight_update()
         assert model.hook_saw == [(5.0, 6.0)]
+
+
+def test_hadamard_transform_rescaled_on_reload_and_reprocess(dist_init, monkeypatch):
+    """Regression for #72241: HadamardTransform.scaled_data_ptrs must not keep
+    stale addresses across reloads (direct, layerwise, interleaved shared
+    layerwise, or direct re-load) and SharedWeightParameter loaders must remain
+    callable after process_weights_after_loading."""
+    import vllm.envs as envs
+    import vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors  # noqa: F401, E501
+    from vllm.model_executor.layers.quantization.compressed_tensors.transform.linear import (  # noqa: E501
+        CompressedTensorsLinearTransformMethod,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.transform.module import (  # noqa: E501
+        HadamardTransform,
+    )
+    from vllm.model_executor.model_loader.reload import (
+        finish_reload,
+        record_metadata_for_reloading,
+        start_reload,
+    )
+    from vllm.model_executor.model_loader.reload.direct import reloads_directly
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        finalize_layerwise_reload,
+        initialize_layerwise_reload,
+    )
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.model_executor.parameter import SharedWeightParameter
+
+    monkeypatch.setattr(envs, "VLLM_RELOAD_MODE", "direct")
+    shared_key = object()
+
+    def _make_layer() -> tuple[torch.nn.Module, HadamardTransform]:
+        transform = HadamardTransform.__new__(HadamardTransform)
+        torch.nn.Module.__init__(transform)
+        transform.weight = SharedWeightParameter(weight_loader=default_weight_loader)
+        transform.weight.add_partition(0, shared_key, (4, 4))
+        transform.weight.partitions[0].data.fill_(1.0)
+        method = CompressedTensorsLinearTransformMethod.__new__(
+            CompressedTensorsLinearTransformMethod
+        )
+        method.quant_method = SimpleNamespace(
+            requires_device_loading=False,
+            supports_pre_processed_weights=True,
+            process_weights_after_loading=lambda _: None,
+        )
+        layer = torch.nn.Module()
+        layer.quant_method = method
+        layer.transform = transform
+        return layer, transform
+
+    class _Model(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin0, self.t0 = _make_layer()
+            self.lin1, self.t1 = _make_layer()
+
+        def load_weights(self, value: float, *, use_loader: bool = True) -> None:
+            raw = torch.full((4, 4), value)
+            if use_loader:
+                self.t0.weight.load_column_parallel_weight(raw)
+                self.t1.weight.load_column_parallel_weight(raw)
+            else:
+                self.t0.weight.partitions[0].data.fill_(value)
+
+    model = _Model()
+    ptr_before = model.t0.weight.partitions[0].data.data_ptr()
+    assert ptr_before == model.t1.weight.partitions[0].data.data_ptr()
+
+    cfg = SimpleNamespace(
+        dtype=torch.float32,
+        quantization=None,
+        word_embeddings_untied_by_checkpoint=False,
+        hf_config=SimpleNamespace(tie_word_embeddings=False),
+    )
+
+    # 1. Cold start: shared partition scaled once (1.0 / sqrt(4) = 0.5)
+    record_metadata_for_reloading(model)
+    model.load_weights(1.0)
+    process_weights_after_loading(model, cfg, torch.device("cpu"))
+    assert reloads_directly(model)
+    assert model.t0.weight.partitions[0].data[0, 0].item() == 0.5
+    assert len(HadamardTransform.scaled_data_ptrs) == 0
+
+    # 2. Direct reload using SharedWeightParameter.load_column_parallel_weight:
+    #    must neither raise AttributeError on converted Parameter nor skip
+    #    rescaling (2.0 -> 1.0) while preserving data_ptr().
+    start_reload(model)
+    model.load_weights(2.0, use_loader=True)
+    finish_reload(model, cfg, torch.device("cpu"))
+    assert model.t0.weight.partitions[0].data.data_ptr() == ptr_before
+    assert model.t0.weight.partitions[0].data[0, 0].item() == 1.0
+    assert len(HadamardTransform.scaled_data_ptrs) == 0
+
+    # 3. Direct re-load via in-place fill + process_weights_after_loading
+    #    without start_reload: rescaled once (4.0 -> 2.0)
+    model.load_weights(4.0, use_loader=False)
+    process_weights_after_loading(model, cfg, torch.device("cpu"))
+    assert model.t0.weight.partitions[0].data[0, 0].item() == 2.0
+    assert len(HadamardTransform.scaled_data_ptrs) == 0
+
+    # 4. Interleaved layerwise reload: lin0 loads and runs post-load
+    #    processing before lin1 loads raw checkpoint bytes into the same
+    #    shared tensor. lin1's post-load pass must normalize the freshly
+    #    overwritten tensor rather than skipping it as already scaled.
+    initialize_layerwise_reload(model)
+    model.t0.weight.load_column_parallel_weight(torch.full((4, 4), 6.0))
+    model.lin0.quant_method.process_weights_after_loading(model.lin0)
+    assert model.t0.weight.partitions[0].data[0, 0].item() == 3.0
+    # lin1 overwrites shared storage with raw 6.0 after lin0 already scaled it
+    model.t1.weight.load_column_parallel_weight(torch.full((4, 4), 6.0))
+    assert model.t1.weight.partitions[0].data[0, 0].item() == 6.0
+    model.lin1.quant_method.process_weights_after_loading(model.lin1)
+    assert model.t1.weight.partitions[0].data[0, 0].item() == 3.0
+    assert model.t0.weight.partitions[0].data.data_ptr() == ptr_before
+    finalize_layerwise_reload(model, cfg)
+    assert model.t1.weight.partitions[0].data[0, 0].item() == 3.0
+    assert len(HadamardTransform.scaled_data_ptrs) == 0
