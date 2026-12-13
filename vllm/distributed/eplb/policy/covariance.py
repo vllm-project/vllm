@@ -87,6 +87,18 @@ def compute_load_gram_from_window(
         cost = win_log.float()
 
     step_tot = cost.sum(dim=-1)
+    if expert_load_window_cpu.size(-1) == num_logical_experts:
+        # Keep occasional prefill bursts from dominating the decode Gram.
+        # Preserve raw counts and at least half the active steps of each layer.
+        level = step_tot.mean(dim=1)
+        live = level[level > 0]
+        if live.numel():
+            heavy = level > 2.5 * float(np.median(live.numpy()))
+            active = step_tot > 0
+            drop = heavy[:, None] & active
+            drop &= 2 * drop.sum(dim=0) <= active.sum(dim=0)
+            cost[drop] = 0
+            step_tot[drop] = 0
     layer_cost_tot = step_tot.sum(dim=0)
     active_steps = (step_tot > 0).sum(dim=0, dtype=torch.float32).clamp_min(1.0)
     u_lwe = (
