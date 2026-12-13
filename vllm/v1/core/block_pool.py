@@ -267,6 +267,8 @@ class BlockPool:
         )
         # Appended per block below: much cheaper than packing the group id each time.
         group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
+        # Same-module access to the map's single-block entries (see insert()).
+        primary = self.cached_block_hash_to_block._cache
         for i, blk in enumerate(new_full_blocks):
             # Some blocks may be null or masked out when enabling sparse attention
             # like sliding window attention, or Mamba models with prefix caching.
@@ -277,16 +279,36 @@ class BlockPool:
             num_hash_tokens = (num_cached_blocks + i + 1) * block_size
 
             # Update and added the full block to the cache.
-            block_hash_with_group_id = BlockHashWithGroupId(block_hash + group_suffix)
-            if blk.block_hash is not None:
-                # The only valid case where a "new full block" already has a
-                # hash is partial->full promotion of the same cache block.
-                assert (
-                    blk.block_hash_num_tokens is not None
-                    and blk.block_hash_num_tokens < num_hash_tokens
+            # (Plain concatenation: BlockHashWithGroupId is a NewType over bytes.)
+            block_hash_with_group_id: BlockHashWithGroupId = (
+                block_hash + group_suffix  # type: ignore[assignment]
+            )
+            if blk.block_hash is None:
+                # Common case, inlined `_insert_block_hash`: a block without a
+                # hash has no entries yet, so it becomes the primary hash.
+                assert blk.block_hash_num_tokens is None, (
+                    "The block already has a hash. This should not happen."
                 )
-                removed_hashes = self._remove_cached_block_hashes(blk)
-                self._emit_block_removed_events(removed_hashes)
+                blk.block_hash = block_hash_with_group_id
+                blk.block_hash_num_tokens = num_hash_tokens
+                block_id = blk.block_id
+                if primary.setdefault(block_hash_with_group_id, block_id) != block_id:
+                    self.cached_block_hash_to_block.insert(
+                        block_hash_with_group_id, blk
+                    )
+                if not materialized:
+                    self._unmaterialized_block_ids.add(block_id)
+                if new_hashes is not None:
+                    new_hashes.append(maybe_convert_block_hash(block_hash))
+                continue
+            # The only valid case where a "new full block" already has a
+            # hash is partial->full promotion of the same cache block.
+            assert (
+                blk.block_hash_num_tokens is not None
+                and blk.block_hash_num_tokens < num_hash_tokens
+            )
+            removed_hashes = self._remove_cached_block_hashes(blk)
+            self._emit_block_removed_events(removed_hashes)
             self._insert_block_hash(
                 block_hash_with_group_id,
                 blk,
@@ -728,12 +750,7 @@ class BlockPool:
                     block.ref_cnt = 1
                     self.metrics_collector.on_block_allocated(block)
             else:
-                for block in ret:
-                    # Most blocks were never cached, so skip the call when possible.
-                    if block.block_hash is not None:
-                        self._maybe_evict_cached_block(block)
-                    assert block.ref_cnt == 0
-                    block.ref_cnt = 1
+                self._evict_and_claim(ret)
         else:
             for block in ret:
                 assert block.ref_cnt == 0
@@ -741,6 +758,43 @@ class BlockPool:
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
         return ret
+
+    def _evict_and_claim(self, blocks: list[KVCacheBlock]) -> None:
+        """Evict the prefix-cache entries of freshly popped `blocks` and take a
+        reference to each. Same effect as calling `_maybe_evict_cached_block`
+        per cached block, without its per-block calls and list allocations.
+
+        Once the pool has cycled, nearly every popped block is cached, so this
+        loop runs once per newly allocated block. A block whose only entry is
+        its primary hash (the common case) is evicted inline; blocks with
+        duplicate-key or secondary (partial-prefix) entries take the general
+        path. Removed events are emitted per block, in the same order.
+        """
+        hash_map = self.cached_block_hash_to_block
+        # Same-module access: key -> block id for keys held by one block, and
+        # the keys held by several blocks.
+        primary = hash_map._cache
+        dup_ids = hash_map._dup_ids
+        secondary = self.cached_block_hashes_by_block
+        emit_events = self.enable_kv_cache_events
+        for block in blocks:
+            block_hash = block.block_hash
+            if block_hash is not None:
+                block_id = block.block_id
+                if (dup_ids and block_hash in dup_ids) or (
+                    secondary and block_id in secondary
+                ):
+                    self._maybe_evict_cached_block(block)
+                else:
+                    removed = primary.get(block_hash) == block_id
+                    if removed:
+                        del primary[block_hash]
+                    block.block_hash = None
+                    block.block_hash_num_tokens = None
+                    if emit_events and removed:
+                        self._emit_block_removed_events([block_hash])
+            assert block.ref_cnt == 0
+            block.ref_cnt = 1
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
         for block in blocks:
