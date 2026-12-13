@@ -39,6 +39,10 @@ MARGIN = 8
 # A prefix-cache hit unit finer than the Mamba block: a prompt's checkpoint
 # lands MARGIN tokens before its end.
 MATCH_UNIT = 2 * MARGIN
+# The fourth request drops this many of the third prompt's last tokens. Under
+# the MTP drafter a prefix-cache hash also covers the token after it, so a hit
+# at the checkpoint needs that token too: fewer than MARGIN.
+DROPPED = MARGIN // 2
 
 
 def _mamba_block_size(worker) -> int:
@@ -76,7 +80,7 @@ def _turns(
     start-up and after the requests. Without `prompts`, the first and third
     prompts end MARGIN tokens before a block boundary of the engine's Mamba
     block size, the second extends the first's conversation by 16, and the
-    fourth keeps the third prompt but its last MARGIN tokens, then adds 32.
+    fourth keeps the third prompt but its last DROPPED tokens, then adds 32.
     The third generates one token: a request that fills an attention block
     drops the finer hits inside it, and here the attention block is the
     Mamba block."""
@@ -116,7 +120,7 @@ def _turns(
                 return earlier[0] + list(outputs[0][0]) + tokens(16)
             if turn == 2:
                 return tokens(2 * block_size - MARGIN)
-            return earlier[2][:-MARGIN] + tokens(32)
+            return earlier[2][:-DROPPED] + tokens(32)
 
         if prompts is None:
             prompts = [tokens(2 * block_size - MARGIN)]
@@ -183,12 +187,6 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
     assert {"copy", "migrate", "publish"} <= set(names), names
     assert not capture_failed
     assert served == launches[0], launches
-    # The hit reaches past the first prompt: into the block its decode saved.
-    assert cached[1] >= 2 * block_size > len(prompts[0]), (cached, block_size)
-    # The fourth request hits the first block, or, hashed finer, the third
-    # prompt's checkpoint inside the second.
-    shared = len(prompts[2]) - MARGIN if prefix_match_unit else block_size
-    assert cached[2:] == [0, shared], (cached, block_size)
     # The same prompts: a greedy flip in the first turn must not change what
     # the later requests are compared on.
     baseline, _, uncached, _, launches = _turns(tmp_path, False, prompts)
@@ -203,3 +201,9 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
         name_0="no_prefix_caching",
         name_1="prefix_caching",
     )
+    # The hit reaches past the first prompt: into the block its decode saved.
+    assert cached[1] >= 2 * block_size > len(prompts[0]), (cached, block_size)
+    # The fourth request hits the first block, or, hashed finer, the third
+    # prompt's checkpoint inside the second.
+    shared = len(prompts[2]) - MARGIN if prefix_match_unit else block_size
+    assert cached[2:] == [0, shared], (cached, block_size)
