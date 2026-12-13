@@ -11,7 +11,8 @@ the indexer scores only the rank's tokens, an all-to-all moves Q from
 [T, H / tp, D] to [T_rank, qp * H / tp, D], attention runs over the replicated
 KV cache, and a second all-to-all restores [T, H / tp, D_v]. Tokens split
 zigzag: each request cuts into `2 * qp` chunks and rank `r` owns chunks `r`
-and `2 * qp - 1 - r`, which balances the causal work.
+and `2 * qp - 1 - r`, which balances the causal work. With `-pcp.q_proj`,
+Q is already projected on contiguous token shards and only the output moves.
 
 Both exchanges push tokens straight into peers' symmetric-memory buffers with
 one Triton kernel, or fall back to NCCL when that group has no symmetric
@@ -44,7 +45,9 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
-    from vllm.config import CompilationConfig, ParallelConfig, VllmConfig
+    from vllm.config import CompilationConfig, VllmConfig
+
+ATTENTION_ONLY = frozenset({ParallelGroup.ATTENTION})
 
 
 @dataclass(slots=True)
@@ -55,6 +58,7 @@ class AttentionPCPBatch:
     rest, one row per contiguous run of a request's tokens.
     """
 
+    token_sharded_groups: frozenset[ParallelGroup]
     num_decodes: int
     num_decode_tokens: int
     num_tokens_per_rank: list[int]
@@ -71,7 +75,6 @@ class AttentionPCPBatch:
     # (None when the query arrives split, under sequence parallelism).
     row_requests: np.ndarray
     query_rows: torch.Tensor | None
-    sequence_parallel: bool = False
 
 
 def sequence_parallel_split(
@@ -189,7 +192,7 @@ def _rank_local_metadata(
 def build_attention_pcp_batch(
     common_attn_metadata: CommonAttentionMetadata,
     vllm_config: "VllmConfig",
-    sequence_parallel: bool = False,
+    token_sharded_groups: frozenset[ParallelGroup] = ATTENTION_ONLY,
     max_context_pages: int | None = None,
     *,
     exchange_tokens: bool = True,
@@ -248,8 +251,9 @@ def build_attention_pcp_batch(
             return None
     group = get_pcp_group(ParallelGroup.ATTENTION)
     world, rank = group.world_size, group.rank_in_group
-    sequence_parallel = sequence_parallel and can_use_sequence_parallel(
-        cam, vllm_config.compilation_config, world
+    sequence_parallel = (
+        ParallelGroup.Q_PROJ in token_sharded_groups
+        and can_use_sequence_parallel(cam, vllm_config.compilation_config, world)
     )
     if sequence_parallel:
         # Match sp_shard's contiguous, equally padded input shards. Include
@@ -261,6 +265,7 @@ def build_attention_pcp_batch(
             cam.num_actual_tokens, world
         )
     else:
+        token_sharded_groups = ATTENTION_ONLY
         layout = zigzag_layout(prefill_lens, world)
         token_ids = layout.token_ids(prefill_starts[:-1] - prefill_starts[0])
         num_tokens_per_rank = layout.token_counts
@@ -302,6 +307,7 @@ def build_attention_pcp_batch(
         vllm_config.parallel_config.cp_kv_cache_interleave_size,
     )
     return AttentionPCPBatch(
+        token_sharded_groups=token_sharded_groups,
         num_decodes=num_decodes,
         num_decode_tokens=num_decode_tokens,
         num_tokens_per_rank=num_tokens_per_rank.tolist(),
@@ -314,16 +320,16 @@ def build_attention_pcp_batch(
         common_attn_metadata=local,
         row_requests=row_requests,
         query_rows=None if sequence_parallel else query_rows,
-        sequence_parallel=sequence_parallel,
     )
 
 
-def _splits_tokens(layer: object) -> bool:
+def token_sharded_groups(layer: object) -> frozenset[ParallelGroup]:
     # Drafts reuse each token slot's top-k across their steps.
-    return not getattr(layer, "is_draft_layer", False) and (
-        getattr(layer, "use_attention_pcp", False)
-        or getattr(layer, "gather_attention_pcp_topk", False)
-    )
+    if getattr(layer, "is_draft_layer", False):
+        return frozenset()
+    if getattr(layer, "gather_attention_pcp_topk", False):
+        return ATTENTION_ONLY
+    return getattr(layer, "token_sharded_groups", frozenset())
 
 
 def make_rank_local_planner(
@@ -333,15 +339,15 @@ def make_rank_local_planner(
     in place, but some gather the top-k back into token order."""
     layers = vllm_config.compilation_config.static_forward_context
     own = [layers.get(name) for name in layer_names]
-    if not own or not all(map(_splits_tokens, own)):
+    if not own:
+        return None
+    groups = frozenset.intersection(*map(token_sharded_groups, own))
+    if not groups:
         return None
     exchange_tokens = any(
         getattr(layer, "parallel_group", None) is ParallelGroup.ATTENTION
         or getattr(layer, "gather_attention_pcp_topk", False)
         for layer in own
-    )
-    sequence_parallel = all(
-        getattr(layer, "use_sp_attention_pcp", False) for layer in own
     )
     gathered = vllm_config.parallel_config.decode_context_parallel_size > 1
 
@@ -351,7 +357,7 @@ def make_rank_local_planner(
         # The rows attend a gathered context, which must fit.
         pages = context.workspace_pages(vllm_config) if gathered else None
         return build_attention_pcp_batch(
-            cam, vllm_config, sequence_parallel, pages, exchange_tokens=exchange_tokens
+            cam, vllm_config, groups, pages, exchange_tokens=exchange_tokens
         )
 
     return plan
@@ -497,18 +503,20 @@ def _all_to_all(
 
 def remap_parallelism(
     x: torch.Tensor,
-    src: "ParallelConfig",
-    dst: "ParallelConfig",
-    split: AttentionPCPBatch,
+    src: ParallelGroup | None,
+    dst: ParallelGroup | None,
+    split: AttentionPCPBatch | None,
 ) -> torch.Tensor:
-    """Move `x` [T, H, D] from the layout of `src` to that of `dst`, which
-    split the heads over their TP size and the tokens after
-    `split.num_decode_tokens` over their PCP size, as `split` assigns them.
-    Split by token, the result holds this rank's tokens; split by head, every
-    token, with the leading decode tokens left for the caller."""
-    if dst.prefill_context_parallel_size > src.prefill_context_parallel_size:
-        return _split_by_token(x[split.num_decode_tokens :], split)
-    assert dst.prefill_context_parallel_size < src.prefill_context_parallel_size
+    """Remap prefill rows between groups. None denotes the model layout.
+    Returning to head shards leaves space for the decode prefix."""
+    if split is None:
+        return x
+    src_local = src in split.token_sharded_groups
+    dst_local = dst in split.token_sharded_groups
+    if src_local == dst_local:
+        return x
+    if dst_local:
+        return _split_by_token(x, split)
     return _split_by_head(x, split)
 
 

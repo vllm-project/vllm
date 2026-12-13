@@ -122,8 +122,7 @@ def _sp_projection_round_trip(rank, world, port, model_path):
             distributed_init_method=f"tcp://127.0.0.1:{port}",
         )
         ensure_model_parallel_initialized(world, 1)
-        q_proj = config.parallel_config.for_group(ParallelGroup.Q_PROJ)
-        attention = config.parallel_config.for_group(ParallelGroup.ATTENTION)
+        q_proj, attention = ParallelGroup.Q_PROJ, ParallelGroup.ATTENTION
         try:
             with torch.device("cuda"):
                 full_proj = ColumnParallelLinear(
@@ -146,13 +145,14 @@ def _sp_projection_round_trip(rank, world, port, model_path):
                 batch = build_attention_pcp_batch(
                     _single_request(tokens, tokens, device),
                     config,
-                    sequence_parallel=True,
+                    token_sharded_groups=frozenset({q_proj, attention}),
                 )
-                assert batch is not None and batch.sequence_parallel
+                assert batch is not None
                 assert batch.query_rows is None
                 local_q = full_proj(local)[0].view(-1, 8, 4)
                 local_q = local_q[: batch.num_tokens_per_rank[rank]]
-                restored = remap_parallelism(local_q, attention, q_proj, batch)
+                assert remap_parallelism(local_q, q_proj, attention, batch) is local_q
+                restored = remap_parallelism(local_q, attention, None, batch)
                 expected = head_proj(hidden)[0].view(tokens, 8 // world, 4)
                 torch.testing.assert_close(restored, expected, rtol=0, atol=0)
 
@@ -174,7 +174,7 @@ def _sp_projection_round_trip(rank, world, port, model_path):
                 batch = build_attention_pcp_batch(
                     _single_request(tokens, padded_tokens, device),
                     config,
-                    sequence_parallel=True,
+                    token_sharded_groups=frozenset({q_proj, attention}),
                 )
                 assert batch is not None
                 # Unique, exactly representable rows expose lost or mislabeled Q.
@@ -182,14 +182,14 @@ def _sp_projection_round_trip(rank, world, port, model_path):
                 hidden[tokens:] = -1
                 hidden = hidden[:, None].expand(-1, 8).contiguous()
                 local = sp_shard(hidden)
-                if batch.sequence_parallel:
+                if q_proj in batch.token_sharded_groups:
                     q = full_proj(local)[0].view(-1, 8, 4)
                     q = q[: batch.num_tokens_per_rank[rank]]
                 else:
                     gathered = sp_all_gather(local)[:tokens]
                     q = head_proj(gathered)[0].view(tokens, 8 // world, 4)
-                    q = remap_parallelism(q, q_proj, attention, batch)
-                restored = remap_parallelism(q, attention, q_proj, batch)
+                q = remap_parallelism(q, q_proj, attention, batch)
+                restored = remap_parallelism(q, attention, None, batch)
                 expected = full_proj(hidden[:tokens])[0].view(tokens, 8, 4)
                 torch.testing.assert_close(
                     q, expected[batch.local_token_ids], rtol=0, atol=0
@@ -200,7 +200,7 @@ def _sp_projection_round_trip(rank, world, port, model_path):
                     rtol=0,
                     atol=0,
                 )
-                assert batch.sequence_parallel == (tokens != 2000)
+                assert (q_proj in batch.token_sharded_groups) == (tokens != 2000)
         finally:
             destroy_model_parallel()
             destroy_distributed_environment()
@@ -421,11 +421,13 @@ def test_attention_pcp_batch_rank_local_rows(
     last token, while the KV writes keep the step's slot mapping."""
     vllm_config = _pcp_config(monkeypatch, 2, rank, 1, 64)
     step = create_common_attn_metadata(_STEP, 16, torch.device("cpu"))
-    batch = build_attention_pcp_batch(step, vllm_config, sequence_parallel)
-    assert batch is not None and batch.sequence_parallel == sequence_parallel
-    index = build_attention_pcp_batch(
-        step, vllm_config, sequence_parallel, exchange_tokens=False
-    )
+    groups = attention_pcp.ATTENTION_ONLY
+    if sequence_parallel:
+        groups = groups | {ParallelGroup.Q_PROJ}
+    batch = build_attention_pcp_batch(step, vllm_config, groups)
+    assert batch is not None
+    assert (ParallelGroup.Q_PROJ in batch.token_sharded_groups) == sequence_parallel
+    index = build_attention_pcp_batch(step, vllm_config, groups, exchange_tokens=False)
     assert index is not None and index.token_ids is None
     torch.testing.assert_close(index.query_rows, batch.query_rows)
     np.testing.assert_array_equal(index.row_requests, batch.row_requests)
@@ -474,8 +476,7 @@ def _round_trip(rank, world, port, model_path, use_sm, q_dtype, num_decode_token
             backend=current_platform.dist_backend,
         )
         ensure_model_parallel_initialized(world, 1)
-        q_proj = vllm_config.parallel_config.for_group(ParallelGroup.Q_PROJ)
-        attention = vllm_config.parallel_config.for_group(ParallelGroup.ATTENTION)
+        q_proj, attention = ParallelGroup.Q_PROJ, ParallelGroup.ATTENTION
         torch.manual_seed(0)
         lens = [700, 64, 3001]
         heads, dim = 4, 576
@@ -501,7 +502,9 @@ def _round_trip(rank, world, port, model_path, use_sm, q_dtype, num_decode_token
         assert batch.num_decode_tokens == num_decode_tokens
         local_heads = full[:, rank * heads : (rank + 1) * heads].contiguous()
         for _ in range(2):  # The second pass reuses the symmetric buffers.
-            sharded = remap_parallelism(local_heads, q_proj, attention, batch)
+            sharded = remap_parallelism(
+                local_heads[num_decode_tokens:], q_proj, attention, batch
+            )
             # Bitwise, as the exchanges only move bytes (and fp8 lacks
             # torch.equal). The rank-local batch queries the same tokens.
             assert batch.query_rows is not None
@@ -512,7 +515,7 @@ def _round_trip(rank, world, port, model_path, use_sm, q_dtype, num_decode_token
             padded = torch.zeros(sharded.shape[0], all_heads + 8, 512, device=device)
             padded[:, :all_heads] = sharded[..., :512].float()
             out = padded.bfloat16()[:, :all_heads]
-            restored = remap_parallelism(out, attention, q_proj, batch)
+            restored = remap_parallelism(out, attention, None, batch)
             assert torch.equal(
                 restored[num_decode_tokens:],
                 local_heads[num_decode_tokens:, :, :512].bfloat16(),
@@ -563,7 +566,7 @@ def test_indexer_build_survives_next_build(monkeypatch):
     config.attention_config.sparse_mla_attention_pcp_min_tokens = 1024
     config.attention_config.sparse_mla_attention_pcp_min_avg_context = None
     config.compilation_config.static_forward_context = {
-        "indexer": SimpleNamespace(use_attention_pcp=True),
+        "indexer": SimpleNamespace(token_sharded_groups=attention_pcp.ATTENTION_ONLY),
     }
     config.parallel_config.prefill_context_parallel_group_sizes = {
         ParallelGroup.ATTENTION: 2

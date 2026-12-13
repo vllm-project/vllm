@@ -153,6 +153,10 @@ Some layers can use a TP, PCP or DCP size that differs from the rest of the mode
 
 `-tp.q_proj` must be `tp_size` or `tp_size / dcp_size`, every DCP size above 1 must be the same, and `-dcp.attention` is `-dcp`. `-pcp.attention` defaults to `tp_size` for sparse-MLA models when model-wide PCP is off and attention and the indexer have the same DCP size (1 or `tp_size`). This includes HiSparse. Set `-pcp.attention 1` to turn it off. It applies to prefill steps of at least `sparse_mla_attention_pcp_min_tokens` tokens on the FlashInfer and FlashAttention sparse MLA backends, FlashMLA sparse with an FP8 DeepSeek KV cache, and on ROCm for models that opt in. `pcp.attention` must divide `tp_size` and cannot be combined with a model-wide `-pcp`.
 
+On NVIDIA GPUs, `-tp 4 -pcp.q_proj 4` starts the token split at the query projection for DeepSeek-V3.2 and models that share its attention layer, including GLM-5.2. Each rank keeps a copy of the query weights and projects a contiguous shard of tokens. This skips the query all-to-all and retains the output all-to-all. Contiguous shards can make causal indexer work less balanced. GLM-5.3 uses a different projection and still splits tokens at attention.
+
+`-pcp.q_proj` and `-pcp.attention` must both equal `-tp` when projection sharding is enabled. The attention size defaults to `-tp`. This requires DCP and model-wide PCP to be off. Layers using pipeline parallelism, LoRA or HiSparse, and steps with incompatible padding or graph capture, keep the usual head-sharded query layout.
+
 ## Technical Discussions
 
 ## CLI options

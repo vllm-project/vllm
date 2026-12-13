@@ -2323,6 +2323,18 @@ def test_parallel_group_paths():
         ),
         ({"decode_context_parallel_group_sizes": {"indexer": 3}}, "divisible"),
         ({"prefill_context_parallel_group_sizes": {"attention": 3}}, "divisible"),
+        ({"prefill_context_parallel_group_sizes": {"q_proj": 2}}, "pcp.q_proj"),
+        (
+            {"prefill_context_parallel_group_sizes": {"q_proj": 4, "attention": 1}},
+            "pcp.q_proj",
+        ),
+        (
+            {
+                "prefill_context_parallel_group_sizes": {"q_proj": 4},
+                "decode_context_parallel_size": 4,
+            },
+            "pcp.q_proj",
+        ),
         (
             {"prefill_context_parallel_group_sizes": {"indexer": 4}},
             "pcp.attention.indexer is not supported",

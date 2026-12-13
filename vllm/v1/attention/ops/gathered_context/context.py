@@ -85,7 +85,7 @@ def gathers_context(layer: Any, vllm_config: "VllmConfig") -> bool:
     """Whether a layer's prefill rows attend a gathered context: under DCP,
     in rank-local batches (PCP or attention PCP)."""
     from vllm.platforms import current_platform
-    from vllm.v1.attention.ops.attention_pcp import _splits_tokens
+    from vllm.v1.attention.ops.attention_pcp import token_sharded_groups
 
     if not current_platform.is_cuda():
         return False
@@ -94,7 +94,8 @@ def gathers_context(layer: Any, vllm_config: "VllmConfig") -> bool:
     return parallel_config.for_group(
         getattr(layer, "parallel_group", None)
     ).decode_context_parallel_size > 1 and (
-        parallel_config.prefill_context_parallel_size > 1 or _splits_tokens(layer)
+        parallel_config.prefill_context_parallel_size > 1
+        or bool(token_sharded_groups(layer))
     )
 
 

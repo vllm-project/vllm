@@ -1622,11 +1622,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         assert num_decodes + num_prefills == num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
 
-        if batch is not None and batch.sequence_parallel:
-            # Score local decode rows through the same causal prefill chunks.
-            num_decodes = num_decode_tokens = 0
-            num_prefills, num_prefill_tokens = num_reqs, num_tokens
-
         prefill_metadata = None
         if num_prefills > 0:
             compressed_seq_lens = (
