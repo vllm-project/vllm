@@ -1490,14 +1490,16 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         )
         if num_request_tokens is None:
             num_request_tokens = max_length
-        max_num_blocks = min(max_length // block_size, len(block_hashes))
+        max_num_blocks = max_length // block_size
+        # The null blocks before the window need no hash; only lookups do.
+        num_hashed_blocks = min(max_num_blocks, len(block_hashes))
         num_retained_tokens = cls.sliding_window_reach(manager_config)
         first_block = max(num_request_tokens - num_retained_tokens, 0) // block_size
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [block_pool.null_block] * max_num_blocks for _ in kv_cache_group_ids
         )
         num_blocks = min(first_block, max_num_blocks)
-        while num_blocks < max_num_blocks and (
+        while num_blocks < num_hashed_blocks and (
             cached_block := block_pool.get_cached_block(
                 block_hashes[num_blocks], kv_cache_group_ids
             )
