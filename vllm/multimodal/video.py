@@ -318,11 +318,11 @@ class VideoBackend(VideoLoader):
             frame_recovery=frame_recovery,
         )
 
-        if len(valid) < len(frame_idx):
+        if len(valid) < (expected := len(set(frame_idx))):
             logger.warning(
                 "%s video loading: expected %d frames but got %d.",
                 backend,
-                len(frame_idx),
+                expected,
                 len(valid),
             )
 
