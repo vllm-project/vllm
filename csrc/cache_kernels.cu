@@ -734,7 +734,9 @@ __global__ void indexer_k_quant_and_cache_kernel(
   scalar_t* k_val_ptr = reinterpret_cast<scalar_t*>(&k_val);
   float amax = 0.0f;
   for (int i = 0; i < VEC_SIZE; i++) {
-    amax = fmaxf(amax, fabsf(float(k_val_ptr[i])));
+    // fp16 k is dispatched as uint16_t bits: to_float reads them as a half,
+    // where float() would convert the integer.
+    amax = fmaxf(amax, fabsf(to_float(k_val_ptr[i])));
   }
 
   // Reduced amax
