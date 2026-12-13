@@ -360,6 +360,10 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
+        if self.preemptions_only:
+            raise ValueError(
+                "preemptions_only is not supported for TieringOffloadingSpec"
+            )
         # Redeclare for mypy: parent sets this but `--follow-imports skip` hides it
         self._manager: OffloadingManager | None = None
 

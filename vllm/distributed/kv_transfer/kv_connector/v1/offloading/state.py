@@ -122,6 +122,7 @@ class SchedulerOffloadConfig(NamedTuple):
     # Lookahead block hashes already cover positions past the computed tokens.
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
+    preemptions_only: bool = False
 
     @property
     def supports_handoff(self) -> bool:
@@ -196,6 +197,12 @@ class SchedulerOffloadConfig(NamedTuple):
         has_partial_recurrent_group = any(
             config.requires_cow_source for config in kv_group_configs
         )
+        preemptions_only = bool(getattr(spec, "preemptions_only", False))
+        if preemptions_only and has_partial_recurrent_group:
+            raise ValueError(
+                "preemptions_only is not supported for models with Mamba "
+                "prefix-caching KV cache groups."
+            )
         # Store sub-block tails only when core can reuse them. Recurrent blocks
         # stay unsharded under DCP and must divide the full-attention chunk.
         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
@@ -269,6 +276,7 @@ class SchedulerOffloadConfig(NamedTuple):
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,
+            preemptions_only=preemptions_only,
         )
 
 

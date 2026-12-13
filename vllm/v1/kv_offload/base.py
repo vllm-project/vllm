@@ -150,6 +150,8 @@ class StoreTrigger(Enum):
     # The KV cache manager hands off a state block that is about to be reused.
     # The source is short-lived, so the store cannot be postponed.
     ON_HANDOFF = auto()
+    # The request is preempted and its GPU blocks are about to be freed.
+    ON_PREEMPTION = auto()
 
 
 class OffloadPolicy(Enum):
@@ -854,12 +856,20 @@ class OffloadingSpec(ABC):
             ),
         )
 
+        # When True, store blocks only on preemption and serve loads only to
+        # preempted requests.
+        self.preemptions_only: bool = bool(
+            self.extra_config.get("preemptions_only", False)
+        )
+
         # When True, only prompt (prefill) blocks are offloaded; decode-phase
         # blocks (KV generated after the prompt) are skipped. Useful when prior
         # turns' generated tokens are dropped before the next turn (e.g.
-        # reasoning models that strip thinking).
+        # reasoning models that strip thinking). Defaults to False when
+        # preemptions_only is enabled so mid-decode preemptions preserve
+        # generated KV unless explicitly opted into prompt-only.
         self.offload_prompt_only: bool = bool(
-            self.extra_config.get("offload_prompt_only", True)
+            self.extra_config.get("offload_prompt_only", not self.preemptions_only)
         )
 
         # Direction(s) in which this connector's managers may transfer data.

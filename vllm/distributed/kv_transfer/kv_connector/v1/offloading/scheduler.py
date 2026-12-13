@@ -37,6 +37,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
     OnComputeStoreHandler,
     OnHandoffStoreHandler,
+    OnPreemptionStoreHandler,
     StoreTriggerHandler,
 )
 from vllm.logger import init_logger
@@ -323,9 +324,12 @@ class OffloadingConnectorScheduler:
         )
 
         handler_classes: list[type[StoreTriggerHandler]] = []
-        if self.config.supports_handoff:
-            handler_classes.append(OnHandoffStoreHandler)
-        handler_classes.append(OnComputeStoreHandler)
+        if self.config.preemptions_only:
+            handler_classes.append(OnPreemptionStoreHandler)
+        else:
+            if self.config.supports_handoff:
+                handler_classes.append(OnHandoffStoreHandler)
+            handler_classes.append(OnComputeStoreHandler)
         self._store_handlers: dict[StoreTrigger, StoreTriggerHandler] = {
             handler_cls.trigger: handler_cls(self.config, self._events_tracker)
             for handler_cls in handler_classes
@@ -1517,8 +1521,9 @@ class OffloadingConnectorScheduler:
                                 chunk_end - chunk_start
                             )
             if self._sliding_window_groups:
+                preempted = scheduler_output.preempted_req_ids or ()
                 for req_id, req_status in self._req_status.items():
-                    if req_id in drains:
+                    if req_id in drains or req_id in preempted:
                         continue
                     # ends is the pre-extend length: later positions are fresh
                     # allocations from this step.
@@ -1588,6 +1593,10 @@ class OffloadingConnectorScheduler:
             len(job_status.keys),
             job_id,
         )
+
+        if trigger is StoreTrigger.ON_PREEMPTION:
+            # Flush before this step's forward can overwrite the freed GPU blocks.
+            self._current_batch_jobs_to_flush.add(job_id)
 
         if req_status.req.is_finished():
             # Register non-sliding-window blocks for flush detection.

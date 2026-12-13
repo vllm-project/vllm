@@ -268,6 +268,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             "store_threshold": int(self.extra_config.get("store_threshold", 0)),
             # Maximum entries in the internal tracker's LRU table.
             "max_tracker_size": int(self.extra_config.get("max_tracker_size", 64_000)),
+            "preemptions_only": self.preemptions_only,
             "info": self.cpu_info,
         }
 

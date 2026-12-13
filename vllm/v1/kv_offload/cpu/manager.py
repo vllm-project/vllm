@@ -83,6 +83,8 @@ class CPUOffloadingManager(OffloadingManager):
         store_threshold: int = 1,
         max_tracker_size: int = 64_000,
         info: CPUOffloadingInfo | None = None,
+        *,
+        preemptions_only: bool = False,
     ):
         self.medium: Medium = Medium.CPU
         self._num_chunks: int = num_chunks
@@ -103,6 +105,8 @@ class CPUOffloadingManager(OffloadingManager):
 
         self.store_threshold: int = store_threshold
         self.max_tracker_size: int = max_tracker_size
+        self._preemptions_only: bool = preemptions_only
+        self._preempted_req_ids: set[str] = set()
         self.stores_skipped_in_current_batch: int = 0
         self.allocation_sizes_in_current_batch: list[int] = []
         # Unfinished requests' cache accesses, by req_id. Dropped when the
@@ -292,6 +296,7 @@ class CPUOffloadingManager(OffloadingManager):
     @override
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         self._finished_req_ids.pop(req_context.req_id, None)
+        self._preempted_req_ids.discard(req_context.req_id)
         state = self._get_request_cache_access(req_context)
         invalidations = self._retention.on_new_request(req_context)
         if invalidations.invalidate_request and state.stored_keys is None:
@@ -302,6 +307,8 @@ class CPUOffloadingManager(OffloadingManager):
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+        if self._preemptions_only and req_context.req_id not in self._preempted_req_ids:
+            return LookupResult.MISS
         chunk = self._policy.get(key)
         if chunk is None or chunk.invalidated:
             return LookupResult.MISS
@@ -380,6 +387,12 @@ class CPUOffloadingManager(OffloadingManager):
         trigger: StoreTrigger,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
+        if self._preemptions_only and trigger is not StoreTrigger.ON_PREEMPTION:
+            return PrepareStoreOutput(
+                keys_to_store=[],
+                store_spec=self._get_load_store_spec([], []),
+                evicted_keys=[],
+            )
         return self._prepare_store(
             keys,
             req_context,
@@ -632,6 +645,7 @@ class CPUOffloadingManager(OffloadingManager):
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
+        self._preempted_req_ids.discard(req_context.req_id)
         state = self._finalize_request_access(req_context)
         if state is None:
             self._retention.on_request_finished(req_context, ())
@@ -678,6 +692,12 @@ class CPUOffloadingManager(OffloadingManager):
 
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> bool:
+        if self._preemptions_only and context.preempted_req_ids:
+            self._preempted_req_ids.update(
+                req_id
+                for req_id in context.preempted_req_ids
+                if req_id not in self._finished_req_ids
+            )
         self._retention.sweep_expired()
         return False
 
@@ -691,6 +711,7 @@ class CPUOffloadingManager(OffloadingManager):
         self._policy.clear()
         self._request_accesses.clear()
         self._finished_req_ids.clear()
+        self._preempted_req_ids.clear()
         self._retention.reset_cache()
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0

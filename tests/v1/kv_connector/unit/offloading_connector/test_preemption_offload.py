@@ -1,0 +1,450 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import pytest
+import torch
+
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    MockLoadStoreSpec,
+    RequestRunner,
+    generate_store_output,
+    make_kv_cache_group,
+    mamba_layer,
+    sliding_window_layer,
+)
+from tests.v1.kv_connector.unit.utils import EOS_TOKEN_ID, create_model_runner_output
+from tests.v1.kv_offload.conftest import make_offloading_config
+from vllm.config import SpeculativeConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingConnectorMetadata,
+    OffloadingWorkerMetadata,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_offload.base import GPULoadStoreSpec, OffloadKey, StoreTrigger
+from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+
+pytestmark = pytest.mark.cpu_test
+
+
+class _RecordingCPUManager(CPUOffloadingManager):
+    """Real CPUOffloadingManager returning MockLoadStoreSpec for RequestRunner."""
+
+    def __init__(self, num_chunks: int, *, preemptions_only: bool = True):
+        super().__init__(num_chunks=num_chunks, preemptions_only=preemptions_only)
+        self.seen_store_triggers: list[StoreTrigger] = []
+
+    def _get_load_store_spec(self, keys, chunks):
+        return MockLoadStoreSpec(list(keys))
+
+    def prepare_store(
+        self,
+        keys,
+        req_context,
+        *,
+        trigger: StoreTrigger,
+        drain: bool = False,
+    ):
+        self.seen_store_triggers.append(trigger)
+        return super().prepare_store(keys, req_context, trigger=trigger, drain=drain)
+
+
+def _attach_cpu_manager(
+    runner: RequestRunner, *, num_chunks: int = 32
+) -> _RecordingCPUManager:
+    manager = _RecordingCPUManager(num_chunks=num_chunks, preemptions_only=True)
+    runner.connector_scheduler.manager = manager
+    return manager
+
+
+def test_cpu_spec_preemptions_only_config_and_prompt_only_default():
+    spec_default = CPUOffloadingSpec(
+        make_offloading_config(
+            cpu_bytes_to_use=1024 * 1024,
+            extra_config={"preemptions_only": True},
+        )
+    )
+    assert spec_default.preemptions_only is True
+    assert spec_default.offload_prompt_only is False
+    manager = spec_default.get_manager()
+    assert isinstance(manager, CPUOffloadingManager)
+    assert manager._preemptions_only is True
+
+    spec_prompt_only = CPUOffloadingSpec(
+        make_offloading_config(
+            cpu_bytes_to_use=1024 * 1024,
+            extra_config={"preemptions_only": True, "offload_prompt_only": True},
+        )
+    )
+    assert spec_prompt_only.preemptions_only is True
+    assert spec_prompt_only.offload_prompt_only is True
+
+
+def test_unsupported_specs_reject_preemptions_only(tmp_path):
+    with pytest.raises(
+        ValueError, match="preemptions_only is not supported for TieringOffloadingSpec"
+    ):
+        TieringOffloadingSpec(
+            make_offloading_config(
+                spec_name="TieringOffloadingSpec",
+                cpu_bytes_to_use=1024 * 1024,
+                extra_config={"preemptions_only": True},
+            )
+        )
+
+    with pytest.raises(
+        ValueError, match="preemptions_only is not supported for FSOffloadingSpec"
+    ):
+        FSOffloadingSpec(
+            make_offloading_config(
+                spec_name="FSOffloadingSpec",
+                cpu_bytes_to_use=None,
+                extra_config={"root_dir": str(tmp_path), "preemptions_only": True},
+            )
+        )
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_preemptions_only_end_to_end_spill_restrict_fresh_and_reload(
+    request_runner,
+    async_scheduling: bool,
+):
+    """End-to-end with real CPUOffloadingManager:
+    - zero stores during normal prefill & decode;
+    - preemption spills prompt + decode chunks with ON_PREEMPTION and flushes;
+    - fresh request with the same prefix gets MISS from CPUOffloadingManager;
+    - preempted request reloads all spilled chunks on resume.
+    """
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk  # 8 tokens/chunk
+
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=async_scheduling,
+        blocks_per_chunk=blocks_per_chunk,
+        extra_config_overrides={"preemptions_only": True},
+    )
+    cpu_manager = _attach_cpu_manager(runner, num_chunks=16)
+    free_q = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
+    saved_free = free_q.num_free_blocks
+
+    # Step 1: prefill 2 chunks (16t) + decode 9 tokens -> 24t committed (3 chunks,
+    # blocks 0..5). Zero eager stores occur.
+    prefix = [1] * (tokens_per_chunk * 2)
+    runner.new_request(token_ids=prefix)
+    runner.run(decoded_tokens=[2] * (tokens_per_chunk + 1), expected_stored=())
+    assert cpu_manager.seen_store_triggers == []
+
+    # Step 2: force OOM preemption -> spills all 3 chunks (blocks 0..5) and
+    # flushes them in jobs_to_flush before forward() can overwrite them.
+    free_q.num_free_blocks = 0
+    runner.run(
+        decoded_tokens=[],
+        expected_flushed=(0, 1, 2, 3, 4, 5),
+        expected_stored=(0, 1, 2, 3, 4, 5),
+    )
+    assert cpu_manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
+
+    # Step 3: restore GPU blocks, clear GPU prefix cache, and submit a fresh
+    # request with the same prefix while req_0 waits behind it -> fresh req
+    # cannot load req_0's spilled chunks; req_0 reloads all 3 chunks.
+    free_q.num_free_blocks = saved_free
+    assert runner.scheduler.reset_prefix_cache()
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=(0, 1, 2, 3, 4, 5),
+        expected_stored=(),
+    )
+
+    # Clear GPU prefix cache again: CPU still holds req_0's chunks in LRU,
+    # but a fresh request with the identical prefix must get MISS.
+    assert runner.scheduler.reset_prefix_cache()
+    runner.new_request(token_ids=prefix + [9])
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=(),
+        expected_stored=(),
+    )
+
+
+def test_double_preemption_reuses_resident_chunks_and_spills_only_delta(
+    request_runner,
+):
+    """A request preempted a second time spills only newly decoded chunks and
+    reloads the full prefix + decode sequence on its second resume."""
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk
+
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
+        extra_config_overrides={"preemptions_only": True},
+    )
+    _attach_cpu_manager(runner, num_chunks=16)
+    free_q = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
+    saved_free = free_q.num_free_blocks
+
+    # First run: 16 prompt + 9 decoded -> 3 chunks (blocks 0..5), preempt.
+    runner.new_request(token_ids=[5] * (tokens_per_chunk * 2))
+    runner.run(decoded_tokens=[6] * (tokens_per_chunk + 1), expected_stored=())
+    free_q.num_free_blocks = 0
+    runner.run(
+        decoded_tokens=[],
+        expected_flushed=(0, 1, 2, 3, 4, 5),
+        expected_stored=(0, 1, 2, 3, 4, 5),
+    )
+
+    # First resume: reload blocks 0..5, then decode 8 more tokens -> 4 chunks
+    # (blocks 0..7). Second preemption must copy ONLY the delta chunk (6, 7).
+    free_q.num_free_blocks = saved_free
+    assert runner.scheduler.reset_prefix_cache()
+    runner.run(
+        decoded_tokens=[7] * tokens_per_chunk,
+        expected_loaded=(0, 1, 2, 3, 4, 5),
+        expected_stored=(),
+    )
+    free_q.num_free_blocks = 0
+    runner.run(
+        decoded_tokens=[],
+        expected_flushed=(6, 7),
+        expected_stored=(6, 7),
+    )
+
+    # Second resume: reloads all 4 chunks (blocks 0..7) from CPU.
+    free_q.num_free_blocks = saved_free
+    assert runner.scheduler.reset_prefix_cache()
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=(0, 1, 2, 3, 4, 5, 6, 7),
+        expected_stored=(),
+    )
+
+
+def test_preemption_partial_cpu_capacity_stores_earliest_prefix(request_runner):
+    """When CPU cache is smaller than the preempted sequence, CPUOffloadingManager
+    stores the earliest contiguous prefix and the request reloads that prefix."""
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk
+
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
+        extra_config_overrides={"preemptions_only": True},
+    )
+    # Only 2 CPU chunks available, while the request has 3 computed chunks.
+    _attach_cpu_manager(runner, num_chunks=2)
+    free_q = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
+    saved_free = free_q.num_free_blocks
+
+    runner.new_request(token_ids=[3] * (tokens_per_chunk * 2))
+    runner.run(decoded_tokens=[4] * (tokens_per_chunk + 1), expected_stored=())
+
+    free_q.num_free_blocks = 0
+    runner.run(
+        decoded_tokens=[],
+        expected_flushed=(0, 1, 2, 3),
+        expected_stored=(0, 1, 2, 3),
+    )
+
+    free_q.num_free_blocks = saved_free
+    assert runner.scheduler.reset_prefix_cache()
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=(0, 1, 2, 3),
+        expected_stored=(),
+    )
+
+
+@pytest.mark.parametrize("prompt_only", [True, False])
+def test_preempt_after_rejected_spec_draft_never_stores_uncommitted_kv(
+    prompt_only: bool,
+):
+    """Preemption after a rejected speculative draft must cap offload to the
+    committed token boundary and never store an uncommitted tail slot."""
+    runner = RequestRunner(
+        block_size=4,
+        num_gpu_blocks=3,  # null block + 2 usable blocks
+        async_scheduling=False,
+        speculative_config=SpeculativeConfig(model="ngram", num_speculative_tokens=1),
+        extra_config_overrides={
+            "preemptions_only": True,
+            "offload_prompt_only": prompt_only,
+        },
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, *a, **k: (
+        generate_store_output(keys)
+    )
+    runner.new_request([1] * 6)
+    runner.run(decoded_tokens=[2])
+    req = runner.scheduler.running[0]
+    req.spec_token_ids = [11]
+    runner.run(
+        decoded_tokens=[3]
+    )  # reject draft 11, sample 3 -> (8 tokens, 7 computed)
+    assert (req.num_tokens, req.num_computed_tokens) == (8, 7)
+
+    req.spec_token_ids = [12]  # 9th slot requires a 3rd block -> forces preemption
+    output = runner.scheduler.schedule()
+    assert output.preempted_req_ids == {req.request_id}
+    meta = output.kv_connector_metadata
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    (job,) = meta.store_jobs.values()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert len(job.src_spec.block_ids) == 1
+
+
+def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
+    request_runner,
+):
+    """When a preempted hybrid SWA+Full request's freed SWA blocks are
+    reallocated by another running request in the same step, the SWA blocks
+    must still be spilled and flushed before forward() overwrites them."""
+    block_size = 4
+    kv_cache_groups = [
+        make_kv_cache_group(
+            ["swa_layer"],
+            sliding_window_layer(
+                sliding_window=8,
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+            ),
+        ),
+        make_kv_cache_group(
+            ["full_layer"],
+            AttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+            ),
+        ),
+    ]
+    # Exact GPU block budget: null block (1) + 3 requests * (4 SWA + 4 Full) = 25,
+    # leaving 0 free blocks so req0+req1's Step-6 allocations preempt req2 and
+    # immediately reallocate one of req2's active SWA spill-window blocks in the
+    # exact same step.
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=25,
+        async_scheduling=False,
+        kv_cache_groups=kv_cache_groups,
+        extra_config_overrides={"preemptions_only": True},
+    )
+    cpu_manager = _attach_cpu_manager(runner, num_chunks=32)
+
+    # Admit three distinct requests so they do not share prefix-cache blocks.
+    runner.new_request(token_ids=[7] * 16)
+    req0_id = str(runner.req_id)
+    runner.new_request(token_ids=[8] * 16)
+    req1_id = str(runner.req_id)
+    runner.new_request(token_ids=[9] * 16)
+    req2_id = str(runner.req_id)
+
+    # Step 1..5: prefill 16t + decode 4t each -> 20t committed (5 full blocks,
+    # active SWA window covers blocks 3..4), 0 free blocks remaining.
+    for tok in (10, 11, 12, 13, 14):
+        out = runner.scheduler.schedule()
+        assert not out.preempted_req_ids
+        assert set(out.num_scheduled_tokens) == {req0_id, req1_id, req2_id}
+        mro = create_model_runner_output(
+            reqs=runner.scheduler.running,
+            token_id=tok,
+            kv_connector_worker_meta=OffloadingWorkerMetadata(),
+        )
+        runner.scheduler.update_from_output(out, mro)
+    assert cpu_manager.seen_store_triggers == []
+
+    # Record req2's active SWA spill window (blocks 3..4 for sliding_window=8 at
+    # 20 committed tokens) before Step 6 preemption.
+    req2_swa_window_blocks = (
+        runner.connector_scheduler._req_status[req2_id].group_states[0].block_ids[3:5]
+    )
+    assert len(req2_swa_window_blocks) == 2 and 0 not in req2_swa_window_blocks
+
+    # Step 6: req0+req1 need 4 new blocks while only 2 skipped SWA blocks are
+    # freed -> scheduler preempts req2 and reallocates an active SWA window
+    # block of req2 in the exact same step!
+    output = runner.scheduler.schedule()
+    assert output.preempted_req_ids == {req2_id}
+    assert output.num_scheduled_tokens == {req0_id: 1, req1_id: 1}
+    reallocated_same_step = {
+        bid
+        for req_blocks in output.scheduled_cached_reqs.new_block_ids
+        for group_blocks in req_blocks
+        for bid in group_blocks
+        if bid != 0
+    }
+    assert not reallocated_same_step.isdisjoint(req2_swa_window_blocks), (
+        "Expected same-step allocations to reuse an active SWA spill-window "
+        "block of req2"
+    )
+
+    meta = output.kv_connector_metadata
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert len(meta.store_jobs) == 1
+    job_id, job = next(iter(meta.store_jobs.items()))
+    assert job_id in meta.jobs_to_flush
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.group_sizes is not None
+    # Group 0 (SWA): both active window blocks preserved despite same-step reuse;
+    # Group 1 (Full): all 5 committed blocks.
+    assert job.src_spec.group_sizes[0] == 2
+    assert list(job.src_spec.block_ids[:2]) == req2_swa_window_blocks
+    assert job.src_spec.group_sizes[1] == 5
+
+    # Complete the flushed transfer and verify all stored keys are loadable.
+    assert isinstance(job.dst_spec, MockLoadStoreSpec)
+    keys_stored: list[OffloadKey] = job.dst_spec.offload_keys
+    req2_ctx = runner.connector_scheduler._req_status[req2_id].make_req_context()
+    cpu_manager.complete_store(
+        keys_stored, req2_ctx, trigger=StoreTrigger.ON_PREEMPTION, success=True
+    )
+    assert all(cpu_manager.lookup(k, req2_ctx).name == "HIT" for k in keys_stored)
+
+
+def test_preemptions_only_rejects_mamba_prefix_caching_group(request_runner):
+    """Mamba prefix-caching groups rely on transient CoW hand-offs and reject
+    preemptions_only explicitly."""
+    block_size = 4
+    kv_cache_groups = [
+        make_kv_cache_group(
+            ["full_layer"],
+            AttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+            ),
+        ),
+        make_kv_cache_group(
+            ["mamba_layer"],
+            mamba_layer(
+                enable_prefix_caching=True,
+                shapes=((2, 2),),
+                dtypes=(torch.float32,),
+                block_size=block_size,
+            ),
+        ),
+    ]
+    with pytest.raises(
+        ValueError,
+        match="preemptions_only is not supported for models with Mamba",
+    ):
+        request_runner(
+            block_size=block_size,
+            num_gpu_blocks=32,
+            async_scheduling=False,
+            kv_cache_groups=kv_cache_groups,
+            extra_config_overrides={"preemptions_only": True},
+        )
