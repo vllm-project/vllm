@@ -57,8 +57,10 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
         super().__init__(moe_config, quant_config)
         H = moe_config.hidden_dim
         inter = moe_config.intermediate_size_per_partition
+        w1_scale, w2_scale = self.w1_scale_val, self.w2_scale_val
         # The kernel covers H and top_k * inter with 64-value slices, at most
-        # two per lane, and sums a top-k slot's slices within one wave.
+        # two per lane, and sums a top-k slot's slices (a power of two of them)
+        # within one wave.
         supported = (
             current_platform.is_rocm()
             and _worker_on_rdna4()
@@ -70,14 +72,14 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
             and self.w2_bias is None
             and not moe_config.is_lora_enabled
             and H % 64 == 0
-            and H <= 4096
-            and inter % 64 == 0
+            and 0 < H <= 4096
+            and inter in (64, 128, 256, 512, 1024, 2048)
             and moe_config.experts_per_token * inter <= 4096
-            and 32 % (inter // 64) == 0
             and moe_config.num_local_experts <= 1024
+            and w1_scale is not None
+            and w2_scale is not None
             # Syncs with the host, once, when the layer's weights are loaded.
-            and max(int(s.max()) for s in (self.w1_scale_val, self.w2_scale_val))
-            <= RDNA4_MXFP4_MAX_W_SCALE
+            and max(int(w1_scale.max()), int(w2_scale.max())) <= RDNA4_MXFP4_MAX_W_SCALE
         )
         self.decode_max_tokens = RDNA4_MXFP4_DECODE_MAX_TOKENS if supported else 0
 
@@ -159,6 +161,8 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
                 expert_tokens_meta,
                 apply_router_weight_on_input,
             )
+        w1_scale, w2_scale = self.w1_scale_val, self.w2_scale_val
+        assert w1_scale is not None and w2_scale is not None
         # workspace2 holds the fp32 SiLU-and-mul output: at least
         # M * topk * max(N, K) bf16 values with N = 2 * inter. The kernel maps
         # topk_ids through expert_map and skips slots of other ranks' experts.
@@ -167,10 +171,11 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
             hidden_states,
             topk_ids.contiguous(),
             topk_weights.float().contiguous(),
-            expert_map,
+            None if expert_map is None else expert_map.contiguous(),
             workspace2,
             w1,
-            self.w1_scale_val,
+            # Scales flattened per expert, as the emulation also reads them.
+            w1_scale.view(*w1.shape[:2], -1),
             w2,
-            self.w2_scale_val,
+            w2_scale.view(*w2.shape[:2], -1),
         )
