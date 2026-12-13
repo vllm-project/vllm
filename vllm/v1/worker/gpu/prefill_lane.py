@@ -26,6 +26,7 @@ from vllm.distributed.parallel_state import init_tp_lane_group, use_tp_lane
 from vllm.forward_context import use_thread_local_forward_context
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import use_thread_aux_stream
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     NewRequestData,
@@ -214,6 +215,10 @@ class PrefillLane:
         self.device = main.device
         init_tp_lane_group()
         self.stream = _cu_masked_stream(self.device, num_units)
+        # On the global aux stream the lane's work would queue behind the main
+        # thread's, in an order that differs between ranks, and a main-step
+        # collective waiting on a lagging rank could hold back the lane's.
+        self.aux_stream = _cu_masked_stream(self.device, num_units)
         with torch.cuda.stream(self.stream):
             self.runner = PrefillLaneRunner(main)
         self.jobs: queue.Queue[tuple[PrefillJob, torch.cuda.Event]] = queue.Queue()
@@ -263,6 +268,7 @@ class PrefillLane:
         with (
             use_tp_lane(),
             use_thread_workspace_manager(workspace),
+            use_thread_aux_stream(self.aux_stream),
             torch.cuda.stream(self.stream),
             torch.inference_mode(),
         ):

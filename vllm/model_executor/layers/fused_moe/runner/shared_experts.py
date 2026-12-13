@@ -154,13 +154,15 @@ class SharedExperts(torch.nn.Module):
         ):
             return False
         assert self._stream is not None
+        # aux_stream() again rather than self._stream: the prefill lane has its own.
+        stream = aux_stream()
         idx = self._output_idx
         assert self._output[idx] is None
         self._input_ready_event[idx].record(current_stream())
-        with torch.cuda.stream(self._stream):
-            self._input_ready_event[idx].wait(self._stream)
+        with torch.cuda.stream(stream):
+            self._input_ready_event[idx].wait(stream)
             self._output[idx] = self._layer(shared_experts_input)
-            self._output_ready_event[idx].record(self._stream)
+            self._output_ready_event[idx].record(stream)
         return True
 
     def wait(self) -> None:

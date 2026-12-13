@@ -848,11 +848,17 @@ def current_stream() -> torch.cuda.Stream:
 # aux_stream() is currently used for:
 #   - MoE shared_expert overlap with router
 _aux_stream: torch.cuda.Stream | None = None
+_aux_stream_tls = threading.local()
 
 
 def aux_stream() -> torch.cuda.Stream | None:
-    """Ensures aux_stream is initialized only once."""
+    """Ensures aux_stream is initialized only once. A thread inside
+    use_thread_aux_stream() gets its own stream instead."""
     global _aux_stream
+
+    stream = getattr(_aux_stream_tls, "stream", None)
+    if stream is not None:
+        return stream
 
     from vllm.platforms import current_platform
 
@@ -860,6 +866,21 @@ def aux_stream() -> torch.cuda.Stream | None:
         _aux_stream = torch.cuda.Stream()
 
     return _aux_stream
+
+
+@contextlib.contextmanager
+def use_thread_aux_stream(stream: torch.cuda.Stream):
+    """Route this thread's aux_stream() to ``stream``.
+
+    A forward running on a second thread must not share the global aux stream:
+    work it queues there would be ordered against the other thread's, in an
+    order that differs between TP ranks.
+    """
+    _aux_stream_tls.stream = stream
+    try:
+        yield
+    finally:
+        del _aux_stream_tls.stream
 
 
 def weak_ref_tensor(tensor: Any) -> Any:
