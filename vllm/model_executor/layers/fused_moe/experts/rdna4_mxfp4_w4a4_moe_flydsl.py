@@ -25,7 +25,10 @@ product times 2^-12: products of two E2M1 values are multiples of 0.25 below
 36 and a block sum stays below 2^11. The block result is scaled by both E8M0
 exponents (exact) and added to an fp32 accumulator in K order (gate_up starts
 at an expert-dependent 128-element chunk and wraps around), so the only
-difference from the emulation is the order of the fp32 additions.
+difference from the emulation is the order of the fp32 additions. This holds
+for weight scales up to MAX_W_SCALE (larger ones keep the emulation) and for
+activation block scales up to 2^100: beyond that, the fp32 accumulators can
+overflow where the result does not.
 
 Given a weight's per-column reference exponents R (`w_fold_ref`, computed
 once per weight), the W scale goes into the W operand instead: code *
@@ -73,6 +76,9 @@ WAVE_N = 64
 GATE_UP_ROT = 7
 # Largest span of a W column's block exponents that w_fold_ref folds.
 WF_SPAN = 11
+# Largest E8M0 weight scale the kernels take: the unfolded GEMM's factor
+# 2^(scale + 6 - 127) must be a finite fp32.
+MAX_W_SCALE = 248
 
 
 def _ld(ptr, off, n, dt, atom):
@@ -559,8 +565,10 @@ def compile_gemm(*, N: int, K: int, top_k: int, GATE_UP: bool, WF: bool):
                                     for i in range(8)
                                 )
                             else:
+                                # blk * fa first: fa * fw can overflow where
+                                # the product with blk does not.
                                 tiles.extend(
-                                    fx.fma(blk[i], fa[i] * fw[nt], accv[t8 + i])
+                                    fx.fma(blk[i] * fa[i], fw[nt], accv[t8 + i])
                                     for i in range(8)
                                 )
                     return _vec(tiles)
@@ -796,6 +804,12 @@ def compile_gemm(*, N: int, K: int, top_k: int, GATE_UP: bool, WF: bool):
 
 
 # ---------------------------------------------------------------- host side
+
+
+def supports_w_scales(*w_scales: torch.Tensor) -> bool:
+    """Whether every E8M0 weight scale is at most MAX_W_SCALE. Syncs with the
+    host: call it at weight load."""
+    return all(int(s.max()) <= MAX_W_SCALE for s in w_scales)
 
 
 def w_fold_ref(w_scale: torch.Tensor) -> torch.Tensor | None:

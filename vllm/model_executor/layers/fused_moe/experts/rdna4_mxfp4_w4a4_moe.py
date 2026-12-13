@@ -117,14 +117,15 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
                 )
 
                 self._flydsl_moe = flydsl_moe
-                self._w13_fold_ref = flydsl_moe.w_fold_ref(self.w1_scale_val)
-                self._w2_fold_ref = flydsl_moe.w_fold_ref(self.w2_scale_val)
-                self.prefill_max_tokens = (2**31 - 1) // (top_k * H * 2)
-                logger.info_once(
-                    "W4A4 MXFP4 MoE batches of more than %d tokens run FlyDSL "
-                    "grouped GEMMs.",
-                    RDNA4_MXFP4_DECODE_MAX_TOKENS,
-                )
+                if flydsl_moe.supports_w_scales(self.w1_scale_val, self.w2_scale_val):
+                    self._w13_fold_ref = flydsl_moe.w_fold_ref(self.w1_scale_val)
+                    self._w2_fold_ref = flydsl_moe.w_fold_ref(self.w2_scale_val)
+                    self.prefill_max_tokens = (2**31 - 1) // (top_k * H * 2)
+                    logger.info_once(
+                        "W4A4 MXFP4 MoE batches of more than %d tokens run FlyDSL "
+                        "grouped GEMMs.",
+                        RDNA4_MXFP4_DECODE_MAX_TOKENS,
+                    )
 
     def keep_constants(self, layer: torch.nn.Module, prefix: str = "_experts_") -> None:
         # CUDA graphs captured after the first build replay its kernel through
