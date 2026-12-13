@@ -46,6 +46,8 @@ Each request wraps the engine's `GenerateResponse`(s) together with the caller m
 
 Only `output_mode: "tokens"` responses are accepted which is the default. A response from a request with `output_mode: "text"` gets a 400 because its text is already detokenized with stop strings removed. Responses without `output_mode`, from older servers, are treated as `tokens`.
 
+For non-streaming chat and completion requests, a choice aborted before its first token has `finish_reason: "abort"` and `token_ids: []`. Derender preserves the finish reason and counts zero completion tokens for that choice. All other choices require a non-empty list of token IDs.
+
 `/v1/chat/completions/derender`:
 
 ??? code
