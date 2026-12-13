@@ -10,7 +10,7 @@ because the fastest decoded GEMM depends on M and chunk divisibility.
 
 from functools import partial
 
-from .config import NvFp4GemmConfig, Schedule
+from .types import NvFp4GemmConfig, Schedule
 
 
 def _dot(

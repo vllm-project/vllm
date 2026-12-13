@@ -999,6 +999,20 @@ def test_nvfp4_dense_emulation(
     assert torch.equal(layer.weight_scale.view(torch.uint8), original_scale)
 
 
+def test_gfx1100_nvfp4_split_k_tracks_grid_size():
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
+        NvFp4GemmConfig,
+        select_schedule,
+    )
+
+    for num_cu, split_k in [(16, 1), (32, 4), (48, 9)]:
+        schedule = select_schedule(
+            17, 2048, 8192, num_cu, gfx1100=True, aligned=True, bf16=True
+        )
+        assert isinstance(schedule.config, NvFp4GemmConfig)
+        assert schedule.config.split_k == split_k
+
+
 def test_gfx1100_measured_nvfp4_schedules():
     from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
         NvFp4GemmConfig,
