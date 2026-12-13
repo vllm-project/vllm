@@ -1448,6 +1448,66 @@ def test_partial_tail_lookup_delays_duplicate_inflight_load():
     assert len(scheduler._job_statuses) == 1
 
 
+class _LockedCPUOffloadingManager(CPUOffloadingManager):
+    """A CPU manager guarded by a real, non-reentrant lock."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._real_lock = threading.Lock()
+
+    @property
+    def lock(self) -> threading.Lock:
+        return self._real_lock
+
+
+def test_deferred_load_does_not_leave_manager_locked():
+    """A deferred async load is issued from update_from_output(), outside
+    schedule(); it must hold the manager only for the call."""
+    manager = _LockedCPUOffloadingManager(num_chunks=8)
+    scheduler = _make_partial_tail_scheduler(manager=manager)
+    request = _make_real_partial_tail_request(scheduler, "req")
+
+    req_status = scheduler._req_status[request.request_id]
+    req_status.num_locally_computed_tokens = 16
+    boundary_keys = [
+        req_status.register_boundary_key(group_config.group_idx, 28)
+        for group_config in scheduler.config.kv_group_configs
+    ]
+    with manager.lock:
+        stored = manager.prepare_store(
+            boundary_keys,
+            req_status.make_req_context(),
+            trigger=StoreTrigger.ON_COMPUTE,
+        )
+        assert stored is not None
+        manager.complete_store(
+            stored.keys_to_store,
+            req_status.make_req_context(),
+            trigger=StoreTrigger.ON_COMPUTE,
+        )
+
+    # schedule(): the lookup opens the step region, and build_connector_meta()
+    # closes it at the end of the step. The core defers the load.
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (12, True)
+    scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert not manager.lock.locked()
+
+    # update_from_output(): Scheduler._drain_deferred_loads() issues the load.
+    scheduler.update_state_after_alloc(
+        request,
+        KVCacheBlocks(
+            (
+                [KVCacheBlock(11), KVCacheBlock(12)],
+                [KVCacheBlock(0, is_null=True), KVCacheBlock(21)],
+            )
+        ),
+        num_external_tokens=12,
+    )
+
+    assert len(scheduler._current_batch_load_jobs) == 1
+    assert not manager.lock.locked()
+
+
 def test_sync_partial_tail_load_targets_hashed_blocks():
     """A sync load's blocks are hashed at allocation; the partial-tail load
     must still target them, matching the async case."""
@@ -3463,6 +3523,76 @@ def test_declined_drain_offer_is_retried_without_a_failure():
     )
     assert "req" not in scheduler._req_status
     _as_mock(scheduler.manager.on_request_finished).assert_called_once()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_drain_stores_what_fits_beside_the_requests_own_chunks(async_scheduling):
+    """A drain stores what the CPU tier has room for, even when the rest of
+    the tier holds the request's own chunks, which the drain may not evict.
+
+    The other request's chunk is still being written during the request's
+    live offer, which stores two of its four chunks in the free room. Both
+    requests then finish, and that chunk is the room for one drained chunk.
+    """
+    config = create_vllm_config(
+        block_size=4,
+        max_num_batched_tokens=32,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 3 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+        },
+    )
+    config.scheduler_config.async_scheduling = async_scheduling
+    scheduler = create_scheduler(config, num_blocks=16)
+    try:
+        connector = scheduler.connector
+        assert isinstance(connector, OffloadingConnector)
+        manager = connector.scheduler.manager
+        assert isinstance(manager, CPUOffloadingManager)
+        assert manager.get_num_available_chunks() == 3
+        other = create_request(request_id=1, num_tokens=4, block_size=4, max_tokens=1)
+        request = create_request(
+            request_id=2, num_tokens=16, block_size=4, max_tokens=1
+        )
+        scheduler.add_request(other)
+        scheduler.add_request(request)
+
+        # The prefill step offers both requests' chunks live, and the next
+        # step drains the finished request's two leftover chunks.
+        for _ in range(2):
+            output = scheduler.schedule()
+            meta = output.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            scheduled = [
+                r
+                for r in (other, request)
+                if r.request_id in output.num_scheduled_tokens
+            ]
+            scheduler.update_from_output(
+                output,
+                create_model_runner_output(
+                    scheduled,
+                    kv_connector_worker_meta=OffloadingWorkerMetadata(
+                        completed_jobs=dict.fromkeys(meta.store_jobs, 1)
+                    ),
+                ),
+            )
+
+        assert other.is_finished() and request.is_finished()
+        ctx = ReqContext(req_id="lookup")
+
+        def stored(req) -> list[bool]:
+            return [
+                manager.lookup(make_offload_key(h, 0), ctx) is LookupResult.HIT
+                for h in req.block_hashes
+            ]
+
+        assert stored(request) == [True, True, True, False]
+        assert stored(other) == [False]
+    finally:
+        scheduler.shutdown()
 
 
 def test_partially_stored_handoff_is_reported():
