@@ -416,10 +416,10 @@ def derive_canonical_mappings(
     if parallel_config.world_size != group_size:
         return {}
 
-    def ctx(rank: int) -> _RankContext:
+    def ctx(rank: int, spec: KVCacheSpec) -> _RankContext:
         return _RankContext(
             tp_size=tp_size,
-            dcp_size=parallel_config.decode_context_parallel_size,
+            dcp_size=parallel_config.max_dcp_size if spec.dcp_sharded else 1,
             pcp_size=pcp_size,
             interleave=parallel_config.cp_kv_cache_interleave_size,
             total_kv_heads=vllm_config.model_config.get_total_num_kv_heads(),
@@ -435,7 +435,7 @@ def derive_canonical_mappings(
             per_rank: list[CanonicalPageMapping] = []
             for rank in range(group_size):
                 mapping = _layer_mapping(
-                    spec, kv_caches.get(layer_name), num_blocks, ctx(rank)
+                    spec, kv_caches.get(layer_name), num_blocks, ctx(rank, spec)
                 )
                 if mapping is None:
                     break
