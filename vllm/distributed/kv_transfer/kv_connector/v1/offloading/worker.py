@@ -118,14 +118,10 @@ class OffloadingConnectorWorker:
                     )
                 elem_size = ref.element_size()
                 byte_offset = ref.storage_offset() * elem_size
-                # Packed layouts (e.g. DSv4) interleave layers per block, so the
-                # attention tensor's stride(0) (the manager-block stride) exceeds
-                # page_size_bytes; other layouts have stride(0) == page_size_bytes.
-                block_stride_bytes = (
-                    ref.stride(0) * elem_size
-                    if isinstance(layer_kv_cache_spec, AttentionSpec)
-                    else page
-                )
+                # Packed layouts (e.g. DSv4) interleave layers per block, and the
+                # HiSparse HMA slab rounds its block stride up to whole hot-cache
+                # rows, so stride(0) can exceed page_size_bytes for any layer type.
+                block_stride_bytes = ref.stride(0) * elem_size
                 # LHBNC keeps the head dim outside the block dim, so a block is
                 # contiguous only within a head: register one tensor per head.
                 num_heads = 1

@@ -991,3 +991,43 @@ def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
 
     finished = worker.get_finished()
     assert [(r.job_id, r.success) for r in finished] == [(1, True)]
+
+
+def test_register_mamba_cache_block_stride_exceeds_page():
+    """Row b of the registered tensors is block b of a Mamba layer whose block
+    stride exceeds its page (e.g. the HiSparse HMA slab rounds its block stride
+    up to whole hot-cache rows), so offloading must address Mamba blocks by
+    stride(0), not by page size."""
+    spec = MambaSpec(
+        block_size=BLOCK_SIZE,
+        shapes=((BLOCK_SIZE * NUM_KV_HEADS, HEAD_SIZE),),
+        dtypes=(DTYPE,),
+    )
+    page = spec.page_size_bytes
+    block_stride = page + 192
+    backing = torch.zeros(
+        NUM_BLOCKS * block_stride, dtype=torch.int8, device=DEVICE_TYPE
+    )
+    cache = backing.as_strided((NUM_BLOCKS, 1, 1, page), (block_stride, page, page, 1))
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=NUM_BLOCKS * block_stride,
+                layers=["mamba0"],
+                layer_stride=page,
+                block_stride=block_stride,
+            )
+        ],
+        kv_cache_groups=[make_kv_cache_group(["mamba0"], spec)],
+    )
+    worker, offloading_spec = _make_worker(kv_cache_config)
+    worker.register_kv_caches({"mamba0": cache})
+
+    canonical = offloading_spec.get_worker.call_args[0][0]
+    assert canonical.tensors
+    for canonical_tensor in canonical.tensors:
+        assert canonical_tensor.tensor.stride(0) == block_stride
+        canonical_tensor.tensor[3] = 1
+    assert (cache[3] != 0).all()
+    assert not cache[:3].any() and not cache[4:].any()
