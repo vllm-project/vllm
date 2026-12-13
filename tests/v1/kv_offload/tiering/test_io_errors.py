@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""errno classification of failed tier I/O jobs."""
+"""Failure kinds of tier I/O jobs, and the FS tier's errno classification."""
 
 import errno
 
 import pytest
 
+from vllm.v1.kv_offload.tiering.fs.io_errors import classify_errno
 from vllm.v1.kv_offload.tiering.io_errors import (
     IOFailureKind,
-    classify_errno,
     indicates_tier_pressure,
 )
 
@@ -31,7 +31,7 @@ from vllm.v1.kv_offload.tiering.io_errors import (
         (errno.EROFS, IOFailureKind.PERSISTENT),
     ],
 )
-def test_classify_errno(err, kind):
+def test_fs_classify_errno(err, kind):
     assert classify_errno(err) is kind
 
 

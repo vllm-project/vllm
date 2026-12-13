@@ -62,7 +62,7 @@ from vllm.v1.kv_offload.tiering.base import (
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.io_errors import (
-    classify_errno,
+    IOFailureKind,
     indicates_tier_pressure,
 )
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
@@ -899,7 +899,7 @@ class TieringOffloadingManager(OffloadingManager):
             detector.update(finished_at - tj.submit_time, num_bytes)
             self._transient_store_failures[tier] = 0
         else:
-            kind = classify_errno(completed_job.error_errno)
+            kind = completed_job.failure_kind or IOFailureKind.UNKNOWN
             if indicates_tier_pressure(kind):
                 self._transient_store_failures[tier] = 0
                 detector.on_store_failed()
@@ -911,12 +911,11 @@ class TieringOffloadingManager(OffloadingManager):
             else:
                 self._transient_store_failures[tier] += 1
                 logger.debug(
-                    "Tier %s store job %s failed with a %s error (errno %s); "
+                    "Tier %s store job %s failed with a %s error; "
                     "not counted as back-pressure",
                     tier.tier_type,
                     completed_job.job_id,
                     kind.value,
-                    completed_job.error_errno,
                 )
         if detector.is_under_pressure() != was_under_pressure:
             tier_idx = self._tier_index[tier]

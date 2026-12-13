@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Classify failed tier I/O jobs by errno. Used only after a job fails."""
+"""Why a tier I/O job failed, as reported by the tier in `JobResult`.
+
+Each tier classifies its own failures (the FS tier does it from the errno in
+`fs/io_errors.py`); the manager only uses the kind to decide whether a failed
+store counts as back-pressure.
+"""
 
 import enum
-import errno
 
 
 class IOFailureKind(enum.Enum):
-    """Why a tier I/O job failed, as far as its errno tells."""
+    """Why a tier I/O job failed."""
 
     CAPACITY = "capacity"
-    """The tier is out of space: `ENOSPC`, `EDQUOT`, `EFBIG`."""
+    """The tier is out of space."""
 
     TRANSIENT = "transient"
     """Likely to succeed if tried again and not a statement about the tier's
@@ -18,37 +22,11 @@ class IOFailureKind(enum.Enum):
     host-wide resource (file descriptors, kernel memory)."""
 
     PERSISTENT = "persistent"
-    """Any other errno: the tier rejects the operation and will keep doing so
-    until something outside vLLM changes (e.g. `EIO`, `EACCES`,
-    `EROFS`, or `EBUSY` from a busy file, mount or FUSE/NFS backend)."""
+    """The tier rejects the operation and will keep doing so until something
+    outside vLLM changes."""
 
     UNKNOWN = "unknown"
-    """The tier did not report an errno."""
-
-
-_CAPACITY_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EFBIG})
-
-_TRANSIENT_ERRNOS = frozenset(
-    {
-        errno.EINTR,
-        errno.EAGAIN,
-        errno.EWOULDBLOCK,
-        errno.EMFILE,
-        errno.ENFILE,
-        errno.ENOMEM,
-    }
-)
-
-
-def classify_errno(err: int | None) -> IOFailureKind:
-    """Map the errno of a failed tier I/O job to an `IOFailureKind`."""
-    if err is None:
-        return IOFailureKind.UNKNOWN
-    if err in _CAPACITY_ERRNOS:
-        return IOFailureKind.CAPACITY
-    if err in _TRANSIENT_ERRNOS:
-        return IOFailureKind.TRANSIENT
-    return IOFailureKind.PERSISTENT
+    """The tier did not say why the job failed."""
 
 
 def indicates_tier_pressure(kind: IOFailureKind) -> bool:
