@@ -16,6 +16,7 @@ from vllm.config import (
     LoadConfig,
     ModelConfig,
     VllmConfig,
+    get_current_vllm_config,
     replace,
     set_current_vllm_config,
 )
@@ -103,7 +104,7 @@ def initialize_model(
         with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
             model = model_class(vllm_config=vllm_config, prefix=prefix)
             build_target_embed_for_drafter(model, vllm_config, prefix)
-            maybe_offload_embeddings(model, prefix=prefix)
+            maybe_offload_embeddings(model, prefix, model_config=model_config)
             record_metadata_for_reloading(model)
             return model
 
@@ -136,18 +137,24 @@ def initialize_model(
         kwargs["scheduler_config"] = vllm_config.scheduler_config
     with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
         model = model_class(**kwargs)
-        maybe_offload_embeddings(model, prefix=prefix)
+        maybe_offload_embeddings(model, prefix, model_config=model_config)
         record_metadata_for_reloading(model)
 
     return model
 
 
-def maybe_offload_embeddings(model: nn.Module, prefix: str = "") -> None:
+def maybe_offload_embeddings(
+    model: nn.Module,
+    prefix: str,
+    *,
+    model_config: ModelConfig | None = None,
+    target_model: nn.Module | None = None,
+) -> None:
     """Offload selectively targeted embeddings through UVA.
 
     `make_layers` is the normal offloader entry point, but embeddings are
-    commonly created directly by model constructors. Offload them before
-    checkpoint loading so weights load into the offloaded storage.
+    commonly created directly by model constructors. Offload before loading
+    unless checkpoint loading or draft weight sharing may replace the weights.
     """
     from vllm.model_executor.offloader import UVAOffloader, get_offloader
 
@@ -159,9 +166,28 @@ def maybe_offload_embeddings(model: nn.Module, prefix: str = "") -> None:
     ):
         return
 
+    if model_config is not None:
+        spec = get_current_vllm_config().speculative_config
+        if (
+            spec is not None
+            and model_config is spec.draft_model_config
+            and spec.uses_target_hidden_states
+        ):
+            # Draft weight sharing happens after checkpoint re-tying.
+            model.__dict__["_vllm_draft_embedding_offload_prefix"] = prefix
+            return
+        if model_config.word_embeddings_untied_by_checkpoint:
+            model.__dict__["_vllm_deferred_embedding_offload_prefix"] = prefix
+            return
+
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         ParallelLMHead,
         VocabParallelEmbedding,
+    )
+
+    # Shared parameters were already considered under their target names.
+    target_params = (
+        set(target_model.parameters()) if target_model is not None else set()
     )
 
     # A tied output projection reads the whole table on every decode step.
@@ -171,6 +197,8 @@ def maybe_offload_embeddings(model: nn.Module, prefix: str = "") -> None:
     inputs = []
     for name, module in model.named_modules(prefix=prefix, remove_duplicate=False):
         if not isinstance(module, VocabParallelEmbedding):
+            continue
+        if target_params and not target_params.isdisjoint(module.parameters()):
             continue
         if (
             not isinstance(module, ParallelLMHead)
@@ -201,6 +229,13 @@ def maybe_offload_embeddings(model: nn.Module, prefix: str = "") -> None:
         offloader.offload_embedding(module, name)
 
 
+def offload_draft_embeddings(model: nn.Module, target_model: nn.Module) -> None:
+    """Offload only the embeddings the drafter kept after sharing target weights."""
+    prefix = model.__dict__.pop("_vllm_draft_embedding_offload_prefix", None)
+    if prefix is not None:
+        maybe_offload_embeddings(model, prefix, target_model=target_model)
+
+
 def process_weights_after_loading(
     model: nn.Module, model_config: ModelConfig, target_device: torch.device
 ) -> None:
@@ -222,6 +257,10 @@ def process_weights_after_loading(
     )
 
     maybe_retie_word_embeddings(model, model_config)
+    # Only the initial load should consume the deferred offload, not reloads.
+    prefix = model.__dict__.pop("_vllm_deferred_embedding_offload_prefix", None)
+    if prefix is not None:
+        maybe_offload_embeddings(model, prefix)
 
     if direct_reload_enabled():
         record_checkpoint_layout(model)  # cold start only; reloads reuse it

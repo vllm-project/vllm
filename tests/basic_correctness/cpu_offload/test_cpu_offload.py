@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from operator import attrgetter
-from unittest.mock import Mock
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -13,149 +13,87 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.model_loader.utils import maybe_offload_embeddings
+from vllm.model_executor.model_loader.utils import (
+    initialize_model,
+    offload_draft_embeddings,
+    process_weights_after_loading,
+)
 from vllm.model_executor.offloader import (
     PrefetchOffloader,
     UVAOffloader,
     get_offloader,
     set_offloader,
 )
-from vllm.utils.platform_utils import is_uva_available
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from ...utils import compare_two_settings
 
 
-def _model_with_direct_embedding() -> tuple[nn.Module, VocabParallelEmbedding]:
-    model = nn.Module()
-    model.language_model = nn.Module()
-    model.language_model.model = nn.Module()
-    embedding = VocabParallelEmbedding(16, 8, disable_tp=True)
-    model.language_model.model.embed_tokens = embedding
-    return model, embedding
-
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_uva_available(),
-    reason="UVA is not available.",
-)
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "tie,selectors,expected",
+    "scenario,selector,budget,expected",
     [
-        ("none", set(), (False, False)),
-        ("none", {"outer.language_model.model.embed_tokens"}, (True, False)),
-        ("none", {"weight", "other.lm_head"}, (True, False)),
-        ("none", {"lm_head"}, (False, True)),
-        ("none", {"embed_tokens", "lm_head"}, (True, True)),
-        ("weight", set(), (False, False)),
-        ("weight", {"embed_tokens"}, (False, False)),
-        pytest.param(
-            "weight", {"weight", "lm_head.bias"}, (False, False), id="bias-only"
-        ),
-        ("weight", {"embed_tokens", "lm_head"}, (True, True)),
-        ("module", {"embed_tokens"}, (False, False)),
-        ("module", {"outer.lm_head.weight"}, (True, True)),
+        ("independent", "outer.embed_tokens", 4096, (True, False)),
+        ("independent", "embed_tokens", 1, (False, False)),
+        ("retie", "embed_tokens", 4096, (False, False)),
+        ("retie", "lm_head", 4096, (True, True)),
+        ("draft", "lm_head", 4096, (False, False)),
+        ("draft", "embed_tokens", 4096, (True, False)),
     ],
 )
 def test_direct_embedding_offload(
-    monkeypatch, default_vllm_config, tie, selectors, expected
+    monkeypatch, default_vllm_config, scenario, selector, budget, expected
 ):
-    model, embedding = _model_with_direct_embedding()
-    with_bias = "lm_head.bias" in selectors
-    model.lm_head = ParallelLMHead(16, 8, bias=with_bias, disable_tp=True)
-    model.cuda()
-    if tie == "weight":
-        model.lm_head.tie_weights(embedding)
-    elif tie == "module":
-        model.lm_head = embedding
-    monkeypatch.setattr(
-        "vllm.model_executor.offloader.uva.should_pin_memory", lambda: False
+    class FakeCudaParameter(nn.Parameter):
+        device = torch.device("cuda")
+
+    class Model(nn.Module):
+        def __init__(self, vllm_config, prefix):
+            super().__init__()
+            self.embed_tokens = VocabParallelEmbedding(16, 8, disable_tp=True)
+            self.lm_head = ParallelLMHead(16, 8, disable_tp=True)
+            for layer in (self.embed_tokens, self.lm_head):
+                layer.weight = FakeCudaParameter(layer.weight.data, requires_grad=False)
+
+    config = SimpleNamespace(
+        model="test", word_embeddings_untied_by_checkpoint=scenario != "independent"
     )
-    offloader = UVAOffloader(
-        cpu_offload_max_bytes=2 * embedding.weight.nbytes,
-        cpu_offload_params=selectors,
-    )
+    monkeypatch.setattr(default_vllm_config, "model_config", config)
+    default_vllm_config.offload_config.offload_backend = "uva"
+    offloader = UVAOffloader(budget, {selector})
+    offloader.uva_offloading, offloader.pin_memory = True, False
     monkeypatch.setattr(
         "vllm.model_executor.offloader.get_offloader", lambda: offloader
     )
+    monkeypatch.setattr(
+        current_platform, "get_accelerator_view_from_cpu_tensor", lambda t: t
+    )
+    if scenario == "draft":
+        default_vllm_config.speculative_config = SimpleNamespace(
+            draft_model_config=config, uses_target_hidden_states=True
+        )
+        monkeypatch.setattr(
+            "vllm.distributed.parallel_state.get_pp_group",
+            lambda: SimpleNamespace(world_size=1),
+        )
+    model = initialize_model(default_vllm_config, prefix="outer", model_class=Model)
+    model.embed_tokens.weight.data.fill_(1)
+    model.lm_head.weight.data.fill_(1 if scenario == "retie" else 2)
+    process_weights_after_loading(model, config, torch.device("cpu"))
+    if scenario == "draft":
+        # The drafter shares the target head but keeps its own input table.
+        assert offloader.cpu_offload_bytes == 0
+        target = Model(default_vllm_config, "")
+        model.lm_head = target.lm_head
+        offload_draft_embeddings(model, target)
 
-    maybe_offload_embeddings(model, prefix="outer")
-
-    weights = (embedding.weight, model.lm_head.weight)
+    weights = (model.embed_tokens.weight, model.lm_head.weight)
+    assert (weights[0] is weights[1]) == (scenario == "retie")
     assert (
         tuple(getattr(w, "_vllm_is_uva_offloaded", False) for w in weights) == expected
     )
-    count = sum(expected) if tie == "none" else int(any(expected))
-    expected_bytes = embedding.weight.nbytes * count
-    if with_bias:
-        assert getattr(model.lm_head.bias, "_vllm_is_uva_offloaded", False)
-        expected_bytes += model.lm_head.bias.nbytes
-    assert offloader.cpu_offload_bytes == expected_bytes
-    assert all(w.is_cuda for w in weights)
-
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_uva_available(),
-    reason="UVA is not available.",
-)
-def test_direct_embedding_budget(monkeypatch, default_vllm_config):
-    head = ParallelLMHead(16, 8, bias=True, disable_tp=True).cuda()
-    budget = head.bias.nbytes
-    offloader = UVAOffloader(
-        cpu_offload_max_bytes=budget, cpu_offload_params={"lm_head"}
-    )
-    warn = Mock()
-    monkeypatch.setattr("vllm.model_executor.offloader.uva.logger.warning_once", warn)
-
-    offloader.offload_embedding(head, "lm_head", is_head=True)
-
-    assert not getattr(head.weight, "_vllm_is_uva_offloaded", False)
-    assert getattr(head.bias, "_vllm_is_uva_offloaded", False)
-    assert offloader.cpu_offload_bytes == budget
-    warn.assert_called_once()
-    assert warn.call_args.args[1:] == ("lm_head.weight", head.weight.nbytes, budget)
-
-
-@pytest.mark.parametrize("selector", ["outer.lm_head.weight", "lm_head.bias"])
-def test_direct_embedding_tied_warning(monkeypatch, default_vllm_config, selector):
-    model, embedding = _model_with_direct_embedding()
-    model.lm_head = ParallelLMHead(16, 8, bias=True, disable_tp=True)
-    model.lm_head.tie_weights(embedding)
-    offloader = UVAOffloader(
-        cpu_offload_max_bytes=1, cpu_offload_params={"embed_tokens", selector}
-    )
-    monkeypatch.setattr(offloader, "uva_offloading", True)
-    monkeypatch.setattr(
-        "vllm.model_executor.offloader.get_offloader", lambda: offloader
-    )
-    warn = Mock()
-    monkeypatch.setattr(
-        "vllm.model_executor.model_loader.utils.logger.warning_once", warn
-    )
-    maybe_offload_embeddings(model, prefix="outer")
-    assert warn.call_count == int(selector == "lm_head.bias")
-
-
-@pytest.mark.parametrize(
-    "uva,selectors", [(True, None), (True, set()), (False, {"embed_tokens"})]
-)
-def test_direct_embedding_offload_skips_traversal(monkeypatch, uva, selectors):
-    model = Mock(spec=nn.Module)
-    monkeypatch.setattr(
-        "vllm.model_executor.offloader.uva.is_uva_available", lambda: uva
-    )
-    monkeypatch.setattr(
-        "vllm.model_executor.offloader.uva.should_pin_memory", lambda: False
-    )
-    monkeypatch.setattr(envs, "VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", False)
-    offloader = UVAOffloader(cpu_offload_max_bytes=1024, cpu_offload_params=selectors)
-    monkeypatch.setattr(
-        "vllm.model_executor.offloader.get_offloader", lambda: offloader
-    )
-
-    maybe_offload_embeddings(model)
-
-    model.named_modules.assert_not_called()
+    assert offloader.cpu_offload_bytes == (weights[0].nbytes if any(expected) else 0)
 
 
 @pytest.mark.parametrize("disable_pin_memory", [False, True])

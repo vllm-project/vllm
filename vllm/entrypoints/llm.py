@@ -137,11 +137,6 @@ class LLM(
             the model weights. This virtually increases the GPU memory space
             you can use to hold the model weights, at the cost of CPU-GPU data
             transfer for every forward pass.
-        cpu_offload_params: UVA offloading: Set of parameter name segments to
-            selectively offload. If None or empty, parameters are offloaded
-            non-selectively until `cpu_offload_gb` is reached. Directly created
-            embeddings are only considered with a nonempty filter. Output heads
-            and tied embeddings require an explicit `lm_head` selector.
         offload_group_size: Prefetch offloading: Group every N layers
             together. Offload last `offload_num_in_group` layers of each group.
             Default is 0 (disabled).
@@ -217,7 +212,6 @@ class LLM(
         seed: int = 0,
         gpu_memory_utilization: float | None = None,
         cpu_offload_gb: float = 0,
-        cpu_offload_params: set[str] | None = None,
         offload_group_size: int = 0,
         offload_num_in_group: int = 1,
         offload_prefetch_step: int = 1,
@@ -345,7 +339,6 @@ class LLM(
             kv_cache_memory_bytes=kv_cache_memory_bytes,
             enable_extensible_kv_cache=enable_extensible_kv_cache,
             cpu_offload_gb=cpu_offload_gb,
-            cpu_offload_params=cpu_offload_params or set(),
             offload_group_size=offload_group_size,
             offload_num_in_group=offload_num_in_group,
             offload_prefetch_step=offload_prefetch_step,
