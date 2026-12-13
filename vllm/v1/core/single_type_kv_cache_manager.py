@@ -1806,6 +1806,10 @@ class MambaManager(SingleTypeKVCacheManager):
             request_id, end
         )
 
+    @property
+    def num_decode_states(self) -> int:
+        return len(self._decode_resume_blocks)
+
     def reclaimable_decode_states(self) -> Iterator[str]:
         """Yield requests whose retained state has no other readers."""
         for request_id, index in self._decode_resume_blocks.items():

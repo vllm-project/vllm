@@ -440,8 +440,12 @@ class KVCacheManager:
         # On admission, leave room for a decode step (one state per group
         # and one more block). A running request can use the last spare.
         reserve = len(self._decode_state_managers) + 1 if admission else 0
+        # Skip the scan when even every retained state would not suffice.
+        managers = self._decode_state_managers
+        if sum(m.num_decode_states for m in managers) < needed + reserve:
+            return 0
         candidates: dict[str, list[MambaManager]] = {}
-        for manager in self._decode_state_managers:
+        for manager in managers:
             for request_id in manager.reclaimable_decode_states():
                 if request_id not in self.kv_transfer_req_ids:
                     candidates.setdefault(request_id, []).append(manager)

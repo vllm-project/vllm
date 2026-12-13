@@ -168,7 +168,8 @@ class KVCacheCoordinator:
             self.attention_groups
         )
 
-        self._next_checkpoint: dict[str, int] = {}
+        # Next boundary to index per request, and the last checkpoint before it.
+        self._next_checkpoint: dict[str, tuple[int, BlockHash | None]] = {}
         if not enable_caching:
             return
         # One group can already check the whole prefix directly.
@@ -356,7 +357,8 @@ class KVCacheCoordinator:
         if self.block_pool.checkpoint_cache.block_sizes:
             step = self._cache_hit_alignment_tokens
             self._next_checkpoint[request_id] = (
-                round_down(num_local_computed_tokens, step) + step
+                round_down(num_local_computed_tokens, step) + step,
+                None,
             )
         if num_external_computed_tokens > 0:
             for i, manager in enumerate(self.single_type_managers):
@@ -435,24 +437,30 @@ class KVCacheCoordinator:
         if not self.block_pool.checkpoint_cache.block_sizes:
             return
         step = self._cache_hit_alignment_tokens
-        start = self._next_checkpoint.get(request.request_id, step)
+        start, parent = self._next_checkpoint.get(request.request_id, (step, None))
         end = min(
             request.num_computed_tokens - request.num_in_flight_tokens,
             len(request.block_hashes) * self.block_pool.hash_block_size,
         )
         if start <= end:
-            self._cache_prefixes(request, start, end)
-            self._next_checkpoint[request.request_id] = round_down(end, step) + step
+            self._next_checkpoint[request.request_id] = (
+                round_down(end, step) + step,
+                self._cache_prefixes(request, start, end, parent),
+            )
 
-    def _cache_prefixes(self, request: Request, start: int, end: int) -> None:
+    def _cache_prefixes(
+        self, request: Request, start: int, end: int, parent: BlockHash | None
+    ) -> BlockHash | None:
         """Index each resumable boundary, extending the last valid checkpoint."""
         cache = self.block_pool.checkpoint_cache
         if not cache.block_sizes:
-            return
+            return None
         block_hashes = request.block_hashes
         hash_size = self.block_pool.hash_block_size
         step = self._cache_hit_alignment_tokens
-        parent = cache.find_checkpoint(block_hashes, start - 1, step)
+        node = cache.nodes.get(parent) if parent is not None else None
+        if node is None or node.num_tokens >= start:
+            parent = cache.find_checkpoint(block_hashes, start - 1, step)
         for pos in range(start, end + 1, step):
             key = block_hashes[pos // hash_size - 1]
             if key in cache.nodes:
@@ -481,6 +489,7 @@ class KVCacheCoordinator:
                 if any(rows):
                     cache.insert(key, CheckpointNode(parent, pos, first_block, rows))
                     parent = key
+        return parent
 
     def emit_cached_block_events(
         self,
@@ -519,7 +528,7 @@ class KVCacheCoordinator:
         return all([pool.reset_prefix_cache() for pool in pools])
 
     def _cache_prefix_on_free(self, request: Request) -> None:
-        self._next_checkpoint.pop(request.request_id, None)
+        _, parent = self._next_checkpoint.pop(request.request_id, (0, None))
         cache = self.block_pool.checkpoint_cache
         if not self.block_pool.enable_caching or not (self.state_groups or cache.nodes):
             return
@@ -541,7 +550,7 @@ class KVCacheCoordinator:
                     self.single_type_managers[gid].cache_blocks_on_free(
                         request, first, boundary // group.block_size
                     )
-            self._cache_prefixes(request, boundary, boundary)
+            self._cache_prefixes(request, boundary, boundary, parent)
 
     def _finish_prompt(self, request: Request, processed: int) -> None:
         cache = self.block_pool.checkpoint_cache

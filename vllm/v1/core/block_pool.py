@@ -147,6 +147,8 @@ class CheckpointCache:
         self.hash_block_size = pool.hash_block_size
         self.null_block = pool.null_block
         self.nodes: dict[BlockHash, CheckpointNode] = {}
+        # Bounds lookups so a miss does not scan the whole prompt.
+        self.max_tokens = 0
         # An individual block can be cached before a checkpoint covers it.
         self.eviction_order: OrderedDict[BlockHash | int, None] = OrderedDict()
 
@@ -156,6 +158,7 @@ class CheckpointCache:
         """Find the longest indexed prefix at an aligned token boundary."""
         if not self.nodes:
             return None
+        max_length = min(max_length, self.max_tokens)
         end = round_down(max_length, alignment) // self.hash_block_size
         step = alignment // self.hash_block_size
         for pos in range(end, 0, -step):
@@ -166,6 +169,7 @@ class CheckpointCache:
 
     def insert(self, prefix_hash: BlockHash, node: CheckpointNode) -> None:
         self.nodes[prefix_hash] = node
+        self.max_tokens = max(self.max_tokens, node.num_tokens)
         for block in chain.from_iterable(node.blocks):
             if not block.ref_cnt:
                 self.eviction_order.pop(block.block_id, None)
@@ -365,6 +369,7 @@ class CheckpointCache:
 
     def clear(self) -> None:
         self.nodes.clear()
+        self.max_tokens = 0
         self.eviction_order.clear()
 
     def invalidate(self) -> None:
