@@ -21,7 +21,7 @@ Both GEMM operands are E2M1 codes. A code's bits placed in the low exponent
 bits and the top mantissa bit of an E4M3 byte give exactly its value times
 2^-6 (code 1, 0.5, lands on the E4M3 subnormal 0.5 * 2^-6), so a 32-element
 block is two 16x16x16 FP8 WMMAs whose fp32 result is the exact block dot
-product times 2^-12: products of two E2M1 values are multiples of 0.25 below
+product times 2^-12: products of two E2M1 values are multiples of 0.25 up to
 36 and a block sum stays below 2^11. The block result is scaled by both E8M0
 exponents (exact) and added to an fp32 accumulator in K order (gate_up starts
 at an expert-dependent 128-element chunk and wraps around), so the only
@@ -203,9 +203,9 @@ def _round_bf16(v):
 
 
 @functools.cache
-def compile_quant(*, K: int):
-    """MXFP4 quantization of bf16 rows [R, K]: codes [R, K/2] (as int32
-    words) and E8M0 scales [R, K/32] (uint8). One thread per 32 values."""
+def compile_quant():
+    """MXFP4 quantization of bf16 values in groups of 32: codes (int32 words
+    of eight) and E8M0 scales (uint8). One thread per group."""
     GT = 256
 
     @flyc.kernel
@@ -386,7 +386,7 @@ def compile_gemm(*, N: int, K: int, top_k: int, GATE_UP: bool, WF: bool):
                 _g_ld(bsid, mb * BM + mt * 16 + l16, 1, fx.Int32)[0] for mt in range(2)
             ]
             if const_expr(MUL_W):
-                # Router weight of row mt * 16 + l16 (padding rows read 0).
+                # Router weight of row mt * 16 + l16 (padding rows read entry 0).
                 rw = [
                     _g_ld(btw, (s_ < numel).select(s_, fx.Int32(0)), 1, fx.Float32)[0]
                     for s_ in sid
@@ -894,7 +894,7 @@ def mxfp4_moe(
 
     groups = M * (H // QBLOCK)
     _run_compiled(
-        compile_quant(K=H), x.view(-1), aq, a_scale, groups, cdiv(groups, 256), stream
+        compile_quant(), x.view(-1), aq, a_scale, groups, cdiv(groups, 256), stream
     )
     gate_up = compile_gemm(
         N=2 * inter, K=H, top_k=top_k, GATE_UP=True, WF=w13_ref is not None
