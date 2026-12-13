@@ -109,14 +109,17 @@ __global__ void __launch_bounds__(256, 4) gdn_decode_fused_rmsnorm_kernel(
     int32_t B,
     int32_t T,
     int32_t H_k,
-    int32_t H_v
+    int32_t H_v,
+    int64_t state_stride_slot,
+    int64_t state_stride_head,
+    int32_t null_block_id
 ) {
   const int hv = blockIdx.x;
   const int seq = blockIdx.y;
   if (hv >= H_v || seq >= B) return;
 
   const int32_t slot = state_idx[seq];
-  if (slot < 0) return;
+  if (slot < 0 || slot == null_block_id) return;
 
   const int hk = hv / (H_v / H_k);
   const int tid = threadIdx.x;        // 0..255
@@ -201,7 +204,8 @@ __global__ void __launch_bounds__(256, 4) gdn_decode_fused_rmsnorm_kernel(
     k_reg[t][0] = kv.x; k_reg[t][1] = kv.y; k_reg[t][2] = kv.z; k_reg[t][3] = kv.w;
   }
 
-  const int64_t slot_head_base = ((int64_t)slot * H_v + hv) * kHeadDim * kHeadDim;
+  const int64_t slot_head_base =
+      (int64_t)slot * state_stride_slot + (int64_t)hv * state_stride_head;
   const int v_start = wid * 16;
 
 #pragma unroll 1
@@ -302,7 +306,8 @@ void gdn_decode_fused_rmsnorm(
     double softplus_threshold,
     double scale,
     double eps,
-    bool use_qk_l2norm
+    bool use_qk_l2norm,
+    int64_t null_block_id
 ) {
   STD_TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda() && ssm_state.is_cuda());
   STD_TORCH_CHECK(q.scalar_type() == torch::headeronly::ScalarType::BFloat16 &&
@@ -312,12 +317,19 @@ void gdn_decode_fused_rmsnorm(
   STD_TORCH_CHECK(ssm_state.scalar_type() == torch::headeronly::ScalarType::BFloat16 ||
                   ssm_state.scalar_type() == torch::headeronly::ScalarType::Half);
   STD_TORCH_CHECK(q.size(-1) == vllm::gdn::kHeadDim && v.size(-1) == vllm::gdn::kHeadDim);
+  STD_TORCH_CHECK(ssm_state.dim() == 4 &&
+                  ssm_state.size(2) == vllm::gdn::kHeadDim &&
+                  ssm_state.size(3) == vllm::gdn::kHeadDim &&
+                  ssm_state.stride(2) == vllm::gdn::kHeadDim &&
+                  ssm_state.stride(3) == 1);
   STD_TORCH_CHECK(num_tokens_per_seq >= 1 && num_tokens_per_seq <= vllm::gdn::kMaxSpecT);
 
   const int32_t B = static_cast<int32_t>(state_indices.size(0));
   const int32_t T = static_cast<int32_t>(num_tokens_per_seq);
   const int32_t H_k = static_cast<int32_t>(q.size(1));
   const int32_t H_v = static_cast<int32_t>(v.size(1));
+  const int64_t state_stride_slot = ssm_state.stride(0);
+  const int64_t state_stride_head = ssm_state.stride(1);
   STD_TORCH_CHECK(H_v % H_k == 0);
   if (B == 0) return;
 
@@ -350,7 +362,9 @@ void gdn_decode_fused_rmsnorm(
         static_cast<float>(softplus_threshold),
         static_cast<float>(scale),
         static_cast<float>(eps),
-        B, T, H_k, H_v);
+        B, T, H_k, H_v,
+        state_stride_slot, state_stride_head,
+        static_cast<int32_t>(null_block_id));
   };
 
   auto dispatch_norm = [&](auto state_tag, auto l2_tag) {

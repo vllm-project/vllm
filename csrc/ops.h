@@ -646,7 +646,7 @@ void gdn_decode_fused_rmsnorm(
     const torch::stable::Tensor& state_indices,
     const torch::stable::Tensor& out, int64_t num_tokens_per_seq,
     double softplus_beta, double softplus_threshold, double scale, double eps,
-    bool use_qk_l2norm);
+    bool use_qk_l2norm, int64_t null_block_id);
 
 using fptr_t = int64_t;
 fptr_t init_custom_ar(const std::vector<int64_t>& fake_ipc_ptrs,

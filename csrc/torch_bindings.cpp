@@ -838,7 +838,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor? z, Tensor? norm_w, Tensor! ssm_state,"
       "Tensor state_indices, Tensor! out,"
       "int num_tokens_per_seq, float softplus_beta, float softplus_threshold,"
-      "float scale, float eps, bool use_qk_l2norm) -> ()");
+      "float scale, float eps, bool use_qk_l2norm, int null_block_id) -> ()");
 #endif  // USE_ROCM
 
   // LongCat n-gram embedding index kernel. All tensor args are marked mutable

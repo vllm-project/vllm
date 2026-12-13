@@ -2613,6 +2613,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     and query_decode.shape[-1] == 128
                     and value_decode.shape[-1] == 128
                     and ssm_state.dtype in (torch.bfloat16, torch.float16)
+                    and ssm_state.stride(2) == 128
+                    and ssm_state.stride(3) == 1
                     and query_decode.shape[0] == 1
                     and query_decode.shape[1] == attn_metadata.num_decodes
                     and self.beta_scale == 1.0
@@ -2638,6 +2640,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         out=core_attn_out_decode.squeeze(0),
                         num_tokens_per_seq=1,
                         use_qk_l2norm=True,
+                        null_block_id=0,
                     )
                 else:
                     core_attn_out_decode, _ = fused_sigmoid_gating_delta_rule_update(

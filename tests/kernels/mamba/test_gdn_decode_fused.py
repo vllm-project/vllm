@@ -98,7 +98,8 @@ def test_gdn_decode_fused_rmsnorm_parity(B, T, H_k, H_v, state_dtype, fuse_norm)
     z = torch.randn(B * T, H_v, D, device=device, dtype=torch.bfloat16) if fuse_norm else None
     norm_w = torch.randn(D, device=device, dtype=torch.bfloat16) if fuse_norm else None
     ssm_state = torch.randn(num_slots, H_v, D, D, device=device, dtype=state_dtype) * 0.1
-    state_indices = torch.randperm(num_slots, device=device, dtype=torch.int32)[:B]
+    # Reserve slot 0 as null_block_id (matching vLLM PAD_SLOT_ID=0)
+    state_indices = torch.randperm(num_slots - 1, device=device, dtype=torch.int32)[:B] + 1
 
     ref_out, ref_state = _reference_gdn_decode_rmsnorm(
         q, k, v, A_log, a, b, dt_bias, z, norm_w, ssm_state, state_indices, T
@@ -110,6 +111,7 @@ def test_gdn_decode_fused_rmsnorm_parity(B, T, H_k, H_v, state_dtype, fuse_norm)
         q, k, v, A_log, a, b, dt_bias, z, norm_w,
         got_state, state_indices, got_out,
         num_tokens_per_seq=T,
+        null_block_id=0,
     )
     torch.cuda.synchronize()
 
@@ -117,3 +119,56 @@ def test_gdn_decode_fused_rmsnorm_parity(B, T, H_k, H_v, state_dtype, fuse_norm)
     torch.testing.assert_close(
         got_state[state_indices], ref_state[state_indices], atol=2e-2, rtol=2e-2
     )
+    # Null block 0 must remain untouched
+    torch.testing.assert_close(got_state[0], ssm_state[0], atol=0.0, rtol=0.0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gdn_decode_fused_rmsnorm_strided_pages_and_null_block():
+    """Verify non-contiguous MambaSpec.split_states page strides and null block 0 skip."""
+    torch.manual_seed(7)
+    device = "cuda"
+    B, T, H_k, H_v, D = 8, 1, 16, 32, 128
+    num_slots = B + 2
+    # Simulate MambaSpec.split_states: conv_state padding precedes ssm_state in each page
+    conv_pad_elems = 24576
+    ssm_elems = H_v * D * D
+    page_stride = conv_pad_elems + ssm_elems
+    backing = torch.randn(num_slots, page_stride, device=device, dtype=torch.bfloat16) * 0.1
+    conv_prefix_before = backing[:, :conv_pad_elems].clone()
+    ssm_state = torch.as_strided(
+        backing[:, conv_pad_elems:],
+        size=(num_slots, H_v, D, D),
+        stride=(page_stride, D * D, D, 1),
+    )
+    assert not ssm_state.is_contiguous()
+
+    q = torch.randn(B, H_k, D, device=device, dtype=torch.bfloat16) * 0.5
+    k = torch.randn(B, H_k, D, device=device, dtype=torch.bfloat16) * 0.5
+    v = torch.randn(B, H_v, D, device=device, dtype=torch.bfloat16) * 0.5
+    A_log = torch.randn(H_v, device=device, dtype=torch.float32) * 0.3 - 1.0
+    a = torch.randn(B, H_v, device=device, dtype=torch.bfloat16) * 0.5
+    b = torch.randn(B, H_v, device=device, dtype=torch.bfloat16) * 0.5
+    dt_bias = torch.randn(H_v, device=device, dtype=torch.bfloat16) * 0.2
+    # Include slot 0 (null block) in batch to verify it is skipped without writing
+    state_indices = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7], device=device, dtype=torch.int32)
+    null_slot_before = ssm_state[0].clone()
+
+    ref_out, ref_state = _reference_gdn_decode_rmsnorm(
+        q[1:], k[1:], v[1:], A_log, a[1:], b[1:], dt_bias, None, None,
+        ssm_state.clone(), state_indices[1:], T,
+    )
+    got_out = torch.zeros(B, H_v, D, device=device, dtype=torch.bfloat16)
+    ops.gdn_decode_fused_rmsnorm(
+        q, k, v, A_log, a, b, dt_bias, None, None,
+        ssm_state, state_indices, got_out,
+        num_tokens_per_seq=T,
+        null_block_id=0,
+    )
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(got_out[1:], ref_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(ssm_state[1:8], ref_state[1:8], atol=2e-2, rtol=2e-2)
+    # Conv prefix in every page and null block 0 must be completely untouched!
+    torch.testing.assert_close(backing[:, :conv_pad_elems], conv_prefix_before, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(ssm_state[0], null_slot_before, atol=0.0, rtol=0.0)

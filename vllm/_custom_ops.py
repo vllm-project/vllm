@@ -2069,6 +2069,7 @@ def gdn_decode_fused_rmsnorm(
     scale: float | None = None,
     eps: float = 1e-6,
     use_qk_l2norm: bool = True,
+    null_block_id: int = 0,
 ) -> None:
     """Single-CTA fused Gated DeltaNet decode + optional RMSNormGated (head_dim=128)."""
     eff_scale = (q.shape[-1] ** -0.5) if scale is None else scale
@@ -2091,6 +2092,7 @@ def gdn_decode_fused_rmsnorm(
         eff_scale,
         eps,
         use_qk_l2norm,
+        null_block_id,
     )
 
 
