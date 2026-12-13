@@ -64,6 +64,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from typing_extensions import TypeAliasType
 
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
@@ -76,19 +77,16 @@ from vllm.entrypoints.generate.base.protocol import (
     resolve_return_mm_kwargs_alias,
     validate_cache_salt,
 )
+from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.renderers import (
     ChatParams,
     TokenizeParams,
-    map_reasoning_effort,
     merge_kwargs,
 )
-from vllm.renderers.chat_utils import (
-    ChatCompletionMessageParam,
-    ChatTemplateContentFormatOption,
-)
+from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.sampling_params import (
     RequestOutputKind,
     SamplingParams,
@@ -180,6 +178,20 @@ def _default_input_image_details(value: Any) -> Any:
 
     return {**value, "content": new_content} if changed else value
 
+
+# A named alias avoids hashing FailFast metadata in unions on Python 3.11.
+ResponseInputList = TypeAliasType(
+    "ResponseInputList",
+    Annotated[
+        list[
+            Annotated[
+                ResponseInputOutputItem,
+                BeforeValidator(_default_input_image_details),
+            ]
+        ],
+        FailFast(),
+    ],
+)
 
 RESPONSES_TOOL_ADAPTER: TypeAdapter[Tool] = TypeAdapter(Tool)
 
@@ -505,18 +517,7 @@ class ResponsesRequest(OpenAIBaseModel):
         ]
         | None
     ) = None
-    input: (
-        str
-        | Annotated[
-            list[
-                Annotated[
-                    ResponseInputOutputItem,
-                    BeforeValidator(_default_input_image_details),
-                ]
-            ],
-            FailFast(),
-        ]
-    )
+    input: str | ResponseInputList
     instructions: str | None = None
     max_output_tokens: int | None = None
     max_tool_calls: int | None = None
@@ -545,7 +546,7 @@ class ResponsesRequest(OpenAIBaseModel):
     tools: list[Tool] = Field(default_factory=list)
     top_logprobs: TopLogprobsParam = 0
     top_p: float | None = None
-    top_k: int | None = None
+    top_k: int | None = Field(None, le=_INT64_MAX)
     min_p: float | None = None
     truncation: Literal["auto", "disabled"] | None = "disabled"
     user: str | None = None
@@ -699,6 +700,7 @@ class ResponsesRequest(OpenAIBaseModel):
     stop: StopParam = []
     stop_token_ids: list[int] | None = []
     ignore_eos: bool = False
+    min_tokens: int = 0
     thinking_token_budget: ThinkingTokenBudget = None
     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
         default=None,
@@ -731,46 +733,32 @@ class ResponsesRequest(OpenAIBaseModel):
     def _normalize_prompt_cache_retention(cls, value: object) -> object:
         return "in_memory" if value == "in-memory" else value
 
-    def build_chat_params(
-        self,
-        default_template: str | None,
-        default_template_content_format: ChatTemplateContentFormatOption,
-        reasoning_effort_map: dict[str, str] | None = None,
-    ) -> ChatParams:
+    @field_validator("top_logprobs", mode="before")
+    @classmethod
+    def _validate_top_logprobs(cls, value: object) -> object:
+        return validate_integer_input(value, "top_logprobs")
+
+    def build_chat_params(self) -> ChatParams:
         from .utils import should_continue_final_message
 
         # Check if we should continue the final message (partial completion)
         # This enables Anthropic-style partial message completion where the
         # user provides an incomplete assistant message to continue from.
         continue_final = should_continue_final_message(self.input)
-
         reasoning = self.reasoning
-        reasoning_effort = map_reasoning_effort(
-            None if reasoning is None else reasoning.effort, reasoning_effort_map
-        )
 
         extra_kwargs: dict[str, Any] = dict(
             add_generation_prompt=not continue_final,
             continue_final_message=continue_final,
-            reasoning_effort=reasoning_effort,
         )
 
-        # When reasoning is requested, activate thinking for models whose
-        # chat templates require explicit opt-in (e.g., Gemma4 defaults
-        # enable_thinking to false). For templates that don't declare the
-        # variable, resolve_chat_template_kwargs filters it out harmlessly.
-        user_kwargs = self.chat_template_kwargs or {}
-        if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
-            extra_kwargs["enable_thinking"] = reasoning_effort != "none"
-
         return ChatParams(
-            chat_template=default_template,
-            chat_template_content_format=default_template_content_format,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
                 extra_kwargs,
             ),
             media_io_kwargs=self.media_io_kwargs,
+            reasoning_effort=reasoning.effort if reasoning is not None else None,
             tool_choice=self.tool_choice if self.tools else None,
             parallel_tool_calls=self.parallel_tool_calls is not False,
         )
@@ -901,6 +889,7 @@ class ResponsesRequest(OpenAIBaseModel):
             top_k=top_k,
             min_p=min_p,
             max_tokens=max_tokens,
+            min_tokens=self.min_tokens,
             logprobs=self.top_logprobs if self.is_include_output_logprobs() else None,
             stop=stop,
             stop_token_ids=self.stop_token_ids,
@@ -1158,34 +1147,6 @@ class ResponsesRequest(OpenAIBaseModel):
             normalized_item["content"] = normalized_content
 
         return normalized_item
-
-    @model_validator(mode="before")
-    @classmethod
-    def check_custom_tool_format(cls, data):
-        if not isinstance(data, dict):
-            return data
-        tools = data.get("tools")
-        if not isinstance(tools, list):
-            return data
-        for tool in tools:
-            if isinstance(tool, dict):
-                tool_dict = tool
-            elif hasattr(tool, "model_dump"):
-                tool_dict = tool.model_dump()
-            else:
-                continue
-            tool_format = tool_dict.get("format")
-            if (
-                tool_dict.get("type") == "custom"
-                and isinstance(tool_format, dict)
-                and tool_format.get("type") == "grammar"
-            ):
-                raise VLLMValidationError(
-                    "Custom tools with a grammar format are not supported; "
-                    "only free-form text custom tools are accepted.",
-                    parameter="tools",
-                )
-        return data
 
     @model_validator(mode="before")
     @classmethod

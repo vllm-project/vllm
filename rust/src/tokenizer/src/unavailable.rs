@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use crate::{Result, Tokenizer, TokenizerError};
+use crate::{AddedTokens, Result, Tokenizer, TokenizerError};
 
 /// The tokenizer of a server that loads none (`--skip-tokenizer-init`) and
 /// serves token IDs only: every text operation fails with
@@ -18,11 +18,12 @@ impl UnavailableTokenizer {
 }
 
 impl Tokenizer for UnavailableTokenizer {
-    fn encode(&self, _text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
-        Err(TokenizerError::Unavailable)
-    }
-
-    fn encode_ordinary(&self, _text: &str) -> Result<Vec<u32>> {
+    fn encode_with(
+        &self,
+        _text: &str,
+        _add_special_tokens: bool,
+        _added_tokens: AddedTokens,
+    ) -> Result<Vec<u32>> {
         Err(TokenizerError::Unavailable)
     }
 
