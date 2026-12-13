@@ -212,7 +212,12 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             vllm_config.parallel_config
         )
         self.is_nvfp4 = kv_cache_spec.kv_quant_mode.is_nvfp4
-        self.use_flashinfer = not self.is_nvfp4 and is_flashinfer_qsa_supported(
+        if self.is_nvfp4 and envs.VLLM_BATCH_INVARIANT:
+            raise RuntimeError("VLLM batch_invariant mode does not cover nvfp4 QSA.")
+        # FlashInfer's sparse prefill plans its split from the batch.
+        self.use_flashinfer = not (
+            self.is_nvfp4 or envs.VLLM_BATCH_INVARIANT
+        ) and is_flashinfer_qsa_supported(
             kv_cache_spec.dtype,
             self.block_size,
             block_topk,
@@ -409,11 +414,19 @@ class Qwen4ExpQSABackend(AttentionBackend):
     def supports_kv_connector(cls) -> bool:
         return False
 
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
 
 class Qwen4ExpQSAHiSparseBackend(Qwen4ExpQSABackend):
     @staticmethod
     def get_builder_cls() -> type[Qwen4ExpQSAHiSparseMetadataBuilder]:
         return Qwen4ExpQSAHiSparseMetadataBuilder
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return False  # run_hisparse_qsa_attention is not covered
 
 
 class Qwen4ExpQSAImpl(
@@ -917,6 +930,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.flashinfer_qsa_supported = (
             index_group is None
             and not self.impl.is_nvfp4
+            and not envs.VLLM_BATCH_INVARIANT
             and is_flashinfer_qsa_supported(
                 self.kv_cache_torch_dtype,
                 self.indexer.compress_ratio,
