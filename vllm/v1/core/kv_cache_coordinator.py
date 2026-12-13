@@ -539,6 +539,8 @@ class KVCacheCoordinator:
         )
         self._finish_prompt(request, processed)
         boundary = round_down(processed, self.scheduler_block_size)
+        # The decode tail stays in plain LRU order: chat templates that drop
+        # reasoning never reuse it, while agent and RL clients replay it.
         if (
             self.retention_interval is not None
             and boundary > request.num_prompt_tokens
