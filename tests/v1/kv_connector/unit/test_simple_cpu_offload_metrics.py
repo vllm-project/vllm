@@ -185,22 +185,21 @@ def test_outcome_labels_match_boundary_store_stats_fields() -> None:
 def test_prom_metrics_registers_tier1_metrics() -> None:
     prom = _make_prom_metrics()
     defs = prom._defs
-    assert set(defs) == {
+    names = {
         SAVE_OUTCOMES,
         LOAD_BLOCKS,
         USED_BLOCKS,
         PENDING_STORE_BLOCKS,
         INFO,
+        MetricName.DRAFT_POOL_LOOKUPS,
+        MetricName.DRAFT_POOL_CUT_TOKENS,
+        MetricName.DRAFT_POOL_BLOCKS,
+        MetricName.DRAFT_POOL_FREE_BLOCKS,
     }
+    assert set(defs) == names
     # The prom class registers literal names (required by the docs
     # generator); they must stay in sync with the emission-side constants.
-    assert {m.kwargs["name"] for m in defs.values()} == {
-        SAVE_OUTCOMES,
-        LOAD_BLOCKS,
-        USED_BLOCKS,
-        PENDING_STORE_BLOCKS,
-        INFO,
-    }
+    assert {m.kwargs["name"] for m in defs.values()} == names
     for metric in defs.values():
         assert metric.kwargs["documentation"]
         assert metric.kwargs["labelnames"][:2] == ["model_name", "engine"]
@@ -220,7 +219,12 @@ def test_prom_metrics_registers_tier1_metrics() -> None:
 
     # mostrecent: multiprocess scrapes expose one series per label set, not
     # one pid-tagged series per writer process.
-    for gauge in (USED_BLOCKS, PENDING_STORE_BLOCKS, INFO):
+    for gauge in (
+        USED_BLOCKS,
+        PENDING_STORE_BLOCKS,
+        INFO,
+        MetricName.DRAFT_POOL_FREE_BLOCKS,
+    ):
         assert defs[gauge].kwargs["multiprocess_mode"] == "mostrecent"
 
 

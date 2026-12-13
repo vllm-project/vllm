@@ -25,6 +25,8 @@ class DmaCopyBackend:
     def __init__(self) -> None:
         self._store_params: BatchMemcpyParams | None = None
         self._load_params: BatchMemcpyParams | None = None
+        self._draft_store_params: BatchMemcpyParams | None = None
+        self._draft_load_params: BatchMemcpyParams | None = None
         self._load_stream: torch.cuda.Stream | None = None
         self._store_stream: torch.cuda.Stream | None = None
         self._queue: queue.SimpleQueue | None = None
@@ -38,6 +40,8 @@ class DmaCopyBackend:
         device: torch.device,
         load_stream: torch.cuda.Stream,
         store_stream: torch.cuda.Stream,
+        draft_gpu_caches: dict[str, torch.Tensor] | None = None,
+        draft_cpu_caches: dict[str, torch.Tensor] | None = None,
     ) -> None:
         self._load_stream = load_stream
         self._store_stream = store_stream
@@ -56,6 +60,20 @@ class DmaCopyBackend:
             load_stream,
             src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
         )
+        if draft_gpu_caches:
+            assert draft_cpu_caches is not None
+            self._draft_store_params = build_params(
+                draft_gpu_caches,
+                draft_cpu_caches,
+                store_stream,
+                src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+            )
+            self._draft_load_params = build_params(
+                draft_cpu_caches,
+                draft_gpu_caches,
+                load_stream,
+                src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
+            )
 
         self._queue = queue.SimpleQueue()
         self._thread = threading.Thread(
@@ -73,9 +91,18 @@ class DmaCopyBackend:
         event_idx: int,
         events_list: list[tuple[int, torch.Event]],
         wait_event: torch.Event | None = None,
+        draft_blocks: tuple[list[int], list[int]] | None = None,
     ) -> None:
         params = self._store_params if is_store else self._load_params
         assert params is not None and self._queue is not None
+        # Draft pool copies share the event, so it completes after both.
+        draft = None
+        if draft_blocks is not None and draft_blocks[0]:
+            draft_params = (
+                self._draft_store_params if is_store else self._draft_load_params
+            )
+            assert draft_params is not None
+            draft = (*draft_blocks, draft_params)
         self._queue.put(
             (
                 src_blocks,
@@ -85,6 +112,7 @@ class DmaCopyBackend:
                 event_idx,
                 events_list,
                 wait_event,
+                draft,
             )
         )
 
@@ -117,11 +145,14 @@ class DmaCopyBackend:
                 event_idx,
                 events_list,
                 wait_event,
+                draft,
             ) = item
             stream = store_stream if is_store else load_stream
             if wait_event is not None:
                 stream.wait_event(wait_event)
             copy_blocks(src_blocks, dst_blocks, params)
+            if draft is not None:
+                copy_blocks(*draft)
             event = torch.Event()
             event.record(stream)
             events_list.append((event_idx, event))
