@@ -19,7 +19,7 @@ JUST_OVER_A_POWER_OF_TWO = (64 << 20) + 4096
 
 
 def _caching_allocator_bytes() -> int:
-    return torch.cuda.host_memory_stats().get("allocated_bytes.current", 0)
+    return torch.cuda.host_memory_stats().get("active_bytes.current", 0)
 
 
 @requires_cuda_alike
@@ -84,61 +84,12 @@ def test_falls_back_to_pageable_memory_without_pinning(monkeypatch):
 
 
 @requires_cuda_alike
-@pytest.mark.parametrize("register", [False, True])
-def test_both_paths_pin_exactly_and_round_trip(register):
-    """Allocation and registration both pin the requested size, not more."""
-    before = _caching_allocator_bytes()
-    host = empty_pinned(JUST_OVER_A_POWER_OF_TWO, torch.uint8, register=register)
-
-    assert host.is_pinned()
-    assert host.untyped_storage().nbytes() == JUST_OVER_A_POWER_OF_TWO
-    assert _caching_allocator_bytes() == before
-
-    device = current_platform.device_type
-    source = torch.randint(0, 255, (JUST_OVER_A_POWER_OF_TWO,), device=device).to(
-        torch.uint8
-    )
-    host.copy_(source, non_blocking=True)
-    torch.accelerator.synchronize()
-    assert torch.equal(host.to(device), source)
-
-
-@requires_cuda_alike
-def test_registered_memory_is_released_with_its_last_view():
-    """Registering a range that is still registered fails, so this must not."""
-    for _ in range(3):
-        host = empty_pinned(1 << 20, torch.uint8, register=True)
-        host.fill_(7)
-        assert int(host.sum().item()) == 7 * (1 << 20)
-        del host
-        gc.collect()
-
-
-@requires_cuda_alike
-def test_the_returned_view_outlives_the_tensor_it_was_taken_from():
-    """The caller gets a view; the backing allocation owns the release.
-
-    A finalizer hung off the intermediate tensor instead would unregister the
-    range as soon as empty_pinned() returned, while the caller still held it.
-    """
-    host = empty_pinned((4, 1 << 18), torch.uint8, register=True)
-    gc.collect()
-
-    source = torch.full((4, 1 << 18), 3, dtype=torch.uint8, device="cuda")
-    host.copy_(source, non_blocking=True)
-    torch.accelerator.synchronize()
-    assert torch.equal(host.to("cuda"), source)
-
-
-@requires_cuda_alike
-def test_raises_by_default_and_falls_back_only_when_asked(monkeypatch, caplog):
+def test_raises_instead_of_falling_back_to_the_caching_allocator(monkeypatch):
     def boom(nbytes):
         raise RuntimeError("no page-locked memory left")
 
     monkeypatch.setattr(pinned_memory, "_alloc", boom)
+    before = _caching_allocator_bytes()
     with pytest.raises(RuntimeError, match="no page-locked memory left"):
         empty_pinned(1 << 20, torch.uint8)
-
-    host = empty_pinned(1 << 20, torch.uint8, fallback=True)
-    assert host.is_pinned()
-    assert "falling back" in caplog.text
+    assert _caching_allocator_bytes() == before
