@@ -456,7 +456,9 @@ class KVCacheCoordinator:
         block_hashes = request.block_hashes
         hash_size = self.block_pool.hash_block_size
         step = self._cache_hit_alignment_tokens
-        if parent not in cache.nodes or cache.nodes[parent].num_tokens >= start:
+        if parent is not None and (
+            parent not in cache.nodes or cache.nodes[parent].num_tokens >= start
+        ):
             parent = None
         for pos in range(start, end + 1, step):
             key = block_hashes[pos // hash_size - 1]

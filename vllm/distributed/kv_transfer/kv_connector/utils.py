@@ -96,9 +96,13 @@ def get_max_offload_tokens(kv_transfer_params: dict[str, Any] | None) -> int | N
 
 def get_offload_candidates(pool: "BlockPool", target: int) -> list["KVCacheBlock"]:
     """Snapshot idle blocks near eviction, counting empty blocks toward the target."""
+    # Allow one extra checkpoint per block for live or shared prefixes.
+    candidates = pool.checkpoint_cache.iter_best_effort_eviction_candidates(
+        max_checkpoints=2 * target
+    )
     target = min(target, pool.get_num_free_blocks())
     free = pool.get_num_uncached_free_blocks(target)
-    return list(islice(pool.checkpoint_cache.iter_eviction_candidates(), target - free))
+    return list(islice(candidates, target - free))
 
 
 def clip_ssm_state_blocks(blocks: list[int], num_spec_blocks: int) -> list[int]:

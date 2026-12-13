@@ -4,7 +4,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from itertools import chain, pairwise
+from itertools import chain, islice, pairwise
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -281,10 +281,16 @@ class CheckpointCache:
             yield from blocks[:start]
             yield from blocks[end:]
 
-    def iter_eviction_candidates(self) -> Iterator[KVCacheBlock]:
-        """Preview idle blocks without retiring checkpoints. Consume before mutation."""
+    def iter_best_effort_eviction_candidates(
+        self, max_checkpoints: int
+    ) -> Iterator[KVCacheBlock]:
+        """Best-effort preview for lazy offloading. Consume before mutation.
+
+        Limit each pass to max_checkpoints entries. A checkpoint can
+        release nothing while its blocks are shared or in use.
+        """
         seen: set[int] = set()
-        for key in self.eviction_order:
+        for key in islice(self.eviction_order, max_checkpoints):
             if isinstance(key, int):
                 yield self.blocks[key]
                 continue
@@ -294,8 +300,12 @@ class CheckpointCache:
                     seen.add(block.block_id)
                     yield block
 
-        # Shared blocks may require retiring several checkpoints.
-        for node in reversed(self.nodes.values()):
+        # Only consider shared blocks after exhausting the eviction queue.
+        if len(self.eviction_order) > max_checkpoints:
+            return
+        for node in islice(reversed(self.nodes.values()), max_checkpoints):
+            if len(node.children) > 1:
+                continue
             for block in chain.from_iterable(node.blocks):
                 if block.ref_cnt or block.block_id in seen:
                     continue

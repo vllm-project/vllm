@@ -64,7 +64,9 @@ EOS_TOKEN_ID = 50256
 def get_free_blocks(pool: BlockPool) -> list[KVCacheBlock]:
     """Return empty blocks followed by idle eviction candidates."""
     free = pool.free_block_queue.get_all_free_blocks()
-    free.extend(pool.checkpoint_cache.iter_eviction_candidates())
+    free.extend(
+        pool.checkpoint_cache.iter_best_effort_eviction_candidates(pool.num_gpu_blocks)
+    )
     return free
 
 

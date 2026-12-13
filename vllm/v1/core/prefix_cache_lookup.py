@@ -7,13 +7,7 @@ from collections.abc import Sequence
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
-from vllm.v1.core.single_type_kv_cache_manager import (
-    ChunkedLocalAttentionManager,
-    DFlashSlidingWindowManager,
-    FullAttentionManager,
-    MambaManager,
-    SlidingWindowManager,
-)
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import PrefixLookupGroup
 
 
@@ -104,16 +98,12 @@ def get_first_required_block(
 ) -> int:
     """Return the first block needed to resume at the cache hit position."""
     config, block_size, _ = group
-    params = config.params
-    if isinstance(params, DFlashSlidingWindowManager.Params):
-        reach = config.manager_cls.sliding_window_reach(config)
-        return max(0, num_request_tokens - reach) // block_size
-    if isinstance(params, SlidingWindowManager.Params):
-        return max(0, hit_length - max(1, params.sliding_window - 1)) // block_size
-    if isinstance(params, ChunkedLocalAttentionManager.Params):
-        return round_down(hit_length, params.attention_chunk_size) // block_size
-    assert isinstance(params, MambaManager.Params)
-    return (hit_length - 1) // block_size
+    history = config.manager_cls.get_required_history(
+        config.params, hit_length, num_request_tokens
+    )
+    if not history:
+        return cdiv(hit_length, block_size)
+    return max(0, hit_length - history) // block_size
 
 
 def find_common_state_hit(

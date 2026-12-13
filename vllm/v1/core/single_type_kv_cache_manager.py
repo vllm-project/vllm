@@ -86,6 +86,17 @@ class SingleTypeKVCacheManager:
         return 0
 
     @classmethod
+    def get_required_history(
+        cls, params: Params, hit_length: int, num_request_tokens: int
+    ) -> int:
+        """Tokens immediately before a prefix hit that must be cached to resume.
+
+        A window may extend past the start of the request. Zero means the
+        remaining prefill supplies all the history this group needs.
+        """
+        return hit_length
+
+    @classmethod
     def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:
         """Whether layers with these layouts can share one block table, given
         they already share this manager's policy, block size and DCP sharding."""
@@ -1006,6 +1017,22 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         launch both writes and reads across requests (Inkling's short-conv
         taps) cannot: such a request waits a step, as with Mamba."""
 
+        @property
+        def window_reach(self) -> int:
+            return self.sliding_window - 1 + self.extra_retained_tokens
+
+    @classmethod
+    def get_required_history(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        assert isinstance(params, SlidingWindowManager.Params)
+        # Match the last block even for a one-token window. Local hits
+        # don't need the extra history kept for speculative re-prefill.
+        return max(1, params.sliding_window - 1)
+
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
         params = config.params
@@ -1022,7 +1049,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
     def sliding_window_reach(cls, config: ManagerConfig) -> int:
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
-        return params.sliding_window - 1 + params.extra_retained_tokens
+        return params.window_reach
 
     @classmethod
     def max_admission_blocks(
@@ -1041,13 +1068,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # are kept alive below the window for multi-module spec decoding.
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
-        num_tokens = min(
-            params.sliding_window
-            - 1
-            + params.extra_retained_tokens
-            + max_in_flight_tokens,
-            max_model_len,
-        )
+        num_tokens = min(params.window_reach + max_in_flight_tokens, max_model_len)
         # +1 because the sliding window may not start from the beginning of
         # the block. E.g. block size 4 and num_token 4 needs two blocks
         # [XXCD][EF] to store the 6-token window [CDEF].
@@ -1285,6 +1306,18 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             )
 
     @classmethod
+    def get_required_history(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        assert isinstance(params, DFlashSlidingWindowManager.Params)
+        # Draft attention first reads KV after the remaining prefill.
+        remaining_prefill = num_request_tokens - hit_length
+        return max(0, params.window_reach - remaining_prefill)
+
+    @classmethod
     def max_admission_blocks(
         cls,
         config: ManagerConfig,
@@ -1516,6 +1549,16 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
         attention_chunk_size: int
 
     @classmethod
+    def get_required_history(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        assert isinstance(params, ChunkedLocalAttentionManager.Params)
+        return hit_length % params.attention_chunk_size
+
+    @classmethod
     def max_admission_blocks(
         cls,
         config: ManagerConfig,
@@ -1612,6 +1655,16 @@ class MambaManager(SingleTypeKVCacheManager):
         prefill_chunk_alignment: int = 1
 
     block_table_token_alignment: ClassVar[int | None] = None
+
+    @classmethod
+    def get_required_history(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        # Only the state of the last computed token is needed.
+        return 1
 
     @classmethod
     def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:

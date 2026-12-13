@@ -93,15 +93,23 @@ from .utils import (
 pytestmark = pytest.mark.cpu_test
 
 
-def _swa_layer(sliding_window: int, **spec_kwargs) -> KVCacheLayerConfig:
-    return sliding_window_layer(AttentionSpec(**spec_kwargs), sliding_window)
+def _attention_spec(
+    block_size: int, dtype: torch.dtype = torch.float32
+) -> AttentionSpec:
+    return AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=dtype
+    )
+
+
+def _swa_layer(block_size: int, sliding_window: int) -> KVCacheLayerConfig:
+    return sliding_window_layer(_attention_spec(block_size), sliding_window)
 
 
 def _dflash_layer(
-    sliding_window: int, num_speculative_tokens: int, **spec_kwargs
+    block_size: int, sliding_window: int, num_speculative_tokens: int
 ) -> KVCacheLayerConfig:
     return DFlashSlidingWindowManager.layer_config(
-        AttentionSpec(**spec_kwargs),
+        _attention_spec(block_size),
         sliding_window=sliding_window,
         num_speculative_tokens=num_speculative_tokens,
     )
@@ -207,17 +215,7 @@ def make_kv_cache_config(block_size: int, num_blocks: int) -> KVCacheConfig:
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            )
-        ],
+        kv_cache_groups=[new_kv_cache_group(["layer"], _attention_spec(block_size))],
     )
 
 
@@ -231,12 +229,7 @@ def make_hisparse_kv_cache_config(
     transfer_device_cache: bool = False,
     num_device_groups: int = 1,
 ) -> KVCacheConfig:
-    source_spec = AttentionSpec(
-        block_size=HISPARSE_BLOCK_SIZE,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
-    )
+    source_spec = _attention_spec(HISPARSE_BLOCK_SIZE)
     groups = [
         new_kv_cache_group(
             ["source"],
@@ -2347,11 +2340,7 @@ def make_kv_cache_config_hybrid_model(
 ) -> KVCacheConfig:
     if second_spec_type == "sliding_window":
         second_spec = _swa_layer(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-            sliding_window=sliding_window_blocks * block_size,
+            block_size, sliding_window=sliding_window_blocks * block_size
         )
     elif second_spec_type == "mamba":
         second_spec = _mamba_layer(
@@ -2365,73 +2354,9 @@ def make_kv_cache_config_hybrid_model(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer1"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            ),
-            new_kv_cache_group(
-                ["layer2"],
-                second_spec,
-            ),
-            new_kv_cache_group(
-                ["layer3"],
-                second_spec,
-            ),
-        ],
-    )
-
-
-def make_kv_cache_config_three_types(
-    block_size: int, num_blocks: int, third_spec_type: str = "mamba"
-) -> KVCacheConfig:
-    if third_spec_type == "mamba":
-        third_spec = _mamba_layer(
-            block_size=block_size,
-            shapes=((1, 1),),
-            dtypes=(torch.float32,),
-            enable_prefix_caching=True,
-        )
-    elif third_spec_type == "sliding_window":
-        third_spec = _swa_layer(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-            sliding_window=4 * block_size,
-        )
-
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer1"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            ),
-            new_kv_cache_group(
-                ["layer2"],
-                _swa_layer(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=2 * block_size,
-                ),
-            ),
-            new_kv_cache_group(
-                ["layer3"],
-                third_spec,
-            ),
+            new_kv_cache_group(["layer1"], _attention_spec(block_size)),
+            new_kv_cache_group(["layer2"], second_spec),
+            new_kv_cache_group(["layer3"], second_spec),
         ],
     )
 
@@ -2450,15 +2375,7 @@ def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded):
         num_blocks=64,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            new_kv_cache_group(
-                ["target_mla"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            ),
+            new_kv_cache_group(["target_mla"], _attention_spec(block_size)),
             new_kv_cache_group(
                 ["draft_mla"],
                 MLAAttentionSpec(
@@ -2961,25 +2878,10 @@ def _make_hybrid_kv_cache_config(
 
     """
     spec_map = {
-        "full": lambda: AttentionSpec(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-        ),
-        "sliding_window": lambda: _swa_layer(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-            sliding_window=2 * block_size,
-        ),
+        "full": lambda: _attention_spec(block_size),
+        "sliding_window": lambda: _swa_layer(block_size, sliding_window=2 * block_size),
         "sliding_window_large": lambda: _swa_layer(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-            sliding_window=4 * block_size,
+            block_size, sliding_window=4 * block_size
         ),
         "mamba": lambda: _mamba_layer(
             block_size=block_size,
@@ -3222,9 +3124,7 @@ def test_sliding_window_same_step_hits(same_step_hits: bool):
     windows (the default) take the hit at once; a state one launch writes and
     reads (`same_step_hits=False`, Inkling's short conv) waits a step."""
     block_size = 16
-    spec = AttentionSpec(
-        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
-    )
+    spec = _attention_spec(block_size)
     kv_cache_config = KVCacheConfig(
         num_blocks=30,
         kv_cache_tensors=[],
@@ -3271,9 +3171,7 @@ def test_sliding_window_same_step_duplicate_keeps_warm_hit():
     warm block, a hit on the warm block still proceeds while a hit on the
     same-step duplicate waits a step."""
     block_size = 16
-    spec = AttentionSpec(
-        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
-    )
+    spec = _attention_spec(block_size)
     kv_cache_config = KVCacheConfig(
         num_blocks=40,
         kv_cache_tensors=[],
@@ -4636,7 +4534,9 @@ def test_block_stored_event_group_idx(group_id: int):
     num_tokens = block_size * 2
 
     manager = make_kv_cache_manager(
-        make_kv_cache_config_three_types(block_size, num_blocks=5),
+        _make_hybrid_kv_cache_config(
+            block_size, 5, ["full", "sliding_window", "mamba"]
+        ),
         max_model_len=8192,
         enable_caching=True,
         enable_kv_cache_events=True,
@@ -4764,24 +4664,10 @@ def test_block_stored_event_group_idx_multiple_groups():
             num_blocks=5,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                new_kv_cache_group(
-                    ["layer1"],
-                    AttentionSpec(
-                        block_size=block_size,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype=torch.float32,
-                    ),
-                ),
+                new_kv_cache_group(["layer1"], _attention_spec(block_size)),
                 new_kv_cache_group(
                     ["layer2"],
-                    _swa_layer(
-                        block_size=block_size,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype=torch.float32,
-                        sliding_window=128,
-                    ),
+                    _swa_layer(block_size, sliding_window=128),
                 ),
             ],
         ),
@@ -5335,25 +5221,14 @@ def test_mamba_partial_hit_requires_matching_lookahead_tokens(
 def test_hash_lookahead_grouped_swa_siblings_use_same_cache_mask():
     """Equal-spec SWA groups retain the same hash-ready segment tails."""
     block_size = 8
-    swa_spec = _swa_layer(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
-        sliding_window=block_size,
-    )
+    swa_spec = _swa_layer(block_size, sliding_window=block_size)
     kv_cache_config = KVCacheConfig(
         num_blocks=100,
         kv_cache_tensors=[],
         kv_cache_groups=[
             new_kv_cache_group(
                 ["full"],
-                AttentionSpec(
-                    block_size=4 * block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float16,
-                ),
+                _attention_spec(4 * block_size, torch.float16),
             ),
             new_kv_cache_group(["swa_main"], swa_spec),
             new_kv_cache_group(["swa_mtp"], swa_spec),
@@ -5391,40 +5266,30 @@ def test_hash_lookahead_grouped_swa_siblings_use_same_cache_mask():
     assert num_computed_tokens == 8 * block_size
 
 
-def test_different_block_size():
-    block_size = 16
-    # full attention and sliding window attention layers have the same page size:
-    # (32 tokens/block * float16 token, vs. 16 tokens/block * float32 token)
-    kv_cache_config = KVCacheConfig(
+def _make_full_swa_manager(
+    block_size: int, *, full_block_size: int, sliding_window: int, **kwargs
+) -> KVCacheManager:
+    config = KVCacheConfig(
         num_blocks=100,
         kv_cache_tensors=[],
         kv_cache_groups=[
             new_kv_cache_group(
-                ["layer1"],
-                AttentionSpec(
-                    block_size=block_size * 2,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float16,
-                ),
+                ["layer1"], _attention_spec(full_block_size, torch.float16)
             ),
-            new_kv_cache_group(
-                ["layer2"],
-                _swa_layer(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=2 * block_size,
-                ),
-            ),
+            new_kv_cache_group(["layer2"], _swa_layer(block_size, sliding_window)),
         ],
     )
-    manager = make_kv_cache_manager(
-        kv_cache_config=kv_cache_config,
-        max_model_len=8192,
-        enable_caching=True,
-        hash_block_size=block_size,
+    return make_kv_cache_manager(
+        config, max_model_len=8192, hash_block_size=block_size, **kwargs
+    )
+
+
+def test_different_block_size():
+    block_size = 16
+    # full attention and sliding window attention layers have the same page size:
+    # (32 tokens/block * float16 token, vs. 16 tokens/block * float32 token)
+    manager = _make_full_swa_manager(
+        block_size, full_block_size=2 * block_size, sliding_window=2 * block_size
     )
 
     # 10 blocks of 16 tokens each. Token ids are not strictly aligned for each block.
@@ -5475,36 +5340,8 @@ def test_hybrid_cache_blocks_swa_tail_window_only():
     # tail = ceil(7/8) = 1; per_segment = 32/8 = 4.
     # Per-segment template = [F, F, F, T]; only the last SWA block in each
     # 32-token segment ends up in the prefix-cache hash map.
-    kv_cache_config = KVCacheConfig(
-        num_blocks=100,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer1"],
-                AttentionSpec(
-                    block_size=4 * block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float16,
-                ),
-            ),
-            new_kv_cache_group(
-                ["layer2"],
-                _swa_layer(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=block_size,
-                ),
-            ),
-        ],
-    )
-    manager = make_kv_cache_manager(
-        kv_cache_config=kv_cache_config,
-        max_model_len=8192,
-        enable_caching=True,
-        hash_block_size=block_size,
+    manager = _make_full_swa_manager(
+        block_size, full_block_size=4 * block_size, sliding_window=block_size
     )
 
     # 8 hash-blocks of 8 tokens (64 tokens, two lcm-aligned segments).
@@ -5548,25 +5385,10 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
         num_blocks=64,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer1"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            ),
+            new_kv_cache_group(["layer1"], _attention_spec(block_size)),
             new_kv_cache_group(
                 ["draft"],
-                _dflash_layer(
-                    sliding_window=8,
-                    num_speculative_tokens=2,
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
+                _dflash_layer(block_size, sliding_window=8, num_speculative_tokens=2),
             ),
         ],
     )
@@ -5624,36 +5446,8 @@ def test_hybrid_cache_blocks_clamped_to_lcm():
     on the LRU list that could otherwise return to the free pool."""
     block_size = 16
     # Full attn block_size=32, SWA block_size=16 -> lcm=32.
-    kv_cache_config = KVCacheConfig(
-        num_blocks=100,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer1"],
-                AttentionSpec(
-                    block_size=block_size * 2,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float16,
-                ),
-            ),
-            new_kv_cache_group(
-                ["layer2"],
-                _swa_layer(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=2 * block_size,
-                ),
-            ),
-        ],
-    )
-    manager = make_kv_cache_manager(
-        kv_cache_config=kv_cache_config,
-        max_model_len=8192,
-        enable_caching=True,
-        hash_block_size=block_size,
+    manager = _make_full_swa_manager(
+        block_size, full_block_size=2 * block_size, sliding_window=2 * block_size
     )
 
     # 7 hash-blocks of 16 tokens (112 tokens). With lcm=32 the clamp truncates
@@ -5686,36 +5480,10 @@ def test_hybrid_cache_blocks_clamped_to_lcm():
 def test_hybrid_local_kv_retention_interval_aligns_in_manager():
     """Verify fixed intervals retain sparse tails plus the latest replay tail."""
     block_size = 8
-    kv_cache_config = KVCacheConfig(
-        num_blocks=100,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer1"],
-                AttentionSpec(
-                    block_size=4 * block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float16,
-                ),
-            ),
-            new_kv_cache_group(
-                ["layer2"],
-                _swa_layer(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=block_size,
-                ),
-            ),
-        ],
-    )
-    manager = make_kv_cache_manager(
-        kv_cache_config=kv_cache_config,
-        max_model_len=8192,
-        enable_caching=True,
-        hash_block_size=block_size,
+    manager = _make_full_swa_manager(
+        block_size,
+        full_block_size=4 * block_size,
+        sliding_window=block_size,
         retention_interval=64,
     )
 
@@ -5758,37 +5526,11 @@ def test_hybrid_local_kv_retention_interval_rejects_invalid(interval, expected_m
     """A retention interval that is negative or not a multiple of
     scheduler_block_size errors out at construction time."""
     block_size = 8
-    kv_cache_config = KVCacheConfig(
-        num_blocks=100,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer1"],
-                AttentionSpec(
-                    block_size=4 * block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float16,
-                ),
-            ),
-            new_kv_cache_group(
-                ["layer2"],
-                _swa_layer(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=block_size,
-                ),
-            ),
-        ],
-    )
     with pytest.raises(ValueError, match=expected_match):
-        make_kv_cache_manager(
-            kv_cache_config=kv_cache_config,
-            max_model_len=8192,
-            enable_caching=True,
-            hash_block_size=block_size,
+        _make_full_swa_manager(
+            block_size,
+            full_block_size=4 * block_size,
+            sliding_window=block_size,
             retention_interval=interval,
         )
 
@@ -5871,34 +5613,13 @@ def test_hybrid_local_kv_retention_interval_survives_recycling():
             ),
             new_kv_cache_group(
                 ["swa"],
-                _swa_layer(
-                    block_size=16 * hash_block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=512,
-                ),
+                _swa_layer(16 * hash_block_size, sliding_window=512),
             ),
             new_kv_cache_group(
                 ["c128"],
-                _swa_layer(
-                    block_size=2 * hash_block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=128,
-                ),
+                _swa_layer(2 * hash_block_size, sliding_window=128),
             ),
-            new_kv_cache_group(
-                ["c4"],
-                _swa_layer(
-                    block_size=hash_block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=8,
-                ),
-            ),
+            new_kv_cache_group(["c4"], _swa_layer(hash_block_size, sliding_window=8)),
         ],
     )
     manager = make_kv_cache_manager(
@@ -5938,36 +5659,10 @@ def test_hybrid_local_kv_retention_interval_survives_recycling():
 def test_hybrid_local_kv_retention_latest_only_reuses_replay_boundary():
     """Latest-only retention keeps the resend and the extension boundaries."""
     block_size = 8
-    kv_cache_config = KVCacheConfig(
-        num_blocks=100,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer1"],
-                AttentionSpec(
-                    block_size=4 * block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float16,
-                ),
-            ),
-            new_kv_cache_group(
-                ["layer2"],
-                _swa_layer(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=block_size,
-                ),
-            ),
-        ],
-    )
-    manager = make_kv_cache_manager(
-        kv_cache_config=kv_cache_config,
-        max_model_len=8192,
-        enable_caching=True,
-        hash_block_size=block_size,
+    manager = _make_full_swa_manager(
+        block_size,
+        full_block_size=4 * block_size,
+        sliding_window=block_size,
         retention_interval=0,
     )
 
@@ -6024,22 +5719,11 @@ def test_hybrid_local_kv_retention_mtp_reuses_latest_boundary():
         kv_cache_groups=[
             new_kv_cache_group(
                 ["full"],
-                AttentionSpec(
-                    block_size=4 * block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float16,
-                ),
+                _attention_spec(4 * block_size, torch.float16),
             ),
             new_kv_cache_group(
                 ["swa_mtp"],
-                _swa_layer(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=block_size,
-                ),
+                _swa_layer(block_size, sliding_window=block_size),
             ),
         ],
     )
@@ -6089,15 +5773,7 @@ def test_hybrid_mamba_retention_mtp_resend_of_aligned_prompt():
         num_blocks=100,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            new_kv_cache_group(
-                ["full"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float16,
-                ),
-            ),
+            new_kv_cache_group(["full"], _attention_spec(block_size, torch.float16)),
             new_kv_cache_group(
                 ["mamba_mtp"],
                 _mamba_layer(
@@ -6297,24 +5973,10 @@ def test_can_fit_full_sequence_swa_cap_admits_long_prompt(make_layer, num_blocks
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer_full"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            ),
+            new_kv_cache_group(["layer_full"], _attention_spec(block_size)),
             new_kv_cache_group(
                 ["layer_swa"],
-                make_layer(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=sliding_window,
-                ),
+                make_layer(block_size, sliding_window=sliding_window),
             ),
         ],
     )
@@ -6347,17 +6009,7 @@ def test_full_sequence_admission_reserves_device_blocks_for_immediate_chunk(
     config = KVCacheConfig(
         num_blocks=11,  # Ten usable blocks after the null block.
         kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            )
-        ],
+        kv_cache_groups=[new_kv_cache_group(["layer"], _attention_spec(block_size))],
     )
     manager = make_kv_cache_manager(
         config, max_model_len=128, enable_caching=True, hash_block_size=block_size
@@ -6388,24 +6040,10 @@ def test_can_fit_full_sequence_full_attention_still_gates_oversized():
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer_full"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            ),
+            new_kv_cache_group(["layer_full"], _attention_spec(block_size)),
             new_kv_cache_group(
                 ["layer_swa"],
-                _swa_layer(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=sliding_window,
-                ),
+                _swa_layer(block_size, sliding_window=sliding_window),
             ),
         ],
     )
@@ -6629,36 +6267,8 @@ def test_swa_free_split_keeps_cached_tail_ahead_of_scratch():
     and keep its cached checkpoint blocks at the back (retained for prefix
     hits). This split is always-on, independent of the retention interval."""
     block_size = 8
-    kv_cache_config = KVCacheConfig(
-        num_blocks=100,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer1"],
-                AttentionSpec(
-                    block_size=4 * block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float16,
-                ),
-            ),
-            new_kv_cache_group(
-                ["layer2"],
-                _swa_layer(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=block_size,
-                ),
-            ),
-        ],
-    )
-    manager = make_kv_cache_manager(
-        kv_cache_config=kv_cache_config,
-        max_model_len=8192,
-        enable_caching=True,
-        hash_block_size=block_size,
+    manager = _make_full_swa_manager(
+        block_size, full_block_size=4 * block_size, sliding_window=block_size
     )
 
     token_ids = [i for i in range(16) for _ in range(block_size)]
@@ -6714,13 +6324,7 @@ def _make_pure_swa_manager(block_size, sliding_window, num_blocks=100, **kwargs)
         kv_cache_groups=[
             new_kv_cache_group(
                 ["layer"],
-                _swa_layer(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=sliding_window,
-                ),
+                _swa_layer(block_size, sliding_window=sliding_window),
             ),
         ],
     )
@@ -7363,13 +6967,7 @@ def test_swa_reachable_block_mask_final_partial_segment():
     """Only a final SWA horizon makes its incomplete segment tail reachable."""
     from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
-    spec = _swa_layer(
-        block_size=4,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
-        sliding_window=16,
-    )
+    spec = _swa_layer(4, sliding_window=16)
     start_block = 243
     end_block = 250
 
@@ -7398,13 +6996,7 @@ def test_swa_reachable_block_mask_pins_shared_prefix():
     block_size = 16
 
     def retained(retention, boundary, window, end_block=16):
-        spec = _swa_layer(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-            sliding_window=window,
-        )
+        spec = _swa_layer(block_size, sliding_window=window)
         boundaries = [255]  # replay boundary (num_prompt 256 - 1)
         if boundary:
             boundaries.append(boundary)
@@ -7444,13 +7036,7 @@ def test_swa_reachable_block_mask_with_dcp_scaling():
     sliding_window = 32  # need = cdiv(31, 16) = 2
 
     def get_mask(dcp_world_size):
-        spec = _swa_layer(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-            sliding_window=sliding_window,
-        )
+        spec = _swa_layer(block_size, sliding_window=sliding_window)
         m = SlidingWindowManager.reachable_block_mask(
             start_block=0,
             end_block=16,
@@ -7499,13 +7085,7 @@ def test_swa_reachable_block_mask_sub_block_alignment_is_dense(
     must fall back to dense (None) rather than raise."""
     from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
-    spec = _swa_layer(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
-        sliding_window=32,
-    )
+    spec = _swa_layer(block_size, sliding_window=32)
 
     mask = SlidingWindowManager.reachable_block_mask(
         start_block=0,
@@ -7867,7 +7447,8 @@ def test_evict_old_checkpoint_reclaims_only_its_exclusive_blocks(offloaded):
     allocated = pool.get_new_blocks(count)
     assert all(pool.get_cached_block(h, [1]) is None for h in hashes[:2])
     assert pool.get_cached_block(hashes[4], [0, 1, 2]) == leaf
-    candidate = next(pool.checkpoint_cache.iter_eviction_candidates())
+    preview = pool.checkpoint_cache.iter_best_effort_eviction_candidates
+    candidate = next(preview(1))
     allocated.extend(pool.get_new_blocks(1))
     assert allocated[-1] is candidate
     assert len({b.block_id for b in allocated}) == count + 1
@@ -7983,6 +7564,29 @@ def test_checkpoint_reuse_refreshes_only_the_matched_prefix(groups):
     assert pool.get_cached_block(other.block_hashes[0], [0]) is None
     assert manager.get_computed_blocks(reuse)[1] == 32
     assert pool.get_cached_block(original.block_hashes[0], [len(groups) - 1])
+
+
+def test_lazy_offload_previews_queued_checkpoints_before_ancestors():
+    manager = _make_hybrid_manager(["full", "sliding_window"])
+    request = make_request("prompt", list(range(32)), 16, sha256)
+    other = make_request("other", [99] * 16, 16, sha256)
+    _run_finished_request(manager, request, [16, 32])
+    _run_finished_request(manager, other, [16])
+
+    pool = manager.block_pool
+    cache = pool.checkpoint_cache
+    # The first checkpoint was just reused. Its child and the other
+    # request should be evicted before it.
+    cache.touch(request.block_hashes[0])
+    preview = cache.iter_best_effort_eviction_candidates
+    assert len(list(preview(1))) == 2
+    candidates = list(preview(2))
+    assert len(candidates) == 4
+    assert len(list(preview(4))) == 6
+    held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
+    evicted = pool.get_new_blocks(4)
+    assert candidates == evicted
+    pool.free_blocks(held + evicted)
 
 
 def test_checkpoint_eviction_refills_free_queue():
@@ -8319,6 +7923,8 @@ def test_evict_preserves_live_branch_children_under_pressure():
     assert len(cache.nodes[root_key].children) == 2
     root_state = pool.get_cached_block(root_key, [1])
     assert root_state is not None and root_state[0].ref_cnt == 0
+    # Both leaves are in use. The preview must stop before their shared parent.
+    assert not list(cache.iter_best_effort_eviction_candidates(pool.num_gpu_blocks))
 
     num_uncached = pool.get_num_uncached_free_blocks(pool.num_gpu_blocks)
     allocated = pool.get_new_blocks(num_uncached + 1)
