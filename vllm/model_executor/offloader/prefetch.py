@@ -21,7 +21,7 @@ import torch.nn as nn
 import vllm.model_executor.offloader.prefetch_ops  # noqa: F401
 from vllm.logger import init_logger
 from vllm.model_executor.offloader.base import BaseOffloader, should_pin_memory
-from vllm.utils.pinned_memory import empty_pinned
+from vllm.utils.host_memory import empty_pinned
 from vllm.utils.torch_utils import get_dtype_size
 
 logger = init_logger(__name__)
@@ -694,7 +694,9 @@ class _CpuParamOffloader(_BaseParamOffloader):
         to overwrite the GPU buffer while the compute stream still reads it.
 
         This method ensures _cpu_storage always uses pinned memory when
-        available, re-pinning if necessary.
+        available, re-pinning if necessary. It must not run after CUDA graph
+        capture: a graph keeps the old buffer's address, and that buffer is
+        freed when replaced.
         """
         param = self._param
 

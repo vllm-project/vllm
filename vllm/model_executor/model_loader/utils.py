@@ -36,8 +36,8 @@ from vllm.platforms import current_platform
 from vllm.preload.protocol import check_ipc_quant_support
 from vllm.preload.utils import is_draft_model_cacheable
 from vllm.tracing import instrument
+from vllm.utils.host_memory import empty_pinned
 from vllm.utils.mem_utils import format_gib, release_device_memory_under_pressure
-from vllm.utils.pinned_memory import empty_pinned
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import (
     set_default_torch_dtype,
@@ -321,8 +321,8 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
             if name in cpu_params:
                 if use_pin_memory and p.data.layout == torch.strided:
                     # empty_like's layout: dense, even for a padded source.
-                    layout = torch.empty_like(p.data, device="meta").stride()
-                    cpu_data = empty_pinned(p.data.size(), p.data.dtype, stride=layout)
+                    stride = torch.empty_like(p.data, device="meta").stride()
+                    cpu_data = empty_pinned(p.data.size(), p.data.dtype, stride=stride)
                 else:
                     cpu_data = torch.empty_like(
                         p.data, device="cpu", pin_memory=use_pin_memory
