@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 from collections.abc import Callable
+from typing import Any
 
 import pandas as pd
 import pybase64 as base64
@@ -742,7 +743,7 @@ def test_resume_reset_failure_preserves_unvisited_completed_results(
     sequence = tmp_path / "resets"
     sequence.write_text("false\ntrue\n")
     output = tmp_path / "results"
-    kwargs = dict(
+    kwargs: dict[str, Any] = dict(
         serve_cmd=[
             str(script),
             "serve",
@@ -1338,7 +1339,7 @@ def test_reset_authorization_matches_python_cli_options(
             result = await asyncio.to_thread(
                 subprocess.run, command, capture_output=True, text=True, timeout=60
             )
-            assert result.returncode == 0, result.stdout + result.stderr
+            assert result.returncode == 0, f"{result.stdout}{result.stderr}"
             server = ServerProcess(
                 ["vllm", "serve", "stub", "--port", str(managed.port)],
                 [],
