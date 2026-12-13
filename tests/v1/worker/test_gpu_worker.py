@@ -545,9 +545,14 @@ def test_startup_plan_fingerprint_sensitivity(plan_env):
         assert base != fp(_plan_worker().vllm_config, 0, 1)
 
 
+def _record_plan(worker, kv_bytes):
+    """One profiling boot: look a plan up, then save this boot's result."""
+    maybe_save_startup_plan(worker, maybe_apply_startup_plan(worker), kv_bytes)
+
+
 def test_startup_plan_apply_gate(plan_env):
     """Only a fingerprint-matching, memory-safe plan is ever applied."""
-    maybe_save_startup_plan(_plan_worker(), 50 * GiB_bytes)
+    _record_plan(_plan_worker(), 50 * GiB_bytes)
 
     applied = _plan_worker()
     maybe_apply_startup_plan(applied)
@@ -568,7 +573,7 @@ def test_startup_plan_apply_gate(plan_env):
 def test_startup_plan_rejects_budget_recorded_before_aux_capture(plan_env):
     """Ignore an old-schema budget even when the fingerprint matches."""
     worker = _plan_worker()
-    maybe_save_startup_plan(worker, 1024)
+    _record_plan(worker, 1024)
     fingerprint = startup_plan.compute_plan_fingerprint(worker.vllm_config, 0, 1)
     path = startup_plan._plan_path(fingerprint)
     with open(path) as f:
@@ -580,6 +585,26 @@ def test_startup_plan_rejects_budget_recorded_before_aux_capture(plan_env):
     maybe_apply_startup_plan(worker)
 
     assert worker.cache_config.kv_cache_memory_bytes is None
+
+
+def test_startup_plan_saved_under_the_fingerprint_it_was_looked_up_by(plan_env):
+    """Profiling and CUDA graph capture resolve config fields that the
+    fingerprint hashes, such as the CUDA graph mode; the next boot must still
+    find the plan."""
+    first = _plan_worker()
+    fingerprint = maybe_apply_startup_plan(first)
+    first.vllm_config.compile_factors = lambda: {"id": "resolved during boot"}
+    maybe_save_startup_plan(first, fingerprint, 50 * GiB_bytes)
+
+    second = _plan_worker()
+    maybe_apply_startup_plan(second)
+    assert second.cache_config.kv_cache_memory_bytes == 50 * GiB_bytes
+
+
+def test_startup_plan_not_saved_when_disabled(plan_env, monkeypatch, tmp_path):
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "0")
+    _record_plan(_plan_worker(), 50 * GiB_bytes)
+    assert not (tmp_path / "startup_plan").exists()
 
 
 # Memory accounting of the profiling run (Worker.determine_available_memory).
