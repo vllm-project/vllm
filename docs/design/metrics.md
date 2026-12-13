@@ -304,7 +304,13 @@ every 5 seconds with some key metrics:
   seconds
 - The number of new tokens generated per second over the past 5
   seconds
-- The prefix cache hit rate over the most recent 1k kv-cache block queries
+- The prefix cache hit rate, calculated as hits divided by queried tokens
+  over a rolling window of recent requests
+
+With `--aggregate-engine-logging`, the Python API server shares this window
+across data-parallel engines. After a prefix cache reset, each engine's
+next report clears only that engine's earlier samples. An idle engine's
+old samples can remain in the log until it reports the reset.
 
 ### Metrics Publishing - Prometheus
 
