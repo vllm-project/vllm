@@ -776,8 +776,14 @@ async def test_layerwise_rejects_incompatible_handshake_before_copy(
         remote = msgspec.structs.replace(
             remote, protocol_version=version, requires_draft_context_kv=needs_draft
         )
-        with pytest.raises(ValueError, match=error):
-            await worker.send_kv_to_decode(b"decode", AsyncMock(), remote)
+        sock = AsyncMock()
+        await worker.send_kv_to_decode(b"decode", sock, remote)
+        _, payload = sock.send_multipart.call_args.args[0]
+        response = msgspec.msgpack.decode(payload, type=MooncakeXferResponse)
+        assert response.status == MooncakeXferResponseStatus.ERROR
+        assert response.err_msg is not None
+        assert error in response.err_msg
+        assert response.failures_settled
         assert not torch.any(destination)
 
 

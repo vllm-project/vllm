@@ -747,7 +747,11 @@ class MooncakeLayerwiseRequestHandler:
                     (identity, self._worker._encoder.encode(response))
                 )
                 return
-            layers = worker._prepare_layerwise_regions(meta)
+            try:
+                layers = worker._prepare_layerwise_regions(meta)
+            except (ValueError, RuntimeError, OverflowError) as exc:
+                await worker._reject_transfer(identity, sock, str(exc))
+                return
             remote_kv_cache_names: dict[int, list[str]] = {}
             for name in layers:
                 remote_kv_cache_names.setdefault(
@@ -819,6 +823,7 @@ class MooncakeLayerwiseRequestHandler:
                 ok_reqs=[req_id] if error is None else None,
                 err_reqs=[req_id] if error is not None else None,
                 err_msg=error,
+                failures_settled=True,
                 layout_id=batch.layout_id,
             )
             await batch.sock.send_multipart(
@@ -2167,11 +2172,25 @@ class MooncakeConnectorWorker:
         metadata = self._xfer_meta_decoder.decode(metadata_bytes)
         await self.send_kv_to_decode(identity, sock, metadata)
 
+    async def _reject_transfer(
+        self, identity: bytes, sock: zmq.asyncio.Socket, reason: str
+    ) -> None:
+        """Reject a pull before any writes have been scheduled."""
+        response = MooncakeXferResponse(
+            status=MooncakeXferResponseStatus.ERROR,
+            err_msg=reason,
+            failures_settled=True,
+        )
+        await sock.send_multipart((identity, self._encoder.encode(response)))
+
     async def send_kv_to_decode(
         self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
     ):
         if meta.protocol_version != int(self._layerwise):
-            raise ValueError("Mooncake peers must use the same transfer_mode")
+            await self._reject_transfer(
+                identity, sock, "Mooncake peers must use the same transfer_mode"
+            )
+            return
         if self._layerwise:
             await self._layerwise_request_handler.receive_decode_ready(
                 identity, sock, meta
@@ -2191,11 +2210,7 @@ class MooncakeConnectorWorker:
                 f"{self.tp_rank}; expected one of {remote_tp_ranks}."
             )
             logger.error(msg)
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.ERROR,
-                err_msg=msg,
-            )
-            await sock.send_multipart((identity, self._encoder.encode(response)))
+            await self._reject_transfer(identity, sock, msg)
             return
         if meta.layout_id and not meta.regions:
             stored = self._lookup_peer_layout(meta)
@@ -2214,11 +2229,7 @@ class MooncakeConnectorWorker:
             try:
                 plan = self._prepare_push_plan(meta)
             except (ValueError, RuntimeError, OverflowError) as exc:
-                response = MooncakeXferResponse(
-                    status=MooncakeXferResponseStatus.ERROR,
-                    err_msg=str(exc),
-                )
-                await sock.send_multipart((identity, self._encoder.encode(response)))
+                await self._reject_transfer(identity, sock, str(exc))
                 return
         expired_reqs: list[ReqId] = []
         for d_req_id, (transfer_id, _) in meta.req_blocks.items():
@@ -2247,6 +2258,7 @@ class MooncakeConnectorWorker:
                 else MooncakeXferResponseStatus.FINISH,
                 err_reqs=expired_reqs,
                 err_msg="KV expired on P side before the pull.",
+                failures_settled=True,
                 layout_id=meta.layout_id,
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
@@ -2279,6 +2291,7 @@ class MooncakeConnectorWorker:
                         status=MooncakeXferResponseStatus.FINISH,
                         err_reqs=list(pending_reqs),
                         err_msg="Timeout waiting for P side ready.",
+                        failures_settled=True,
                         layout_id=meta.layout_id,
                     )
                     await sock.send_multipart(
@@ -2342,6 +2355,7 @@ class MooncakeConnectorWorker:
                             if d_req_id not in err_req_set
                         ]
 
+                        transfer_err_msg = None
                         if len(src_ptrs):
                             remote_session = (
                                 f"{meta.remote_hostname}:{meta.remote_port}"
@@ -2386,6 +2400,7 @@ class MooncakeConnectorWorker:
                     ok_reqs=[d_req_id for d_req_id, _ in ok_ready_reqs] or None,
                     err_reqs=err_reqs or None,
                     err_msg=err_msg,
+                    failures_settled=transfer_err_msg is None,
                     layout_id=meta.layout_id,
                     kv_checksums={
                         d_req_id: send_meta.kv_checksums
@@ -2860,6 +2875,8 @@ class MooncakeConnectorWorker:
             logger.debug(
                 "Sending kv transfer request for %s on path: %s", req_ids, worker_addr
             )
+            advertised = False
+            timed_out = False
             try:
                 with (
                     make_zmq_socket(
@@ -2877,9 +2894,37 @@ class MooncakeConnectorWorker:
                         zmq.RCVTIMEO,
                         (self.worker_config.abort_request_timeout + 60) * 1000,
                     )
+                    advertised = True
                     await sock.send(encoded_data)
                     while True:
-                        ret_msg = await _recv_unless_lost(sock, monitor)
+                        try:
+                            ret_msg = await _recv_unless_lost(sock, monitor)
+                        except zmq.Again:
+                            if timed_out:
+                                raise
+                            # Keep this socket to drain the producer's replies
+                            # after reporting the load failure.
+                            timed_out = True
+                            for pull_meta in pull_metas.values():
+                                self._report_failed_recv(pull_meta)
+                            if not any(
+                                any(meta.local_block_ids)
+                                for meta in pull_metas.values()
+                            ):
+                                self._handle_failed_recv(
+                                    pull_metas,
+                                    req_ids,
+                                    "receive timed out",
+                                    settled=False,
+                                )
+                                return
+                            logger.warning(
+                                "Mooncake receive from %s timed out; waiting for "
+                                "the producer to settle outstanding writes.",
+                                worker_addr,
+                            )
+                            sock.setsockopt(zmq.RCVTIMEO, -1)
+                            continue
                         if ret_msg is None:
                             # Look P up again: it may have restarted elsewhere.
                             self._forget_peer_agents(worker_addr)
@@ -2887,13 +2932,14 @@ class MooncakeConnectorWorker:
                                 pull_metas,
                                 req_ids,
                                 f"lost connection to prefill worker {worker_addr}",
+                                settled=False,
                             )
                             return
                         response = self._xfer_resp_decoder.decode(ret_msg)
                         status = response.status
                         if status == MooncakeXferResponseStatus.LAYOUT_MISS:
                             self._acked_layout_peers.discard(worker_addr)
-                            if not include_layout:
+                            if not include_layout and not timed_out:
                                 logger.info(
                                     "Mooncake prefill %s lost the KV layout; "
                                     "resending it.",
@@ -2909,6 +2955,10 @@ class MooncakeConnectorWorker:
                                 pull_metas,
                                 req_ids,
                                 response.err_msg or "transfer error",
+                                settled=(
+                                    status == MooncakeXferResponseStatus.LAYOUT_MISS
+                                    or response.failures_settled
+                                ),
                             )
                             return
                         if (
@@ -2923,6 +2973,7 @@ class MooncakeConnectorWorker:
                                 pull_metas,
                                 list(pull_metas),
                                 "peer finished without reporting a transfer result",
+                                settled=response.failures_settled,
                             )
                             return
             except zmq.ContextTerminated:
@@ -2931,46 +2982,56 @@ class MooncakeConnectorWorker:
                 )
                 return
             except Exception as e:
-                self._handle_failed_recv(pull_metas, req_ids, f"transfer failed: {e}")
+                self._handle_failed_recv(
+                    pull_metas, req_ids, f"transfer failed: {e}", settled=not advertised
+                )
                 return
+
+    def _report_failed_recv(self, pull_meta: PullReqMeta) -> bool:
+        if pull_meta.failed:
+            return False
+        pull_meta.failed = True
+        self.xfer_stats.record_failed_recv()
+
+        invalid = {b for group in pull_meta.local_block_ids for b in group}
+        if invalid:
+            if self._is_hma_required:
+                self._failed_recv_reqs.put(pull_meta.d_req_id)
+            else:
+                self._invalid_block_ids.put(invalid)
+        return True
 
     def _handle_failed_recv(
         self,
         pull_metas: dict[ReqId, PullReqMeta],
         req_ids: Collection[ReqId],
         reason: str,
+        *,
+        settled: bool,
     ) -> None:
-        """Report a failed remote KV load so the scheduler can fail or recompute it."""
         failed: list[ReqId] = []
+        unsettled: list[ReqId] = []
         for req_id in req_ids:
             pull_meta = pull_metas.pop(req_id, None)
             if pull_meta is None:
                 continue
-            if pull_meta.failed:
+            if self._report_failed_recv(pull_meta):
+                failed.append(req_id)
+            if settled or not any(pull_meta.local_block_ids):
                 self._complete_pull_task(pull_meta)
-                continue
-            pull_meta.failed = True
-            failed.append(req_id)
-            self.xfer_stats.record_failed_recv()
-
-            invalid = {b for group in pull_meta.local_block_ids for b in group}
-            if not invalid:
-                # A pull with no local blocks only asks P to release its blocks
-                # for a request that never reached the scheduler (see
-                # AsyncLLM.notify_kv_transfer_request_rejected, which submits an
-                # abort_immediately request just to run request_finished). No D
-                # request is waiting on a load, and reporting one here would trip
-                # the scheduler's `assert req_id in self.requests`.
-                self._complete_pull_task(pull_meta)
-                continue
-            if self._is_hma_required:
-                self._failed_recv_reqs.put(pull_meta.d_req_id)
             else:
-                self._invalid_block_ids.put(invalid)
-            self._complete_pull_task(pull_meta)
+                unsettled.append(req_id)
 
         if failed:
             logger.error("pulling kv_caches for %s failed: %s", failed, reason)
+        if unsettled:
+            # Keep this peer's vote outstanding until decoder restart.
+            logger.error(
+                "Mooncake cannot confirm write completion for %s; their KV "
+                "blocks remain reserved until decoder restart: %s",
+                unsettled,
+                reason,
+            )
 
     def _complete_pull_task(self, pull_meta: PullReqMeta) -> None:
         # Bootstrap failures have no peer tasks to settle.
@@ -3003,10 +3064,14 @@ class MooncakeConnectorWorker:
                     pull_metas,
                     missing_layer_reqs,
                     "Producer stages omitted required cache layers",
+                    settled=True,
                 )
         if response.err_reqs:
             self._handle_failed_recv(
-                pull_metas, response.err_reqs, response.err_msg or "unknown error"
+                pull_metas,
+                response.err_reqs,
+                response.err_msg or "unknown error",
+                settled=response.failures_settled,
             )
         ok_reqs: list[ReqId] = response.ok_reqs or []
 
@@ -3014,7 +3079,10 @@ class MooncakeConnectorWorker:
         for req_id in ok_reqs:
             pull_meta = pull_metas.pop(req_id, None)
             if pull_meta is not None:
-                if (checksums := kv_checksums.get(req_id)) is not None:
+                if (
+                    not pull_meta.failed
+                    and (checksums := kv_checksums.get(req_id)) is not None
+                ):
                     self._received_kv_checksums.put((pull_meta.d_req_id, checksums))
                 self._complete_pull_task(pull_meta)
 
@@ -3110,7 +3178,9 @@ class MooncakeConnectorWorker:
         worker_addrs = self._remote_worker_addrs(remote_engine_id, selected_remote_pp)
 
         if self._layerwise and not worker_addrs:
-            self._handle_failed_recv(pull_metas, list(pull_metas), "No source stages")
+            self._handle_failed_recv(
+                pull_metas, list(pull_metas), "No source stages", settled=True
+            )
             return
 
         count = len(worker_addrs)
@@ -3207,6 +3277,7 @@ class MooncakeConnectorWorker:
                 list(pull_metas),
                 f"remote engine_id {remote_engine_id} not found from bootstrap "
                 f"server {remote_bootstrap_addr}",
+                settled=True,
             )
             return
 

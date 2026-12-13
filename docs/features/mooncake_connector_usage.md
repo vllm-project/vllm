@@ -218,7 +218,8 @@ The prefiller and decoder can use different TP sizes, such as TP2 and TP4.
     - Default: 480
     - If a request is aborted and the decoder has not yet notified the prefiller, the prefill instance will release its KV-cache blocks after this timeout to avoid holding them indefinitely.
     - When `kv_lease_duration` is set, the lease decides when those blocks are released instead. This timeout still bounds how long a pull waits for a prefill that has not finished.
-    - A decoder does not wait out this timeout for a prefill worker that is gone. A pull fails as soon as its connection to the worker closes or is refused, as when the prefill process exits, or after the worker leaves ZMQ heartbeats unanswered for 10 seconds, as when it hangs or its host drops off the network. The failure is handled per `kv_load_failure_policy`.
+    - The decoder detects a closed or refused prefill connection immediately, or detects an unresponsive connection after 10 seconds of missed ZMQ heartbeats.
+    - Once the decoder has advertised destination blocks, it holds them until the producer confirms completion. A receive timeout marks the load failed and leaves the connection open for that confirmation. If the connection is lost or the producer cannot confirm completion, the blocks stay reserved until the decoder restarts. Recompute and grouped-cache failure reporting may wait for confirmation.
 
 ## KV Transfer Config
 
