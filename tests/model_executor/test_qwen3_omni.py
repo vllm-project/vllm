@@ -383,7 +383,7 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary():
         speculative_config=speculative_config,
         parallel_config=ParallelConfig(),
         attention_config=SimpleNamespace(backend=None),
-        cache_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(kv_cache_dtype_per_layer={}),
         load_config=SimpleNamespace(load_format="auto"),
         model_config=SimpleNamespace(get_vocab_size=Mock(return_value=100)),
     )

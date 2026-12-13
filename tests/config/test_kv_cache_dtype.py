@@ -111,6 +111,32 @@ def test_cache_config_accepts_custom_dtype():
         CacheConfig(cache_dtype="not-a-dtype")
 
 
+def test_kv_cache_dtype_per_layer_validation():
+    cache_config = CacheConfig(
+        cache_dtype="nvfp4_ds_mla",
+        kv_cache_dtype_per_layer={"fp8_ds_mla": "0-2,5", "nvfp4_ds_mla": "3"},
+    )
+    assert cache_config.get_kv_cache_dtype_per_layer() == {
+        0: "fp8_ds_mla",
+        1: "fp8_ds_mla",
+        2: "fp8_ds_mla",
+        5: "fp8_ds_mla",
+        3: "nvfp4_ds_mla",
+    }
+
+    with pytest.raises(ValueError, match="only supports"):
+        CacheConfig(kv_cache_dtype_per_layer={"fp8": "0"})
+    with pytest.raises(ValueError):
+        CacheConfig(kv_cache_dtype_per_layer={"fp8_ds_mla": "x"})
+    with pytest.raises(ValueError, match="more than one dtype"):
+        CacheConfig(kv_cache_dtype_per_layer={"fp8_ds_mla": "0-1", "nvfp4_ds_mla": "1"})
+    with pytest.raises(ValueError, match="kv_cache_dtype_skip_layers"):
+        CacheConfig(
+            kv_cache_dtype_per_layer={"fp8_ds_mla": "1"},
+            kv_cache_dtype_skip_layers=["1"],
+        )
+
+
 def test_backend_sentinel_properties():
     """CUSTOM reads as quantized but matches no generic kernel mode."""
     mode = KVQuantMode.CUSTOM

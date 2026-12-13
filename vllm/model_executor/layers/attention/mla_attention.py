@@ -522,16 +522,24 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             kv_cache_dtype = "auto"
         self.quant_config = quant_config
 
-        if cache_config is not None and cache_config.kv_cache_dtype_skip_layers:
+        kv_cache_dtype_override: CacheDType | None = None
+        if cache_config is not None and (
+            cache_config.kv_cache_dtype_skip_layers
+            or cache_config.kv_cache_dtype_per_layer
+        ):
             from vllm.model_executor.models.utils import extract_layer_index
 
-            layer_idx = extract_layer_index(prefix)
+            # KV-sharing readers follow the layer that owns the cache.
+            layer_idx = extract_layer_index(kv_sharing_target_layer_name or prefix)
             if str(layer_idx) in cache_config.kv_cache_dtype_skip_layers:
                 kv_cache_dtype = "auto"
+            kv_cache_dtype_override = cache_config.get_kv_cache_dtype_per_layer().get(
+                layer_idx
+            )
             logger.debug(
                 "Layer %s: kv_cache_dtype=%s",
                 prefix,
-                kv_cache_dtype,
+                kv_cache_dtype_override or kv_cache_dtype,
             )
 
         requested_kv_cache_dtype = kv_cache_dtype
@@ -571,6 +579,19 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 kv_cache_dtype,
                 self.attn_backend.get_name(),
             )
+
+        if kv_cache_dtype_override is not None:
+            self._check_sliding_window_kv_cache_dtype(
+                kv_cache_dtype_override, kv_cache_dtype_override
+            )
+            if not self.attn_backend.supports_kv_cache_dtype(kv_cache_dtype_override):
+                raise ValueError(
+                    f"Layer {prefix}: kv_cache_dtype_per_layer "
+                    f"{kv_cache_dtype_override!r} is not supported by the "
+                    f"{self.attn_backend.get_name()} backend; select a backend "
+                    "that supports it with --attention-backend."
+                )
+            kv_cache_dtype = kv_cache_dtype_override
 
         if (
             self.attn_backend.get_name() == "FLASHINFER_MLA_SPARSE"
@@ -2750,7 +2771,10 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             self.determine_chunked_prefill_workspace_size(vllm_config)
         )
 
-        use_packed_fp8_cache = vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
+        use_packed_fp8_cache = (
+            getattr(kv_cache_spec, "cache_dtype_str", None)
+            or vllm_config.cache_config.cache_dtype
+        ) == "fp8_ds_mla"
         self.dcp_manager: MLADCPManager | None = None
         if self.dcp_world_size > 1:
             # Note(hc): The local kvcache is incomplete when DCP is triggered,

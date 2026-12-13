@@ -822,6 +822,9 @@ class EngineArgs:
     kv_cache_dtype_skip_layers: list[str] = get_field(
         CacheConfig, "kv_cache_dtype_skip_layers"
     )
+    kv_cache_dtype_per_layer: dict[CacheDType, str] = get_field(
+        CacheConfig, "kv_cache_dtype_per_layer"
+    )
     mamba_cache_dtype: MambaDType = CacheConfig.mamba_cache_dtype
     mamba_ssm_cache_dtype: MambaSSMDType = CacheConfig.mamba_ssm_cache_dtype
     mamba_block_size: int | None = get_field(CacheConfig, "mamba_block_size")
@@ -1457,6 +1460,9 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--kv-cache-dtype-skip-layers", **cache_kwargs["kv_cache_dtype_skip_layers"]
+        )
+        cache_group.add_argument(
+            "--kv-cache-dtype-per-layer", **cache_kwargs["kv_cache_dtype_per_layer"]
         )
         cache_group.add_argument(
             "--kv-sharing-fast-prefill", **cache_kwargs["kv_sharing_fast_prefill"]
@@ -2399,6 +2405,7 @@ class EngineArgs:
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,
             prefix_cache_retention_interval=self.prefix_cache_retention_interval,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
+            kv_cache_dtype_per_layer=self.kv_cache_dtype_per_layer,
             kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
             swa_bounded_replay=self.swa_bounded_replay,
             mamba_cache_dtype=self.mamba_cache_dtype,
@@ -2413,6 +2420,16 @@ class EngineArgs:
             kv_offloading_size=self.kv_offloading_size,
             kv_offloading_backend=self.kv_offloading_backend,
         )
+
+        if per_layer := cache_config.get_kv_cache_dtype_per_layer():
+            num_layers = model_config.get_total_num_hidden_layers()
+            if not model_config.use_mla:
+                raise ValueError("kv_cache_dtype_per_layer requires an MLA model.")
+            if bad := [i for i in per_layer if i >= num_layers]:
+                raise ValueError(
+                    f"kv_cache_dtype_per_layer layer indices {bad} are out of "
+                    f"range for a model with {num_layers} layers."
+                )
 
         # TurboQuant and UltraQuant both keep boundary attention layers at the
         # native dtype, and compute those layers the same way.

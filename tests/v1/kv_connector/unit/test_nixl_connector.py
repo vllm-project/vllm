@@ -5024,6 +5024,20 @@ def test_transfer_mode_changes_compatibility_hash():
 
 
 @pytest.mark.skip_global_cleanup
+def test_kv_cache_dtype_per_layer_changes_compatibility_hash():
+    config = create_vllm_config()
+    default_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+
+    hashes = []
+    for layers in ("0-1", "0,1", "2"):
+        config.cache_config.kv_cache_dtype_per_layer = {"fp8_ds_mla": layers}
+        hashes.append(compute_nixl_compatibility_hash(config, "FLASH_ATTN"))
+
+    assert hashes[0] == hashes[1]
+    assert len({default_hash, hashes[0], hashes[2]}) == 3
+
+
+@pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("mode", ["pull", "push"])
 def test_mamba_checkpoint_backoff_compatibility_hash(mode):
     # Push mode registers D's blocks at the cut D mirrors before P computes, so

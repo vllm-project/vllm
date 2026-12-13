@@ -68,6 +68,18 @@ llm = LLM(
 )
 ```
 
+### Per-Layer KV-Cache Dtypes for MLA Models
+
+For sparse MLA models (e.g. DeepSeek-V3.2), `--kv-cache-dtype-per-layer` sets the packed DS-MLA format of individual layers. It maps a format to the layer indices or ranges that use it; layers not listed use `--kv-cache-dtype`. Only `fp8_ds_mla` and `nvfp4_ds_mla` are accepted, and the selected attention backend must support every requested format (e.g. `--attention-backend FLASHMLA_SPARSE`):
+
+```bash
+# Use fp8_ds_mla for layers 0-2 and 59.
+vllm serve <model> \
+  --kv-cache-dtype nvfp4_ds_mla \
+  --kv-cache-dtype-per-layer '{"fp8_ds_mla": "0-2,59"}' \
+  --attention-backend FLASHMLA_SPARSE
+```
+
 ---
 
 ## Examples

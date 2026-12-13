@@ -362,6 +362,7 @@ class WeightCacheKey:
     engram_dp_shared_memory: bool = False
     engram_embedding_across_dp: bool = False
     indexer_kv_dtype: str = "auto"
+    kv_cache_dtype_per_layer: tuple[tuple[int, str], ...] = ()
 
     @classmethod
     def from_model_config(
@@ -442,6 +443,9 @@ class WeightCacheKey:
             engram_dp_shared_memory=engram_dp_shared_memory,
             engram_embedding_across_dp=engram_embedding_across_dp,
             indexer_kv_dtype=indexer_kv_dtype,
+            kv_cache_dtype_per_layer=tuple(
+                sorted(cache_config.get_kv_cache_dtype_per_layer().items())
+            ),
         )
 
     def mismatched_fields(self, other: "WeightCacheKey") -> list[str]:

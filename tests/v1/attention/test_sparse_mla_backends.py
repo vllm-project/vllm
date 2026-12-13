@@ -2844,6 +2844,17 @@ def test_sparse_mla_index_groups_own_distinct_physical_buffers():
     )
 
 
+def test_sparse_mla_index_group_rejects_mixed_kv_cache_dtypes():
+    logical = torch.empty((8, 128), dtype=torch.int32, device=DEVICE_TYPE)
+    builder = SparseMLAIndexGroupBuilder(logical, max_decode_rows=2)
+
+    builder.register_layer(True, kv_cache_dtype="fp8_ds_mla")
+    builder.register_layer(False, kv_cache_dtype="fp8_ds_mla")
+    with pytest.raises(ValueError, match="must use the same KV cache dtype"):
+        builder.register_layer(False, kv_cache_dtype="nvfp4_ds_mla")
+    builder.register_layer(True, kv_cache_dtype="nvfp4_ds_mla")
+
+
 @pytest.mark.parametrize(
     ("kv_cache_dtype", "row_width", "kv_dtype"),
     [
