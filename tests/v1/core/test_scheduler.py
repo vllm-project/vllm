@@ -9423,20 +9423,23 @@ def test_failed_load_reservation_keeps_new_async_loads_out():
         output, create_model_runner_output([], finished_recving=ids, failed_recving=ids)
     )
 
-    # The retry waits on a deferred lookup, so the promoted load holds no blocks.
-    lookups = {"failed": (None, False), "new": (96, True)}
+    # Failed loads ignore external hits. Keep the promoted request waiting
+    # for in-flight output while the scheduler considers the new async load.
     assert scheduler.connector is not None
-    scheduler.connector.get_num_new_matched_tokens = (  # type: ignore[method-assign]
-        lambda r, _: lookups[r.request_id]
-    )
+    failed.num_stale_output_tokens = 1
     scheduler.schedule()
     assert failed.status == RequestStatus.WAITING
+    assert failed.skip_reading_external_kv
+    assert (
+        scheduler._parked_reserved_blocks == failed.num_tokens // scheduler.block_size
+    )
     scheduler.add_request(new)
     scheduler.schedule()
     assert new.status == RequestStatus.WAITING
 
-    lookups["failed"] = (0, False)
-    scheduler.schedule()
+    failed.num_stale_output_tokens = 0
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[failed.request_id] == failed.num_tokens
     assert failed.status == RequestStatus.RUNNING
 
 
@@ -11137,7 +11140,8 @@ def test_cpu_encoder_input_updates_restore_after_kv_load_failure(prefix_hit):
     assert scheduler.schedule().encoder_input_updates == {request.request_id: {0: None}}
 
 
-def test_cpu_encoder_input_updates_preserve_shm_handles():
+@pytest.mark.parametrize("reuse_shm", [False, True])
+def test_cpu_encoder_input_updates_preserve_shm_handles(reuse_shm):
     """Only tensor payloads participate; SHM ACK descriptors are untouched."""
     scheduler = create_scheduler(model="llava-hf/llava-1.5-7b-hf")
     (request,) = create_requests(
@@ -11161,6 +11165,8 @@ def test_cpu_encoder_input_updates_preserve_shm_handles():
         }
     )
     request.mm_features[0].data = handle
+    if reuse_shm:
+        request.mm_features[1].shm_encoder_input_source = 0
     scheduler.add_request(request)
     first = scheduler.schedule()
     scheduler.update_from_output(
@@ -11173,7 +11179,8 @@ def test_cpu_encoder_input_updates_preserve_shm_handles():
             pooler_output=[],
         ),
     )
-    assert scheduler.schedule().encoder_input_updates == {request.request_id: {1: None}}
+    expected = {} if reuse_shm else {request.request_id: {1: None}}
+    assert scheduler.schedule().encoder_input_updates == expected
     assert request.mm_features[0].data is handle
 
 
