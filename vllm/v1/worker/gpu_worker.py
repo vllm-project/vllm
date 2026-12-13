@@ -632,13 +632,23 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
-        with (
-            self._maybe_get_memory_pool_context(tag="weights"),
-            set_current_vllm_config(self.vllm_config),
-            self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
-            self._external_weight_charges.track(),
-        ):
-            self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+        @contextmanager
+        def weights_allocation_context():
+            with (
+                self._maybe_get_memory_pool_context(tag="weights"),
+                self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
+                self._external_weight_charges.track(),
+            ):
+                yield
+
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner.load_model(
+                load_dummy_weights=load_dummy_weights,
+                weights_allocation_context=weights_allocation_context(),
+                runtime_allocation_context=self._maybe_get_memory_pool_context(
+                    tag="runtime"
+                ),
+            )
 
         if (
             self.vllm_config.load_config.release_weight_page_cache
@@ -835,6 +845,20 @@ class Worker(WorkerBase):
             profile_result.non_kv_cache_memory = (
                 profile_result.total_consumed + profile_result.transient_peak_headroom
             )
+
+        if not self.cache_config.enable_extensible_kv_cache:
+            # The extensible KV cache measures the serving growth after warmup.
+            floor = current_platform.kv_cache_transient_reserve_bytes(self.vllm_config)
+            shortfall = floor - profile_result.transient_peak_headroom
+            if shortfall > 0:
+                logger.info_once(
+                    "KV cache sizing keeps %s GiB free for serving transients "
+                    "(platform floor; the profile run peaked at %s GiB)",
+                    format_gib(floor),
+                    format_gib(profile_result.transient_peak_headroom),
+                )
+                profile_result.transient_peak_headroom += shortfall
+                profile_result.non_kv_cache_memory += shortfall
 
         self.total_consumed = profile_result.total_consumed
         self.peak_activation_memory = (
