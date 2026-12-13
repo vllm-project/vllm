@@ -22,6 +22,7 @@ from vllm.model_executor.models.interfaces import (
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.multimodal.utils import set_mm_embedding_modality
 from vllm.platforms import current_platform
+from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
@@ -814,11 +815,23 @@ def profile_mm_embed_input_ids(
     is_mm_embed = torch.zeros(num_tokens, dtype=torch.bool, device="cpu")
     is_mm_embed[:num_mm_tokens] = True
 
-    model.embed_input_ids(
-        torch.zeros(num_tokens, dtype=torch.int32, device=device),
-        multimodal_embeddings=mm_embeds,
-        is_multimodal=is_mm_embed,
-    )
+    try:
+        model.embed_input_ids(
+            torch.zeros(num_tokens, dtype=torch.int32, device=device),
+            multimodal_embeddings=mm_embeds,
+            is_multimodal=is_mm_embed,
+        )
+    finally:
+        # The merge stashes dummy deepstack features on the model. The dummy
+        # forward that follows may run fewer tokens and clear only that prefix,
+        # leaving stale features for later text-only batches, so clear them here.
+        clear_deepstack = getattr(model, "_clear_deepstack_input_embeds", None)
+        if clear_deepstack is not None:
+            clear_deepstack(num_tokens)
+        elif isinstance(
+            getattr(model, "deepstack_input_embeds", None), IntermediateTensors
+        ):
+            model.deepstack_input_embeds = None
 
 
 def reserve_encoder_cache_residency(

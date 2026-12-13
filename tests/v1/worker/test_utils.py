@@ -32,6 +32,7 @@ from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.model_executor.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from vllm.multimodal.utils import get_mm_embedding_modalities
 from vllm.platforms import current_platform
+from vllm.sequence import IntermediateTensors
 from vllm.utils import host_memory
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot
@@ -1876,6 +1877,89 @@ def test_profile_mm_embed_input_ids_keeps_unpruned_width(
 
     _, mm_embeds, _ = model.calls[0]
     assert mm_embeds[0].size(1) == hidden_size
+
+
+class _DeepstackBufferModel(_RecordingModel):
+    """Uses Qwen3-VL's real deepstack buffer set/clear methods."""
+
+    _set_deepstack_input_embeds = (
+        Qwen3VLForConditionalGeneration._set_deepstack_input_embeds
+    )
+    _clear_deepstack_input_embeds = (
+        Qwen3VLForConditionalGeneration._clear_deepstack_input_embeds
+    )
+
+    def __init__(self, hidden_size: int, max_num_tokens: int, fail: bool = False):
+        super().__init__(hidden_size)
+        self.fail = fail
+        self.deepstack_num_level = 2
+        self.deepstack_input_embeds = [
+            torch.zeros(max_num_tokens, hidden_size)
+            for _ in range(self.deepstack_num_level)
+        ]
+        self.deepstack_input_embeds_num_tokens = 0
+
+    def embed_input_ids(self, input_ids, multimodal_embeddings=None, *, is_multimodal):
+        num_tokens = input_ids.size(0)
+        self._set_deepstack_input_embeds(
+            torch.ones(self.deepstack_num_level, num_tokens, self.hidden_size)
+        )
+        if self.fail:
+            raise RuntimeError("merge failed")
+        return super().embed_input_ids(
+            input_ids, multimodal_embeddings, is_multimodal=is_multimodal
+        )
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_profile_mm_embed_input_ids_clears_deepstack_buffer(fail: bool):
+    """Dummy deepstack features must not outlive the profiled merge.
+
+    The dummy forward after it can run fewer tokens and only clears that
+    prefix, so anything left past it would be added to later text-only batches.
+    """
+    num_tokens, item_len, hidden_size = 32, 8, 4
+    model = _DeepstackBufferModel(hidden_size, num_tokens, fail=fail)
+
+    with pytest.raises(RuntimeError) if fail else nullcontext():
+        profile_mm_embed_input_ids(
+            model,
+            [torch.zeros(item_len, hidden_size)],
+            num_tokens,
+            torch.device("cpu"),
+            "image",
+            _mm_model_config(),
+        )
+
+    assert model.deepstack_input_embeds_num_tokens == 0
+    assert all(not buf.any() for buf in model.deepstack_input_embeds)
+
+
+def test_profile_mm_embed_input_ids_drops_cached_deepstack_tensors():
+    """Models that cache deepstack features as `IntermediateTensors` drop them."""
+    num_tokens, item_len, hidden_size = 32, 8, 4
+
+    class _CachedDeepstackModel(_RecordingModel):
+        deepstack_input_embeds: IntermediateTensors | None = None
+
+        def embed_input_ids(self, input_ids, multimodal_embeddings=None, **kwargs):
+            self.deepstack_input_embeds = IntermediateTensors(
+                {"deepstack_input_embeds_0": torch.ones(input_ids.size(0), 4)}
+            )
+            return super().embed_input_ids(input_ids, multimodal_embeddings, **kwargs)
+
+    model = _CachedDeepstackModel(hidden_size)
+    profile_mm_embed_input_ids(
+        model,
+        [torch.zeros(item_len, hidden_size)],
+        num_tokens,
+        torch.device("cpu"),
+        "audio",
+        _mm_model_config(),
+    )
+
+    assert model.calls
+    assert model.deepstack_input_embeds is None
 
 
 def _memory_snapshot(total_gib: int, free_gib: int) -> MemorySnapshot:
