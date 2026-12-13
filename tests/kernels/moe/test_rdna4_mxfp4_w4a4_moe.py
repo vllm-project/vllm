@@ -788,6 +788,47 @@ def test_rdna4_mxfp4_prefill_weight_reload_under_cuda_graph(first_span, new_span
     _assert_bitwise_equal(out, ref)
 
 
+@rdna4_only
+@flydsl_only
+@torch.inference_mode()
+def test_rdna4_mxfp4_prefill_stays_off_through_reloads(monkeypatch):
+    """A first build that runs the emulation above 64 tokens (a weight scale
+    above 248) sizes the workspace for it, which is then locked. A reload with
+    weights the prefill kernels take keeps the emulation, which fits."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4Mxfp4W4A4Experts,
+    )
+    from vllm.v1.worker.workspace import (
+        init_workspace_manager,
+        lock_workspace,
+        unlock_workspace,
+    )
+
+    init_workspace_manager(torch.accelerator.current_device_index())
+    E, H, inter, top_k, M = 16, 1024, 128, 4, 80
+    x, topk_w, topk_ids, w13, s13, w2, s2, _ = _inputs(M, E, H, inter, top_k, "topk", 0)
+    s2[0, 0, 0] = 249
+    layer = torch.nn.Module()
+    with set_current_vllm_config(VllmConfig()):
+        kernel = _make_kernel(RDNA4Mxfp4W4A4Experts, True, E, s13, s2, top_k)
+        kernel.fused_experts.keep_constants(layer)
+        _apply(kernel, x, topk_w, topk_ids, w13, w2, None, E)
+        lock_workspace()
+        try:
+            s2[0, 0, 0] = 127
+            reloaded = _make_kernel(RDNA4Mxfp4W4A4Experts, True, E, s13, s2, top_k)
+            reloaded.fused_experts.keep_constants(layer)
+            prefill_calls = _spy_prefill(monkeypatch)
+            out = _apply(reloaded, x, topk_w, topk_ids, w13, w2, None, E)
+        finally:
+            unlock_workspace()
+    ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, x, topk_w, topk_ids,
+                   w13, s13, w2, s2, None)  # fmt: skip
+    assert prefill_calls == []
+    _assert_bitwise_equal(out, ref)
+
+
 E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
 
 

@@ -150,9 +150,12 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
             else None
         )
         first = getattr(layer, name, folds)
-        if first is not None and (
-            folds is None or any(f and not g for f, g in zip(first, folds))
-        ):
+        if first is None:
+            # The first build ran the emulation above the decode range, and
+            # the locked workspace is sized for it.
+            self.prefill_max_tokens = 0
+            self._w13_fold_ref = self._w2_fold_ref = None
+        elif folds is None or any(f and not g for f, g in zip(first, folds)):
             raise ValueError(
                 "These W4A4 MXFP4 MoE weights need other prefill kernels than "
                 f"the captured ones (W scales folded: {folds}, captured: "
