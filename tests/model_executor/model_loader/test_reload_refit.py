@@ -41,6 +41,7 @@ from tests.utils import wait_for_gpu_memory_to_clear
 from vllm import SamplingParams
 from vllm.config import set_current_vllm_config
 from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.lora.request import LoRARequest
 from vllm.model_executor.model_loader.reload.direct import direct_reload_active
 from vllm.model_executor.model_loader.weight_checksum import _tensors
 from vllm.model_executor.model_loader.weight_utils import (
@@ -50,6 +51,7 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.repo_utils import hf_api
+from vllm.utils.cache import CacheInfo
 from vllm.v1.engine.async_llm import AsyncLLM
 
 BATCH_SIZE = 16  # tensors per `load_weights` call, as one transfer chunk
@@ -59,6 +61,10 @@ MAX_DEPTH = 8  # attribute hops from a registered module
 # compile state and paths, a memo filled by cold-start backend selection)
 NOT_COMPARED = (
     ".kv_cache",
+    ".supported_lora_modules",  # set order, varies with the hash seed
+    ".punica_wrapper",  # LoRA indices of the last batch
+    ".lora_manager._registered_adapters._hits",  # cumulative cache traffic
+    ".lora_manager._registered_adapters._total",
     ".expert_load_view",
     ".num_unpadded_tokens_tensors",
     "._ckpt_",
@@ -160,6 +166,11 @@ def _inspect(worker, keep_storages: bool = False) -> tuple[dict, dict, bool]:
     }
     off_registry = list(state)[registered:]
     return digests, ptrs, any(n in tensors and n in digests for n in off_registry)
+
+
+def _lora_cache_info(worker) -> CacheInfo:
+    model = worker.model_runner.get_model()
+    return model.lora_manager._registered_adapters.stat()
 
 
 def _safetensors(folder: str) -> list[str]:
@@ -354,7 +365,9 @@ async def _last(stream):
     return outs[-1]
 
 
-async def _generate(engine: AsyncLLM, case: "RefitCase") -> list:
+async def _generate(
+    engine: AsyncLLM, case: "RefitCase", lora_request: LoRARequest | None = None
+) -> list:
     """Greedy tokens and top logprobs for every prompt on every DP rank,
     one request at a time."""
     dp = case.dp
@@ -366,6 +379,7 @@ async def _generate(engine: AsyncLLM, case: "RefitCase") -> list:
             params,
             request_id=uuid.uuid4().hex,
             data_parallel_rank=rank if dp > 1 else None,
+            lora_request=lora_request,
         )
         out = await asyncio.wait_for(_last(stream), TIMEOUT_S)
         c = out.outputs[0]
@@ -389,6 +403,7 @@ class RefitCase:
     # level-2 sleep before each reload, waking weights before and the KV
     # cache after it, as RL colocated with training does
     sleep: bool = False
+    adapter: str | None = None
 
     @property
     def tp(self) -> int:
@@ -399,19 +414,30 @@ class RefitCase:
         return self.parallel.get("data_parallel_size", 1)
 
     @property
+    def pp(self) -> int:
+        return self.parallel.get("pipeline_parallel_size", 1)
+
+    @property
     def num_gpus(self) -> int:
-        return self.tp * self.dp
+        return self.tp * self.dp * self.pp
 
     @property
     def reference_key(self) -> tuple:
         """Cases that differ only in sleep share a fresh-B reference."""
-        return (self.model, self.model_b, repr(self.parallel), repr(self.engine))
+        return (
+            self.model,
+            self.model_b,
+            repr(self.parallel),
+            repr(self.engine),
+            self.adapter,
+        )
 
     @property
     def id(self) -> str:
         p = self.parallel
         layout = [f"tp{self.tp}"] if self.tp > 1 or self.dp == 1 else []
         layout += [f"dp{self.dp}"] if self.dp > 1 else []
+        layout += [f"pp{self.pp}"] if self.pp > 1 else []
         layout += ["ep"] if p.get("enable_expert_parallel") else []
         layout += ["eplb"] if p.get("enable_eplb") else []
         layout += ["sleep"] if self.sleep else []
@@ -435,6 +461,14 @@ TRTLLM_MOE = dict(kernel_config={**KERNEL_CONFIG, "moe_backend": "flashinfer_trt
 REFIT_CASES = [
     # one GPU
     RefitCase("qwen3", "bf16", "Qwen/Qwen3-0.6B", marks=NIGHTLY),
+    # LoRA renames the re-tied embeddings `embed_tokens.base_layer.weight`
+    RefitCase(
+        "qwen3-lora",
+        "bf16",
+        "Qwen/Qwen3-0.6B",
+        engine=dict(enable_lora=True, enable_lora_embedding_modules=True),
+        marks=NIGHTLY,
+    ),
     RefitCase("qwen3", "fp8-block", "inference-optimization/Qwen3-0.6B-FP8_BLOCK"),
     RefitCase(
         "qwen3", "w4a16", "inference-optimization/Qwen3-0.6B-W4A16-G128", marks=NIGHTLY
@@ -448,6 +482,23 @@ REFIT_CASES = [
     RefitCase("gpt-oss", "mxfp4", GPT_OSS, engine=TRTLLM_MOE, sleep=True),
     RefitCase("nemotron-h", "bf16", "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"),
     # two GPUs
+    *(
+        RefitCase(
+            "qwen3-lora",
+            "bf16",
+            "Qwen/Qwen3-0.6B",
+            parallel=dict(pipeline_parallel_size=2),
+            engine=dict(
+                dtype="bfloat16",
+                enable_lora=True,
+                enable_lora_embedding_modules=True,
+                max_lora_rank=64,
+            ),
+            sleep=sleep,
+            adapter="vllm/Qwen3-0.6B-Meow-LoRA",
+        )
+        for sleep in (False, True)
+    ),
     *(
         RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, parallel)
         for parallel in (TP2, TP2_EP, TP2_EP_EPLB, DP2_EP)
@@ -511,11 +562,16 @@ async def test_refit_equals_fresh(
         pytest.skip("Requires FP8 support")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     folder_a, folder_b, unchanged = checkpoints(case)
+    lora_request = (
+        LoRARequest("refit", 1, hf_api().snapshot_download(repo_id=case.adapter))
+        if case.adapter
+        else None
+    )
 
     if case.reference_key not in references:
         async with _engine(folder_b, case, "layerwise", monkeypatch) as fresh:
             # generate first: lazily cached attributes are then set everywhere
-            fresh_tokens = await _generate(fresh, case)
+            fresh_tokens = await _generate(fresh, case, lora_request)
             fresh_digests, _, _ = zip(*await _rpc(fresh, _inspect))
             references[case.reference_key] = (fresh_digests, fresh_tokens)
     fresh_b, fresh_b_tokens = references[case.reference_key]
@@ -523,9 +579,13 @@ async def test_refit_equals_fresh(
     result: dict[str, object] = {"unchanged_in_b": unchanged}
     # the default mode: direct with weight updates
     async with _engine(folder_a, case, "auto", monkeypatch) as engine:
-        cold_a_tokens = await _generate(engine, case)
+        cold_a_tokens = await _generate(engine, case, lora_request)
         cold_a, ptrs, walked = zip(*await _rpc(engine, _inspect, True))
         result["walk_found_off_registry"] = list(walked)
+        if lora_request is not None:
+            cache_info = await _rpc(engine, _lora_cache_info)
+            assert len(cache_info) == case.num_gpus
+            assert all(info.hits == info.total > 0 for info in cache_info), cache_info
         # each reload changes every tensor that differs between A and B, and
         # the second runs on what the first left behind
         tokens: dict[str, list] = {}
@@ -541,7 +601,20 @@ async def test_refit_equals_fresh(
                 result[f"reload_{name}_woke"] = await asyncio.wait_for(
                     engine.wake_up(tags=["kv_cache"]), TIMEOUT_S
                 )
-            tokens[name] = await _generate(engine, case)
+            if lora_request is not None:
+                after_reload = await _rpc(engine, _lora_cache_info)
+                assert after_reload == cache_info, (name, cache_info, after_reload)
+            tokens[name] = await _generate(engine, case, lora_request)
+            if lora_request is not None:
+                after_generate = await _rpc(engine, _lora_cache_info)
+                deltas = [new - old for old, new in zip(cache_info, after_generate)]
+                assert len(after_generate) == case.num_gpus
+                assert all(delta.hits == delta.total > 0 for delta in deltas), (
+                    name,
+                    deltas,
+                )
+                print(f"LoRA cache {name}: {cache_info} -> {after_generate}")
+                cache_info = after_generate
             digests, moved, _ = zip(*await _rpc(engine, _inspect))
             differs[name] = list(map(_diff, expected, digests))
             result[f"reload_{name}_moved"] = list(map(_diff, ptrs, moved))
