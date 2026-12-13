@@ -280,7 +280,7 @@ def test_moe_sp_equivalence(monkeypatch) -> None:
     mp.spawn(_run_sp, args=(get_open_port(), True), nprocs=4)
 
 
-def _run_qsa_prefill(rank: int, port: int) -> None:
+def _run_qsa_prefill(rank: int, port: int, tp_size: int = 4) -> None:
     from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
     from vllm.models.qwen4_exp.nvidia.ops.qsa_grouped_prefill import QSAKVGroupPrefill
 
@@ -288,31 +288,38 @@ def _run_qsa_prefill(rank: int, port: int) -> None:
     torch.accelerator.set_device_index(rank)
     config = VllmConfig(
         parallel_config=ParallelConfig(
-            tensor_parallel_size=4, disable_custom_all_reduce=True
+            tensor_parallel_size=tp_size, disable_custom_all_reduce=True
         )
     )
     init_distributed_environment(
-        world_size=4,
+        world_size=tp_size,
         rank=rank,
         local_rank=rank,
         distributed_init_method=f"tcp://127.0.0.1:{port}",
     )
     try:
         with set_current_vllm_config(config), device, torch.inference_mode():
-            initialize_model_parallel(tensor_model_parallel_size=4)
-            plan = QSAKVGroupPrefill(get_tp_group(), replicas=2)
-            torch.manual_seed(rank // 2)
+            initialize_model_parallel(tensor_model_parallel_size=tp_size)
+            replicas = tp_size // 2
+            plan = QSAKVGroupPrefill(get_tp_group(), replicas=replicas)
+            torch.manual_seed(rank // replicas)
             key = torch.randn(4, 576, 1, 256, dtype=torch.bfloat16)
             value = torch.randn_like(key)
             torch.manual_seed(rank + 4)
-            for num_rows in (8, 7):
-                query = torch.randn(num_rows, 6, 256, dtype=torch.bfloat16)
+            cases = [(8, 24), (7, 24)]
+            if current_platform.is_device_capability(90):
+                # SM90 uses a different split-K tree at <= 2048 local rows.
+                cases.extend([(4096, 16), (4097, 24)])
+            for num_rows, heads in cases:
+                query = torch.randn(
+                    num_rows, heads // tp_size, 256, dtype=torch.bfloat16
+                )
                 gate = torch.randn_like(query)
                 rows = torch.arange(num_rows, dtype=torch.int32)
-                indices = rows[:, None] + torch.arange(32, dtype=torch.int32)
+                indices = (rows % 8)[:, None] + torch.arange(128, dtype=torch.int32)
                 table = torch.arange(4, dtype=torch.int32).view(2, 2)
-                requests = rows // 4
-                positions = 600 + rows.to(torch.int64)
+                requests = (rows // 4) % 2
+                positions = 600 + (rows % 8).to(torch.int64)
                 expected = qsa_sparse_paged_attention(
                     query,
                     key,
@@ -355,6 +362,16 @@ def _run_qsa_prefill(rank: int, port: int) -> None:
 def test_qsa_grouped_prefill_equivalence() -> None:
     """Grouped attention returns packed prefill rows to their original head owners."""
     mp.spawn(_run_qsa_prefill, args=(get_open_port(),), nprocs=4)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(90),
+    reason="Four-way KV replication on SM90",
+)
+@multi_gpu_test(num_gpus=8)
+def test_qsa_grouped_prefill_tp8_equivalence() -> None:
+    """Four ranks share each KV head and must preserve the BF16 output."""
+    mp.spawn(_run_qsa_prefill, args=(get_open_port(), 8), nprocs=8)
 
 
 def _run_qsa_tp_prefill(rank: int, port: int, tp_size: int = 4) -> None:
@@ -448,3 +465,13 @@ def _run_qsa_tp_prefill(rank: int, port: int, tp_size: int = 4) -> None:
 @multi_gpu_test(num_gpus=4)
 def test_qsa_tp_prefill_preserves_selection() -> None:
     mp.spawn(_run_qsa_tp_prefill, args=(get_open_port(),), nprocs=4)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(90),
+    reason="SM90 TP8 QSA indexer",
+)
+@multi_gpu_test(num_gpus=8)
+def test_qsa_tp_prefill_tp8_equivalence() -> None:
+    """Gather the same top-k scores with uneven slices across eight ranks."""
+    mp.spawn(_run_qsa_tp_prefill, args=(get_open_port(), 8), nprocs=8)

@@ -560,6 +560,9 @@ steps:
   num_devices: 8
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
+  - tests/models/qwen4_exp/test_tpsp.py
+  - vllm/models/qwen4_exp/nvidia/
+  - vllm/config/attention.py
   - examples/features/torchrun/torchrun_dp_example_offline.py
   - vllm/config/parallel.py
   - vllm/distributed/
@@ -571,6 +574,7 @@ steps:
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
+  - pytest -v -s tests/models/qwen4_exp/test_tpsp.py -k "qsa and tp8_equivalence"
   # test with torchrun tp=2 and dp=4 with ep
   - torchrun --nproc-per-node=8 examples/features/torchrun/torchrun_dp_example_offline.py --tp-size=2 --pp-size=1 --dp-size=4 --enable-ep
   mirror:

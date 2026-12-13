@@ -82,7 +82,7 @@ from .qsa_hisparse import (
     build_qsa_hisparse_index_group,
     run_hisparse_qsa_attention,
 )
-from .qsa_indexer import QSAIndexer
+from .qsa_indexer import QSAIndexer, supports_qsa_prefill_tp
 from .qsa_metadata import (
     QSAPagedRows,
     Qwen4ExpQSANvidiaMetadata,
@@ -738,16 +738,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         prefill_sharding = None
         if (
             vllm_config.attention_config.qsa_prefill_token_sharding
-            and current_platform.is_cuda()
-            and current_platform.is_device_capability(89)
-            and tp_size == 4
+            and supports_qsa_prefill_tp(tp_size)
             and self.total_num_kv_heads == 2
             and index_group is None
             and self.kv_cache_torch_dtype == torch.bfloat16
             and parallel.nnodes == 1
             and parallel.prefill_context_parallel_size == 1
         ):
-            prefill_sharding = QSAKVGroupPrefill(get_tp_group(), replicas=2)
+            prefill_sharding = QSAKVGroupPrefill(
+                get_tp_group(), replicas=tp_size // self.total_num_kv_heads
+            )
         self.impl: Qwen4ExpQSAImpl = Qwen4ExpQSAImpl(  # type: ignore[assignment]
             self.num_heads,
             self.head_dim,

@@ -3212,8 +3212,10 @@ def test_qsa_tp_prefill_configuration_fallbacks(
     expected = (
         opt_in
         and current_platform.is_cuda()
-        and current_platform.is_device_capability(89)
-        and tp == 4
+        and (
+            (current_platform.is_device_capability(89) and tp == 4)
+            or (current_platform.is_device_capability(90) and tp in (4, 8))
+        )
         and (dcp, pcp, graph, disabled_env) == (1, 1, "PIECEWISE", None)
     )
     assert qsa_indexer._tp_prefill_sharding_supported(config) is expected

@@ -803,6 +803,7 @@ def qsa_sparse_paged_attention(
     output_gate: torch.Tensor,
     positions: torch.Tensor,
     compress_ratio: int,
+    unsharded_rows: int | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
 
@@ -910,6 +911,7 @@ def qsa_sparse_paged_attention(
         output_scale,
         positions=positions,
         compress_ratio=compress_ratio,
+        unsharded_rows=unsharded_rows,
     )
 
 
@@ -928,6 +930,7 @@ def _qsa_sparse_paged_splitk(
     *,
     positions: torch.Tensor,
     compress_ratio: int,
+    unsharded_rows: int | None = None,
 ) -> torch.Tensor:
     """The split-K kernel (and merge) at _select_config's config."""
     is_fp8 = k_cache.dtype != torch.bfloat16
@@ -935,8 +938,13 @@ def _qsa_sparse_paged_splitk(
     block_m = triton.next_power_of_2(group_size)
     block_topk = indices.shape[1]
     selection_width = qsa_selection_width(block_topk, compress_ratio)
+    # Keep the unsharded SM90 reduction order when a local shard falls
+    # below the 2048-program boundary. The launch still uses the local rows.
+    config_rows = q.shape[0]
+    if unsharded_rows is not None and _is_sm90():
+        config_rows = unsharded_rows
     block_n, partial_warps, num_tiles, num_splits = _select_config(
-        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
+        config_rows, k_cache.shape[2], use_prefill_config, selection_width, is_fp8
     )
 
     # Split=1 writes output directly and compiles out all workspace accesses.
