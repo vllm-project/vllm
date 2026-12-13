@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 import gc
 import time
 from abc import ABC, abstractmethod
@@ -12,6 +13,7 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
+from vllm.device_allocator import weight_loading_phase
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.reload import finalize_layerwise_processing
 from vllm.model_executor.model_loader.reload.direct import (
@@ -138,24 +140,26 @@ class BaseModelLoader(ABC):
         )
         target_device = torch.device(load_device)
         with set_default_torch_dtype(model_config.dtype):
-            with target_device:
-                time_before_load = time.perf_counter()
-                model = self.create_model(
-                    vllm_config=vllm_config,
-                    model_config=model_config,
-                    prefix=prefix,
-                )
-                time_after_load = time.perf_counter()
-                logger.info_once(
-                    "Initializing model took %.6f seconds",
-                    time_after_load - time_before_load,
-                )
-
+            model = None
             try:
-                logger.debug("Loading weights on %s ...", load_device)
-                if direct_reload_enabled():
-                    track_loaded_params(model)  # what every update must load again
-                self.load_weights(model, model_config)
+                with weight_loading_phase():
+                    with target_device:
+                        time_before_load = time.perf_counter()
+                        model = self.create_model(
+                            vllm_config=vllm_config,
+                            model_config=model_config,
+                            prefix=prefix,
+                        )
+                        time_after_load = time.perf_counter()
+                        logger.info_once(
+                            "Initializing model took %.6f seconds",
+                            time_after_load - time_before_load,
+                        )
+
+                    logger.debug("Loading weights on %s ...", load_device)
+                    if direct_reload_enabled():
+                        track_loaded_params(model)
+                    self.load_weights(model, model_config)
 
                 # Release transient tensors held by PyTorch's caching allocator
                 # before weight post-processing and raw CUDA driver allocations.
@@ -181,7 +185,8 @@ class BaseModelLoader(ABC):
             except Exception:
                 # The model runner logs the backends of a loaded model. A
                 # failed load never reaches it, but its selections were made.
-                log_layer_backends(model, model_config, load_failed=True)
+                if model is not None:
+                    log_layer_backends(model, model_config, load_failed=True)
                 raise
 
             gc.collect()

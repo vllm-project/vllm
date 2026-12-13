@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import torch
 
 import vllm.device_allocator.cumem as cumem
 from vllm import LLM, SamplingParams
-from vllm.device_allocator import get_mem_allocator_instance
+from vllm.device_allocator import get_mem_allocator_instance, weight_loading_phase
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import PIN_MEMORY
 
@@ -23,6 +24,10 @@ if TYPE_CHECKING:
 
 DEVICE_TYPE = current_platform.device_type
 OFFLOAD_TAGS = {1: {"weights", "runtime", "cudagraph"}, 2: {"runtime", "cudagraph"}}
+CUMEM_LOADING_ONLY = pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="CuMem weight-loading pools require CUDA or ROCm",
+)
 
 
 def _get_allocator() -> cumem.CuMemAllocator | XpuMemAllocator:
@@ -132,6 +137,136 @@ def _wake_up_with_poisoned_mappings(allocator, byte_value: int = 0xA5) -> None:
             staticmethod(create_and_map_with_poison),
         )
         allocator.wake_up()
+
+
+@CUMEM_LOADING_ONLY
+@pytest.mark.parametrize("fail_conversion", [False, True])
+@create_new_process_for_each_test("spawn")
+def test_weight_loading_pools_reclaim_replaced_weights(fail_conversion):
+    """Reclaim originals mid-load while surviving weights keep addresses/data."""
+    allocator = cumem.CuMemAllocator.get_instance()
+    before = mapped_usage(allocator)
+    with allocator.use_weight_loading_pools():
+        with weight_loading_phase():
+            survivor = torch.full(
+                (8 * 1024 * 1024,), 17, device=DEVICE_TYPE, dtype=torch.uint8
+            )
+            original = torch.ones(
+                (128 * 1024 * 1024,), device=DEVICE_TYPE, dtype=torch.uint8
+            )
+            ptr = survivor.data_ptr()
+        loaded = mapped_usage(allocator)
+        del original
+        gc.collect()
+        torch.accelerator.empty_cache()
+        assert loaded - mapped_usage(allocator) >= 128 * 1024 * 1024
+
+        if fail_conversion:
+            with (
+                pytest.raises(ValueError, match="conversion failed"),
+                weight_loading_phase(),
+            ):
+                temporary = torch.empty_like(survivor)
+                del temporary
+                raise ValueError("conversion failed")
+
+        with weight_loading_phase():
+            replacement = survivor.clone()
+        assert survivor.data_ptr() == ptr
+        assert torch.all(survivor == 17).item()
+        assert torch.equal(survivor, replacement)
+
+    del survivor, replacement
+    gc.collect()
+    torch.accelerator.empty_cache()
+    assert mapped_usage(allocator) == before
+    with allocator.use_memory_pool(tag="runtime"):
+        runtime = torch.ones(1024, device=DEVICE_TYPE)
+        assert allocator.pointer_to_data
+        assert all(data.tag == "runtime" for data in allocator.pointer_to_data.values())
+    del runtime
+    allocator.close()
+
+
+@CUMEM_LOADING_ONLY
+@create_new_process_for_each_test("spawn")
+def test_weight_loading_failure_restores_allocation_context():
+    allocator = cumem.CuMemAllocator.get_instance()
+    with (
+        pytest.raises(ValueError, match="checkpoint failed"),
+        allocator.use_weight_loading_pools(),
+        weight_loading_phase(),
+    ):
+        live = torch.ones(1024, device=DEVICE_TYPE)
+        ptr = live.data_ptr()
+        raise ValueError("checkpoint failed")
+    assert live.data_ptr() == ptr
+    assert torch.all(live == 1).item()
+    del live
+    gc.collect()
+    torch.accelerator.empty_cache()
+    assert mapped_usage(allocator) == 0
+    with allocator.use_weight_loading_pools(), weight_loading_phase():
+        live = torch.ones(1024, device=DEVICE_TYPE)
+    assert torch.all(live == 1).item()
+    del live
+    allocator.close()
+
+
+@CUMEM_LOADING_ONLY
+@create_new_process_for_each_test("spawn")
+def test_retired_weights_survive_allocator_close():
+    """Native ownership keeps weights valid through close and subsequent frees."""
+    allocator = cumem.CuMemAllocator.get_instance()
+    with allocator.use_weight_loading_pools(), weight_loading_phase():
+        first = torch.full(
+            (8 * 1024 * 1024,), 17, device=DEVICE_TYPE, dtype=torch.uint8
+        )
+    ptr = first.data_ptr()
+    allocator.close()
+    assert first.data_ptr() == ptr
+    assert torch.all(first == 17).item()
+    with allocator.use_weight_loading_pools(), weight_loading_phase():
+        second = torch.full_like(first, 23)
+    allocator.close()
+    assert torch.all(first + second == 40).item()
+    del first, second
+    gc.collect()
+    torch.accelerator.empty_cache()
+    assert mapped_usage(allocator) == 0
+
+
+class ColdLoadAllocatorAudit:
+    def mapped_cumem_bytes(self):
+        return _get_allocator().get_current_usage()
+
+
+@CUMEM_LOADING_ONLY
+@create_new_process_for_each_test("spawn")
+def test_cold_cumem_loading_preserves_generation(vllm_runner):
+    """Cold loading without localized MoE keeps ordinary generation unchanged."""
+    prompts = ["The capital of France is", "One plus one equals"]
+    kwargs = dict(
+        enforce_eager=True,
+        kv_cache_memory_bytes=128 * 1024 * 1024,
+        max_model_len=128,
+        max_num_seqs=2,
+        seed=0,
+        worker_extension_cls=(
+            "tests.basic_correctness.memory.cumem.test_cumem.ColdLoadAllocatorAudit"
+        ),
+    )
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B", enable_cumem_allocator=False, **kwargs
+    ) as runner:
+        expected = runner.generate_greedy(prompts, max_tokens=16)
+        assert runner.collective_rpc("mapped_cumem_bytes") == [0]
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B", enable_cumem_allocator=True, **kwargs
+    ) as runner:
+        actual = runner.generate_greedy(prompts, max_tokens=16)
+        assert all(size > 0 for size in runner.collective_rpc("mapped_cumem_bytes"))
+    assert [ids for ids, _ in actual] == [ids for ids, _ in expected]
 
 
 @create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
