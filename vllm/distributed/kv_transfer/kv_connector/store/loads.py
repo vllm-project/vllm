@@ -30,7 +30,6 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, prefix_lookup_groups
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
 
 # Reservations that may find planned keys gone before a request recomputes
@@ -163,10 +162,6 @@ class StoreLoadPlanner:
         )
         self._lookups: dict[str, _Lookup] = {}
         self._jobs: list[StoreLoadJob] = []
-        self._loading: set[str] = set()
-        # Requests whose load failed recompute locally from then on: a store
-        # may keep reporting the key while its read keeps failing.
-        self._load_failed: set[str] = set()
 
     def on_new_request(self, request: "Request") -> None:
         lookup = self._lookup(request)
@@ -179,8 +174,6 @@ class StoreLoadPlanner:
         """Tokens past `num_computed_tokens` the store can load, or None while
         the store is still answering."""
         request_id = request.request_id
-        if request_id in self._load_failed:
-            return 0, False
         lookup = self._lookup(request)
         lookup.plan = None
         if (
@@ -256,7 +249,6 @@ class StoreLoadPlanner:
             if block_id != NULL_BLOCK_ID:
                 keys.append(key)
                 key_block_ids.append(block_id)
-        self._loading.add(request.request_id)
         max_end = max((key.end for key in keys), default=0)
         self._jobs.append(
             StoreLoadJob(
@@ -275,7 +267,6 @@ class StoreLoadPlanner:
     def request_finished(self, request_id: str) -> None:
         """Forget a finished request; its queued lookups are cancelled."""
         self._forget(request_id)
-        self._load_failed.discard(request_id)
         if self._jobs:
             self._jobs = [job for job in self._jobs if job.request_id != request_id]
 
@@ -287,13 +278,8 @@ class StoreLoadPlanner:
             if request_id not in queued:
                 self._forget(request_id)
 
-    def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
-        self._load_failed |= connector_output.failed_recving & self._loading
-        self._loading -= connector_output.finished_recving or set()
-
     def _forget(self, request_id: str) -> None:
         self._lookups.pop(request_id, None)
-        self._loading.discard(request_id)
         self.store.release(request_id)
 
     def _lookup(self, request: "Request") -> _Lookup:

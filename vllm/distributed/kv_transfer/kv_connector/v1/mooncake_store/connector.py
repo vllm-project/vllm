@@ -362,8 +362,6 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)
-        if self.load_planner is not None:
-            self.load_planner.update_connector_output(connector_output)
 
         kv_cache_events = connector_output.kv_cache_events
         if not kv_cache_events or not isinstance(

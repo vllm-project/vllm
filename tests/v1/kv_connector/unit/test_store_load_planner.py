@@ -14,7 +14,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
-from vllm.v1.outputs import KVConnectorOutput
 
 from .utils import (
     HeldKeysStore,
@@ -211,20 +210,15 @@ def test_keys_gone_at_every_reservation_make_the_request_recompute():
     assert planner.get_num_new_matched_tokens(request, 0) == (0, False)
 
 
-def test_failed_load_recomputes_until_the_request_finishes():
+def test_request_whose_load_failed_asks_the_store_nothing():
+    """A store may keep holding a key whose read keeps failing, so a request
+    with a failed load recomputes instead."""
     store = HeldKeysStore({(0, 16), (0, 32)})
     planner = _planner(store, make_kv_cache_config(16))
     request = create_request(num_tokens=48, block_size=16)
-    assert planner.get_num_new_matched_tokens(request, 0) == (32, True)
-    _load_keys(planner, request, _blocks([1, 2, 3]), num_tokens=32)
-
-    planner.update_connector_output(
-        KVConnectorOutput(failed_recving={request.request_id})
-    )
+    request.has_failed_kv_load = True
     assert planner.get_num_new_matched_tokens(request, 0) == (0, False)
-    planner.request_finished(request.request_id)
-    assert store.released[-1] == request.request_id
-    assert planner.get_num_new_matched_tokens(request, 0) == (32, True)
+    assert store.asked == []
 
 
 def test_full_local_hit_loads_nothing():
