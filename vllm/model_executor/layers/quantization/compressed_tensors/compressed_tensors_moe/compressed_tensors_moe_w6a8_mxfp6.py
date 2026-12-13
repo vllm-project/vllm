@@ -131,14 +131,14 @@ class CompressedTensorsW6A8Mxfp6MoEMethod(CompressedTensorsMoEMethod):
         }
         for prefix, (n, k) in shapes.items():
             weight = torch.nn.Parameter(
-                torch.empty(num_experts, n, k * 3 // 4, dtype=torch.uint8),
+                torch.zeros(num_experts, n, k * 3 // 4, dtype=torch.uint8),
                 requires_grad=False,
             )
             layer.register_parameter(f"{prefix}_weight_packed", weight)
             set_weight_attrs(weight, extra_weight_attrs)
 
             scale = torch.nn.Parameter(
-                torch.empty(
+                torch.zeros(
                     num_experts, n, k // MXFP6_GROUP_SIZE, dtype=MXFP_SCALE_DTYPE
                 ),
                 requires_grad=False,
