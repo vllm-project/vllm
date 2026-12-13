@@ -370,11 +370,21 @@ def _combine_kernel(
         tl.store(Lse + row * H + h, lse)
 
 
-def check_supported(top_k: int) -> None:
-    """Raise ValueError unless decode() covers Top-K rows of `top_k` keys: a
-    power of two of at least _MAX_SPLITS, so that the slot chunks (1024 or 512
-    keys, or all of them) and the splits' shares divide it exactly. Another
-    Top-K would leave slots unwritten, and the attention would read stale ones."""
+def check_supported(top_k: int, head_size: int) -> None:
+    """Raise ValueError unless decode() serves this layer: heads 256 wide (the
+    kernels' fixed head dim: 128 packed bytes and 16 block scales per token),
+    and Top-K rows of a power of two of at least _MAX_SPLITS keys, so that the
+    slot chunks (1024 or 512 keys, or all of them) and the splits' shares divide
+    them exactly; another Top-K would leave slots unwritten and the attention
+    would read stale ones. The rest needs no check: any head count (programs
+    pad the heads to a power of two of at least 16 and mask the rest), the
+    backend's one page size (64 keys, a whole number of the V scales' 4-token
+    swizzle tiles), and the query, FP8 E4M3 by construction (the backend takes
+    it quantized wherever K/V are)."""
+    if head_size != 256:
+        raise ValueError(
+            f"SDSA decode from the NVFP4 cache serves head size 256, not {head_size}"
+        )
     if top_k < _MAX_SPLITS or top_k & (top_k - 1):
         raise ValueError(
             "SDSA decode from the NVFP4 cache needs a power-of-two Top-K of at "

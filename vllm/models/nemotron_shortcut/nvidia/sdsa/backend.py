@@ -787,7 +787,8 @@ class SdsaAttentionImpl(AttentionImpl):
     gather_nvfp4_kv_cache_by_position, per row), divided by 6 to fit E4M3's
     range, which the BMM scales restore. Their decode rows instead attend
     straight from the NVFP4 cache (sdsa/nvfp4_native.py), decoding each
-    selected token to the same FP8 bytes, unless the kernel cannot run.
+    selected token to the same FP8 bytes; the layer checks that kernel's limits
+    when it is built.
 
     Under decode context parallelism (BF16 or NVFP4 K/V; sdsa/dcp.py) a decode
     row attends with every head over this rank's share of its Top-K and the
@@ -878,13 +879,17 @@ class SdsaAttentionImpl(AttentionImpl):
         # Rows per FMHA launch over a decode conversion launch's FP8 rows; 0:
         # all of them in one launch, in trtllm-gen's own configuration.
         self.decode_fmha_rows = 0
-        # NVFP4 decode rows attend straight from the cache (nvfp4_native.py);
-        # a host-side refusal turns it off for the layer.
+        # NVFP4 decode rows attend straight from the cache (nvfp4_native.py).
+        # Its limits are checked here, once: a layer outside them raises.
         self.nvfp4_native = self.nvfp4_kv
         if self.nvfp4_native:
             from vllm.models.nemotron_shortcut.nvidia.sdsa import nvfp4_native
 
-            nvfp4_native.check_supported(topk_indices_buffer.shape[1])
+            top_k = topk_indices_buffer.shape[1]
+            nvfp4_native.check_supported(top_k, head_size)
+            logger.info_once(
+                "SDSA NVFP4 decode: straight from the cache (Top-K %d)", top_k
+            )
         if self.dcp_world_size > 1:
             if kv_cache_dtype not in ("auto", "bfloat16", "nvfp4"):
                 raise NotImplementedError(
@@ -1318,11 +1323,11 @@ class SdsaAttentionImpl(AttentionImpl):
         ):
             split = 1
         tokens_per_launch = min(max_tokens, _CORE_MAX_ROWS) // split
-        native = False
-        if dcp is None and decode_tokens and self.nvfp4_native:
+        native = bool(dcp is None and decode_tokens and self.nvfp4_native)
+        if native:
             assert block_scales is not None
             shape = (decode_tokens, self.num_heads, self.head_size)
-            native = self._native_decode(
+            self._native_decode(
                 query[:decode_tokens].reshape(shape),
                 (key_cache, value_cache),
                 block_scales,
@@ -1476,44 +1481,31 @@ class SdsaAttentionImpl(AttentionImpl):
         scratch: tuple[torch.Tensor, torch.Tensor],
         lengths: torch.Tensor | None = None,
         lse: torch.Tensor | None = None,
-    ) -> bool:
+    ) -> None:
         """Decode rows (FP8 `query`, [rows, heads, head_size]) attending straight
         from the NVFP4 cache into `out` (BF16, the same shape) with
         sdsa/nvfp4_native.py: each over its Top-K row (its first `lengths`
         entries, if given), with its base-2 LSE into `lse` ([rows, heads]) if
         given. `table` holds the core's own pages, in the rows the indexer's
         `token_requests` index. `scratch` (int32, any) holds the rows' slots and
-        their split partials. False if the kernel cannot run: the layer then
-        converts its keys to FP8 from now on."""
+        their split partials. The layer checked the kernel's limits when it was
+        built, so an error here is a bug and raises."""
         from vllm.models.nemotron_shortcut.nvidia.sdsa import nvfp4_native
 
         rows = len(query)
-        try:
-            nvfp4_native.decode(
-                query.contiguous(),
-                kv,
-                kv_scales,
-                self.topk_indices_buffer[:rows],
-                indexer.token_requests[:rows],
-                table,
-                *bmm_scales,
-                out,
-                scratch,
-                lengths=lengths,
-                lse=lse,
-            )
-        except Exception as e:  # a host-side refusal: compilation, shapes
-            if torch.cuda.is_current_stream_capturing():
-                raise
-            logger.warning(
-                "SDSA NVFP4 decode from the cache failed on %d rows (%s): this "
-                "layer converts its keys to FP8 from now on",
-                rows,
-                e,
-            )
-            self.nvfp4_native = False
-            return False
-        return True
+        nvfp4_native.decode(
+            query.contiguous(),
+            kv,
+            kv_scales,
+            self.topk_indices_buffer[:rows],
+            indexer.token_requests[:rows],
+            table,
+            *bmm_scales,
+            out,
+            scratch,
+            lengths=lengths,
+            lse=lse,
+        )
 
     def _dcp_resources(self, device: torch.device, fast_rows: int) -> "_DcpBuffers":
         """DCP's collectives and buffers, shared by the SDSA layers: requested
@@ -1640,10 +1632,8 @@ class SdsaAttentionImpl(AttentionImpl):
                 )
                 # BF16 K/V: no quantization scales
                 attend(slice(start, stop), kv, self.scale, 1.0)
-        elif not (
-            split == 1
-            and self.nvfp4_native
-            and self._native_decode(
+        elif split == 1 and self.nvfp4_native:
+            self._native_decode(
                 query_all,
                 kv,
                 nvfp4.block_scales,
@@ -1655,7 +1645,7 @@ class SdsaAttentionImpl(AttentionImpl):
                 lengths=kept,
                 lse=lse,
             )
-        ):
+        else:
             fp8_rows = nvfp4.converted.chunk(2, dim=-1)
             convert = dict(
                 out=nvfp4.converted,

@@ -99,9 +99,8 @@ def refit_weight_buckets(worker) -> None:
 
 def sdsa_decode_paths(model: torch.nn.Module) -> list[tuple[bool, bool, int]]:
     """Each SDSA layer's decode path on this worker: NVFP4 K/V; their decode
-    from the cache, still on (a refusal turns it off for the layer); and the
-    attention requests per decode row under DCP (0 without DCP; 1 takes the
-    decode from the cache)."""
+    from the cache (on wherever K/V are NVFP4); and the attention requests per
+    decode row under DCP (0 without DCP; 1 takes the decode from the cache)."""
     paths = []
     for module in model.modules():
         impl = getattr(module, "impl", None)
