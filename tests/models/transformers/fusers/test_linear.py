@@ -538,7 +538,9 @@ class BranchedKVAttention(FakeAttention):
 class GatedQueryAttention(FakeAttention):
     """Qwen3.5-style: a free function splits the output gate off `q_proj`."""
 
-    def forward(self, hidden_states, **kwargs):
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
         q, gate = torch.chunk(self.q_proj(hidden_states), 2, dim=-1)
         k = self.k_proj(hidden_states)
         v = self.v_proj(hidden_states)
@@ -548,7 +550,9 @@ class GatedQueryAttention(FakeAttention):
 class ScaledQueryAttention(FakeAttention):
     """OPT-style: an operator scales the `q_proj` output."""
 
-    def forward(self, hidden_states, **kwargs):
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
         q = self.q_proj(hidden_states) * self.scaling
         k = self.k_proj(hidden_states)
         v = self.v_proj(hidden_states)
@@ -560,7 +564,9 @@ class FreshTupleAliasAttention(FakeAttention):
 
     recompute = False
 
-    def forward(self, hidden_states, **kwargs):
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
         q, alias = self.q_proj(hidden_states), hidden_states.view(-1)
         if self.recompute:
             alias.mul_(2)
@@ -583,7 +589,9 @@ class KeywordAliasAttention(FakeAttention):
         super().__init__(**kwargs)
         self.mix = Passthrough()
 
-    def forward(self, hidden_states, **kwargs):
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
         q = self.mix(self.q_proj(hidden_states), residual=hidden_states)
         if self.recompute:
             q.mul_(2)
