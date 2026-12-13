@@ -8,7 +8,6 @@ import torch
 
 from tests.utils import ensure_current_vllm_config, multi_gpu_test
 from vllm import _custom_ops as ops
-from vllm import envs
 from vllm.distributed import (
     init_distributed_environment,
     initialize_model_parallel,
@@ -281,7 +280,6 @@ def test_fused_moe_lora_batch_invariant_residual(
 ):
     """Appending a token must not change existing rows across the fused threshold."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     torch.set_default_device(device)
     set_random_seed(0)
 
@@ -2199,7 +2197,7 @@ def test_fused_moe_lora_two_kernel_config(
     assert invariant["SPLIT_K"] == 1
 
 
-@pytest.mark.parametrize("num_tokens", [1, 64, 256, 257, 1024])
+@pytest.mark.parametrize("num_tokens", [1, 64, 256, 257, 1024, 8192])
 def test_moe_lora_default_config_block_size_m_matches(num_tokens):
     from vllm.lora.layers.utils import try_get_optimal_moe_lora_config
 
@@ -2218,7 +2216,6 @@ def test_moe_lora_default_config_block_size_m_matches(num_tokens):
         for kind in ("w13_shrink", "w13_expand", "w2_shrink", "w2_expand")
     ]
     block_size_m = {config["BLOCK_SIZE_M"] for config in configs}
-    assert len(block_size_m) == 1
-    assert (block_size_m == {16}) == (
-        num_tokens <= FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS
-    )
+    # Above the two-kernel threshold, BLOCK_SIZE_M follows the tokens per
+    # (lora, expert) bucket: 2 * 8192 * 4 // (128 * 4) = 128, capped at 64.
+    assert block_size_m == {64 if num_tokens == 8192 else 16}

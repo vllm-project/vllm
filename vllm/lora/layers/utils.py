@@ -136,6 +136,10 @@ def try_get_optimal_moe_lora_config(
     # ignores it anyway.
     raw_config = try_get_optimal_moe_config(w1_shape, w2_shape, top_k, dtype, M)
     config: dict[str, int | None] = dict(raw_config)
+    # Tokens are bucketed per (lora, expert), so size BLOCK_SIZE_M to the
+    # bucket occupancy instead of the base MoE's per-expert occupancy.
+    bucket_tokens = 2 * M * top_k // (w1_shape[0] * max_loras)
+    config["BLOCK_SIZE_M"] = min(max(next_power_of_2(bucket_tokens), 16), 64)
     if op_type in [
         "fused_moe_lora_w13_shrink",
         "fused_moe_lora_w2_shrink",

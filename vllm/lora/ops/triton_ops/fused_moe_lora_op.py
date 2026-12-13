@@ -264,8 +264,9 @@ def _fused_moe_lora_one_shot_kernel(
     # Clamp rank offsets so OOB rows of A / B map to address 0; the mask
     # zeros the loaded values. Required when BLOCK_R > actual_rank
     # (e.g. rank=4 padded to 16) -- without clamping, tl.load would address
-    # the next expert's memory.
-    safe_offs_r = tl.where(rank_mask, offs_r, 0)
+    # the next expert's memory. Skipped otherwise: the clamp hides the
+    # contiguity of B's rank dim and scalarizes its loads.
+    safe_offs_r = offs_r if actual_rank == BLOCK_R else tl.where(rank_mask, offs_r, 0)
     offs_k = tl.arange(0, BLOCK_K)
 
     x_ptrs = x_ptr + offs_x_row[:, None] * stride_xm + offs_k[None, :] * stride_xk
@@ -616,8 +617,8 @@ def _fused_moe_lora_small_batch_kernel(
     # Clamp OOB rank lanes so they address row 0 of A/B; the mask zeros
     # the loaded values. Required when BLOCK_R > actual_rank (e.g. rank=4
     # padded to 16) -- without clamping, tl.load would address the next
-    # expert's memory.
-    safe_offs_r = tl.where(rank_mask, offs_r, 0)
+    # expert's memory. Skipped otherwise, as in the one-shot kernel.
+    safe_offs_r = offs_r if actual_rank == BLOCK_R else tl.where(rank_mask, offs_r, 0)
     offs_k = tl.arange(0, BLOCK_K)
 
     # Persistent stride loop: when grid < work_total each program walks
