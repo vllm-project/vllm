@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 import torch.nn as nn
@@ -43,7 +43,6 @@ from vllm.model_executor.utils import replace_parameter
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from vllm.platforms import current_platform
-from vllm.v1.attention.ops.attention_pcp import AttentionPCPBatch
 from vllm.v1.attention.ops.pcp import maybe_gather_mla_latent_cache_inputs
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
@@ -122,15 +121,19 @@ class DeepseekV32Indexer(nn.Module):
         fuse_indexer_wk_weights_proj(self)
 
 
-def _exchange(attn_metadata: Any) -> "AttentionPCPBatch | None":
-    prefill_rows = getattr(attn_metadata, "prefill_rows", None)
-    return None if prefill_rows is None else prefill_rows.exchange
+def _local_query_tokens(metadata: "MLACommonMetadata | None") -> int | None:
+    rows = getattr(metadata, "prefill_rows", None)
+    exchange = rows.exchange if rows is not None else None
+    if exchange is not None and ParallelGroup.Q_PROJ in exchange.token_sharded_groups:
+        return exchange.common_attn_metadata.num_actual_tokens
+    return None
 
 
 class DeepseekV32Attention(MLAAttention):
     indexer: "DeepseekV32Indexer | None"
     indexer_cls: "type[DeepseekV32Indexer]" = DeepseekV32Indexer
     supports_pcp_dcp: ClassVar[bool] = True
+    supported_pcp_groups = MLAAttention.supported_pcp_groups | {ParallelGroup.Q_PROJ}
     supports_sparse_pcp_cudagraph: bool = True
 
     def __init__(
@@ -218,30 +221,11 @@ class DeepseekV32Attention(MLAAttention):
             attn_backend=attn_backend,
         )
 
-        parallel_config = vllm_config.parallel_config
         self.sequence_parallel_moe = (
-            current_platform.is_cuda() and parallel_config.use_sequence_parallel_moe
+            current_platform.is_cuda()
+            and vllm_config.parallel_config.use_sequence_parallel_moe
         )
         self.num_local_heads = num_local_heads
-        self.use_sp_attention_pcp = (
-            self.use_attention_pcp
-            and not is_mtp_layer
-            and vllm_config.attention_config.sparse_mla_attention_pcp_mode == "fuse_sp"
-            and self.sequence_parallel_moe
-            and parallel_config.pipeline_parallel_size == 1
-            and parallel_config.decode_context_parallel_size == 1
-            and vllm_config.attention_config.hisparse_config is None
-            # SP shards the tokens across the whole TP group.
-            and parallel_config.for_group(
-                ParallelGroup.ATTENTION
-            ).prefill_context_parallel_size
-            == parallel_config.tensor_parallel_size
-        )
-        self.num_query_heads = (
-            num_heads if self.use_sp_attention_pcp else num_local_heads
-        )
-        if indexer is not None:
-            indexer.k_cache.use_sp_attention_pcp = self.use_sp_attention_pcp
         self.qk_head_dim = qk_head_dim
         self.indexer = indexer
         self.topk_indices_buffer = topk_indices_buffer
@@ -280,8 +264,10 @@ class DeepseekV32Attention(MLAAttention):
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.q_b_proj",
-            disable_tp=self.use_sp_attention_pcp,
+            disable_tp=not is_mtp_layer
+            and ParallelGroup.Q_PROJ in self.token_sharded_groups,
         )
+        self.num_query_heads = num_heads // self.q_b_proj.tp_size
         self.kv_a_layernorm = RMSNorm(kv_lora_rank, eps=config.rms_norm_eps)
 
         self.o_proj = RowParallelLinear(
@@ -307,13 +293,6 @@ class DeepseekV32Attention(MLAAttention):
             is_neox_style=not getattr(config, "indexer_rope_interleave", False),
         )
 
-    def uses_sequence_parallel(self) -> bool:
-        if not self.use_sp_attention_pcp:
-            return False
-        metadata, _, _, _ = get_attention_context(self.layer_name)
-        exchange = _exchange(metadata)
-        return exchange is not None and exchange.sequence_parallel
-
     def _should_prepare_mqa_query(
         self,
         attn_metadata: "MLACommonMetadata | None",
@@ -328,7 +307,7 @@ class DeepseekV32Attention(MLAAttention):
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
-        if self.use_sp_attention_pcp:
+        if self.num_query_heads != self.num_local_heads:
             replace_parameter(
                 self,
                 "W_UK_T_sp",
@@ -344,11 +323,14 @@ class DeepseekV32Attention(MLAAttention):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        sequence_parallel = self.uses_sequence_parallel()
+        layer_attn_metadata, _, _, mla_slot = get_attention_context(self.layer_name)
+        sequence_parallel = _local_query_tokens(layer_attn_metadata) is not None
         full_num_tokens = positions.shape[0]
         cache_positions = positions
         if sequence_parallel:
             positions = sp_shard(positions)
+            if hidden_states.shape[0] == full_num_tokens:
+                hidden_states = sp_shard(hidden_states)
         # Captured: A-projections (+ indexer A-GEMM on indexer layers).
         qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
         if self.indexer is not None and not self.skip_topk:
@@ -403,14 +385,12 @@ class DeepseekV32Attention(MLAAttention):
         forward_context = get_forward_context()
         slot_mapping = forward_context.slot_mapping
         assert isinstance(slot_mapping, dict)
-        mla_slot = slot_mapping.get(self.layer_name)
         indexer_slot = (
             slot_mapping.get(self.indexer.k_cache.prefix)
             if self.indexer is not None
             else None
         )
         hisparse_cache = self.hisparse_cache
-        layer_attn_metadata, _, _, _ = get_attention_context(self.layer_name)
         self.impl.prepare_for_batch(layer_attn_metadata)
 
         prepare_mqa_query = sequence_parallel or self._should_prepare_mqa_query(
@@ -494,7 +474,7 @@ class DeepseekV32Attention(MLAAttention):
             )
 
         q = self.q_b_proj(q_c)[0].view(-1, self.num_query_heads, self.qk_head_dim)
-        if self.use_sp_attention_pcp and not sequence_parallel:
+        if self.num_query_heads != self.num_local_heads and not sequence_parallel:
             start = get_tp_group().rank_in_group * self.num_local_heads
             q = q[:, start : start + self.num_local_heads]
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
@@ -604,8 +584,7 @@ class DeepseekV32Attention(MLAAttention):
             output.zero_()
             return
         attn_metadata = cast("MLACommonMetadata", attn_metadata)
-        exchange = _exchange(attn_metadata)
-        sequence_parallel = exchange is not None and exchange.sequence_parallel
+        local_tokens = _local_query_tokens(attn_metadata)
         self.impl.prepare_for_batch(attn_metadata)
 
         if self.use_pcp:
@@ -636,7 +615,7 @@ class DeepseekV32Attention(MLAAttention):
             output.zero_()
             return
 
-        if not sequence_parallel and self._use_sparse_mha(attn_metadata):
+        if local_tokens is None and self._use_sparse_mha(attn_metadata):
             assert kv_c is not None and k_pe is not None
             mha_q_pe = (
                 self.rotary_emb(positions, q_pe)[0]
@@ -656,11 +635,7 @@ class DeepseekV32Attention(MLAAttention):
 
         if self._fp8_kv_needs_view:
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
-        num_query_tokens = (
-            exchange.num_tokens_per_rank[get_tp_group().rank_in_group]
-            if sequence_parallel and exchange is not None
-            else num_actual
-        )
+        num_query_tokens = local_tokens if local_tokens is not None else num_actual
         q = mqa_q[:num_query_tokens]
         self._forward_mqa(
             q if self._fp8_query else (ql_nope[:num_query_tokens], q),

@@ -306,6 +306,7 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.attention.ops.attention_pcp import (
+    ATTENTION_ONLY,
     AttentionPCPBatch,
     allocate_attention_pcp_buffers,
     remap_parallelism,
@@ -484,6 +485,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     supports_dense_mha_prefill: ClassVar[bool] = True
     # PCP+DCP is validated per model; subclasses opt in.
     supports_pcp_dcp: ClassVar[bool] = False
+    supported_pcp_groups: ClassVar[frozenset[ParallelGroup]] = ATTENTION_ONLY
     # Sparse MLA PCP CUDA graphs (dcp == 1) are validated per model; subclasses opt in.
     supports_sparse_pcp_cudagraph: bool = False
     # Models using a compatible paged sparse backend may opt in.
@@ -672,23 +674,20 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         # attention group, and so do its indexer's (attention.indexer). Under
         # DCP its rows attend a gathered context of the caches.
         indexer_cache = getattr(indexer, "k_cache", None)
-        self.use_attention_pcp = (
+        self.token_sharded_groups: frozenset[ParallelGroup] = frozenset()
+        if (
             getattr(impl, "use_attention_pcp", False)
             and not non_causal_multi_token_decode
             and (impl.dcp_world_size == 1 or can_gather(self, indexer_cache))
-        )
-        if self.use_attention_pcp:
+        ):
             self.parallel_group = ParallelGroup.ATTENTION
-            if indexer_cache is not None:
-                indexer_cache.use_attention_pcp = True
-        self.gathers_context = gathers_context(self, get_current_vllm_config())
-        # The layouts remap_parallelism moves attention PCP steps' activations
-        # between.
-        for_group = get_current_vllm_config().parallel_config.for_group
-        self.q_proj_parallel_config = for_group(ParallelGroup.Q_PROJ)
-        self.attention_parallel_config = for_group(ParallelGroup.ATTENTION)
-        if self.use_attention_pcp:
             vllm_config = get_current_vllm_config()
+            sizes = vllm_config.parallel_config.prefill_context_parallel_group_sizes
+            self.token_sharded_groups = frozenset(
+                g for g in self.supported_pcp_groups if sizes.get(g, 1) > 1
+            )
+            if indexer_cache is not None:
+                indexer_cache.token_sharded_groups = self.token_sharded_groups
             dtype = vllm_config.model_config.dtype
             fp8_query = (
                 is_quantized_kv_cache(self.kv_cache_dtype)
@@ -702,6 +701,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 current_platform.fp8_dtype() if fp8_query else dtype,
                 dtype,
             )
+        self.gathers_context = gathers_context(self, get_current_vllm_config())
         index_group = getattr(impl, "index_group", None)
         self.hisparse_cache = (
             index_group.cache(cast(Any, impl).index_group_index)
@@ -1374,12 +1374,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         Separately planned prefills attend complete KV and need no DCP merge.
         """
         rows: PrefillRows | None = getattr(metadata, "prefill_rows", None)
-        exchange = rows.exchange if rows else None
         dcp = self.dcp_manager
         gather_tp = self.use_pcp and self.impl.dcp_world_size > self.impl.pcp_world_size
         gather_dcp = dcp is not None and not self.use_pcp
-        exchange_q = exchange is not None and not exchange.sequence_parallel
-        if isinstance(q, tuple) and (gather_tp or gather_dcp or exchange_q):
+        # FlashMLA's tuple workspace only fits the TP-local heads.
+        if isinstance(q, tuple) and (gather_tp or gather_dcp or rows is not None):
             q = torch.cat(q, dim=-1)
         if gather_tp:
             assert isinstance(q, torch.Tensor)
@@ -1389,8 +1388,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if rows is None or rows.num_decode_tokens:
             local_q = q
             if rows is not None:
-                n = rows.num_decode_tokens
-                local_q = (q[0][:n], q[1][:n]) if isinstance(q, tuple) else q[:n]
+                assert isinstance(q, torch.Tensor)
+                local_q = q[: rows.num_decode_tokens]
             if gather_dcp and not query_gathered:
                 assert dcp is not None and dcp.query_gather is not None
                 assert isinstance(local_q, torch.Tensor)
@@ -1428,6 +1427,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                         out[:n] = combined
 
         if rows is not None:
+            assert isinstance(q, torch.Tensor)
             out = self._forward_prefill_rows(q, kv_cache, rows, out)
         assert out is not None
         if self.use_pcp and dcp is not None:
@@ -1456,37 +1456,27 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
     def _forward_prefill_rows(
         self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        q: torch.Tensor,
         kv_cache: torch.Tensor,
         rows: "PrefillRows",
         decode_out: torch.Tensor | None,
     ) -> torch.Tensor:
-        exchange = rows.exchange
-        if exchange is None:
-            n = rows.num_decode_tokens
-            q = (q[0][n:], q[1][n:]) if isinstance(q, tuple) else q[n:]
-        elif not exchange.sequence_parallel:
-            assert isinstance(q, torch.Tensor)
-            q = remap_parallelism(
-                q, self.q_proj_parallel_config, self.attention_parallel_config, exchange
-            )
+        if rows.num_decode_tokens:
+            q = q[rows.num_decode_tokens :]
+        q = remap_parallelism(
+            q, ParallelGroup.Q_PROJ, ParallelGroup.ATTENTION, rows.exchange
+        )
         if rows.context is not None:
             kv_cache = rows.context.gather(kv_cache)
         # Last: the output may be a view of the backend's workspace.
         out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
             q, kv_cache, rows.attn_metadata, self
         )
-        if exchange is not None:
-            out = remap_parallelism(
-                out,
-                self.attention_parallel_config,
-                self._vllm_config.parallel_config,
-                exchange,
-            )
-            if decode_out is not None:
-                out[: rows.num_decode_tokens] = decode_out
-        elif decode_out is not None:
-            out = torch.cat((decode_out, out))
+        out = remap_parallelism(out, ParallelGroup.ATTENTION, None, rows.exchange)
+        if decode_out is not None:
+            if rows.exchange is None:
+                return torch.cat((decode_out, out))
+            out[: rows.num_decode_tokens] = decode_out
         return out
 
     def prepare_mqa_query(
