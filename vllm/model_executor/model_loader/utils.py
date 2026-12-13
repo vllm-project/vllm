@@ -93,6 +93,7 @@ def initialize_model(
     from vllm.model_executor.models.expert_substitution import (
         as_expert_substitution_model,
     )
+    from vllm.model_executor.models.utils import build_target_embed_for_drafter
 
     model_class = as_expert_substitution_model(model_class, model_config)
 
@@ -105,6 +106,7 @@ def initialize_model(
         # new-style model class
         with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
             model = model_class(vllm_config=vllm_config, prefix=prefix)
+            build_target_embed_for_drafter(model, vllm_config, prefix)
             record_metadata_for_reloading(model)
             return model
 
