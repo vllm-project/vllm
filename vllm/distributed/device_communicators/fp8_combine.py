@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """FP8 combine for the all-gather / reduce-scatter MoE all2all backend.
 
-Replaces the reduce-scatter of the expert outputs: each rank quantizes its
-partial outputs to FP8 with one fp32 scale per row and 128 columns, the rows
-are exchanged with one all-to-all, and each rank adds its own rows (not
-quantized) and the dequantized peer rows in fp32, in rank order. Lossy; opt in
-with `VLLM_MOE_AG_RS_FP8_COMBINE`. CUDA graph capturable. Used by
-`CudaCommunicator.moe_combine`, after the batch-invariant and the ROCm AITER
-custom reduce-scatter paths.
+Replaces the reduce-scatter of the expert outputs: each rank quantizes the
+partial outputs it holds for the other ranks to FP8 with one fp32 scale per
+row and 128 columns, the rows are exchanged with one all-to-all, and each rank
+adds its own rows (not quantized) and the dequantized peer rows in fp32, in
+rank order. Lossy; opt in with `VLLM_MOE_AG_RS_FP8_COMBINE`. CUDA graph
+capturable. Used by `CudaCommunicator.moe_combine`, after the batch-invariant
+and the ROCm AITER custom reduce-scatter paths.
 """
 
 from typing import TYPE_CHECKING
@@ -44,15 +44,18 @@ def _quant_kernel(
     q_stride,
     s_stride,
     hidden_size,
+    skip_start,
+    skip_rows,
     FP8_MAX: tl.constexpr,
     GROUP: tl.constexpr,
     GROUPS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
+    src = tl.where(row < skip_start, row, row + skip_rows)
     groups = tl.program_id(1) * GROUPS + tl.arange(0, GROUPS)
     cols = groups[:, None] * GROUP + tl.arange(0, GROUP)[None, :]
     mask = cols < hidden_size
-    x = tl.load(x_ptr + row * x_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + src * x_stride + cols, mask=mask, other=0.0).to(tl.float32)
     scale = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12) / FP8_MAX
     q = tl.clamp(x / scale[:, None], -FP8_MAX, FP8_MAX)
     tl.store(q_ptr + row * q_stride + cols, q.to(q_ptr.dtype.element_ty), mask=mask)
@@ -71,8 +74,8 @@ def _dequant_sum_kernel(
     out_stride,
     num_rows,
     hidden_size,
-    world_size,
     rank,
+    WORLD_SIZE: tl.constexpr,
     GROUP: tl.constexpr,
     GROUPS: tl.constexpr,
 ):
@@ -81,12 +84,12 @@ def _dequant_sum_kernel(
     cols = groups[:, None] * GROUP + tl.arange(0, GROUP)[None, :]
     mask = cols < hidden_size
     acc = tl.zeros((GROUPS, GROUP), dtype=tl.float32)
-    for peer in range(world_size):
+    for peer in tl.static_range(WORLD_SIZE):
         if peer == rank:
             own = tl.load(own_ptr + row * own_stride + cols, mask=mask, other=0.0)
             acc += own.to(tl.float32)
         else:
-            src = peer * num_rows + row
+            src = tl.where(peer > rank, peer - 1, peer) * num_rows + row
             q = tl.load(q_ptr + src * q_stride + cols, mask=mask, other=0.0)
             s = tl.load(
                 s_ptr + src * s_stride + groups,
@@ -105,14 +108,16 @@ def _split(packed: torch.Tensor, hidden_size: int) -> tuple[torch.Tensor, torch.
     return values, packed[:, hidden_size:].view(torch.float32)
 
 
-def quantize_rows(x: torch.Tensor) -> torch.Tensor:
-    """Pack each row of `x` as FP8 values followed by one fp32 scale per
-    `GROUP_SIZE` columns."""
+def quantize_rows(
+    x: torch.Tensor, skip_start: int = 0, skip_rows: int = 0
+) -> torch.Tensor:
+    """Pack each row of `x`, except rows `skip_start:skip_start + skip_rows`, as
+    FP8 values followed by one fp32 scale per `GROUP_SIZE` columns."""
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         get_fp8_min_max,
     )
 
-    num_rows, hidden_size = x.shape
+    num_rows, hidden_size = x.shape[0] - skip_rows, x.shape[1]
     packed = torch.empty(
         (num_rows, hidden_size + 4 * hidden_size // GROUP_SIZE),
         dtype=torch.uint8,
@@ -129,6 +134,8 @@ def quantize_rows(x: torch.Tensor) -> torch.Tensor:
             q.stride(0),
             s.stride(0),
             hidden_size,
+            skip_start,
+            skip_rows,
             FP8_MAX=get_fp8_min_max()[1],
             GROUP=GROUP_SIZE,
             GROUPS=_GROUPS_PER_PROGRAM,
@@ -143,8 +150,8 @@ def dequant_sum(
     rank: int,
     output: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Sum `own` and the packed rows `received` from every peer (`own.shape[0]`
-    rows per rank, in rank order; the slot of `rank` is ignored) in fp32."""
+    """Sum `own` and the packed rows `received` from every other rank
+    (`own.shape[0]` rows each, in rank order) in fp32, in rank order."""
     num_rows, hidden_size = own.shape
     if output is None:
         output = torch.empty_like(own)
@@ -163,8 +170,8 @@ def dequant_sum(
             output.stride(0),
             num_rows,
             hidden_size,
-            world_size,
             rank,
+            WORLD_SIZE=world_size,
             GROUP=GROUP_SIZE,
             GROUPS=_GROUPS_PER_PROGRAM,
         )
@@ -180,9 +187,11 @@ def fp8_combine(
     """Reduce-scatter `hidden_states` (rows split by `sizes`) with the peer
     contributions sent as FP8."""
     rank, world_size = pynccl_comm.rank, pynccl_comm.world_size
-    num_rows = sizes[rank]
-    packed = quantize_rows(hidden_states)
-    received = packed.new_empty((world_size * num_rows, packed.shape[1]))
-    pynccl_comm.all_to_all_single(received, packed, [num_rows] * world_size, sizes)
-    own = hidden_states.narrow(0, sum(sizes[:rank]), num_rows)
+    num_rows, start = sizes[rank], sum(sizes[:rank])
+    packed = quantize_rows(hidden_states, start, num_rows)
+    received = packed.new_empty(((world_size - 1) * num_rows, packed.shape[1]))
+    recv_sizes = [0 if peer == rank else num_rows for peer in range(world_size)]
+    send_sizes = [0 if peer == rank else size for peer, size in enumerate(sizes)]
+    pynccl_comm.all_to_all_single(received, packed, recv_sizes, send_sizes)
+    own = hidden_states.narrow(0, start, num_rows)
     return dequant_sum(own, received, world_size, rank, output)

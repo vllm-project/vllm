@@ -75,10 +75,22 @@ def test_dequant_sum(sizes):
     """The local math for every rank, with the all-to-all done by slicing."""
     world_size = len(sizes)
     contributions = _contributions(sizes, world_size, "cuda")
-    packed = [quantize_rows(c) for c in contributions]
     for rank in range(world_size):
         start, rows = sum(sizes[:rank]), sizes[rank]
-        received = torch.cat([p[start : start + rows] for p in packed])
+        c = contributions[rank]
+        torch.testing.assert_close(
+            quantize_rows(c, start, rows),
+            torch.cat([quantize_rows(c[:start]), quantize_rows(c[start + rows :])]),
+            rtol=0,
+            atol=0,
+        )
+        received = torch.cat(
+            [
+                quantize_rows(c[start : start + rows])
+                for peer, c in enumerate(contributions)
+                if peer != rank
+            ]
+        )
         own = contributions[rank][start : start + rows]
         result = dequant_sum(own, received, world_size, rank)
         _check(result, contributions, sizes, rank)
