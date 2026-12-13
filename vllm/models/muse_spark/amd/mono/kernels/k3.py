@@ -61,6 +61,7 @@ from aiter.ops.flydsl.kernels.kernels_common import LOG2E
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64
 
+from . import compiled_once
 from .dev import (
     BLOCKS,
     CM_DEV,
@@ -75,12 +76,14 @@ from .dev import (
     bf_lo,
     bpermute,
     butterfly,
+    e4m3_dword,
     e8m0_f32,
     fp4x8_bf16,
     fresh,
     hw_exp2,
     hw_rsq,
     hw_sqrt,
+    inv_kv_scale,
     lanes_below,
     ld_f32,
     ld_i32,
@@ -272,6 +275,67 @@ def route_token(tkns, bias_v, lgss, tid, lane, rt):
             fx.ptr_store(mss[x_] / total, rt["rw"] + (tkn * TOPK + ranks[x_]))
 
 
+@traced
+def route_token_reg(tkns, bias_v, lgss, tid, lane, rt):
+    """route_token's result (rid / rw: same selection, order and arithmetic)
+    with the top-8 in registers: 8 rounds of a wave max over the order keys,
+    the lowest expert id among equal keys wins (route_token's tie rule and
+    rank order), the winner's key is cleared. Lane 0 renormalizes in rank
+    order."""
+    T_ = len(tkns)
+    IMIN = fx.Int32(-2147483648)
+    keys, sigs = [], []
+    for x_ in range_constexpr(T_):
+        kx, sx = [], []
+        for i in range_constexpr(4):
+            lg = lgss[x_][i].bitcast(fx.Float32)
+            sg = fx.Float32(1.0) / (fx.Float32(1.0) + hw_exp2(lg * fx.Float32(-LOG2E)))
+            sc = sg + bias_v[i]
+            live = sc == sc  # NaN ranks last
+            b = live.select(sc, fx.Float32(-3.0e38)).bitcast(fx.Int32)
+            # okey's unsigned order as a signed int
+            kx.append((b < fx.Int32(0)).select(b ^ fx.Int32(0x7FFFFFFF), b))
+            sx.append((sg == sg).select(sg, fx.Float32(0.0)))
+        keys.append(kx)
+        sigs.append(sx)
+    es = [[] for _ in range(T_)]
+    ss = [[] for _ in range(T_)]
+    for _ in range_constexpr(TOPK):
+        for x_ in range_constexpr(T_):
+            k = keys[x_]
+            lm = fx.max(fx.max(k[0], k[1]), fx.max(k[2], k[3]))
+            m = uniform(butterfly(lm, (32, 16, 8, 4, 2, 1), fx.max))
+            bs = [ballot(k[i] == m) for i in range(4)]
+            e = fx.Int32(192) + fx.Int32(fx.cttz(bs[3]))
+            for i in range_constexpr(2, -1, -1):
+                e = (bs[i] != fx.Int64(0)).select(
+                    fx.Int32(64 * i) + fx.Int32(fx.cttz(bs[i])), e
+                )
+            e = uniform(e)
+            src = e & 63
+            ii = e >> 6
+            sv = sigs[x_][3]
+            for i in range_constexpr(2, -1, -1):
+                sv = (ii == i).select(sigs[x_][i], sv)
+            es[x_].append(e)
+            ss[x_].append(readlane(sv, src))
+            for i in range_constexpr(4):
+                k[i] = ((lane == src) & (ii == i)).select(IMIN, k[i])
+    if lane == 0:
+        for x_ in range_constexpr(T_):
+            tkn = tkns[x_]
+            total = fx.Float32(0.0)
+            for r in range_constexpr(TOPK):
+                total = total + ss[x_][r]
+            total = total + fx.Float32(ROUTE_EPS)
+            for r in range_constexpr(TOPK):
+                fx.ptr_store(
+                    fx.min(fx.max(es[x_][r], 0), fx.Int32(E - 1)),
+                    rt["rid"] + (tkn * TOPK + r),
+                )
+                fx.ptr_store(ss[x_][r] / total, rt["rw"] + (tkn * TOPK + r))
+
+
 def sel_peer(pl, d):
     p = pl[0]
     for r_ in range_constexpr(1, W):
@@ -406,6 +470,7 @@ class Build:
     S: int = 8  # rows (8 or 16)
     next_rope: bool = True  # the next layer has RoPE (SWA) or not (full, NoPE)
     attn: str = ""  # this layer's verify attention fused at the head ("swa" / "full"); "" = run before the launch
+    kv_fp8: bool = False  # e4m3 KV cache (insert and fused attention); else bf16
 
 
 def _lay(items):
@@ -587,7 +652,7 @@ def build(key: Build):
         from . import attn_frag
 
         assert key.attn in ("swa", "full"), key
-        FA = attn_frag.make(S // 8, key.attn == "swa")
+        FA = attn_frag.make(S // 8, key.attn == "swa", kv_fp8=key.kv_fp8)
         FaLds = FA.Lds
         # the fragment's source hash: the disk cache does not follow FA.run
         _KEYSTR = _KEYSTR + FA.key
@@ -1110,11 +1175,34 @@ def build(key: Build):
                 )
                 oks.append(ok)
                 dsts.append(buf + (m * AROW + 4 * sidx) // 2)
-        got = mb_poll(tag, health, specs, REGION_IDS["a"], batch=16, oks=oks)
-        for n in range_constexpr(len(specs)):
-            fx.ptr_store(
-                fx.Vector.from_elements([got[n][0], got[n][1]], fx.Int32), dsts[n]
+        # S = 16: two poll batches of 8 rows; the real rows fill from row 0, so
+        # the second batch is skipped when it holds none (its LDS rows only
+        # feed output columns that are never stored).
+        if const_expr(S == 16):
+            nreal = n1 if second else fit.select(n0 + n1, n0)
+            half = len(specs) // 2
+            got = mb_poll(
+                tag, health, specs[:half], REGION_IDS["a"], batch=16, oks=oks[:half]
             )
+            for n in range_constexpr(half):
+                fx.ptr_store(
+                    fx.Vector.from_elements([got[n][0], got[n][1]], fx.Int32), dsts[n]
+                )
+            if nreal > S // 2:
+                got2 = mb_poll(
+                    tag, health, specs[half:], REGION_IDS["a"], batch=16, oks=oks[half:]
+                )
+                for n in range_constexpr(half):
+                    fx.ptr_store(
+                        fx.Vector.from_elements([got2[n][0], got2[n][1]], fx.Int32),
+                        dsts[half + n],
+                    )
+        else:
+            got = mb_poll(tag, health, specs, REGION_IDS["a"], batch=16, oks=oks)
+            for n in range_constexpr(len(specs)):
+                fx.ptr_store(
+                    fx.Vector.from_elements([got[n][0], got[n][1]], fx.Int32), dsts[n]
+                )
 
     @traced
     def dn_switch(scratch, tag, health, rt, task, u0, u1, buf, tid):
@@ -1909,7 +1997,9 @@ def build(key: Build):
         return out
 
     @traced
-    def vllm_finish(w2, hh, tt, p, q_out, k_cache, v_cache, slots, cos_sin, pos):
+    def vllm_finish(
+        w2, hh, tt, p, q_out, k_cache, v_cache, slots, cos_sin, pos, k_scale, v_scale
+    ):
         """The owner's head finish: head hh (uniform), token tt (uniform in the wave), lane p = pair
         (2p, 2p + 1) of the head; w2 = the bf16 pair of the qkv GEMV.
         q / k as vLLM's fused_muse_spark_qknorm_rope_kv_insert: weightless qk-norm, then GPT-J RoPE in
@@ -1917,7 +2007,8 @@ def build(key: Build):
         through (the bf16 GEMV). K / V pairs go as one bf16 dword into the LBHNC cache, element
         ((slot >> 4) * bstride + (kv * 16 + (slot & 15)) * 128 + 64 isv + 2p), bstride = v_cache (the
         block stride in elements, a value, not a pointer); slot < 0 (padded rows) skipped. The block
-        base is 64-bit and wave-uniform (one buffer resource a wave)."""
+        base is 64-bit and wave-uniform (one buffer resource a wave). kv_fp8: e4m3 bytes (element =
+        byte) scaled by 1 / *k_scale or *v_scale, one dword a lane pair (e4m3_dword)."""
         x0 = bf_lo(w2)
         x1 = bf_hi(w2)
         ss = butterfly(x0 * x0 + x1 * x1, (1, 2, 4, 8, 16))
@@ -1943,14 +2034,19 @@ def build(key: Build):
             kv = hh - HQ - isv.select(fx.Int32(HKV), fx.Int32(0))
             # int64 slot_mapping: low word (-1 = padding)
             slot = uniform(ld_i32(slots, tt * 2))
+            if const_expr(key.kv_fp8):
+                w8 = e4m3_dword(o0, o1, inv_kv_scale(isv.select(v_scale, k_scale)))
             if slot >= 0:
                 eoff = fx.Int64(slot >> 4) * v_cache + fx.Int64(
                     (kv * 16 + (slot & 15)) * 128
                     + isv.select(fx.Int32(HD), fx.Int32(0))
                 )
-                bo.buffer_store(
-                    bf16_pair(o0, o1), rsrc(k_cache + eoff * fx.Int64(2)), p
-                )
+                if const_expr(key.kv_fp8):
+                    st_if(p % 2 == 0, w8, k_cache + eoff, p // 2)
+                else:
+                    bo.buffer_store(
+                        bf16_pair(o0, o1), rsrc(k_cache + eoff * fx.Int64(2)), p
+                    )
 
     @traced
     def stage_qkv8(
@@ -1963,6 +2059,8 @@ def build(key: Build):
         slots,
         cos_sin,
         pos,
+        k_scale,
+        v_scale,
         tag,
         health,
         tid,
@@ -2082,7 +2180,20 @@ def build(key: Build):
             else:
                 st_if(row < QKVG_ROWS, w2, g_out, (tt * QROWS + row - QKV_ROWS) // 2)
             if head & (p < 32):
-                vllm_finish(w2, gq, tt, p, q_out, k_cache, v_cache, slots, cos_sin, pos)
+                vllm_finish(
+                    w2,
+                    gq,
+                    tt,
+                    p,
+                    q_out,
+                    k_cache,
+                    v_cache,
+                    slots,
+                    cos_sin,
+                    pos,
+                    k_scale,
+                    v_scale,
+                )
 
     # ------------------------------------------------------------ kernel
     @traced
@@ -2153,6 +2264,8 @@ def build(key: Build):
         slots: Int64,
         cos_sin: Int64,
         pos: Int64,
+        k_scale: Int64,
+        v_scale: Int64,
         scratch: Int64,
         epoch: Int64,
         health: Int64,
@@ -2377,6 +2490,8 @@ def build(key: Build):
             slots,
             cos_sin,
             pos,
+            k_scale,
+            v_scale,
             tag,
             health,
             tid,
@@ -2433,6 +2548,8 @@ def build(key: Build):
         slots: Int64,
         cos_sin: Int64,
         pos: Int64,
+        k_scale: Int64,
+        v_scale: Int64,
         scratch: Int64,
         epoch: Int64,
         health: Int64,
@@ -2489,6 +2606,8 @@ def build(key: Build):
             slots,
             cos_sin,
             pos,
+            k_scale,
+            v_scale,
             scratch,
             epoch,
             health,
@@ -2511,12 +2630,13 @@ def build(key: Build):
             eptab,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
-    _BUILDS[key] = launch
-    return launch
+    _BUILDS[key] = compiled_once(launch)
+    return _BUILDS[key]
 
 
-def build_vllm(S=8, W=8, next_rope=True, attn=""):
+def build_vllm(S=8, W=8, next_rope=True, attn="", kv_fp8=False):
     """The K3 build vLLM launches for S rows (8 / 16) of a TP = EP = 8 group; next_rope: the next
-    layer has RoPE; attn = "swa" / "full": this layer's verify attention fused at the head."""
+    layer has RoPE; attn = "swa" / "full": this layer's verify attention fused at the head;
+    kv_fp8: e4m3 KV cache."""
     assert W == 8 and S in (8, 16), (S, W)
-    return Build(S=S, next_rope=bool(next_rope), attn=attn)
+    return Build(S=S, next_rope=bool(next_rope), attn=attn, kv_fp8=bool(kv_fp8))

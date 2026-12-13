@@ -34,7 +34,7 @@ HA  optional: this layer's verify attention (attn_frag.py) at the head; o-norm x
     the owner rank -> attention boundary (post_attn_norm, gated residual, pre-FFN norm) ->
     ffn_in -> router (fp32, 32 experts a rank) and pre_expert_proj (512 rows a rank), K in 8
     parts over 8-CTA groups -> logits and h_raw all-gathered -> top-8 (CTA t routes token t)
-    -> h = pre_expert_norm(h_raw) (CTA t: token t) -> h, top-k ids / weights for HM.
+    -> h = pre_expert_norm(h_raw) (CTA S + t: token t) -> h, top-k ids / weights for HM.
 HB  EP all-reduce of HM's partial (reduce-scatter to the column-block owner + all-gather) ->
     post_expert_proj (this rank's 1024 rows, K in 4 parts) -> post-FFN norm, gated residual,
     next input norm -> xn -> qkv + gate (K eighths) -> head finishers (qk-norm, RoPE,
@@ -64,6 +64,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64
 
+from . import compiled_once
 from .dev import (
     BLOCKS,
     CM_DEV,
@@ -76,8 +77,10 @@ from .dev import (
     bf_hi,
     bf_lo,
     butterfly,
+    e4m3_dword,
     fresh,
     hw_rsq,
+    inv_kv_scale,
     ld_f32,
     ld_i32,
     ld_vec,
@@ -94,7 +97,7 @@ from .dev import (
     wave_sum,
     xred,
 )
-from .k3 import _lay, bf_mma_operand, bf_tile_load, o_gate, route_token, sel_peer
+from .k3 import _lay, bf_mma_operand, bf_tile_load, o_gate, route_token_reg, sel_peer
 
 W = 8  # ranks in the TP = EP group
 HID = 8192
@@ -160,6 +163,7 @@ class Build:
     next_rope: bool = True  # the next layer has RoPE (SWA) or not (full, NoPE)
     # this layer's verify attention fused at the HA head ("swa" / "full")
     attn: str = ""
+    kv_fp8: bool = False  # e4m3 KV cache (HB insert, HA fused attention); else bf16
 
     @property
     def bnd(self):
@@ -255,7 +259,7 @@ def build(key: Build):
         return _BUILDS[key]
     _KEYSTR = repr(key)  # FlyDSL disk-cache key (see k3.build)
     S = key.S
-    assert S in (32, 64, 96, 128), S
+    assert S in (32, 64, 96, 128) and 2 * S <= BLOCKS, S
     NT = S // 16
     TS = S // W  # tokens a rank owns in the token-owner boundaries
     CO = OK_K // KCH // WAVES  # o_proj chunks a wave
@@ -296,7 +300,7 @@ def build(key: Build):
         from . import attn_frag
 
         assert key.attn in ("swa", "full"), key
-        FA = attn_frag.make(S // 8, key.attn == "swa")
+        FA = attn_frag.make(S // 8, key.attn == "swa", kv_fp8=key.kv_fp8)
         FaLds = FA.Lds
         # the fragment's source hash: the disk cache does not follow FA.run
         _KEYSTR = _KEYSTR + FA.key
@@ -855,24 +859,11 @@ def build(key: Build):
                 )
 
     @traced
-    def stage_route_h(
-        own_peer,
-        bias,
-        w_pren,
-        h_out,
-        ids_out,
-        sc_out,
-        tag,
-        health,
-        tid,
-        bid,
-        lane,
-        wave,
-        rt,
-        tok,
+    def stage_route(
+        own_peer, bias, ids_out, sc_out, tag, health, tid, bid, lane, wave, rt
     ):
-        """CTA t < S: token t's top-8 (sigmoid + bias, radix top-8, renorm) -> ids / weights,
-        then h = pre_expert_norm(h_raw) of token t."""
+        """CTA t < S: token t's top-8 (sigmoid + bias, top-8, renorm) -> ids /
+        weights (wave 0)."""
         tid = fresh(tid)
         par = tag_par(tag)
         t = bid
@@ -894,7 +885,7 @@ def build(key: Build):
                 for kq in range_constexpr(1, KQ):
                     v = v + got[i * KQ + kq][0].bitcast(fx.Float32)
                 lgs.append(v.bitcast(fx.Int32))
-            route_token([0], bias_v, [lgs], tid, lane, rt)
+            route_token_reg([0], bias_v, [lgs], tid, lane, rt)
             if lane < TOPK:
                 bo.buffer_store(
                     fx.ptr_load(rt["rid"] + lane), rsrc(ids_out), t * TOPK + lane
@@ -902,6 +893,13 @@ def build(key: Build):
                 bo.buffer_store(
                     fx.ptr_load(rt["rw"] + lane), rsrc(sc_out), t * TOPK + lane
                 )
+
+    @traced
+    def stage_h(own_peer, w_pren, h_out, tag, health, tid, t, lane, wave, tok):
+        """CTA S + t: h = pre_expert_norm(h_raw) of token t. A CTA of its own,
+        so the norm does not wait for the token's top-8."""
+        tid = fresh(tid)
+        par = tag_par(tag)
         # h_raw of token t from every rank (4 x 256 producer CTAs)
         specs = [
             (
@@ -1835,6 +1833,8 @@ def build(key: Build):
         slots,
         cos_sin,
         pos,
+        k_scale,
+        v_scale,
         tag,
         health,
         tid,
@@ -1849,7 +1849,8 @@ def build(key: Build):
         element (slot >> 4) * bstride + (kv * 16 + (slot & 15)) * 128 + 64 isv + 2p, bstride = v_cache (a
         value); each half wave stores with its own wave-uniform 64-bit block base (readlane of its slot);
         slot < 0 and tt >= nrows skipped. Rows tt >= nrows are not real rows (their q is written, their KV
-        is not)."""
+        is not). kv_fp8: e4m3 bytes (element = byte) scaled by 1 / *k_scale or *v_scale, one dword a lane
+        pair (e4m3_dword)."""
         row0 = (hh * HD) // 2 + p
         got = mb_poll(
             tag,
@@ -1880,20 +1881,23 @@ def build(key: Build):
         else:
             kv = hh - HQ - isv.select(fx.Int32(HKV), fx.Int32(0))
             slot = ld_i32(slots, fx.min(tt, nrows - 1) * 2)
+            if const_expr(key.kv_fp8):
+                w8 = e4m3_dword(o0, o1, inv_kv_scale(isv.select(v_scale, k_scale)))
             for half in range_constexpr(2):
                 sl = readlane(slot, 32 * half)
                 tl_ = readlane(tt, 32 * half)
                 mine = ((tid % 64) >= 32) if half == 1 else ((tid % 64) < 32)
                 if (sl >= 0) & (tl_ < nrows):
-                    base = k_cache + (
-                        fx.Int64(sl >> 4) * v_cache
-                        + fx.Int64(
-                            (kv * 16 + (sl & 15)) * 128
-                            + isv.select(fx.Int32(HD), fx.Int32(0))
+                    eoff = fx.Int64(sl >> 4) * v_cache + fx.Int64(
+                        (kv * 16 + (sl & 15)) * 128
+                        + isv.select(fx.Int32(HD), fx.Int32(0))
+                    )
+                    if const_expr(key.kv_fp8):
+                        st_if(mine & (p % 2 == 0), w8, k_cache + eoff, p // 2)
+                    elif mine:
+                        bo.buffer_store(
+                            bf16_pair(o0, o1), rsrc(k_cache + eoff * fx.Int64(2)), p
                         )
-                    ) * fx.Int64(2)
-                    if mine:
-                        bo.buffer_store(bf16_pair(o0, o1), rsrc(base), p)
 
     @traced
     def head_finish(
@@ -1904,6 +1908,8 @@ def build(key: Build):
         slots,
         cos_sin,
         pos,
+        k_scale,
+        v_scale,
         tag,
         health,
         tid,
@@ -1925,6 +1931,8 @@ def build(key: Build):
                     slots,
                     cos_sin,
                     pos,
+                    k_scale,
+                    v_scale,
                     tag,
                     health,
                     tid,
@@ -2081,20 +2089,20 @@ def build(key: Build):
             sa.x.ptr,
         )
         if bid < S:
-            stage_route_h(
+            stage_route(
+                own_peer, bias, ids_out, sc_out, tag, health, tid, bid, lane, wave, rt
+            )
+        elif bid < 2 * S:
+            stage_h(
                 own_peer,
-                bias,
                 w_pren,
                 h_out,
-                ids_out,
-                sc_out,
                 tag,
                 health,
                 tid,
-                bid,
+                bid - S,
                 lane,
                 wave,
-                rt,
                 sa.tok.ptr,
             )
 
@@ -2116,6 +2124,8 @@ def build(key: Build):
         slots: Int64,
         cos_sin: Int64,
         pos: Int64,
+        k_scale: Int64,
+        v_scale: Int64,
         scratch: Int64,
         epoch: Int64,
         health: Int64,
@@ -2221,6 +2231,8 @@ def build(key: Build):
             slots,
             cos_sin,
             pos,
+            k_scale,
+            v_scale,
             tag,
             health,
             tid,
@@ -2319,6 +2331,8 @@ def build(key: Build):
         slots: Int64,
         cos_sin: Int64,
         pos: Int64,
+        k_scale: Int64,
+        v_scale: Int64,
         scratch: Int64,
         epoch: Int64,
         health: Int64,
@@ -2357,6 +2371,8 @@ def build(key: Build):
             slots,
             cos_sin,
             pos,
+            k_scale,
+            v_scale,
             scratch,
             epoch,
             health,
@@ -2377,13 +2393,13 @@ def build(key: Build):
             nrows,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
-    _BUILDS[key] = (launch_a, launch_b)
+    _BUILDS[key] = (compiled_once(launch_a), compiled_once(launch_b))
     return _BUILDS[key]
 
 
-def build_vllm(S=32, W=8, next_rope=True, attn=""):
+def build_vllm(S=32, W=8, next_rope=True, attn="", kv_fp8=False):
     """The HA / HB build vLLM launches for S rows (32 / 64 / 96 / 128) of a TP = EP = 8 group;
     next_rope: the next layer has RoPE (HB); attn = "swa" / "full": this layer's verify attention
-    fused at the HA head."""
+    fused at the HA head; kv_fp8: e4m3 KV cache."""
     assert W == 8 and S in (32, 64, 96, 128), (S, W)
-    return Build(S=S, next_rope=bool(next_rope), attn=attn)
+    return Build(S=S, next_rope=bool(next_rope), attn=attn, kv_fp8=bool(kv_fp8))
