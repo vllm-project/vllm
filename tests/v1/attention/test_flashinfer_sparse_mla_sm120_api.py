@@ -122,16 +122,16 @@ def test_sm120_dsv4_runtime_page_size_probe(monkeypatch, configs, expected) -> N
     monkeypatch.setattr(fi_utils, "has_flashinfer_sparse_mla_sm120", lambda: True)
     monkeypatch.setattr(fi_utils, "_get_submodule", lambda _name: fake_module)
     fi_utils.has_flashinfer_sparse_mla_sm120_runtime_page_size.cache_clear()
-
-    assert fi_utils.has_flashinfer_sparse_mla_sm120_runtime_page_size() is expected
-
-    fi_utils.has_flashinfer_sparse_mla_sm120_runtime_page_size.cache_clear()
+    try:
+        assert fi_utils.has_flashinfer_sparse_mla_sm120_runtime_page_size() is expected
+    finally:
+        fi_utils.has_flashinfer_sparse_mla_sm120_runtime_page_size.cache_clear()
 
 
 def test_sm120_dsv4_runtime_page_size_probe_needs_decode_api(monkeypatch) -> None:
     monkeypatch.setattr(fi_utils, "has_flashinfer_sparse_mla_sm120", lambda: False)
     fi_utils.has_flashinfer_sparse_mla_sm120_runtime_page_size.cache_clear()
-
-    assert not fi_utils.has_flashinfer_sparse_mla_sm120_runtime_page_size()
-
-    fi_utils.has_flashinfer_sparse_mla_sm120_runtime_page_size.cache_clear()
+    try:
+        assert not fi_utils.has_flashinfer_sparse_mla_sm120_runtime_page_size()
+    finally:
+        fi_utils.has_flashinfer_sparse_mla_sm120_runtime_page_size.cache_clear()
