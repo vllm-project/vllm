@@ -57,6 +57,10 @@ class _StubTranscriptionModel:
         return language
 
     @classmethod
+    def validate_transcript_mode(cls, transcript_mode, model_config) -> str | None:
+        return transcript_mode
+
+    @classmethod
     def get_generation_prompt(cls, stt_params):
         if stt_params.use_beam_search:
             raise ValueError("This model does not support beam search")
