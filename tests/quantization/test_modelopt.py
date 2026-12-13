@@ -20,7 +20,7 @@ from tests.quantization.utils import (
     load_model_without_vllm_runner,
 )
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import VllmConfig, WeightTransferConfig, set_current_vllm_config
 from vllm.config.load import LoadConfig
 from vllm.config.model import ModelConfig
 from vllm.config.quantization import QuantizationConfigArgs
@@ -302,6 +302,56 @@ def test_modelopt_fp8_updates_weight_dims_after_transpose():
     assert layer.weight.shape == (2, 3)
     assert layer.processed_weight_dims == (0, 1)
     method.kernel.process_weights_after_loading.assert_called_once_with(layer)
+
+
+def _fused_nvfp4_layer(algo, scales):
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+
+    config = ModelOptNvFp4Config.from_config({"quant_algo": algo})
+    layer = MergedColumnParallelLinear(
+        128, [128, 64, 64], params_dtype=torch.bfloat16, quant_config=config
+    )
+    layer.weight.fill_(0x22)  # Two E2M1 ones per byte.
+    layer.weight_scale.fill_(1)
+    layer.weight_scale_2.copy_(torch.tensor(scales))
+    if algo == "NVFP4":
+        layer.input_scale.fill_(1)
+    layer.bias.copy_(torch.arange(256) % 4)
+    layer.quant_method.process_weights_after_loading(layer)
+    return layer
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.parametrize("algo", ["NVFP4", "W4A16_NVFP4"])
+@override_parallel_groups(SingleRankGroup())
+def test_modelopt_nvfp4_fused_shard_scales(algo):
+    with set_current_vllm_config(VllmConfig()), torch.device("cuda"):
+        layer = _fused_nvfp4_layer(algo, [0.3, 1.0, 0.5])
+        x = torch.full((1, 128), 6 / 128, dtype=torch.bfloat16)
+        out, _ = layer(x)
+
+        # Each dot product is 6 before the shard's global scale and bias.
+        scaled = torch.tensor([[1.8] * 128 + [6.0] * 64 + [3.0] * 64], dtype=x.dtype)
+        expected = scaled + torch.arange(256) % 4
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@override_parallel_groups(SingleRankGroup())
+def test_nvfp4_weight_transfer_reuses_captured_graph():
+    config = VllmConfig(weight_transfer_config=WeightTransferConfig())
+    with set_current_vllm_config(config), torch.device("cuda"):
+        layer = _fused_nvfp4_layer("NVFP4", [1.0] * 3)
+        x = torch.full((1, 128), 6 / 128, dtype=torch.bfloat16)
+        layer(x)  # Warm up before capture.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out, _ = layer(x)
+        for scales in ([0.3, 1.0, 0.5], [0.5] * 3):
+            updated = _fused_nvfp4_layer("NVFP4", scales)
+            layer.load_state_dict(updated.state_dict())
+            graph.replay()
+            torch.testing.assert_close(out, updated(x)[0], rtol=0, atol=0)
 
 
 def test_modelopt_linear_algos_table_matches_resolve():

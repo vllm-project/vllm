@@ -251,12 +251,13 @@ def prepare_fp4_layer_for_marlin(layer: torch.nn.Module) -> None:
         weight_scale = mxfp4_marlin_process_scales(weight_scale)
         replace_parameter(layer, "weight_scale", weight_scale)
 
-    if hasattr(layer, "bias") and layer.bias is not None:
-        assert layer.bias.shape == (part_size_n,)
-        bias = marlin_permute_bias(marlin_pad_dim(layer.bias, part_size_n, padded_n))
-        replace_parameter(layer, "bias", bias)
+    # A bias added after rescaling must stay in output order.
+    if getattr(layer, "bias", None) is None or hasattr(layer, "nvfp4_scale_ratio"):
+        return
 
-    return
+    assert layer.bias.shape == (part_size_n,)
+    bias = marlin_permute_bias(marlin_pad_dim(layer.bias, part_size_n, padded_n))
+    replace_parameter(layer, "bias", bias)
 
 
 def _repack_marlin_experts(

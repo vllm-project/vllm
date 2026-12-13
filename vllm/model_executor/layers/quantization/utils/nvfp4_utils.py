@@ -7,14 +7,57 @@ from collections.abc import Callable, Iterable
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm._custom_ops import (
     cutlass_scaled_mm_supports_fp4,
 )
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
+from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
+from .w8a8_utils import convert_to_channelwise
+
 logger = init_logger(__name__)
+
+
+def process_nvfp4_weight_scales(layer: torch.nn.Module, scales: torch.Tensor) -> None:
+    scale = scales.max()
+    replace_parameter(layer, "weight_global_scale", scale)
+    if scales.numel() == 1:
+        return
+
+    shared = torch.equal(scales, scale.expand_as(scales))
+    # Layerwise reload removes the ratio, but the captured graph still uses it.
+    if not hasattr(layer, "_rescale_nvfp4"):
+        config = get_current_vllm_config_or_none()
+        layer._rescale_nvfp4 = (
+            not shared
+            or hasattr(layer, "nvfp4_scale_ratio")
+            or envs.VLLM_RELOAD_MODE != "auto"
+            or (config is not None and config.weight_transfer_config is not None)
+        )
+    if shared and not layer._rescale_nvfp4:
+        return
+
+    per_shard = torch.ones_like(scales) if shared else scales / scale
+    ratio = convert_to_channelwise(per_shard, layer.logical_widths)
+    if layer._rescale_nvfp4:
+        replace_parameter(layer, "nvfp4_scale_ratio", ratio.flatten())
+    else:
+        # An unplanned reload cannot add a multiply to a captured graph.
+        # Folding the ratio into the block scales rounds them to FP8 again.
+        layer.weight_scale.copy_(layer.weight_scale.float() * ratio)
+
+
+def apply_nvfp4_linear(kernel, layer, x, bias):
+    ratio = getattr(layer, "nvfp4_scale_ratio", None)
+    if ratio is None:
+        return kernel.apply_weights(layer, x, bias)
+    # The bias already has the scale of the final output.
+    out = kernel.apply_weights(layer, x, None).mul_(ratio)
+    return out if bias is None else out + bias
 
 
 def swizzle_blockscale(scale: torch.Tensor) -> torch.Tensor:

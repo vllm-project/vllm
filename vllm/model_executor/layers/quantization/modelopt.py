@@ -107,7 +107,9 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     CSF_SCALE_ENCODINGS,
+    apply_nvfp4_linear,
     csf_weights_transform,
+    process_nvfp4_weight_scales,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     FP4_DTYPE,
@@ -2687,16 +2689,7 @@ class KNvfp4Static(QuantKeyScheme):
                 "constructing this layer, or add it to the quantization "
                 "ignore list."
             )
-        if torch.unique(layer.weight_scale_2).numel() != 1:
-            logger.warning_once(
-                "In NVFP4 linear, the global weight scale differs across "
-                "parallel layers (e.g. q_proj, k_proj, v_proj). This will "
-                "likely reduce accuracy. Consider a checkpoint with the same "
-                "global NVFP4 scale for fused weights."
-            )
-        # Raw max, no reciprocation — Marlin/cutlass want ModelOpt's amax/2688.
-        weight_global_scale = layer.weight_scale_2.max().to(torch.float32)
-        replace_parameter(layer, "weight_global_scale", weight_global_scale)
+        process_nvfp4_weight_scales(layer, layer.weight_scale_2)
         # Kernels read weight_global_scale; the loaded param keeps its data.
         retire_parameter(layer, "weight_scale_2")
 
@@ -3444,6 +3437,8 @@ class ModelOptLinearMethod(LinearMethodBase):
         )
 
     def apply(self, layer, x, bias=None):
+        if self.spec.weight == kNvfp4Static:
+            return apply_nvfp4_linear(self.kernel, layer, x, bias)
         return self.fmt.apply(
             layer,
             x,
