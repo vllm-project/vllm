@@ -5,8 +5,9 @@ connector to its scheduler half, outside of step outputs.
 
 Each worker's reports form one stream, numbered in the order they are sent,
 and are applied in that order. A step-bound report belongs to the output of
-the step whose sync loads it reports: it is applied with it, and the worker's
-later reports wait for it.
+the step that found its results, those of the step's sync loads or of a
+connector that does not poll: it is applied with it, and the worker's later
+reports wait for it.
 Every other report is applied with the first step output processed after it
 arrives. A step output's fence names, per worker, the last report sent up to
 its step, and the engine core waits for the reports it names, so each is

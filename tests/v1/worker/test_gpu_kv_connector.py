@@ -550,6 +550,43 @@ def test_step_output_names_its_report(monkeypatch: pytest.MonkeyPatch):
     assert report.invalid_block_ids == {7}
 
 
+class _RecordingSender:
+    """Records whether each report the worker sends is step-bound."""
+
+    address = "inproc://recording"
+
+    def __init__(self) -> None:
+        self.step_bound: list[bool] = []
+        self.fence: dict[int, int] | None = None
+
+    def send(self, report: KVConnectorOutput, step_bound: bool = False) -> None:
+        self.step_bound.append(step_bound)
+        self.fence = {0: len(self.step_bound)}
+
+
+@pytest.mark.parametrize("polls", [True, False], ids=["polling", "no-polling"])
+@pytest.mark.parametrize("has_sync_kv_loads", [True, False], ids=["sync", "async"])
+def test_results_stay_with_their_step_unless_the_connector_polls(
+    monkeypatch: pytest.MonkeyPatch, polls: bool, has_sync_kv_loads: bool
+):
+    """The results of a step's sync loads, and every result of a connector
+    that does not poll, are applied with that step's output: the scheduler gets
+    such a connector's results, worker metadata included, from all workers of a
+    step at once."""
+    sender = _RecordingSender()
+    monkeypatch.setattr(
+        kv_connector_module, "KVConnectorChannelSender", lambda *_args: sender
+    )
+    connector = _make_connector(monkeypatch, [], polls)
+    _backend(connector).build_connector_worker_meta.return_value = _WorkerMeta("a")
+    connector.init_channel(rank=0, engine_id=_ENGINE_ID)
+    connector.pre_forward(
+        _scheduler_output(has_sync_kv_loads, has_pending_kv_transfers=True)
+    )
+    connector.post_forward(set())
+    assert sender.step_bound == [has_sync_kv_loads or not polls]
+
+
 def test_consecutive_sync_load_steps_name_their_own_reports(
     monkeypatch: pytest.MonkeyPatch,
 ):

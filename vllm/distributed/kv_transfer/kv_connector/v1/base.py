@@ -172,7 +172,9 @@ class KVConnectorWorkerMetadata(ABC):
     Each worker can output its own metadata.
     For a single engine step, all metadata objects returned by workers
     will be aggregated using the `aggregate` method below, before
-    being passed to the Scheduler KVConnector.
+    being passed to the Scheduler KVConnector. With transfer polling
+    (`supports_transfer_polling`), the workers' metadata may instead reach it
+    separately, before the output of their step.
     """
 
     @abstractmethod
@@ -197,7 +199,9 @@ class KVConnectorBase_V1(ABC):
         fraction of a millisecond and with no finished request IDs, to report
         finished transfers sooner, followed by `build_connector_worker_meta()`
         when they find any. These calls are made on the thread that runs the
-        model, on its stream. Defaults to False.
+        model, on its stream. Results other than those of a step's sync loads
+        then reach the scheduler as each worker reports them, not with the
+        output of the step that found them. Defaults to False.
         """
         return False
 
