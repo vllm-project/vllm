@@ -6720,18 +6720,12 @@ def test_failed_get_frees_hbm_and_request_recomputes(
         ]
     )
     scheduler.update_from_output(waiting_output, combined)
-    # Defer a new lookup so promotion exposes the release before recompute
-    # allocates replacement blocks (possibly reusing the very same IDs).
+    # Check promotion before recompute can reuse the released block IDs.
     assert scheduler.connector is not None
-    monkeypatch.setattr(
-        scheduler.connector, "get_num_new_matched_tokens", lambda *_: (None, False)
-    )
-    scheduler.schedule()
+    assert scheduler._handle_blocked_waiting_request(request)
+    assert request.status == RequestStatus.WAITING
     assert all(block.ref_cnt == 0 for block in old_blocks)
     assert pool.get_num_free_blocks() == free_before
-    monkeypatch.setattr(
-        scheduler.connector, "get_num_new_matched_tokens", lambda *_: (0, False)
-    )
     retried = scheduler.schedule()
     assert request.status == RequestStatus.RUNNING
     assert retried.num_scheduled_tokens[request.request_id] == 64
