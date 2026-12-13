@@ -4245,6 +4245,7 @@ async def test_send_kv_to_decode_releases_sending_on_transfer_error():
     )
     worker.sender_loop = asyncio.get_running_loop()
     worker._sender_executor = None
+    worker._sender_transfer_semaphore = asyncio.Semaphore(1)
     worker._send_blocks = MagicMock(side_effect=RuntimeError("engine error"))
 
     ready_meta = SendBlockMeta(
@@ -4373,13 +4374,129 @@ async def test_sender_listener_does_not_hol_block_ready_pulls(monkeypatch):
                 assert response.ok_reqs == ["d-ready"]
                 assert len(producer.reqs_need_send) == 6
                 mock_send.assert_called_once()
-        finally:
+
             listener.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await listener
+            other_tasks = [
+                t for t in asyncio.all_tasks() if t is not asyncio.current_task()
+            ]
+            assert other_tasks == []
+        finally:
+            if not listener.done():
+                listener.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await listener
             for dealer in dealers:
                 dealer.close(linger=0)
             ctx.term()
+            producer.sender_loop = origin_sender_loop
+            producer.shutdown()
+            _stub_worker_shutdown(producer, lambda: None)
+
+
+@pytest.mark.asyncio
+async def test_send_kv_to_decode_bounds_admission_and_rechecks_expiry():
+    """Congested pulls stay expirable while queued and skip send if expired."""
+    vllm_config = _make_worker_vllm_config(
+        "kv_producer", kv_connector_extra_config={"num_workers": 1}
+    )
+    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
+        producer = MooncakeConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert producer is not None
+        producer.kv_caches_base_addr = [0x1000]
+        producer.block_len_per_layer = [4096]
+        producer.kv_block_len_per_layer = [4096]
+        producer.registered_layer_names = ["model.layers.0.self_attn"]
+        producer.registered_layer_indices = [0]
+        origin_sender_loop = producer.sender_loop
+        producer.sender_loop = asyncio.get_running_loop()
+
+        active_meta = SendBlockMeta(
+            p_req_id="p-active",
+            transfer_id="xfer-active",
+            local_block_ids=[[1]],
+            ready=asyncio.Event(),
+        )
+        queued_meta = SendBlockMeta(
+            p_req_id="p-queued",
+            transfer_id="xfer-queued",
+            local_block_ids=[[2]],
+            ready=asyncio.Event(),
+            expire_time=time.perf_counter() - 1,
+        )
+        active_meta.ready.set()
+        queued_meta.ready.set()
+        producer.reqs_need_send["xfer-active"] = active_meta
+        producer.reqs_need_send["xfer-queued"] = queued_meta
+
+        send_started = threading.Event()
+        release_send = threading.Event()
+
+        def blocking_send(*_args):
+            send_started.set()
+            release_send.wait(timeout=5.0)
+            return None
+
+        regions = [
+            _region(
+                0x2000,
+                block_len=4096,
+                row_offset=-1,
+                layer_name="model.layers.0.self_attn",
+                layer_index=0,
+            )
+        ]
+        sock1 = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+        sock2 = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+        try:
+            with patch.object(
+                producer, "_send_blocks", side_effect=blocking_send
+            ) as mock_send:
+                t1 = asyncio.create_task(
+                    producer.send_kv_to_decode(
+                        b"c1",
+                        sock1,
+                        _xfer_meta(regions, {"d-1": ("xfer-active", [[1]])}),
+                    )
+                )
+                while not send_started.is_set():
+                    await asyncio.sleep(0.01)
+
+                t2 = asyncio.create_task(
+                    producer.send_kv_to_decode(
+                        b"c2",
+                        sock2,
+                        _xfer_meta(regions, {"d-2": ("xfer-queued", [[1]])}),
+                    )
+                )
+                for _ in range(10):
+                    if producer._sender_transfer_semaphore._waiters:
+                        break
+                    await asyncio.sleep(0)
+                assert producer._sender_transfer_semaphore._waiters
+                assert active_meta.sending == 1
+                assert queued_meta.sending == 0
+
+                producer._expire_sends()
+                assert "xfer-queued" not in producer.reqs_need_send
+                assert producer.get_finished()[0] == {"p-queued"}
+
+                release_send.set()
+                await asyncio.gather(t1, t2)
+                mock_send.assert_called_once()
+            resp2 = producer._xfer_resp_decoder.decode(
+                sock2.send_multipart.call_args.args[0][1]
+            )
+            assert resp2.status == MooncakeXferResponseStatus.FINISH
+            assert not resp2.ok_reqs
+            assert [
+                t for t in asyncio.all_tasks() if t is not asyncio.current_task()
+            ] == []
+        finally:
+            release_send.set()
             producer.sender_loop = origin_sender_loop
             producer.shutdown()
             _stub_worker_shutdown(producer, lambda: None)
