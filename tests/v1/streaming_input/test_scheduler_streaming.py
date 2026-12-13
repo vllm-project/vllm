@@ -856,7 +856,9 @@ def test_unbounded_trigger(max_model_len, margin, trigger):
     [(64, None, 95), (32, None, 95), (94, None, 95), (256, 177, 257)],
 )
 def test_unbounded_rejects_max_model_len_too_small(max_model_len, margin, minimum):
-    with pytest.raises(ValueError, match=f"max_model_len >= {minimum} "):
+    with pytest.raises(
+        ValueError, match=f"max_model_len >= {minimum} .*--hf-overrides"
+    ):
         _unbounded_scheduler(max_model_len, margin)
 
 

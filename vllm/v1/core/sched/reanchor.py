@@ -50,10 +50,15 @@ class SessionReanchor:
         # A shift drops whole blocks, so at least one block must fit between the
         # window and the trigger.
         if max_model_len < minimum:
+            terms = f"sliding window {self.window}, KV cache block {block_size}"
+            if scheduler_config.unbounded_streaming_input_margin_tokens is not None:
+                terms += f", margin {margin}"
             raise ValueError(
                 f"--enable-unbounded-streaming-input needs max_model_len >= {minimum} "
-                f"(sliding window {self.window}, KV cache block {block_size}), got "
-                f"{max_model_len}."
+                f"({terms}), got {max_model_len}. With this flag max_model_len no "
+                "longer limits the session length: raise it, or lower the model's "
+                "sliding window with --hf-overrides (text_config.sliding_window on "
+                "Voxtral realtime)."
             )
         self.trigger = max_model_len - margin
 

@@ -302,10 +302,29 @@ the cap, the server ends the session with `transcription.done`. To go on, the cl
 sends a new `input_audio_buffer.commit` or reconnects, and the model starts again
 without context.
 
-`--enable-unbounded-streaming-input` (off by default) removes the cap. Before a
-session reaches `--max-model-len`, its positions are shifted down and its cached
-keys are re-rotated to match, so the attention scores stay the same apart from
-rounding. The KV cache of the session stays bounded by the windows.
+**Unbounded sessions.** `--enable-unbounded-streaming-input` (off by default)
+removes the cap. Before a session reaches `--max-model-len`, its positions are
+shifted down and its cached keys are re-rotated to match, so the attention scores
+stay the same apart from rounding. The KV cache of the session stays bounded by
+the windows, however long it runs. On the stock checkpoint:
+
+```bash
+vllm serve mistralai/Voxtral-Mini-4B-Realtime-2602 --tokenizer-mode mistral \
+  --hf-overrides '{"text_config":{"sliding_window":1024},"audio_config":{"sliding_window":256}}' \
+  --max-model-len 2048 --disable-prefix-caching --max-num-seqs 8 \
+  --enable-unbounded-streaming-input
+```
+
+`--max-num-seqs` is the number of sessions served at once; set it to what you need
+and what fits (see **16 GiB GPU** below). With the default of 256, the CUDA graphs
+alone leave too little memory on a 16 GiB GPU.
+
+With the flag, `--max-model-len` no longer limits the session. It only has to hold
+the text window plus 2 KV cache blocks: 2048 with a 1024 text window, 9216 with the
+default window of 8192, so `--max-model-len 2048` without the `--hf-overrides`
+above is refused. Keep it small: a larger value spaces the shifts out, but it raises
+the KV cache needed at startup (see **Memory** below) and the CPU cost, since every
+token resends the session since the last shift.
 
 - Requirements, checked at startup: every attention layer uses a sliding window
   and RoPE (plain, Llama 3 or YaRN) over its whole key, the KV cache is not
@@ -314,11 +333,8 @@ rounding. The KV cache of the session stays bounded by the windows.
   decoding, pipeline parallelism and prefill context parallelism are refused. Any
   streaming-input session on such a model works the same way, except on models
   served by the Transformers modeling backend, which are refused.
-- `--max-model-len` must be at least the text window plus 2 KV cache blocks (1024
-  tokens on Voxtral, 256 with `--block-size 16`), so `--max-model-len 8192` with
-  the default text window of 8192 is refused. It no longer limits the session,
-  and a large value costs CPU: every token resends the session since the last
-  shift. 8192 is enough with a 1024 text window.
+- 2 KV cache blocks are 1024 tokens on Voxtral with the default block size, 256
+  with `--block-size 16`.
 - `--unbounded-streaming-input-margin-tokens` (default: half of
   `max_model_len - text window`): the shift happens this many tokens before
   `--max-model-len`. The rest of the room is roughly the distance between two
@@ -329,6 +345,26 @@ rounding. The KV cache of the session stays bounded by the windows.
   tokens than the margin, the turn ends early with `finish_reason` `length` and
   the session continues with the next chunk. Voxtral sends and generates one token
   per chunk, so this only concerns other models.
+
+**Memory.** The KV cache a session holds depends only on the windows and the block
+size, with or without the flag. `--max-model-len` matters for the startup check,
+which needs room for one worst-case request: per KV cache group, the window plus the
+tokens in flight (`--max-num-batched-tokens` times the batches in flight, 2 with
+async scheduling), capped by `--max-model-len`. Without the flag, `--max-model-len`
+has to cover the longest session, so the cap does not apply and the check grows with
+`--max-num-batched-tokens`. With the flag, `--max-model-len` stays just above the
+text window and caps it. On Voxtral with windows of 1024 and 256 and the default
+block size, the startup check needs:
+
+| KV cache needed at startup | `--max-num-batched-tokens 2048` | `4096` |
+| -------------------------- | ------------------------------- | ------ |
+| Without the flag, `--max-model-len 45056` (1 h) | 4.8 GiB | 9.3 GiB |
+| With the flag, `--max-model-len 2048` | 2.4 GiB | 2.4 GiB |
+
+So with the flag the server starts with a lower `--gpu-memory-utilization`, whatever
+the session length and without lowering `--max-num-batched-tokens`, and the rest of
+the GPU stays free for another model. `Maximum concurrency` in the startup log comes
+from the same worst case: it does not limit sessions.
 
 **16 GiB GPU.** This command starts on an RTX 4090 Laptop (16 GiB):
 
@@ -352,10 +388,6 @@ line says 3.4 to 4.2 GiB, so 15 to 19 sessions fit with windows of 1024 and 256,
 and 10 to 13 without `--block-size 16`.
 Sessions above `--max-num-seqs` wait for a free slot. If more sessions run than fit,
 all of them stall ([#60137](https://github.com/vllm-project/vllm/issues/60137)).
-`Maximum concurrency` in the startup log does not limit sessions: it is the worst
-case for a request of `--max-model-len` tokens with full batches in flight. The
-startup check needs that worst case free, so a large `--max-num-batched-tokens` can
-stop the server from starting.
 
 Each session needs 12.5 tokens/s (`Avg generation throughput` in the log). If the
 GPU does not deliver that, all sessions fall behind real time.
