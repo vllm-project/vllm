@@ -224,6 +224,11 @@ P99 ITL (ms):                            8.39
     {\text{number of output tokens} - 1}
     $$
 
+With `--skip-tokenizer-init`, the Python client reports TTFT and ITL when it
+has samples for each metric. It reports TPOT only if the server returns a
+positive output token count for every successful request and at least one
+request produces more than one token.
+
 With standard decoding, each streamed output usually contains one token, so ITL
 and TPOT are typically similar.
 
