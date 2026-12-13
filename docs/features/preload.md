@@ -405,6 +405,9 @@ and PyTorch version, plus the Triton and AITER versions when the Triton root
 is set. A later daemon with the same key installs the bundle before model
 loading, with no source daemon online. A root whose variable is unset is not
 shared. The first bundle published under a key stays until the store drops it.
+Two daemons that publish the same key at once can both advertise their own
+bundle; a D2D target of the one that lost fails the checksum and compiles
+locally.
 
 On ROCm, the daemon also runs the AITER GEMM warmup before bundling when
 `enable_rocm_aiter_gemm_warmup` (off by default) and `TRITON_CACHE_DIR` are

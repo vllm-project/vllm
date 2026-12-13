@@ -43,7 +43,11 @@ class ArtifactStore(Protocol):
         ...
 
     def put(self, key: str, data: bytes) -> bool:
-        """Publish the artifact under the key; whether this call wrote it."""
+        """Publish the artifact under the key; False if the store did not take it.
+
+        Without an atomic put-if-absent, a concurrent writer can still win the
+        key after this returns True.
+        """
         ...
 
 
@@ -110,12 +114,9 @@ class MooncakeArtifactStore(ArtifactStore):
         if self._store.is_exist(key) == 1:
             return False
         ret = self._store.put(key, data)
-        if ret == 0:
-            return True
-        # A concurrent writer winning the key is not a failure to report.
-        if self._store.is_exist(key) != 1:
+        if ret != 0 and self._store.is_exist(key) != 1:
             logger.warning("Mooncake artifact put %s failed (ret=%d)", key, ret)
-        return False
+        return ret == 0
 
 
 # Shared backends for preload --warmup-cache-stores; a new backend is one entry.

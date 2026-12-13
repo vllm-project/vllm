@@ -184,9 +184,8 @@ class CompileArtifactWarmupCache(WarmupCache):
         FlashInfer's outputs come from the preceding FlashInfer warmup.
         """
         vllm_config = daemon.vllm_config
-        # Mirrors the gate in the engine's kernel warmup.
         if (
-            not current_platform.is_rocm()
+            "triton-cache" not in self.roots
             or not vllm_config.kernel_config.enable_rocm_aiter_gemm_warmup
             or is_draft_model_cacheable(vllm_config.speculative_config)
         ):
@@ -209,9 +208,9 @@ class CompileArtifactWarmupCache(WarmupCache):
                 return
             wrote = [store.put(key, bundle) for store in stores]
             if not all(wrote):
-                # The key holds another daemon's bundle, so advertising this
+                # The key may hold another daemon's bundle, so advertising this
                 # one's checksum would fail every target that fetched it.
-                logger.info("A shared store already holds a compile cache: %s", key)
+                logger.info("A shared store did not take the compile cache: %s", key)
                 return
         except Exception as error:
             logger.warning(
