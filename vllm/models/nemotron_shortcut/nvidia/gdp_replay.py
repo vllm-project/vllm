@@ -29,7 +29,6 @@ where the attention metadata carries the previous step's accepted counts, so
 the bookkeeping stays inside a captured CUDA graph.
 """
 
-import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -584,7 +583,7 @@ class GdpReplayTrackers:
     """The replay cursors of every request, sized when the cache binds, and
     the step's stochastic-rounding seeds, one per GDP layer."""
 
-    def __init__(self) -> None:
+    def __init__(self, commit_after_sampling: bool = False) -> None:
         self.trackers = torch.empty(4, 0, dtype=torch.int32)
         """base, hist_len, ring_bank and prev_query_len, one row each, so a
         reset is one kernel."""
@@ -603,9 +602,12 @@ class GdpReplayTrackers:
         self._group_layers: list[str] | None = None
         """One layer per KV-cache group, the first layer's group first."""
         self._no_dst = torch.empty(1, dtype=torch.int64)
-        self.commit_after_sampling = gdp_replay_commits_after_sampling()
+        self.commit_after_sampling = commit_after_sampling
         """Commit each step right after sampling (`commit_sampled`, called by
-        the model runner) instead of at the start of the next forward."""
+        the model runner) instead of at the start of the next forward, as
+        prefix caching needs: its migration and publish read committed
+        cursors. Otherwise the commit in the forward costs less: it runs in the
+        step's CUDA graph, with no launch of its own."""
         self.step_slots = torch.zeros(0, dtype=torch.int32)
         """The last plan's slot per row (first group), for `commit_sampled`."""
         self.step_batch = torch.zeros(1, dtype=torch.int32)
@@ -941,8 +943,8 @@ class GdpReplayTrackers:
         request's last step. On CPU (tests) it plans the publish only."""
         if publish is not None and not self.commit_after_sampling:
             raise RuntimeError(
-                "GDP replay publishes prefix-cache states only with the commit "
-                "after sampling (VLLM_GDP_REPLAY_COMMIT=after_sampling)"
+                "GDP replay publishes prefix-cache states only when it commits "
+                "after sampling (commit_after_sampling)"
             )
         if not self.commit_after_sampling or self.base.numel() == 0 or num_rows == 0:
             return
@@ -1006,8 +1008,8 @@ class GdpReplayTrackers:
         in the forward would read. On CPU (tests), a PyTorch reference."""
         if not self.commit_after_sampling:
             raise RuntimeError(
-                "GDP replay migrates prefix-cache states only with the commit "
-                "after sampling (VLLM_GDP_REPLAY_COMMIT=after_sampling)"
+                "GDP replay migrates prefix-cache states only when it commits "
+                "after sampling (commit_after_sampling)"
             )
         if self.base.numel() == 0 or num_rows == 0:
             return
@@ -1335,14 +1337,6 @@ class GdpReplayTrackers:
         return getattr(metadata, _STEP, None)
 
 
-def gdp_replay_commits_after_sampling() -> bool:
-    """Whether the trackers commit each step right after sampling (the
-    default) rather than at the start of the next forward
-    (`VLLM_GDP_REPLAY_COMMIT=forward`)."""
-    commit = os.environ.get("VLLM_GDP_REPLAY_COMMIT", "after_sampling")
-    return commit == "after_sampling"
-
-
 def validate_gdp_replay(vllm_config: VllmConfig) -> None:
     """Reject configurations FlashInfer's `gdp_conv_replay` cannot run."""
     model_config = vllm_config.model_config
@@ -1377,13 +1371,6 @@ def validate_gdp_replay(vllm_config: VllmConfig) -> None:
             "GDP replay needs speculative decoding with 1 to 7 speculative "
             "tokens (at most 8 tokens per step); got "
             f"{vllm_config.num_speculative_tokens}"
-        )
-    # Prefix caching moves states between blocks before the forward and saves
-    # them at block boundaries after sampling, both from committed trackers.
-    if cache_config.enable_prefix_caching and not gdp_replay_commits_after_sampling():
-        raise ValueError(
-            "GDP replay supports prefix caching only with the commit after "
-            "sampling (VLLM_GDP_REPLAY_COMMIT=after_sampling)"
         )
     # The op takes BF16 activations and a BF16 conv ring.
     if model_config.dtype != torch.bfloat16 or cache_config.mamba_cache_dtype not in (

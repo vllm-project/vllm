@@ -475,8 +475,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         if self.use_gdp_replayssm:
             self.gdp_replay_trackers = gdp_replay_trackers or GdpReplayTrackers()
             self.gdp_replay_layer = self.gdp_replay_trackers.register(prefix)
-            # The model runner commits each step through it after sampling
-            # and, with prefix caching, moves the layer's state with it.
+            # The model runner hands it each step's sampled counts and, with
+            # prefix caching, moves the layer's state with it.
             self.state_hook = self.gdp_replay_trackers
         set_weight_attrs(self.A_log, {"weight_loader": sharded_weight_loader(0)})
         set_weight_attrs(self.dt_bias, {"weight_loader": sharded_weight_loader(0)})

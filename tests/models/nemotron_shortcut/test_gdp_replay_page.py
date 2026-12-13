@@ -229,16 +229,8 @@ def test_validator_rejects_what_the_op_cannot_run(sm100, overrides, match):
         validate_gdp_replay(_vllm_config(**overrides))
 
 
-def test_validator_takes_prefix_caching_with_the_commit_after_sampling(
-    sm100, monkeypatch
-):
-    """Prefix caching's migration and publish run from the trackers committed
-    after sampling; the commit in the forward has neither."""
+def test_validator_accepts_prefix_caching(sm100):
     validate_gdp_replay(_vllm_config(prefix_caching=True))
-    monkeypatch.setenv("VLLM_GDP_REPLAY_COMMIT", "forward")
-    validate_gdp_replay(_vllm_config())
-    with pytest.raises(ValueError, match="prefix caching only with the commit"):
-        validate_gdp_replay(_vllm_config(prefix_caching=True))
 
 
 def test_validator_rejects_other_gpus(monkeypatch):

@@ -487,14 +487,6 @@ def _ragged_dst(loc: torch.Tensor, tokens: int) -> list[int]:
     ]
 
 
-@pytest.fixture(autouse=True)
-def _commit_in_the_forward(monkeypatch):
-    """These tests run layers step after step with no model runner, so the
-    forward commits; the kernel test below also covers the after-sampling
-    commit."""
-    monkeypatch.setenv("VLLM_GDP_REPLAY_COMMIT", "forward")
-
-
 @pytest.mark.parametrize("after_sampling", [False, True], ids=["forward", "sampled"])
 @pytest.mark.parametrize("num_groups", [1, 4, 11])
 @pytest.mark.parametrize("tokens,padded", [(4, 5), (8, 3), (1, 7)])

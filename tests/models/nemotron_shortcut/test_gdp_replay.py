@@ -737,13 +737,6 @@ class _Pool:
         self.free.insert(0, block)
 
 
-@pytest.fixture(autouse=True)
-def _commit_in_the_forward(monkeypatch):
-    """Most tests here drive the planning op alone, which commits only when the
-    commit runs in the forward; the over-many-steps test covers both."""
-    monkeypatch.setenv("VLLM_GDP_REPLAY_COMMIT", "forward")
-
-
 @pytest.mark.parametrize("after_sampling", [False, True], ids=["forward", "sampled"])
 @pytest.mark.parametrize("seed", [0, 1, 2])
 @pytest.mark.parametrize("num_groups,tokens", [(4, 4), (4, 8), (3, 2), (1, 4)])

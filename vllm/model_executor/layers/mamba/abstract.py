@@ -32,11 +32,11 @@ class MambaBase(AttentionLayerBase):
     use_replayssm_trackers: bool = False
     state_alignment: int = 1
     # Model-owned bookkeeping of the layer's recurrent state (GDP replay's
-    # trackers), shared by the model's layers: the model runner commits each
-    # step through it right after sampling, and with prefix caching it moves
-    # the layer's states between blocks in place of the generic copies and
-    # saves them at the block boundaries a step reached
-    # (`commit_sampled(..., publish=PrefixCachePublish)`).
+    # trackers), shared by the model's layers: the model runner hands it each
+    # step's sampled counts right after sampling (`commit_sampled`). With
+    # prefix caching it commits the step there, moves the layer's states
+    # between blocks in place of the generic copies, and saves them at the
+    # block boundaries a step reached (`publish=PrefixCachePublish`).
     state_hook: Any = None
     _replayssm_ring_start: torch.Tensor
     _replayssm_prev_num_accepted: torch.Tensor
