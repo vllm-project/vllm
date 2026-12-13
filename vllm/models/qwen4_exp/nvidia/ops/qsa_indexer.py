@@ -585,6 +585,32 @@ def _topk(
 ) -> None:
     # gvr_2 where it can run, else the cooperative/persistent chain.
     block_topk = token_topk // compress_ratio
+    if envs.VLLM_BATCH_INVARIANT:
+        # The kernels' atomics decide pick order and which tie at the cutoff
+        # wins; attention sums blocks in pick order. Keep persistent_topk's
+        # count and threshold, take the lowest-ID ties, ascending, -1 last.
+        torch.ops._C.persistent_topk(
+            logits,
+            visible_blocks,
+            block_indices,
+            topk_workspace,
+            block_topk,
+            logits.shape[1],
+        )
+        width = logits.shape[1]
+        picked = block_indices >= 0
+        cut = logits.gather(1, block_indices.long().clamp(min=0))
+        cut = cut.masked_fill(~picked, float("inf")).amin(1, keepdim=True)
+        cols = torch.arange(width, device=logits.device, dtype=torch.int32)
+        live = cols < visible_blocks[:, None]
+        above, tied = live & (logits > cut), live & (logits == cut)
+        need = picked.sum(1, keepdim=True) - above.sum(1, keepdim=True)
+        keep = above | (tied & (tied.cumsum(1, dtype=torch.int32) <= need))
+        n = min(block_topk, width)
+        ids = torch.where(keep, cols, width).topk(n, 1, largest=False)[0]
+        block_indices[:, :n] = ids.masked_fill(ids == width, -1)
+        block_indices[:, n:] = -1
+        return
     if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
         _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
         return
