@@ -14,6 +14,7 @@ from tests.utils import create_new_process_for_each_test
 from vllm import LLM
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
+from vllm.utils.flashinfer import has_flashinfer
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.worker import gpu_worker, startup_plan
 from vllm.v1.worker.gpu_worker import maybe_rocm_profiling_fallback
@@ -605,6 +606,38 @@ def test_startup_plan_not_saved_when_disabled(plan_env, monkeypatch, tmp_path):
     monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "0")
     _record_plan(_plan_worker(), 50 * GiB_bytes)
     assert not (tmp_path / "startup_plan").exists()
+
+
+def _startup_plan_state(worker):
+    return (
+        worker.cache_config.kv_cache_memory_bytes,
+        worker.vllm_config.compilation_config.cudagraph_mode.name,
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_flashinfer(), reason="Needs FlashInfer."
+)
+def test_startup_plan_applied_after_boot_rewrites_cudagraph_mode(
+    vllm_runner, enable_pickle, monkeypatch, tmp_path
+):
+    """FlashInfer cannot capture FULL graphs of mixed batches, so boot rewrites the
+    requested mode, which the fingerprint hashes. The second boot must still apply
+    the plan the first one saved."""
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "1")
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+    states = []
+    for _ in range(2):
+        with vllm_runner(
+            "Qwen/Qwen3-0.6B",
+            attention_backend="FLASHINFER",
+            compilation_config={"cudagraph_mode": "FULL"},
+        ) as runner:
+            states += runner.llm.collective_rpc(_startup_plan_state)
+    (first_kv_bytes, first_mode), (second_kv_bytes, _) = states
+    assert first_mode != "FULL"
+    assert first_kv_bytes is None
+    assert second_kv_bytes is not None
 
 
 # Memory accounting of the profiling run (Worker.determine_available_memory).
