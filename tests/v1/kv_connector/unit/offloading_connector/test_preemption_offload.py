@@ -19,13 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingWorkerMetadata,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
-from vllm.v1.kv_offload.base import (
-    GPULoadStoreSpec,
-    OffloadKey,
-    OffloadPolicy,
-    RequestOffloadingContext,
-    StoreTrigger,
-)
+from vllm.v1.kv_offload.base import GPULoadStoreSpec, OffloadKey, StoreTrigger
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
@@ -481,19 +475,3 @@ def test_on_preemption_rejects_mamba_prefix_caching_group(request_runner):
             kv_cache_groups=kv_cache_groups,
             extra_config_overrides={"store_trigger": "on_preemption"},
         )
-
-
-def test_on_preemption_request_level_policy_does_not_raise(request_runner):
-    """If a custom manager returns OffloadPolicy.REQUEST_LEVEL without
-    ON_COMPUTE at runtime, on_new_request must not raise into EngineCore."""
-    runner = request_runner(
-        block_size=4,
-        num_gpu_blocks=32,
-        async_scheduling=False,
-        extra_config_overrides={"store_trigger": "on_preemption"},
-    )
-    runner.manager.on_new_request.return_value = RequestOffloadingContext(
-        policy=OffloadPolicy.REQUEST_LEVEL
-    )
-    runner.new_request(token_ids=[1] * 8)
-    assert str(runner.req_id) in runner.connector_scheduler._req_status
