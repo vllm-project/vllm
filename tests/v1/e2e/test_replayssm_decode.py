@@ -79,7 +79,6 @@ FLASHINFER_MODELS = [
 MODELS = [
     pytest.param(MAMBA2_MODEL, marks=large_gpu_mark(min_gb=40)),
 ]
-# GDN ReplaySSM covers standard decode only.
 GDN_MODELS = [
     pytest.param(GDN_MODEL, marks=large_gpu_mark(min_gb=40)),
     pytest.param(QWEN4_EXP_MODEL, marks=qwen4_exp_marks),
@@ -171,6 +170,57 @@ def test_replayssm_gdn_decode_matches_baseline(vllm_runner, model_name):
     _check_replayssm_parity(vllm_runner, model_name)
 
 
+_GDN_SUBJECTS = [
+    "a lighthouse keeper",
+    "a retired pilot",
+    "a young chemist",
+    "a street musician",
+    "an old librarian",
+    "a mountain guide",
+    "a ship's cook",
+    "a night-shift nurse",
+]
+_GDN_TASKS = [
+    "Write the opening paragraph of a story about {}.",
+    "Describe a typical morning of {} in detail.",
+    "List three surprising facts about the work of {}.",
+    "Explain to a child what {} does all day.",
+    "Write a short letter from {} to a friend.",
+    "Summarize the biggest challenge faced by {}.",
+]
+# 48 rows of 4 tokens reach the launch configs of larger batches, including
+# the fp32 verify kernel with an fp32 state; PROMPTS' 2 rows use small-batch
+# configs.
+GDN_BATCH_PROMPTS = [t.format(s) for t in _GDN_TASKS for s in _GDN_SUBJECTS]
+
+
+@large_gpu_mark(min_gb=40)
+@pytest.mark.parametrize("num_speculative_tokens", [3, 7], ids=["mtp3", "mtp7"])
+def test_replayssm_gdn_spec_decode_matches_baseline(
+    vllm_runner, num_speculative_tokens
+):
+    _check_replayssm_parity(
+        vllm_runner,
+        GDN_MODEL,
+        speculative_config={
+            "method": "mtp",
+            "num_speculative_tokens": num_speculative_tokens,
+        },
+    )
+
+
+@large_gpu_mark(min_gb=40)
+@pytest.mark.parametrize("state_dtype", ["float32", "bfloat16"])
+def test_replayssm_gdn_spec_decode_batch48_matches_baseline(vllm_runner, state_dtype):
+    _check_replayssm_parity(
+        vllm_runner,
+        GDN_MODEL,
+        prompts=GDN_BATCH_PROMPTS,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+        mamba_ssm_cache_dtype=state_dtype,
+    )
+
+
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.parametrize(
     ("model_name", "kwargs"),
@@ -187,11 +237,7 @@ def test_replayssm_gdn_decode_matches_baseline(vllm_runner, model_name):
         ),
     ],
 )
-def test_replayssm_decode_matches_baseline_tp2(
-    vllm_runner, model_name, kwargs, monkeypatch
-):
-    # Collection can initialize CUDA before the tensor-parallel workers start.
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+def test_replayssm_decode_matches_baseline_tp2(vllm_runner, model_name, kwargs):
     envs.disable_envs_cache()
     # Tensor-parallel correctness: ReplaySSM's caches and checkpoint state are
     # sharded per rank, so TP2 decode must still match the baseline at TP2.
@@ -330,6 +376,7 @@ def _check_replayssm_prefix_caching(
     mamba_backend: str = "flashinfer",
     tensor_parallel_size: int = 1,
     cross_block_boundary: bool = False,
+    ssm_dtype: str | None = None,
 ):
     common = dict(
         max_model_len=8192,
@@ -361,6 +408,8 @@ def _check_replayssm_prefix_caching(
             enable_mamba_cache_stochastic_rounding=True,
             mamba_cache_philox_rounds=5,
         )
+    if ssm_dtype is not None:
+        common.update(dtype="bfloat16", mamba_cache_dtype="bfloat16")
     outputs: dict[bool, list] = {}
     # Boundary-crossing prompts depend on the ReplaySSM engine's block size.
     for use_replayssm in (True, False) if cross_block_boundary else (False, True):
@@ -368,6 +417,12 @@ def _check_replayssm_prefix_caching(
             model_name,
             use_replayssm=use_replayssm,
             replayssm_buffer_len=16,
+            # The baseline keeps floating-point state; ReplaySSM uses ssm_dtype.
+            **(
+                {"mamba_ssm_cache_dtype": ssm_dtype}
+                if use_replayssm and ssm_dtype is not None
+                else {}
+            ),
             # Shared prompts must not populate the baseline's cache.
             enable_prefix_caching=use_replayssm,
             **common,
@@ -425,30 +480,32 @@ def _check_replayssm_prefix_caching(
 @requires_flashinfer_replayssm_materialization
 @pytest.mark.parametrize("model_name", FLASHINFER_MODELS)
 @pytest.mark.parametrize(
-    "use_ngram",
+    ("use_ngram", "ssm_dtype"),
     [
-        pytest.param(True, id="align-ngram-t4"),
-        pytest.param(False, id="align-stp"),
+        pytest.param(True, None, id="align-ngram-t4"),
+        pytest.param(False, None, id="align-stp"),
+        pytest.param(False, "fp8", id="align-fp8"),
+        pytest.param(False, "int8", id="align-int8"),
     ],
 )
 def test_flashinfer_replayssm_prefix_cache_tp1(
     vllm_runner,
     model_name,
     use_ngram: bool,
+    ssm_dtype: str | None,
 ):
     _check_replayssm_prefix_caching(
         vllm_runner,
         model_name,
         speculative_method="ngram" if use_ngram else None,
+        ssm_dtype=ssm_dtype,
     )
 
 
 @requires_flashinfer_replayssm_materialization
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.parametrize("model_name", FLASHINFER_MODELS)
-def test_flashinfer_replayssm_prefix_cache_tp2(vllm_runner, model_name, monkeypatch):
-    # The test fork can inherit CUDA state initialized during collection.
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+def test_flashinfer_replayssm_prefix_cache_tp2(vllm_runner, model_name):
     envs.disable_envs_cache()
     _check_replayssm_prefix_caching(
         vllm_runner,
@@ -505,7 +562,7 @@ def _leave_rings_mid_way(worker) -> None:
             layer._replayssm_ring_start.fill_(
                 vllm_config.cache_config.replayssm_buffer_len // 2
             )
-            for ring in layer.kv_cache[2:]:
+            for ring in layer.kv_cache[2:5]:
                 ring.normal_()
 
 

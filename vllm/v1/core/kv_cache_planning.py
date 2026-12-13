@@ -246,7 +246,8 @@ def unify_kv_cache_spec_page_size(
         layer_spec = layer_config.spec
         if layer_spec.page_size_bytes == max_page_size:
             new_layer_configs[layer_name] = layer_config
-        elif isinstance(layer_spec, MambaSpec):
+            continue
+        if isinstance(layer_spec, MambaSpec):
             # MambaSpec's page size is determined by its state shapes and does
             # not scale with block_size, so pad the page instead. This is the
             # same padding mechanism the platform uses to align Mamba pages
@@ -254,26 +255,41 @@ def unify_kv_cache_spec_page_size(
             # when another layer (e.g. from a draft model) has a larger page
             # than the already-aligned Mamba page.
             new_spec: KVCacheSpec = replace(layer_spec, page_size_padded=max_page_size)
-            assert new_spec.page_size_bytes == max_page_size
-            new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
+        elif isinstance(layer_spec, AttentionSpec) and not isinstance(
+            layer_spec, MLAAttentionSpec
+        ):
+            # Re-evaluate from the unpadded page first so prior page_size_padded
+            # alignment neither blocks integer scaling nor amplifies waste.
+            unpadded_page_size = layer_spec.unpadded_page_size_bytes
+            if max_page_size % unpadded_page_size == 0:
+                ratio = max_page_size // unpadded_page_size
+                new_spec = replace(
+                    layer_spec,
+                    block_size=layer_spec.block_size * ratio,
+                    page_size_padded=None,
+                )
+            elif max_page_size % layer_spec.page_size_bytes == 0:
+                ratio = max_page_size // layer_spec.page_size_bytes
+                new_spec = replace(
+                    layer_spec,
+                    block_size=layer_spec.block_size * ratio,
+                    page_size_padded=max_page_size,
+                )
+            else:
+                new_spec = replace(layer_spec, page_size_padded=max_page_size)
         else:
             layer_page_size = layer_spec.page_size_bytes
             if max_page_size % layer_page_size == 0:
                 ratio = max_page_size // layer_page_size
-                new_block_size = layer_spec.block_size * ratio
-                new_spec = replace(layer_spec, block_size=new_block_size)
-            elif isinstance(layer_spec, AttentionSpec) and not isinstance(
-                layer_spec, MLAAttentionSpec
-            ):
-                new_spec = replace(layer_spec, page_size_padded=max_page_size)
+                new_spec = replace(layer_spec, block_size=layer_spec.block_size * ratio)
             else:
                 raise NotImplementedError(
                     f"Layer {layer_name}: page size is not divisible by the "
                     "maximum page size and cannot be padded. Padding is only "
                     "supported for non-MLA attention layers."
                 )
-            assert new_spec.page_size_bytes == max_page_size
-            new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
+        assert new_spec.page_size_bytes == max_page_size
+        new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
     return new_layer_configs
 
 
@@ -441,39 +457,13 @@ def _group_layers_by_spec(group: KVCacheGroup) -> dict[KVCacheSpec, list[str]]:
     """The group's layers by spec, in the order its spec regions are placed.
 
     Layers with the same spec are placed together, in order of first appearance.
-    `get_kv_cache_config_from_groups` places the regions in this order, and
-    `_overlaid_layers_match` checks the overlaid layers in it.
+    `get_kv_cache_config_from_groups` and HiSparse's
+    `_build_hisparse_kv_cache_tensors` place the regions in this order.
     """
     layers_by_spec: defaultdict[KVCacheSpec, list[str]] = defaultdict(list)
     for layer_name, spec in group.kv_cache_specs.items():
         layers_by_spec[spec].append(layer_name)
     return layers_by_spec
-
-
-def _overlaid_layers_match(kv_cache_groups: list[KVCacheGroup]) -> bool:
-    """Whether the groups can overlay each other in a layer-compact layout.
-
-    In a layer-compact layout, each layer of a group gets a region of its own.
-    The regions of every group start at byte 0 and follow one another. So the
-    i-th layer of a group shares its region with the i-th layer of every other
-    group. A block belongs to one group at a time, so this is safe if the layers
-    that share a region have the same block stride.
-
-    For example, with block strides P and p:
-
-        [P, P, p, p] and [P, P]      match
-        [P, P, p, p] and [P, P, P]   do not match: the third region is p or P
-    """
-    strides_per_group = [
-        [
-            _get_layer_block_stride(spec)
-            for spec, layer_names in _group_layers_by_spec(group).items()
-            for _ in layer_names
-        ]
-        for group in kv_cache_groups
-    ]
-    longest = max(strides_per_group, key=len, default=[])
-    return all(strides == longest[: len(strides)] for strides in strides_per_group)
 
 
 def validate_kv_cache_layout(
@@ -496,11 +486,11 @@ def validate_kv_cache_layout(
         # A rectangular layer dim exists; every layout can express it.
         return
 
-    # Mixed page sizes need each page to be one contiguous chunk inside its block
-    # (a block-compact layout). A layer-compact layout also overlays the groups,
-    # so the layers that it overlays must have the same block stride.
+    # Mixed page sizes pack pages side by side within a block, which needs each page
+    # to be one contiguous chunk inside its block (a block-compact layout) and, with
+    # multiple KV cache groups, the layer dim inside the block dim.
     if not layout.is_block_compact or (
-        layout.is_layer_compact and not _overlaid_layers_match(kv_cache_groups)
+        len(kv_cache_groups) > 1 and layout.is_layer_compact
     ):
         raise ValueError(
             f"KV cache layout {layout.name} cannot express this model's "
@@ -548,7 +538,7 @@ def get_kv_cache_config_from_groups(
     # group 1: | blk 0 [  C  |    D   ] | blk 1 [  C  |    D   ] | ...
     #          |<--- bytes_per_block -->|
     #
-    # layer-outer (overlaid layers must have equal block strides):
+    # layer-outer (only supported for uniform page sizes or single-group models):
     # group 0: | A [ blk 0 | blk 1 | ... ] | B [ blk 0 | blk 1 | ... ] |
     # group 1: | C [ blk 0 | blk 1 | ... ] | D [ blk 0 | blk 1 | ... ] |
 
@@ -593,8 +583,13 @@ def get_kv_cache_config_from_groups(
 
 
 def _is_local_attention(layer_config: KVCacheLayerConfig) -> bool:
-    return issubclass(
+    if not issubclass(
         layer_config.manager_cls, (SlidingWindowManager, ChunkedLocalAttentionManager)
+    ):
+        return False
+    params = layer_config.manager_config.params
+    return not (
+        isinstance(params, SlidingWindowManager.Params) and not params.same_step_hits
     )
 
 
@@ -1046,7 +1041,7 @@ def _check_exact_partition(
     assert not missing, f"KV cache groups miss layers: {sorted(missing)}."
 
 
-def _layer_tp_replicas(spec: KVCacheSpec, tp_size: int, dcp_size: int) -> int:
+def layer_tp_replicas(spec: KVCacheSpec, tp_size: int, dcp_size: int) -> int:
     if not isinstance(spec, AttentionSpec) or spec.max_tp_shards is None:
         return 1
     if spec.dcp_sharded and dcp_size > 1:
@@ -1062,7 +1057,7 @@ def kv_cache_groups_tp_replicas(
     if not specs:
         return 1
     return reduce(
-        math.gcd, (_layer_tp_replicas(s, tp_size, dcp_size) for s in specs), tp_size
+        math.gcd, (layer_tp_replicas(s, tp_size, dcp_size) for s in specs), tp_size
     )
 
 

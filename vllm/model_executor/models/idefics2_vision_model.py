@@ -465,7 +465,6 @@ class Idefics2VisionTransformer(nn.Module):
                 f"layers, but you requested {len(self.encoder.layers)} layers."
             )
 
-        self.require_post_norm = require_post_norm
         self.post_layernorm = (
             nn.LayerNorm(
                 embed_dim,

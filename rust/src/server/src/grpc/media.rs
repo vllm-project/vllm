@@ -84,9 +84,10 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
                 .map_err(Status::invalid_argument)?,
         )
     };
-    Ok(MmFeatureSpec {
+    let data = crate::mm_wire::decode_kwargs(&bytes).map_err(Status::invalid_argument)?;
+    let mut feature = MmFeatureSpec {
         modality,
-        data: Some(crate::mm_wire::decode_kwargs(&bytes).map_err(Status::invalid_argument)?),
+        data: Some(data),
         identifier: feature.identifier,
         mm_hash: feature.mm_hash,
         mm_position: PlaceholderRange {
@@ -94,7 +95,11 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
             length,
             is_embed,
         },
-    })
+        is_metadata_only: false,
+    };
+    // The wire has no metadata-only flag; the kwargs tell.
+    feature.is_metadata_only = !feature.has_encoder_input();
+    Ok(feature)
 }
 
 /// The `media_io_kwargs` options the Rust media loader applies; any other
@@ -143,13 +148,9 @@ fn video_fps(media_io_kwargs: Option<&prost_types::Struct>) -> Result<Option<f64
 }
 
 /// Convert one prepared feature into the preprocessed-media form accepted by
-/// [`from_proto`]. Without `include_kwargs`, the processed tensors are left
-/// out and only the hash and placeholder range remain.
-pub(super) fn feature_to_proto(
-    feature: MmFeatureSpec,
-    include_kwargs: bool,
-) -> Result<pb::MediaItem, Status> {
-    let kwargs = match feature.data.filter(|_| include_kwargs) {
+/// [`from_proto`].
+pub(super) fn feature_to_proto(feature: MmFeatureSpec) -> Result<pb::MediaItem, Status> {
+    let kwargs = match feature.data {
         Some(data) => Some(crate::mm_wire::encode_kwargs(&data).map_err(Status::internal)?),
         None => None,
     };
@@ -411,6 +412,40 @@ mod tests {
                 "media_io_kwargs cannot change preprocessed media features",
             ]
         "#]].assert_debug_eq(&messages);
+    }
+
+    /// A payload of only `keep_on_cpu` fields, or none, is metadata-only;
+    /// precomputed embeddings are an encoder input.
+    #[test]
+    fn features_without_gpu_fields_decode_as_metadata_only() {
+        let feature = |fields: &[(&str, bool)]| {
+            let kwargs: BTreeMap<_, _> = fields
+                .iter()
+                .map(|&(key, keep_on_cpu)| {
+                    let elem = MmFieldElem {
+                        data: Some(MmKwargValue::Int(1)),
+                        field: MmField::Batched(MmBatchedField { keep_on_cpu }),
+                    };
+                    (key, elem)
+                })
+                .collect();
+            let mut item = preprocessed();
+            let Some(pb::media_item::Source::Features(feature)) = &mut item.source else {
+                unreachable!()
+            };
+            feature.kwargs = Some(rmp_serde::to_vec_named(&kwargs).unwrap());
+            feature_from_proto(item).unwrap().is_metadata_only
+        };
+        assert!(feature(&[]));
+        assert!(feature(&[("image_grid_thw", true)]));
+        assert!(!feature(&[
+            ("image_grid_thw", true),
+            ("pixel_values", false)
+        ]));
+        assert!(!feature(&[
+            ("image_embeds", false),
+            ("image_grid_thw", true)
+        ]));
     }
 
     #[test]

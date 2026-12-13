@@ -169,6 +169,12 @@ def build_offloading_config(
         # so its size is the total, not a per-tensor share.
         total_gpu_kv_bytes = kv_cache_config.kv_cache_tensors[0].size
         worker_kv_bytes_per_block = total_gpu_kv_bytes // kv_cache_config.num_blocks
+        # The scheduler and every worker size CPU chunks by the pipeline stage
+        # with the largest blocks, so their chunk counts and row layouts match.
+        worker_kv_bytes_per_block = max(
+            (stage.bytes_per_block for stage in kv_cache_config.pipeline_stages),
+            default=worker_kv_bytes_per_block,
+        )
     elif kv_cache_config.num_blocks > 0:
         worker_kv_bytes_per_block = sum(
             group.page_size_bytes for _, group in selected_groups
@@ -240,7 +246,17 @@ def build_offloading_config(
             and parallel_config.world_size == tp_size
         )
 
+    canonical_kv_replicas = 1
     if canonical_layout:
+        total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
+        if is_parallelism_agnostic and all(
+            not isinstance(spec, MLAAttentionSpec)
+            for _, group in selected_groups
+            for spec in group.kv_cache_specs.values()
+        ):
+            canonical_kv_replicas = max(
+                1, parallel_config.tensor_parallel_size // total_kv_heads
+            )
         replicated_layout = (
             is_parallelism_agnostic
             and all(
@@ -256,10 +272,29 @@ def build_offloading_config(
         )
 
     kv_events_config = vllm_config.kv_events_config
-    cache_dtype = (
+    # MLA workers normalize cache_config.cache_dtype in place (e.g. fp8 ->
+    # fp8_ds_mla for sparse MLA) in the worker process, so with the mp executor
+    # the scheduler never sees the rewrite and the namespace identity splits on
+    # the executor choice. The KV cache specs travel from the workers and carry
+    # the normalized string in both modes; derive the identity from them when
+    # they agree, and keep the config knob otherwise.
+    resolved_cache_dtype = (
         vllm_config.model_config.dtype
         if vllm_config.cache_config.cache_dtype == "auto"
         else vllm_config.cache_config.cache_dtype
+    )
+    # Normalize to the string shape the namespace identity uses, so a spec
+    # carrying the literal "auto" and a spec carrying the resolved spelling
+    # collapse into one identity instead of splitting on the keyword.
+    resolved_dtype_str = str(resolved_cache_dtype).removeprefix("torch.")
+    spec_cache_dtypes = {
+        resolved_dtype_str if cache_dtype_str == "auto" else cache_dtype_str
+        for group in kv_cache_config.kv_cache_groups
+        for spec in group.kv_cache_specs.values()
+        if (cache_dtype_str := getattr(spec, "cache_dtype_str", None))
+    }
+    cache_dtype = (
+        spec_cache_dtypes.pop() if len(spec_cache_dtypes) == 1 else resolved_dtype_str
     )
 
     return OffloadingConfig(
@@ -294,5 +329,6 @@ def build_offloading_config(
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
+        canonical_kv_replicas=canonical_kv_replicas,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
     )

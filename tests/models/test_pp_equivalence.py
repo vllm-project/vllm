@@ -11,6 +11,9 @@ checkpoint is downloaded.
 
 CI sets `VLLM_TRITON_FORCE_FIRST_CONFIG=1`: Triton autotuning picks configs per
 process by timing, so two engines could otherwise run different kernels.
+Inductor does the same for the reductions of functions compiled with
+`torch.compile` (Cohere's norms), so this module puts Inductor in its
+deterministic mode, which picks one config without timing.
 """
 
 import contextlib
@@ -24,6 +27,7 @@ from functools import partial
 import numpy as np
 import pytest
 import torch
+import torch._inductor.config as inductor_config
 
 from vllm import ModelRegistry, SamplingParams
 from vllm.config.load import LoadConfig
@@ -33,7 +37,7 @@ from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.platforms import current_platform
 
-from ..utils import multi_gpu_test
+from ..utils import _SPAWN_CHILD_ENV, multi_gpu_test
 from .registry import (
     _TEXT_GENERATION_EXAMPLE_MODELS,
     HF_EXAMPLE_MODELS,
@@ -91,7 +95,8 @@ SPLIT_KV_SHARING: dict[str, tuple[int, str]] = {
     "Gemma4ForCausalLM": (4, "3,1"),
 }
 
-# Sparse MLA backends need Hopper or newer, as in test_initialization.py.
+# Sparse MLA backends need Hopper or newer, as in test_initialization.py, or
+# AITER on ROCm.
 SPARSE_MLA_ARCHS = (
     "DeepseekV32ForCausalLM",
     "Glm5NextForCausalLM",
@@ -103,8 +108,29 @@ SPARSE_MLA_ARCHS = (
 CUDA_SM90_ARCHS = {
     "InklingForCausalLM": "Inkling's FA4 attention (SM8x support: #55078)",
 }
+# Architectures whose model raises on ROCm.
+CUDA_ONLY_ARCHS = {"HYV4FlashForCausalLM": "HYV4 Flash requires NVIDIA CUDA"}
 
-ModelRegistry.fill_model_info_cache()
+
+def _sparse_mla_supported() -> bool:
+    if current_platform.is_rocm():
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        # Without AITER the ROCm sparse attention indexer either raises
+        # (gfx942) or reads back to the host (gfx950).
+        return rocm_aiter_ops.is_enabled()
+    return current_platform.has_device_capability(90)
+
+
+# `TORCHINDUCTOR_DETERMINISTIC=1` alone does not last: Dynamo resets the setting
+# after the first compiled frame (pytorch/pytorch#198563). A forced value
+# survives. The workers import this module (`LoaderInWorkers`), so it applies
+# to every process that runs the model.
+inductor_config._config["deterministic"].env_value_force = True
+
+# A spawned test child reads the cache its pytest parent filled.
+if os.environ.get(_SPAWN_CHILD_ENV) != "1":
+    ModelRegistry.fill_model_info_cache()
 # Examples that need remote code are left out until a CI run shows their status.
 PP_ARCHS = sorted(
     arch
@@ -292,8 +318,9 @@ def _marks(arch: str) -> list[pytest.MarkDecorator]:
     if arch in SPARSE_MLA_ARCHS:
         marks.append(
             pytest.mark.skipif(
-                not current_platform.has_device_capability(90),
-                reason="Sparse MLA needs compute capability 9.0 or newer",
+                not _sparse_mla_supported(),
+                reason="Sparse MLA needs compute capability 9.0 or newer, "
+                "or AITER on ROCm",
             )
         )
     if arch in CUDA_SM90_ARCHS:
@@ -303,6 +330,10 @@ def _marks(arch: str) -> list[pytest.MarkDecorator]:
                 and not current_platform.has_device_capability(90),
                 reason=f"{CUDA_SM90_ARCHS[arch]} needs compute capability 9.0 or newer",
             )
+        )
+    if arch in CUDA_ONLY_ARCHS:
+        marks.append(
+            pytest.mark.skipif(current_platform.is_rocm(), reason=CUDA_ONLY_ARCHS[arch])
         )
     return marks
 
