@@ -122,7 +122,7 @@ def test_sparse_decode_launcher_matches_the_wrapper(monkeypatch):
     under CI's sync check (no host wait), once the one-time check has run
     (the next test checks it); a wrong argument (a doubled BMM1 scale) shows
     in the output."""
-    monkeypatch.setitem(mixed_fast._FMHA_CHECKED, 0, True)
+    monkeypatch.setattr(mixed_fast, "_FMHA_CHECKED", [True])
     rows, top_k, bmm1, bmm2 = 6, 2048, 0.0625 * 0.7, 1.3
     keys, values, tables, lengths, query, workspace, counters = _fmha_inputs(rows)
     operands = (keys, values, workspace, counters, top_k, bmm1, bmm2)
@@ -187,7 +187,7 @@ def test_sparse_decode_launcher_checks_once_and_raises_on_a_mismatch(monkeypatch
 
     expected = torch.zeros(rows, 32, 256, dtype=torch.bfloat16, device="cuda")
     _decode_wrapper(*operands, query, expected, tables, lengths)
-    monkeypatch.setitem(mixed_fast._FMHA_CHECKED, 0, False)
+    monkeypatch.setattr(mixed_fast, "_FMHA_CHECKED", [False])
     out = torch.zeros_like(expected)
 
     @_sync_checked(monkeypatch)
@@ -210,7 +210,7 @@ def test_sparse_decode_launcher_checks_once_and_raises_on_a_mismatch(monkeypatch
         return listed
 
     monkeypatch.setattr(mixed_fast.SparseDecodeLauncher, "args", wrong_scale)
-    monkeypatch.setitem(mixed_fast._FMHA_CHECKED, 0, False)
+    monkeypatch.setattr(mixed_fast, "_FMHA_CHECKED", [False])
     with pytest.raises(RuntimeError, match="bit for bit"):
         launcher()(query, torch.zeros_like(expected), tables, lengths)
 
