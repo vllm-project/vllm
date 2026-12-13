@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Prepare multimodal items using the SHM processor cache and cross-request
-//! in-flight coalescing.
+//! Prepare multimodal items using the SHM processor cache and in-flight coalescing.
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::future::Future;
@@ -13,6 +12,7 @@ use itertools::izip;
 use llm_multimodal::{Modality, PromptReplacement};
 use tokio::sync::watch;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
+#[cfg(test)]
 use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
 
 use super::{
@@ -21,45 +21,19 @@ use super::{
 };
 use crate::error::Result;
 
-/// Identifies one cross-request shareable multimodal item (`content:` key).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct InFlightKey {
-    modality: Modality,
-    dtype: u8,
-    key: String,
-}
+type InFlightKey = (Modality, u8, String);
+type InFlightValue = Option<Arc<MmCacheItem>>;
 
-impl InFlightKey {
-    fn new(modality: Modality, model_dtype: ModelDtype, key: String) -> Self {
-        let dtype = match model_dtype {
-            ModelDtype::Float16 => 0,
-            ModelDtype::BFloat16 => 1,
-            ModelDtype::Float32 => 2,
-        };
-        Self {
-            modality,
-            dtype,
-            key,
-        }
-    }
+fn in_flight_key(modality: Modality, dtype: ModelDtype, key: String) -> InFlightKey {
+    let dtype_id = match dtype {
+        ModelDtype::Float16 => 0,
+        ModelDtype::BFloat16 => 1,
+        ModelDtype::Float32 => 2,
+    };
+    (modality, dtype_id, key)
 }
-
-/// Prepared item published by the leader to concurrent followers.
-///
-/// Tensor payloads inside [`MmKwargsItem`] are backed by `bytes::Bytes`, so
-/// cloning `data` for followers shares the underlying allocation in O(1).
-struct CompletedItem {
-    data: MmKwargsItem,
-    replacement: Arc<PromptReplacement>,
-}
-
-type InFlightValue = Option<Arc<CompletedItem>>;
 
 /// Coalesces concurrent requests that miss on the same `content:` media item.
-///
-/// Entries live only while the leader is actively preprocessing and are
-/// removed unconditionally on completion, error, cancellation, or panic via
-/// [`InFlightClaim`]'s `Drop` guard.
 #[derive(Default)]
 pub(super) struct InFlightMedia {
     entries: Mutex<HashMap<InFlightKey, watch::Sender<InFlightValue>>>,
@@ -70,7 +44,6 @@ enum ClaimResult {
     Follower(watch::Receiver<InFlightValue>),
 }
 
-/// RAII guard for one in-flight key owned by the leader request.
 struct InFlightClaim {
     in_flight: Arc<InFlightMedia>,
     key: InFlightKey,
@@ -104,8 +77,8 @@ impl InFlightMedia {
     }
 
     #[cfg(test)]
-    fn receiver_count(&self, modality: Modality, model_dtype: ModelDtype, key: &str) -> usize {
-        let key = InFlightKey::new(modality, model_dtype, key.to_owned());
+    fn receiver_count(&self, modality: Modality, dtype: ModelDtype, key: &str) -> usize {
+        let key = in_flight_key(modality, dtype, key.to_owned());
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -115,13 +88,7 @@ impl InFlightMedia {
 }
 
 impl InFlightClaim {
-    /// Remove the entry from the in-flight table and publish the completed
-    /// result to subscribed followers.
-    ///
-    /// When SHM caching is enabled, callers must invoke `put_or_inline` before
-    /// `complete` so waking followers and subsequent arrivals observe the warm
-    /// SHM entry immediately.
-    fn complete(mut self, item: Arc<CompletedItem>) {
+    fn complete(mut self, item: Arc<MmCacheItem>) {
         if let Some(tx) = self.tx.take() {
             self.in_flight.remove(&self.key);
             let _ = tx.send(Some(item));
@@ -138,9 +105,6 @@ impl Drop for InFlightClaim {
     }
 }
 
-/// Fill as many occurrences of `key` as the SHM cache can serve, bumping the
-/// writer flag once per placed slot. Returns `true` when every occurrence has
-/// been placed.
 fn drain_shm_hits(
     cache: &MmProcessorCache,
     key: &str,
@@ -163,52 +127,32 @@ fn drain_shm_hits(
     true
 }
 
-/// Place a completed in-flight result into every `indices` slot, hitting SHM
-/// when enabled (or populating SHM if the leader ran without it).
-fn place_completed_item(
+fn store_and_fill_slots(
     cache: Option<&MmProcessorCache>,
-    key: &str,
-    completed: &CompletedItem,
-    mut indices: Vec<usize>,
+    key: String,
+    entry: MmCacheItem,
+    indices: Vec<usize>,
     slots: &mut [Option<(Arc<PromptReplacement>, PreparedItem)>],
 ) {
-    if let Some(cache) = cache {
-        if drain_shm_hits(cache, key, &mut indices, slots) {
-            return;
+    let MmCacheItem { data, replacement } = match cache {
+        Some(cache) => {
+            let occurrences = NonZeroUsize::new(indices.len()).expect("non-empty indices");
+            cache.put_or_inline(&key, entry, occurrences)
         }
-        let occurrences = NonZeroUsize::new(indices.len()).expect("non-empty remaining indices");
-        let MmCacheItem { data, replacement } = cache.put_or_inline(
-            key,
-            MmCacheItem {
-                data: completed.data.clone(),
-                replacement: Arc::clone(&completed.replacement),
-            },
-            occurrences,
-        );
-        let item = PreparedItem {
-            data,
-            mm_hash: key.to_owned(),
-        };
-        for index in indices {
-            slots[index] = Some((Arc::clone(&replacement), item.clone()));
-        }
-    } else {
-        let item = PreparedItem {
-            data: completed.data.clone(),
-            mm_hash: key.to_owned(),
-        };
-        for index in indices {
-            slots[index] = Some((Arc::clone(&completed.replacement), item.clone()));
-        }
+        None => entry,
+    };
+    let item = PreparedItem { data, mm_hash: key };
+    let mut indices = indices.into_iter();
+    let first = indices.next().expect("non-empty indices");
+    for index in indices {
+        slots[index] = Some((Arc::clone(&replacement), item.clone()));
     }
+    slots[first] = Some((replacement, item));
 }
 
 impl MultimodalModelInfo {
-    /// Whether items of `modality` are independent of batch composition and
-    /// request token budget, and therefore safe to cache and coalesce by key.
-    ///
-    /// Nemotron-H Omni's image resolution depends on the request token budget
-    /// and batch composition, which the cache key does not include.
+    /// Nemotron-H Omni's image resolution depends on the request token budget,
+    /// which the cache key does not include.
     // TODO: use a processor capability flag once llm-multimodal exposes one.
     fn is_item_cacheable(&self, modality: Modality) -> bool {
         !(modality == Modality::Image
@@ -250,28 +194,20 @@ impl MultimodalModelInfo {
         }
 
         let cache = self.mm_cache_for(modality, mm_cache);
-        let count = sources.len();
-        let mut slots: Vec<Option<(Arc<PromptReplacement>, PreparedItem)>> = vec![None; count];
-
-        let mut remaining: Vec<(Vec<usize>, Source, String)> = sources
+        let mut slots = vec![None; sources.len()];
+        let mut remaining: Vec<_> = sources
             .into_iter()
             .enumerate()
-            .map(|(index, (media, key))| (vec![index], media, key))
+            .map(|(i, (media, key))| (vec![i], media, key))
             .collect();
 
         while !remaining.is_empty() {
-            let mut pending: Vec<(Source, String)> = Vec::new();
+            let mut pending = Vec::new();
             let mut pending_meta: Vec<(Vec<usize>, Option<InFlightClaim>)> = Vec::new();
-            let mut local_leaders: HashMap<String, usize> = HashMap::new();
-
-            struct AwaitedItem<Source> {
-                indices: Vec<usize>,
-                media: Source,
-                key: String,
-                rx: watch::Receiver<InFlightValue>,
-            }
-            let mut awaited: Vec<AwaitedItem<Source>> = Vec::new();
-            let mut local_awaited: HashMap<String, usize> = HashMap::new();
+            let mut local_leaders = HashMap::<String, usize>::new();
+            let mut awaited: Vec<(Vec<usize>, Source, String, watch::Receiver<InFlightValue>)> =
+                Vec::new();
+            let mut local_awaited = HashMap::<String, usize>::new();
 
             for (mut indices, media, key) in remaining {
                 if let Some(cache) = cache
@@ -279,36 +215,24 @@ impl MultimodalModelInfo {
                 {
                     continue;
                 }
-
-                // A client UUID can name different media within the same cold
-                // batch or across concurrent requests, so only content-addressed
-                // keys are deduplicated and coalesced.
+                // Only content-addressed keys can be deduplicated or coalesced.
                 if key.starts_with("content:") {
-                    if let Some(&leader_idx) = local_leaders.get(&key) {
-                        pending_meta[leader_idx].0.extend(indices);
+                    if let Some(&idx) = local_leaders.get(&key) {
+                        pending_meta[idx].0.extend(indices);
                         continue;
                     }
-                    if let Some(&awaited_idx) = local_awaited.get(&key) {
-                        awaited[awaited_idx].indices.extend(indices);
+                    if let Some(&idx) = local_awaited.get(&key) {
+                        awaited[idx].0.extend(indices);
                         continue;
                     }
-
-                    let in_flight_key = InFlightKey::new(modality, model_dtype, key.clone());
-                    match self.in_flight.claim_or_subscribe(in_flight_key) {
+                    let if_key = in_flight_key(modality, model_dtype, key.clone());
+                    match self.in_flight.claim_or_subscribe(if_key) {
                         ClaimResult::Follower(rx) => {
                             local_awaited.insert(key.clone(), awaited.len());
-                            awaited.push(AwaitedItem {
-                                indices,
-                                media,
-                                key,
-                                rx,
-                            });
+                            awaited.push((indices, media, key, rx));
                             continue;
                         }
                         ClaimResult::Leader(claim) => {
-                            // Re-check SHM after claiming leadership so a race
-                            // with a just-completed leader hits SHM instead of
-                            // recomputing.
                             if let Some(cache) = cache
                                 && drain_shm_hits(cache, &key, &mut indices, &mut slots)
                             {
@@ -322,79 +246,65 @@ impl MultimodalModelInfo {
                         }
                     }
                 }
-
                 pending.push((media, key));
                 pending_meta.push((indices, None));
             }
 
             // Compute and publish all leader items before awaiting followers
-            // so overlapping batches across requests can never deadlock.
+            // so overlapping batches cannot deadlock.
             if !pending.is_empty() {
                 let (replacements, items) = compute(pending).await?;
-                for ((indices, claim), replacement, mut item) in
+                for ((indices, claim), replacement, item) in
                     izip!(pending_meta, replacements, items)
                 {
-                    let replacement = Arc::new(replacement);
-                    let completed = claim.as_ref().map(|_| {
-                        Arc::new(CompletedItem {
-                            data: item.data.clone(),
-                            replacement: Arc::clone(&replacement),
+                    let entry = MmCacheItem {
+                        data: item.data,
+                        replacement: Arc::new(replacement),
+                    };
+                    let published = claim.as_ref().map(|_| {
+                        Arc::new(MmCacheItem {
+                            data: entry.data.clone(),
+                            replacement: Arc::clone(&entry.replacement),
                         })
                     });
-                    let (replacement, item) = if let Some(cache) = cache {
-                        let occurrences =
-                            NonZeroUsize::new(indices.len()).expect("non-empty pending indices");
-                        let MmCacheItem { data, replacement } = cache.put_or_inline(
-                            &item.mm_hash,
-                            MmCacheItem {
-                                data: item.data,
-                                replacement,
-                            },
-                            occurrences,
-                        );
-                        item.data = data;
-                        (replacement, item)
-                    } else {
-                        (replacement, item)
-                    };
-                    if let (Some(claim), Some(completed)) = (claim, completed) {
-                        claim.complete(completed);
+                    store_and_fill_slots(cache, item.mm_hash, entry, indices, &mut slots);
+                    if let (Some(claim), Some(published)) = (claim, published) {
+                        claim.complete(published);
                     }
-                    let mut indices = indices.into_iter();
-                    let first = indices.next().expect("non-empty pending indices");
-                    for index in indices {
-                        slots[index] = Some((Arc::clone(&replacement), item.clone()));
-                    }
-                    slots[first] = Some((replacement, item));
                 }
             }
 
             remaining = Vec::new();
             if !awaited.is_empty() {
-                let results =
-                    futures::future::join_all(awaited.into_iter().map(|mut item| async move {
-                        let completed = item
-                            .rx
-                            .wait_for(Option::is_some)
-                            .await
-                            .ok()
-                            .and_then(|value| value.clone());
-                        (item.indices, item.media, item.key, completed)
-                    }))
-                    .await;
+                let results = futures::future::join_all(awaited.into_iter().map(
+                    |(indices, media, key, mut rx)| async move {
+                        let done = rx.wait_for(Option::is_some).await.ok().and_then(|v| v.clone());
+                        (indices, media, key, done)
+                    },
+                ))
+                .await;
 
-                for (indices, media, key, completed) in results {
-                    let Some(completed) = completed else {
+                for (mut indices, media, key, done) in results {
+                    let Some(done) = done else {
                         remaining.push((indices, media, key));
                         continue;
                     };
-                    place_completed_item(cache, &key, &completed, indices, &mut slots);
+                    if let Some(cache) = cache
+                        && drain_shm_hits(cache, &key, &mut indices, &mut slots)
+                    {
+                        continue;
+                    }
+                    let entry = MmCacheItem {
+                        data: done.data.clone(),
+                        replacement: Arc::clone(&done.replacement),
+                    };
+                    store_and_fill_slots(cache, key, entry, indices, &mut slots);
                 }
             }
         }
 
         let (replacements, items) =
-            slots.into_iter().map(|slot| slot.expect("one result per media item")).unzip();
+            slots.into_iter().map(|s| s.expect("one result per media item")).unzip();
         Ok(PreparedMedia {
             modality,
             placeholder: placeholder.clone(),
@@ -889,323 +799,243 @@ pub(super) mod tests {
         );
     }
 
+    fn fake_results(misses: Vec<(i64, String)>) -> (Vec<PromptReplacement>, Vec<PreparedItem>) {
+        misses
+            .into_iter()
+            .map(|(v, mm_hash)| {
+                (
+                    test_replacement(),
+                    PreparedItem {
+                        data: test_item(v),
+                        mm_hash,
+                    },
+                )
+            })
+            .unzip()
+    }
+
+    async fn wait_subscribers(info: &MultimodalModelInfo, dtype: ModelDtype, key: &str, n: usize) {
+        while info.in_flight.receiver_count(Modality::Image, dtype, key) < n {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    struct Gate {
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: tokio::sync::Notify,
+    }
+
+    impl Gate {
+        fn new() -> (Arc<Self>, tokio::sync::oneshot::Receiver<()>) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (
+                Arc::new(Self {
+                    entered: Mutex::new(Some(tx)),
+                    release: Default::default(),
+                }),
+                rx,
+            )
+        }
+        fn signal(&self) {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+        async fn enter(&self) {
+            self.signal();
+            self.release.notified().await;
+        }
+    }
+
+    async fn prepare_fake<Fut>(
+        info: &MultimodalModelInfo,
+        sources: Vec<(i64, &str)>,
+        dtype: ModelDtype,
+        cache: Option<&MmProcessorCache>,
+        compute: impl FnMut(Vec<(i64, String)>) -> Fut,
+    ) -> Result<PreparedMedia>
+    where
+        Fut: Future<Output = Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>>,
+    {
+        let placeholder = &info.image.as_ref().unwrap().placeholder;
+        let sources = sources.into_iter().map(|(v, k)| (v, k.to_owned())).collect();
+        info.prepare_media(Modality::Image, placeholder, sources, dtype, cache, compute)
+            .await
+    }
+
+    fn spawn_gated(
+        info: &Arc<MultimodalModelInfo>,
+        sources: Vec<(i64, &'static str)>,
+        dtype: ModelDtype,
+        cache: Option<Arc<MmProcessorCache>>,
+        expected_misses: Option<usize>,
+        calls: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        gate: &Arc<Gate>,
+    ) -> tokio::task::JoinHandle<PreparedMedia> {
+        let (info, gate) = (Arc::clone(info), Arc::clone(gate));
+        tokio::spawn(async move {
+            prepare_fake(&info, sources, dtype, cache.as_deref(), |m| {
+                let (gate, calls) = (Arc::clone(&gate), calls.clone());
+                async move {
+                    if let Some(c) = calls {
+                        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if let Some(n) = expected_misses {
+                        assert_eq!(m.len(), n);
+                    }
+                    gate.enter().await;
+                    Ok(fake_results(m))
+                }
+            })
+            .await
+            .unwrap()
+        })
+    }
+
+    fn spawn_follower(
+        info: &Arc<MultimodalModelInfo>,
+        sources: Vec<(i64, &'static str)>,
+        dtype: ModelDtype,
+        cache: Option<Arc<MmProcessorCache>>,
+        allow_compute: bool,
+    ) -> tokio::task::JoinHandle<PreparedMedia> {
+        let info = Arc::clone(info);
+        tokio::spawn(async move {
+            prepare_fake(&info, sources, dtype, cache.as_deref(), |m| async move {
+                assert!(allow_compute, "follower must not recompute");
+                Ok(fake_results(m))
+            })
+            .await
+            .unwrap()
+        })
+    }
+
     #[tokio::test]
     async fn concurrent_content_requests_coalesce_without_shm_cache() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::{Notify, oneshot};
 
         let info = Arc::new(qwen3_vl_info());
-        let compute_calls = Arc::new(AtomicUsize::new(0));
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
-        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (gate, entered) = Gate::new();
+        let srcs = || vec![(10, "content:a"), (20, "content:b"), (10, "content:a")];
 
-        let make_sources = || {
-            vec![
-                (10i64, "content:a".to_string()),
-                (20i64, "content:b".to_string()),
-                (10i64, "content:a".to_string()),
-            ]
-        };
-
-        let leader = {
-            let info = Arc::clone(&info);
-            let compute_calls = Arc::clone(&compute_calls);
-            let entered_tx = Arc::clone(&entered_tx);
-            let release = Arc::clone(&release);
-            tokio::spawn(async move {
-                let placeholder = &info.image.as_ref().unwrap().placeholder;
-                info.prepare_media(
-                    Modality::Image,
-                    placeholder,
-                    make_sources(),
-                    ModelDtype::BFloat16,
-                    None,
-                    |misses| {
-                        let compute_calls = Arc::clone(&compute_calls);
-                        let entered_tx = Arc::clone(&entered_tx);
-                        let release = Arc::clone(&release);
-                        async move {
-                            compute_calls.fetch_add(1, Ordering::SeqCst);
-                            assert_eq!(misses.len(), 2, "within-request duplicates must dedup");
-                            if let Some(tx) = entered_tx.lock().unwrap().take() {
-                                let _ = tx.send(());
-                            }
-                            release.notified().await;
-                            Ok(misses
-                                .into_iter()
-                                .map(|(v, mm_hash)| {
-                                    (
-                                        test_replacement(),
-                                        PreparedItem {
-                                            data: test_item(v),
-                                            mm_hash,
-                                        },
-                                    )
-                                })
-                                .unzip())
-                        }
-                    },
-                )
-                .await
-                .unwrap()
-            })
-        };
-
-        // Wait until the leader has claimed both keys and entered `compute`.
-        entered_rx.await.unwrap();
+        let leader = spawn_gated(
+            &info,
+            srcs(),
+            ModelDtype::BFloat16,
+            None,
+            Some(2),
+            Some(Arc::clone(&calls)),
+            &gate,
+        );
+        entered.await.unwrap();
         assert_eq!(info.in_flight.len(), 2);
 
-        let mut followers = Vec::new();
-        for _ in 0..7 {
-            let info = Arc::clone(&info);
-            let compute_calls = Arc::clone(&compute_calls);
-            followers.push(tokio::spawn(async move {
-                let placeholder = &info.image.as_ref().unwrap().placeholder;
-                info.prepare_media(
-                    Modality::Image,
-                    placeholder,
-                    make_sources(),
-                    ModelDtype::BFloat16,
-                    None,
-                    |_misses| {
-                        let compute_calls = Arc::clone(&compute_calls);
-                        async move {
-                            compute_calls.fetch_add(1, Ordering::SeqCst);
-                            panic!("follower must not run compute while leader succeeds");
-                        }
-                    },
-                )
-                .await
-                .unwrap()
-            }));
-        }
-
-        // Wait until every follower has subscribed before releasing the leader.
-        while info
-            .in_flight
-            .receiver_count(Modality::Image, ModelDtype::BFloat16, "content:a")
-            < 7
-        {
-            tokio::task::yield_now().await;
-        }
-        release.notify_one();
+        let followers: Vec<_> = (0..7)
+            .map(|_| spawn_follower(&info, srcs(), ModelDtype::BFloat16, None, false))
+            .collect();
+        wait_subscribers(&info, ModelDtype::BFloat16, "content:a", 7).await;
+        gate.release.notify_one();
 
         let leader_res = leader.await.unwrap();
-        for follower in followers {
-            let res = follower.await.unwrap();
-            assert_eq!(res.items.len(), 3);
-            assert_eq!(res.items[0].data, test_item(10));
-            assert_eq!(res.items[1].data, test_item(20));
-            assert_eq!(res.items[2].data, test_item(10));
+        for f in followers {
+            let res = f.await.unwrap();
+            assert_eq!(
+                res.items.iter().map(|i| &i.data).collect::<Vec<_>>(),
+                vec![&test_item(10), &test_item(20), &test_item(10)]
+            );
             assert!(Arc::ptr_eq(
                 &res.replacements[0],
                 &leader_res.replacements[0]
             ));
             assert!(Arc::ptr_eq(&res.replacements[0], &res.replacements[2]));
         }
-        assert_eq!(compute_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(info.in_flight.len(), 0);
     }
 
     #[tokio::test]
     async fn concurrent_content_requests_coalesce_and_share_shm_addresses() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::{Notify, oneshot};
 
         let info = Arc::new(qwen3_vl_info());
         let cache = test_shm_cache();
-        let compute_calls = Arc::new(AtomicUsize::new(0));
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
-        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (gate, entered) = Gate::new();
+        let srcs = || vec![(11, "content:shared"); 2];
 
-        let make_sources = || vec![(11i64, "content:shared".to_string()); 2];
+        let leader = spawn_gated(
+            &info,
+            srcs(),
+            ModelDtype::Float32,
+            Some(Arc::clone(&cache)),
+            Some(1),
+            Some(Arc::clone(&calls)),
+            &gate,
+        );
+        entered.await.unwrap();
 
-        let leader = {
-            let info = Arc::clone(&info);
-            let cache = Arc::clone(&cache);
-            let compute_calls = Arc::clone(&compute_calls);
-            let entered_tx = Arc::clone(&entered_tx);
-            let release = Arc::clone(&release);
-            tokio::spawn(async move {
-                let placeholder = &info.image.as_ref().unwrap().placeholder;
-                info.prepare_media(
-                    Modality::Image,
-                    placeholder,
-                    make_sources(),
+        let followers: Vec<_> = (0..3)
+            .map(|_| {
+                spawn_follower(
+                    &info,
+                    srcs(),
                     ModelDtype::Float32,
-                    Some(&cache),
-                    |misses| {
-                        let compute_calls = Arc::clone(&compute_calls);
-                        let entered_tx = Arc::clone(&entered_tx);
-                        let release = Arc::clone(&release);
-                        async move {
-                            compute_calls.fetch_add(1, Ordering::SeqCst);
-                            assert_eq!(misses.len(), 1);
-                            if let Some(tx) = entered_tx.lock().unwrap().take() {
-                                let _ = tx.send(());
-                            }
-                            release.notified().await;
-                            Ok(misses
-                                .into_iter()
-                                .map(|(v, mm_hash)| {
-                                    (
-                                        test_replacement(),
-                                        PreparedItem {
-                                            data: test_item(v),
-                                            mm_hash,
-                                        },
-                                    )
-                                })
-                                .unzip())
-                        }
-                    },
+                    Some(Arc::clone(&cache)),
+                    false,
                 )
-                .await
-                .unwrap()
             })
-        };
-
-        entered_rx.await.unwrap();
-
-        let mut followers = Vec::new();
-        for _ in 0..3 {
-            let info = Arc::clone(&info);
-            let cache = Arc::clone(&cache);
-            followers.push(tokio::spawn(async move {
-                let placeholder = &info.image.as_ref().unwrap().placeholder;
-                info.prepare_media(
-                    Modality::Image,
-                    placeholder,
-                    make_sources(),
-                    ModelDtype::Float32,
-                    Some(&cache),
-                    |_misses| async {
-                        panic!("follower must reuse leader SHM entry without recomputing");
-                    },
-                )
-                .await
-                .unwrap()
-            }));
-        }
-
-        while info
-            .in_flight
-            .receiver_count(Modality::Image, ModelDtype::Float32, "content:shared")
-            < 3
-        {
-            tokio::task::yield_now().await;
-        }
-        release.notify_one();
+            .collect();
+        wait_subscribers(&info, ModelDtype::Float32, "content:shared", 3).await;
+        gate.release.notify_one();
 
         let leader_res = leader.await.unwrap();
-        assert!(is_address_item(&leader_res.items[0].data));
         let expected_addr = address_of(&leader_res.items[0].data);
+        assert!(is_address_item(&leader_res.items[0].data));
         assert_eq!(address_of(&leader_res.items[1].data), expected_addr);
-
-        for follower in followers {
-            let res = follower.await.unwrap();
-            assert!(is_address_item(&res.items[0].data));
-            assert!(is_address_item(&res.items[1].data));
-            assert_eq!(address_of(&res.items[0].data), expected_addr);
-            assert_eq!(address_of(&res.items[1].data), expected_addr);
+        for f in followers {
+            for item in &f.await.unwrap().items {
+                assert!(is_address_item(&item.data));
+                assert_eq!(address_of(&item.data), expected_addr);
+            }
         }
-        assert_eq!(compute_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(cache.cached_len(), 1);
         assert_eq!(info.in_flight.len(), 0);
     }
 
     #[tokio::test]
     async fn overlapping_concurrent_batches_do_not_deadlock() {
-        use tokio::sync::{Notify, oneshot};
-
         let info = Arc::new(qwen3_vl_info());
-        let (a_entered_tx, a_entered_rx) = oneshot::channel();
-        let a_entered_tx = Arc::new(Mutex::new(Some(a_entered_tx)));
-        let a_release = Arc::new(Notify::new());
-        let (b_done_tx, b_done_rx) = oneshot::channel();
-        let b_done_tx = Arc::new(Mutex::new(Some(b_done_tx)));
+        let (a_gate, a_entered) = Gate::new();
+        let (b_gate, b_done) = Gate::new();
 
-        // Request 1 claims `content:a` and blocks in compute.
-        let req1 = {
-            let info = Arc::clone(&info);
-            let a_entered_tx = Arc::clone(&a_entered_tx);
-            let a_release = Arc::clone(&a_release);
-            tokio::spawn(async move {
-                let placeholder = &info.image.as_ref().unwrap().placeholder;
-                info.prepare_media(
-                    Modality::Image,
-                    placeholder,
-                    vec![(1i64, "content:a".to_string())],
-                    ModelDtype::Float32,
-                    None,
-                    |misses| {
-                        let a_entered_tx = Arc::clone(&a_entered_tx);
-                        let a_release = Arc::clone(&a_release);
-                        async move {
-                            if let Some(tx) = a_entered_tx.lock().unwrap().take() {
-                                let _ = tx.send(());
-                            }
-                            a_release.notified().await;
-                            Ok(misses
-                                .into_iter()
-                                .map(|(v, mm_hash)| {
-                                    (
-                                        test_replacement(),
-                                        PreparedItem {
-                                            data: test_item(v),
-                                            mm_hash,
-                                        },
-                                    )
-                                })
-                                .unzip())
-                        }
-                    },
-                )
-                .await
-                .unwrap()
-            })
-        };
+        let req1 = spawn_gated(
+            &info,
+            vec![(1, "content:a")],
+            ModelDtype::Float32,
+            None,
+            None,
+            None,
+            &a_gate,
+        );
+        a_entered.await.unwrap();
 
-        a_entered_rx.await.unwrap();
-
-        // Request 2 needs `content:a` (follower) AND `content:b` (leader). It
-        // must compute and publish `content:b` before waiting for `content:a`.
         let req2 = {
-            let info = Arc::clone(&info);
-            let b_done_tx = Arc::clone(&b_done_tx);
+            let (info, b_gate) = (Arc::clone(&info), Arc::clone(&b_gate));
             tokio::spawn(async move {
-                let placeholder = &info.image.as_ref().unwrap().placeholder;
-                info.prepare_media(
-                    Modality::Image,
-                    placeholder,
-                    vec![
-                        (1i64, "content:a".to_string()),
-                        (2i64, "content:b".to_string()),
-                    ],
+                prepare_fake(
+                    &info,
+                    vec![(1, "content:a"), (2, "content:b")],
                     ModelDtype::Float32,
                     None,
-                    |misses| {
-                        let b_done_tx = Arc::clone(&b_done_tx);
+                    |m| {
+                        let b_gate = Arc::clone(&b_gate);
                         async move {
-                            assert_eq!(misses.len(), 1);
-                            assert_eq!(misses[0].1, "content:b");
-                            if let Some(tx) = b_done_tx.lock().unwrap().take() {
-                                let _ = tx.send(());
-                            }
-                            Ok(misses
-                                .into_iter()
-                                .map(|(v, mm_hash)| {
-                                    (
-                                        test_replacement(),
-                                        PreparedItem {
-                                            data: test_item(v),
-                                            mm_hash,
-                                        },
-                                    )
-                                })
-                                .unzip())
+                            assert_eq!(m.len(), 1);
+                            assert_eq!(m[0].1, "content:b");
+                            b_gate.signal();
+                            Ok(fake_results(m))
                         }
                     },
                 )
@@ -1214,13 +1044,10 @@ pub(super) mod tests {
             })
         };
 
-        // `content:b` must finish while `content:a` is still blocked; if
-        // followers were awaited before leaders computed, this would hang.
-        b_done_rx.await.unwrap();
-        a_release.notify_one();
-
-        let r1 = req1.await.unwrap();
-        let r2 = req2.await.unwrap();
+        // `content:b` must complete while `content:a` is still blocked.
+        b_done.await.unwrap();
+        a_gate.release.notify_one();
+        let (r1, r2) = (req1.await.unwrap(), req2.await.unwrap());
         assert_eq!(r1.items[0].data, test_item(1));
         assert_eq!(r2.items[0].data, test_item(1));
         assert_eq!(r2.items[1].data, test_item(2));
@@ -1229,283 +1056,120 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn follower_recovers_when_leader_is_cancelled_or_errors() {
-        use tokio::sync::{Notify, oneshot};
-
         let info = Arc::new(qwen3_vl_info());
 
-        // Case 1: leader future is cancelled (dropped) mid-compute.
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        // Case 1: cancelled leader releases its claim so follower retries.
+        let (gate, entered) = Gate::new();
         let leader = {
-            let info = Arc::clone(&info);
-            let entered_tx = Arc::clone(&entered_tx);
+            let (info, gate) = (Arc::clone(&info), Arc::clone(&gate));
             tokio::spawn(async move {
-                let placeholder = &info.image.as_ref().unwrap().placeholder;
-                info.prepare_media(
-                    Modality::Image,
-                    placeholder,
-                    vec![(7i64, "content:cancel".to_string())],
+                prepare_fake(
+                    &info,
+                    vec![(7, "content:cancel")],
                     ModelDtype::Float32,
                     None,
-                    |_misses| {
-                        let entered_tx = Arc::clone(&entered_tx);
+                    |_| {
+                        let gate = Arc::clone(&gate);
                         async move {
-                            if let Some(tx) = entered_tx.lock().unwrap().take() {
-                                let _ = tx.send(());
-                            }
-                            std::future::pending::<
-                                Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>,
-                            >()
-                            .await
+                            gate.signal();
+                            std::future::pending().await
                         }
                     },
                 )
                 .await
             })
         };
-
-        entered_rx.await.unwrap();
-        let follower = {
-            let info = Arc::clone(&info);
-            tokio::spawn(async move {
-                let placeholder = &info.image.as_ref().unwrap().placeholder;
-                info.prepare_media(
-                    Modality::Image,
-                    placeholder,
-                    vec![(7i64, "content:cancel".to_string())],
-                    ModelDtype::Float32,
-                    None,
-                    |misses| async move {
-                        Ok(misses
-                            .into_iter()
-                            .map(|(v, mm_hash)| {
-                                (
-                                    test_replacement(),
-                                    PreparedItem {
-                                        data: test_item(v),
-                                        mm_hash,
-                                    },
-                                )
-                            })
-                            .unzip())
-                    },
-                )
-                .await
-                .unwrap()
-            })
-        };
-
-        while info
-            .in_flight
-            .receiver_count(Modality::Image, ModelDtype::Float32, "content:cancel")
-            < 1
-        {
-            tokio::task::yield_now().await;
-        }
+        entered.await.unwrap();
+        let follower = spawn_follower(
+            &info,
+            vec![(7, "content:cancel")],
+            ModelDtype::Float32,
+            None,
+            true,
+        );
+        wait_subscribers(&info, ModelDtype::Float32, "content:cancel", 1).await;
         leader.abort();
         let _ = leader.await;
-
-        let res = follower.await.unwrap();
-        assert_eq!(res.items[0].data, test_item(7));
+        assert_eq!(follower.await.unwrap().items[0].data, test_item(7));
         assert_eq!(info.in_flight.len(), 0);
 
-        // Case 2: leader batch errors on an unrelated bad sibling item.
-        let (err_entered_tx, err_entered_rx) = oneshot::channel();
-        let err_entered_tx = Arc::new(Mutex::new(Some(err_entered_tx)));
-        let err_release = Arc::new(Notify::new());
-        let failing_leader = {
-            let info = Arc::clone(&info);
-            let err_entered_tx = Arc::clone(&err_entered_tx);
-            let err_release = Arc::clone(&err_release);
+        // Case 2: failing leader (bad sibling) does not poison follower's good key.
+        let (gate, entered) = Gate::new();
+        let failing = {
+            let (info, gate) = (Arc::clone(&info), Arc::clone(&gate));
             tokio::spawn(async move {
-                let placeholder = &info.image.as_ref().unwrap().placeholder;
-                info.prepare_media(
-                    Modality::Image,
-                    placeholder,
-                    vec![
-                        (9i64, "content:good".to_string()),
-                        (0i64, "content:bad".to_string()),
-                    ],
+                prepare_fake(
+                    &info,
+                    vec![(9, "content:good"), (0, "content:bad")],
                     ModelDtype::Float32,
                     None,
-                    |_misses| {
-                        let err_entered_tx = Arc::clone(&err_entered_tx);
-                        let err_release = Arc::clone(&err_release);
+                    |_| {
+                        let gate = Arc::clone(&gate);
                         async move {
-                            if let Some(tx) = err_entered_tx.lock().unwrap().take() {
-                                let _ = tx.send(());
-                            }
-                            err_release.notified().await;
-                            Err(crate::error::Error::Multimodal(
-                                "simulated bad sibling".to_owned(),
-                            ))
+                            gate.enter().await;
+                            Err(crate::error::Error::Multimodal("bad sibling".to_owned()))
                         }
                     },
                 )
                 .await
             })
         };
-
-        err_entered_rx.await.unwrap();
-        let good_follower = {
-            let info = Arc::clone(&info);
-            tokio::spawn(async move {
-                let placeholder = &info.image.as_ref().unwrap().placeholder;
-                info.prepare_media(
-                    Modality::Image,
-                    placeholder,
-                    vec![(9i64, "content:good".to_string())],
-                    ModelDtype::Float32,
-                    None,
-                    |misses| async move {
-                        Ok(misses
-                            .into_iter()
-                            .map(|(v, mm_hash)| {
-                                (
-                                    test_replacement(),
-                                    PreparedItem {
-                                        data: test_item(v),
-                                        mm_hash,
-                                    },
-                                )
-                            })
-                            .unzip())
-                    },
-                )
-                .await
-                .unwrap()
-            })
-        };
-
-        while info
-            .in_flight
-            .receiver_count(Modality::Image, ModelDtype::Float32, "content:good")
-            < 1
-        {
-            tokio::task::yield_now().await;
-        }
-        err_release.notify_one();
-
-        assert!(failing_leader.await.unwrap().is_err());
-        let res = good_follower.await.unwrap();
-        assert_eq!(res.items[0].data, test_item(9));
+        entered.await.unwrap();
+        let follower = spawn_follower(
+            &info,
+            vec![(9, "content:good")],
+            ModelDtype::Float32,
+            None,
+            true,
+        );
+        wait_subscribers(&info, ModelDtype::Float32, "content:good", 1).await;
+        gate.release.notify_one();
+        assert!(failing.await.unwrap().is_err());
+        assert_eq!(follower.await.unwrap().items[0].data, test_item(9));
         assert_eq!(info.in_flight.len(), 0);
     }
 
     #[tokio::test]
     async fn uuid_and_nemotron_items_do_not_coalesce_across_requests() {
-        use tokio::sync::{Notify, oneshot};
-
-        // UUID keys are client-chosen and not content-addressed, so concurrent
-        // requests with the same cold UUID must run independently.
         let qwen = Arc::new(qwen3_vl_info());
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
-        let release = Arc::new(Notify::new());
-
-        let first = {
-            let qwen = Arc::clone(&qwen);
-            let entered_tx = Arc::clone(&entered_tx);
-            let release = Arc::clone(&release);
-            tokio::spawn(async move {
-                let placeholder = &qwen.image.as_ref().unwrap().placeholder;
-                qwen.prepare_media(
-                    Modality::Image,
-                    placeholder,
-                    vec![(1i64, "uuid:same".to_string())],
-                    ModelDtype::Float32,
-                    None,
-                    |misses| {
-                        let entered_tx = Arc::clone(&entered_tx);
-                        let release = Arc::clone(&release);
-                        async move {
-                            if let Some(tx) = entered_tx.lock().unwrap().take() {
-                                let _ = tx.send(());
-                            }
-                            release.notified().await;
-                            Ok(misses
-                                .into_iter()
-                                .map(|(v, mm_hash)| {
-                                    (
-                                        test_replacement(),
-                                        PreparedItem {
-                                            data: test_item(v),
-                                            mm_hash,
-                                        },
-                                    )
-                                })
-                                .unzip())
-                        }
-                    },
-                )
-                .await
-                .unwrap()
-            })
-        };
-
-        entered_rx.await.unwrap();
+        let (gate, entered) = Gate::new();
+        let first = spawn_gated(
+            &qwen,
+            vec![(1, "uuid:same")],
+            ModelDtype::Float32,
+            None,
+            None,
+            None,
+            &gate,
+        );
+        entered.await.unwrap();
         assert_eq!(qwen.in_flight.len(), 0);
-
-        // Second request must complete immediately without waiting on `first`.
-        let second = qwen
-            .prepare_media(
-                Modality::Image,
-                &qwen.image.as_ref().unwrap().placeholder,
-                vec![(2i64, "uuid:same".to_string())],
-                ModelDtype::Float32,
-                None,
-                |misses| async move {
-                    Ok(misses
-                        .into_iter()
-                        .map(|(v, mm_hash)| {
-                            (
-                                test_replacement(),
-                                PreparedItem {
-                                    data: test_item(v),
-                                    mm_hash,
-                                },
-                            )
-                        })
-                        .unzip())
-                },
-            )
-            .await
-            .unwrap();
+        let second = prepare_fake(
+            &qwen,
+            vec![(2, "uuid:same")],
+            ModelDtype::Float32,
+            None,
+            |m| async move { Ok(fake_results(m)) },
+        )
+        .await
+        .unwrap();
         assert_eq!(second.items[0].data, test_item(2));
-        release.notify_one();
+        gate.release.notify_one();
         assert_eq!(first.await.unwrap().items[0].data, test_item(1));
 
-        // Nemotron images depend on request token budget and batch size, so
-        // repeated `content:` keys must not deduplicate or coalesce.
         let nem = nemotron_omni_info();
-        let res = nem
-            .prepare_media(
-                Modality::Image,
-                &nem.image.as_ref().unwrap().placeholder,
-                vec![
-                    (1i64, "content:nem".to_string()),
-                    (2i64, "content:nem".to_string()),
-                ],
-                ModelDtype::Float32,
-                None,
-                |misses| async move {
-                    assert_eq!(misses.len(), 2);
-                    Ok(misses
-                        .into_iter()
-                        .map(|(v, mm_hash)| {
-                            (
-                                test_replacement(),
-                                PreparedItem {
-                                    data: test_item(v),
-                                    mm_hash,
-                                },
-                            )
-                        })
-                        .unzip())
-                },
-            )
-            .await
-            .unwrap();
+        let res = prepare_fake(
+            &nem,
+            vec![(1, "content:nem"), (2, "content:nem")],
+            ModelDtype::Float32,
+            None,
+            |m| async move {
+                assert_eq!(m.len(), 2);
+                Ok(fake_results(m))
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(res.items[0].data, test_item(1));
         assert_eq!(res.items[1].data, test_item(2));
     }
