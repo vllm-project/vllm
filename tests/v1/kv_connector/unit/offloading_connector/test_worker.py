@@ -452,20 +452,15 @@ def test_fatal_store_is_reported_as_fatal():
     assert meta.fatal_jobs == {17}
 
 
-def test_fatal_load_fails_its_request_and_is_reported_fatal():
+def test_fatal_load_is_terminal():
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.start_kv_transfers(_load_metadata(18))
     worker.worker.get_finished.return_value = [
         TransferResult(job_id=18, success=False, fatal=True)
     ]
 
-    _, finished_recving = worker.get_finished(set())
-
-    assert finished_recving == {"req"}
-    assert worker.take_failed_recving() == {"req"}
-    meta = worker.build_connector_worker_meta()
-    assert meta is not None
-    assert meta.fatal_jobs == {18}
+    with pytest.raises(RuntimeError, match="load job 18 failed fatally"):
+        worker.get_finished(set())
 
 
 def test_offloading_connector_worker_accepts_plugin_spec_default_layout():

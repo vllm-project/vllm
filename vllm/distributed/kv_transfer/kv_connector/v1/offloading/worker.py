@@ -335,6 +335,9 @@ class OffloadingConnectorWorker:
         for transfer_result in self.worker.get_finished():
             job_id = transfer_result.job_id
             is_load = job_id in self._load_jobs
+            if transfer_result.fatal and is_load:
+                # The copy may still write the load's destination blocks.
+                raise RuntimeError(f"KV offload load job {job_id} failed fatally")
             if not transfer_result.success:
                 self._connector_worker_meta.mark_completed(
                     job_id, success=False, fatal=transfer_result.fatal

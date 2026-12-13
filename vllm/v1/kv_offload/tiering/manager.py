@@ -1707,10 +1707,9 @@ class TieringOffloadingManager(OffloadingManager):
     def on_step_end(self, context: StepEndContext) -> StepResult:
         for transfer in context.transfers:
             if transfer.fatal:
-                if transfer.trigger is not None:
-                    self._quarantine_store(transfer.keys, transfer.req_context)
-                # A fatal load keeps its pins: the copy may still read the
-                # source chunks, so complete_load() must not release them.
+                # A fatal load is terminal in the worker, so it never completes.
+                assert transfer.trigger is not None
+                self._quarantine_store(transfer.keys, transfer.req_context)
                 continue
             if transfer.trigger is None:
                 self.complete_load(transfer.keys, transfer.req_context)

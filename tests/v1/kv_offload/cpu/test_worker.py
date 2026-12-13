@@ -351,18 +351,13 @@ def test_fatal_poll_error_reports_fatal_and_quarantines() -> None:
     handler._transfers = deque([failing, queued])
     handler._job_transfers = {7: failing, 8: queued}
 
-    assert handler.get_finished() == [
-        TransferResult(job_id=7, success=False, fatal=True),
-        TransferResult(job_id=8, success=False, fatal=True),
-    ]
-    assert not handler._transfers
-    assert not handler._job_transfers
-    assert len(handler._quarantined) == 2
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.get_finished()
+    assert len(handler._transfers) == 2
     assert _submit(handler, 9) is False
     with pytest.raises(TimeoutError, match="peer stalled"):
         handler.shutdown()
     assert handler.cpu_tensors
-    assert len(handler._quarantined) == 2
 
 
 def test_fatal_wait_error_disables_the_direction() -> None:
@@ -548,11 +543,9 @@ def test_get_finished_contains_non_runtime_errors() -> None:
     broken.stream.done.side_effect = AttributeError("no such op")
     handler._transfers.append(broken)
 
-    assert handler.get_finished() == [
-        TransferResult(job_id=5, success=False, fatal=True)
-    ]
-    assert not handler._transfers
-    assert len(handler._quarantined) == 1
+    with pytest.raises(AttributeError, match="no such op"):
+        handler.get_finished()
+    assert handler._transfers
     assert _submit(handler, 6) is False
     with pytest.raises(AttributeError, match="no such op"):
         handler.shutdown()
@@ -570,10 +563,8 @@ def test_submit_contains_non_runtime_errors() -> None:
 
     assert _submit(handler, 7) is True
     assert stream.aborted == 0
-    assert handler.get_finished() == [
-        TransferResult(job_id=7, success=False, fatal=True)
-    ]
-    assert len(handler._quarantined) == 1
+    with pytest.raises(AttributeError, match="no such op"):
+        handler.get_finished()
     assert _submit(handler, 8) is False
     with pytest.raises(AttributeError, match="no such op"):
         handler.shutdown()

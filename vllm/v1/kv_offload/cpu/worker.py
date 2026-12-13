@@ -672,6 +672,10 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         return True
 
     def get_finished(self) -> list[TransferResult]:
+        # A fatal load may still write device blocks. Completing it would let
+        # the scheduler reuse them, so the direction is terminal instead.
+        if self._fatal is not None and not self.device_to_cpu:
+            raise self._fatal
         results: list[TransferResult] = []
         while self._transfers:
             transfer = self._transfers[0]
