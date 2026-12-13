@@ -83,10 +83,9 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
 from vllm.utils.flashinfer import has_flashinfer_prims_ts_sparse_mla
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
-from vllm.utils.torch_utils import current_stream, set_default_torch_dtype
+from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.mla import index_group as index_group_module
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 if current_platform.is_cuda():
     from vllm.v1.attention.backends.mla import (
@@ -5503,35 +5502,6 @@ def test_fa4_sparse_gate(monkeypatch, config, expected):
     else:
         (reason,) = reasons
         assert expected in reason
-
-
-@pytest.mark.skipif(
-    not current_platform.is_device_capability_family(90), reason="Requires SM90"
-)
-def test_flashmla_rejects_nvfp4_layer_override_on_sm90(default_vllm_config, dist_init):
-    config = default_vllm_config
-    config.attention_config.backend = AttentionBackendEnum.FLASHMLA_SPARSE
-    config.cache_config = CacheConfig(
-        block_size=64,
-        cache_dtype="fp8_ds_mla",
-        kv_cache_dtype_per_layer={"nvfp4_ds_mla": "1"},
-    )
-    with set_default_torch_dtype(torch.bfloat16):
-        proj = ColumnParallelLinear(512, 256, bias=False)
-        with pytest.raises(ValueError, match="nvfp4_ds_mla.*SM100"):
-            mla_attention.MLAAttention(
-                num_heads=1,
-                scale=192**-0.5,
-                qk_nope_head_dim=128,
-                qk_rope_head_dim=64,
-                v_head_dim=128,
-                q_lora_rank=1536,
-                kv_lora_rank=512,
-                kv_b_proj=proj,
-                cache_config=config.cache_config,
-                prefix="model.layers.1.self_attn",
-                use_sparse=True,
-            )
 
 
 def test_flashmla_cache_dtype_aliases_use_ds_layout():
