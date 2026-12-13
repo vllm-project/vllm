@@ -758,7 +758,9 @@ def test_flashinfers_norm_matches_the_layers_norm(forward_context, monkeypatch):
         return op(*args, **kwargs)
 
     monkeypatch.setattr(fi, "gdp_conv_replay", op_without_norm)
-    monkeypatch.setattr(fi, "gated_rmsnorm", lambda x, z, w, eps, out: out)
+    monkeypatch.setattr(
+        fi, "gated_rmsnorm", lambda x, z, w, eps, out, enable_pdl=False: out
+    )
     core = torch.zeros(tokens, HEADS, 64, dtype=torch.bfloat16, device="cuda")
     plain._forward_replay(rows.clone(), core)
     for a, b in zip(fused.kv_cache, plain.kv_cache):

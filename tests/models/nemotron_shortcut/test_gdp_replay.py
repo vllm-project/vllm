@@ -6,6 +6,7 @@ commit claim, the gate parameters the op reads,
 and what `NemotronShortcutGDPMixer` hands the op for spec, decode and prefill rows.
 The op's arithmetic is FlashInfer's and is covered by its own tests."""
 
+import inspect
 import random
 import sys
 import types
@@ -335,20 +336,60 @@ def forward_context(dist_init, monkeypatch):
         yield
 
 
+def _flashinfer_gdp_conv_replay(
+    x,
+    ab,
+    conv_weight,
+    conv_state,
+    conv_state_indices,
+    gate_params,
+    state,
+    k_hist,
+    u_hist,
+    g_hist,
+    state_indices,
+    ring_start,
+    hist_len,
+    valid_len,
+    seed,
+    *,
+    scale,
+    flush_min=9,
+    stochastic_rounding="shared_value",
+    out=None,
+    zero_inactive_out=False,
+    fused=None,
+    silu="tanh",
+    pdl=False,
+    hist_layout="banked",
+    hist_bank=None,
+    null_block_id=-1,
+    workspace=None,
+    gated_norm=None,
+    gated_norm_placement=None,
+    launch_dependents=False,
+    g_clamp=None,
+):
+    """FlashInfer's `gdp_conv_replay` signature, so a call the real op would
+    reject fails here too."""
+
+
 class _FakeOp:
     """Records each call and returns a recognizable output. Its
-    `gated_rmsnorm` records its calls too and negates its input."""
+    `gated_rmsnorm` records its calls too and negates its input. Both take
+    FlashInfer's signatures and defaults."""
 
     def __init__(self):
         self.calls = []
         self.norm_calls = []
 
-    def gated_rmsnorm(self, x, z, weight, eps, out=None, enable_pdl=True):
-        self.norm_calls.append((x, z, weight, eps, out))
+    def gated_rmsnorm(self, x, z, weight, eps, out=None, enable_pdl=False):
+        self.norm_calls.append((x, z, weight, eps, out, enable_pdl))
         assert out is not None
         return out.copy_(-x)
 
     def __call__(self, *args, **kwargs):
+        inspect.signature(_flashinfer_gdp_conv_replay).bind(*args, **kwargs)
         self.calls.append((args, kwargs))
         x, out_rows = args[0], args[10]
         # The norm's gate is the leading columns of the rows x comes from.
@@ -382,6 +423,30 @@ def _install(op: _FakeOp, monkeypatch) -> _FakeOp:
 @pytest.fixture
 def fake_op(monkeypatch):
     return _install(_FakeOp(), monkeypatch)
+
+
+def _op_with_ring_bank(*args, ring_bank=None, g_clamp=None):
+    """An op from before FlashInfer named the bank tracker `hist_bank`."""
+
+
+@pytest.mark.parametrize(
+    "op, missing",
+    [(_flashinfer_gdp_conv_replay, False), (_op_with_ring_bank, True)],
+)
+def test_start_up_needs_flashinfers_gdp_conv_replay_api(monkeypatch, op, missing):
+    """A FlashInfer build whose op predates the public keywords fails at
+    start-up, not at the first decode."""
+    module = types.ModuleType("flashinfer.gdp_conv_replay_decode")
+    module.gdp_conv_replay = op
+    module.gated_rmsnorm = _FakeOp().gated_rmsnorm
+    if "flashinfer" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
+    monkeypatch.setitem(sys.modules, "flashinfer.gdp_conv_replay_decode", module)
+    gdp_module.gdp_replay_kernel_missing.cache_clear()
+    try:
+        assert gdp_module.gdp_replay_kernel_missing() is missing
+    finally:
+        gdp_module.gdp_replay_kernel_missing.cache_clear()
 
 
 def _mixer(
@@ -764,7 +829,7 @@ def test_spec_rows_take_whole_in_proj_rows(forward_context, fake_op):
         # Block 5: 3 + 2 accepted; block 7 flushed: base 2 + 9 mod 8 rows, bank 1.
         assert base.tolist() == [1, 3]
         assert hist_len.tolist() == [5, 3]
-        assert kwargs["ring_bank"].tolist() == [0, 1]
+        assert kwargs["hist_bank"].tolist() == [0, 1]
         assert valid_len.tolist() == [4, 4]
         assert kwargs["null_block_id"] == 0 and kwargs["zero_inactive_out"]
         mixer = first if args[5] is first.gate_params else second
@@ -772,8 +837,9 @@ def test_spec_rows_take_whole_in_proj_rows(forward_context, fake_op):
         # The op applies the layer's gated norm; this config has no clamp.
         assert kwargs["gated_norm"][1] is mixer.norm.weight
         assert kwargs["g_clamp"] is None
-        # out_proj may start its prologue while the op finishes.
-        assert kwargs["launch_dependents"] and kwargs.get("pdl", True)
+        # The op starts under in_proj's tail, and out_proj may start its
+        # prologue while the op finishes.
+        assert kwargs["pdl"] and kwargs["launch_dependents"]
     # The second layer read the committed trackers without committing again.
     assert trackers.hist_len[[5, 7]].tolist() == [5, 3]
     assert torch.equal(core_out.flatten(), torch.arange(8 * HEADS * 64).to(core_out))
@@ -839,8 +905,10 @@ def test_decode_and_prefill_rows_without_spec(
     # Prefilled block 7 starts over; decoded block 5 kept its history.
     assert trackers.hist_len[[5, 7]].tolist() == [hist_len, 0]
     assert trackers.prev_query_len[7] == 0
-    # The prefill rows' norm (negating in the fake) ran in place on their gate.
-    ((x, z, weight, _, out),) = fake_op.norm_calls
+    # The prefill rows' norm (negating in the fake) ran in place on their gate,
+    # on the PDL chain.
+    ((x, z, weight, _, out, enable_pdl),) = fake_op.norm_calls
+    assert enable_pdl
     assert x.data_ptr() == out.data_ptr() == core_out[1].data_ptr()
     assert z.data_ptr() == projected[1].data_ptr() and z.shape == (3, HEADS * 64)
     assert weight is first.norm.weight
@@ -962,7 +1030,7 @@ def test_mixed_steps_place_spec_and_prefill_rows(
         prefill_args[10] is not None,
     )
     assert in_place == (spec_first,) * 4
-    ((_, z, _, _, _),) = fake_op.norm_calls
+    ((_, z, _, _, _, _),) = fake_op.norm_calls
     assert torch.equal(z, projected[metadata.non_spec_token_indx, : HEADS * 64])
     assert (z.data_ptr() == projected[8].data_ptr()) == spec_first
     spec = torch.arange(8 * HEADS * 64).view(8, HEADS, 64).to(core_out)

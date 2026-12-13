@@ -122,7 +122,7 @@ def gdp_replay_conv_rows(tokens: int) -> int:
 
 def gdp_replay_ring_slots(tokens: int) -> int:
     """K / U / g ring slots for steps of up to `tokens` tokens in the banked
-    layout: two banks of 8 + T (FlashInfer's `gdp_conv_replay_decode.ring_slots`)."""
+    layout: two banks of 8 + T (FlashInfer's `gdp_conv_replay_decode.hist_slots`)."""
     if tokens not in _GDP_REPLAY_CONV_ROWS:
         raise ValueError(f"GDP replay runs 1..8 tokens per step; got {tokens}")
     return 2 * (8 + tokens)
@@ -229,15 +229,16 @@ def missing_gdp_kernels() -> tuple[str, ...]:
 
 @functools.cache
 def gdp_replay_kernel_missing() -> bool:
-    """Whether FlashInfer's `gdp_conv_replay` (with its `g_clamp` option) or
-    `gated_rmsnorm` cannot be imported."""
+    """Whether FlashInfer's `gdp_conv_replay` (with its `hist_bank` and
+    `g_clamp` options) or `gated_rmsnorm` cannot be imported."""
     try:
         module = importlib.import_module("flashinfer.gdp_conv_replay_decode")
         if not all(
             hasattr(module, name) for name in ("gdp_conv_replay", "gated_rmsnorm")
         ):
             return True
-        return "g_clamp" not in inspect.signature(module.gdp_conv_replay).parameters
+        options = inspect.signature(module.gdp_conv_replay).parameters
+        return not {"hist_bank", "g_clamp"} <= options.keys()
     except Exception:  # ImportError, or a module failing to load
         return True
 
@@ -454,8 +455,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         if self.use_gdp_replayssm and gdp_replay_kernel_missing():
             raise RuntimeError(
                 "--use-replayssm on GDP layers needs FlashInfer's "
-                "gdp_conv_replay_decode.gdp_conv_replay (with g_clamp) and "
-                "gated_rmsnorm"
+                "gdp_conv_replay_decode.gdp_conv_replay (with hist_bank and "
+                "g_clamp) and gated_rmsnorm"
             )
         self.gate_params: torch.Tensor | None = None
         if self.use_gdp_replayssm:
@@ -957,7 +958,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             flush_min=FLUSH_MIN,
             # The op's tuned default, within about 1 FP16 ulp of exact SiLU.
             silu="tanh",
-            ring_bank=step.ring_bank,
+            hist_bank=step.ring_bank,
             null_block_id=NULL_BLOCK_ID,
             # out_proj reads every row, padding included.
             zero_inactive_out=True,
@@ -971,6 +972,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             # out_proj still waits for the op's output. No effect on a kernel
             # launched without PDL.
             launch_dependents=True,
+            # The op may start under in_proj's tail and reads its block ids,
+            # trackers and seed before its PDL wait: the model writes them
+            # ahead of the first in_proj (`plan_replay_step`).
+            pdl=True,
         )
         result = result.view(-1, self.num_heads, self.head_dim)[:live]
         if out is not None and op_out is None:
@@ -1023,7 +1028,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             out,
             g_clamp=self.g_clamp_value,
         )
-        gated_rmsnorm(out, gate, self.norm.weight, self.norm.eps, out=out)
+        gated_rmsnorm(
+            out, gate, self.norm.weight, self.norm.eps, out=out, enable_pdl=True
+        )
         if resets:
             assert self.gdp_replay_trackers is not None
             self.gdp_replay_trackers.reset(state_indices)
