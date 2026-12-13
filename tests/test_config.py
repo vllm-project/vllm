@@ -270,7 +270,8 @@ def test_triton_replayssm_spec_decode_validates_config(
     ),
     [
         (0, MambaBackendEnum.TRITON, False, 32, 1.0, None),
-        (2, MambaBackendEnum.TRITON, False, 16, 1.0, "speculative decoding"),
+        (3, MambaBackendEnum.TRITON, False, 16, 1.0, None),
+        (8, MambaBackendEnum.TRITON, False, 16, 1.0, "at most 8 tokens"),
         (0, MambaBackendEnum.FLASHINFER, False, 16, 1.0, "--mamba-backend triton"),
         (0, MambaBackendEnum.TRITON, True, 16, 1.0, "stochastic-rounding"),
         (0, MambaBackendEnum.TRITON, False, 64, 1.0, "--replayssm-buffer-len <= 32"),
@@ -279,6 +280,7 @@ def test_triton_replayssm_spec_decode_validates_config(
     ids=[
         "stp",
         "spec",
+        "spec-window",
         "flashinfer",
         "stochastic-rounding",
         "long-buffer",
@@ -1304,6 +1306,9 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("DeepseekV32MTPModel", True, True),
         ("GlmMoeDsaForCausalLM", False, True),
         ("GlmMoeDsaForCausalLM", True, True),
+        ("Glm5NextForCausalLM", False, True),
+        ("Glm5NextForConditionalGeneration", False, True),
+        ("Glm5NextMTPModel", False, True),
         ("Qwen4ExpForCausalLM", False, True),
         ("Qwen4ExpForCausalLM", True, True),
         ("Qwen4ExpForConditionalGeneration", False, True),
@@ -1358,6 +1363,7 @@ def test_breakable_cudagraph_platform_default(
         ("qcfg-targets", 2048, (16, 8), 6144, 1, False),
         ("qcfg-moe", 2048, (16, 8), 6144, 1, True),
         ("untuned", 4096, (32, 32), 11008, 1, False),
+        ("hopper-untuned", 4096, (32, 32), 11008, 1, True),
         ("tp4-tuned", 4096, (8, 2), 12288, 4, True),
         ("list-intermediate", 2048, (16, 8), [2048, 4096], 1, False),
         ("no-table", 2048, None, 6144, 1, False),
@@ -1377,11 +1383,12 @@ def test_batch_invariant_breakable_cudagraph(
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     table = None if case == "no-table" else {(12288, 2048): None, (6144, 4096): None}
     monkeypatch.setattr(current_platform, "get_device_capability", lambda: None)
-    monkeypatch.setattr(bi_configs, "_get_tuned_matmul_arch_family", lambda cap: "test")
+    family = "hopper" if case == "hopper-untuned" else "test"
+    monkeypatch.setattr(bi_configs, "_get_tuned_matmul_arch_family", lambda cap: family)
     monkeypatch.setattr(
         bi_configs,
         "_BATCH_INVARIANT_MATMUL_TUNED_CONFIGS",
-        {"test": table} if table else {},
+        {family: table} if table else {},
     )
     default_breakable_cudagraph_architectures.cache_clear()
     config = object.__new__(VllmConfig)
