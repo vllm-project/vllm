@@ -836,6 +836,20 @@ class Worker(WorkerBase):
                 profile_result.total_consumed + profile_result.transient_peak_headroom
             )
 
+        if not self.cache_config.enable_extensible_kv_cache:
+            # The extensible KV cache measures the serving growth after warmup.
+            floor = current_platform.kv_cache_transient_reserve_bytes(self.vllm_config)
+            shortfall = floor - profile_result.transient_peak_headroom
+            if shortfall > 0:
+                logger.info_once(
+                    "KV cache sizing keeps %s GiB free for serving transients "
+                    "(platform floor; the profile run peaked at %s GiB)",
+                    format_gib(floor),
+                    format_gib(profile_result.transient_peak_headroom),
+                )
+                profile_result.transient_peak_headroom += shortfall
+                profile_result.non_kv_cache_memory += shortfall
+
         self.total_consumed = profile_result.total_consumed
         self.peak_activation_memory = (
             profile_result.transient_peak_headroom + cudagraph_memory_estimate

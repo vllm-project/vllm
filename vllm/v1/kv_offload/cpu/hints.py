@@ -30,10 +30,13 @@ class CPUActions:
     invalidate_request: bool = False
 
 
-def parse_cpu_actions(envelope: KvHintsEnvelope) -> CPUActions:
+def parse_cpu_actions(envelope: KvHintsEnvelope, session_id: str | None) -> CPUActions:
     """Parse the `cpu.*` actions of an envelope; invalid actions are skipped.
 
-    A release or invalidate drops earlier retains of its lease.
+    A `cpu.retain` or `cpu.release` without a `lease_id` in its payload falls
+    back to `session_id`, and is skipped when neither names a lease. An
+    invalidate still needs an explicit `lease_id` or `scope`. A release or
+    invalidate drops earlier retains of its lease.
     """
     actions = CPUActions()
     if envelope.protocol_version != KV_HINTS_PROTOCOL_VERSION:
@@ -65,8 +68,10 @@ def parse_cpu_actions(envelope: KvHintsEnvelope) -> CPUActions:
             actions.invalidate_request = True
             continue
         lease_id = action.payload.get("lease_id")
+        if lease_id is None and action_type != INVALIDATE_ACTION_TYPE:
+            lease_id = session_id
         if not isinstance(lease_id, str) or not 0 < len(lease_id) <= MAX_LEASE_ID_LEN:
-            logger.debug("Rejecting %s with an invalid lease_id", action_type)
+            logger.debug("Rejecting %s without a valid lease_id", action_type)
             continue
         if action_type == RELEASE_ACTION_TYPE:
             actions.retains.pop(lease_id, None)
