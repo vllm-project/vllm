@@ -814,6 +814,10 @@ class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
+    # Concrete specs opt into key validation by extending their parent's set.
+    extra_config_keys: ClassVar[frozenset[str]] = frozenset(
+        {"access_mode", "offload_prompt_only", "self_describing_kv_events"}
+    )
 
     @classmethod
     def build_metric_definitions(

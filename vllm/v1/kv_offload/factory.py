@@ -12,6 +12,7 @@ logger = init_logger(__name__)
 
 
 class OffloadingSpecFactory:
+    extra_config_keys = frozenset({"spec_name", "spec_module_path"})
     _registry: dict[str, Callable[[], type[OffloadingSpec]]] = {}
 
     @classmethod
@@ -51,9 +52,17 @@ class OffloadingSpecFactory:
         return spec_cls
 
     @classmethod
-    def create_spec(cls, config: OffloadingConfig) -> OffloadingSpec:
+    def create_spec(
+        cls,
+        config: OffloadingConfig,
+        *,
+        validate_config: Callable[[type[OffloadingSpec], OffloadingConfig], None]
+        | None = None,
+    ) -> OffloadingSpec:
         spec_name = config.extra_config.get("spec_name", "CPUOffloadingSpec")
         spec_cls = cls.get_spec_cls(config.extra_config)
+        if validate_config is not None:
+            validate_config(spec_cls, config)
         logger.info("Creating offloading spec with name: %s", spec_name)
         return spec_cls(config)
 

@@ -122,6 +122,8 @@ together.
 
 - A default must be justified; add an env var or CLI flag only when automatic
   selection is insufficient. Validate configuration at startup and fail fast.
+- Declare extra config keys where they are read. Concrete specs opt into
+  the connector's key check by extending their parent's `extra_config_keys`.
 - Construct fully before use; inject dependencies through the constructor, not
   setters or globals.
 - Clean up on every path: join threads, await futures, close resources. Shutdown
