@@ -5359,6 +5359,7 @@ dependencies = [
  "minijinja-contrib",
  "ndarray",
  "paste",
+ "rayon",
  "reqwest 0.13.4",
  "rmp-serde",
  "serde",

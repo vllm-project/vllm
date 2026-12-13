@@ -111,16 +111,7 @@ impl KwargValue {
     /// Convert a float tensor to the target float dtype if needed, keeping the
     /// same shape.
     fn from_f32_parts(data: Vec<f32>, shape: Vec<usize>, float_dtype: ModelDtype) -> Result<Self> {
-        let wire = match float_dtype {
-            ModelDtype::Float16 => {
-                WireTensor::from_f16(shape, data.into_iter().map(f16::from_f32).collect())
-            }
-            ModelDtype::BFloat16 => {
-                WireTensor::from_bf16(shape, data.into_iter().map(bf16::from_f32).collect())
-            }
-            ModelDtype::Float32 => WireTensor::from_f32(shape, data),
-        };
-        wire.map(|wire| Self::Tensor { wire }).map_err(Error::Multimodal)
+        float_tensor(data, shape, float_dtype).map(|wire| Self::Tensor { wire })
     }
 }
 
@@ -282,6 +273,24 @@ fn slice_first_axis_range(
 fn raw_tensor_bytes(tensor: &WireTensor) -> Result<&[u8]> {
     tensor.validate_inline().map_err(Error::Multimodal)?;
     Ok(tensor.data.as_raw_view().expect("validated inline tensor"))
+}
+
+/// Encode owned float data using the serving model's wire dtype.
+pub(super) fn float_tensor(
+    data: Vec<f32>,
+    shape: Vec<usize>,
+    float_dtype: ModelDtype,
+) -> Result<WireTensor> {
+    let wire = match float_dtype {
+        ModelDtype::Float16 => {
+            WireTensor::from_f16(shape, data.into_iter().map(f16::from_f32).collect())
+        }
+        ModelDtype::BFloat16 => {
+            WireTensor::from_bf16(shape, data.into_iter().map(bf16::from_f32).collect())
+        }
+        ModelDtype::Float32 => WireTensor::from_f32(shape, data),
+    };
+    wire.map_err(Error::Multimodal)
 }
 
 #[cfg(test)]

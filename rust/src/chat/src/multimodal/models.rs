@@ -11,11 +11,21 @@
 //! The default item limits hold vLLM's own per-model serving defaults, which
 //! stay here whichever crate provides the spec.
 
-use super::{MmModality, MultimodalRegistry};
+use super::{
+    MmModality, MultimodalConfigFiles, MultimodalModelContext, MultimodalRegistry, PreparedItem,
+};
+use crate::error::Result;
+use futures::future::BoxFuture;
+use llm_multimodal::{
+    ImageFrame, ModelMetadata, ModelProcessorSpec, PreProcessorConfig, PromptReplacement, VideoClip,
+};
+use std::sync::Arc;
+use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 mod hy_v4_vl;
 mod inkling2;
 mod muse_spark;
+mod nemotron_shortcut;
 mod step3_vl;
 
 /// Register the built-in multimodal specs, model type aliases, and default
@@ -24,6 +34,7 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     // Specs for models that `llm-multimodal` does not have yet, one model per
     // submodule.
     registry
+        .register(&nemotron_shortcut::SPEC)
         .register(&step3_vl::Step3VLVisionSpec)
         .register(&muse_spark::MuseSparkSpec)
         .register(&hy_v4_vl::Hy4VLSpec)
@@ -34,6 +45,8 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         .alias_model_type("kimi_k31", "kimi_k3")
         // Qwen4 MoE ships Qwen4Exp's vision tower and preprocessing unchanged.
         .alias_model_type("qwen4_moe", "qwen4_exp");
+
+    registry.set_default_item_limit("nemotron4", MmModality::Video, 1);
 
     // The video limit of Python's `Qwen3VLProcessingInfo`, for the model types
     // it serves.
@@ -47,6 +60,50 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     ] {
         registry.set_default_item_limit(model_type, MmModality::Video, 32);
     }
+}
+
+/// Model-owned preparation for layouts not expressible as a dense encoder batch.
+pub(super) trait PreparedVisionProcessor: Send + Sync {
+    fn prepare_images<'a>(
+        &'a self,
+        frames: Vec<Arc<ImageFrame>>,
+        hashes: Vec<String>,
+        context: &'a MultimodalModelContext,
+        dtype: ModelDtype,
+    ) -> BoxFuture<'a, Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>>;
+
+    fn prepare_video<'a>(
+        &'a self,
+        clip: Arc<VideoClip>,
+        hash: String,
+        context: &'a MultimodalModelContext,
+        dtype: ModelDtype,
+    ) -> BoxFuture<'a, Result<(PromptReplacement, PreparedItem)>>;
+
+    /// Apply intrinsic model limits before either preprocessing or a cache hit.
+    fn validate_video_count(&self, count: usize) -> Result<()>;
+}
+
+pub(super) trait PreparedVisionSpec: ModelProcessorSpec {
+    fn resolve_config(
+        &self,
+        context: &mut MultimodalModelContext,
+        files: MultimodalConfigFiles<'_>,
+    ) -> Result<()>;
+
+    fn processor(
+        &self,
+        config: &serde_json::Value,
+        preprocessor: &PreProcessorConfig,
+    ) -> Result<Arc<dyn PreparedVisionProcessor>>;
+}
+
+static PREPARED_VISION_SPECS: &[&dyn PreparedVisionSpec] = &[&nemotron_shortcut::SPEC];
+
+pub(super) fn prepared_vision_spec(
+    metadata: &ModelMetadata<'_>,
+) -> Option<&'static dyn PreparedVisionSpec> {
+    PREPARED_VISION_SPECS.iter().copied().find(|spec| spec.matches(metadata))
 }
 
 /// Ported from `llm-multimodal`'s `registry::test_helpers`, which is

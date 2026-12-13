@@ -13,10 +13,7 @@ use llm_multimodal::{
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
-use super::{
-    MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia, RawMediaInput,
-    VisionModalitySupport,
-};
+use super::{MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia, RawMediaInput};
 use crate::error::{Result, multimodal};
 
 /// Forward-kwargs name of the primary image encoder input.
@@ -57,9 +54,17 @@ impl MultimodalModelInfo {
                         .map(|(input, key)| self.decode_image_input(input, key)),
                 )
                 .await?;
-                let preprocessed =
-                    self.preprocess_images(support, &frames, preprocessing_context).await?;
-                support.spec.build_batch(&self.context, preprocessed, hashes, model_dtype)
+                match &support.processor {
+                    super::VisionProcessor::Standard(processor) => {
+                        let preprocessed = self
+                            .preprocess_images(processor, &frames, preprocessing_context)
+                            .await?;
+                        support.spec.build_batch(&self.context, preprocessed, hashes, model_dtype)
+                    }
+                    super::VisionProcessor::Prepared(processor) => {
+                        processor.prepare_images(frames, hashes, &self.context, model_dtype).await
+                    }
+                }
             },
         )
         .await
@@ -94,11 +99,11 @@ impl MultimodalModelInfo {
     /// conversion.
     async fn preprocess_images(
         &self,
-        support: &VisionModalitySupport,
+        processor: &Arc<dyn llm_multimodal::VisionPreProcessor>,
         image_frames: &[Arc<ImageFrame>],
         preprocessing_context: VisionPreprocessingContext,
     ) -> Result<PreprocessedEncoderInputs> {
-        let processor = Arc::clone(&support.processor);
+        let processor = Arc::clone(processor);
         let images = image_frames
             .iter()
             .map(|frame| frame.image().cloned())
