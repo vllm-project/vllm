@@ -174,9 +174,8 @@ vllm serve NEMOTRON_SHORTCUT_MODEL \
   `host_pool_gib` plus headroom.
 - Prefill over context that is only in the host pool stages it into GPU pages
   first.
-- P/D disaggregation and native KV offloading (`--kv-offloading-size`) are not
-  supported with HiSparse for these models. Speculative decoding (MTP) has not
-  been tested.
+- For P/D disaggregation, see [Prefill and decode with NIXL](#prefill-and-decode-with-nixl).
+  Native KV offloading (`--kv-offloading-size`) is not supported for these models.
 
 ## Ownership
 
@@ -472,10 +471,16 @@ The cache must have K256/V256 attention rows, matching numbers of core and
 indexer layers, and sharded GDP state. Set `VLLM_SSM_CONV_STATE_LAYOUT=DS`.
 Cache registration checks these layer and state specifications.
 Use equal TP2 or TP4 sizes, the `mp` executor, and PP1/PCP1/DCP1.
-Disable speculative decoding, native KV offloading, bidirectional transfer,
-and memory sleep or release. A plain decode engine needs enough GPU memory for
+Disable native KV offloading, bidirectional transfer, and memory sleep or
+release. A plain decode engine needs enough GPU memory for
 its full context. The router must forward the exact `remote_num_tokens`,
 registration generation, and lease fields from the producer.
+
+Sequential MTP is supported when both endpoints use the same speculative
+settings and the same KV dtype for target and draft layers. Draft attention and
+indexer layers transfer with their target cache groups. GDP transfers only the
+running state; speculative scratch blocks stay local. Size the HiSparse device
+buffer for `index_topk * (1 + num_speculative_tokens)` tokens.
 
 NVFP4 transfers packed 64-token pages into the decode cache. Repacking places
 each 288-byte token row into the native data and scale planes. After the read,

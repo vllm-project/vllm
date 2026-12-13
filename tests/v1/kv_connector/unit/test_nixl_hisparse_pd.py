@@ -38,7 +38,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from .test_nixl_desc_geometry import _RecordingNixl
-from .utils import as_single_stage, create_request, create_vllm_config
+from .utils import as_single_stage, create_request, create_vllm_config, set_mtp_config
 
 
 @pytest.fixture
@@ -64,13 +64,21 @@ def gdp_spec(
     head_v_dim=8,
     head_k_dim=16,
     num_householder=3,
+    num_spec=0,
 ):
     from vllm.models.nemotron_shortcut.nvidia import gdp
 
     spec = MambaSpec(
         block_size=block_size,
         shapes=gdp.gdp_state_shape(
-            tp_size, num_heads, num_heads, head_k_dim, head_v_dim, 4, num_householder
+            tp_size,
+            num_heads,
+            num_heads,
+            head_k_dim,
+            head_v_dim,
+            4,
+            num_householder,
+            num_spec,
         ),
         dtypes=(torch.bfloat16, torch.float32),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
@@ -85,6 +93,18 @@ def gdp_spec(
     return named
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [("method", "ngram"), ("parallel_drafting", True), ("kv_cache_dtype", "bfloat16")],
+)
+def test_hisparse_pd_rejects_unsupported_drafting(bridge_config, field, value):
+    bridge_config.cache_config.cache_dtype = "fp8"
+    set_mtp_config(bridge_config, 3)
+    setattr(bridge_config.speculative_config, field, value)
+    with pytest.raises(ValueError, match="sequential MTP.*same KV dtype"):
+        validate_config(bridge_config)
+
+
 def geometry_caches(
     dtype,
     host,
@@ -92,8 +112,10 @@ def geometry_caches(
     index_block=1280,
     nvfp4=False,
     state=None,
+    draft=False,
+    num_spec=0,
 ):
-    device_blocks, host_blocks, index_width = 3, 5, 72
+    device_blocks, host_blocks, index_width = max(3, num_spec + 3), 5, 72
     core = AttentionSpec(
         block_size=block_size, num_kv_heads=1, head_size=256, dtype=dtype
     )
@@ -113,17 +135,20 @@ def geometry_caches(
         dtype=torch.uint8,
         cache_role=SparseCacheRole.INDEXER,
     )
-    state = state or gdp_spec(block_size)
+    state = state or gdp_spec(block_size, num_spec=num_spec)
     full = FullAttentionManager.config()
     groups = [
         KVCacheGroup({"core": core}, full, block_size, host_resident=host),
         KVCacheGroup({"index": index}, full, index_block),
         KVCacheGroup(
-            {"gdp": state}, MambaManager.config(enable_prefix_caching=True), block_size
+            {"gdp": state},
+            MambaManager.config(
+                enable_prefix_caching=True, num_speculative_blocks=num_spec
+            ),
+            block_size,
         ),
     ]
-    caches = {}
-    for name, spec, capacity, kernel, padding in [
+    views = [
         (
             "core",
             core,
@@ -133,7 +158,13 @@ def geometry_caches(
         ),
         ("index", index, device_blocks, 64, 0),
         ("gdp", state, device_blocks, None, 128),
-    ]:
+    ]
+    if draft:
+        for name, spec, capacity, kernel, padding in views[:2]:
+            groups[0 if name == "core" else 1].kv_cache_specs[f"draft_{name}"] = spec
+            views.append((f"draft_{name}", spec, capacity, kernel, padding))
+    caches = {}
+    for name, spec, capacity, kernel, padding in views:
         stride = spec.page_size_bytes + padding
         raw = torch.zeros(capacity * stride + 128, dtype=torch.int8)
         caches[name] = create_kv_cache_views(
@@ -141,7 +172,7 @@ def geometry_caches(
             spec,
             capacity,
             KVCacheLayout.BLNHC
-            if name == "core" and host and nvfp4
+            if name.endswith("core") and host and nvfp4
             else KVCacheLayout.BLHNC,
             KVCacheTensor(raw.nbytes, [name], stride, stride, 128),
             kernel,
@@ -157,7 +188,9 @@ def geometry_caches(
             (192 * index_width, 128 * index_width, index_width, 1),
         )
     return as_single_stage(
-        KVCacheConfig(3, [], groups, hisparse_host_num_blocks=5 if host else None)
+        KVCacheConfig(
+            device_blocks, [], groups, hisparse_host_num_blocks=5 if host else None
+        )
     ), caches
 
 
@@ -305,24 +338,49 @@ def handshake_producer(worker, metadata, monkeypatch):
 
 @pytest.fixture
 def peers(bridge_config, monkeypatch):
-    def make(cache_dtype="fp8", pages=11, manager=False, **worker_options):
+    def make(
+        cache_dtype="fp8",
+        pages=11,
+        manager=False,
+        draft=False,
+        num_spec=0,
+        mtp=False,
+        **worker_options,
+    ):
         bridge_config.cache_config.cache_dtype = cache_dtype
+        if mtp:
+            set_mtp_config(bridge_config, num_spec)
         dtype = torch.bfloat16 if cache_dtype == "auto" else torch.uint8
         width = pages * 64
         host_config = deepcopy(bridge_config)
         host_config.attention_config.hisparse_config = HiSparseConfig()
         host_config.kv_transfer_config.kv_role = "kv_producer"
         hc, hv = geometry_caches(
-            dtype, True, width, 2 * width, nvfp4=cache_dtype == "nvfp4"
+            dtype,
+            True,
+            width,
+            2 * width,
+            nvfp4=cache_dtype == "nvfp4",
+            draft=draft,
+            num_spec=num_spec,
         )
         dc, dv = geometry_caches(
-            dtype, False, width, width, nvfp4=cache_dtype == "nvfp4"
+            dtype,
+            False,
+            width,
+            width,
+            nvfp4=cache_dtype == "nvfp4",
+            draft=draft,
+            num_spec=num_spec,
         )
+        if draft:
+            dc.kv_cache_groups.reverse()
         if manager:
             dv["core"] = dv["core"].view(3, 1, width, 288)
-        host_config.compilation_config.static_forward_context["core"] = HostLayer(
-            HiSparseCacheHandle(HostRegistration(hv["core"]))
-        )
+        for name in hc.kv_cache_groups[0].layer_names:
+            host_config.compilation_config.static_forward_context[name] = HostLayer(
+                HiSparseCacheHandle(HostRegistration(hv[name]))
+            )
         host = bridge_worker(
             host_config, hc, hv, monkeypatch, engine_id="producer", layout="BLNHC"
         )
@@ -385,6 +443,99 @@ def copy_reads(worker):
     result = worker.get_transfer_results()
     assert result.finished_recving == {"request"} and not result.failed_recving
     worker.nixl_wrapper.xfers.clear()
+
+
+def test_gdp_handoff_copies_running_state_leaves_scratch(peers):
+    num_spec = 3
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
+        NixlBaseConnectorScheduler,
+    )
+
+    host, device, hv, dv = peers(num_spec=num_spec, draft=True, mtp=True)
+    hv["gdp"].copy_(
+        (torch.arange(hv["gdp"].numel()) % 251).to(torch.uint8).reshape_as(hv["gdp"])
+    )
+    dv["gdp"].fill_(0x5E)
+
+    def clipped(worker, running):
+        config = worker.kv_cache_config
+        scheduler = NixlBaseConnectorScheduler(worker.vllm_config, "test", config)
+        return scheduler.get_exchange_clipped_blocks(
+            tuple(
+                [0, 3 - running, running, *range(3, 3 + num_spec)]
+                if isinstance(group.manager_config.params, MambaManager.Params)
+                else [running]
+                for group in config.kv_cache_groups
+            )
+        )
+
+    local, remote = clipped(device, 1), clipped(host, 2)
+    device.start_load_kv(incoming(local=local, remote=remote))
+    copy_reads(device)
+    assert torch.equal(dv["gdp"][1], hv["gdp"][2])
+    assert (dv["gdp"][[0, 2, *range(3, 3 + num_spec)]] == 0x5E).all()
+    regions = describe_regions(device.kv_cache_config, dv, 512)
+    state = [region for region in regions if region.layer == "gdp"]
+    spec = device.kv_cache_config.transfer_groups[0].kv_cache_specs["gdp"]
+    # Value and key per step (3 steps), query, and the recurrent state.
+    assert len(state) == 8
+    assert sum(region.length for region in state) == spec.page_size_bytes
+    assert all(region.count == num_spec + 3 for region in state)
+    assert all(region.pages_per_block == 1 for region in state)
+    assert all(region.block_stride == spec.page_size_bytes + 128 for region in state)
+
+
+@pytest.mark.parametrize("cache_dtype", ["fp8", "nvfp4"])
+def test_draft_attention_pages_follow_target_handoff(peers, cache_dtype, monkeypatch):
+    num_spec = 3
+    from vllm.utils import torch_utils
+
+    monkeypatch.setattr(
+        torch_utils,
+        "async_tensor_h2d",
+        lambda data, **kw: torch.tensor(data, dtype=kw["dtype"]),
+    )
+    host, device, hv, dv = peers(cache_dtype, draft=True, num_spec=num_spec, mtp=True)
+    for i, name in enumerate(hv):
+        hv[name].fill_(i + 1)
+        dv[name].fill_(0)
+    local, remote = device.hisparse_pd.local, host.hisparse_pd.local
+    for name in ("core", "index", "draft_core", "draft_index"):
+        region = next(
+            i for i, n in enumerate(local.region_names) if n.split("#")[0] == name
+        )
+        group = local.region_group_ids[region]
+        assert group == device.kv_cache_config.transfer_group_index_by_layer[name]
+        assert local.region_num_blocks[region] == (num_spec + 3) * 11
+        assert remote.region_num_blocks[region] == (
+            5 * 11 if name.endswith("core") else (num_spec + 3) * 22
+        )
+    device.start_load_kv(incoming(tokens=700, local=([1], [1], [1])))
+    copy_reads(device)
+    if cache_dtype == "nvfp4":
+        assert torch.equal(
+            dv["draft_core"][11:22], torch.full_like(dv["draft_core"][11:22], 4)
+        )
+    else:
+        assert torch.equal(dv["draft_core"][1], hv["draft_core"][2])
+    assert torch.equal(
+        dv["draft_index"][11:22],
+        hv["draft_index"][44:55],
+    )
+    assert not dv["draft_core"][: 11 if cache_dtype == "nvfp4" else 1].any()
+    assert not dv["draft_index"][:11].any()
+    if cache_dtype == "nvfp4":
+        handshake_producer(host, local, monkeypatch)
+        host.start_load_kv(
+            incoming(
+                tokens=700,
+                local=([3], [1], [1]),
+                remote=([1], [1], [1]),
+                engine="decoder",
+            )
+        )
+        copy_reads(host)
+        assert torch.equal(hv["draft_core"][3], hv["draft_core"][2])
 
 
 @pytest.mark.parametrize("name", ["NixlConnector", "NixlPullConnector"])

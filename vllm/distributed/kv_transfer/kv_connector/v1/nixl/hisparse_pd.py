@@ -50,6 +50,16 @@ def validate_config(config: "VllmConfig") -> None:
     reverse = transfer.kv_role == ("kv_consumer" if host else "kv_producer")
     if reverse and config.cache_config.cache_dtype != "nvfp4":
         raise ValueError("hisparse_pd requires NVFP4 KV for HiSparse decode")
+    speculative = config.speculative_config
+    if speculative is not None and (
+        speculative.method != "mtp"
+        or speculative.parallel_drafting
+        or speculative.kv_cache_dtype not in (None, config.cache_config.cache_dtype)
+    ):
+        raise ValueError(
+            "hisparse_pd supports sequential MTP with the same KV dtype "
+            "for target and draft layers"
+        )
     if (
         config.model_config.dtype != torch.bfloat16
         or config.cache_config.cache_dtype
@@ -63,13 +73,12 @@ def validate_config(config: "VllmConfig") -> None:
         or transfer.kv_connector not in ("NixlConnector", "NixlPullConnector")
         or transfer.kv_role not in ("kv_producer", "kv_consumer")
         or transfer.get_from_extra_config("bidirectional_kv_xfer", False)
-        or config.speculative_config is not None
         or config.cache_config.kv_offloading_size is not None
     ):
         raise ValueError(
             "hisparse_pd requires BF16 model dtype with BF16, E4M3 or NVFP4 KV, "
             "equal TP2 or TP4/PP1/PCP1/DCP1, mp, direct CUDA pull buffers, "
-            "HiSparse on exactly one endpoint, MTP off and native offload off"
+            "HiSparse on exactly one endpoint and native offload off"
         )
 
 
@@ -211,7 +220,6 @@ def describe_regions(
             params = group.manager_config.params
             if (
                 not isinstance(params, MambaManager.Params)
-                or params.num_speculative_blocks
                 or spec.tp_replicated
                 or group.host_resident
                 or view_pages != 1
