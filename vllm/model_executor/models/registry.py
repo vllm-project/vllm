@@ -214,7 +214,7 @@ _TEXT_GENERATION_MODELS = {
     "SolarForCausalLM": ("solar", "SolarForCausalLM"),
     "UnlimitedOCR2TextForCausalLM": ("unlimited_ocr", "UnlimitedOCR2TextForCausalLM"),
     "Zamba2ForCausalLM": ("zamba2", "Zamba2ForCausalLM"),
-    "ZayaForCausalLM": ("zaya", "ZayaForCausalLM"),
+    "ZayaForCausalLM": ("vllm.models.zaya", "ZayaForCausalLM"),
 }
 
 _EMBEDDING_MODELS = {
@@ -243,6 +243,7 @@ _EMBEDDING_MODELS = {
     "CLIPModel": ("clip", "CLIPEmbeddingModel"),
     "ColPaliForRetrieval": ("colpali", "ColPaliModel"),
     "EmbeddingGemma2Model": ("embedding_gemma2", "EmbeddingGemma2Model"),
+    "KananaVDecideModel": ("kanana_v_decide", "KananaVDecideModel"),
     "LlamaNemotronVLModel": ("nemotron_vl", "LlamaNemotronVLForEmbedding"),
     "LlavaNextForConditionalGeneration": (
         "llava_next",
