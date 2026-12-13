@@ -66,6 +66,30 @@ vllm bench serve --model "$MODEL" --dataset-name random \
   --random-input-len 131072 --random-output-len 1 --ignore-eos
 ```
 
+## Piecewise prefix loading with MultiConnector
+
+By default, `MultiConnector` loads from the first child with a positive hit and
+saves through all children. Set `"load_policy": "range_aware"` in
+`kv_connector_extra_config` to let ordered children load adjacent ranges of one
+prefix. A suffix loader must implement `supports_load_range` and
+`update_state_after_alloc_for_range`.
+
+Load ranges follow the scheduler's and each child's alignment requirements.
+Multi-source loading is used when compatible ranges cover the longest hit and
+the selected sources use compatible load modes. Otherwise, the child with the
+longest hit handles the load. Async loading waits for every selected source to
+finish before execution resumes.
+
+### Hybrid cache support
+
+Full-attention KV is split by token range. Each sliding-window attention (SWA)
+cache group independently selects a source that provides its complete window.
+The scheduler finalizes the load plan and window sources using the adopted
+prefix length.
+
+Recurrent state and legacy hybrid loaders use the existing single-source load
+path, with bounded replay handled by the backend.
+
 ## Reusing prefill token ids on decode
 
 !!! note
@@ -128,7 +152,8 @@ Notes and current limits:
 - **Connector support:** Connectors that forward `kv_transfer_params` (such as `NixlConnector` pull mode) carry checksums automatically. `NixlPushConnector` and `MooncakeConnector` carry checksums on their transfer side channels.
 - **Topology support:** Checksums match across different tensor-parallel (TP) sizes, pipeline-parallel (PP) sizes, block sizes, and KV cache layouts.
 - **Platform requirements:** `enable_kv_checksum` requires Triton on CUDA, ROCm, or XPU.
-- **Unsupported setups:** Startup rejects `enable_kv_checksum` when `prefill_context_parallel_size > 1` or `decode_context_parallel_size > 1`. Hybrid models skip Mamba state groups and still verify attention groups, while pure-Mamba models fail verification.
+- **Mamba state support:** Hybrid and Mamba models verify each request's transferred Mamba state slot. Layers that declare TP-sharded components (`MambaSpec.component_specs`, such as Gated Delta Net, Mamba2, linear attention, and short conv) match across different TP sizes and conv state layouts. Other Mamba layers verify when both sides use the same TP size or replicate state across TP, and fail verification otherwise.
+- **Unsupported setups:** Startup rejects `enable_kv_checksum` when `prefill_context_parallel_size > 1` or `decode_context_parallel_size > 1`.
 
 ## Development
 
