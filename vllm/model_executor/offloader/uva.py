@@ -65,11 +65,14 @@ class UVAOffloader(BaseOffloader):
             self._maybe_offload_to_cpu(module, prefix) for module in modules_generator
         ]
         if self.cpu_offload_bytes > 0:
-            logger.info(
-                "Total CPU offloaded parameters: %s",
-                format_gib(self.cpu_offload_bytes),
-            )
+            self._log_offloaded_bytes()
         return modules
+
+    def _log_offloaded_bytes(self) -> None:
+        logger.info(
+            "Total CPU offloaded parameters: %s",
+            format_gib(self.cpu_offload_bytes),
+        )
 
     def targets(self, param_name: str) -> bool:
         """Whether `cpu_offload_params` selects the parameter `param_name`."""
@@ -85,7 +88,10 @@ class UVAOffloader(BaseOffloader):
         """Select directly constructed embeddings only for explicit UVA filters."""
         if not self.uva_offloading or not self.cpu_offload_params:
             return
+        before = self.cpu_offload_bytes
         self._maybe_offload_to_cpu(module, f"{name}." if name else "", is_head=is_head)
+        if self.cpu_offload_bytes > before:
+            self._log_offloaded_bytes()
 
     def _maybe_offload_to_cpu(
         self, module: nn.Module, prefix: str = "", *, is_head: bool = False
