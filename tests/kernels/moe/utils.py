@@ -669,6 +669,8 @@ def mxfp4_w_layouts(mx_axis: int, num_warps: int = 8):
     from vllm.utils.import_utils import get_triton_kernels_version
 
     if get_triton_kernels_version() == "3.8":
+        # 3.8 Hopper layouts take the axis of the 3-D (E, K, N) weight as negative
+        mx_axis = mx_axis - 3 if mx_axis >= 0 else mx_axis
         w = layout.make_default_matmul_mxfp4_w_layout(mx_axis=mx_axis)
         s = layout.make_default_matmul_mxfp4_w_scale_layout(
             mx_axis=mx_axis, num_warps=num_warps
