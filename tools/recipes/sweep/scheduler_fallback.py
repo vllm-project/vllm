@@ -55,6 +55,8 @@ def fallback(sweep_dir: Path) -> None:
             "vllm_default_parameters": ["max_num_seqs", "max_num_batched_tokens"],
         },
         "measured": None,
+        "slo": result.get("slo"),
+        "minimum_compliance_ratio": result.get("minimum_compliance_ratio"),
         "baseline_source": "concurrency-recommendation.json",
         "baseline_measured": result.get("measured"),
         "scheduler_attempt_status": prior.get("status", "sweep_failed"),
