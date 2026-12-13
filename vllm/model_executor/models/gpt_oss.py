@@ -1323,9 +1323,10 @@ class GptOssModel(nn.Module, EagleModelMixin):
         ep_size = get_ep_group().world_size
         ep_rank = get_ep_group().rank_in_group
         num_experts = self.config.num_local_experts
-        experts_per_rank = num_experts // ep_size
-        ep_rank_start = ep_rank * experts_per_rank
-        ep_rank_end = (ep_rank + 1) * experts_per_rank
+        # Same split as `determine_expert_map`: the first ranks take the remainder.
+        experts_per_rank, remainder = divmod(num_experts, ep_size)
+        ep_rank_start = ep_rank * experts_per_rank + min(ep_rank, remainder)
+        ep_rank_end = ep_rank_start + experts_per_rank + (ep_rank < remainder)
 
         quant_method = (
             self.config.quantization_config["quant_method"]
