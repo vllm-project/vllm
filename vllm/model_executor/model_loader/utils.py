@@ -327,9 +327,9 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
         for name, p in module.named_parameters():
             if name in cpu_params:
                 if use_pin_memory and p.data.layout == torch.strided:
-                    cpu_data = empty_pinned(
-                        p.data.size(), p.data.dtype, stride=p.data.stride()
-                    )
+                    # empty_like's layout: dense, even for a padded source.
+                    layout = torch.empty_like(p.data, device="meta").stride()
+                    cpu_data = empty_pinned(p.data.size(), p.data.dtype, stride=layout)
                 else:
                     cpu_data = torch.empty_like(
                         p.data, device="cpu", pin_memory=use_pin_memory
