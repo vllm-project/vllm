@@ -234,3 +234,33 @@ class TestMCPToolServerUnit:
                 assert exc_group.group_contains(
                     ValueError, match="duplicate tools/list"
                 )
+
+    @pytest.mark.asyncio
+    async def test_list_server_and_tools_clears_next_cursor(self):
+        pages = {None: ("first_page", "page2"), "page2": ("second_page", None)}
+
+        async with _serve_paged_mcp_server(pages) as address:
+            _, result = await tool_server_module.list_server_and_tools(
+                f"http://{address}/sse"
+            )
+
+        assert [tool.name for tool in result.tools] == ["first_page", "second_page"]
+        assert result.next_cursor is None
+
+    @pytest.mark.asyncio
+    async def test_add_tool_server_rejects_endless_pagination(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(tool_server_module, "MAX_TOOLS_LIST_PAGES", 3)
+        # Every page points to a new cursor, so the walk only ends at the cap.
+        pages = {
+            None: ("first_page", "page2"),
+            "page2": ("second_page", "page3"),
+            "page3": ("third_page", "page4"),
+        }
+
+        async with asyncio.timeout(30):
+            async with _serve_paged_mcp_server(pages) as address:
+                with pytest.raises(ExceptionGroup) as exc_group:
+                    await MCPToolServer().add_tool_server(address)
+                assert exc_group.group_contains(ValueError, match="exceeded 3 pages")

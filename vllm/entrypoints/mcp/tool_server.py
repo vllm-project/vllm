@@ -16,6 +16,10 @@ if TYPE_CHECKING:
 
     from mcp.types import ListToolsResult
 
+# Upper bound on tools/list pages, so a server that keeps returning new
+# cursors cannot stall tool discovery forever.
+MAX_TOOLS_LIST_PAGES = 1000
+
 
 async def list_server_and_tools(server_url: str):
     from mcp import ClientSession
@@ -30,7 +34,12 @@ async def list_server_and_tools(server_url: str):
         list_tools_response = await session.list_tools()
         list_tool_result = list_tools_response
         seen_cursors = set()
+        pages = 1
         while list_tools_response.next_cursor is not None:
+            if pages >= MAX_TOOLS_LIST_PAGES:
+                raise ValueError(
+                    f"MCP server tools/list exceeded {MAX_TOOLS_LIST_PAGES} pages"
+                )
             if list_tools_response.next_cursor in seen_cursors:
                 raise ValueError(
                     "MCP server returned a duplicate tools/list cursor "
@@ -41,7 +50,10 @@ async def list_server_and_tools(server_url: str):
                 params=PaginatedRequestParams(cursor=list_tools_response.next_cursor)
             )
             list_tool_result.tools.extend(list_tools_response.tools)
+            pages += 1
 
+        # The merged result holds every page, so no further page remains.
+        list_tool_result.next_cursor = None
         return initialize_response, list_tool_result
 
 
