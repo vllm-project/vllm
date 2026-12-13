@@ -131,7 +131,9 @@ def _transfer_cycle(
     for model_state in state.model_states.values():
         layer_idx = 0
         # Set the async worker's CUDA stream on the communicator
-        model_state.communicator.set_stream(stream)
+        communicator = model_state.communicator
+        assert communicator is not None
+        communicator.set_stream(stream)
         num_layers = model_state.model.num_moe_layers
 
         t_start = time.perf_counter()
@@ -229,7 +231,7 @@ def _transfer_cycle(
                 new_layer_indices=new_physical_to_logical_map[layer_idx],
                 expert_weights=model_state.model.expert_weights[layer_idx],
                 expert_weights_buffer=model_state.expert_buffer,
-                communicator=model_state.communicator,
+                communicator=communicator,
                 ep_group=eplb_group,
                 is_profile=is_profile,
                 stream=stream,

@@ -704,6 +704,19 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 transfer.failed = True
                 transfer.num_bytes = 0
 
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        """Make the compute stream wait for this handler's newest job.
+
+        Every transfer waits for the previous one on the same stream (see
+        `transfer_async`), so the newest job in job_ids implies the end of
+        the rest. A backend that runs transfers out of submission order
+        cannot rely on this.
+        """
+        for transfer in reversed(self._transfers):
+            if transfer.job_id in job_ids:
+                transfer.stream.make_compute_wait()
+                return
+
     def shutdown(self) -> None:
         """Drain this direction and release its transfer-side resources."""
         sync_error: Exception | None = None
@@ -926,6 +939,11 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._store_handler.wait(job_ids)
         self._load_handler.wait(job_ids)
         self._expedited_load_handler.wait(job_ids)
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        self._store_handler.make_compute_wait(job_ids)
+        self._load_handler.make_compute_wait(job_ids)
+        self._expedited_load_handler.make_compute_wait(job_ids)
 
     def shutdown(self) -> None:
         # The region must outlive the setup thread that touches it.

@@ -175,6 +175,35 @@ def test_attention_sink_deepseek_hy_loading_uses_parameter_loader(
         assert torch.isneginf(sink[4:]).all()
 
 
+@pytest.mark.parametrize(
+    "module_name,class_name",
+    [
+        ("vllm.model_executor.models.deepseek_v2", "DeepseekV2Model"),
+        ("vllm.model_executor.models.glm4_moe_lite", "Glm4MoeLiteModel"),
+        ("vllm.models.deepseek_v32.amd.model", "DeepseekV32Model"),
+    ],
+)
+def test_deepseek_loading_skips_other_ep_ranks_experts(module_name, class_name):
+    """Experts another EP rank owns are not reported as loaded."""
+    cls = getattr(import_module(module_name), class_name)
+    model = cls.__new__(cls)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(n_routed_experts=2, n_shared_experts=0)
+    model.use_mha = False
+    model.fused_shared_expert_layers = set()
+    model.num_redundant_experts = 0
+    experts = torch.nn.Module()
+    w13 = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+    w13.weight_loader = lambda *args, expert_id, **kwargs: expert_id == 0
+    experts.register_parameter("w13_weight", w13)
+    model.mlp = torch.nn.Module()
+    model.mlp.experts = torch.nn.Module()
+    model.mlp.experts.routed_experts = experts
+    weights = [(f"mlp.experts.{e}.gate_proj.weight", torch.ones(1)) for e in (0, 1)]
+
+    assert model.load_weights(weights) == {"mlp.experts.routed_experts.w13_weight"}
+
+
 def _gpt_oss_container(monkeypatch, quant_method=None):
     """A minimal GptOssModel whose loading paths can be driven directly."""
     from vllm.model_executor.models import gpt_oss
@@ -1823,6 +1852,43 @@ def test_attention_post_load_reads_normalized_transform(dist_init):
     # normalized by 1/sqrt(4) before the attention pass, and only once
     assert model.attn.seen == 0.5
     assert transform.weight.partitions[0].data[0, 0].item() == 0.5
+
+
+def test_ergo_residual_coefficients_keep_addresses_after_reload():
+    """ErgoResidual coefficients are updated in place (#72247).
+
+    CUDA graphs are captured against the cold-start buffer addresses, so
+    `process_weights_after_loading` must copy into the existing buffers
+    instead of rebinding them to freshly allocated tensors.
+    """
+    from vllm.models.ergo.nvidia.norm import ErgoResidual
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    # Models are built under their dtype; the coefficients must stay FP32.
+    with set_default_torch_dtype(torch.bfloat16):
+        residual = ErgoResidual(4)
+    assert residual.branch_coefficient.dtype == torch.float32
+    assert residual.residual_coefficient.dtype == torch.float32
+    residual.scale.data.fill_(0.0)
+    residual.process_weights_after_loading()
+    branch_ptr = residual.branch_coefficient.data_ptr()
+    residual_ptr = residual.residual_coefficient.data_ptr()
+
+    # Reload with fresh weights in the same storage.
+    residual.scale.data.fill_(10.0)
+    residual.process_weights_after_loading()
+
+    assert residual.branch_coefficient.data_ptr() == branch_ptr
+    assert residual.residual_coefficient.data_ptr() == residual_ptr
+    torch.testing.assert_close(
+        residual.branch_coefficient, torch.sigmoid(torch.full((4,), 10.0))
+    )
+    scale = torch.full((4,), 10.0)
+    sigmoid = torch.sigmoid(scale)
+    torch.testing.assert_close(
+        residual.residual_coefficient,
+        sigmoid * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale)),
+    )
 
 
 def _loaded_model() -> _TwoLayerModel:
