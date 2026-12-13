@@ -154,7 +154,11 @@ class CheckpointCache:
         self.eviction_order: OrderedDict[BlockHash | int, None] = OrderedDict()
 
     def find_checkpoint(
-        self, block_hashes: list[BlockHash], max_length: int, alignment: int
+        self,
+        block_hashes: list[BlockHash],
+        max_length: int,
+        alignment: int,
+        min_length: int = 0,
     ) -> BlockHash | None:
         """Find the longest indexed prefix at an aligned token boundary."""
         if not self.nodes:
@@ -162,7 +166,7 @@ class CheckpointCache:
         max_length = min(max_length, self.max_tokens)
         end = round_down(max_length, alignment) // self.hash_block_size
         step = alignment // self.hash_block_size
-        for pos in range(end, 0, -step):
+        for pos in range(end, min_length // self.hash_block_size, -step):
             key = block_hashes[pos - 1]
             if key in self.nodes:
                 return key
@@ -329,13 +333,16 @@ class CheckpointCache:
 
         drain(defer_live=True)
         # Only live leaves and their branch ancestors remain. Running requests
-        # hold most of a live leaf, so reclaim its idle state first.
-        for key in live:
-            if len(released) < num_blocks and self._has_idle_released_block(
-                self.nodes[key]
-            ):
+        # hold most of a live leaf, so reclaim its idle state first. Draining
+        # may uncover more live leaves, which get the same treatment.
+        i = 0
+        while i < len(live) and len(released) < num_blocks:
+            key = live[i]
+            i += 1
+            if self._has_idle_released_block(self.nodes[key]):
                 released.extend(self._evict(key))
-        drain(defer_live=True)
+            if i == len(live):
+                drain(defer_live=True)
         # Then the nearest branches, which fewer continuations share, keeping
         # the live leaves that inherit their history.
         for key in live:

@@ -456,9 +456,8 @@ class KVCacheCoordinator:
         block_hashes = request.block_hashes
         hash_size = self.block_pool.hash_block_size
         step = self._cache_hit_alignment_tokens
-        node = cache.nodes.get(parent) if parent is not None else None
-        if node is None or node.num_tokens >= start:
-            parent = cache.find_checkpoint(block_hashes, start - 1, step)
+        if parent not in cache.nodes or cache.nodes[parent].num_tokens >= start:
+            parent = None
         for pos in range(start, end + 1, step):
             key = block_hashes[pos // hash_size - 1]
             if key in cache.nodes:
@@ -484,6 +483,14 @@ class KVCacheCoordinator:
                     break
                 rows[gid] = blocks
             else:
+                # Another request may have indexed a longer prefix since.
+                latest = cache.find_checkpoint(block_hashes, pos - 1, step, previous)
+                if latest is not None:
+                    parent = latest
+                    covered = cache.nodes[latest].num_tokens
+                    for gid, size in cache.block_sizes.items():
+                        first = max(first_block[gid], previous // size)
+                        rows[gid] = rows[gid][max(covered // size - first, 0) :]
                 if any(rows):
                     node = CheckpointNode(parent, pos, first_block, rows)
                     if pos > request.num_prompt_tokens:
