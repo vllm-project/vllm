@@ -10,6 +10,7 @@
 #include "w4a8_utils.cuh"
 
 #include "cutlass/cutlass.h"
+#include <cstdint>
 #include <limits>
 
 #include "cute/tensor.hpp"
@@ -166,7 +167,6 @@ struct W4A8GemmKernel {
       int64_t group_size, torch::stable::Tensor const& channel_scales,
       torch::stable::Tensor const& token_scales,
       std::optional<torch::headeronly::ScalarType> const& maybe_out_type) {
-    // TODO: param validation
     int m = A.size(0);
     int k = A.size(1);
     int n = B.size(1);
@@ -320,6 +320,20 @@ torch::stable::Tensor mm_dispatch(
   return {};
 }
 
+namespace {
+
+// The operands are consumed through packed strides and TMA tensor maps, which
+// assume dense storage and a 16-byte aligned base address. Violating either
+// silently returns wrong results or raises a sticky cudaErrorIllegalInstruction,
+// so reject it here instead of launching the kernel.
+void check_operand(torch::stable::Tensor const& t, const char* name) {
+  STD_TORCH_CHECK(t.is_contiguous(), name, " must be contiguous");
+  STD_TORCH_CHECK(reinterpret_cast<uintptr_t>(t.const_data_ptr()) % 16 == 0,
+                  name, " must be 16-byte aligned");
+}
+
+}  // namespace
+
 torch::stable::Tensor mm(
     torch::stable::Tensor const& A,
     torch::stable::Tensor const& B,             // already packed
@@ -328,6 +342,9 @@ torch::stable::Tensor mm(
     torch::stable::Tensor const& token_scales,
     std::optional<torch::headeronly::ScalarType> const& maybe_out_type,
     std::optional<std::string> maybe_schedule) {
+  check_operand(A, "a");
+  check_operand(B, "b_q");
+  check_operand(group_scales, "b_group_scales");
   // requested a specific schedule
   if (maybe_schedule) {
     return mm_dispatch(A, B, group_scales, group_size, channel_scales,

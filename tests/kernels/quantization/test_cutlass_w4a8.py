@@ -298,6 +298,50 @@ def test_w4a8_cuda_graph():
 @pytest.mark.skipif(
     not IS_SUPPORTED_BY_GPU, reason="CUTLASS W4A8 is not supported on this GPU type."
 )
+def test_w4a8_rejects_strided_and_unaligned_inputs():
+    """The kernel assumes dense, 16-byte aligned operands; anything else must
+    be rejected instead of returning garbage or poisoning the CUDA context.
+    """
+    m, n, k = 32, 128, 256
+    group_size = 128
+    b_q = ops.cutlass_encode_and_reorder_int4b(
+        torch.randint(-8, 8, (n, k // 8), device="cuda", dtype=torch.int32)
+    )
+    b_group_scales = ops.cutlass_pack_scale_fp8(
+        torch.ones((n, k // group_size), device="cuda", dtype=torch.float8_e4m3fn)
+    )
+    b_channel_scales = torch.ones((n,), device="cuda", dtype=torch.float32)
+    a_token_scales = torch.ones((m,), device="cuda", dtype=torch.float32)
+
+    def mm(a):
+        return ops.cutlass_w4a8_mm(
+            a,
+            b_q,
+            b_group_scales,
+            group_size,
+            b_channel_scales,
+            a_token_scales,
+            torch.bfloat16,
+        )
+
+    a_strided = to_fp8(torch.randn((m, k * 2), device="cuda"))[:, ::2]
+    assert not a_strided.is_contiguous()
+    with pytest.raises(RuntimeError, match="a must be contiguous"):
+        mm(a_strided)
+
+    a_unaligned = to_fp8(torch.randn((m * k + 1,), device="cuda"))[1:].view(m, k)
+    assert a_unaligned.is_contiguous()
+    assert a_unaligned.data_ptr() % 16 != 0
+    with pytest.raises(RuntimeError, match="a must be 16-byte aligned"):
+        mm(a_unaligned)
+
+    # The same data, made dense and aligned, still runs.
+    mm(a_strided.contiguous())
+
+
+@pytest.mark.skipif(
+    not IS_SUPPORTED_BY_GPU, reason="CUTLASS W4A8 is not supported on this GPU type."
+)
 @pytest.mark.parametrize("shape", MNK_SHAPES)
 def test_convert_packed_uint4b8_to_signed_int4_inplace(shape):
     """The W4A16 checkpoints encode the weights as int4b8 packed to int32.
