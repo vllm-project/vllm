@@ -2316,8 +2316,13 @@ class EngineCoreProc(EngineCore):
     ):
         """Input socket IO thread."""
         # Msgpack serialization decoding with optional tensor IPC receiver.
+        # An in-process worker reads prompt embeddings from pinned memory.
+        config = self.vllm_config
         add_request_decoder = MsgpackDecoder(
-            EngineCoreRequest, oob_tensor_provider=self.tensor_ipc_receiver
+            EngineCoreRequest,
+            share_mem=not config.model_config.enable_prompt_embeds
+            or config.parallel_config.distributed_executor_backend != "uni",
+            oob_tensor_provider=self.tensor_ipc_receiver,
         )
         generic_decoder = MsgpackDecoder(oob_tensor_provider=self.tensor_ipc_receiver)
 
@@ -2958,6 +2963,10 @@ class DPEngineCoreProc(EngineCoreProc):
                     self.process_input_queue_block = True
 
             executed = self._process_engine_step()
+            # Submit deferred sampling before a dummy forward can overwrite
+            # the worker's pending execution state.
+            while self.deferred_step is not None:
+                executed |= self._process_engine_step()
             self._maybe_publish_request_counts()
 
             local_unfinished_reqs = self.scheduler.has_unfinished_requests()
