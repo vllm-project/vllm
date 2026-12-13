@@ -59,16 +59,6 @@ class Molmo3VisionConfig(PreTrainedConfig):
     def grid_size(self) -> int:
         return self.image_size[0] // self.patch_size
 
-    @property
-    def image_num_patch(self) -> tuple[int, int]:
-        return (
-            self.image_size[0] // self.patch_size,
-            self.image_size[1] // self.patch_size,
-        )
-
-
-Molmo3VitConfig = Molmo3VisionConfig
-
 
 class Molmo3AdapterConfig(PreTrainedConfig):
     """Attention-pooling and MLP connector configuration for Molmo3."""
@@ -94,8 +84,6 @@ class Molmo3AdapterConfig(PreTrainedConfig):
         pooling_attention_mask: bool = True,
         **kwargs: Any,
     ) -> None:
-        vision_feature_layer = kwargs.pop("vit_layers", vision_feature_layer)
-        num_pooling_positions = kwargs.pop("max_pooling_size", num_pooling_positions)
         self.vision_feature_layer = list(vision_feature_layer)
         self.hidden_size = hidden_size or num_attention_heads * head_dim
         self.num_attention_heads = num_attention_heads
@@ -145,11 +133,9 @@ class Molmo3TextConfig(PreTrainedConfig):
         tie_word_embeddings: bool = False,
         **kwargs: Any,
     ) -> None:
-        rms_norm_eps = kwargs.pop("layer_norm_eps", rms_norm_eps)
-        legacy_theta = kwargs.pop("rope_theta", None)
         if rope_parameters is None:
             rope_parameters = {
-                "rope_theta": legacy_theta or self.default_theta,
+                "rope_theta": self.default_theta,
                 "rope_type": "default",
             }
         self.hidden_size = hidden_size
@@ -175,10 +161,6 @@ class Molmo3TextConfig(PreTrainedConfig):
             tie_word_embeddings=tie_word_embeddings,
             **kwargs,
         )
-
-    @property
-    def base_vocab_size(self) -> int:
-        return self.vocab_size - self.additional_vocab_size
 
 
 class Molmo3Config(PreTrainedConfig):
@@ -222,12 +204,6 @@ class Molmo3Config(PreTrainedConfig):
         tie_word_embeddings: bool = False,
         **kwargs: Any,
     ) -> None:
-        legacy_vision = kwargs.pop("vit_config", None)
-        if vision_config is None:
-            vision_config = legacy_vision
-        subpatch_location_size = kwargs.pop("patch_location", subpatch_location_size)
-        subpatch_hidden_size = kwargs.pop("subpatch_hidden", subpatch_hidden_size)
-
         if vision_config is None:
             vision_config = Molmo3VisionConfig()
         elif isinstance(vision_config, dict):
@@ -288,30 +264,5 @@ class Molmo3Config(PreTrainedConfig):
             self.frame_end_token_id,
         ]
 
-    @property
-    def grounding_token_ids(self) -> list[int | None]:
-        return [
-            self.point_patch_id,
-            self.point_subpatch_id,
-            self.point_loc_id,
-            self.seg_mask_id,
-            self.center_patch_id,
-        ]
-
-    @property
-    def vit_feature_dim(self) -> int:
-        return self.vision_config.hidden_size * len(
-            self.adapter_config.vision_feature_layer
-        )
-
     def get_text_config(self, decoder: bool = False) -> Molmo3TextConfig:
         return self.text_config
-
-
-__all__ = [
-    "Molmo3AdapterConfig",
-    "Molmo3Config",
-    "Molmo3TextConfig",
-    "Molmo3VisionConfig",
-    "Molmo3VitConfig",
-]

@@ -99,10 +99,9 @@ def _resize_and_normalize(
     do_normalize: bool,
     image_mean: float | list[float] | None,
     image_std: float | list[float] | None,
-    uint8_resize: bool,
 ) -> torch.Tensor:
     if do_resize:
-        if not uint8_resize and not tensor.dtype.is_floating_point:
+        if not tensor.dtype.is_floating_point:
             tensor = tensor.float()
         tensor = backend.resize(
             tensor,
@@ -214,7 +213,6 @@ class Molmo2ImageProcessorKwargs(ImagesKwargs, total=False):  # type: ignore[cal
     overlap_margins: list[int] | tuple[int, int]
     patch_size: int
     pooling_size: list[int] | tuple[int, int]
-    uint8_resize: bool
 
 
 class Molmo2ImageProcessor(TorchvisionBackend):
@@ -231,7 +229,6 @@ class Molmo2ImageProcessor(TorchvisionBackend):
     overlap_margins = [4, 4]
     patch_size = 14
     pooling_size = [2, 2]
-    uint8_resize = False
     valid_kwargs = Molmo2ImageProcessorKwargs
     model_input_names = [
         "pixel_values",
@@ -290,7 +287,6 @@ class Molmo2ImageProcessor(TorchvisionBackend):
         overlap_margins: list[int] | tuple[int, int],
         patch_size: int,
         pooling_size: list[int] | tuple[int, int],
-        uint8_resize: bool,
         return_tensors: str | TensorType | None,
         **kwargs,
     ) -> BatchFeature:
@@ -325,7 +321,6 @@ class Molmo2ImageProcessor(TorchvisionBackend):
                 do_normalize=do_normalize,
                 image_mean=image_mean,
                 image_std=image_std,
-                uint8_resize=uint8_resize,
             )
             resized_h, resized_w = layout["resized_hw"]
             src = _resize_and_normalize(
@@ -340,7 +335,6 @@ class Molmo2ImageProcessor(TorchvisionBackend):
                 do_normalize=do_normalize,
                 image_mean=image_mean,
                 image_std=image_std,
-                uint8_resize=uint8_resize,
             )
             window_h, window_w = layout["window_hw"]
             tiling_h, tiling_w = layout["tiling"]
@@ -376,7 +370,6 @@ class Molmo3VideoProcessorKwargs(VideosKwargs, total=False):  # type: ignore[cal
     max_frames: int
     patch_size: int
     pooling_size: list[int] | tuple[int, int]
-    uint8_resize: bool
 
 
 class Molmo3VideoProcessor(BaseVideoProcessor):
@@ -395,7 +388,6 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
     patch_size = 14
     pooling_size = [3, 3]
     return_metadata = False
-    uint8_resize = False
     valid_kwargs = Molmo3VideoProcessorKwargs
     model_input_names = [
         "pixel_values",
@@ -450,7 +442,6 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         image_std: float | list[float] | None,
         patch_size: int,
         pooling_size: list[int] | tuple[int, int],
-        uint8_resize: bool,
         return_tensors: str | TensorType | None,
         **kwargs,
     ) -> BatchFeature:
@@ -484,7 +475,6 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
                 do_normalize=do_normalize,
                 image_mean=image_mean,
                 image_std=image_std,
-                uint8_resize=uint8_resize,
             )
             all_pixels.append(_patchify(frames, patch_size))
             frame_poolings = [
@@ -626,10 +616,6 @@ class Molmo3Processor(ProcessorMixin):
             video_cfg["num_frames"] = kwargs.pop("num_frames")
         if "max_fps" in kwargs:
             video_cfg["max_fps"] = kwargs.pop("max_fps")
-        if "uint8_resize" in kwargs:
-            val = kwargs.pop("uint8_resize")
-            image_cfg["uint8_resize"] = val
-            video_cfg["uint8_resize"] = val
 
         subpatch_location_size = kwargs.pop(
             "subpatch_location_size", proc_cfg.get("subpatch_location_size", 4)
@@ -794,13 +780,3 @@ class Molmo3Processor(ProcessorMixin):
             data.update(text_inputs)
         data.update(visual_inputs)
         return BatchFeature(data=data, tensor_type=return_tensors)
-
-
-__all__ = [
-    "Molmo2ImageProcessor",
-    "Molmo2ImageProcessorKwargs",
-    "Molmo3Processor",
-    "Molmo3ProcessorKwargs",
-    "Molmo3VideoProcessor",
-    "Molmo3VideoProcessorKwargs",
-]

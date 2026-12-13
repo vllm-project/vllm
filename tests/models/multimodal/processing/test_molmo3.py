@@ -94,8 +94,8 @@ def test_subpatch_pos_embed_matches_interleaved_3d_sinusoid():
 
 
 @pytest.mark.usefixtures("default_vllm_config", "single_rank_parallel")
-def test_vision_backbone_pooling_bias_no_out_proj_and_uint8_parity():
-    """Verify Molmo3 connector has no pooling o_proj and uint8 matches float input."""
+def test_vision_backbone_pooling_bias_no_out_proj_and_mm_encoder_attn():
+    """Verify Molmo3 connector has no pooling o_proj and uses MMEncoderAttention."""
     vit_cfg = VitConfig(
         hidden_size=16,
         intermediate_size=32,
@@ -126,13 +126,11 @@ def test_vision_backbone_pooling_bias_no_out_proj_and_uint8_parity():
     ).to(device)
     _init_module_params(backbone, seed=1)
     assert not hasattr(backbone.image_pooling_2d, "o_proj")
+    assert backbone.image_pooling_2d.attn is None
     assert backbone.positional_embeddings.bias.shape == (9, 32)
     assert backbone.subpatch_pos_embed.proj.weight.shape == (32, 24)
 
-    pixels_u8 = torch.randint(
-        0, 256, (1, 1, 4, 14 * 14 * 3), dtype=torch.uint8, device=device
-    )
-    pixels_f32 = pixels_u8.float() / 255.0 * 2.0 - 1.0
+    pixels = torch.randn((1, 1, 4, 14 * 14 * 3), dtype=torch.float32, device=device)
     token_pooling = torch.tensor(
         [[[0, 1, 2, -1], [3, -1, -1, -1]]], dtype=torch.long, device=device
     )
@@ -143,10 +141,26 @@ def test_vision_backbone_pooling_bias_no_out_proj_and_uint8_parity():
     )
 
     with torch.no_grad():
-        out_u8 = backbone(pixels_u8, token_pooling, patch_pos_ids)
-        out_f32 = backbone(pixels_f32, token_pooling, patch_pos_ids)
-    assert out_u8.shape == (2, 24)
-    torch.testing.assert_close(out_u8, out_f32, rtol=1e-5, atol=1e-5)
+        out = backbone(pixels, token_pooling, patch_pos_ids)
+    assert out.shape == (2, 24)
+
+    unmasked_cfg = Molmo3AdapterConfig(
+        vision_feature_layer=[1, 0],
+        hidden_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        intermediate_size=32,
+        num_pooling_positions=9,
+        text_hidden_size=24,
+        pooling_attention_mask=False,
+    )
+    unmasked_backbone = Molmo3VisionBackbone(
+        vit_config=vit_cfg,
+        adapter_config=unmasked_cfg,
+        patch_pos_embed_size=8,
+    ).to(device)
+    assert unmasked_backbone.image_pooling_2d.attn is not None
 
 
 def test_build_flat_image_tokens_uses_low_res_and_patch_tokens():
