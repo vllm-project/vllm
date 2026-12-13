@@ -1338,3 +1338,126 @@ def test_a_moved_request_continues_bitwise_like_one_that_stayed(forward_context)
         assert torch.equal(ours[final], theirs[1]), f"state {state}"
     assert move.trackers[:, final].tolist() == stay.trackers[:, 1].tolist()
     assert after_flush and mid_history
+
+
+# ---------------------------------------------------------------------------
+# Prefix caching: a request that hits a published block.
+
+
+def _prefilled(tag: str, weights, sequence: torch.Tensor) -> torch.Tensor:
+    """The layer's outputs over one whole `sequence` of in_proj rows: an FP32
+    state prefill from zero, then the layer's gated norm."""
+    ref = _mixer(False, f"gdp_ref_{tag}")
+    _load(ref, weights)
+    ref.kv_cache = _caches(False, 2)
+    conv, b, a = _split_row(ref, sequence)
+    out = ref._prefill(
+        conv.contiguous(),
+        b.contiguous(),
+        a.contiguous(),
+        ref.conv1d.weight.view(ref.conv_dim, 4),
+        ref.kv_cache[0].transpose(-1, -2),
+        ref.kv_cache[1],
+        _loc([sequence.size(0)]),
+        torch.ones(1, dtype=torch.int32, device="cuda"),
+        torch.zeros(1, dtype=torch.bool, device="cuda"),
+        None,
+    )
+    return _normed(ref, out.view(-1, HEADS, 64), sequence)
+
+
+def _assert_rows_match(outputs, expected: torch.Tensor) -> None:
+    """Each of `outputs` against its rows of `expected`, in order."""
+    start = 0
+    for part, out in enumerate(outputs):
+        ref = expected[start : start + out.size(0)].float()
+        error = (out.float() - ref).norm()
+        assert error <= 3e-2 * ref.norm(), f"part {part}: {error}"
+        start += out.size(0)
+
+
+def test_a_hit_prefills_from_the_published_block(forward_context):
+    """The whole hit on the real op, FlashInfer's materialize and the regular
+    prefill. A request prefills 5 prompt rows into block 1 and decodes
+    windows, keeping 4, 4, 2 and 4 tokens; the fourth window flushes and
+    crosses 16 tokens, which publishes its state at 16 into block 2. A new
+    request hits block 2: the migration copies it into the hit's block 3,
+    where it prefills 11 more rows (from the published checkpoint and conv
+    rows) and decodes two windows. Its outputs must match an FP32 prefill over
+    the first request's 16 tokens and its own rows, within the checkpoint's
+    tolerance; a prefill over 17 of the first request's tokens must not. The
+    published block stays as published."""
+    torch.manual_seed(9)
+    weights = _shared_weights(HEADS)
+    mixer = _replay_mixer(HEADS, "gdp_hit", weights, 3)
+    trackers = mixer.gdp_replay_trackers
+    assert trackers is not None
+    trackers.commit_after_sampling = True
+    trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache)
+    trackers.initialize_kv_cache(make_kv_cache_config([mixer.prefix]))
+    width = _width(HEADS)
+
+    def rows(n: int) -> torch.Tensor:
+        return torch.randn(n, width, device="cuda").to(torch.bfloat16)
+
+    def ints(*values: int) -> torch.Tensor:
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    def decode(block: int, window: torch.Tensor) -> torch.Tensor:
+        out = torch.zeros(TOKENS, HEADS, 64, dtype=torch.bfloat16, device="cuda")
+        blocks = torch.full((1, TOKENS), block, dtype=torch.int32, device="cuda")
+        mixer._gdn_metadata = _returning(_metadata(blocks, ints(1)))
+        mixer._forward_replay(window.clone(), out)
+        return out
+
+    prompt = rows(5)
+    no_state = torch.zeros(1, dtype=torch.bool, device="cuda")
+    mixer._replay_prefill(prompt.clone(), _loc([5]), ints(1), no_state, None, True)
+    kept, position = [], 5
+    for keep in (4, 4, 2, 4):
+        window = rows(TOKENS)
+        bank = int(trackers.ring_bank[1])
+        decode(1, window)
+        crossing = (position + keep) // 16 > position // 16
+        publish = PrefixCachePublish(
+            idx_mapping=ints(0),
+            num_computed_tokens=ints(position + keep),
+            live_cols=ints((position + TOKENS + 15) // 16 - 1),
+            # Only the crossing window's boundary block is allocated.
+            block_tables=[ints(*([2, 1] if crossing else [0, 0])).unsqueeze(0)],
+            block_size=16,
+        )
+        trackers.commit_sampled(ints(keep), 1, publish)
+        kept.append(window[:keep])
+        position += keep
+    assert int(trackers.ring_bank[1]) != bank, "the crossing window flushed"
+    assert trackers.trackers[:, 2].tolist() == [0, 0, 0, 0]
+    assert int(trackers.hist_len[1]) > 0
+    published = [state[2].clone() for state in mixer.kv_cache]
+
+    # The hit was new, so its last block column is that of its 16th token.
+    trackers.migrate(ints(0), ints(0), ints(1), [ints(2, 3).unsqueeze(0)], 1)
+    assert trackers.trackers[:, 3].tolist() == [0, 0, 0, 0]
+    suffix = rows(11)
+    has_state = torch.ones(1, dtype=torch.bool, device="cuda")
+    out = mixer._replay_prefill(
+        suffix.clone(), _loc([11]), ints(3), has_state, None, True
+    )
+    outputs = [out.view(-1, HEADS, 64)]
+    windows = [rows(TOKENS) for _ in range(2)]
+    for window in windows:
+        outputs.append(decode(3, window))
+        trackers.commit_sampled(ints(TOKENS), 1)
+    torch.cuda.synchronize()
+
+    history = torch.cat([prompt, *kept])
+    own = [suffix, *windows]
+    _assert_rows_match(
+        outputs, _prefilled("hit", weights, torch.cat([history[:16], *own]))[16:]
+    )
+    # The test sees one token's difference in the hit's starting point.
+    late = _prefilled("hit_late", weights, torch.cat([history[:17], *own]))
+    with pytest.raises(AssertionError):
+        _assert_rows_match(outputs, late[17:])
+    for state, (ours, theirs) in enumerate(zip(mixer.kv_cache, published)):
+        assert torch.equal(ours[2], theirs), f"state {state}"
