@@ -33,6 +33,12 @@ from vllm.platforms import current_platform
 RDNA4_MXFP4_DECODE_MAX_TOKENS = 64
 
 
+def _kernel_layout(*tensors: torch.Tensor) -> bool:
+    """Whether the tensors are contiguous and 16-byte aligned, as the kernel
+    reads them."""
+    return all(t.is_contiguous() and t.data_ptr() % 16 == 0 for t in tensors)
+
+
 class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
     """OCP MX emulation experts with a W4A4 MXFP4 decode kernel (RDNA4)."""
 
@@ -95,6 +101,15 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
             or apply_router_weight_on_input
             # The kernel weights and sums the top-k rows itself.
             or self.post_gemm2_hook is not None
+            or not _kernel_layout(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                workspace2,
+                self.w1_scale_val,
+                self.w2_scale_val,
+            )
         ):
             return super().apply(
                 output,

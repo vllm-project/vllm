@@ -383,6 +383,29 @@ def test_rdna4_mxfp4_decode_extreme_e8m0_scales(projection, scale, monkeypatch):
 
 
 @rdna4_only
+@torch.inference_mode()
+def test_rdna4_mxfp4_experts_run_the_emulation_on_strided_experts(monkeypatch):
+    """Experts at every other entry of a larger weight tensor, each contiguous
+    (a layout the emulation reads): the kernel is skipped, not failed."""
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4Mxfp4W4A4Experts,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    init_workspace_manager(torch.accelerator.current_device_index())
+    x, topk_w, topk_ids, w13, s13, w2, s2, _ = _inputs(4, 16, 1024, 64, 4, "topk", 0)
+    w13 = torch.stack([w13, w13], 1).flatten(0, 1)[::2]
+    assert not w13.is_contiguous() and w13[0].is_contiguous()
+    args = x, topk_w, topk_ids, w13, s13, w2, s2, None
+    calls = _spy_kernel(monkeypatch)
+    out = _run_moe(RDNA4Mxfp4W4A4Experts, True, *args)
+    ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, *args)
+
+    assert calls == []
+    _assert_bitwise_equal(out, ref)
+
+
+@rdna4_only
 @pytest.mark.parametrize("inter,w13_rows", [(128, 257), (0, 0)], ids=["odd", "I=0"])
 def test_moe_mxfp4_decode_rdna4_rejects_malformed_shapes(inter, w13_rows):
     """w13 must hold exactly 2I rows of a positive I."""
