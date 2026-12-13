@@ -475,3 +475,40 @@ def test_on_preemption_rejects_mamba_prefix_caching_group(request_runner):
             kv_cache_groups=kv_cache_groups,
             extra_config_overrides={"store_trigger": "on_preemption"},
         )
+
+
+def test_reset_running_requests_readmit_spills_on_next_preemption(request_runner):
+    """After a reset, spill only the new KV if the next step preempts again."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        blocks_per_chunk=2,
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    manager = _attach_cpu_manager(runner)
+    scheduler = runner.scheduler
+    free_q = scheduler.kv_cache_manager.block_pool.free_block_queue
+    saved_free = free_q.num_free_blocks
+
+    # Re-admission recomputes 20 tokens in one step and fills the fifth block.
+    runner.new_request(token_ids=[4] * 19)
+    runner.run(decoded_tokens=[5])
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    steps: list[int] = []
+    runner.run(
+        decoded_tokens=[6], post_step_fn=lambda: steps.append(len(scheduler.running))
+    )
+    assert steps == [1]
+    assert scheduler.running[0].num_computed_tokens == 20
+    assert manager.seen_store_triggers == []
+
+    # The next token needs another block. Spill the two complete 8-token chunks.
+    free_q.num_free_blocks = 0
+    blocks = (0, 1, 2, 3)
+    runner.run(decoded_tokens=[], expected_stored=blocks, expected_flushed=blocks)
+    assert manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
+
+    free_q.num_free_blocks = saved_free
+    assert scheduler.reset_prefix_cache()
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=blocks)

@@ -110,7 +110,9 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             self._offer_preempted(req_status, committed_tokens, sink)
 
         for req_id, num_sched in scheduler_output.num_scheduled_tokens.items():
-            if req_id in finished or req_id in preempted:
+            if req_id in finished or (
+                req_id in preempted and req_id not in new_req_ids
+            ):
                 continue
             req_status = req_states.get(req_id)
             if req_status is None:
