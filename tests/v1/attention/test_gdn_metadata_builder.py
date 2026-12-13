@@ -28,7 +28,10 @@ from vllm.v1.attention.backends.gdn_attn import (
     build_flashinfer_kda_checkpoint_plan,
     plan_flashinfer_checkpoints,
 )
-from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
+from vllm.v1.attention.backends.utils import (
+    NULL_BLOCK_ID,
+    mamba_get_block_table_tensor,
+)
 from vllm.v1.kv_cache_interface import MambaSpec
 
 BLOCK_SIZE = 16
@@ -290,6 +293,52 @@ def test_update_block_table_matches_build(
         # FULL graph state indices land in this group's own buffers.
         if full_cuda_graph and meta.num_prefills == 0 and actual is not None:
             assert actual.data_ptr() == getattr(dst, field).data_ptr()
+
+
+def test_update_block_table_stages_all_groups_in_one_pass():
+    """With MRV2's stacked aligned indices, the first update_block_table() of a
+    step stages every pooled group, matching each group's per-group result."""
+    num_groups, num_spec = 4, 2
+    batch = BatchSpec(seq_lens=[40, 50, 60], query_lens=[3, 3, 3])
+    builders = [
+        _create_gdn_builder(num_spec, full_cuda_graph=True) for _ in range(num_groups)
+    ]
+    for builder in builders:
+        builder.vllm_config.cache_config.enable_prefix_caching = True
+    common = _common_attn_metadata(builders[0], batch)
+    per_group = [
+        mamba_get_block_table_tensor(
+            common.block_table_tensor + 1000 * g,
+            common.seq_lens,
+            builders[0].kv_cache_spec,
+            True,
+            builders[0].num_speculative_blocks,
+        )
+        for g in range(num_groups)
+    ]
+    # MRV2 computes every Mamba group's aligned indices into one stacked tensor.
+    stacked = torch.stack(per_group)
+    for g, builder in enumerate(builders):
+        builder.mamba_aligned_state_indices = stacked[g]
+    draft_tokens = [num_spec] * batch.batch_size
+    source = _build(builders[0], batch, draft_tokens, common.block_table_tensor)
+    assert source.num_prefills == 0 and source.num_spec_decodes == batch.batch_size
+
+    metas = [
+        builder.update_block_table(
+            source, common.block_table_tensor, common.slot_mapping
+        )
+        for builder in builders[1:]
+    ]
+
+    pool = builders[1]._staging_pool
+    assert pool is not None and pool._staged_metadata is source
+    for g, meta in enumerate(metas, start=1):
+        rows = meta.spec_state_indices_tensor
+        assert rows.data_ptr() == builders[g].spec_state_indices_tensor.data_ptr()
+        n = source.num_spec_decodes
+        torch.testing.assert_close(rows[:n], per_group[g][:n, : num_spec + 1])
+        assert torch.all(rows[n:] == NULL_BLOCK_ID)
 
 
 def test_has_initial_state_after_reclassification():

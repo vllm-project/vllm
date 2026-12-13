@@ -395,12 +395,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
 
         self._staging_pool: _GDNStagingPool | None = None
         self._staging_slot = -1
-        pool_key = (str(device), self.decode_cudagraph_max_bs, self.num_spec + 1)
-        pool = _GDN_STAGING_POOLS.get(pool_key)
-        if self.supports_update_block_table and (
-            pool is None or len(pool.builders) < _GDNStagingPool.CAPACITY
-        ):
-            if pool is None:
+        if type(self) is GDNAttentionMetadataBuilder:
+            pool_key = (str(device), self.decode_cudagraph_max_bs, self.num_spec + 1)
+            pool = _GDN_STAGING_POOLS.get(pool_key)
+            if pool is None or len(pool.builders) == _GDNStagingPool.CAPACITY:
                 pool = _GDNStagingPool(
                     self.decode_cudagraph_max_bs, self.num_spec + 1, device
                 )
