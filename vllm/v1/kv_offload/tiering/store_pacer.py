@@ -64,7 +64,7 @@ class StoreWindow:
     yield to reads.
 
     Each round of full-window slices measures throughput. The limit doubles
-    while that gains at least ``STORE_WINDOW_GROW_GAIN`` (tiers bound by round
+    while that gains at least `STORE_WINDOW_GROW_GAIN` (tiers bound by round
     trips, such as object stores), reverts and holds after a probe that does
     not, and halves after rounds congested against the settled baseline.
     After the tier goes idle, one slice goes out until a store finishes, so a
@@ -129,7 +129,7 @@ class StoreWindow:
     def on_slice_done(
         self, elapsed_s: float, size_bytes: int, sent_in_flight: int
     ) -> None:
-        """Record a finished slice of ``STORE_SLICE_MAX_KEYS`` keys.
+        """Record a finished slice of `STORE_SLICE_MAX_KEYS` keys.
 
         Args:
             elapsed_s: Seconds from submit to completion.
@@ -213,13 +213,13 @@ class StoreWindow:
 
     def _slot_base_s(self) -> float:
         """Time per byte at about the lower quartile of recent healthy rounds
-        at ``limit``, rounded up so one fast round among few is not the
+        at `limit`, rounded up so one fast round among few is not the
         baseline."""
         ordered = sorted(self._slot_history)
         return ordered[(len(ordered) + 2) // 4]
 
     def _start_probe(self) -> None:
-        """Double ``limit`` to probe for more throughput, or end slow start at
+        """Double `limit` to probe for more throughput, or end slow start at
         the cap."""
         if self.limit < STORE_WINDOW_MAX_SLICES:
             self._prev_limit = self.limit
@@ -286,10 +286,10 @@ class StorePacer:
     """Queues a storage tier's store jobs and sends them back to it in slices,
     holding them while loads or lookups wait on the tier.
 
-    The tier calls ``submit_store()`` instead of starting the transfer, reports
-    its loads and RETRY lookups, calls ``release_stores()`` from
-    ``on_schedule_end()``, and reports each finished slice. A store job's
-    result is returned by ``take_finished()`` once all its slices finish.
+    The tier calls `submit_store()` instead of starting the transfer, reports
+    its loads and RETRY lookups, calls `release_stores()` from
+    `on_schedule_end()`, and reports each finished slice. A store job's
+    result is returned by `take_finished()` once all its slices finish.
     """
 
     def __init__(
