@@ -1616,6 +1616,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENABLE_V1_MULTIPROCESSING": lambda: bool(
         int(os.getenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1"))
     ),
+    # Interval in seconds between logs of per-batch-size forward time stats.
+    # Negative (the default, -1) disables tracking; 0 enables it and logs
+    # after every forward pass. Tracking synchronizes the device after each
+    # forward pass (skipped during CUDA graph capture), so use it only to
+    # debug performance.
     "VLLM_LOG_BATCHSIZE_INTERVAL": lambda: float(
         os.getenv("VLLM_LOG_BATCHSIZE_INTERVAL", "-1")
     ),
