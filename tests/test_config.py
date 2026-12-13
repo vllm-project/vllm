@@ -3386,6 +3386,90 @@ def test_target_eplb_validation_suggests_lowest_valid_count(
         target_model_config.verify_with_parallel_config(target_parallel_config)
 
 
+@pytest.mark.skip_global_cleanup
+def test_external_lb_elastic_ep_scale_up_defers_eplb_validation_until_handshake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """External-LB Elastic EP scale-up ranks carry the initial CLI EPLB config
+    until `startup_handshake()` delivers the resized `num_redundant_experts`."""
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    if current_platform.is_cpu():
+        monkeypatch.setattr(
+            current_platform, "check_and_update_config", lambda cfg: None
+        )
+    target_model_config = _write_deepseek_v2_config(tmp_path / "target", 64)
+    draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 64)
+
+    def make_parallel_config(*, external_lb: bool = True) -> ParallelConfig:
+        return ParallelConfig(
+            tensor_parallel_size=1,
+            data_parallel_size=3,
+            data_parallel_rank=2 if external_lb else 0,
+            data_parallel_size_local=1,
+            data_parallel_external_lb=external_lb,
+            enable_expert_parallel=True,
+            enable_elastic_ep=True,
+            elastic_ep_max_dp_size=3,
+            enable_eplb=True,
+            eplb_config=EPLBConfig(
+                communicator="pynccl",
+                num_redundant_experts=0,
+                use_async=False,
+            ),
+            distributed_executor_backend="mp",
+        )
+
+    # Initial launch (VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=0) still fails eagerly.
+    monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", "0")
+    with pytest.raises(
+        ValueError, match=r"Set eplb_config\.num_redundant_experts to 2"
+    ):
+        target_model_config.verify_with_parallel_config(make_parallel_config())
+
+    # Scale-up launch in internal-LB mode also validates eagerly because
+    # internal-LB passes the updated config directly to new actors.
+    monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", "1")
+    with pytest.raises(
+        ValueError, match=r"Set eplb_config\.num_redundant_experts to 2"
+    ):
+        target_model_config.verify_with_parallel_config(
+            make_parallel_config(external_lb=False)
+        )
+
+    # External-LB scale-up launch defers validation until handshake completes,
+    # including for MoE speculative drafts inheriting the target count.
+    scale_up_parallel = make_parallel_config(external_lb=True)
+    speculative_config = SpeculativeConfig(
+        method="eagle3",
+        model=draft_model_config.model,
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=scale_up_parallel,
+    )
+    vllm_config = VllmConfig(
+        model_config=target_model_config,
+        parallel_config=scale_up_parallel,
+        device_config=DeviceConfig(device="cpu"),
+        speculative_config=speculative_config,
+    )
+
+    # Once handshake marks completion, an invalid redundant count is rejected.
+    before_factors = vllm_config.parallel_config.compile_factors()
+    vllm_config.parallel_config._external_elastic_ep_handshaked = True
+    assert vllm_config.parallel_config.compile_factors() == before_factors
+    with pytest.raises(
+        ValueError, match=r"Set eplb_config\.num_redundant_experts to 2"
+    ):
+        vllm_config.verify_post_handshake_eplb_config()
+
+    # Updating `num_redundant_experts` from handshake (e.g. 32 for 64 -> DP3)
+    # satisfies both target and inherited MoE draft EPLB validation.
+    vllm_config.parallel_config.eplb_config.num_redundant_experts = 32
+    vllm_config.verify_post_handshake_eplb_config()
+    assert speculative_config.resolved_draft_num_redundant_experts == 32
+
+
 def _write_deepseek_v41_config(path: Path) -> ModelConfig:
     from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
