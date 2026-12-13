@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from vllm.exceptions import VLLMValidationError
+from vllm.renderers.params import ChatParams, map_reasoning_effort
+
+if TYPE_CHECKING:
+    from vllm.renderers.chat_utils.types import ChatTemplateContentFormatOption
+
+
+@dataclass(slots=True)
+class ChatTemplateConfig:
+    chat_template: str | None = None
+    chat_template_content_format: "ChatTemplateContentFormatOption" = "auto"
+    trust_request_chat_template: bool = False
+    default_chat_template_kwargs: dict[str, Any] | None = None
+    reasoning_effort_map: dict[str, str] | None = None
+
+    def resolve_reasoning_effort(self, effort: str | None) -> str | None:
+        return map_reasoning_effort(effort, self.reasoning_effort_map)
+
+    def to_chat_params(self) -> ChatParams:
+        return ChatParams(
+            chat_template=self.chat_template,
+            chat_template_content_format=self.chat_template_content_format,
+            chat_template_kwargs=self.default_chat_template_kwargs or {},
+        )
+
+
+@dataclass(slots=True)
+class MultiModalRequestPolicy:
+    trust_request_mm_kwargs: bool = False
+
+    def validate(
+        self,
+        *,
+        mm_processor_kwargs: dict[str, Any] | None,
+        media_io_kwargs: dict[str, dict[str, Any]] | None,
+    ) -> None:
+        if self.trust_request_mm_kwargs:
+            return
+
+        if mm_processor_kwargs:
+            raise VLLMValidationError(
+                "Per-request mm_processor_kwargs are disabled by default because "
+                "they can change multimodal preprocessing resource usage. Start "
+                "the server with --trust-request-mm-kwargs only when clients "
+                "are trusted.",
+                parameter="mm_processor_kwargs",
+            )
+        if media_io_kwargs:
+            raise VLLMValidationError(
+                "Per-request media_io_kwargs are disabled by default because "
+                "they can change multimodal media loading resource usage. Start "
+                "the server with --trust-request-mm-kwargs only when clients "
+                "are trusted.",
+                parameter="media_io_kwargs",
+            )

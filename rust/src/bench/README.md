@@ -113,7 +113,7 @@ vllm-bench \
   --max-concurrency 1400
 
 # Send token IDs instead of text (pure vLLM: skips server-side tokenization,
-# exact token counts, faster). Random dataset only.
+# exact token counts, faster). Random and speed-bench datasets.
 vllm-bench \
   --backend vllm \
   --base-url http://127.0.0.1:8000 \
@@ -529,7 +529,7 @@ Run `vllm-bench --help` for the authoritative list. Grouped reference below.
 | `--random-output-len` | `128` | Output token length |
 | `--random-prefix-len` | `0` | Shared prefix length |
 | `--random-range-ratio` | `0.0` | Length jitter `r`, range `[0, 1)`. Lengths sampled uniformly from `[len×(1−r), len×(1+r)]`; `0.0` = exact target lengths. Also accepts `'{"input": r1, "output": r2}'` for independent input/output jitter |
-| `--prompt-token-ids` | `false` | Send prompts as token-ID arrays (skips server-side tokenization, exact counts). Random dataset only |
+| `--prompt-token-ids` | `false` | Send prompts as token-ID arrays (skips server-side tokenization, exact counts). `random` and `speed-bench` datasets with the `vllm`, `openai`, `openai-embeddings` and `vllm-pooling` backends; other combinations are rejected at startup. speed-bench encodes with special tokens, as the server tokenizes the text |
 | **Random multimodal** | | |
 | `--random-mm-base-items-per-request` | `1` | Base number of multimodal items (images) per request |
 | `--random-mm-num-mm-items-range-ratio` | `0.0` | Range ratio for varying item count per request |
@@ -770,7 +770,13 @@ JSON output is compatible with the `vllm bench serve` Python schema. Result file
 {label}-{rate}qps-concurrency{max_concurrency}-{model}-{timestamp}.json
 ```
 
-Use `--append-result` to append multiple runs to the same file in JSONL format. `--save-detailed` adds per-request arrays (input/output lengths, ITLs, generated text).
+`{rate}` is written as Python does (`10.0qps`, `infqps`), and `{model}` is the server's first model when `--model` is not given.
+
+The `date` field uses the same local `{timestamp}` (`%Y%m%d-%H%M%S`) as Python.
+
+Use `--append-result` to append multiple runs to the same file in JSONL format. `latencies` and `queue_times` are always included; `--save-detailed` adds the other per-request arrays (input/output lengths, ITLs, generated text, errors).
+
+Sweeps and `--num-runs` save one result per point or run. With an explicit `--result-filename`, each file gets a `-<point>` suffix (`out-concurrency8.json`, `out-run2.json`); with `--append-result`, all points go to the same file.
 
 ## Architecture
 

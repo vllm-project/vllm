@@ -10,7 +10,7 @@
 # ]
 # ///
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 
 import msgpack
@@ -108,7 +108,7 @@ class EngineCoreRequest(
     block_hashes: list[bytes] | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RequestError:
     code: str
     message: str
@@ -122,7 +122,6 @@ class EngineCoreOutput(
 ):
     request_id: str
     new_token_ids: list[int]
-    new_logprobs: object | None = None
     new_prompt_logprobs_tensors: object | None = None
     pooling_output: object | None = None
     finish_reason: FinishReason | None = None
@@ -140,6 +139,7 @@ class EngineCoreOutput(
     prompt_token_id_logprobs: object | None = None
     error: RequestError | None = None
     watermarking: bool | None = None
+    aux_objects: list[tuple[str, int, int]] | None = None
 
 
 class ExtendedEngineCoreOutput(EngineCoreOutput):
@@ -163,6 +163,7 @@ class EngineCoreOutputs(
     wave_complete: int | None = None
     start_wave: int | None = None
     weight_version: str | None = None
+    packed_logprobs: object | None = None
 
 
 def token_ids(ids: list[int]) -> list:
@@ -275,6 +276,7 @@ multimodal_features = [
             "is_embed": None,
         },
         "mm_hash": "processor-hash",
+        "is_metadata_only": False,
     }
 ]
 multimodal_request_wire = [
@@ -298,6 +300,7 @@ outputs = EngineCoreOutputs(
             finish_reason=FinishReason.ERROR,
             error=RequestError("engine_paused", "Generation is paused.", True),
             watermarking=True,
+            aux_objects=[("job/@none/ab", 0, 16)],
             routed_experts=[
                 np.arange(4, dtype=np.uint8).reshape(2, 1, 2).dtype.str,
                 [2, 1, 2],
@@ -410,46 +413,68 @@ def encode_output_frames(obj, *, size_threshold: int = 256) -> list[bytes]:
 def engine_output_wire(
     request_id: str,
     *,
-    new_logprobs=None,
     new_prompt_logprobs_tensors=None,
 ):
     return [
         request_id,
         [7, 8],
-        new_logprobs,
         new_prompt_logprobs_tensors,
         None,
         int(FinishReason.LENGTH),
     ]
 
 
-def engine_outputs_wire(output):
-    return [0, [output], None, 0.0, None, ["req-1"]]
+def engine_outputs_wire(output, packed_logprobs=None):
+    wire = [0, [output], None, 0.0, None, ["req-1"]]
+    if packed_logprobs is not None:
+        wire += [None, None, None, packed_logprobs]
+    return wire
 
 
+# One output's sample logprobs, batched in EngineCoreOutputs.packed_logprobs.
 inline_logprobs = engine_outputs_wire(
-    engine_output_wire(
-        "req-1",
-        new_logprobs=(
-            np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64),
-            np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32),
-            np.array([1, 2], dtype=np.int64),
-            None,
-        ),
-    )
+    engine_output_wire("req-1"),
+    packed_logprobs=(
+        np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64),
+        np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32),
+        np.array([1, 2], dtype=np.int64),
+        [0],
+    ),
 )
 
 multipart_logprobs = engine_outputs_wire(
-    engine_output_wire(
-        "req-1",
-        new_logprobs=(
-            np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64),
-            np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32),
-            np.array([1, 2], dtype=np.int64),
-            None,
-        ),
-    )
+    engine_output_wire("req-1"),
+    packed_logprobs=(
+        np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64),
+        np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32),
+        np.array([1, 2], dtype=np.int64),
+        [0],
+    ),
 )
+
+
+def packed_logprobs_outputs_wire():
+    # EngineCoreOutputs.packed_logprobs: the outputs' sample logprobs rows
+    # gathered by the scheduler, with each output's first row as
+    # cu_num_generated_tokens.
+    return [
+        0,
+        [engine_output_wire(f"req-{i}") for i in range(1, 4)],
+        None,
+        0.0,
+        None,
+        ["req-1"],
+        None,
+        None,
+        None,
+        (
+            np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]], dtype=np.int32),
+            np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]], dtype=np.float32),
+            np.array([1, 2, 3], dtype=np.int32),
+            [0, 2, 2],
+        ),
+    ]
+
 
 inline_prompt_logprobs = engine_outputs_wire(
     engine_output_wire(
@@ -500,7 +525,7 @@ multipart_prompt_logprobs = engine_outputs_wire(
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class KVEventsConfig:
     enable_kv_cache_events: bool
     publisher: str
@@ -512,7 +537,7 @@ class KVEventsConfig:
     topic: str
 
 
-@dataclass
+@dataclass(slots=True)
 class PrefixHashConfig:
     hash_algo: str
     hash_block_size: int
@@ -520,7 +545,7 @@ class PrefixHashConfig:
     num_lookahead_tokens: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class EngineCoreReadyResponse:
     max_model_len: int
     num_gpu_blocks: int
@@ -551,6 +576,14 @@ class EngineCoreReadyResponse:
     cache_config_info: dict[str, str] | None = None
     config_hash: str | None = None
     enable_expert_parallel: bool = False
+    supports_prompt_logprobs: bool = True
+    allow_missing_mm_embeddings: bool = False
+    is_kv_consumer: bool = False
+    writes_aux_objects: bool = False
+    max_mm_embeds_per_request: int | None = None
+    device_type: str | None = None
+    kv_connectors: list[str] = field(default_factory=list)
+    kv_cache_metrics: bool = False
 
 
 ready_response = EngineCoreReadyResponse(
@@ -600,6 +633,14 @@ ready_response = EngineCoreReadyResponse(
     cache_config_info={"block_size": "16", "mamba_block_size": "None"},
     config_hash="0123456789",
     enable_expert_parallel=True,
+    supports_prompt_logprobs=False,
+    allow_missing_mm_embeddings=True,
+    is_kv_consumer=True,
+    writes_aux_objects=True,
+    max_mm_embeds_per_request=16384,
+    device_type="cpu",
+    kv_connectors=["NixlConnector", "OffloadingConnector"],
+    kv_cache_metrics=True,
 )
 
 nixl_stats = {
@@ -612,6 +653,7 @@ nixl_stats = {
     "num_failed_handshakes": [1],
     "num_kv_expired_reqs": [1],
     "num_notifications_after_expiry": [2],
+    "num_declined_expired_reads": [1, 1],
 }
 mooncake_stats = {
     "load_get": [
@@ -622,7 +664,16 @@ mooncake_stats = {
             "status": "ok",
             "num_failed_keys": 0,
         }
-    ]
+    ],
+    "lookup_lease": [
+        {
+            "duration_seconds": 0.002,
+            "num_keys": 3,
+            "num_bytes": 0,
+            "status": "partial_failure",
+            "num_failed_keys": 1,
+        }
+    ],
 }
 mooncake_transfer_stats = {
     "transfer_duration": [0.01, 0.02],
@@ -637,11 +688,75 @@ umbp_stats = {
     "load": {"submitted": 3, "completed": 2, "failed": 1, "num_bytes": 8192},
     "store": {"submitted": 1, "completed": 1, "failed": 0, "num_bytes": 4096},
 }
+# `SimpleCPUOffloadStats.data` as `SimpleCPUOffloadScheduler.get_stats` fills
+# it: metric types, and samples keyed by metric name and label-value tuple. The
+# last metric stands for one Python adds later, which Rust must ignore.
+simple_cpu_offload_stats = {
+    "types": {
+        "vllm:simple_kv_offload_save_outcomes_total": "counter",
+        "vllm:simple_kv_offload_load_blocks_total": "counter",
+        "vllm:simple_kv_offload_used_blocks": "gauge",
+        "vllm:simple_kv_offload_pending_store_blocks": "gauge",
+        "vllm:simple_kv_offload_info": "gauge",
+        "vllm:simple_kv_offload_future_blocks": "gauge",
+    },
+    "data": {
+        "vllm:simple_kv_offload_save_outcomes_total": {
+            ("stored",): 3,
+            ("skipped_in_flight",): 1,
+        },
+        "vllm:simple_kv_offload_load_blocks_total": {(): 4},
+        "vllm:simple_kv_offload_used_blocks": {(): 9},
+        "vllm:simple_kv_offload_pending_store_blocks": {(): 2},
+        "vllm:simple_kv_offload_info": {("cpu", "false", "true", "64"): 1},
+        "vllm:simple_kv_offload_future_blocks": {(): 7},
+    },
+}
+# `OffloadingConnectorStats.data` as the CPU spec fills it: the `types`/`data`
+# envelope of SimpleCPUOffload, plus the config facts the scheduler sends once,
+# stringified by `set_info`.
+kv_offload_stats = {
+    "types": {
+        "vllm:kv_offload_load_bytes": "counter",
+        "vllm:kv_offload_load_time": "counter",
+        "vllm:kv_offload_load_size": "histogram",
+        "vllm:kv_offload_cpu_cache_usage_perc": "gauge",
+    },
+    "data": {
+        "vllm:kv_offload_load_bytes": {(): 4096},
+        "vllm:kv_offload_load_time": {(): 0.25},
+        "vllm:kv_offload_load_size": {(): [4096]},
+        "vllm:kv_offload_cpu_cache_usage_perc": {(): 0.5},
+    },
+    "info": [
+        {
+            "cpu_num_chunks": "64",
+            "cpu_blocks_per_chunk": "4",
+            "cpu_kv_cache_size_bytes": "1048576",
+            "cpu_kv_cache_size_tokens": "None",
+        }
+    ],
+}
+# `HiSparseKVConnectorStats.data`: worker counter snapshots and the scheduler's
+# host-tier levels and eviction samples, merged as `aggregate` does.
+hisparse_stats = {
+    "cache_hits": [10, 5],
+    "cache_misses": [2, 1],
+    "host_to_device_bytes": [8192, 4096],
+    "host_cache_usage_perc": [0.5],
+    "pending_page_transfers": [3],
+    "host_block_lifetime_seconds": [12.0],
+    "host_block_idle_before_evict_seconds": [3.0],
+    "host_block_reuse_gap_seconds": [1.0, 2.0],
+}
 multi_connector_stats = {
     "NixlConnector": nixl_stats,
     "MooncakeConnector": mooncake_transfer_stats,
     "MooncakeStoreConnector": mooncake_stats,
     "UMBPStoreConnector": umbp_stats,
+    "SimpleCPUOffloadConnector": simple_cpu_offload_stats,
+    "OffloadingConnector": kv_offload_stats,
+    "HiSparseConnector": hisparse_stats,
     "UnsupportedConnector": {"sample_count": 1},
 }
 
@@ -673,3 +788,19 @@ print(msgspec.msgpack.encode(ready_response).hex())
 print(extended_outputs_bytes.hex())
 print(msgspec.msgpack.encode(lora_request).hex())
 print(msgspec.msgpack.encode(inplace_lora_request).hex())
+print(msgspec.msgpack.encode(simple_cpu_offload_stats).hex())
+print(msgspec.msgpack.encode(kv_offload_stats).hex())
+print(msgspec.msgpack.encode(hisparse_stats).hex())
+print(
+    " ".join(
+        frame.hex() for frame in encode_output_frames(packed_logprobs_outputs_wire())
+    )
+)
+print(
+    " ".join(
+        frame.hex()
+        for frame in encode_output_frames(
+            packed_logprobs_outputs_wire(), size_threshold=1
+        )
+    )
+)

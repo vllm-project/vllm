@@ -77,7 +77,6 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
 
         def create_forward_fn(
             desc: BatchExecutionDescriptor,
-            warmup: bool,
         ) -> Callable[[CUDAGraphMode], None]:
             num_tokens = desc.num_tokens
             num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
@@ -100,7 +99,12 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
             )
 
             forward_kwargs = {}
-            if self.decode_query_len == 1:
+            # Only draft decode takes num_speculative_steps. Draft prefill can also
+            # have query length 1 when verification is disabled.
+            if (
+                self.decode_query_len == 1
+                and self.vllm_config.num_spec_tokens_for_verification > 0
+            ):
                 forward_kwargs["num_speculative_steps"] = (
                     desc.num_speculative_tokens
                     if isinstance(desc, SpeculatorBatchDescriptor)

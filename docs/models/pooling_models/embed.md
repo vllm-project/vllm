@@ -42,23 +42,31 @@ You can compute pairwise similarity scores to build a similarity matrix using th
 | `BgeM3EmbeddingModel` | BGE-M3 | `BAAI/bge-m3` | | |
 | `Gemma2Model`<sup>C</sup> | Gemma 2-based | `BAAI/bge-multilingual-gemma2`, etc. | ✅︎ | ✅︎ |
 | `Gemma3TextModel`<sup>C</sup> | Gemma 3-based | `google/embeddinggemma-300m`, etc. | ✅︎ | ✅︎ |
-| `GteModel` | Arctic-Embed-2.0-M | `Snowflake/snowflake-arctic-embed-m-v2.0`. | | |
-| `GteNewModel` | mGTE-TRM (see note) | `Alibaba-NLP/gte-multilingual-base`, etc. | | |
-| `JinaEmbeddingsV5Model`<sup>C</sup> | Qwen3-decoder or EuroBERT-encoder backbone with task-specific LoRA adapters | `jinaai/jina-embeddings-v5-text-small`, `jinaai/jina-embeddings-v5-text-nano` (see note) | ✅︎ | ✅︎ |
+| `GteNewModel` | mGTE-TRM remote code (see note) | `Alibaba-NLP/new-impl`-based models | ✅︎ | |
 | `Lfm2BidirectionalModel` | LFM2.5 dense embedding | `LiquidAI/LFM2.5-Embedding-350M` | | |
 | `LlamaBidirectionalModel`<sup>C</sup> | Llama-based with bidirectional attention | `nvidia/llama-nemotron-embed-1b-v2`, etc. | ✅︎ | ✅︎ |
 | `LlamaModel`<sup>C</sup>, `LlamaForCausalLM`<sup>C</sup>, `MistralModel`<sup>C</sup>, etc. | Llama-based | `intfloat/e5-mistral-7b-instruct`, etc. | ✅︎ | ✅︎ |
 | `ModernBertModel` | ModernBERT-based | `Alibaba-NLP/gte-modernbert-base`, etc. | ✅︎ | |
-| `NomicBertModel` | Nomic BERT | `nomic-ai/nomic-embed-text-v1`, `nomic-ai/nomic-embed-text-v2-moe`, `Snowflake/snowflake-arctic-embed-m-long`, etc. | | |
+| `NomicBertModel` | Nomic BERT | `nomic-ai/nomic-embed-text-v1` (see note), `nomic-ai/nomic-embed-text-v2-moe`, `Snowflake/snowflake-arctic-embed-m-long`, etc. | ✅︎ | |
 | `Qwen2Model`<sup>C</sup>, `Qwen2ForCausalLM`<sup>C</sup> | Qwen2-based | `ssmits/Qwen2-7B-Instruct-embed-base` (see note), `Alibaba-NLP/gte-Qwen2-7B-instruct` (see note), etc. | ✅︎ | ✅︎ |
-| `Qwen3Model`<sup>C</sup>, `Qwen3ForCausalLM`<sup>C</sup> | Qwen3-based | `Qwen/Qwen3-Embedding-0.6B`, `ai-sage/Giga-Embeddings-instruct-480M-0826`<sup>^</sup>, etc. | ✅︎ | ✅︎ |
+| `Qwen3Model`<sup>C</sup>, `Qwen3ForCausalLM`<sup>C</sup> | Qwen3-based | `Qwen/Qwen3-Embedding-0.6B`, `ai-sage/Giga-Embeddings-instruct-480M-0826`<sup>^</sup>, `jinaai/jina-embeddings-v5-text-small-retrieval` (see note), etc. | ✅︎ | ✅︎ |
 | `RobertaModel`, `RobertaForMaskedLM` | RoBERTa-based | `sentence-transformers/all-roberta-large-v1`, etc. | ✅︎ | |
 | `VoyageQwen3BidirectionalEmbedModel`<sup>C</sup> | Voyage Qwen3-based with bidirectional attention | `voyageai/voyage-4-nano`, etc. | ✅︎ | ✅︎ |
 | `XLMRobertaModel` | XLMRobertaModel-based | `BAAI/bge-m3` (see note), `intfloat/multilingual-e5-base`, `jinaai/jina-embeddings-v3` (see note), etc. | ✅︎ | |
 | `*Model`<sup>C</sup>, `*ForCausalLM`<sup>C</sup>, etc. | Generative models | N/A | \* | \* |
 
+Some models are supported only via the [Transformers modeling backend](../supported_models.md#transformers). The purpose of the table below is to acknowledge models which we officially support in this way. The logs will say that the Transformers modeling backend is being used, and you will see no warning that this is fallback behaviour. This means that, if you have issues with any of the models listed below, please [make an issue](https://github.com/vllm-project/vllm/issues/new/choose) and we'll do our best to fix it!
+
+| Architecture | Models | Example HF Models | [LoRA](../../features/lora.md) | [PP](../../serving/parallelism_scaling.md) |
+| ------------ | ------ | ----------------- | ------------------------------ | ------------------------------------------ |
+| `GteModel` | mGTE-TRM, Arctic-Embed-2.0-M | `Alibaba-NLP/gte-multilingual-base`, `Snowflake/snowflake-arctic-embed-m-v2.0`, etc. | ✅︎ | |
+| `JinaEmbeddingsV3Model` | Jina Embeddings v3 (see note) | `jinaai/jina-embeddings-v3-hf` | | |
+
 !!! note
-    The second-generation GTE model (mGTE-TRM) is named `NewModel`. The name `NewModel` is too generic, you should set `--hf-overrides '{"architectures": ["GteNewModel"]}'` to specify the use of the `GteNewModel` architecture.
+    mGTE-TRM checkpoints that still use the `Alibaba-NLP/new-impl` remote code are named `NewModel`. The name `NewModel` is too generic, you should set `--hf-overrides '{"architectures": ["GteNewModel"]}'` to specify the use of the `GteNewModel` architecture.
+
+!!! note
+    LoRA for `NomicBertModel` takes adapters trained on Transformers' native `nomic_bert` model, which names the projections `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj` and `down_proj`. Adapters trained on the remote-code model's fused `Wqkv` are not supported. `nomic-ai/nomic-embed-text-v2-moe` has no native Transformers implementation.
 
 !!! note
     `ssmits/Qwen2-7B-Instruct-embed-base` has an improperly defined Sentence Transformers config.
@@ -73,14 +81,30 @@ You can compute pairwise similarity scores to build a similarity matrix using th
 
 !!! note
     `jinaai/jina-embeddings-v3` supports multiple tasks through LoRA, while vllm temporarily only supports text-matching tasks by merging LoRA weights.
+    `jinaai/jina-embeddings-v3-hf` runs on the Transformers modeling backend and serves the base model without a task adapter, which is also what Sentence Transformers returns for that repo.
 
 !!! note
-    `jinaai/jina-embeddings-v5-text-small` (Qwen3 decoder) and
-    `jinaai/jina-embeddings-v5-text-nano` (bidirectional EuroBERT encoder,
-    `is_decoder=false`) ship with four task-specific LoRA adapters
-    (`retrieval`, `text-matching`, `classification`, `clustering`). vLLM merges the
-    selected adapter into the base weights at load time. Choose the task with
-    `--hf-overrides '{"jina_task": "<task>"}'`; the default is `retrieval`.
+    `jinaai/jina-embeddings-v5-text-small` and `jinaai/jina-embeddings-v5-text-nano` ship four
+    task-specific LoRA adapters (`retrieval`, `text-matching`, `classification`, `clustering`).
+    Either serve a pre-merged per-task repo, such as `jinaai/jina-embeddings-v5-text-small-retrieval`,
+    or serve the base repo with all four adapters and pick the task per request with the `model` field:
+
+    ```bash
+    hf download jinaai/jina-embeddings-v5-text-small --local-dir jina-v5-small
+    vllm serve jina-v5-small --enable-lora --max-lora-rank 32 \
+      --lora-modules retrieval=jina-v5-small/adapters/retrieval \
+                     text-matching=jina-v5-small/adapters/text-matching \
+                     classification=jina-v5-small/adapters/classification \
+                     clustering=jina-v5-small/adapters/clustering
+    ```
+
+    For `-nano`, also pass `--pooler-config '{"seq_pooling_type": "LAST"}'`.
+    Serving a base repo this way requires its `config.json` to declare `Qwen3Model` (`-small`)
+    or `EuroBertModel` (`-nano`) in `architectures`. Until
+    [jina-embeddings-v5-text-small#23](https://huggingface.co/jinaai/jina-embeddings-v5-text-small/discussions/23) and
+    [jina-embeddings-v5-text-nano#14](https://huggingface.co/jinaai/jina-embeddings-v5-text-nano/discussions/14)
+    are merged, download the base repos from those PRs with `--revision refs/pr/23` (`-small`)
+    or `--revision refs/pr/14` (`-nano`).
 
 ### Multimodal Models
 
@@ -203,6 +227,7 @@ The following extra parameters are supported:
 
     ```python
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:pooling-common-extra-params"
+    --8<-- "vllm/entrypoints/pooling/base/protocol.py:multimodal-extra-params"
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:completion-extra-params"
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:encoding-extra-params"
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:embed-extra-params"
@@ -227,6 +252,7 @@ these extra parameters are supported instead:
 
     ```python
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:pooling-common-extra-params"
+    --8<-- "vllm/entrypoints/pooling/base/protocol.py:multimodal-extra-params"
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:chat-extra-params"
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:encoding-extra-params"
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:embed-extra-params"

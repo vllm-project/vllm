@@ -19,14 +19,10 @@ from tests.utils import RemoteOpenAIServer
 DTYPE = "bfloat16"
 
 MODELS: list[tuple[str, list[str]]] = [
-    ("vllm-project/multilingual-e5-small", []),
+    ("vllm/multilingual-e5-small", []),
     (
         "Snowflake/snowflake-arctic-embed-m-v1.5",
-        [
-            "--trust_remote_code",
-            "--hf_overrides",
-            '{"matryoshka_dimensions":[256]}',
-        ],
+        ["--hf_overrides", '{"matryoshka_dimensions":[256]}'],
     ),
 ]
 
@@ -218,6 +214,19 @@ def test_base64_embedding_type(server: RemoteOpenAIServer, model_name: str):
     b64_str = r["embeddings"]["base64"][0]
     decoded = struct.unpack(f"<{len(float_emb)}f", base64.b64decode(b64_str))
     np.testing.assert_allclose(float_emb, decoded, rtol=1e-5)
+
+
+def test_base64_only_batch(server: RemoteOpenAIServer, model_name: str):
+    texts = ["test encoding", "second embedding"]
+    response = _cohere_embed(
+        server, model_name, texts=texts, embedding_types=["base64"]
+    )
+    embeddings = response["embeddings"]
+    assert embeddings.keys() == {"base64"}
+    reference = _openai_embed(server, model_name, texts)["data"]
+    for encoded, row in zip(embeddings["base64"], reference, strict=True):
+        vector = np.frombuffer(base64.b64decode(encoded), dtype="<f4")
+        assert _cosine_sim(vector.tolist(), row["embedding"]) > 0.9999
 
 
 # -----------------------------------------------------------

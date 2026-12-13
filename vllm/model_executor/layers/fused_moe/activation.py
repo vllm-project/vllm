@@ -162,7 +162,7 @@ def apply_moe_activation_masked_supported(activation: MoEActivation) -> bool:
     return activation in _MASKED_MOE_ACTIVATION_NAMES
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ApplyMoEActivationConfig:
     """Configuration forwarded to `apply_moe_activation`."""
 
@@ -401,8 +401,11 @@ def apply_moe_activation(
     elif activation == MoEActivation.GELU_TANH_NO_MUL:
         output.copy_(F.gelu(input, approximate="tanh"))
     elif activation == MoEActivation.RELU2_NO_MUL:
-        F.relu(input, inplace=True)
-        torch.square(input, out=output)
+        if current_platform.is_cuda_alike():
+            torch.ops._C.relu_squared(output, input)
+        else:
+            F.relu(input, inplace=True)
+            torch.square(input, out=output)
     else:
         raise ValueError(f"Unsupported FusedMoe activation: {activation}")
 

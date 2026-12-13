@@ -18,11 +18,6 @@ from vllm.envs import (
 from vllm.exceptions import VLLMValidationError
 
 
-def test_object_storage_shm_default_name():
-    """The generated name must fit macOS's shared-memory name limit."""
-    assert len(envs._generate_shm_name()) <= 30
-
-
 def test_getattr_without_cache(monkeypatch: pytest.MonkeyPatch):
     assert envs.VLLM_HOST_IP == ""
     assert envs.VLLM_PORT is None
@@ -61,6 +56,25 @@ def test_chat_template_fuel_is_not_compile_factor(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("VLLM_CHAT_TEMPLATE_FUEL", "2000000")
 
     assert "VLLM_CHAT_TEMPLATE_FUEL" not in envs.compile_factors()
+
+
+def test_frontend_and_install_envs_are_not_compile_factors(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Switching between the Python and Rust frontends, or between worktrees
+    # with their own vllm-rs, must not invalidate the compile cache.
+    frontend_envs = {
+        "VLLM_USE_PRECOMPILED": "1",
+        "VLLM_USE_PRECOMPILED_RUST": "1",
+        "VLLM_SKIP_PRECOMPILED_VERSION_SUFFIX": "1",
+        "VLLM_USE_RUST_FRONTEND": "1",
+        "VLLM_USE_RUST_BENCH": "1",
+        "VLLM_RUST_FRONTEND_PATH": "/opt/vllm-rs",
+    }
+    for name, value in frontend_envs.items():
+        monkeypatch.setenv(name, value)
+
+    assert frontend_envs.keys().isdisjoint(envs.compile_factors())
 
 
 def test_p2p_side_channel_defaults_and_override(monkeypatch: pytest.MonkeyPatch):
@@ -120,7 +134,7 @@ def test_getattr_with_cache(monkeypatch: pytest.MonkeyPatch):
 
     # Reset envs.__getattr__ back to none-cached version to
     # avoid affecting other tests
-    envs.__getattr__ = envs.__getattr__.__wrapped__
+    envs.__getattr__ = envs.__getattr__.__wrapped__  # type: ignore[attr-defined]
 
 
 def test_getattr_with_reset(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -307,6 +321,21 @@ def test_gdn_decode_kernel_env(monkeypatch: pytest.MonkeyPatch):
     for value in ("fused", "invalid"):
         monkeypatch.setenv("VLLM_GDN_DECODE_KERNEL", value)
         with pytest.raises(ValueError, match="VLLM_GDN_DECODE_KERNEL"):
+            env_func()
+
+
+def test_rocm_vit_fp8_pad_head_dim_env(monkeypatch: pytest.MonkeyPatch):
+    env_func = environment_variables["VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM"]
+    monkeypatch.delenv("VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM", raising=False)
+    assert env_func() == 16
+
+    for value, expected in (("", 16), ("0", 16), ("16", 16), ("128", 128)):
+        monkeypatch.setenv("VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM", value)
+        assert env_func() == expected
+
+    for value in ("32", "100", "256", "-1", "abc"):
+        monkeypatch.setenv("VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM", value)
+        with pytest.raises(ValueError, match="VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM"):
             env_func()
 
 

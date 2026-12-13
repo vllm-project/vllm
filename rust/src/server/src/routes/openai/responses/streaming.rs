@@ -216,6 +216,16 @@ impl OutputItemStreamer {
         }
     }
 
+    /// Whether a text or reasoning block delta of `kind` reaches the client as
+    /// a block delta. Tool calls flow through the dedicated events instead.
+    pub(crate) fn shows_block_delta(&self, kind: AssistantBlockKind) -> bool {
+        match kind {
+            AssistantBlockKind::Text => true,
+            AssistantBlockKind::Reasoning => self.include_reasoning,
+            AssistantBlockKind::ToolCall => false,
+        }
+    }
+
     /// Process one chat event, returning the SSE events to emit.
     pub(crate) fn on_event(&mut self, event: &ChatEvent) -> Vec<ResponseStreamEvent> {
         let mut events = match event {
@@ -275,16 +285,25 @@ impl OutputItemStreamer {
         events
     }
 
-    /// Close any still-open item, returning the close events. Defensive: the
-    /// chat event contract closes blocks and tool calls explicitly.
+    /// Close any still-open item, returning the close events.
+    ///
+    /// `finish_reason` is `None` when the stream failed before its terminal
+    /// event. The item generation stopped in is marked incomplete when it was
+    /// cut: by the token limit (the chat layer closes open blocks before the
+    /// terminal event, so it is the last item), or by a stream failure (only
+    /// an item still open was cut).
     pub(crate) fn on_stream_end(
         &mut self,
         finish_reason: Option<&FinishReason>,
     ) -> Vec<ResponseStreamEvent> {
+        let interrupted = self.current.is_some();
         let mut events = self.close_current(None);
-        if matches!(finish_reason, Some(FinishReason::Length))
-            && let Some(last) = self.completed_items.last_mut()
-        {
+        let cut = match finish_reason {
+            Some(FinishReason::Length) => true,
+            Some(_) => false,
+            None => interrupted,
+        };
+        if cut && let Some(last) = self.completed_items.last_mut() {
             last.mark_incomplete();
         }
         events.extend(self.take_last_item_done());
@@ -611,6 +630,81 @@ mod tests {
         assert_eq!(payloads[0]["type"], "response.function_call_arguments.done");
         assert_eq!(payloads[0]["arguments"], "");
         assert_eq!(payloads[1]["type"], "response.output_item.done");
+    }
+
+    /// The item generation stopped in is `incomplete` when the token limit or
+    /// a stream failure cut it; items that finished before stay `completed`.
+    #[test]
+    fn item_cut_by_the_stream_end_is_incomplete() {
+        let text_delta = |index, kind, delta: &str| ChatEvent::BlockDelta {
+            index,
+            kind,
+            delta: delta.to_string(),
+            token_count: None,
+        };
+        let reasoning_then_open_text = vec![
+            text_delta(0, AssistantBlockKind::Reasoning, "think"),
+            ChatEvent::BlockEnd {
+                index: 0,
+                block: AssistantContentBlock::Reasoning {
+                    text: "think".to_string(),
+                },
+            },
+            text_delta(1, AssistantBlockKind::Text, "hel"),
+        ];
+        // The chat layer closes open blocks before its terminal event.
+        let mut reasoning_then_closed_text = reasoning_then_open_text.clone();
+        reasoning_then_closed_text.push(ChatEvent::BlockEnd {
+            index: 1,
+            block: AssistantContentBlock::Text {
+                text: "hel".to_string(),
+            },
+        });
+        let cases = [
+            ("stream failure, item open", &reasoning_then_open_text, None),
+            (
+                "stream failure, items closed",
+                &reasoning_then_closed_text,
+                None,
+            ),
+            (
+                "length",
+                &reasoning_then_closed_text,
+                Some(FinishReason::Length),
+            ),
+            (
+                "stop",
+                &reasoning_then_closed_text,
+                Some(FinishReason::stop_eos()),
+            ),
+        ];
+
+        let mut lines = Vec::new();
+        for (name, events, finish_reason) in cases {
+            let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());
+            let mut stream_events = Vec::new();
+            for event in events {
+                stream_events.extend(streamer.on_event(event));
+            }
+            stream_events.extend(streamer.on_stream_end(finish_reason.as_ref()));
+            let status = |item: &ResponseOutputItem| {
+                serde_json::to_value(item).unwrap()["status"].as_str().unwrap().to_string()
+            };
+            let done: Vec<String> = stream_events
+                .iter()
+                .filter_map(|event| match event {
+                    ResponseStreamEvent::OutputItemDone { item, .. } => Some(status(item)),
+                    _ => None,
+                })
+                .collect();
+            let output: Vec<String> = streamer.into_output_items().iter().map(status).collect();
+            lines.push(format!("{name}: done {done:?}, output {output:?}"));
+        }
+        expect_test::expect![[r#"
+            stream failure, item open: done ["completed", "incomplete"], output ["completed", "incomplete"]
+            stream failure, items closed: done ["completed", "completed"], output ["completed", "completed"]
+            length: done ["completed", "incomplete"], output ["completed", "incomplete"]
+            stop: done ["completed", "completed"], output ["completed", "completed"]"#]].assert_eq(&lines.join("\n"));
     }
 
     #[test]

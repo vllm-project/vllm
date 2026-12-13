@@ -22,6 +22,29 @@ It'd be better to store the model in a local disk. Additionally, have a look at 
 
 If the model is too large to fit in a single GPU, you will get an out-of-memory (OOM) error. Consider adopting [these options](../configuration/conserving_memory.md) to reduce the memory consumption.
 
+### Not enough memory for the KV cache
+
+The KV cache gets what is left of the memory budget after the model weights and activations. The budget is `--gpu-memory-utilization` times the total device memory, and it limits this vLLM instance only. The server refuses to start when that remainder cannot hold one request of the model's maximum length:
+
+```text
+ValueError: To serve at least one request with the model's max seq len (131072), (24.0 GiB KV cache is needed, which is larger than the available KV cache memory (12.52 GiB). Based on the available memory, the estimated maximum model length is 68000. ...
+```
+
+`--gpu-memory-utilization` and `--max-model-len` change different things:
+
+- `--gpu-memory-utilization` sets the size of the budget, so raising it gives the KV cache more memory.
+- `--max-model-len` sets the longest request, prompt plus output, that the server accepts. Lowering it does not add memory to the KV cache. It shrinks what one request may need, so the server can start on the KV cache that is already there. Requests longer than the new limit are then rejected.
+
+To get the server started, try these in order:
+
+1. Raise `--gpu-memory-utilization` if it is below 1.0 and nothing else uses the GPU. When left unset it already defaults to 1.0 with the extensible KV cache, the default on CUDA and ROCm, and to 0.92 elsewhere. See [GPU Memory Utilization](../configuration/optimization.md#gpu-memory-utilization) for when a value below 1.0 is needed.
+2. Lower `--max-model-len` to the longest length your requests need. The estimated maximum in the error is an upper bound, not a value you have to use.
+3. Pass `--max-model-len auto` instead, which keeps the model's full context length when it fits and otherwise picks the largest length that does. Check the startup log for `--max-model-len auto reduced max_model_len`, because requests longer than the reduced limit are rejected.
+
+After the server starts, the log line `GPU KV cache size: ... tokens, Maximum concurrency for ... tokens per request: ...x` shows how many requests of that length the cache holds at the same time.
+
+If the error says `No available memory for the cache blocks`, the weights and activations already fill the whole budget, so raise `--gpu-memory-utilization` or make the model take less memory. The same applies when the steps above are not enough; see [conserving memory](../configuration/conserving_memory.md) for the options.
+
 ## Generation quality changed
 
 In v0.8.0, the source of default sampling parameters was changed in <https://github.com/vllm-project/vllm/pull/12622>. Prior to v0.8.0, the default sampling parameters came from vLLM's set of neutral defaults. From v0.8.0 onwards, the default sampling parameters come from the `generation_config.json` provided by the model creator.
@@ -29,6 +52,27 @@ In v0.8.0, the source of default sampling parameters was changed in <https://git
 In most cases, this should lead to higher quality responses, because the model creator is likely to know which sampling parameters are best for their model. However, in some cases the defaults provided by the model creator can lead to degraded performance.
 
 You can check if this is happening by trying the old defaults with `--generation-config vllm` for online and `generation_config="vllm"` for offline. If, after trying this, your generation quality improves we would recommend continuing to use the vLLM defaults and petition the model creator on <https://huggingface.co> to update their default `generation_config.json` so that it produces better quality generations.
+
+## Check which backends a model runs on
+
+After loading a model, vLLM logs a table of the attention backend and the linear and MoE kernels its layers selected, with the layers that run each. It is on by default and logged once per model:
+
+```text
+Backends selected for Qwen3MoeForCausalLM (Qwen/Qwen3-30B-A3B-FP8):
+  layer     | count | backend                                                       | modules
+  attention |    48 | FLASHINFER                                                    | model.layers.[0-47].self_attn.attn
+  linear    |    50 | unquantized [w=bfloat16]                                      | model.embed_tokens, model.layers.[0-47].mlp.gate, lm_head
+  linear    |    96 | DeepGemmFp8BlockLinearKernel                                | model.layers.[0-47].self_attn.{qkv_proj,o_proj}
+  moe       |    48 | TrtLlmFp8ExpertsMonolithic [w=float8_e4m3fn, a=float8_e4m3fn] | model.layers.[0-47].mlp.experts.routed_experts
+```
+
+Each row is one backend: the kind of layer, how many layers run it, the kernel or attention backend selected, and the layer names with index ranges collapsed. Unquantized linear layers show their weight dtype instead of a kernel. MoE rows also show the weight and activation precision the kernel runs, so `a=none` means activations are not quantized. Shared experts that are not fused into the routed experts are linear layers and appear in the `linear` rows.
+
+The table replaces the individual `Using <backend> ...` and `Selected <kernel> for ...` lines, which are now logged at DEBUG where each selection is made, along with the candidates that were considered: set `VLLM_LOGGING_LEVEL=DEBUG` to see them. Selections that explain a fallback or an override are still logged at INFO or WARNING.
+
+If loading the weights fails, the table is logged before the error with the selections made up to that point (its first line ends in `before loading failed`); MoE rows then show the experts class without the precision.
+
+For the full module tree instead, set `VLLM_LOG_MODEL_INSPECTION=1` or call `LLM.get_model_inspection()`.
 
 ## Enable more logging
 
@@ -41,6 +85,37 @@ If other strategies don't solve the problem, it's likely that the vLLM instance 
 - `export VLLM_TRACE_FUNCTION=1` to record all function calls for inspection in the log files to tell which function crashes or hangs. (WARNING: This flag will slow down the token generation by **over 100x**. Do not use unless absolutely needed.)
 
 The DP coordinator's `Received stats for out-of-order step` diagnostic is logged at DEBUG level. Statistics from different engines can arrive in a different step order; this message alone does not indicate a failed request. Set `VLLM_LOGGING_LEVEL=DEBUG` to inspect these reports.
+
+## GPU-CPU synchronization errors
+
+Set `VLLM_GPU_SYNC_CHECK=error` before starting vLLM to check for unexpected
+GPU-CPU synchronizations during inference. The check starts after model warmup
+and reports an error such as:
+
+```text
+RuntimeError: GPU<->CPU sync detected - avoid it or wrap with gpu_sync_allowed()
+```
+
+For dots.ocr, you can check image inference at TP=1 or TP=2. For example, start
+a two-GPU server with:
+
+```bash
+VLLM_GPU_SYNC_CHECK=error vllm serve rednote-hilab/dots.ocr \
+    --trust-remote-code \
+    --tensor-parallel-size 2 \
+    --max-model-len 4096 \
+    --limit-mm-per-prompt '{"image": 1}'
+```
+
+Send an image request after the server is ready so that the check exercises
+the vision encoder. A text-only request does not run this part of the model.
+See [online serving](../features/multimodal_inputs.md#online-serving) for image request examples.
+Set the request's `model` to `rednote-hilab/dots.ocr` when using this server.
+Use `--tensor-parallel-size 1` to check a single-GPU setup.
+
+If a request fails with this error, include the full traceback, model revision,
+GPU type, and encoder attention backend in the bug report. The backend is
+shown in the startup log as `Using ... for MMEncoderAttention`.
 
 ## Breakpoints
 

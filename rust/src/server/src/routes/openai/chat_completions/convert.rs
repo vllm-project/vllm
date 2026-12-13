@@ -9,19 +9,23 @@ use vllm_chat::{
     ChatMessage as VllmChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice,
     GenerationPromptMode, ResolvedToolContext, SamplingParams,
 };
+use vllm_text::BeamSearchParams;
 
 use super::types::ChatCompletionRequest;
 use super::validate;
-use crate::error::{ApiError, bail_invalid_request, chat_submit_error, text_submit_error};
+use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::utils::structured_outputs::convert_from_response_format;
 use crate::routes::openai::utils::types::{
-    ChatMessage, ContentPart, MessageContent, Tool, ToolChoice, ToolChoiceValue, ToolReference,
+    ChatMessage, ContentPart, MessageContent, Tool, ToolChoice, ToolChoiceObject, ToolChoiceValue,
+    VllmXargs,
 };
-use crate::routes::openai::utils::{resolve_generation_prompt_truncation, resolve_n};
+use crate::routes::openai::utils::{
+    resolve_beam_search, resolve_generation_prompt_truncation, resolve_n,
+};
 use crate::utils::{
     ResolvedRequestContext, convert_logit_bias, merge_ec_transfer_params, merge_kv_transfer_params,
-    resolve_session_id,
+    resolve_session_id, strip_system_billing_headers,
 };
 
 /// Lowered chat request plus the public response metadata carried by every SSE
@@ -36,6 +40,8 @@ pub(super) struct PreparedRequest {
     pub n: NonZeroU32,
     /// Public response rendering options for route-layer helpers.
     pub options: ResponseOptions,
+    /// Set when the request uses beam search.
+    pub beam_search: Option<BeamSearchParams>,
     /// Lowered chat request for `vllm-chat`.
     pub chat_request: ChatRequest,
 }
@@ -77,23 +83,22 @@ pub(super) fn prepare_chat_request(
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
 ) -> Result<PreparedRequest, ApiError> {
-    validate::validate_request_compat(&request, &lora_resolution.model_names)?;
+    lora_resolution.model_names.check(request.model.as_deref())?;
+    validate::validate_request(&request)?;
     let n = resolve_n(request.n)?;
+    let beam_search = resolve_beam_search(request.use_beam_search, n, request.length_penalty);
 
     let prompt_truncation = resolve_generation_prompt_truncation(
         request.truncate_prompt_tokens,
         request.truncation_side,
     )
-    .map_err(|error| text_submit_error("invalid prompt truncation", error))?;
+    .map_err(|error| text_request_error("invalid prompt truncation", error))?;
 
-    let request_id = format!("chatcmpl-{}", ctx.request_id);
+    let request_id = ctx.request_id.clone();
     let response_model = lora_resolution.response_model();
     let include_reasoning = request.include_reasoning;
-    let echo = request
-        .echo
-        .then(|| extract_last_assistant_content(&request.messages))
-        .flatten();
     let messages: Vec<_> = request.messages.into_iter().map(convert_message).try_collect()?;
+    let echo = request.echo.then(|| extract_last_assistant_content(&messages)).flatten();
     let generation_prompt_mode = normalize_generation_prompt_mode(
         request.add_generation_prompt,
         request.continue_final_message,
@@ -121,14 +126,17 @@ pub(super) fn prepare_chat_request(
             .and_then(|options| options.continuous_usage_stats)
             .unwrap_or(false);
     let requested_logprobs = request.logprobs;
-    let is_named_tool_choice = matches!(&request.tool_choice, Some(ToolChoice::Function { .. }));
+    let is_named_tool_choice = matches!(
+        &request.tool_choice,
+        Some(ToolChoice::Object(ToolChoiceObject::Function { .. }))
+    );
 
     // Auto-enable prompt logprobs for non-streaming echo, matching Python vLLM's
-    // behavior.
+    // behavior. Python's beam search computes none, so echo does not ask for them.
     let top_logprobs = request.top_logprobs.unwrap_or(0);
     let prompt_logprobs = request
         .prompt_logprobs
-        .or((request.echo && !request.stream).then_some(top_logprobs));
+        .or((request.echo && !request.stream && !request.use_beam_search).then_some(top_logprobs));
     let include_prompt_logprobs = prompt_logprobs.is_some();
     let logprob_token_ids = request.logprob_token_ids.filter(|ids| !ids.is_empty());
     let logprobs = (request.logprobs && logprob_token_ids.is_none()).then_some(top_logprobs);
@@ -145,28 +153,19 @@ pub(super) fn prepare_chat_request(
     let session_id = resolve_session_id(
         &ctx,
         request.session_id.as_deref(),
-        request.vllm_xargs.as_ref(),
+        request.vllm_xargs.as_ref().map(VllmXargs::as_map),
     );
 
-    // OpenAI treats `tools: []` like an omitted field: with no tool declared
-    // anywhere, `auto` and `required` have nothing to call and fall back to
-    // `none`. A named choice still fails tool resolution, as no tool matches it.
-    let tool_choice = match request.tool_choice {
-        Some(ToolChoice::Value(ToolChoiceValue::Auto | ToolChoiceValue::Required))
-            if request.tools.as_ref().is_some_and(Vec::is_empty)
-                && messages.iter().all(|message| message.declared_tools().is_none()) =>
-        {
-            Some(ToolChoice::Value(ToolChoiceValue::None))
-        }
-        tool_choice => tool_choice,
-    };
     let tool_context = ResolvedToolContext::new(
         &messages,
         convert_tools(request.tools)?,
-        tool_choice.as_ref().map(convert_tool_choice).transpose()?,
+        request.tool_choice.as_ref().map(convert_tool_choice).transpose()?,
         request.parallel_tool_calls.unwrap_or(true),
     )
-    .map_err(|error| chat_submit_error("failed to resolve request tools", error))?;
+    .map_err(|error| chat_request_error("failed to resolve request tools", error))?;
+
+    #[expect(deprecated)]
+    let max_tokens = request.max_completion_tokens.or(request.max_tokens);
 
     let chat_request = ChatRequest {
         request_id: request_id.clone(),
@@ -177,7 +176,7 @@ pub(super) fn prepare_chat_request(
             top_p: request.top_p,
             top_k: request.top_k,
             seed: request.seed,
-            max_tokens: request.max_completion_tokens,
+            max_tokens,
             min_tokens: request.min_tokens,
             thinking_token_budget: request.thinking_token_budget,
             logprobs,
@@ -198,9 +197,12 @@ pub(super) fn prepare_chat_request(
             logprob_token_ids,
             structured_outputs,
             skip_reading_prefix_cache: None,
-            routed_experts_prompt_start: None,
+            routed_experts_prompt_start: request.routed_experts_prompt_start,
             vllm_xargs: merge_kv_transfer_params(
-                merge_ec_transfer_params(request.vllm_xargs, request.ec_transfer_params.as_ref()),
+                merge_ec_transfer_params(
+                    request.vllm_xargs.map(VllmXargs::into_inner),
+                    request.ec_transfer_params.as_ref(),
+                ),
                 request.kv_transfer_params.as_ref(),
             ),
             stream_interval: request.stream_interval,
@@ -236,6 +238,7 @@ pub(super) fn prepare_chat_request(
         request_id,
         response_model,
         n,
+        beam_search,
         options: ResponseOptions {
             include_usage,
             include_continuous_usage,
@@ -271,6 +274,7 @@ pub(crate) fn normalize_generation_prompt_mode(
         }
         (_, true, _) => {
             bail_invalid_request!(
+                param = "continue_final_message",
                 "Cannot set `continue_final_message` to True when the last message is not from the assistant."
             );
         }
@@ -279,36 +283,55 @@ pub(crate) fn normalize_generation_prompt_mode(
     }
 }
 
-/// Extract the text content of the last message if it has the assistant role.
-fn extract_last_assistant_content(messages: &[ChatMessage]) -> Option<String> {
-    let ChatMessage::Assistant { content, .. } = messages.last()? else {
+/// Extract the text of the last message if it has the assistant role: its text
+/// blocks, joined by newlines like the content parts they were lowered from.
+fn extract_last_assistant_content(messages: &[VllmChatMessage]) -> Option<String> {
+    let VllmChatMessage::Assistant { content } = messages.last()? else {
         return None;
     };
-    let text = match content.as_ref()? {
-        MessageContent::Text(text) => text.clone(),
-        MessageContent::Parts(parts) => parts
-            .iter()
-            .filter_map(|p| match p {
-                ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => {
-                    Some(text.as_str())
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    };
+    let text = content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     (!text.is_empty()).then_some(text)
+}
+
+/// The content an assistant message gives the prompt: `content`, or `refusal`
+/// as a refusal part when `content` is absent or empty. Like Python's
+/// `parse_chat_message_content`, non-empty content wins and an empty refusal
+/// adds nothing.
+fn assistant_content(
+    content: Option<MessageContent>,
+    refusal: Option<String>,
+) -> Option<MessageContent> {
+    match refusal {
+        Some(refusal)
+            if !refusal.is_empty() && content.as_ref().is_none_or(MessageContent::is_empty) =>
+        {
+            Some(MessageContent::Parts(vec![ContentPart::Refusal {
+                refusal,
+            }]))
+        }
+        _ => content,
+    }
 }
 
 /// Lower one OpenAI chat message into the `vllm-chat` message shape.
 pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, ApiError> {
     match message {
         ChatMessage::System { content, .. } => {
-            Ok(VllmChatMessage::system(convert_content(content)?))
+            let mut content = convert_content(content)?;
+            strip_system_billing_headers(&mut content);
+            Ok(VllmChatMessage::system(content))
         }
         ChatMessage::User { content, .. } => Ok(VllmChatMessage::user(convert_content(content)?)),
         ChatMessage::Assistant {
             content,
+            refusal,
             tool_calls,
             reasoning,
             name: _,
@@ -317,7 +340,7 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
             if let Some(reasoning) = reasoning {
                 blocks.push(AssistantContentBlock::Reasoning { text: reasoning });
             }
-            if let Some(content) = content {
+            if let Some(content) = assistant_content(content, refusal) {
                 blocks.extend(convert_assistant_text_blocks(content)?);
             }
             if let Some(tool_calls) = tool_calls {
@@ -364,7 +387,7 @@ fn convert_content(content: MessageContent) -> Result<ChatContent, ApiError> {
                 ),
                 ContentPart::ImageUrl { image_url, uuid } => Ok(ChatContentPart::ImageUrl {
                     image_url: image_url.url,
-                    detail: image_url.detail,
+                    detail: image_url.detail.map(Into::into),
                     uuid,
                 }),
                 ContentPart::VideoUrl { video_url, uuid } => Ok(ChatContentPart::VideoUrl {
@@ -377,9 +400,10 @@ fn convert_content(content: MessageContent) -> Result<ChatContent, ApiError> {
                 }),
                 ContentPart::InputAudio { input_audio, uuid } => Ok(ChatContentPart::InputAudio {
                     data: input_audio.data,
-                    format: input_audio.format,
+                    format: Some(input_audio.format),
                     uuid,
                 }),
+                ContentPart::ToolReference { name } => Ok(ChatContentPart::ToolReference { name }),
             })
             .try_collect()
             .map(ChatContent::Parts),
@@ -433,13 +457,16 @@ fn convert_assistant_tool_calls(
         .collect()
 }
 
-pub(crate) fn convert_tools(tools: Option<Vec<Tool>>) -> Result<Vec<ChatTool>, ApiError> {
+fn convert_tools_with_param(
+    tools: Option<Vec<Tool>>,
+    param: &'static str,
+) -> Result<Vec<ChatTool>, ApiError> {
     tools
         .unwrap_or_default()
         .into_iter()
         .map(|tool| {
             if tool.tool_type != "function" {
-                bail_invalid_request!("Only function tools are supported.");
+                bail_invalid_request!(param = param, "Only function tools are supported.");
             }
             let mut function = tool.function;
             function.defer_loading = function.defer_loading.or(tool.defer_loading);
@@ -448,8 +475,12 @@ pub(crate) fn convert_tools(tools: Option<Vec<Tool>>) -> Result<Vec<ChatTool>, A
         .collect()
 }
 
+pub(crate) fn convert_tools(tools: Option<Vec<Tool>>) -> Result<Vec<ChatTool>, ApiError> {
+    convert_tools_with_param(tools, "tools")
+}
+
 fn convert_message_tools(tools: Option<Vec<Tool>>) -> Result<Option<Vec<ChatTool>>, ApiError> {
-    let tools = convert_tools(tools)?;
+    let tools = convert_tools_with_param(tools, "messages[].tools")?;
     Ok((!tools.is_empty()).then_some(tools))
 }
 
@@ -458,17 +489,30 @@ fn convert_tool_choice(tool_choice: &ToolChoice) -> Result<ChatToolChoice, ApiEr
         ToolChoice::Value(ToolChoiceValue::Auto) => Ok(ChatToolChoice::Auto),
         ToolChoice::Value(ToolChoiceValue::None) => Ok(ChatToolChoice::None),
         ToolChoice::Value(ToolChoiceValue::Required) => Ok(ChatToolChoice::Required),
-        ToolChoice::Function {
-            tool_type,
-            function,
-        } if tool_type == "function" => Ok(ChatToolChoice::Function {
-            name: function.name.clone(),
-        }),
-        ToolChoice::AllowedTools { tools, .. } => bail_invalid_request!(
-            "allowed_tools tool_choice is not supported yet: {}.",
-            tools.iter().map(ToolReference::identifier).join(", ")
-        ),
-        _ => bail_invalid_request!("tool_choice={:?} is not supported yet.", tool_choice),
+        ToolChoice::Object(ToolChoiceObject::Function { function }) => {
+            Ok(ChatToolChoice::Function {
+                name: function.name.clone(),
+            })
+        }
+        ToolChoice::Object(ToolChoiceObject::AllowedTools { allowed_tools }) => {
+            let names = allowed_tools
+                .tools
+                .iter()
+                .map(|tool| {
+                    if tool.tool_type != "function" {
+                        bail_invalid_request!(
+                            param = "tool_choice",
+                            "Only function tools are supported in allowed_tools."
+                        );
+                    }
+                    Ok(tool.function.name.clone())
+                })
+                .collect::<Result<_, ApiError>>()?;
+            Ok(ChatToolChoice::AllowedTools {
+                mode: allowed_tools.mode,
+                names,
+            })
+        }
     }
 }
 
@@ -480,14 +524,13 @@ mod tests {
 
     use axum::http::{HeaderMap, StatusCode};
     use expect_test::expect;
-    use llm_multimodal::ImageDetail;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use thiserror_ext::AsReport as _;
-    use validator::Validate;
     use vllm_chat::{
-        AssistantContentBlock, AssistantToolCall, ChatContentPart, ChatMessage as VllmChatMessage,
-        ChatRenderer, ChatTool as VllmChatTool, ChatToolChoice, GenerationPromptMode,
-        KimiK3ChatRenderer, KimiK3Variant, SamplingParams as VllmSamplingParams,
+        AllowedToolsMode, AssistantContentBlock, AssistantToolCall, ChatContentPart,
+        ChatMessage as VllmChatMessage, ChatRenderer, ChatTool as VllmChatTool, ChatToolChoice,
+        GenerationPromptMode, InputAudioFormat, KimiK3ChatRenderer, KimiK3Variant,
+        SamplingParams as VllmSamplingParams,
     };
     use vllm_text::{
         Prompt, PromptTruncation, PromptTruncationLimit, TruncationSide, output::TextDecodeOptions,
@@ -502,13 +545,14 @@ mod tests {
     };
     use crate::routes::openai::utils::structured_outputs::{JsonSchemaFormat, ResponseFormat};
     use crate::routes::openai::utils::types::{
-        AudioUrl, ChatMessage, ContentPart, Function, FunctionCallResponse, ImageUrl, InputAudio,
-        MessageContent, StreamOptions, Tool, ToolCall, ToolChoice, ToolChoiceValue, VideoUrl,
+        AudioUrl, ChatMessage, ContentPart, Function, FunctionCallResponse, ImageDetail, ImageUrl,
+        InputAudio, MessageContent, StreamOptions, Tool, ToolCall, ToolChoice, ToolChoiceObject,
+        ToolChoiceValue, VideoUrl,
     };
     use crate::utils::{ResolvedRequestContext, resolve_request_context};
 
     fn request_context(headers: &HeaderMap, request_id: Option<&str>) -> ResolvedRequestContext {
-        resolve_request_context(headers, request_id)
+        resolve_request_context(headers, "chatcmpl-", request_id).expect("valid headers")
     }
 
     fn served(names: &[&str]) -> LoraModelResolution {
@@ -581,6 +625,38 @@ mod tests {
             "stream_interval": 0,
         });
         assert!(serde_json::from_value::<ChatCompletionRequest>(request).is_err());
+    }
+
+    #[test]
+    fn chat_http_input_audio_format_accepts_only_openai_names() {
+        let request = |format: Option<Value>| {
+            let mut input_audio = json!({"data": "dGVzdA=="});
+            if let Some(format) = format {
+                input_audio["format"] = format;
+            }
+            json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "input_audio", "input_audio": input_audio}],
+                }],
+            })
+        };
+        for format in ["wav", "mp3"] {
+            serde_json::from_value::<ChatCompletionRequest>(request(Some(json!(format))))
+                .expect("OpenAI format names are accepted");
+        }
+        for (format, expected) in [
+            (None, "missing field `format`"),
+            (Some(Value::Null), "invalid type: null"),
+            (Some(json!("WAV")), "expected `wav` or `mp3`"),
+            (Some(json!("MP3")), "expected `wav` or `mp3`"),
+            (Some(json!("flac")), "expected `wav` or `mp3`"),
+        ] {
+            let error = serde_json::from_value::<ChatCompletionRequest>(request(format.clone()))
+                .expect_err("format must be rejected")
+                .to_string();
+            assert!(error.contains(expected), "format {format:?}: {error}");
+        }
     }
 
     #[test]
@@ -666,7 +742,6 @@ mod tests {
             "min_tokens": 0,
         }))
         .expect("parse zero min_tokens");
-        request.validate().expect("validate zero min_tokens");
 
         let prepared = prepare_chat_request(
             request,
@@ -835,15 +910,69 @@ mod tests {
     }
 
     #[test]
-    fn chat_http_request_rejects_empty_cache_salt() {
+    fn prepare_chat_request_falls_back_to_deprecated_max_tokens() {
         let request: ChatCompletionRequest = serde_json::from_value(json!({
             "model": "Qwen/Qwen1.5-0.5B-Chat",
             "messages": [{"role": "user", "content": "hello"}],
-            "cache_salt": "",
+            "max_tokens": 32,
         }))
-        .expect("parse cache_salt");
+        .expect("parse deprecated max_tokens");
 
-        assert!(request.validate().is_err());
+        let prepared = prepare_chat_request(
+            request,
+            &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+            ResolvedRequestContext::default(),
+        )
+        .expect("prepare deprecated max_tokens");
+        assert_eq!(prepared.chat_request.sampling_params.max_tokens, Some(32));
+
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 32,
+            "max_completion_tokens": 64,
+        }))
+        .expect("parse both max_tokens and max_completion_tokens");
+        let prepared = prepare_chat_request(
+            request,
+            &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+            ResolvedRequestContext::default(),
+        )
+        .expect("max_completion_tokens wins");
+        assert_eq!(prepared.chat_request.sampling_params.max_tokens, Some(64));
+    }
+
+    #[test]
+    fn prepare_chat_request_rejects_non_function_developer_tools() {
+        let request = ChatCompletionRequest {
+            messages: vec![ChatMessage::Developer {
+                content: MessageContent::Text("policy".to_string()),
+                tools: Some(vec![Tool {
+                    tool_type: "mcp".to_string(),
+                    function: Function {
+                        name: "tool".to_string(),
+                        description: None,
+                        parameters: Some(serde_json::Map::new()),
+                        strict: None,
+                        defer_loading: None,
+                    },
+                    defer_loading: None,
+                }]),
+                name: None,
+            }],
+            ..base_request()
+        };
+
+        let error = prepare_chat_request(
+            request,
+            &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+            ResolvedRequestContext::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_error_response().error.param.as_deref(),
+            Some("messages[].tools")
+        );
     }
 
     #[test]
@@ -935,19 +1064,20 @@ mod tests {
             content: Some(MessageContent::Parts(vec![ContentPart::Text {
                 text: "hello".to_string(),
             }])),
+            refusal: None,
             name: None,
             tool_calls: None,
             reasoning: None,
         }];
         request.add_generation_prompt = Some(false);
         request.continue_final_message = true;
-        request.skip_special_tokens = false;
+        request.skip_special_tokens = Some(false);
         request.chat_template_kwargs = Some(HashMap::from([("foo".to_string(), json!("bar"))]));
 
         let prepared = prepare_chat_request(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
-            ResolvedRequestContext::default(),
+            request_context(&HeaderMap::new(), None),
         )
         .expect("request is valid");
 
@@ -971,7 +1101,7 @@ mod tests {
         assert_eq!(
             prepared.chat_request.decode_options,
             TextDecodeOptions {
-                skip_special_tokens: false,
+                skip_special_tokens: Some(false),
                 include_stop_str_in_output: false,
                 stop_strings: None,
                 min_tokens: 0,
@@ -1027,7 +1157,7 @@ mod tests {
         let prepared = prepare_chat_request(
             base_request(),
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
-            ResolvedRequestContext::default(),
+            request_context(&HeaderMap::new(), None),
         )
         .expect("request is valid");
 
@@ -1047,7 +1177,7 @@ mod tests {
         assert_eq!(
             prepared.chat_request.decode_options,
             TextDecodeOptions {
-                skip_special_tokens: true,
+                skip_special_tokens: None,
                 include_stop_str_in_output: false,
                 stop_strings: None,
                 min_tokens: 0,
@@ -1143,7 +1273,9 @@ mod tests {
                         parameters: json!({
                             "type": "object",
                             "properties": {"city": {"type": "string"}},
-                        }),
+                        })
+                        .as_object()
+                        .cloned(),
                         strict: Some(true),
                         defer_loading: None,
                     },
@@ -1227,7 +1359,7 @@ mod tests {
                     ContentPart::ImageUrl {
                         image_url: ImageUrl {
                             url: "https://example.com/image.png".to_string(),
-                            detail: Some(ImageDetail::Low),
+                            detail: Some(ImageDetail::Original),
                         },
                         uuid: Some("image-1".to_string()),
                     },
@@ -1253,7 +1385,7 @@ mod tests {
                 ChatContentPart::text("describe "),
                 ChatContentPart::ImageUrl {
                     image_url: "https://example.com/image.png".to_string(),
-                    detail: Some(ImageDetail::Low),
+                    detail: Some(llm_multimodal::ImageDetail::High),
                     uuid: Some("image-1".to_string()),
                 },
                 ChatContentPart::text(" briefly"),
@@ -1334,7 +1466,7 @@ mod tests {
                     ContentPart::InputAudio {
                         input_audio: InputAudio {
                             data: "dGVzdA==".to_string(),
-                            format: Some("wav".to_string()),
+                            format: InputAudioFormat::Wav,
                         },
                         uuid: Some("audio-1".to_string()),
                     },
@@ -1362,7 +1494,7 @@ mod tests {
             vec![VllmChatMessage::user(vec![
                 ChatContentPart::InputAudio {
                     data: "dGVzdA==".to_string(),
-                    format: Some("wav".to_string()),
+                    format: Some(InputAudioFormat::Wav),
                     uuid: Some("audio-1".to_string()),
                 },
                 ChatContentPart::audio_url("https://example.com/audio.mp3"),
@@ -1381,6 +1513,7 @@ mod tests {
                     },
                     uuid: None,
                 }])),
+                refusal: None,
                 name: None,
                 tool_calls: None,
                 reasoning: None,
@@ -1433,6 +1566,54 @@ mod tests {
     }
 
     #[test]
+    fn prepare_chat_request_replays_assistant_refusal_field_like_refusal_parts() {
+        let lower = |assistant: serde_json::Value| {
+            let request: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [{"role": "user", "content": "hello"}, assistant],
+                "echo": true,
+            }))
+            .expect("request parses");
+            let prepared = prepare_chat_request(
+                request,
+                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+                ResolvedRequestContext::default(),
+            )
+            .expect("request is valid");
+            (
+                prepared.chat_request.messages[1].clone(),
+                prepared.options.echo,
+            )
+        };
+        let refusal = "I can't help with that.";
+        let explicit_part = lower(json!({"role": "assistant", "content": [
+            {"type": "refusal", "refusal": refusal},
+        ]}));
+        let existing_answer = lower(json!({"role": "assistant", "content": "Here is the answer."}));
+
+        // The OpenAI SDK replays a refused turn without `content`.
+        for empty_content in [None, Some(json!(null)), Some(json!("")), Some(json!([]))] {
+            let mut assistant = json!({"role": "assistant", "refusal": refusal});
+            if let Some(content) = &empty_content {
+                assistant["content"] = content.clone();
+            }
+            assert_eq!(
+                lower(assistant),
+                explicit_part,
+                "content: {empty_content:?}"
+            );
+        }
+        for content in [
+            json!("Here is the answer."),
+            json!([{"type": "text", "text": "Here is the answer."}]),
+        ] {
+            let assistant =
+                json!({"role": "assistant", "content": content, "refusal": "Do not append me."});
+            assert_eq!(lower(assistant), existing_answer, "content: {content}");
+        }
+    }
+
+    #[test]
     fn prepare_chat_request_rejects_refusal_parts_outside_assistant_messages() {
         let request: ChatCompletionRequest = serde_json::from_value(json!({
             "model": "Qwen/Qwen1.5-0.5B-Chat",
@@ -1450,6 +1631,52 @@ mod tests {
         .unwrap_err();
 
         expect!["Only assistant messages can have a 'refusal' content type."]
+            .assert_eq(&error.to_error_response().error.message);
+    }
+
+    #[test]
+    fn prepare_chat_request_maps_tool_reference_parts() {
+        let request = |reference: &str| -> ChatCompletionRequest {
+            serde_json::from_value(json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [
+                    {"role": "user", "content": "find a weather tool"},
+                    {"role": "assistant", "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "tool_search", "arguments": "{}"},
+                    }]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": [
+                        {"type": "tool_reference", "name": reference},
+                    ]},
+                ],
+                "tools": [
+                    {"type": "function", "function": {"name": "tool_search"}},
+                    {"type": "function", "function": {"name": "get_weather"}, "defer_loading": true},
+                ],
+            }))
+            .expect("tool_reference parts parse")
+        };
+        let prepare = |reference| {
+            prepare_chat_request(
+                request(reference),
+                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+                ResolvedRequestContext::default(),
+            )
+        };
+
+        let prepared = prepare("get_weather").expect("request is valid");
+        assert_eq!(
+            prepared.chat_request.messages[2],
+            VllmChatMessage::tool_response(
+                vec![ChatContentPart::tool_reference("get_weather")],
+                "call_1",
+            )
+        );
+
+        let error = prepare("get_time").unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        expect!["tool_reference `get_time` was not found in the available tools"]
             .assert_eq(&error.to_error_response().error.message);
     }
 
@@ -1538,6 +1765,7 @@ mod tests {
             messages: vec![
                 ChatMessage::Assistant {
                     content: None,
+                    refusal: None,
                     name: None,
                     tool_calls: Some(vec![ToolCall {
                         id: "call_1".to_string(),
@@ -1562,7 +1790,9 @@ mod tests {
                     parameters: json!({
                         "type": "object",
                         "properties": {"city": {"type": "string"}},
-                    }),
+                    })
+                    .as_object()
+                    .cloned(),
                     strict: None,
                     defer_loading: None,
                 },
@@ -1658,7 +1888,9 @@ mod tests {
                     parameters: json!({
                         "type": "object",
                         "properties": {"city": {"type": "string"}},
-                    }),
+                    })
+                    .as_object()
+                    .cloned(),
                     strict: None,
                     defer_loading: None,
                 },
@@ -1682,39 +1914,6 @@ mod tests {
         assert!(!prepared.options.is_named_tool_choice);
     }
 
-    /// Like OpenAI, `tools: []` is an omitted field: no tool reaches the
-    /// renderer, and `auto` and `required` fall back to `none`.
-    #[test]
-    fn prepare_chat_request_treats_empty_tools_as_omitted() {
-        let cases = [
-            None,
-            Some(ToolChoiceValue::None),
-            Some(ToolChoiceValue::Auto),
-            Some(ToolChoiceValue::Required),
-        ];
-        for tool_choice in cases {
-            let request = ChatCompletionRequest {
-                tools: Some(Vec::new()),
-                tool_choice: tool_choice.map(ToolChoice::Value),
-                ..base_request()
-            };
-
-            let prepared = prepare_chat_request(
-                request,
-                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
-                ResolvedRequestContext::default(),
-            )
-            .unwrap_or_else(|error| panic!("{tool_choice:?}: {error:?}"));
-
-            assert!(prepared.chat_request.initial_tools().is_empty());
-            assert_eq!(
-                prepared.chat_request.tool_choice(),
-                &ChatToolChoice::None,
-                "{tool_choice:?}"
-            );
-        }
-    }
-
     /// Tools declared in a developer message stay available under `tools: []`,
     /// as they would with `tools` omitted.
     #[test]
@@ -1729,7 +1928,7 @@ mod tests {
                             function: Function {
                                 name: "lookup".to_string(),
                                 description: None,
-                                parameters: json!({"type": "object"}),
+                                parameters: json!({"type": "object"}).as_object().cloned(),
                                 strict: None,
                                 defer_loading: None,
                             },
@@ -1762,18 +1961,16 @@ mod tests {
         }
     }
 
-    /// A named tool choice keeps the empty list, so it reports the missing
-    /// function instead of falling back to `none`.
+    /// A named tool choice with empty `tools` reports the missing function.
     #[test]
     fn prepare_chat_request_rejects_named_tool_choice_with_empty_tools() {
         let request = ChatCompletionRequest {
             tools: Some(Vec::new()),
-            tool_choice: Some(ToolChoice::Function {
-                tool_type: "function".to_string(),
+            tool_choice: Some(ToolChoice::Object(ToolChoiceObject::Function {
                 function: crate::routes::openai::utils::types::FunctionChoice {
                     name: "f".to_string(),
                 },
-            }),
+            })),
             ..base_request()
         };
 
@@ -1787,7 +1984,9 @@ mod tests {
         expect![[r#"
             InvalidRequest {
                 message: "tool_choice function `f` was not found in the available tools",
-                param: None,
+                param: Some(
+                    "tool_choice",
+                ),
             }
         "#]]
         .assert_debug_eq(&error);
@@ -1804,18 +2003,19 @@ mod tests {
                     parameters: json!({
                         "type": "object",
                         "properties": {"city": {"type": "string"}},
-                    }),
+                    })
+                    .as_object()
+                    .cloned(),
                     strict: None,
                     defer_loading: None,
                 },
                 defer_loading: None,
             }]),
-            tool_choice: Some(ToolChoice::Function {
-                tool_type: "function".to_string(),
+            tool_choice: Some(ToolChoice::Object(ToolChoiceObject::Function {
                 function: crate::routes::openai::utils::types::FunctionChoice {
                     name: "get_weather".to_string(),
                 },
-            }),
+            })),
             ..base_request()
         };
 
@@ -1833,6 +2033,98 @@ mod tests {
             }
         );
         assert!(prepared.options.is_named_tool_choice);
+    }
+
+    /// The nested Chat Completions `allowed_tools` shape lowers to an
+    /// allowed-tools choice, while every declared tool stays in the request.
+    #[test]
+    fn prepare_chat_request_lowers_allowed_tools_tool_choice() {
+        let tool = |name: &str| json!({"type": "function", "function": {"name": name}});
+        for (mode, expected_mode) in [
+            ("auto", AllowedToolsMode::Auto),
+            ("required", AllowedToolsMode::Required),
+        ] {
+            let request = serde_json::from_value(json!({
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [tool("get_weather"), tool("get_time")],
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "allowed_tools": {"mode": mode, "tools": [tool("get_time")]},
+                },
+            }))
+            .unwrap();
+
+            let prepared = prepare_chat_request(
+                request,
+                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+                ResolvedRequestContext::default(),
+            )
+            .unwrap_or_else(|error| panic!("{mode}: {error:?}"));
+
+            let tool_names = prepared.chat_request.tool_context.initial_tools.iter();
+            assert_eq!(
+                tool_names.map(|tool| tool.name.as_str()).collect::<Vec<_>>(),
+                ["get_weather", "get_time"]
+            );
+            assert_eq!(
+                prepared.chat_request.tool_choice(),
+                &ChatToolChoice::AllowedTools {
+                    mode: expected_mode,
+                    names: vec!["get_time".to_string()],
+                },
+                "{mode}"
+            );
+            assert!(!prepared.options.is_named_tool_choice);
+        }
+    }
+
+    #[test]
+    fn prepare_chat_request_rejects_invalid_allowed_tools() {
+        let prepare = |allowed: serde_json::Value| {
+            let request = serde_json::from_value(json!({
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                "tool_choice": {"type": "allowed_tools", "allowed_tools": allowed},
+            }))
+            .unwrap();
+            prepare_chat_request(
+                request,
+                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+                ResolvedRequestContext::default(),
+            )
+            .expect_err("invalid allowed_tools")
+        };
+
+        let errors = [
+            json!({"mode": "auto", "tools": [{"type": "function", "function": {"name": "f"}}]}),
+            json!({"mode": "required", "tools": []}),
+            json!({"mode": "auto", "tools": [{"type": "custom", "function": {"name": "f"}}]}),
+        ]
+        .map(prepare);
+
+        expect![[r#"
+            [
+                InvalidRequest {
+                    message: "tool_choice function `f` was not found in the available tools",
+                    param: Some(
+                        "tool_choice",
+                    ),
+                },
+                InvalidRequest {
+                    message: "tool_choice requires at least one available tool",
+                    param: Some(
+                        "tool_choice",
+                    ),
+                },
+                InvalidRequest {
+                    message: "Only function tools are supported in allowed_tools.",
+                    param: Some(
+                        "tool_choice",
+                    ),
+                },
+            ]
+        "#]]
+        .assert_debug_eq(&errors);
     }
 
     #[test]
@@ -2030,6 +2322,7 @@ mod tests {
         let mut request = base_request();
         request.messages = vec![ChatMessage::Assistant {
             content: Some(MessageContent::Text("hello".to_string())),
+            refusal: None,
             name: None,
             tool_calls: None,
             reasoning: None,
@@ -2070,6 +2363,7 @@ mod tests {
         let request = ChatCompletionRequest {
             messages: vec![ChatMessage::Assistant {
                 content: Some(MessageContent::Text("hello".to_string())),
+                refusal: None,
                 name: None,
                 tool_calls: None,
                 reasoning: None,

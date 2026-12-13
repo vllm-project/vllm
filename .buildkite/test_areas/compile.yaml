@@ -97,12 +97,12 @@ steps:
         tests/compile/passes/test_silu_mul_quant_manual_fusion.py
       - pytest -v -s tests/compile/correctness_e2e/test_attn_quant.py
 
-- label: ":nvidia: (H100) Fusion E2E Quick"
+- label: ":nvidia: (H200 MIG 35GB) Fusion E2E Quick"
   key: fusion-e2e-quick-h100
   automatic_shard: true
-  timeout_in_minutes: 25
+  timeout_in_minutes: 30
   working_dir: "/vllm-workspace/"
-  device: h100
+  device: h200_35gb
   num_devices: 1
   source_file_dependencies:
     - csrc/quantization/
@@ -112,10 +112,11 @@ steps:
     - tests/compile/fusions_e2e/
   commands:
     - nvidia-smi
-    # Run all models and attn backends but only Inductor partition and native custom ops
-    - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and not +quant_fp8"
+    # Run all models fitting 35GB MIG and attn backends (Inductor partition, native custom ops).
+    # 6-layer DeepSeek-V3 FP8 weights exceed 35GB MIG and run on H100 below.
+    - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and not +quant_fp8 and not DeepSeek-V3"
     # Qwen/Deepseek requires +quant_fp8 as -quant_fp8 rms+quant fusion is not supported
-    - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and +quant_fp8 and (qwen3 or deepseek)"
+    - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and +quant_fp8 and (qwen3 or deepseek) and not DeepSeek-V3"
   mirror:
     amd:
       automatic_shard: true
@@ -135,16 +136,56 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       commands:
-      - rocm-smi
+      - amd-smi
       - "pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k 'inductor_partition and not +rms_norm and not +quant_fp8'"
       - "pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k 'inductor_partition and +rms_norm and +quant_fp8 and qwen3'"
 
-- label: ":nvidia: (H100) [Nightly] Fusion E2E Config Sweep"
+# 6-layer DeepSeek-V3 FP8 requires ~37.5 GiB weights alone (exceeds 35GB MIG).
+- label: ":nvidia: (H100) Fusion E2E Quick (DeepSeek-V3)"
+  key: fusion-e2e-quick-deepseek-v3-h100
+  automatic_shard: true
+  timeout_in_minutes: 20
+  working_dir: "/vllm-workspace/"
+  device: h100
+  num_devices: 1
+  source_file_dependencies:
+    - csrc/quantization/
+    - vllm/model_executor/
+    - vllm/v1/attention/
+    - vllm/compilation/
+    - tests/compile/fusions_e2e/
+  commands:
+    - nvidia-smi
+    # DeepSeek-V3 requires +quant_fp8 (-quant_fp8 skips all cases on H100).
+    - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and +quant_fp8 and DeepSeek-V3"
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355 DPX) Fusion E2E Quick (DeepSeek-V3)"
+      dind: false
+      device: mi355_dpx
+      working_dir: "/vllm-workspace/"
+      timeout_in_minutes: 30
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - csrc/quantization/
+      - vllm/model_executor/
+      - vllm/v1/attention/
+      - vllm/compilation/
+      - tests/compile/fusions_e2e/
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
+      commands:
+      - amd-smi
+      - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and +quant_fp8 and DeepSeek-V3"
+
+- label: ":nvidia: (H200 MIG 18GB) [Nightly] Fusion E2E Config Sweep"
   key: fusion-e2e-config-sweep-h100
   automatic_shard: true
   timeout_in_minutes: 25
   working_dir: "/vllm-workspace/"
-  device: h100
+  device: h200_18gb
   optional: true
   num_devices: 1
   source_file_dependencies:
@@ -183,7 +224,7 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       commands:
-      - rocm-smi
+      - amd-smi
       - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "llama-3"
 
 - label: ":nvidia: (B200) [Nightly] Fusion E2E Config Sweep"
@@ -220,7 +261,7 @@ steps:
       - vllm/platforms/rocm.py
       - tests/compile/fusions_e2e/
       commands:
-      - rocm-smi
+      - amd-smi
       - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "test_tp1_fp8_fusions and inductor_partition and not +rms_norm and not True and ((Llama-3 and TRITON_ATTN) or (Qwen3-30B and +quant_fp8 and TRITON_ATTN) or (DeepSeek-Coder and +quant_fp8 and TRITON_MLA))"
 
 - label: ":nvidia: (H100) Fusion E2E TP2 Quick"
@@ -281,6 +322,12 @@ steps:
         pytest -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py
         -k 'test_tp2_ar_rms_fp8_fusions and inductor_partition and
         not +quant_fp8 and DeepSeek-Coder and ROCM_AITER_MLA'
+      - >-
+        VLLM_ROCM_USE_AITER=1
+        VLLM_ROCM_USE_AITER_CUSTOM_AR=1
+        pytest -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py
+        -k 'test_tp2_ar_rms_fusions and inductor_partition and
+        not +rms_norm and ROCM_AITER_UNIFIED_ATTN'
 
 - label: ":nvidia: (H100) [Nightly] Fusion E2E TP2 AR-RMS Config Sweep"
   key: fusion-e2e-tp2-ar-rms-config-sweep-h100
@@ -379,8 +426,9 @@ steps:
       - amd-smi
       - VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_CUSTOM_AR=1 pytest -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py -k 'test_tp2_ar_rms_fp8_fusions and qwen3 and ROCM_AITER_UNIFIED_ATTN and +quant_fp8 and (dynamo_partition or not +rms_norm)'
 
-- label: ':amd: (MI355) Fusion E2E TP2 AR-RMS (Inductor Partition)'
+- label: ':amd: (MI355) [Nightly] Fusion E2E TP2 AR-RMS (Inductor Partition)'
   key: fusion-e2e-tp2-ar-rms-inductor-partition-amd
+  optional: true
   automatic_shard: true
   dind: false
   device: mi355_2
@@ -401,8 +449,9 @@ steps:
   - export VLLM_TEST_CLEAN_GPU_MEMORY=1
   - pytest -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py::test_tp2_ar_rms_fusions -k "inductor_partition"
 
-- label: ':amd: (MI355) Fusion E2E TP2 AR-RMS (Dynamo Partition)'
+- label: ':amd: (MI355) [Nightly] Fusion E2E TP2 AR-RMS (Dynamo Partition)'
   key: fusion-e2e-tp2-ar-rms-dynamo-partition-amd
+  optional: true
   automatic_shard: true
   dind: false
   device: mi355_2
