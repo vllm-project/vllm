@@ -21,9 +21,11 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 from transformers import AutoModelForSequenceClassification
+from transformers.activations import ACT2FN
 
 from vllm.config.utils import getattr_iter
 from vllm.model_executor.layers.pooler import DispatchPooler
+from vllm.model_executor.layers.pooler.tokwise import pooler_for_token_classify
 from vllm.model_executor.models.interfaces import SupportsCrossEncoding
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 
@@ -62,6 +64,32 @@ class EmbeddingMixin(VllmModelForPooling, Base):
         self.pooler = DispatchPooler.for_embedding(pooler_config)
         # Some base model checkpoints also ship a task head (gte-multilingual-base)
         self.ignore_unexpected_prefixes.append("classifier.")
+
+
+class TokenClassificationMixin(VllmModelForPooling, Base):
+    default_seq_pooling_type = "CLS"
+    default_tok_pooling_type = "STEP"
+
+    def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
+        super(VllmModelForPooling, self).__init__(
+            vllm_config=vllm_config, prefix=prefix
+        )
+        config = self.model_config.hf_config
+        # The checkpoint has a token MLP but no HF task class to supply it.
+        width = config.classifier_hidden_size
+        with torch.device("meta"):
+            self.classifier = nn.Sequential(
+                nn.Linear(self.text_config.hidden_size, width),
+                ACT2FN[config.classifier_activation],
+                nn.Linear(width, config.num_labels),
+            )
+        self.init_parameters(self.classifier, dtype=self.model_config.head_dtype)
+        self.ignore_unexpected_prefixes.extend(config.unused_head_prefixes)
+        pooler_config = self.model_config.pooler_config
+        assert pooler_config is not None
+        self.pooler = pooler_for_token_classify(
+            pooler_config, classifier=self.classifier.__call__
+        )
 
 
 class SequenceClassificationMixin(SupportsCrossEncoding, VllmModelForPooling, Base):
