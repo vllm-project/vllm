@@ -219,12 +219,15 @@ def test_structured_output_compile_worker_limit(vllm_runner, compile_worker_env)
         )
         assert manager.executor._max_workers == expected_workers
 
+        # Pass Qwen's second EOS explicitly for in-process generation.
+        end_of_text = runner.llm.get_tokenizer().convert_tokens_to_ids("<|endoftext|>")
         outputs = runner.llm.generate(
             ["Reply with yes.", "Reply with no."],
             sampling_params=[
                 SamplingParams(
                     temperature=0,
                     max_tokens=16,
+                    stop_token_ids=[end_of_text],
                     structured_outputs=StructuredOutputsParams(choice=[answer]),
                 )
                 for answer in ["yes", "no"]
