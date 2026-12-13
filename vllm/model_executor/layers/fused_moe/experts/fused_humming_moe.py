@@ -63,6 +63,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8StaticChannelSym,
     kMxfp4Dynamic,
     kMxfp4Static,
+    kMxfp6E2M3Static,
     kMxfp8Dynamic,
     kMxfp8Static,
     kNvfp4Dynamic,
@@ -489,11 +490,11 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
     ) -> QuantKey | None:
         # Humming runs the input schema its weights are converted with. The
         # Humming quant method, VLLM_HUMMING_INPUT_QUANT_CONFIG and the W4A8
-        # (INT4) and MXFP4 oracles supply one; the FP8/NVFP4/MXFP8/INT8 oracles
+        # (INT4), MXFP4 and MXFP6 paths supply one; the FP8/NVFP4/MXFP8/INT8 oracles
         # convert checkpoint weights for unquantized activations.
         if (
             envs.VLLM_HUMMING_INPUT_QUANT_CONFIG
-            or weight_key in (kInt4Static, kMxfp4Static)
+            or weight_key in (kInt4Static, kMxfp4Static, kMxfp6E2M3Static)
             or _is_supported_wna16_weight_key(weight_key)
             or _is_humming_quant_method()
         ):
@@ -524,6 +525,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             # (group-128 float32). Runs via WGMMA software dequant, so it
             # works on Hopper (SM90/H200) as well as Blackwell.
             (kMxfp4Static, kFp8Dynamic128Sym),
+            # Packed MXFP6 E2M3 weight (compressed-tensors mxfp6-pack-quantized).
+            (kMxfp6E2M3Static, None),
+            (kMxfp6E2M3Static, kMxfp8Dynamic),
             (kNvfp4Static, None),
             (kNvfp4Static, kFp8DynamicTokenSym),
             (kMxfp8Static, None),
