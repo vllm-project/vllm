@@ -13,7 +13,6 @@ from tests.v1.core.utils import (
     chunked_local_layer,
     full_layer,
     get_kv_cache_configs,
-    get_scheduler_kv_cache_config,
     mamba_layer,
     new_kv_cache_group,
     new_kv_cache_layer,
@@ -22,6 +21,7 @@ from tests.v1.core.utils import (
     new_mamba_spec,
     new_mla_spec,
     new_sliding_window_layer,
+    plan_kv_cache,
     sliding_window_layer,
     uniform_spec,
 )
@@ -42,7 +42,6 @@ from vllm.v1.core.kv_cache_planning import (
     _estimate_max_model_len_from_groups,
     can_share_block_table,
     get_kv_cache_groups,
-    get_worker_kv_cache_configs,
     kv_cache_groups_tp_replicas,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -778,7 +777,7 @@ def test_kv_cache_group_for_layers():
 
 def test_pipeline_stages_describe_every_stage():
     """Every worker learns each PP stage's block size in bytes, draft layers on
-    the last stage included, and which layers belong to the draft model."""
+    the last stage included."""
     layer = new_kv_cache_layer()
     stage0 = {"layer0": layer, "layer1": layer}
     stage1 = {
@@ -792,14 +791,12 @@ def test_pipeline_stages_describe_every_stage():
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     vllm_config.parallel_config.pipeline_parallel_size = 2
 
-    kv_cache_config, _ = get_scheduler_kv_cache_config(
-        vllm_config, layer_configs, [2**30] * 4
-    )
+    kv_cache_config, _ = plan_kv_cache(vllm_config, layer_configs, [2**30] * 4)
     stages = kv_cache_config.pipeline_stages
 
     page = kv_cache_planning._get_layer_block_stride(layer.spec)
     assert [stage.bytes_per_block for stage in stages] == [2 * page, 3 * page]
-    assert kv_cache_config.draft_layers == {"draft.layer0"}
+    assert stages[1].layers == frozenset(stage1)
 
 
 def test_workers_share_the_whole_model_stages():
@@ -820,7 +817,7 @@ def test_workers_share_the_whole_model_stages():
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     vllm_config.parallel_config.pipeline_parallel_size = 2
 
-    kv_cache_config, stage_kv_cache_tensors = get_scheduler_kv_cache_config(
+    kv_cache_config, worker_configs = plan_kv_cache(
         vllm_config, layer_configs, [2**30] * 4
     )
 
@@ -828,19 +825,13 @@ def test_workers_share_the_whole_model_stages():
         name for group in kv_cache_config.kv_cache_groups for name in group.layer_names
     ) == ["attn0", "attn1", "attn2", "mamba"]
     assert kv_cache_config.kv_cache_tensors == []
-    worker_configs = get_worker_kv_cache_configs(
-        kv_cache_config, stage_kv_cache_tensors, len(layer_configs)
-    )
-    stage0_tensors, stage1_tensors = stage_kv_cache_tensors
-    for config, layers, tensors in zip(
-        worker_configs,
-        layer_configs,
-        [stage0_tensors, stage0_tensors, stage1_tensors, stage1_tensors],
-        strict=True,
-    ):
+    for config, layers in zip(worker_configs, layer_configs, strict=True):
         assert config.pipeline_stages is kv_cache_config.pipeline_stages
         assert config.kv_cache_layout == "LBNHC"
-        assert tensors and config.kv_cache_tensors is tensors
+        assert config.global_kv_cache_groups == tuple(kv_cache_config.kv_cache_groups)
+        assert {
+            name for tensor in config.kv_cache_tensors for name in tensor.layers
+        } == set(layers)
         assert {
             name for group in config.kv_cache_groups for name in group.layer_names
         } == set(layers)
@@ -2428,7 +2419,7 @@ def test_dflash_drafter_sliding_window_layers_back_only_their_tail(
         "layers.1": target_layer,
         "draft.0": draft_layer,
     }
-    kv_cache_config, _ = get_scheduler_kv_cache_config(config, [layers], [2**30])
+    kv_cache_config, _ = plan_kv_cache(config, [layers], [2**30])
     manager_config_by_layer = {
         name: group.manager_config
         for group in kv_cache_config.kv_cache_groups
@@ -2502,13 +2493,9 @@ def test_kv_tp_replicas(monkeypatch, specs, expected):
     )
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     mem = sum(lc.spec.page_size_bytes for lc in specs.values()) * 10
-    kv_cache_config, stage_kv_cache_tensors = get_scheduler_kv_cache_config(
-        vllm_config, [specs], [mem]
-    )
+    kv_cache_config, worker_configs = plan_kv_cache(vllm_config, [specs], [mem])
     assert kv_cache_config.kv_tp_replicas == expected
-    [worker_config] = get_worker_kv_cache_configs(
-        kv_cache_config, stage_kv_cache_tensors, 1
-    )
+    [worker_config] = worker_configs
     assert worker_config.kv_tp_replicas == expected
 
 

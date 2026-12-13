@@ -995,9 +995,6 @@ class KVCacheConfig:
     """The KV cache of every pipeline stage, by PP rank, set by planning so that
     both halves of a KV connector see every stage."""
 
-    draft_layers: frozenset[str] = frozenset()
-    """The layers of the speculative decoding draft model; set by planning."""
-
     needs_kv_cache_zeroing: bool = False
     """Whether newly allocated attention blocks must be zeroed before use,
     resolved by planning across every pipeline stage."""

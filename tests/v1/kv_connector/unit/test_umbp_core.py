@@ -32,6 +32,7 @@ from tests.v1.kv_connector.unit.utils import (
     as_pipeline_stage,
     as_single_stage,
     create_vllm_config,
+    make_stage_configs,
     set_mtp_config,
 )
 from vllm import SamplingParams
@@ -82,7 +83,6 @@ from vllm.utils.hashing import sha256
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-from vllm.v1.core.kv_cache_planning import get_worker_kv_cache_configs
 from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
@@ -788,7 +788,7 @@ def test_pp_handshake_uses_global_cacheable_group_specs(
         global_groups,
         stage_layers,
     )
-    stage_configs = get_worker_kv_cache_configs(scheduler_config, [[], []], 2)
+    stage_configs = make_stage_configs(scheduler_config)
     workers = []
     scheduler = UMBPStoreConnector(
         _pp_connector_config(0), KVConnectorRole.SCHEDULER, scheduler_config

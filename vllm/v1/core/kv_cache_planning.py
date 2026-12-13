@@ -5,6 +5,7 @@
 import math
 from collections import defaultdict
 from collections.abc import Sequence
+from copy import copy
 from dataclasses import replace
 from functools import reduce
 from typing import TYPE_CHECKING, Any
@@ -1322,12 +1323,12 @@ def _fit_and_check_kv_cache_memory(
             )
 
 
-def get_scheduler_kv_cache_config(
+def plan_kv_cache(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
     global_kv_cache_groups: list[KVCacheGroup],
-) -> tuple[KVCacheConfig, list[list[KVCacheTensor]]]:
+) -> tuple[KVCacheConfig, list[KVCacheConfig]]:
     """Generates the KV cache configuration of a model.
     Since we use a shared centralized controller for all workers, we need the
     `kv_cache_config` to be consistent across all workers to make sure
@@ -1345,11 +1346,9 @@ def get_scheduler_kv_cache_config(
        workers has.
     4. Handle auto-fit max_model_len and memory checks for each stage.
     5. Use the smallest num_blocks among the stages for every worker.
-    6. Describe the whole model in the scheduler's configuration, and generate
-       each stage's KV cache tensors for that num_blocks based on the KV cache
-       grouping strategy. (This is reasonable because the layer ratio of
-       different PP stages are similar.) `get_worker_kv_cache_configs` makes
-       each worker's configuration from the two.
+    6. Describe the whole model in the scheduler's configuration. Use the
+       builder's configuration for each stage's workers so they keep the
+       projected groups and the tensors placed for those groups.
 
     Args:
         vllm_config: The global VllmConfig
@@ -1360,8 +1359,8 @@ def get_scheduler_kv_cache_config(
         global_kv_cache_groups: From `get_global_kv_cache_groups`.
 
     Returns:
-        The scheduler's KVCacheConfig, and the KV cache tensors of each
-        pipeline stage, by PP rank.
+        The scheduler's KVCacheConfig and one KVCacheConfig per worker,
+        in the same order as `layer_configs`.
 
     """
     builder = get_kv_cache_config_builder(vllm_config)
@@ -1424,59 +1423,43 @@ def get_scheduler_kv_cache_config(
     cache_config = vllm_config.cache_config
     # HiSparse sizes its host pool when it places it, and rejects PP.
     host_pool = stage_configs[0]
-    scheduler_kv_cache_config = KVCacheConfig(
+    scheduler_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=list(global_kv_cache_groups),
-        prefix_cache_retention_interval=cache_config.prefix_cache_retention_interval,
-        kv_cache_layout=cache_config.kv_cache_layout,
         hisparse_host_num_blocks=host_pool.hisparse_host_num_blocks,
         hisparse_host_block_stride=host_pool.hisparse_host_block_stride,
         hisparse_shared_host_pool=host_pool.hisparse_shared_host_pool,
-        kv_tp_replicas=kv_cache_groups_tp_replicas(
-            global_kv_cache_groups,
-            parallel_config.tensor_parallel_size,
-            parallel_config.decode_context_parallel_size,
-        ),
-        global_kv_cache_groups=tuple(global_kv_cache_groups),
-        pipeline_stages=tuple(
-            KVCacheStage(bytes_per_block=block_bytes, layers=layers)
-            for block_bytes, layers in zip(bytes_per_block, stage_layers)
-        ),
-        draft_layers=frozenset(
-            name
-            for worker_layers in layer_configs
-            for name, layer_config in worker_layers.items()
-            if layer_config.is_draft
-        ),
-        # Every worker receives the scheduler's new_block_ids_to_zero, which a
-        # stage needs for Mamba state or attention caches of several precisions.
-        needs_kv_cache_zeroing=any(
-            stage.has_mamba_layers or stage.has_mixed_precision_kv_cache
-            for stage in stage_configs
-        ),
     )
-    return scheduler_kv_cache_config, [c.kv_cache_tensors for c in stage_configs]
-
-
-def get_worker_kv_cache_configs(
-    scheduler_kv_cache_config: KVCacheConfig,
-    stage_kv_cache_tensors: list[list[KVCacheTensor]],
-    num_workers: int,
-) -> list[KVCacheConfig]:
-    """The configuration of each worker, ordered by PP rank, then by PCP and
-    TP rank, with the KV cache tensors of its pipeline stage."""
-    stages = scheduler_kv_cache_config.pipeline_stages
-    workers_per_stage = num_workers // len(stages)
-    return [
-        replace(
-            scheduler_kv_cache_config,
-            kv_cache_tensors=kv_cache_tensors,
-            kv_cache_groups=scheduler_kv_cache_config.stage_groups(stage.layers),
+    kv_tp_replicas = kv_cache_groups_tp_replicas(
+        global_kv_cache_groups,
+        parallel_config.tensor_parallel_size,
+        parallel_config.decode_context_parallel_size,
+    )
+    global_groups = tuple(global_kv_cache_groups)
+    pipeline_stages = tuple(
+        KVCacheStage(bytes_per_block=block_bytes, layers=layers)
+        for block_bytes, layers in zip(bytes_per_block, stage_layers)
+    )
+    # Every worker receives the scheduler's new_block_ids_to_zero.
+    needs_zeroing = any(
+        stage.has_mamba_layers or stage.has_mixed_precision_kv_cache
+        for stage in stage_configs
+    )
+    for config in (scheduler_config, *stage_configs):
+        config.prefix_cache_retention_interval = (
+            cache_config.prefix_cache_retention_interval
         )
-        for stage, kv_cache_tensors in zip(stages, stage_kv_cache_tensors, strict=True)
-        for _ in range(workers_per_stage)
+        config.kv_cache_layout = cache_config.kv_cache_layout
+        config.kv_tp_replicas = kv_tp_replicas
+        config.global_kv_cache_groups = global_groups
+        config.pipeline_stages = pipeline_stages
+        config.needs_kv_cache_zeroing = needs_zeroing
+
+    worker_configs = [
+        copy(stage) for stage in stage_configs for _ in range(workers_per_stage)
     ]
+    return scheduler_config, worker_configs
 
 
 def resolve_mamba_block_size(
@@ -1559,7 +1542,7 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
     Subclasses override only the hooks they need. The planning flow and its
     invariants (`num_gpu_blocks_override`, null-block reservation, auto-fit,
     admission checks, cross-rank convergence) stay in the Core-owned
-    `get_scheduler_kv_cache_config`.
+    `plan_kv_cache`.
     """
 
     def get_kv_cache_groups(
@@ -1621,7 +1604,7 @@ def finalize_extensible_kv_cache(
     stages = kv_cache_config.pipeline_stages
     groups_per_stage = [kv_cache_config.stage_groups(stage.layers) for stage in stages]
     # The null block is held back by the BlockPool, as in the capacity check of
-    # `get_scheduler_kv_cache_config`.
+    # `plan_kv_cache`.
     available_memory = [(num_blocks - 1) * stage.bytes_per_block for stage in stages]
     # A context length auto-fitted to the reserved capacity, before CUDA graphs
     # and warmup took their share, is fitted again to the measured one.

@@ -3525,7 +3525,34 @@ def test_worker_keeps_rank_local_layout_for_unsupported_store_tp(
     assert "@store_format:rank_local_tp2_layout_LBNHC" in key
 
 
-def test_store_tp_opt_in_isolates_different_pp_sizes(tmp_path, monkeypatch):
+@pytest.fixture
+def exchange_pp_prefixes(monkeypatch):
+    """Collect each worker's local prefixes at startup, then replay the
+    collective once all stages have been constructed in this process."""
+    prefixes = []
+    monkeypatch.setattr(worker, "get_pp_group", MagicMock())
+
+    def collect(output, local, **kwargs):
+        prefixes.append(local)
+        output[:] = [local] * len(output)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", collect)
+
+    def exchange(stages):
+        def gather(output, local, **kwargs):
+            output[:] = prefixes
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+        for stage in stages:
+            stage._init_lookup_key_prefixes()
+        return prefixes
+
+    return exchange
+
+
+def test_store_tp_opt_in_isolates_different_pp_sizes(
+    tmp_path, monkeypatch, exchange_pp_prefixes
+):
     store = MagicMock()
     store.setup.return_value = 0
     _install_fake_mooncake(monkeypatch, store)
@@ -3564,7 +3591,9 @@ def test_store_tp_opt_in_isolates_different_pp_sizes(tmp_path, monkeypatch):
 
 
 @pytest.mark.cpu_test
-def test_pp_stages_write_distinct_keys_with_pcp(tmp_path, monkeypatch):
+def test_pp_stages_write_distinct_keys_with_pcp(
+    tmp_path, monkeypatch, exchange_pp_prefixes
+):
     """Workers are laid out as PP x PCP x TP, so with PCP the first rank of
     each PP stage is 0 and tp_size * pcp_size, and the stages' keys differ."""
     store = MagicMock()
@@ -3603,7 +3632,7 @@ _PP_ATTENTION = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype
 
 
 @pytest.fixture
-def pp_stage_worker(tmp_path, monkeypatch):
+def pp_stage_worker(tmp_path, monkeypatch, exchange_pp_prefixes):
     """Build the worker of one PP stage."""
     store = MagicMock()
     store.setup.return_value = 0
@@ -3644,6 +3673,8 @@ def pp_stage_worker(tmp_path, monkeypatch):
             for stage in range(pp_size)
         ]
         stage_layers[-1].extend(draft_layers)
+        local_draft = frozenset(draft_layers) if rank == pp_size - 1 else frozenset()
+        monkeypatch.setattr(worker, "draft_layer_names", lambda _: local_draft)
         group = make_kv_cache_group(
             [name for layers in stage_layers for name in layers], _PP_ATTENTION
         )
@@ -3659,7 +3690,7 @@ def pp_stage_worker(tmp_path, monkeypatch):
                 extra_config=extra_config,
                 **config,
             ),
-            as_pipeline_stage(kv_cache_config, [group], stage_layers, draft_layers),
+            as_pipeline_stage(kv_cache_config, [group], stage_layers),
         )
 
     return build
@@ -3776,7 +3807,7 @@ def test_store_pp_size_stores_draft_model_layers_with_the_last_range(
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("store_config", [{}, {"store_tp_size": 2}])
 def test_every_pp_stage_looks_up_the_last_stage_with_its_draft_layers(
-    pp_stage_worker, store_config
+    pp_stage_worker, store_config, exchange_pp_prefixes
 ):
     """Every PP stage looks a block up under the keys of every stage's layer
     ranges, as a PP=1 instance does, also when the last stage stores several
@@ -3785,15 +3816,19 @@ def test_every_pp_stage_looks_up_the_last_stage_with_its_draft_layers(
     draft = tuple(f"draft_model.model.layers.{i}.self_attn.attn" for i in range(2))
 
     pp1 = pp_stage_worker(1, 0, config, num_layers=4, draft_layers=draft)
-    for rank in (0, 1):
-        stage = pp_stage_worker(2, rank, config, num_layers=4, draft_layers=draft)
+    stages = [
+        pp_stage_worker(2, rank, config, num_layers=4, draft_layers=draft)
+        for rank in (0, 1)
+    ]
+    exchange_pp_prefixes(stages)
+    for stage in stages:
         assert stage._lookup_key_prefixes == pp1._lookup_key_prefixes
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])
 @pytest.mark.parametrize("missing_group", [None, 0, 1])
 def test_hybrid_lookup_uses_each_pp_stage_schema(
-    tmp_path, monkeypatch, tp_size, missing_group
+    tmp_path, monkeypatch, tp_size, missing_group, exchange_pp_prefixes
 ):
     store = MagicMock()
     store.setup.return_value = 0
@@ -3856,12 +3891,7 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
         for pp_rank, layers in enumerate(stage_layers)
     ]
 
-    stage_prefixes = [
-        tuple(
-            db.store_layout.lookup_key_prefixes([(0, 0, 0)]) for db in stage.token_dbs
-        )
-        for stage in stages
-    ]
+    stage_prefixes = exchange_pp_prefixes(stages)
     for g in range(2):
         assert (
             stages[0].token_dbs[g].metadata.store_namespace
@@ -3885,7 +3915,6 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
     store.batch_is_exist.side_effect = lambda keys: [int(k in present) for k in keys]
 
     for stage in stages:
-        # Each worker derives the other stage's keys from the whole model.
         assert stage._lookup_key_prefixes == tuple(
             tuple(prefix for groups in stage_prefixes for prefix in groups[g])
             for g in range(2)
@@ -4826,7 +4855,7 @@ def _refresh_group_tp_replication_factors(
     worker._group_tp_replication_factors = (
         worker._compute_group_tp_replication_factors()
     )
-    worker._init_lookup_key_prefixes([worker.token_dbs])
+    worker._init_lookup_key_prefixes()
 
 
 def _rebuild_token_dbs(worker: mooncake_store_worker.MooncakeStoreWorker) -> None:
@@ -4843,9 +4872,9 @@ def _rebuild_token_dbs(worker: mooncake_store_worker.MooncakeStoreWorker) -> Non
         worker._compute_group_tp_replication_factors()
     )
     worker.token_dbs = worker._build_token_databases(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2)), worker._kv_cache_groups, None, None
+        KeyMetadata("test-model", 0, 0, 0, (0, 2)), None
     )
-    worker._init_lookup_key_prefixes([worker.token_dbs])
+    worker._init_lookup_key_prefixes()
 
 
 def _make_bare_worker(
@@ -5118,7 +5147,7 @@ def test_lookup_key_prefixes_cover_store_tp_shards():
             ),
         )
     ]
-    worker._init_lookup_key_prefixes([worker.token_dbs])
+    worker._init_lookup_key_prefixes()
 
     assert worker._lookup_key_prefixes[0] == (
         *(_tp_shared_prefix(tp_rank) for tp_rank in range(4)),
@@ -5945,14 +5974,9 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
     worker._group_tp_replication_factors = (
         worker._compute_group_tp_replication_factors()
     )
-    worker.store_tp_size, _, plans = worker._select_store_layout(
-        extra_config, worker._kv_cache_groups, worker.pp_rank
-    )
+    worker.store_tp_size, _, plans = worker._select_store_layout(extra_config)
     worker.token_dbs = worker._build_token_databases(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2)),
-        worker._kv_cache_groups,
-        worker.store_tp_size,
-        plans,
+        KeyMetadata("test-model", 0, 0, 0, (0, 2)), plans
     )
     layout = worker.token_dbs[0].store_layout
     if extra_config:

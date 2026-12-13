@@ -2642,8 +2642,7 @@ def _real_model_side(model, layout, stage_starts=(0,)):
     from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
     from vllm.v1.core.kv_cache_planning import (
         get_global_kv_cache_groups,
-        get_scheduler_kv_cache_config,
-        get_worker_kv_cache_configs,
+        plan_kv_cache,
     )
     from vllm.v1.worker.utils import allocate_kv_cache
 
@@ -2682,14 +2681,9 @@ def _real_model_side(model, layout, stage_starts=(0,)):
     vllm_config.cache_config.num_gpu_blocks_override = 2 + sum(
         _blocks_per_request(g) for g in groups
     )
-    scheduler_kv_cache_config, stage_kv_cache_tensors = get_scheduler_kv_cache_config(
-        vllm_config, stages, [1 << 40] * pp_size, groups
-    )
+    _, worker_configs = plan_kv_cache(vllm_config, stages, [1 << 40] * pp_size, groups)
     sides = []
-    for kv_cache_config in get_worker_kv_cache_configs(
-        scheduler_kv_cache_config, stage_kv_cache_tensors, pp_size
-    ):
-        kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
+    for kv_cache_config in worker_configs:
         caches = allocate_kv_cache(
             kv_cache_config,
             torch.device("cpu"),

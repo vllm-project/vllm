@@ -63,8 +63,7 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
-    get_scheduler_kv_cache_config,
-    get_worker_kv_cache_configs,
+    plan_kv_cache,
     resolve_mamba_block_size,
 )
 from vllm.v1.core.kv_cache_utils import (
@@ -350,10 +349,8 @@ class EngineCore:
         # Track max_model_len before KV cache config to detect auto-fit changes
         max_model_len_before = vllm_config.model_config.max_model_len
 
-        scheduler_kv_cache_config, stage_kv_cache_tensors = (
-            get_scheduler_kv_cache_config(
-                vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
-            )
+        scheduler_kv_cache_config, worker_configs = plan_kv_cache(
+            vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
         )
         if not scheduler_kv_cache_config.kv_cache_groups:
             vllm_config.resolve_unchunked_prefill(no_kv_cache=True)
@@ -395,16 +392,11 @@ class EngineCore:
             scheduler_block_size,
             hash_block_size,
         )
-        scheduler_kv_cache_config.hash_block_size = hash_block_size
-        scheduler_kv_cache_config.cache_hit_alignment_tokens = (
-            cache_hit_alignment_tokens
-        )
+        for config in (scheduler_kv_cache_config, *worker_configs):
+            config.hash_block_size = hash_block_size
+            config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
 
-        self.model_executor.initialize_from_config(
-            get_worker_kv_cache_configs(
-                scheduler_kv_cache_config, stage_kv_cache_tensors, len(layer_configs)
-            )
-        )
+        self.model_executor.initialize_from_config(worker_configs)
         compilation_times = []
         if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
             compilation_times = self.model_executor.compile_or_warm_up_model()

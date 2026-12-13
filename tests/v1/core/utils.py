@@ -45,7 +45,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheSpec,
-    KVCacheTensor,
     KVQuantMode,
     MambaSpec,
     ManagerConfig,
@@ -504,13 +503,13 @@ def new_mla_spec(cache_dtype_str=None, block_size: int = 16):
     )
 
 
-def get_scheduler_kv_cache_config(
+def plan_kv_cache(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
-) -> tuple[KVCacheConfig, list[list[KVCacheTensor]]]:
-    """The scheduler's config, and the KV cache tensors of each pipeline stage."""
-    return kv_cache_planning.get_scheduler_kv_cache_config(
+) -> tuple[KVCacheConfig, list[KVCacheConfig]]:
+    """Plan scheduler and worker configs from the workers' layer configs."""
+    return kv_cache_planning.plan_kv_cache(
         vllm_config,
         layer_configs,
         available_memory,
@@ -525,9 +524,7 @@ def get_kv_cache_configs(
 ) -> list[KVCacheConfig]:
     """Each worker's config, without the layout and the whole model's groups
     and stages, which have tests of their own."""
-    kv_cache_config, stage_kv_cache_tensors = get_scheduler_kv_cache_config(
-        vllm_config, layer_configs, available_memory
-    )
+    _, worker_configs = plan_kv_cache(vllm_config, layer_configs, available_memory)
     return [
         replace(
             config,
@@ -535,7 +532,5 @@ def get_kv_cache_configs(
             global_kv_cache_groups=(),
             pipeline_stages=(),
         )
-        for config in kv_cache_planning.get_worker_kv_cache_configs(
-            kv_cache_config, stage_kv_cache_tensors, len(layer_configs)
-        )
+        for config in worker_configs
     ]

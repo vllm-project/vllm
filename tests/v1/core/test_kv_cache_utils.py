@@ -18,12 +18,12 @@ import vllm.v1.core.kv_cache_planning as kv_cache_planning
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from tests.v1.core.utils import (
     full_layer,
-    get_scheduler_kv_cache_config,
     mamba_layer,
     new_kv_cache_group,
     new_kv_cache_spec,
     new_mamba_layer,
     new_mla_spec,
+    plan_kv_cache,
     sliding_window_layer,
     uniform_spec,
 )
@@ -59,7 +59,6 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block,
     get_kv_cache_groups,
-    get_worker_kv_cache_configs,
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -2054,13 +2053,11 @@ def test_pp_stages_share_the_zeroing_contract(first_dtype, second_dtype, needs_z
             "layer_3": full_layer(new_kv_cache_spec(dtype=second_dtype)),
         },
     ]
-    kv_cache_config, stage_kv_cache_tensors = get_scheduler_kv_cache_config(
+    kv_cache_config, worker_configs = plan_kv_cache(
         config, layer_configs, [2**20, 2**20]
     )
     assert kv_cache_config.needs_kv_cache_zeroing is needs_zeroing
-    for worker_config in get_worker_kv_cache_configs(
-        kv_cache_config, stage_kv_cache_tensors, len(layer_configs)
-    ):
+    for worker_config in worker_configs:
         assert worker_config.needs_kv_cache_zeroing is needs_zeroing
 
 
@@ -2480,9 +2477,7 @@ def test_mamba_group_requires_block_zeroing():
     )
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=128))
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
-    config, _ = get_scheduler_kv_cache_config(
-        vllm_config, [{"mamba": mamba_layer(mamba)}], [2**20]
-    )
+    config, _ = plan_kv_cache(vllm_config, [{"mamba": mamba_layer(mamba)}], [2**20])
 
     assert config.needs_kv_cache_zeroing
 

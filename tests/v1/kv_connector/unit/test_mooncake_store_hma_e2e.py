@@ -130,6 +130,13 @@ def _build_worker_with_dict_store(vllm_config, kv_cache_config, store):
         patch.dict(sys.modules, {"mooncake.store": fake_mooncake_store}),
         patch.object(mooncake_store_worker, "MooncakeStoreConfig") as MCfg,
         patch.object(mooncake_store_worker, "LookupKeyServer"),
+        patch.object(mooncake_store_worker, "get_pp_group"),
+        patch(
+            "torch.distributed.all_gather_object",
+            side_effect=lambda output, local, **_: output.__setitem__(
+                slice(None), [local] * len(output)
+            ),
+        ),
     ):
         sc = MCfg.load_from_config.return_value
         sc.metadata_server = ""

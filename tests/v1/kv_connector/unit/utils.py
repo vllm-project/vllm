@@ -300,12 +300,10 @@ def as_pipeline_stage(
     kv_cache_config: KVCacheConfig,
     global_groups: Sequence[KVCacheGroup],
     stage_layers: Sequence[Collection[str]],
-    draft_layers: Collection[str] = (),
 ) -> KVCacheConfig:
     """`kv_cache_config`, the config of a pipeline stage's workers, as a stage
     of the model whose groups are `global_groups` and whose stages hold
-    `stage_layers`, of which `draft_layers` belong to the draft model. A block
-    takes the bytes of its groups' pages."""
+    `stage_layers`. A block takes the bytes of its groups' pages."""
     kv_cache_config.global_kv_cache_groups = tuple(global_groups)
     kv_cache_config.pipeline_stages = tuple(
         KVCacheStage(
@@ -316,8 +314,15 @@ def as_pipeline_stage(
         )
         for layers in stage_layers
     )
-    kv_cache_config.draft_layers = frozenset(draft_layers)
     return kv_cache_config
+
+
+def make_stage_configs(config: KVCacheConfig) -> list[KVCacheConfig]:
+    """Project a tensor-free scheduler fixture onto each pipeline stage."""
+    return [
+        replace(config, kv_cache_groups=config.stage_groups(stage.layers))
+        for stage in config.pipeline_stages
+    ]
 
 
 def create_scheduler(
