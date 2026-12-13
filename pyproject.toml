@@ -56,7 +56,6 @@ video = []  # Kept for backwards compatibility
 deepstream = ["nvidia-deepstream-videodecode-cu13>=9.0.2"]
 # Nemotron VL image and video frame resize on the GPU (device_resize)
 cvcuda = ["cvcuda-cu13==0.19.0; sys_platform == 'linux'"]
-cvcuda-cu12 = ["cvcuda-cu12==0.19.0; sys_platform == 'linux'"]
 flashinfer = []  # Kept for backwards compatibility
 b12x = []  # Kept for backwards compatibility
 # Optional deps for Helion kernel development
