@@ -124,13 +124,17 @@ def _env(actions: list[KvHintAction], protocol_version: str = "0.1") -> KvHintsE
     return KvHintsEnvelope(protocol_version, f"m{next(_IDS)}", actions)
 
 
-def _ctx(*actions: KvHintAction, keys: Sequence[OffloadKey] = ()) -> ReqContext:
-    ctx = ReqContext(
-        f"r{next(_IDS)}", kv_hints=_env(list(actions)) if actions else None
+def _ctx(
+    *actions: KvHintAction,
+    keys: Sequence[OffloadKey] = (),
+    session_id: str | None = None,
+) -> ReqContext:
+    return ReqContext(
+        f"r{next(_IDS)}",
+        kv_hints=_env(list(actions)) if actions else None,
+        session_id=session_id,
+        _offload_key_positions={key: 16 * (i + 1) for i, key in enumerate(keys)},
     )
-    for i, key in enumerate(keys):
-        ctx.set_offload_key_position(key, 16 * (i + 1))
-    return ctx
 
 
 def _store(
@@ -147,10 +151,7 @@ def _store(
         actions = (
             [] if retain is None else [_act("cpu.retain", lease_id=retain, ttl_s=ttl_s)]
         )
-        ctx = _ctx(*actions)
-    for i, key in enumerate(keys):
-        if ctx.get_offload_key_position(key) is None:
-            ctx.set_offload_key_position(key, 16 * (i + 1))
+        ctx = _ctx(*actions, keys=keys)
     mgr.on_new_request(ctx)
     out = mgr.prepare_store(keys, ctx, trigger=_TRIGGER)
     assert out is not None
@@ -179,7 +180,9 @@ def _reuse(
 
 def test_parse_skips_invalid_actions() -> None:
     bad_proto = _env([_act("cpu.retain", lease_id="L1")], "0.2")
-    assert parse_cpu_actions(bad_proto) == CPUActions()
+    assert parse_cpu_actions(bad_proto, None) == CPUActions(
+        outcomes={("cpu.retain", "ignored"): 1}
+    )
 
     retain = "cpu.retain"
     max_len = hints_module.MAX_LEASE_ID_LEN
@@ -205,8 +208,15 @@ def test_parse_skips_invalid_actions() -> None:
             _act(retain, lease_id="y" * max_len, ttl_s=5),
         ]
     )
-    assert parse_cpu_actions(envelope) == CPUActions(
-        retains={"L1": 30.0, "y" * max_len: 5.0}
+    assert parse_cpu_actions(envelope, None) == CPUActions(
+        retains={"L1": 30.0, "y" * max_len: 5.0},
+        outcomes={
+            ("cpu.retain", "applied"): 2,
+            ("cpu.retain", "ignored"): 3,
+            ("cpu.unknown", "ignored"): 1,
+            ("cpu.retain", "rejected"): 10,
+            ("cpu.invalidate", "rejected"): 3,
+        },
     )
 
 
@@ -215,14 +225,19 @@ def test_parse_resolves_envelope_order_ttl_and_duplicates() -> None:
     retain_then_release = _env(
         [_act(retain, lease_id="L1"), _act(release, lease_id="L1")]
     )
-    assert parse_cpu_actions(retain_then_release) == CPUActions(releases=["L1"])
+    assert parse_cpu_actions(retain_then_release, None) == CPUActions(
+        releases=["L1"],
+        outcomes={("cpu.retain", "applied"): 1, ("cpu.release", "applied"): 1},
+    )
 
     # A release before a retain does not cancel it; a null ttl_s uses the default.
     release_then_retain = _env(
         [_act(release, lease_id="L2"), _act(retain, lease_id="L2", ttl_s=None)]
     )
-    assert parse_cpu_actions(release_then_retain) == CPUActions(
-        releases=["L2"], retains={"L2": hints_module.DEFAULT_RETENTION_TTL_S}
+    assert parse_cpu_actions(release_then_retain, None) == CPUActions(
+        releases=["L2"],
+        retains={"L2": hints_module.DEFAULT_RETENTION_TTL_S},
+        outcomes={("cpu.release", "applied"): 1, ("cpu.retain", "applied"): 1},
     )
 
     # Repeated retains keep the longest TTL; a repeated action_id is dropped.
@@ -233,7 +248,10 @@ def test_parse_resolves_envelope_order_ttl_and_duplicates() -> None:
             _act(retain, "a1", lease_id="L5", ttl_s=10),
         ]
     )
-    assert parse_cpu_actions(repeated) == CPUActions(retains={"L3": 100.0, "L4": 10.0})
+    assert parse_cpu_actions(repeated, None) == CPUActions(
+        retains={"L3": 100.0, "L4": 10.0},
+        outcomes={("cpu.retain", "applied"): 4, ("cpu.retain", "ignored"): 1},
+    )
 
     # An invalidate drops earlier retains of its lease, like a release.
     invalidates = _env(
@@ -243,9 +261,117 @@ def test_parse_resolves_envelope_order_ttl_and_duplicates() -> None:
             _act("cpu.invalidate", scope="request"),
         ]
     )
-    assert parse_cpu_actions(invalidates) == CPUActions(
-        invalidations=["L6"], invalidate_request=True
+    assert parse_cpu_actions(invalidates, None) == CPUActions(
+        invalidations=["L6"],
+        invalidate_request=True,
+        outcomes={("cpu.retain", "applied"): 1, ("cpu.invalidate", "applied"): 2},
     )
+
+
+def test_parse_defaults_lease_id_to_session_id() -> None:
+    retain = _act("cpu.retain", ttl_s=30)
+    assert parse_cpu_actions(_env([retain]), "sess-1") == CPUActions(
+        retains={"sess-1": 30.0}, outcomes={("cpu.retain", "applied"): 1}
+    )
+    assert parse_cpu_actions(_env([_act("cpu.release")]), "sess-1") == CPUActions(
+        releases=["sess-1"], outcomes={("cpu.release", "applied"): 1}
+    )
+
+    # An explicit lease_id wins over the session.
+    explicit = _act("cpu.retain", lease_id="L1", ttl_s=30)
+    assert parse_cpu_actions(_env([explicit]), "sess-1") == CPUActions(
+        retains={"L1": 30.0}, outcomes={("cpu.retain", "applied"): 1}
+    )
+
+    # Nothing to fall back to: the action is skipped.
+    assert parse_cpu_actions(_env([retain]), None) == CPUActions(
+        outcomes={("cpu.retain", "rejected"): 1}
+    )
+
+    # A malformed lease_id is rejected instead of falling back.
+    assert parse_cpu_actions(
+        _env([_act("cpu.retain", lease_id=123)]), "sess-1"
+    ) == CPUActions(outcomes={("cpu.retain", "rejected"): 1})
+
+    # The session satisfies the same bounds as a lease id.
+    too_long = "s" * (hints_module.MAX_LEASE_ID_LEN + 1)
+    assert parse_cpu_actions(_env([retain]), too_long) == CPUActions(
+        outcomes={("cpu.retain", "rejected"): 1}
+    )
+
+    # An invalidate still needs an explicit lease_id or scope.
+    assert parse_cpu_actions(_env([_act("cpu.invalidate")]), "sess-1") == CPUActions(
+        outcomes={("cpu.invalidate", "rejected"): 1}
+    )
+
+
+def test_parse_records_action_outcomes() -> None:
+    envelope = _env(
+        [
+            _act("cpu.retain", lease_id="L1", ttl_s=30),
+            _act("cpu.release", lease_id="L2"),
+            _act("cpu.invalidate", lease_id="L3"),
+            KvHintAction("scope-ok", "cpu.invalidate", "1.0", {"scope": "request"}),
+            KvHintAction("scope-bad", "cpu.invalidate", "1.0", {"scope": "all"}),
+            _act("cpu.other", lease_id="L5"),
+            _act("cpu.retain", lease_id="L6", version="2.0"),
+            _act("cpu.retain", "dup", lease_id="L7"),
+            _act("cpu.retain", "dup", lease_id="L8"),
+            _act("cpu.retain", lease_id="L9", ttl_s=-1),
+            _act("cpu.retain", lease_id=123),
+            _act("other.retain", lease_id="L11"),
+        ]
+    )
+    actions = parse_cpu_actions(envelope, "sess-1")
+
+    assert actions.invalidate_request is True
+    assert actions.outcomes == {
+        ("cpu.retain", "applied"): 2,
+        ("cpu.release", "applied"): 1,
+        ("cpu.invalidate", "applied"): 2,
+        ("cpu.retain", "ignored"): 2,
+        ("cpu.unknown", "ignored"): 1,
+        ("cpu.retain", "rejected"): 2,
+        ("cpu.invalidate", "rejected"): 1,
+    }
+    # A caller-provided type never becomes a metric label.
+    assert all(action_type != "cpu.other" for action_type, _ in actions.outcomes)
+
+
+def test_parse_counts_every_action_of_an_unsupported_protocol_version() -> None:
+    envelope = _env(
+        [_act("cpu.retain", lease_id="L1"), _act("other.retain", lease_id="L2")],
+        "0.2",
+    )
+    assert parse_cpu_actions(envelope, None).outcomes == {("cpu.retain", "ignored"): 1}
+
+
+def test_action_outcomes_reach_the_manager_stats(clock: _FakeClock) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    _store(mgr, [_key(1)], retain="L1")
+    # A rejected action next to the applied one above.
+    ctx = _ctx(_act("cpu.retain", lease_id=123))
+    mgr.on_new_request(ctx)
+
+    stats = mgr.get_stats()
+    assert stats is not None
+    reduced = stats.reduce()
+    assert (
+        reduced[f"{CPUOffloadingMetrics.HINT_ACTIONS}:{('cpu.retain', 'applied')}"] == 1
+    )
+    assert (
+        reduced[f"{CPUOffloadingMetrics.HINT_ACTIONS}:{('cpu.retain', 'rejected')}"]
+        == 1
+    )
+
+    # The counters are drained once reported.
+    stats = mgr.get_stats()
+    assert stats is not None
+    assert not [
+        key
+        for key in stats.reduce()
+        if key.startswith(CPUOffloadingMetrics.HINT_ACTIONS)
+    ]
 
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])
@@ -294,7 +420,25 @@ def test_release_applies_in_on_new_request(clock: _FakeClock, policy: str) -> No
     _store(mgr, [k2])
 
     # The release lands before this request's own prepare_store evicts.
-    assert _store(mgr, [k3], ctx=_ctx(_act("cpu.release", lease_id="L1"))) == [k1]
+    assert _store(
+        mgr, [k3], ctx=_ctx(_act("cpu.release", lease_id="L1"), keys=[k3])
+    ) == [k1]
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_retain_and_release_default_to_the_request_session_id(
+    clock: _FakeClock, policy: str
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2, cache_policy=policy)
+    k1, k2, k3, k4 = _key(1), _key(2), _key(3), _key(4)
+    _store(mgr, [k1], ctx=_ctx(_act("cpu.retain"), session_id="sess-1"))
+    _store(mgr, [k2])
+
+    # k1 is retained under the session lease, so k2 goes first.
+    assert _store(mgr, [k3]) == [k2]
+
+    # A release without a lease_id releases the session lease.
+    assert _store(mgr, [k4], ctx=_ctx(_act("cpu.release"), session_id="sess-1")) == [k1]
 
 
 def test_release_cancels_retain_of_active_request(clock: _FakeClock) -> None:
@@ -372,7 +516,7 @@ def test_policy_hook_fires_on_edges_and_external_policy_still_evicts(
 
     # A failed store's lease that expired is swept before the key is re-inserted.
     mgr.reset_cache()
-    rf = _ctx(_act("cpu.retain", lease_id="L4", ttl_s=10.0))
+    rf = _ctx(_act("cpu.retain", lease_id="L4", ttl_s=10.0), keys=[k1])
     _store(mgr, [k1], ctx=rf, complete=False)
     mgr.complete_store([k1], rf, trigger=_TRIGGER, success=False)
     clock.advance(10.0)
@@ -467,11 +611,13 @@ def test_shared_envelope_children_each_retain_their_keys(clock: _FakeClock) -> N
             _act("cpu.retain", "a1", lease_id="S"),
         ]
     )
-    children = [ReqContext(f"{i}_parent", kv_hints=envelope) for i in range(2)]
+    children = [
+        ReqContext(f"{i}_parent", kv_hints=envelope, _offload_key_positions={key: 16})
+        for i, key in enumerate((k2, k3))
+    ]
     for child in children:
         mgr.on_new_request(child)
     for child, key in zip(children, (k2, k3)):
-        child.set_offload_key_position(key, 16)
         out = mgr.prepare_store([key], child, trigger=_TRIGGER)
         assert out is not None
         mgr.complete_store(out.keys_to_store, child, trigger=_TRIGGER)
@@ -488,7 +634,7 @@ def test_write_pending_in_flight_load_and_failed_store(
     k1, k2, k3 = _key(1), _key(2), _key(3)
 
     # Finishing while the write is pending still retains the chunk.
-    r1 = _ctx(_act("cpu.retain", lease_id="L1", ttl_s=30.0))
+    r1 = _ctx(_act("cpu.retain", lease_id="L1", ttl_s=30.0), keys=[k1])
     _store(mgr, [k1], ctx=r1, complete=False)
     mgr.complete_store([k1], r1, trigger=_TRIGGER, success=True)
     _store(mgr, [k2])

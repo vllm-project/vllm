@@ -53,6 +53,7 @@ class _ConnectorMetricName:
     LOOKUP_SYNC_DELAY = "vllm:kv_offload_lookup_sync_delay_seconds"
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_lookup_async_delay_seconds"
     ALLOCATION_FAILURE = "vllm:kv_offload_allocation_failure"
+    DROPPED_CHUNKS = "vllm:kv_offload_dropped_chunks"
 
 
 class _TransferType:
@@ -141,6 +142,12 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
         _ConnectorMetricName.ALLOCATION_FAILURE: OffloadingCounterMetadata(
             documentation=(
                 "Number of KV offload store allocation attempts that failed."
+            ),
+        ),
+        _ConnectorMetricName.DROPPED_CHUNKS: OffloadingCounterMetadata(
+            documentation=(
+                "Number of KV offload chunks dropped because a source block "
+                "was reused before the chunk could be stored."
             ),
         ),
     }
