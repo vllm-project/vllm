@@ -2113,6 +2113,36 @@ def test_unify_hybrid_promotes_manager_and_keeps_spec_class():
     assert promoted.spec == swa_mla.spec
 
 
+def test_unify_hybrid_rejects_same_step_hits_false():
+    """A sliding-window group with `same_step_hits=False` (Inkling's short conv)
+    cannot be promoted to `FullAttentionManager`: keeping every block does not
+    remove the single-launch read/write race, so disabling HMA must fail closed
+    rather than silently dropping `same_step_hits=False`."""
+    conv = sliding_window_layer(
+        new_kv_cache_spec(num_kv_heads=1, head_size=64, dtype=torch.bfloat16),
+        sliding_window=4,
+        same_step_hits=False,
+    )
+    layers = {
+        "full": new_kv_cache_layer(dtype=torch.bfloat16),
+        "swa": new_sliding_window_layer(sliding_window=1024, dtype=torch.bfloat16),
+        "conv": conv,
+    }
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
+    with pytest.raises(ValueError, match="Failed to promote local KV cache specs"):
+        get_kv_cache_groups(vllm_config, layers)
+
+    # A model whose layers are all `same_step_hits=False` already shares one
+    # block table and keeps its `SlidingWindowManager` intact.
+    conv_only = {"conv_0": conv, "conv_1": conv}
+    groups = get_kv_cache_groups(vllm_config, conv_only)
+    assert len(groups) == 1
+    assert groups[0].manager_cls is SlidingWindowManager
+    assert isinstance(groups[0].manager_config.params, SlidingWindowManager.Params)
+    assert groups[0].manager_config.params.same_step_hits is False
+
+
 def test_unify_kv_cache_spec_page_size_mamba():
     """Regression test for https://github.com/vllm-project/vllm/issues/43626.
 
