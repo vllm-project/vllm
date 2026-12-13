@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at 97359d6, MIT License,
 # Copyright (C) 2026, Advanced Micro Devices, Inc.:
-# atom/mono/device/sync.py
+# atom/mono/device/sync.py; `_spin_first` from 0d1da623 kernels/mailbox.py
 """The tagged mailbox: hand-offs between the CTAs of one GPU (device scope) and
 between GPUs (system scope), every address a named region (`Addr`)."""
 
@@ -11,6 +11,7 @@ from enum import Enum
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
@@ -34,6 +35,21 @@ def _spin(load_all, pending):
         rocdl.s_sleep(1)
         v = load_all()
     return v
+
+
+@traced
+def _spin_first(load_all, pending, between):
+    """`_spin` with `between()` issued after the first pass: vmcnt counts in
+    issue order, so the first check waits for the first pass alone.
+    -> (values, `between()`'s result)."""
+    v = load_all()
+    # scheduling barriers: no load moves across `between`
+    llvm.InlineAsmOp(None, [], "", "", has_side_effects=True)
+    extra = between()
+    llvm.InlineAsmOp(None, [], "", "", has_side_effects=True)
+    if pending(v):
+        v = _spin(load_all, pending)
+    return v, extra
 
 
 class Space(Enum):
@@ -117,12 +133,14 @@ class Mailbox:
             cache_modifier=_SCOPE_CM[a.space],
         )
 
-    def poll(self, specs, batch=POLL_MAX, mixed=False):
+    def poll(self, specs, batch=POLL_MAX, mixed=False, between=None):
         """Batched poll of pairs `specs` = [(Addr, pair index, npairs in {1, 2})],
         all of one space.
 
         All pairs are re-loaded together while any tag is stale, so a batch costs
-        one round trip after its last producer lands. Returns the value words."""
+        one round trip after its last producer lands. Returns the value words
+        (with `between`, also its result: `_spin_first`)."""
+        assert between is None or 0 < len(specs) <= batch
         if const_expr(len(specs) == 0):
             return []
         if const_expr(len(specs) > batch):
@@ -158,11 +176,16 @@ class Mailbox:
                 bad = bad | (v[e] != tag)
             return bad
 
-        v = _spin(load_all, pending)
+        if const_expr(between is not None):
+            v, extra = _spin_first(load_all, pending, between)
+        else:
+            v = _spin(load_all, pending)
         outs, e = [], 0
         for _, _, n in specs:
             outs.append([v[e + 2 * q] for q in range(n)])
             e += 2 * n
+        if const_expr(between is not None):
+            return outs, extra
         return outs
 
 

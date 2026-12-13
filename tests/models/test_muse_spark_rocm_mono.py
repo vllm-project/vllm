@@ -37,6 +37,7 @@ from vllm.models.muse_spark.amd.model import norm_residual_then_norm
 from vllm.models.muse_spark.amd.mono.decoder import (
     FIRST_LAYER,
     LAST_LAYER,
+    HealthWords,
     MonoDims,
     MonoKernels,
     MuseSparkMono,
@@ -898,3 +899,139 @@ def test_other_steps_run_stock(tiny_model, query_lens, mode) -> None:
     launches, mono = _run_mono(tiny_model, step, 0, [8, 16, 32, 64, 96, 128], mode)
     assert launches.calls == []
     _assert_same_step(stock, mono)
+
+
+# ------------------------------------------------- health words and launchers
+
+
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("wait", [False, True])
+def test_health_poll_raises_after_a_timeout(wait) -> None:
+    """A launch's timeout record raises at the poll that reads it: the next
+    poll, or the same one with `wait`."""
+    health = HealthWords("mono", 3, {8: 24, 32: 40}, torch.device("cuda", 0))
+    for _ in range(3):
+        health.poll()
+        torch.accelerator.synchronize()
+    # What a launch of the 32-row build writes when a peer wait times out:
+    # the sticky word, then the CTA's record.
+    record = [1, 13, 0, 194, 188, 5, 77, 0]
+    health.rows[32][8:16] = torch.tensor(record, dtype=torch.int32)
+    health.rows[32][0] = 1
+    if not wait:
+        health.poll()
+        torch.accelerator.synchronize()
+    with pytest.raises(RuntimeError, match="rank 3, S=32") as error:
+        health.poll(wait)
+    assert str(record) in str(error.value)
+
+
+@requires_gfx950
+def test_compiled_once_traces_the_launcher_once() -> None:
+    """A launcher through `compiled_once` traces on its first call only and
+    matches the plain `@flyc.jit` launch, whose every call traces."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from flydsl.expr.typing import T
+
+    from vllm.models.muse_spark.amd.mono.kernels import compiled_once
+
+    traces: list[None] = []
+
+    @flyc.kernel(name="test_compiled_once_fill", known_block_size=[64, 1, 1])
+    def fill(out: fx.Int64, value: fx.Int32):
+        i32 = fx.PointerType.get(
+            T.i32, address_space=fx.AddressSpace.Global, alignment=4
+        )
+        fx.inttoptr(i32, out)[fx.thread_idx.x] = value + fx.Int32(fx.thread_idx.x)
+
+    @flyc.jit
+    def launch(out: fx.Int64, value: fx.Int32, stream: fx.Stream):
+        traces.append(None)
+        fill(out, value).launch(grid=(1, 1, 1), block=(64, 1, 1), stream=stream)
+
+    def run(launcher, value: int) -> torch.Tensor:
+        out = torch.zeros(64, dtype=torch.int32, device="cuda")
+        launcher(out.data_ptr(), value, stream=torch.cuda.current_stream())
+        return out
+
+    values = (3, 7, 11)
+    plain = [run(launch, v) for v in values]
+    assert len(traces) == len(values)
+    once = compiled_once(launch)
+    for v, want in zip(values, plain):
+        torch.testing.assert_close(run(once, v), want)
+    assert len(traces) == len(values) + 1
+
+
+@requires_gfx950
+@pytest.mark.parametrize("case", ["random", "ties", "nan"])
+def test_register_top8_matches_radix_top8(case) -> None:
+    """HA's register top-8 (`route_token_reg`) gives the ids, rank order and
+    weights of the radix top-8 it replaced (`route_token`, still K3's)."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+    from flydsl.expr import gpu
+    from flydsl.expr.typing import Int64
+
+    from vllm.models.muse_spark.amd.mono.kernels import k3
+    from vllm.models.muse_spark.amd.mono.kernels.dev import ld_f32, ld_i32, rsrc
+
+    E, TOPK, N = k3.E, k3.TOPK, 32
+
+    def build(route):
+        @fx.struct
+        class Lds:
+            rid: fx.Array[fx.Int32, TOPK, 16]
+            rw: fx.Array[fx.Float32, TOPK, 16]
+            sel: fx.Array[fx.Int32, 3 * TOPK, 16]
+
+        @flyc.kernel(name=f"test_{route.__name__}", known_block_size=[64, 1, 1])
+        def kern(logits: Int64, bias: Int64, ids: Int64, weights: Int64):
+            lane = fx.thread_idx.x
+            t = fx.block_idx.x
+            lds = fx.SharedAllocator().allocate(Lds).peek()
+            rt = {"rid": lds.rid.ptr, "rw": lds.rw.ptr, "sel": lds.sel.ptr}
+            bias_v = [ld_f32(bias, lane + 64 * i) for i in range(4)]
+            lgs = [ld_i32(logits, t * E + lane + 64 * i) for i in range(4)]
+            route([0], bias_v, [lgs], lane, lane, rt)
+            gpu.barrier()
+            if lane < TOPK:
+                o = t * TOPK + lane
+                bo.buffer_store(fx.ptr_load(rt["rid"] + lane), rsrc(ids), o)
+                bo.buffer_store(fx.ptr_load(rt["rw"] + lane), rsrc(weights), o)
+
+        @flyc.jit
+        def launch(logits: Int64, bias: Int64, ids: Int64, weights: Int64):
+            kern(logits, bias, ids, weights).launch(grid=(N,), block=(64,))
+
+        def run(logits: torch.Tensor, bias: torch.Tensor):
+            ids = torch.zeros(N, TOPK, dtype=torch.int32, device="cuda")
+            weights = torch.zeros(N, TOPK, dtype=torch.float32, device="cuda")
+            launch(
+                logits.data_ptr(), bias.data_ptr(), ids.data_ptr(), weights.data_ptr()
+            )
+            torch.accelerator.synchronize()
+            return ids, weights
+
+        return run
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    logits = torch.randn(N, E, device="cuda", generator=g)
+    bias = 0.1 * torch.randn(E, device="cuda", generator=g)
+    if case == "ties":
+        # few distinct scores: equal scores straddle the eighth place
+        logits = logits.round()
+        bias = torch.zeros_like(bias)
+        scores = torch.sigmoid(logits)
+        eighth = scores.topk(TOPK).values[:, -1:]
+        assert ((scores >= eighth).sum(dim=1) > TOPK).all()
+    elif case == "nan":
+        # NaN scores rank last; some tokens have fewer than 8 others
+        logits[torch.rand(N, E, device="cuda", generator=g) < 0.3] = float("nan")
+        logits[: N // 4, 3:] = float("nan")
+    ids, weights = build(k3.route_token_reg)(logits, bias)
+    want_ids, want_weights = build(k3.route_token)(logits, bias)
+    assert torch.equal(ids, want_ids)
+    torch.testing.assert_close(weights, want_weights)
