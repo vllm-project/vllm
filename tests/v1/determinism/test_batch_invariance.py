@@ -497,6 +497,56 @@ def test_gdn_prefill_split_or_resumed_from_a_hit(enable_prefix_caching):
 
 
 @skip_unsupported
+@pytest.mark.skipif(
+    not IS_GDN_MODEL
+    or not current_platform.is_cuda()
+    or not (
+        current_platform.is_device_capability(90)
+        or (
+            current_platform.is_device_capability_family(100)
+            and current_platform.get_cuda_runtime_major() >= 13
+        )
+    ),
+    reason="FlashInfer GDN prefill under batch invariance: SM90, SM10.x",
+)
+def test_gdn_long_prefill_whole_vs_chunked():
+    """A 9000-token prompt prefilled in one step, where FlashInfer's
+    context-parallel GDN route can run (8192+ tokens, few sequences), vs in
+    4096-token chunks, where it cannot."""
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        _resolve_gdn_prefill_backend,
+    )
+
+    rng = random.Random(0)
+    ids = [rng.randrange(1000, 20000) for _ in range(9000)]
+    sp = SamplingParams(temperature=0.0, max_tokens=8, ignore_eos=True, logprobs=5)
+    results = []
+    for budget in (16384, 4096):
+        llm = LLM_with_max_seqs(
+            model=TEST_MODEL,
+            max_num_seqs=1,
+            gpu_memory_utilization=float(
+                os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5")
+            ),
+            max_model_len=10240,
+            max_num_batched_tokens=budget,
+        )
+        try:
+            _, gdn_backend = _resolve_gdn_prefill_backend(llm.llm_engine.vllm_config)
+            assert gdn_backend == "flashinfer"
+            (out,) = llm.generate(
+                [TokensPrompt(prompt_token_ids=ids)], sp, use_tqdm=False
+            )
+            results.append(_extract_step_logprobs(out))
+        finally:
+            with contextlib.suppress(Exception):
+                llm.llm_engine.engine_core.shutdown()
+    (whole, whole_tokens), (chunked, chunked_tokens) = results
+    assert whole_tokens == chunked_tokens
+    assert torch.equal(whole, chunked), "logprobs differ"
+
+
+@skip_unsupported
 @pytest.mark.parametrize(
     "backend",
     BACKENDS,
