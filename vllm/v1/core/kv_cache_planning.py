@@ -1453,9 +1453,7 @@ def get_scheduler_kv_cache_config(
         # stage needs for Mamba state or attention caches of several precisions.
         needs_kv_cache_zeroing=any(
             stage.has_mamba_layers or stage.has_mixed_precision_kv_cache
-            for stage in (
-                KVCacheConfig(num_blocks, [], groups) for groups in groups_per_stage
-            )
+            for stage in stage_configs
         ),
     )
     return scheduler_kv_cache_config, [c.kv_cache_tensors for c in stage_configs]
