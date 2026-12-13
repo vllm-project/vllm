@@ -207,6 +207,93 @@ def test_only_the_commit_after_sampling_can_publish():
         trackers.commit_sampled(num_sampled, 7, publish)
 
 
+def _flashinfer_gdp_conv_replay_materialize(
+    state_ptrs,
+    state_slot_strides,
+    k_hist_ptrs,
+    k_hist_slot_strides,
+    u_hist_ptrs,
+    u_hist_slot_strides,
+    g_hist_ptrs,
+    g_hist_slot_strides,
+    conv_state_ptrs,
+    conv_state_slot_strides,
+    src_slots,
+    dst_slots,
+    ring_start,
+    replay_prefix_len,
+    active_request_indices,
+    num_active,
+    *,
+    num_heads,
+    hist_slots,
+    conv_rows,
+    state_dtype=torch.float16,
+    hist_layout="banked",
+    hist_bank=None,
+    null_block_id=-1,
+    seed=None,
+    stochastic_rounding="shared_value",
+    max_ctas=None,
+):
+    """FlashInfer's `gdp_conv_replay_materialize` signature."""
+
+
+def test_the_publish_launch_takes_flashinfers_materialize_keywords(monkeypatch):
+    """The publish hands FlashInfer's materialize the step's selection and the
+    pools' geometry, in the op's public signature."""
+    trackers, publish, num_sampled = _publishing_step()
+    trackers.commit_sampled(num_sampled, 7, publish)
+    heads, slots, conv_rows = 2, 18, 4
+    for layer in range(3):
+        trackers.bind_pools(
+            layer,
+            [
+                torch.zeros(40, conv_rows, 8, dtype=torch.bfloat16),
+                torch.zeros(40, heads, 64, 128, dtype=torch.float16),
+                torch.zeros(40, heads, slots, 3, 128, dtype=torch.float16),
+                torch.zeros(40, heads, slots, 3, 64, dtype=torch.float16),
+                torch.zeros(40, heads, slots, dtype=torch.float32),
+            ],
+        )
+    calls = []
+    signature = inspect.signature(_flashinfer_gdp_conv_replay_materialize)
+    module = types.ModuleType("flashinfer.gdp_conv_replay_decode")
+    module.gdp_conv_replay_materialize_tables = lambda *pools: [torch.zeros(3)] * 10
+    module.gdp_conv_replay_materialize = lambda *args, **kwargs: calls.append(
+        signature.bind(*args, **kwargs).arguments
+    )
+    if "flashinfer" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
+    monkeypatch.setitem(sys.modules, "flashinfer.gdp_conv_replay_decode", module)
+
+    trackers._materialize_launch()()
+
+    (arguments,) = calls
+    meta = trackers._publish_metadata()
+    selection = {
+        "src_slots": "src",
+        "dst_slots": "dst",
+        "ring_start": "ring_start",
+        "replay_prefix_len": "prefix",
+        "active_request_indices": "active",
+        "num_active": "num_active",
+        "hist_bank": "ring_bank",
+    }
+    for keyword, buffer in selection.items():
+        assert arguments[keyword] is meta[buffer], keyword
+    geometry = ("num_heads", "hist_slots", "conv_rows", "state_dtype", "hist_layout")
+    assert [arguments[name] for name in geometry] == [
+        heads,
+        slots,
+        conv_rows,
+        torch.float16,
+        "banked",
+    ]
+    assert arguments["null_block_id"] == 0
+    assert arguments["seed"].data_ptr() == trackers.seed(0).data_ptr()
+
+
 def _migrating_step(pools: bool = True):
     """Trackers before a step whose requests changed blocks, in three layers
     (two in group A, one in group B, after an attention group), with a small

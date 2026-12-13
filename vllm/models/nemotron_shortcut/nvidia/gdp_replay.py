@@ -1330,11 +1330,11 @@ class GdpReplayTrackers:
         selection = [buffers[name] for name in ("src", "dst", "ring_start", "prefix")]
         options = dict(
             num_heads=state.size(1),
-            ring_slots=k_ring.size(2),
+            hist_slots=k_ring.size(2),
             conv_rows=conv_state.size(1),
             state_dtype=state.dtype,
-            ring_layout="banked",
-            ring_bank=buffers["ring_bank"],
+            hist_layout="banked",
+            hist_bank=buffers["ring_bank"],
             null_block_id=NULL_BLOCK_ID,
             # The op's checkpoint rounding, with a seed fresh every step.
             seed=self.seed(0),
