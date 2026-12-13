@@ -82,8 +82,9 @@ RDNA_GUARDS = (
     "#ifdef VLLM_ROCM_GFX1100",
     "#ifdef VLLM_ROCM_GFX115X",
     "#ifdef VLLM_ROCM_GFX11",
-    "#ifdef VLLM_ROCM_GFX12",
 )
+# The gfx12 guard, apart from the RDNA3 ones: RDNA3 code under it is outside.
+GFX12_GUARD = "#ifdef VLLM_ROCM_GFX12"
 
 
 def _on_gfx11() -> bool:
@@ -372,7 +373,7 @@ class TestTorchBindingsGuards:
         "ops,expected_guard",
         [
             (GFX11_OPS, "#ifdef VLLM_ROCM_GFX11"),
-            (GFX12_OPS, "#ifdef VLLM_ROCM_GFX12"),
+            (GFX12_OPS, GFX12_GUARD),
         ],
         ids=["gfx11", "gfx12"],
     )
@@ -383,9 +384,9 @@ class TestTorchBindingsGuards:
         not."""
         src = self._read_bindings()
         guard = None
-        registered = set()
+        defined, implemented = set(), set()
         for i, line in enumerate(src.splitlines(), 1):
-            if line.strip() in RDNA_GUARDS:
+            if line.strip() in (*RDNA_GUARDS, GFX12_GUARD):
                 guard = line.strip()
             elif line.strip() == "#endif":
                 guard = None
@@ -394,8 +395,10 @@ class TestTorchBindingsGuards:
                     assert guard == expected_guard, (
                         f"L{i}: op registered under {guard}: {line.strip()}"
                     )
-                    registered.add(op)
-        assert registered == set(ops), f"not registered: {set(ops) - registered}"
+                    (implemented if f'.impl("{op}"' in line else defined).add(op)
+        assert defined == implemented == set(ops), (
+            f"defined {defined}, implemented {implemented}"
+        )
 
     def test_no_unconditional_rdna3_includes(self):
         """No #include of RDNA3-specific headers outside the guard."""

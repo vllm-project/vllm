@@ -94,6 +94,25 @@ def test_batch_invariant_mode_selects_the_emulation(
 
 
 @rdna4_only
+def test_explicit_emulation_backend_runs_the_emulation(default_vllm_config):
+    """--moe-backend emulation keeps the reference experts, W4A4 included."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        select_mxfp4_moe_backend,
+    )
+
+    moe_config = make_dummy_moe_config(
+        num_experts=8, experts_per_token=2, hidden_dim=256, intermediate_size=128
+    )
+    moe_config.moe_backend = "emulation"
+    backend, experts_cls = select_mxfp4_moe_backend(
+        moe_config, activation_key=kMxfp4Dynamic
+    )
+    assert backend == Mxfp4MoeBackend.EMULATION
+    assert experts_cls is OCP_MXQuantizationEmulationTritonExperts
+
+
+@rdna4_only
 @pytest.mark.parametrize("batch_invariant", [False, True])
 @pytest.mark.parametrize("activation_key", [kMxfp4Dynamic, kMxfp6E3M2Dynamic])
 def test_quark_ocp_mx_moe_uses_rdna4_experts_for_w4a4_only(
