@@ -1877,6 +1877,17 @@ def test_streaming_input_abort_error_is_terminal(finish_reason: FinishReason):
     assert output.outputs[0].finish_reason == str(finish_reason)
 
 
+def test_abort_duplicate_internal_request_ids():
+    """Aborting a batch with repeated IDs must cancel each request once."""
+    processor = OutputProcessor(None, collect_stats=False)
+    for request_id in ("a", "b", "c"):
+        processor.add_request(_make_streaming_input_request(request_id, [1]), None)
+
+    assert processor.abort_requests(["b", "a", "b"], internal=True) == ["b", "a"]
+    assert processor.get_num_unfinished_requests() == 1
+    assert processor.abort_requests(["c-ext"], internal=False) == ["c"]
+
+
 @pytest.mark.parametrize("runner", ["generate", "pooling"])
 @pytest.mark.parametrize("abort_by", ["internal", "external"])
 def test_abort_requests(runner: str, abort_by: str, dummy_test_vectors):

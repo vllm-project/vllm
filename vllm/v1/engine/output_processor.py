@@ -650,6 +650,9 @@ class OutputProcessor:
         also.
         """
         internal_req_ids = []
+        if internal:
+            # Remove each internal ID from the external mapping only once.
+            request_ids = dict.fromkeys(request_ids)
         for request_id in request_ids:
             if internal:
                 # Internal ID - this may be a parent request
