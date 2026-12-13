@@ -694,9 +694,6 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             try:
                 if not transfer.stream.done():
                     break
-                transfer_time = (
-                    None if transfer.failed else transfer.stream.elapsed_seconds()
-                )
             except RuntimeError:
                 logger.exception(
                     "KV offload %s transfer failed for job %d while polling "
@@ -723,6 +720,13 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             if transfer.failed:
                 results.append(TransferResult(job_id=transfer.job_id, success=False))
                 continue
+
+            # The transfer time only feeds metrics; never fail a transfer on it.
+            transfer_time = None
+            try:
+                transfer_time = transfer.stream.elapsed_seconds()
+            except RuntimeError:
+                logger.debug("KV offload transfer timing unavailable", exc_info=True)
 
             results.append(
                 TransferResult(
