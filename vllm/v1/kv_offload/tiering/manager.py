@@ -129,6 +129,10 @@ class RequestState:
     def on_evictable_primary_hit(self, key: OffloadKey):
         self._evictable_primary_hits.add(key)
 
+    def on_commit(self, keys: set[OffloadKey]) -> None:
+        """Keep reserving only the evictable primary hits the plan loads."""
+        self._evictable_primary_hits &= keys
+
     def has_promotion_budget(
         self, primary_tier: CPUOffloadingManager, num_promotions: int
     ) -> bool:
@@ -1065,6 +1069,7 @@ class TieringOffloadingManager(OffloadingManager):
         keys = list(dict.fromkeys(keys))
 
         wanted = set(keys)
+        state.on_commit(wanted)
         for key in [k for k in state.plan_sources if k not in wanted]:
             del state.plan_sources[key]
         # A key the re-commit dropped needs no protection.

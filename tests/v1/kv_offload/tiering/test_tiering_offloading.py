@@ -1167,6 +1167,28 @@ class TestTieringOffloadingManager:
             results = [self.manager.lookup(key, _CTX) for key in keys]
             assert results == [LookupResult.HIT_PENDING] * 5 + [LookupResult.MISS]
 
+    def test_commit_reserves_only_the_evictable_hits_it_loads(self, manager_setup):
+        """Evictable primary hits the walk saw outside the committed set do
+        not count against the commit's promotion budget."""
+        resident = to_keys(range(5))
+        secondary = to_keys([5])[0]
+        self.secondary_tier1.chunks[secondary] = True
+
+        self._start_request()
+        trigger = StoreTrigger.ON_COMPUTE
+        self.manager.prepare_store(resident, _CTX, trigger=trigger)
+        self.manager.complete_store(resident, _CTX, trigger=trigger, success=True)
+        # Let the cascade copies finish so they hold no primary references.
+        self._simulate_on_schedule_end()
+        self.manager._process_finished_jobs()
+        assert all(self.primary_tier.is_evictable(key) for key in resident)
+
+        walk = [*resident[:4], secondary, resident[4]]
+        results = [self.manager.lookup(key, _CTX) for key in walk]
+        assert results[4] is LookupResult.HIT_PENDING
+        # A sliding-window group loads only the tail of what it walked.
+        assert self.manager.commit_hits([secondary, resident[4]], _CTX) is not None
+
     @pytest.mark.parametrize(
         "source",
         [CacheHitSource.EXTERNAL_UNSPECIFIED, CacheHitSource.DISK, CacheHitSource.P2P],
