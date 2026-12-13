@@ -9,6 +9,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     USE_FP32_REDUCE_DEFAULT,
+    get_scale_perms,
     marlin_pad_dim,
     marlin_pad_qweight,
     marlin_pad_scales,
@@ -25,6 +26,8 @@ from vllm.scalar_type import scalar_types
 from vllm.utils.math_utils import round_up
 
 FP4_MARLIN_SUPPORTED_GROUP_SIZES = [16]
+# Bound transient float32 memory during batched NVFP4 scale rescaling (~16 MiB).
+_NVFP4_SCALE_CHUNK_ELEMS = 4 << 20
 
 logger = init_logger(__name__)
 
@@ -92,9 +95,8 @@ def nvfp4_marlin_process_scales(
     marlin_scales = marlin_scales.to(torch.half)
 
     # fit the layout of fp8 dequantization
-    marlin_scales = marlin_scales.view(-1, 4)[:, [0, 2, 1, 3]].view(
-        marlin_scales.size(0), -1
-    )
+    orig_shape = marlin_scales.shape
+    marlin_scales = marlin_scales.reshape(-1, 4)[:, [0, 2, 1, 3]].reshape(orig_shape)
 
     # We assume that weight_scale (FP8-S1E4M3) is always greater
     # than or equal to 0. So we can convert
@@ -117,16 +119,33 @@ def nvfp4_marlin_process_scales(
     marlin_scales[marlin_scales < 2] = 0
     marlin_scales = marlin_scales.view(torch.int16) << 1
     marlin_scales = marlin_scales.view(torch.float8_e4m3fn)
-    marlin_scales = marlin_scales[:, 1::2].contiguous()
+    marlin_scales = marlin_scales[..., 1::2].contiguous()
 
     return marlin_scales, scale_factor
 
 
+def _get_marlin_scale_perm(
+    size_k: int,
+    group_size: int,
+    device: torch.device,
+    *,
+    interleave_fp8: bool = False,
+) -> torch.Tensor:
+    scale_perm, scale_perm_single = get_scale_perms()
+    perm = (
+        scale_perm if (group_size < size_k and group_size != -1) else scale_perm_single
+    )
+    if interleave_fp8:
+        perm = [
+            perm[(i & ~3) | ((i & 1) << 1) | ((i & 2) >> 1)] for i in range(len(perm))
+        ]
+    return torch.tensor(perm, dtype=torch.long, device=device)
+
+
 def mxfp4_marlin_process_scales(marlin_scales):
     # fit the layout of fp8 dequantization
-    marlin_scales = marlin_scales.view(-1, 4)[:, [0, 2, 1, 3]].view(
-        marlin_scales.size(0), -1
-    )
+    orig_shape = marlin_scales.shape
+    marlin_scales = marlin_scales.reshape(-1, 4)[:, [0, 2, 1, 3]].reshape(orig_shape)
     return marlin_scales.to(torch.float8_e8m0fnu)
 
 
@@ -364,7 +383,6 @@ def prepare_nvfp4_moe_layer_for_marlin(
     ) -> tuple[torch.Tensor, torch.Tensor]:
         scales = scales.to(param_dtype)
 
-        tensor_list = []
         if "w13" in name:
             scales = pad_w13(scales)
             size_n, size_k = padded_N * num_shards, K
@@ -376,23 +394,37 @@ def prepare_nvfp4_moe_layer_for_marlin(
         # scale_factor across all experts first, then apply uniformly.
         combined_scale_factor = _nvfp4_compute_scale_factor(scales, param_dtype)
 
-        for i in range(E):
-            scale = scales[i].T
-            marlin_scales = marlin_permute_scales(
-                s=scale,
-                size_k=size_k,
-                size_n=size_n,
-                group_size=GROUP_SIZE,
+        num_groups = size_k // GROUP_SIZE
+        perm = _get_marlin_scale_perm(size_k, GROUP_SIZE, scales.device)
+        perm_len = perm.numel()
+        out = torch.empty(
+            (E, num_groups, size_n),
+            dtype=torch.float8_e4m3fn,
+            device=scales.device,
+        )
+        elems_per_expert = num_groups * size_n
+        chunk_experts = (
+            max(1, _NVFP4_SCALE_CHUNK_ELEMS // elems_per_expert)
+            if elems_per_expert > 0
+            else 1
+        )
+        for start in range(0, E, chunk_experts):
+            end = min(start + chunk_experts, E)
+            chunk = scales[start:end].transpose(1, 2).contiguous()
+            chunk = (
+                chunk.reshape(end - start, elems_per_expert // perm_len, perm_len)
+                .index_select(-1, perm)
+                .reshape(end - start, num_groups, size_n)
             )
-            marlin_scales, _ = nvfp4_marlin_process_scales(
-                marlin_scales, scale_factor=combined_scale_factor, a_dtype=param_dtype
+            out[start:end], _ = nvfp4_marlin_process_scales(
+                chunk,
+                scale_factor=combined_scale_factor,
+                a_dtype=param_dtype,
             )
-            tensor_list.append(marlin_scales)
 
-        scales = torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
         g_scales = nvfp4_marlin_process_global_scale(g_scales, param_dtype)
         g_scales = g_scales / combined_scale_factor
-        return scales, g_scales
+        return out, g_scales
 
     w13_scale, w13_scale_2 = permute_scales(w13_scale, w13_scale_2, "w13")
     w2_scale, w2_scale_2 = permute_scales(w2_scale, w2_scale_2, "w2")
@@ -445,26 +477,30 @@ def prepare_moe_mxfp4_layer_for_marlin(
 
     # WEIGHT SCALES: Permute scales
     def permute_scales(scales: torch.Tensor, name: str) -> torch.Tensor:
-        scales = scales.view(torch.float8_e8m0fnu)
-        scales = scales.to(param_dtype)
-
-        tensor_list = []
         if "w13" in name:
             size_n, size_k = w13_n, w13_k
         else:
             size_n, size_k = w2_n, w2_k
 
-        for i in range(e):
-            scale = scales[i].T
-            marlin_scales = marlin_permute_scales(
-                s=scale,
-                size_k=size_k,
-                size_n=size_n,
-                group_size=group_size,
-            )
-            marlin_scales = mxfp4_marlin_process_scales(marlin_scales)
-            tensor_list.append(marlin_scales)
-        return torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
+        scales = scales.contiguous().view(torch.float8_e8m0fnu)
+        # e8m0fnu -> bfloat16/float32 -> e8m0fnu is a bit-exact identity for
+        # all 256 byte values; only narrower dtypes (e.g. float16) clamp exponents.
+        if param_dtype not in (torch.bfloat16, torch.float32):
+            scales = scales.to(param_dtype).to(torch.float8_e8m0fnu)
+
+        num_groups = size_k // group_size
+        perm = _get_marlin_scale_perm(
+            size_k, group_size, scales.device, interleave_fp8=True
+        )
+        perm_len = perm.numel()
+        scales_u8 = scales.view(torch.uint8).transpose(1, 2).contiguous()
+        scales_u8 = (
+            scales_u8.reshape(e, (num_groups * size_n) // perm_len, perm_len)
+            .index_select(-1, perm)
+            .reshape(e, num_groups, size_n)
+            .contiguous()
+        )
+        return scales_u8.view(torch.float8_e8m0fnu)
 
     w13_scale = permute_scales(w13_scale, "w13")
     w2_scale = permute_scales(w2_scale, "w2")
@@ -473,11 +509,7 @@ def prepare_moe_mxfp4_layer_for_marlin(
     def permute_bias(bias: torch.Tensor | None) -> torch.Tensor | None:
         if bias is None:
             return None
-        bias = bias.to(param_dtype)
-        tensor_list = []
-        for i in range(e):
-            tensor_list.append(marlin_permute_bias(bias[i]))
-        return torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
+        return marlin_permute_bias(bias.to(param_dtype))
 
     w13_bias = permute_bias(w13_bias)
     w2_bias = permute_bias(w2_bias)
