@@ -3,8 +3,8 @@
 """The fused fc1 GEMM + clamped relu2 + NVFP4 quant (fc1_relu2q.py) against the
 two kernels it replaces: FlashInfer's CuTe-DSL NVFP4 GEMM (BF16 out), then
 resid_quant.relu2_quant. The FP4 bytes and the swizzled scale factors must be
-the same, eager and in a CUDA graph. Skipped where the fused kernel does not
-install (another FlashInfer build, or not SM100)."""
+the same, eager and in a CUDA graph. Needs an SM100 GPU. A FlashInfer release
+that moves the internals the kernel imports fails at collection here."""
 
 import pytest
 import torch
@@ -24,9 +24,7 @@ def _installed() -> bool:
     )
 
 
-pytestmark = pytest.mark.skipif(
-    not _installed(), reason="needs SM100 and the FlashInfer build of the port"
-)
+pytestmark = pytest.mark.skipif(not _installed(), reason="needs an SM100 GPU")
 
 
 def _nvfp4(x: torch.Tensor):
@@ -68,6 +66,9 @@ def _assert_same(got, ref):
 
 
 def test_fused_equals_two_kernels():
+    """The guard for FlashInfer upgrades: the kernel is adapted from FlashInfer
+    v0.7.6.post1's dense GEMM, so a release that changes that GEMM shows up
+    here as differing bytes."""
     fused = 0
     for m in MS:
         args = _inputs(m, seed=m)

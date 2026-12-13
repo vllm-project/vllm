@@ -15,8 +15,9 @@ Per call it uses the tactic the plain call uses (FlashInfer's untuned SM100 choi
 whose tactic is split-K or swap_ab (another accumulation order / layout), a kernel that fails to compile,
 or shapes outside the kernel's rules run the two kernels instead.
 
-Applied only to the FlashInfer build the port was generated from (sha256 of the dense kernel and of its
-common module); otherwise one warning per process and the two kernels run.
+The kernel is adapted from FlashInfer v0.7.6.post1 and imports FlashInfer's internals directly, so a
+FlashInfer release that moves or renames them fails when the model is built. A release that changes the GEMM
+itself shows up as a byte difference in test_fc1_relu2q.py.
 
 Warm-up: a kernel compiles in about a second or more, which would stall a serving step. The MLP records the
 served M range at construction (1 .. the larger of max_num_batched_tokens and the largest CUDA-graph capture
@@ -25,12 +26,9 @@ compiles every kernel the plans use. One line per M range and one `precompiled <
 shape; a plan or compile after the warm-up (an M outside the range) is logged as a warning.
 """
 
-import hashlib
 import importlib
-import inspect
 import logging
 import time
-from typing import cast
 
 import torch
 
@@ -41,13 +39,8 @@ logger = init_logger(__name__)
 _KERNEL_MODULE = (
     "vllm.models.nemotron_shortcut.nvidia.kernels.nemotron_shortcut_fc1_relu2q_sm100"
 )
-_FI_KERNEL_MODULE = "flashinfer.gemm.kernels.dense_blockscaled_gemm_sm100"
-_FI_COMMON_MODULE = "flashinfer.gemm.kernels.dense_blockscaled_gemm_sm100_common"
-# sha256 of dense_blockscaled_gemm_sm100_common.py (the port's base class) in the FlashInfer build of the port
-COMMON_FILE_SHA256 = "fe37095a053c5c49d4c14ce29fc8adef894507a40c51e8efcabbeb4e4f2dd82c"
 
-_installed: bool | None = None
-_reason = ""
+_installed = False
 _PLANS: dict = {}  # (m, n, k, device index) -> compiled kernel, or None (fallback)
 _COMPILED: dict = {}  # (tactic, l2 policy, device index) -> compiled kernel, or None (failed)
 _MISSING = object()
@@ -79,71 +72,28 @@ def note_config() -> None:
         _WARM_SRC = f"max_num_batched_tokens {mnbt}, largest capture size {max(caps)}"
 
 
-def _sha256(path: str) -> str:
-    with open(path, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
-
-
 def install() -> bool:
-    """Check the FlashInfer build once per process and log one line (idempotent)."""
-    global _installed, _reason
-    if _installed is not None:
-        return _installed
-    try:
-        K = importlib.import_module(_KERNEL_MODULE)
-        F = importlib.import_module(_FI_KERNEL_MODULE)
-        C = importlib.import_module(_FI_COMMON_MODULE)
-        # A module without a source file (None) fails in open() and is
-        # reported below as not importable.
-        got_k = _sha256(cast(str, inspect.getsourcefile(F)))
-        got_c = _sha256(cast(str, inspect.getsourcefile(C)))
-        from flashinfer.gemm import gemm_base, gemm_mm_fp4_cute_dsl  # noqa: F401
+    """Import the ported kernel and the FlashInfer internals it uses (once per process; one log line).
 
-        for name in (
-            "_select_sm100_mm_fp4_splitk_tactic",
-            "_select_sm100_mm_fp4_cute_dsl_tactic",
-            "get_device_sm_count",
-            "_SM100_SPLITK_KERNEL_TYPE",
-        ):
-            getattr(gemm_base, name)
-        gemm_mm_fp4_cute_dsl.mm_fp4_l2_policy  # noqa: B018
-        K.NemotronShortcutFc1Relu2QGemmKernel  # noqa: B018
-    except Exception as e:  # noqa: BLE001
-        _installed, _reason = (
-            False,
-            f"FlashInfer / kernel module not importable ({e!r})",
+    A FlashInfer release that moves or renames them raises here, when the model is built, instead of
+    turning the fusion off. Imported here rather than at module level: the MLP also builds where
+    FlashInfer is not installed, and this runs only once the fc1 linear is on FlashInfer's CuTe-DSL kernel.
+    """
+    global _installed
+    if not _installed:
+        from flashinfer.gemm.gemm_base import (  # noqa: F401
+            _select_sm100_mm_fp4_cute_dsl_tactic,
+            _select_sm100_mm_fp4_splitk_tactic,
+            get_device_sm_count,
         )
-    else:
-        if got_k != K.NEMOTRON_SHORTCUT_C1_SOURCE_SHA256:
-            _installed, _reason = (
-                False,
-                (
-                    f"FlashInfer dense kernel sha256 {got_k[:16]} != {K.NEMOTRON_SHORTCUT_C1_SOURCE_SHA256[:16]} (port base)"
-                ),
-            )
-        elif got_c != COMMON_FILE_SHA256:
-            _installed, _reason = (
-                False,
-                (
-                    f"FlashInfer dense common sha256 {got_c[:16]} != {COMMON_FILE_SHA256[:16]}"
-                ),
-            )
-        else:
-            _installed, _reason = (
-                True,
-                f"dense kernel {got_k[:16]}, common {got_c[:16]}",
-            )
-    if _installed:
+        from flashinfer.gemm.gemm_mm_fp4_cute_dsl import mm_fp4_l2_policy  # noqa: F401
+
+        importlib.import_module(_KERNEL_MODULE)
+        _installed = True
         logger.info(
-            "fused fc1 + relu2 + quant: installed (fc1 GEMM + relu2 + NVFP4 epilogue; FlashInfer %s)",
-            _reason,
+            "fused fc1 + relu2 + quant: installed (fc1 GEMM + relu2 + NVFP4 epilogue)"
         )
-    else:
-        logger.warning(
-            "fused fc1 + relu2 + quant: not installed: %s; the GEMM + relu2_quant run",
-            _reason,
-        )
-    return _installed
+    return True
 
 
 def usable(up_proj, down_proj) -> bool:

@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa
-# Generated from FlashInfer's flashinfer/gemm/kernels/dense_blockscaled_gemm_sm100.py
-# (sha256 1d4518fba16bd2f9a04b667ed36235b07ba50f0684d190dceb9e3db57f25191a; its license header
-# follows) by adding a fused clamped relu2 + NVFP4 quant epilogue (the Nemotron Shortcut parts below)
-# and dropping host attributes that nothing here reads.
+# Adapted from FlashInfer v0.7.6.post1 (BSD-3-Clause, license header below):
+# flashinfer/gemm/kernels/dense_blockscaled_gemm_sm100.py, with a fused clamped relu2 + NVFP4 quant
+# epilogue added (the Nemotron Shortcut parts below) and host attributes that nothing here reads dropped.
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
@@ -129,7 +128,6 @@ def _l2_cache_policy(evict: str, *, loc=None, ip=None) -> cutlass.Int64:
 
 
 # ----------------------------------------------------------------------------- Nemotron Shortcut: fused relu2 + NVFP4 epilogue
-NEMOTRON_SHORTCUT_C1_SOURCE_SHA256 = "1d4518fba16bd2f9a04b667ed36235b07ba50f0684d190dceb9e3db57f25191a"  # sha256 of FlashInfer's dense_blockscaled_gemm_sm100.py this file was generated from
 
 
 def _nemotron_shortcut_asm(ret, asm, cons, *vals, loc=None, ip=None, side=False):
