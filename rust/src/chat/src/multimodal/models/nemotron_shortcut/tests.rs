@@ -13,22 +13,22 @@ fn model(t: usize, size: usize, spellings: &[&str]) -> MultimodalModelInfo {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
     let processor = dir.path().join("processor_config.json");
-    std::fs::write(
-        &config,
-        json!({"model_type":"nemotron4", "image_token_id":1000,
-        "vision_config":{"patch_size":14}, "spatial_merge_size":2,
-        "video_temporal_patch_size":t})
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        &processor,
-        json!({"image_processor":{"size":{"longest_edge":size}},
-        "image_token":spellings[0], "image_break_token":spellings[1],
-        "image_end_token":spellings[2]})
-        .to_string(),
-    )
-    .unwrap();
+    for (path, value) in [
+        (
+            &config,
+            json!({"model_type":"nemotron4", "image_token_id":1000,
+            "vision_config":{"patch_size":14}, "spatial_merge_size":2,
+            "video_temporal_patch_size":t}),
+        ),
+        (
+            &processor,
+            json!({"image_processor":{"size":{"longest_edge":size}},
+            "image_token":spellings[0], "image_break_token":spellings[1],
+            "image_end_token":spellings[2]}),
+        ),
+    ] {
+        std::fs::write(path, value.to_string()).unwrap();
+    }
     let tokenizer = spellings
         .iter()
         .enumerate()
@@ -97,12 +97,26 @@ fn video_pixels(prepared: &crate::multimodal::PreparedMedia) -> &[MmKwargValue] 
     frames
 }
 
-fn clip(frames: usize) -> Arc<VideoClip> {
+fn clip(count: usize) -> Arc<VideoClip> {
+    use llm_multimodal::types::{DecodedRgbFrame, DecodedRgbVideo};
+    let (width, height) = (84, 56);
+    let len = width * height * 3;
     Arc::new(
-        VideoClip::new_with_sample_fps(
-            (0..frames)
-                .map(|_| DynamicImage::ImageRgb8(RgbImage::from_pixel(84, 56, Rgb([120, 30, 200]))))
-                .collect(),
+        VideoClip::new_rgb_with_sample_fps(
+            DecodedRgbVideo::new(
+                (0..count * len)
+                    .map(|i| ((i * 37 + i / len * 23) % 256) as u8)
+                    .collect::<Vec<_>>()
+                    .into(),
+                (0..count)
+                    .map(|i| DecodedRgbFrame {
+                        width: width as u32,
+                        height: height as u32,
+                        offset: i * len,
+                        len,
+                    })
+                    .collect(),
+            ),
             bytes::Bytes::new(),
             VideoSource::InlineBytes,
             "video".into(),
@@ -110,7 +124,7 @@ fn clip(frames: usize) -> Arc<VideoClip> {
         )
         .with_sampling(Some(VideoSamplingInfo {
             source_fps: 2.0,
-            frame_indices: (0..frames).collect(),
+            frame_indices: (0..count).collect(),
         })),
     )
 }
@@ -123,15 +137,8 @@ async fn video_prompt_and_features_match_python_for_both_temporal_sizes() {
         let prepared = prepare_video(&info, clip(2), ModelDtype::Float32, None).await.unwrap();
         let ids: Vec<u32> = prepared.replacements[0].tokens.iter().map(|&n| n as u32).collect();
         let text = info.context.tokenizer().decode(&ids, false).unwrap();
-        let visual = (0..16)
-            .map(|i| {
-                format!(
-                    "{}{}",
-                    "<img>".repeat(16),
-                    if i == 15 { "</img>" } else { "<image_break>" }
-                )
-            })
-            .collect::<String>();
+        let row = "<img>".repeat(16);
+        let visual = format!("{}{row}</img>", format!("{row}<image_break>").repeat(15));
         let expected = if t == 1 {
             format!(
                 "This is a video:\nFrame 1 sampled at 0.00 seconds: {visual}\nFrame 2 sampled at 0.50 seconds: {visual}\n"
@@ -160,17 +167,6 @@ async fn video_prompt_and_features_match_python_for_both_temporal_sizes() {
         let mask = range.is_embed.as_ref().unwrap().data.as_raw_view().unwrap();
         assert_eq!(mask.iter().filter(|&&v| v == 1).count(), 512 / t);
         assert_eq!(mask.len(), ids.len());
-    }
-}
-
-#[tokio::test]
-async fn video_pads_short_clips_and_caps_long_clips() {
-    let info = info(2, 56);
-    for (n, expected) in [(1, 2), (3, 2), (35, 16)] {
-        let prepared = prepare_video(&info, clip(n), ModelDtype::BFloat16, None).await.unwrap();
-        let frames = video_pixels(&prepared);
-        assert_eq!(frames.len(), expected);
-        assert_eq!(tensor(&frames[0]).dtype.as_str(), "bfloat16");
     }
 }
 
@@ -288,133 +284,66 @@ fn legacy_video_marker_is_stable_at_chat_boundaries() {
     );
 }
 
+/// Borrowed and materialized clips must match serial transforms, including concurrent requests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn parallel_video_preprocessing_preserves_serial_frame_payloads() {
-    for (t, count) in [(1, 6), (2, 6), (2, 1)] {
+async fn video_buffers_and_concurrency_preserve_serial_payloads() {
+    for t in [1, 2] {
         let info = info(t, 56);
         let processor =
             Processor::new(&info.context.config, &PreProcessorConfig::default()).unwrap();
-        let frames: Vec<_> = (0..count)
-            .map(|i| {
-                DynamicImage::ImageRgb8(RgbImage::from_pixel(
-                    84,
-                    56,
-                    Rgb([23 * i as u8, 255 - 17 * i as u8, 31 * i as u8]),
-                ))
-            })
-            .collect();
-        let indices = if count == 1 {
-            vec![0, 0]
-        } else {
-            (0..count).collect()
-        };
-        let expected: Vec<_> = indices
-            .iter()
-            .map(|&i| {
-                let pixels = processor.preprocess(&frames[i], true).unwrap();
-                rmp_serde::to_vec(&pixels.into_wire(ModelDtype::BFloat16).unwrap()).unwrap()
-            })
-            .collect();
-        let clip = Arc::new(
-            VideoClip::new_with_sample_fps(
-                frames,
-                bytes::Bytes::new(),
-                VideoSource::InlineBytes,
-                "ordered-video".into(),
-                3.0,
-            )
-            .with_sampling(Some(VideoSamplingInfo {
-                source_fps: 3.0,
-                frame_indices: (0..count).map(|i| 3 * i + 1).collect(),
-            })),
-        );
-        let results = futures::future::join_all(
-            (0..4).map(|_| prepare_video(&info, Arc::clone(&clip), ModelDtype::BFloat16, None)),
-        )
-        .await;
-        for result in results {
-            let prepared = result.unwrap();
-            let Some(MmKwargValue::List(frames)) =
-                &prepared.items[0].data["pixel_values_videos"].data
-            else {
-                panic!("video must retain a ragged frame list")
+        for count in [1, 3, 6, 18, 35] {
+            let rgb = clip(count);
+            let images = rgb.materialized_frames().unwrap().into_owned();
+            let owned = Arc::new(VideoClip {
+                frames: images.clone(),
+                rgb_video: None,
+                ..(*rgb).clone()
+            });
+            let selected = match (t, count) {
+                (2, 1) => vec![0, 0],
+                (2, 3) => vec![0, 2],
+                (_, 18 | 35) => (0..16).map(|i| i * (count - 1) / 15).collect(),
+                _ => (0..count).collect(),
             };
-            let actual: Vec<_> = frames.iter().map(|v| rmp_serde::to_vec(v).unwrap()).collect();
-            assert_eq!(actual, expected);
-            let Some(MmKwargValue::Tensor(times)) =
-                &prepared.items[0].data["video_timestamps"].data
-            else {
-                panic!("video must retain timestamps")
-            };
-            let expected_times: Vec<_> = indices.iter().map(|&i| i as f64 + 1.0 / 3.0).collect();
-            let expected_times = vllm_engine_core_client::protocol::tensor::WireTensor::from_raw(
-                vllm_engine_core_client::protocol::dtype::TensorDtype::F64,
-                vec![indices.len()],
-                expected_times.into_iter().flat_map(f64::to_ne_bytes).collect(),
-            );
-            assert_eq!(
-                rmp_serde::to_vec(times).unwrap(),
-                rmp_serde::to_vec(&expected_times).unwrap()
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn borrowed_rgb_video_matches_materialized_frames() {
-    use llm_multimodal::types::{DecodedRgbFrame, DecodedRgbVideo};
-
-    for t in [1, 2] {
-        for count in [1, 3, 18] {
-            let (width, height) = (84, 56);
-            let frame_len = width * height * 3;
-            let bytes = (0..count * frame_len)
-                .map(|i| ((i * 37 + i / frame_len * 23) % 256) as u8)
-                .collect::<Vec<_>>();
-            let rgb = VideoClip::new_rgb_with_sample_fps(
-                DecodedRgbVideo::new(
-                    bytes.into(),
-                    (0..count)
-                        .map(|i| DecodedRgbFrame {
-                            width: width as u32,
-                            height: height as u32,
-                            offset: i * frame_len,
-                            len: frame_len,
-                        })
-                        .collect(),
-                ),
-                bytes::Bytes::new(),
-                VideoSource::InlineBytes,
-                "video".into(),
-                2.0,
-            )
-            .with_sampling(Some(VideoSamplingInfo {
-                source_fps: 30.0,
-                frame_indices: (0..count).map(|i| i * 15).collect(),
-            }));
-            let images = VideoClip::new_with_sample_fps(
-                rgb.materialized_frames().unwrap().into_owned(),
-                bytes::Bytes::new(),
-                VideoSource::InlineBytes,
-                "video".into(),
-                2.0,
-            )
-            .with_sampling(rgb.sampling.clone());
-            let model = info(t, 56);
             for dtype in [
                 ModelDtype::Float32,
                 ModelDtype::BFloat16,
                 ModelDtype::Float16,
             ] {
-                let prepare =
-                    async |clip| prepare_video(&model, Arc::new(clip), dtype, None).await.unwrap();
-                let borrowed = prepare(rgb.clone()).await;
-                let materialized = prepare(images.clone()).await;
+                let expected: Vec<_> = selected
+                    .iter()
+                    .map(|&i| {
+                        processor.preprocess(&images[i], true).unwrap().into_wire(dtype).unwrap()
+                    })
+                    .collect();
+                let baseline = prepare_video(&info, Arc::clone(&owned), dtype, None).await.unwrap();
+                assert_eq!(video_pixels(&baseline), expected);
+                let times =
+                    tensor(baseline.items[0].data["video_timestamps"].data.as_ref().unwrap());
                 assert_eq!(
-                    borrowed.replacements[0].tokens,
-                    materialized.replacements[0].tokens
+                    times.data.as_raw_view().unwrap().as_ref(),
+                    selected
+                        .iter()
+                        .flat_map(|&i| (i as f64 / 2.0).to_ne_bytes())
+                        .collect::<Vec<_>>()
                 );
-                assert_eq!(borrowed.items[0].data, materialized.items[0].data);
+                let results = futures::future::join_all((0..4).map(|i| {
+                    prepare_video(
+                        &info,
+                        Arc::clone(if i % 2 == 0 { &rgb } else { &owned }),
+                        dtype,
+                        None,
+                    )
+                }))
+                .await;
+                for result in results {
+                    let actual = result.unwrap();
+                    assert_eq!(
+                        actual.replacements[0].tokens,
+                        baseline.replacements[0].tokens
+                    );
+                    assert_eq!(actual.items[0].data, baseline.items[0].data);
+                }
             }
         }
     }

@@ -56,12 +56,63 @@ impl PreparedVisionSpec for Spec {
     ) -> Result<()> {
         let tokenizer_config =
             files.config.and_then(|p| p.parent()).map(|p| p.join("tokenizer_config.json"));
-        resolve_media_tokens(
-            &mut context.config,
-            files.processor_config,
-            tokenizer_config.as_deref(),
-            context.tokenizer.0.as_ref(),
-        )
+        let config = &mut context.config;
+        let tokenizer = context.tokenizer.0.as_ref();
+        let read = |path: Option<&std::path::Path>| -> Value {
+            path.and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|t| vllm_tokenizer::parse_checkpoint_json(&t).ok())
+                .unwrap_or(Value::Null)
+        };
+        let sources = [
+            read(files.processor_config),
+            read(tokenizer_config.as_deref()),
+        ];
+        let named = |key: &str| -> Option<String> {
+            sources.iter().find_map(|c| {
+                let v = c.get(key)?;
+                v.as_str()
+                    .or_else(|| v.get("content").and_then(Value::as_str))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        };
+        let mut tokens = serde_json::Map::new();
+        let mut missing = Vec::new();
+        for (key, legacy) in LEGACY_IMAGE_TOKENS {
+            let spelling = match named(key) {
+                Some(name) => name,
+                None if key == "image_token" => config
+                    .get("image_token_id")
+                    .and_then(Value::as_u64)
+                    .and_then(|id| tokenizer.id_to_token(id as u32))
+                    .unwrap_or_else(|| legacy.to_owned()),
+                None => legacy.to_owned(),
+            };
+            if tokenizer.token_to_id(&spelling).is_none() {
+                missing.push(format!("{key}={spelling:?}"));
+            }
+            tokens.insert(key.to_owned(), Value::String(spelling));
+        }
+        if !missing.is_empty() {
+            bail_multimodal!(
+                "Nemotron4: the tokenizer has no {}. Name the tokenizer's image tokens in \
+             processor_config.json.",
+                missing.join(", ")
+            );
+        }
+        // Legacy `<video>` is ordinary text in some tokenizers. Use a special marker
+        // already present in the vocabulary so adjacent chat text cannot merge it away.
+        let video = VIDEO_TOKENS
+            .iter()
+            .find(|token| tokenizer.token_to_id(token).is_some())
+            .copied()
+            .map(str::to_owned)
+            .unwrap_or_else(|| tokens["image_break_token"].as_str().unwrap().to_owned());
+        tokens.insert("video_token".to_owned(), Value::String(video));
+        if let Value::Object(c) = config {
+            c.insert(MEDIA_TOKENS_KEY.to_owned(), Value::Object(tokens));
+        }
+        Ok(())
     }
 
     fn processor(
@@ -84,87 +135,18 @@ const LEGACY_IMAGE_TOKENS: [(&str, &str); 3] = [
 ];
 const VIDEO_TOKENS: [&str; 2] = ["<nemo:video>", "<video>"];
 
-/// Resolve media token spellings and record them in `config` for the spec: each named by
-/// `processor_config.json`, else `tokenizer_config.json`; an unnamed image token is the token with
-/// config.json's `image_token_id`, unnamed break and end tokens keep their old names, and an
-/// video marker uses a dedicated video token when available, else an image-break
-/// sentinel that is replaced before the prompt reaches the engine.
-fn resolve_media_tokens(
-    config: &mut Value,
-    processor_config: Option<&std::path::Path>,
-    tokenizer_config: Option<&std::path::Path>,
-    tokenizer: &dyn vllm_text::tokenizer::Tokenizer,
-) -> Result<()> {
-    let read = |path: Option<&std::path::Path>| -> Value {
-        path.and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| vllm_tokenizer::parse_checkpoint_json(&t).ok())
-            .unwrap_or(Value::Null)
-    };
-    let sources = [read(processor_config), read(tokenizer_config)];
-    let named = |key: &str| -> Option<String> {
-        sources.iter().find_map(|c| {
-            let v = c.get(key)?;
-            v.as_str()
-                .or_else(|| v.get("content").and_then(Value::as_str))
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-    };
-    let mut tokens = serde_json::Map::new();
-    let mut missing = Vec::new();
-    for (key, legacy) in LEGACY_IMAGE_TOKENS {
-        let spelling = match named(key) {
-            Some(name) => name,
-            None if key == "image_token" => config
-                .get("image_token_id")
-                .and_then(Value::as_u64)
-                .and_then(|id| tokenizer.id_to_token(id as u32))
-                .unwrap_or_else(|| legacy.to_owned()),
-            None => legacy.to_owned(),
-        };
-        if tokenizer.token_to_id(&spelling).is_none() {
-            missing.push(format!("{key}={spelling:?}"));
-        }
-        tokens.insert(key.to_owned(), Value::String(spelling));
-    }
-    if !missing.is_empty() {
-        bail_multimodal!(
-            "Nemotron4: the tokenizer has no {}. Name the tokenizer's image tokens in \
-             processor_config.json.",
-            missing.join(", ")
-        );
-    }
-    // Legacy `<video>` is ordinary text in some tokenizers. Use a special marker
-    // already present in the vocabulary so adjacent chat text cannot merge it away.
-    let video = VIDEO_TOKENS
-        .iter()
-        .find(|token| tokenizer.token_to_id(token).is_some())
-        .copied()
-        .map(str::to_owned)
-        .unwrap_or_else(|| tokens["image_break_token"].as_str().unwrap().to_owned());
-    tokens.insert("video_token".to_owned(), Value::String(video));
-    if let Value::Object(c) = config {
-        c.insert(MEDIA_TOKENS_KEY.to_owned(), Value::Object(tokens));
-    }
-    Ok(())
-}
-
 /// A resolved media token's spelling (the legacy one when the config was not resolved).
-fn media_token(metadata: &ModelMetadata, key: &str) -> String {
+fn media_token<'a>(metadata: &'a ModelMetadata<'_>, key: &str) -> &'a str {
     metadata
         .config
         .get(MEDIA_TOKENS_KEY)
-        .and_then(|t| t.get(key))
+        .and_then(|tokens| tokens.get(key))
         .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            match key {
-                "image_token" => "<img>",
-                "image_break_token" => "<image_break>",
-                "image_end_token" => "</img>",
-                _ => "<video>",
-            }
-            .to_owned()
+        .unwrap_or(match key {
+            "image_token" => "<img>",
+            "image_break_token" => "<image_break>",
+            "image_end_token" => "</img>",
+            _ => "<video>",
         })
 }
 
@@ -178,11 +160,11 @@ impl ModelProcessorSpec for Spec {
     }
 
     fn placeholder_token(&self, metadata: &ModelMetadata) -> RegistryResult<String> {
-        Ok(media_token(metadata, "image_token"))
+        Ok(media_token(metadata, "image_token").to_owned())
     }
 
     fn placeholder_token_id(&self, metadata: &ModelMetadata) -> RegistryResult<TokenId> {
-        metadata.token_id(&media_token(metadata, "image_token"))
+        metadata.token_id(media_token(metadata, "image_token"))
     }
 
     fn placeholder_token_for(
@@ -192,7 +174,7 @@ impl ModelProcessorSpec for Spec {
     ) -> RegistryResult<String> {
         match modality {
             Modality::Image => self.placeholder_token(metadata),
-            Modality::Video => Ok(media_token(metadata, "video_token")),
+            Modality::Video => Ok(media_token(metadata, "video_token").to_owned()),
             _ => Err(ModelRegistryError::UnsupportedModality {
                 spec: self.name(),
                 modality,
@@ -230,28 +212,13 @@ impl ModelProcessorSpec for Spec {
 
     fn prompt_replacements(
         &self,
-        metadata: &ModelMetadata,
-        preprocessed: &PreprocessedEncoderInputs,
+        _: &ModelMetadata,
+        _: &PreprocessedEncoderInputs,
     ) -> RegistryResult<Vec<PromptReplacement>> {
-        let patch = metadata.config_u32(&["vision_config", "patch_size"]).unwrap_or(14);
-        let merge = metadata.config_u32(&["spatial_merge_size"]).unwrap_or(2);
-        let multiple = patch.checked_mul(merge).filter(|&value| value > 0).ok_or_else(|| {
-            ModelRegistryError::MissingConfigField {
-                field: "positive vision patch_size * spatial_merge_size".to_owned(),
-            }
-        })?;
-        let tokens = ImageTokens::new(metadata)?;
-        Ok(preprocessed
-            .item_sizes
-            .iter()
-            .map(|&(height, width)| {
-                replacement(
-                    Modality::Image,
-                    &tokens.marker,
-                    tokens.for_image(height as usize, width as usize, multiple as usize),
-                )
-            })
-            .collect())
+        Err(ModelRegistryError::UnsupportedModality {
+            spec: self.name(),
+            modality: Modality::Image,
+        })
     }
 }
 
@@ -265,11 +232,11 @@ struct ImageTokens {
 
 impl ImageTokens {
     fn new(metadata: &ModelMetadata) -> RegistryResult<Self> {
-        let marker = media_token(metadata, "image_token");
+        let marker = media_token(metadata, "image_token").to_owned();
         Ok(Self {
             image: metadata.token_id(&marker)?,
-            row_end: metadata.token_id(&media_token(metadata, "image_break_token"))?,
-            end: metadata.token_id(&media_token(metadata, "image_end_token"))?,
+            row_end: metadata.token_id(media_token(metadata, "image_break_token"))?,
+            end: metadata.token_id(media_token(metadata, "image_end_token"))?,
             marker,
         })
     }
@@ -288,10 +255,6 @@ impl ImageTokens {
         }
         result
     }
-}
-
-fn replacement(modality: Modality, marker: &str, tokens: Vec<TokenId>) -> PromptReplacement {
-    PromptReplacement::sequence(modality, marker, tokens)
 }
 
 #[derive(Clone)]
@@ -319,21 +282,12 @@ struct Pixels {
 
 impl Pixels {
     fn into_wire(self, dtype: ModelDtype) -> Result<MmKwargValue> {
-        use vllm_engine_core_client::protocol::tensor::WireTensor;
-        let shape = vec![3, self.height, self.width];
-        let tensor = match dtype {
-            ModelDtype::Float32 => WireTensor::from_f32(shape, self.values),
-            ModelDtype::Float16 => WireTensor::from_f16(
-                shape,
-                self.values.into_iter().map(half::f16::from_f32).collect(),
-            ),
-            ModelDtype::BFloat16 => WireTensor::from_bf16(
-                shape,
-                self.values.into_iter().map(half::bf16::from_f32).collect(),
-            ),
-        }
-        .map_err(crate::error::Error::Multimodal)?;
-        Ok(MmKwargValue::Tensor(tensor))
+        crate::multimodal::tensor::float_tensor(
+            self.values,
+            vec![3, self.height, self.width],
+            dtype,
+        )
+        .map(MmKwargValue::Tensor)
     }
 }
 
@@ -387,22 +341,13 @@ impl Processor {
         if !keep_aspect && target.isqrt().pow(2) != target {
             bail_multimodal!("video_target_num_patches must be square");
         }
-        let stats = |value: &Option<Vec<f64>>, default: [f32; 3]| -> Result<[f32; 3]> {
-            match value {
-                None => Ok(default),
-                Some(v) if v.len() == 3 && v.iter().all(|n| n.is_finite()) => {
-                    Ok([v[0] as f32, v[1] as f32, v[2] as f32])
-                }
-                _ => Err(multimodal!(
-                    "image_mean and image_std must contain three finite values"
-                )),
+        for values in [&preprocessor.image_mean, &preprocessor.image_std].into_iter().flatten() {
+            if values.len() != 3 || values.iter().any(|v| !v.is_finite()) {
+                bail_multimodal!("image_mean and image_std must contain three finite values");
             }
-        };
-        let mean = stats(
-            &preprocessor.image_mean,
-            [0.48145466, 0.4578275, 0.40821073],
-        )?;
-        let std = stats(&preprocessor.image_std, [0.26862954, 0.2613026, 0.2757771])?;
+        }
+        let mean = preprocessor.get_image_mean().map(|v| v as f32);
+        let std = preprocessor.get_image_std().map(|v| v as f32);
         if std.contains(&0.0) {
             bail_multimodal!("image_std must be nonzero");
         }
@@ -515,160 +460,6 @@ impl Processor {
         })
     }
 
-    async fn prepare_images(
-        &self,
-        frames: Vec<Arc<ImageFrame>>,
-        mm_hashes: Vec<String>,
-        context: &MultimodalModelContext,
-        dtype: ModelDtype,
-    ) -> Result<(Vec<PromptReplacement>, Vec<PreparedItem>)> {
-        let processor = self.clone();
-        let processed = tokio::task::spawn_blocking(move || {
-            frames
-                .into_iter()
-                .map(|frame| {
-                    let pixels = processor.preprocess(frame.image()?, false)?;
-                    Ok(((pixels.height, pixels.width), pixels.into_wire(dtype)?))
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .await
-        .map_err(|error| multimodal!("Nemotron4 image preprocessing task failed: {error}"))??;
-        let tokens = ImageTokens::new(&context.metadata())?;
-        let mut replacements = Vec::with_capacity(processed.len());
-        let mut items = Vec::with_capacity(processed.len());
-        for (((height, width), pixels), mm_hash) in izip!(processed, mm_hashes) {
-            replacements.push(replacement(
-                Modality::Image,
-                &tokens.marker,
-                tokens.for_image(height, width, self.multiple),
-            ));
-            items.push(item("pixel_values", pixels, mm_hash));
-        }
-        Ok((replacements, items))
-    }
-
-    async fn prepare_video(
-        &self,
-        clip: Arc<VideoClip>,
-        mm_hash: String,
-        context: &MultimodalModelContext,
-        dtype: ModelDtype,
-    ) -> Result<(PromptReplacement, PreparedItem)> {
-        let processor = self.clone();
-        let processed = tokio::task::spawn_blocking(move || {
-            let rgb_frames = clip
-                .rgb_video()
-                .map(|video| video.frame_refs())
-                .transpose()
-                .map_err(|error| multimodal!("{error}"))?;
-            let frame_count = rgb_frames.as_ref().map_or_else(|| clip.frames().len(), Vec::len);
-            if frame_count == 0 {
-                bail_multimodal!("Nemotron Shortcut requires at least one video frame");
-            }
-            let t = processor.temporal_patch_size;
-            let count = (frame_count.min(16) / t * t).max(frame_count.min(t));
-            let mut indices: Vec<_> = (0..count)
-                .map(|i| {
-                    if count == 1 {
-                        0
-                    } else {
-                        i * (frame_count - 1) / (count - 1)
-                    }
-                })
-                .collect();
-            while !indices.len().is_multiple_of(t) {
-                indices.push(*indices.last().unwrap());
-            }
-            let process_frame = |i: usize| {
-                let time = clip
-                    .sampling
-                    .as_ref()
-                    .and_then(|s| s.frame_indices.get(i).map(|&n| n as f64 / s.source_fps))
-                    .unwrap_or(i as f64);
-                let pixels = if let Some(frames) = &rgb_frames {
-                    let frame = &frames[i];
-                    processor.preprocess_rgb(
-                        frame.data,
-                        frame.height as usize,
-                        frame.width as usize,
-                        true,
-                    )?
-                } else {
-                    processor.preprocess(&clip.frames()[i], true)?
-                };
-                Ok((
-                    (pixels.height, pixels.width),
-                    pixels.into_wire(dtype)?,
-                    time,
-                ))
-            };
-            if indices.len() == 1 {
-                indices.into_iter().map(process_frame).collect::<Result<Vec<_>>>()
-            } else {
-                // Indexed collection retains temporal order, including padded frames.
-                video_resize_pool()?.install(|| {
-                    indices.into_par_iter().map(process_frame).collect::<Result<Vec<_>>>()
-                })
-            }
-        })
-        .await
-        .map_err(|error| multimodal!("video preprocessing task failed: {error}"))??;
-        let tokens = ImageTokens::new(&context.metadata())?;
-        let t = self.temporal_patch_size;
-        let times: Vec<_> = processed.iter().map(|(_, _, time)| *time).collect();
-        let mut prompt = Vec::new();
-        for (i, group) in processed.chunks(t).enumerate() {
-            let labels = group
-                .iter()
-                .enumerate()
-                .map(|(offset, (_, _, time))| {
-                    let label = if offset == 0 { "Frame" } else { "frame" };
-                    format!(
-                        "{label} {} sampled at {time:.2} seconds",
-                        i * t + offset + 1
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" and ");
-            let prefix = format!(
-                "{}{labels}: ",
-                if i == 0 { "This is a video:\n" } else { "\n" }
-            );
-            prompt.extend(
-                context.tokenizer().encode(&prefix, false)?.into_iter().map(|n| n as TokenId),
-            );
-            let (height, width) = group[0].0;
-            if group.iter().any(|(size, _, _)| *size != (height, width)) {
-                bail_multimodal!("all frames of a tubelet must have one shape");
-            }
-            prompt.extend(tokens.for_image(height, width, self.multiple));
-        }
-        prompt.extend(context.tokenizer().encode("\n", false)?.into_iter().map(|n| n as TokenId));
-        let pixels = processed.into_iter().map(|(_, pixels, _)| pixels).collect();
-        let mut item = item("pixel_values_videos", MmKwargValue::List(pixels), mm_hash);
-        let timestamps = vllm_engine_core_client::protocol::tensor::WireTensor::from_raw(
-            vllm_engine_core_client::protocol::dtype::TensorDtype::F64,
-            vec![times.len()],
-            times.into_iter().flat_map(f64::to_ne_bytes).collect(),
-        );
-        item.data.insert(
-            "video_timestamps".to_owned(),
-            MmFieldElem {
-                data: Some(MmKwargValue::Tensor(timestamps)),
-                field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
-            },
-        );
-        Ok((
-            replacement(
-                Modality::Video,
-                &media_token(&context.metadata(), "video_token"),
-                prompt,
-            ),
-            item,
-        ))
-    }
-
     fn video_size(&self, height: usize, width: usize) -> Result<(usize, usize)> {
         let side = (self.video_target_patches.isqrt() / self.merge * self.merge).max(self.merge);
         let (h, w) = if self.video_keep_aspect {
@@ -723,23 +514,160 @@ impl PreparedVisionProcessor for Processor {
     fn prepare_images<'a>(
         &'a self,
         frames: Vec<Arc<ImageFrame>>,
-        hashes: Vec<String>,
+        mm_hashes: Vec<String>,
         context: &'a MultimodalModelContext,
         dtype: ModelDtype,
     ) -> BoxFuture<'a, Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>> {
-        Box::pin(Processor::prepare_images(
-            self, frames, hashes, context, dtype,
-        ))
+        Box::pin(async move {
+            let processor = self.clone();
+            let processed = tokio::task::spawn_blocking(move || {
+                frames
+                    .into_iter()
+                    .map(|frame| {
+                        let pixels = processor.preprocess(frame.image()?, false)?;
+                        Ok(((pixels.height, pixels.width), pixels.into_wire(dtype)?))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await
+            .map_err(|error| multimodal!("Nemotron4 image preprocessing task failed: {error}"))??;
+            let tokens = ImageTokens::new(&context.metadata())?;
+            let mut replacements = Vec::with_capacity(processed.len());
+            let mut items = Vec::with_capacity(processed.len());
+            for (((height, width), pixels), mm_hash) in izip!(processed, mm_hashes) {
+                replacements.push(PromptReplacement::sequence(
+                    Modality::Image,
+                    &tokens.marker,
+                    tokens.for_image(height, width, self.multiple),
+                ));
+                items.push(item("pixel_values", pixels, mm_hash));
+            }
+            Ok((replacements, items))
+        })
     }
 
     fn prepare_video<'a>(
         &'a self,
         clip: Arc<VideoClip>,
-        hash: String,
+        mm_hash: String,
         context: &'a MultimodalModelContext,
         dtype: ModelDtype,
     ) -> BoxFuture<'a, Result<(PromptReplacement, PreparedItem)>> {
-        Box::pin(Processor::prepare_video(self, clip, hash, context, dtype))
+        Box::pin(async move {
+            let processor = self.clone();
+            let processed = tokio::task::spawn_blocking(move || {
+                let rgb_frames = clip
+                    .rgb_video()
+                    .map(|video| video.frame_refs())
+                    .transpose()
+                    .map_err(|error| multimodal!("{error}"))?;
+                let frame_count = rgb_frames.as_ref().map_or_else(|| clip.frames().len(), Vec::len);
+                if frame_count == 0 {
+                    bail_multimodal!("Nemotron Shortcut requires at least one video frame");
+                }
+                let t = processor.temporal_patch_size;
+                let count = (frame_count.min(16) / t * t).max(frame_count.min(t));
+                let mut indices: Vec<_> = (0..count)
+                    .map(|i| {
+                        if count == 1 {
+                            0
+                        } else {
+                            i * (frame_count - 1) / (count - 1)
+                        }
+                    })
+                    .collect();
+                while !indices.len().is_multiple_of(t) {
+                    indices.push(*indices.last().unwrap());
+                }
+                let process_frame = |i: usize| {
+                    let time = clip
+                        .sampling
+                        .as_ref()
+                        .and_then(|s| s.frame_indices.get(i).map(|&n| n as f64 / s.source_fps))
+                        .unwrap_or(i as f64);
+                    let pixels = if let Some(frames) = &rgb_frames {
+                        let frame = &frames[i];
+                        processor.preprocess_rgb(
+                            frame.data,
+                            frame.height as usize,
+                            frame.width as usize,
+                            true,
+                        )?
+                    } else {
+                        processor.preprocess(&clip.frames()[i], true)?
+                    };
+                    Ok((
+                        (pixels.height, pixels.width),
+                        pixels.into_wire(dtype)?,
+                        time,
+                    ))
+                };
+                if indices.len() == 1 {
+                    indices.into_iter().map(process_frame).collect::<Result<Vec<_>>>()
+                } else {
+                    // Indexed collection retains temporal order, including padded frames.
+                    video_resize_pool()?.install(|| {
+                        indices.into_par_iter().map(process_frame).collect::<Result<Vec<_>>>()
+                    })
+                }
+            })
+            .await
+            .map_err(|error| multimodal!("video preprocessing task failed: {error}"))??;
+            let tokens = ImageTokens::new(&context.metadata())?;
+            let t = self.temporal_patch_size;
+            let times: Vec<_> = processed.iter().map(|(_, _, time)| *time).collect();
+            let mut prompt = Vec::new();
+            for (i, group) in processed.chunks(t).enumerate() {
+                let labels = group
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, (_, _, time))| {
+                        let label = if offset == 0 { "Frame" } else { "frame" };
+                        format!(
+                            "{label} {} sampled at {time:.2} seconds",
+                            i * t + offset + 1
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                let prefix = format!(
+                    "{}{labels}: ",
+                    if i == 0 { "This is a video:\n" } else { "\n" }
+                );
+                prompt.extend(
+                    context.tokenizer().encode(&prefix, false)?.into_iter().map(|n| n as TokenId),
+                );
+                let (height, width) = group[0].0;
+                if group.iter().any(|(size, _, _)| *size != (height, width)) {
+                    bail_multimodal!("all frames of a tubelet must have one shape");
+                }
+                prompt.extend(tokens.for_image(height, width, self.multiple));
+            }
+            prompt
+                .extend(context.tokenizer().encode("\n", false)?.into_iter().map(|n| n as TokenId));
+            let pixels = processed.into_iter().map(|(_, pixels, _)| pixels).collect();
+            let mut item = item("pixel_values_videos", MmKwargValue::List(pixels), mm_hash);
+            let timestamps = vllm_engine_core_client::protocol::tensor::WireTensor::from_raw(
+                vllm_engine_core_client::protocol::dtype::TensorDtype::F64,
+                vec![times.len()],
+                times.into_iter().flat_map(f64::to_ne_bytes).collect(),
+            );
+            item.data.insert(
+                "video_timestamps".to_owned(),
+                MmFieldElem {
+                    data: Some(MmKwargValue::Tensor(timestamps)),
+                    field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
+                },
+            );
+            Ok((
+                PromptReplacement::sequence(
+                    Modality::Video,
+                    media_token(&context.metadata(), "video_token"),
+                    prompt,
+                ),
+                item,
+            ))
+        })
     }
 
     fn validate_video_count(&self, count: usize) -> Result<()> {
