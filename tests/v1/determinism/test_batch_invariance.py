@@ -503,11 +503,14 @@ def test_gdn_prefill_split_or_resumed_from_a_hit(enable_prefix_caching):
     or not (
         current_platform.is_device_capability(90)
         or (
-            current_platform.is_device_capability_family(100)
+            (
+                current_platform.is_device_capability_family(100)
+                or current_platform.is_device_capability_family(120)
+            )
             and current_platform.get_cuda_runtime_major() >= 13
         )
     ),
-    reason="FlashInfer GDN prefill under batch invariance: SM90, SM10.x",
+    reason="FlashInfer GDN prefill under batch invariance: SM90, SM10.x, SM12.x",
 )
 def test_gdn_long_prefill_whole_vs_chunked():
     """A 9000-token prompt prefilled in one step, where FlashInfer's

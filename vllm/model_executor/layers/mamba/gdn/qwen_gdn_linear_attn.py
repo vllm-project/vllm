@@ -510,8 +510,7 @@ def _resolve_gdn_prefill_backend(
         and current_platform.get_cuda_runtime_major() >= 13
     ):
         # The in-tree CuteDSL kernel targets SM100/SM110 only, so it stays off here.
-        # Batch invariance is validated on SM90 and SM10.x FlashInfer only.
-        supports_flashinfer = head_v_dim == 128 and not envs.VLLM_BATCH_INVARIANT
+        supports_flashinfer = head_v_dim == 128
 
     if backend in ["flashinfer", "auto"] and supports_flashinfer:
         return backend, "flashinfer"
