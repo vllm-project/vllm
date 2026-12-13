@@ -39,7 +39,7 @@ A follow-up turn can resume there only if every group has the state it needs, in
 
 ### Checkpoint eviction
 
-With sparse retention, vLLM prefers to reclaim older checkpoints before the most recent turn and its immediate predecessor. This gives a retry that changes the last turn a chance to reuse the previous one. Branch points also get priority because several continuations may reuse them.
+With sparse retention, vLLM prefers to reclaim older checkpoints before the most recent turn and its immediate predecessor. This gives a retry that changes the last turn a chance to reuse the previous one. Branch points also get priority because several continuations may reuse them. If only checkpoints of running requests remain, vLLM first reclaims their idle states, then those of the nearest branch points, whose continuations keep the shared history.
 
 vLLM uses free blocks before evicting cached prefixes. When it retires a checkpoint, blocks needed by other checkpoints remain available for reuse. Under pressure, it can also release a previous decode state retained for a future turn once the running request and any transfers no longer need it. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
 

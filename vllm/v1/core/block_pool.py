@@ -327,65 +327,40 @@ class CheckpointCache:
     def evict(self, num_blocks: int) -> list[KVCacheBlock]:
         """Retire whole checkpoints until at least num_blocks are available."""
         released: list[KVCacheBlock] = []
-        deferred_live: list[BlockHash] = []
+        live: list[BlockHash] = []
 
-        def _drain_idle() -> None:
+        def drain(defer_live: bool) -> None:
             while len(released) < num_blocks and self.eviction_order:
                 key, _ = self.eviction_order.popitem(last=False)
                 if isinstance(key, int):
                     released.append(self.blocks[key])
-                    continue
-                node = self.nodes[key]
-                if self._is_live_leaf(node):
-                    deferred_live.append(key)
-                    continue
-                released.extend(self._evict(key))
-
-        # Tier 1: drain all idle blocks and idle checkpoints, including idle
-        # ancestors newly unlocked by retiring their descendants.
-        _drain_idle()
-
-        # Tier 2: retire live leaves only when they actually release an idle
-        # detached state (e.g. a superseded prompt Mamba state), then drain any
-        # ancestors unlocked by those retirements.
-        if len(released) < num_blocks and deferred_live:
-            kept: list[BlockHash] = []
-            for key in deferred_live:
-                if len(released) < num_blocks and key in self.nodes:
-                    node = self.nodes[key]
-                    if self._has_idle_released_block(node):
-                        released.extend(self._evict(key))
-                        continue
-                kept.append(key)
-            deferred_live = kept
-            _drain_idle()
-
-        # Tier 3: reclaim idle detached states on branch nodes directly without
-        # destroying their live children (children inherit shared history).
-        if len(released) < num_blocks:
-            for key in list(self.nodes):
-                if len(released) >= num_blocks:
-                    break
-                node = self.nodes.get(key)
-                if (
-                    node is not None
-                    and len(node.children) > 1
-                    and self._has_idle_released_block(node)
-                ):
+                elif defer_live and self._is_live_leaf(self.nodes[key]):
+                    live.append(key)
+                else:
                     released.extend(self._evict(key))
 
-        # Re-queue surviving live leaves in LRU order.
-        for key in deferred_live:
-            if key in self.nodes and key not in self.eviction_order:
+        drain(defer_live=bool(self.live_groups))
+        # Only live leaves and their branch ancestors remain. Running requests
+        # hold most of a live leaf, so reclaim its idle state first.
+        for key in live:
+            if len(released) < num_blocks and self._has_idle_released_block(
+                self.nodes[key]
+            ):
+                released.extend(self._evict(key))
+        drain(defer_live=True)
+        # Then the nearest branches, which fewer continuations share, keeping
+        # the live leaves that inherit their history.
+        for key in live:
+            parent = self.nodes[key].parent if key in self.nodes else None
+            while parent is not None and len(released) < num_blocks:
+                node = self.nodes[parent]
+                if self._has_idle_released_block(node):
+                    released.extend(self._evict(parent))
+                parent = node.parent
+        for key in live:
+            if key in self.nodes:
                 self.eviction_order[key] = None
-
-        # Tier 4: defensive fallback so get_new_blocks always makes progress.
-        while len(released) < num_blocks:
-            key, _ = self.eviction_order.popitem(last=False)
-            if isinstance(key, int):
-                released.append(self.blocks[key])
-                continue
-            released.extend(self._evict(key))
+        drain(defer_live=False)
         return released
 
     def clear(self) -> None:
@@ -432,8 +407,8 @@ class CheckpointCache:
             elif len(parent.children) > 1:
                 self.eviction_order.pop(node.parent, None)
 
-        # Only invalidation can remove a branch. The earliest child inherits
-        # the widest window, so only the other children need extra references.
+        # The earliest child inherits the widest window, so only the other
+        # children of a branch need extra references.
         if len(node.children) > 1:
             earliest = min(node.children, key=lambda k: self.nodes[k].num_tokens)
         for child_hash in node.children:
@@ -956,7 +931,8 @@ class BlockPool:
                     # A detached state can be released before the completed
                     # forward registers its checkpoint.
                     if (
-                        not evict_first
+                        self.checkpoint_cache.detached_groups
+                        and not evict_first
                         and block.block_hash is not None
                         and self.is_block_unmaterialized(block)
                         and get_group_id(block.block_hash)
