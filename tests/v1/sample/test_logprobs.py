@@ -1870,6 +1870,8 @@ def test_multimodal_oov_prompt_logprobs(vllm_runner, llava_oov_model_path: str) 
         max_num_seqs=1,
         enable_prefix_caching=False,
         enforce_eager=True,
+        # The module-scoped vllm_model fixture may still hold 40% of the GPU.
+        gpu_memory_utilization=0.1,
         kv_cache_memory_bytes=16 << 20,
     ) as model:
         params = SamplingParams(temperature=0, max_tokens=2)
