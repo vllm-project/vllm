@@ -294,6 +294,27 @@ def test_the_publish_launch_takes_flashinfers_materialize_keywords(monkeypatch):
     assert arguments["seed"].data_ptr() == trackers.seed(0).data_ptr()
 
 
+def test_a_rebind_that_keeps_the_pools_keeps_what_warmup_built():
+    """An extensible cache rebinds its committed prefix after warmup: the
+    states keep their addresses, so the page metadata and the captured
+    materialize launch stay, and serving builds neither again (a rebuild
+    there copies to the device and captures a graph mid-step)."""
+    trackers = GdpReplayTrackers()
+    trackers.register("layer0")
+    pool = [torch.zeros(40, 3), torch.zeros(40, 2, 4)]
+    trackers.bind_pools(0, pool)
+    pages = trackers._page_metadata()
+    trackers._materialize_graph = graph = object()
+
+    trackers.bind_pools(0, [state[:32] for state in pool])
+    assert trackers._page_metadata() is pages
+    assert trackers._materialize_graph is graph
+
+    trackers.bind_pools(0, [state.clone() for state in pool])
+    assert trackers._page_metadata() is not pages
+    assert trackers._materialize_graph is None
+
+
 def _migrating_step(pools: bool = True):
     """Trackers before a step whose requests changed blocks, in three layers
     (two in group A, one in group B, after an attention group), with a small

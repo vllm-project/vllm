@@ -38,6 +38,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.mamba_utils import PrefixCachePublish, _memcpy_u64_tiled
 
@@ -558,6 +559,26 @@ def _block_at(table: torch.Tensor, row: int, column: int) -> int:
     return int(table[row, column]) if column >= 0 else NULL_BLOCK_ID
 
 
+def _same_blocks(
+    old: Sequence[torch.Tensor] | None, new: Sequence[torch.Tensor]
+) -> bool:
+    """Whether `new` holds `old`'s states at the same addresses and block
+    layout, in no more blocks."""
+    return (
+        old is not None
+        and len(old) == len(new)
+        and all(
+            b.data_ptr() == a.data_ptr()
+            and b.stride() == a.stride()
+            and b.shape[1:] == a.shape[1:]
+            and b.shape[0] <= a.shape[0]
+            and b.dtype == a.dtype
+            and b.device == a.device
+            for a, b in zip(old, new)
+        )
+    )
+
+
 def _capture(launch: Callable[[], None]) -> torch.cuda.CUDAGraph | None:
     """`launch` captured in a CUDA graph on a side stream, or None if it
     cannot be captured. Thread-local capture, so the engine's other threads
@@ -684,12 +705,17 @@ class GdpReplayTrackers:
         self.num_blocks = num_blocks
 
     def bind_pools(self, layer: int, kv_cache: Sequence[torch.Tensor]) -> None:
-        """Record GDP layer `layer`'s replay page. Every bind replaces it: an
-        extensible cache can move the pools."""
-        self.pools[layer] = tuple(kv_cache)
-        self._materialize_tables = None
-        self._materialize_graph = None
-        self._pages = None
+        """Record GDP layer `layer`'s replay page. What the migration and the
+        publish built from the pools (the page metadata and the captured
+        materialize launch) stays while every state keeps its address and
+        block layout, as an extensible cache's rebind to its committed prefix
+        does, so serving builds nothing warmup built; a moved pool drops it."""
+        pools = tuple(kv_cache)
+        if not _same_blocks(self.pools.get(layer), pools):
+            self._materialize_tables = None
+            self._materialize_graph = None
+            self._pages = None
+        self.pools[layer] = pools
 
     def initialize_kv_cache(self, kv_cache_config: "KVCacheConfig") -> None:
         """Record each GDP layer's KV-cache group, whose block table holds
@@ -1081,8 +1107,8 @@ class GdpReplayTrackers:
     def _layer_groups_on_device(self) -> torch.Tensor:
         """`layer_groups`, int32 on the trackers' device."""
         if self._layer_groups_device is None:
-            self._layer_groups_device = torch.tensor(
-                self.layer_groups, dtype=torch.int32, device=self.base.device
+            self._layer_groups_device = async_tensor_h2d(
+                self.layer_groups, self.base.device, torch.int32
             )
         return self._layer_groups_device
 
@@ -1221,9 +1247,9 @@ class GdpReplayTrackers:
                     sizes.append(state[0].numel() * width)
             device = self.base.device
             self._pages = (
-                torch.tensor(layers, dtype=torch.int32).to(device),
+                async_tensor_h2d(layers, device, torch.int32),
                 *(
-                    torch.tensor(values, dtype=torch.int64).to(device)
+                    async_tensor_h2d(values, device, torch.int64)
                     for values in (bases, strides, sizes)
                 ),
             )
@@ -1278,7 +1304,7 @@ class GdpReplayTrackers:
                     "GDP replay's prefix caching needs int32 block tables on "
                     "the trackers' device with contiguous rows of one stride"
                 )
-            pointers = torch.tensor(key, dtype=torch.int64).to(self.base.device)
+            pointers = async_tensor_h2d(list(key), self.base.device, torch.int64)
             self._block_table_ptrs[key] = pointers
         return pointers
 
