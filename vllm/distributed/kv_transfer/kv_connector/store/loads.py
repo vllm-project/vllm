@@ -329,7 +329,7 @@ class StoreLoadPlanner:
             mask = manager_cls.reachable_block_mask(
                 start_block=0,
                 end_block=max_tokens // block_size,
-                alignment_tokens=self._scheduler_block_size,
+                alignment_tokens=self._alignment,
                 block_size=block_size,
                 manager_config=group.manager_config,
             )

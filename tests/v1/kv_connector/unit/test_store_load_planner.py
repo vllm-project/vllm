@@ -278,6 +278,48 @@ def test_lookup_asks_only_for_blocks_a_hit_can_end_on():
     assert [key for key in store.asked if key[0] == 1] == [(1, 24, 32), (1, 56, 64)]
 
 
+@pytest.mark.parametrize(
+    ("sliding_window", "window_keys"),
+    [(16, [(1, 32, 48)]), (32, [(1, 16, 32), (1, 32, 48)])],
+)
+def test_partial_hash_hit_asks_for_the_window_blocks_it_ends_on(
+    sliding_window, window_keys
+):
+    """With hits finer than the scheduler block, a sliding window's blocks
+    before a hit that ends inside a scheduler block are asked for too."""
+    window_group = make_kv_cache_group(
+        ["layer1"],
+        _attention(16),
+        SlidingWindowManager,
+        SlidingWindowManager.config(sliding_window=sliding_window),
+    )
+    mamba_group = make_kv_cache_group(
+        ["mamba0"],
+        MambaSpec(block_size=32, shapes=((16,),), dtypes=(torch.float16,)),
+        MambaManager,
+        MambaManager.config(enable_prefix_caching=True),
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=100,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["layer0"], _attention(32)),
+            window_group,
+            mamba_group,
+        ],
+        cache_hit_alignment_tokens=16,
+    )
+    store = HeldKeysStore({(0, 32), (0, 48), (1, 16), (1, 32), (1, 48), (2, 48)})
+    planner = _planner(store, kv_cache_config, prefix_match_unit=16)
+    request = create_request(num_tokens=49, block_size=16)
+
+    assert planner.get_num_new_matched_tokens(request, 0) == (48, True)
+    keys, _ = _load_keys(
+        planner, request, _blocks([1, 2], [3, 4, 5, 6], [0, 7]), num_tokens=48
+    )
+    assert keys == [(0, 0, 32), (0, 32, 48), *window_keys, (2, 32, 48)]
+
+
 def test_load_not_chosen_by_the_scheduler_is_dropped():
     """A request whose external tokens went to another connector (e.g. in
     MultiConnector) gets 0 here and must not load."""
