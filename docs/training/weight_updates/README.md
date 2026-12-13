@@ -48,7 +48,9 @@ applies, else [layerwise reload](layerwise.md).
 | ------- | --------- | -------- |
 | [NCCL](engines/nccl.md) | NCCL broadcast | Separate GPUs for training and inference |
 | [IPC](engines/ipc.md) | CUDA IPC handles | Colocated training and inference on same GPU |
+| [inproc](engines/inproc.md) | Tensors passed by reference | Trainer and vLLM worker in the same process (`external_launcher`) |
 | [sparse_nccl](engines/nccl.md#sparse-nccl) | NCCL broadcast | Checkpoint-coordinate sparse weight patches |
+| [sparse_disk](engines/sparse_disk.md) | Shared storage and a host copy per worker | Sparse weight patches without an NCCL group, applied by a full reload |
 | [sharded_rdt](engines/sharded_rdt.md) | NIXL / Ray Direct Transport (pull-based) | Very large models where each worker needs only its own slice (MoE with expert parallelism) |
 | [nccl_m2n](engines/m2n.md) | NCCL M2N reshard | Trainer and inference use different sharding layouts |
 | [ModelExpress](engines/modelexpress.md) | ModelExpress version-based transfer | Install immutable published weight versions, including object-storage checkpoints and deltas |
@@ -67,7 +69,7 @@ from vllm.config import WeightTransferConfig
 
 llm = LLM(
     model="my-model",
-    # Other backends: "ipc", "sparse_nccl", "sharded_rdt", "nccl_m2n", "modelexpress".
+    # Other backends: "ipc", "inproc", "sparse_nccl", "sharded_rdt", "nccl_m2n", "modelexpress".
     weight_transfer_config=WeightTransferConfig(backend="nccl"),
 )
 ```

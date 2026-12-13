@@ -428,7 +428,7 @@ class LoRAModelManager:
         raise NotImplementedError(
             "Pinning is not supported in LoRAModelManager. "
             "Use LRUCacheLoRAModelManager for pinning"
-        )  # type: ignore
+        )
 
     def _set_adapter_mapping(self, mapping: LoRAMapping) -> None:
         # Default to the main language model wrapper
@@ -485,6 +485,17 @@ class LoRAModelManager:
         # Layers that share a suffix with a LoRA layer but are not wrapped,
         # such as BERT's pooler.dense. Adapters with LoRA on them are refused.
         self.unsupported_lora_modules: set[str] = set()
+        self.disabled_embedding_modules: set[str] = set()
+        if (
+            self.lora_config.target_modules is None
+            and not self.lora_config.enable_embedding_modules
+        ):
+            # Use model declarations so every pipeline rank can check adapter
+            # weights, even when the corresponding layer is on another rank.
+            for module in self.model.modules():
+                self.disabled_embedding_modules.update(
+                    getattr(module, "embedding_modules", None) or ()
+                )
 
         named_modules = list(self.model.named_modules(remove_duplicate=False))
         runners = [f"{n}." for n, m in named_modules if isinstance(m, MoERunner)]
@@ -495,10 +506,39 @@ class LoRAModelManager:
         for module_name, module in named_modules:
             if isinstance(module, PPMissingLayer):
                 continue
+            if module_name.rsplit(".", 1)[-1] in self.disabled_embedding_modules:
+                continue
 
             is_classifier_head = module_name in self.supported_modules_to_save
 
-            if self.lora_config.target_modules is None:
+            # Rewire aliases of an already-wrapped module before any
+            # target/supported filtering: an alias's attribute name may differ
+            # from the adapter-visible name, so it would otherwise be skipped
+            # by the filter below and silently bypass LoRA. Only the canonical
+            # path stays in `self.modules`; tracking the alias would make
+            # `activate_adapter` reset it and wipe the canonical weights.
+            # `lm_head` is exempt so its branch still rewires
+            # `logits_processor`.
+            existing_wrapper = wrapped_by_id.get(id(module))
+            if existing_wrapper is not None and "lm_head" not in module_name:
+                parent = self.model.get_submodule(_parent_module(module_name))
+                setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
+                continue
+
+            if isinstance(module, MoERunner):
+                if not module.moe_config.is_lora_enabled:
+                    if (
+                        self.lora_config.target_modules is not None
+                        and self._match_target_modules(module_name)
+                    ):
+                        raise ValueError(
+                            f"LoRA targets {self.lora_config.target_modules} matched "
+                            f"{module_name!r} during wrapping. To target the whole "
+                            f"fused MoE layer, use {module.layer_name!r} or its "
+                            "module suffix in --lora-target-modules."
+                        )
+                    continue
+            elif self.lora_config.target_modules is None:
                 if not is_supported_lora_module(
                     module_name,
                     module,
@@ -535,23 +575,6 @@ class LoRAModelManager:
                     " %s will be ignored.",
                     module_name,
                 )
-                continue
-
-            existing_wrapper = wrapped_by_id.get(id(module))
-            if existing_wrapper is not None and "lm_head" not in module_name:
-                # Same underlying module was already wrapped under another
-                # path (e.g. a MoE gate held both directly on the block and
-                # inside the MoE runner). The adapter targets the canonical
-                # path (`mlp.gate`); rewire the alias attribute
-                # (`runner.gate`) to the SAME wrapper so the forward path
-                # through the alias still applies LoRA, but do NOT add a
-                # second entry to self.modules — otherwise `activate_adapter`
-                # would call `reset_lora` on the alias and wipe the weights
-                # just set under the canonical name,  because the alias can't
-                # load LoRA weights due to name mismatch.
-                parent = self.model.get_submodule(_parent_module(module_name))
-                # reference
-                setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
                 continue
 
             parts = module_name.split(".")[-1]
@@ -674,8 +697,11 @@ class LoRAModelManager:
                     module,
                     self.supported_lora_modules,
                 )
-                or not self._match_target_modules(module_name)
                 or not isinstance(module, BaseLayerWithLoRA)
+                or (
+                    not isinstance(module, FusedMoEWithLoRA)
+                    and not self._match_target_modules(module_name)
+                )
                 or self._get_punica_wrapper(module_name) is None
             ):
                 continue
@@ -784,6 +810,14 @@ class LoRAModelManager:
         sharded MoE wrappers additionally require the dummy rank to be divisible
         by tensor parallel size because they shard W13 along the rank axis.
         """
+        max_rank: int = self.lora_config.max_lora_rank
+        expert_rank = self.lora_config.max_expert_lora_rank
+        if expert_rank is not None and any(
+            isinstance(module, FusedMoEWithLoRA) for module in self.modules.values()
+        ):
+            max_rank = expert_rank
+            default_rank = min(default_rank, max_rank)
+
         if not self.lora_config.fully_sharded_loras:
             return default_rank
 
@@ -799,13 +833,13 @@ class LoRAModelManager:
         adjusted_rank = (
             (default_rank + required_multiple - 1) // required_multiple
         ) * required_multiple
-        if adjusted_rank > self.lora_config.max_lora_rank:
+        if adjusted_rank > max_rank:
             raise ValueError(
                 "Unable to choose a dummy LoRA warmup rank compatible with "
                 "fully sharded MoE modules: "
                 f"default_rank={default_rank}, "
                 f"required_multiple={required_multiple}, "
-                f"max_lora_rank={self.lora_config.max_lora_rank}"
+                f"slot rank limit={max_rank}"
             )
         return adjusted_rank
 
@@ -941,6 +975,25 @@ class LoRAModelManager:
                     self._convert_3d_to_2d_moe_lora(lora_model, module, module_name)
                 else:
                     self._slice_moe_lora_ep(lora_model, module, module_name)
+
+            if self.lora_config.max_expert_lora_rank is not None and isinstance(
+                module, FusedMoEWithLoRA
+            ):
+                weights = self._get_lora_layer_weights(lora_model, module_name)
+                if weights is None:
+                    continue
+                ranks: list[int] = []
+                for factors, axis in ((weights.lora_a, -2), (weights.lora_b, -1)):
+                    tensors = factors if isinstance(factors, list) else [factors]
+                    ranks.extend(t.shape[axis] for t in tensors if t is not None)
+                adapter_rank = max(ranks, default=0)
+                slot_rank = module.expert_lora_slot_rank
+                if adapter_rank > slot_rank:
+                    raise ValueError(
+                        f"LoRA adapter {lora_model.id}: {module_name} has rank "
+                        f"{adapter_rank}, above the MoE expert LoRA slot rank "
+                        f"{slot_rank} (max_expert_lora_rank)."
+                    )
 
         first_lora: LoRALayerWeights = next(iter(lora_model.loras.values()))
         assert first_lora.lora_a is not None
@@ -1269,6 +1322,20 @@ class LoRAModelManager:
                 org_module_name = text_name
         return lora_model.get_lora(org_module_name)
 
+    def warn_disabled_embedding_modules(self, lora_model: LoRAModel) -> None:
+        if not self.disabled_embedding_modules:
+            return
+        disabled = self.disabled_embedding_modules.intersection(
+            name.rsplit(".", 1)[-1] for name in lora_model.loras
+        )
+        if disabled:
+            logger.warning_once(
+                "Ignoring weights for disabled embedding modules in LoRA adapter "
+                "ID %d: %s. Enable them with --enable-lora-embedding-modules.",
+                lora_model.id,
+                ", ".join(sorted(disabled)),
+            )
+
     def _pop_lora_weights(self, lora_model: LoRAModel, module_names: list[str]) -> None:
         for module in module_names:
             lora_model.loras.pop(module, None)
@@ -1481,8 +1548,10 @@ class LRUCacheLoRAModelManager(LoRAModelManager):
 
     def pin_adapter(self, lora_id: int) -> bool:
         """Pin a LoRAModel in the manager cache."""
-        self._pin_lora_in_cpu_cache(lora_id)
+        if lora_id not in self._registered_adapters:
+            raise ValueError(f"Pinning failed. LoRA {lora_id} is not registered.")
         self._pin_lora_in_gpu_cache(lora_id)
+        self._pin_lora_in_cpu_cache(lora_id)
         return True
 
     def _pin_lora_in_cpu_cache(self, lora_id: int):

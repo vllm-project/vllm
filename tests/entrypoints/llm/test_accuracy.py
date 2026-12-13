@@ -56,7 +56,7 @@ def run_test(model_name, more_args=None):
 
 
 # TODO: [AlexM] Fix it with new CI/CD tests
-TPU_TP_TEST_STR = ""  # "tensor_parallel_size=4"
+TPU_TP_TEST_STR: str = ""  # "tensor_parallel_size=4"
 
 
 @pytest.mark.parametrize("model", MODEL_NAMES)

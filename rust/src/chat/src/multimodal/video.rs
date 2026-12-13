@@ -6,10 +6,9 @@
 
 use std::sync::Arc;
 
-use itertools::izip;
 use llm_multimodal::{
-    FieldLayout, MediaItemInfo, Modality, PreprocessedEncoderInputs, RgbFrameRef, VideoClip,
-    VideoClipOptions,
+    FieldLayout, MediaItemInfo, Modality, PreprocessedEncoderInputs, PromptReplacement,
+    RgbFrameRef, VideoClip, VideoClipOptions, VideoFetchConfig, VideoSource,
 };
 use thiserror_ext::AsReport as _;
 use tracing::warn;
@@ -20,7 +19,10 @@ use vllm_engine_core_client::protocol::multimodal::{
 };
 
 use super::timing::MM_STAGE_TARGET;
-use super::{MultimodalModelInfo, PreparedItem, PreparedMedia, VisionModalitySupport, tensor};
+use super::{
+    MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia, RawMediaInput,
+    VisionModalitySupport, tensor,
+};
 use crate::error::{Result, bail_multimodal, multimodal};
 
 /// Forward-kwargs name of the primary video encoder input.
@@ -30,8 +32,8 @@ use crate::error::{Result, bail_multimodal, multimodal};
 pub(super) const VIDEO_PRIMARY_KEY: &str = "pixel_values_videos";
 
 impl MultimodalModelInfo {
-    /// Preprocess fetched video clips one at a time and build per-item
-    /// features.
+    /// Decode and preprocess fetched video inputs, skipping decode and
+    /// preprocessing on SHM cache hits.
     ///
     /// Unlike images, each clip runs through the preprocessor independently
     /// (a batch of one), so its tensors are complete per item and need no
@@ -44,55 +46,81 @@ impl MultimodalModelInfo {
     )]
     pub(super) async fn prepare_videos(
         &self,
-        clips: Vec<Arc<VideoClip>>,
-        uuids: Vec<Option<String>>,
+        sources: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>,
         model_dtype: ModelDtype,
+        mm_cache: Option<&MmProcessorCache>,
     ) -> Result<PreparedMedia> {
         let support = self
             .video
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Video))?;
-        let mut replacements = Vec::with_capacity(clips.len());
-        let mut items = Vec::with_capacity(clips.len());
 
-        for (clip, uuid) in izip!(&clips, uuids) {
-            let preprocessed = self.preprocess_video_clip(support, Arc::clone(clip)).await?;
-            // Hand the replacement hook the clip's decoder-side sampling so
-            // temporal groups are stamped with the actually-sampled frames'
-            // times. A clip whose decoder reported no sampling (`None`)
-            // keeps the spec's per-grid synthetic stamps, and a spec without
-            // a media-aware hook ignores this entirely.
-            let media = [MediaItemInfo {
-                video_sampling: clip.sampling.clone(),
-            }];
-            let mut clip_replacements = support.spec.prompt_replacements_with_media(
-                &self.context,
-                &preprocessed,
-                &media,
-                &support.config,
-            )?;
-            if clip_replacements.len() != 1 {
-                bail_multimodal!(
-                    "expected exactly one prompt replacement per video clip, got {}",
-                    clip_replacements.len()
-                );
-            }
-            replacements.push(clip_replacements.pop().unwrap());
-            items.push(build_video_item(
-                support,
-                preprocessed,
-                clip.hash.clone(),
-                uuid,
-                model_dtype,
-            )?);
+        let compute =
+            async |misses: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>| {
+                let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+                let clips = futures::future::try_join_all(inputs.into_iter().zip(&hashes).map(
+                    |(input, key)| async move {
+                        let (raw, cfg) = input
+                            .resolve_bytes(Modality::Video, |s| {
+                                self.media_connector.fetch_video_bytes(s)
+                            })
+                            .await?;
+                        let clip =
+                            self.media_connector.decode_video(raw.bytes, cfg, raw.source).await?;
+                        debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
+                        Ok::<_, crate::error::Error>(clip)
+                    },
+                ))
+                .await?;
+                let mut computed = Vec::with_capacity(clips.len());
+                for (clip, mm_hash) in clips.into_iter().zip(hashes) {
+                    computed.push(
+                        self.preprocess_video_item(support, clip, mm_hash, model_dtype).await?,
+                    );
+                }
+                Ok(computed.into_iter().unzip())
+            };
+        self.prepare_media(
+            Modality::Video,
+            &support.placeholder,
+            sources,
+            mm_cache,
+            compute,
+        )
+        .await
+    }
+
+    /// Preprocess one video clip and build its replacement and engine kwargs.
+    pub(super) async fn preprocess_video_item(
+        &self,
+        support: &VisionModalitySupport,
+        clip: Arc<VideoClip>,
+        mm_hash: String,
+        model_dtype: ModelDtype,
+    ) -> Result<(PromptReplacement, PreparedItem)> {
+        let preprocessed = self.preprocess_video_clip(support, Arc::clone(&clip)).await?;
+        // Hand the replacement hook the clip's decoder-side sampling so
+        // temporal groups are stamped with the actually-sampled frames'
+        // times. A clip whose decoder reported no sampling (`None`)
+        // keeps the spec's per-grid synthetic stamps, and a spec without
+        // a media-aware hook ignores this entirely.
+        let media = [MediaItemInfo {
+            video_sampling: clip.sampling.clone(),
+        }];
+        let mut clip_replacements = support.spec.prompt_replacements_with_media(
+            &self.context,
+            &preprocessed,
+            &media,
+            &support.config,
+        )?;
+        if clip_replacements.len() != 1 {
+            bail_multimodal!(
+                "expected exactly one prompt replacement per video clip, got {}",
+                clip_replacements.len()
+            );
         }
-
-        Ok(PreparedMedia {
-            modality: Modality::Video,
-            placeholder: support.placeholder.clone(),
-            replacements,
-            items,
-        })
+        let item = build_video_item(support, preprocessed, mm_hash, model_dtype)?;
+        Ok((clip_replacements.pop().unwrap(), item))
     }
 
     /// Preprocess one decoded video clip with the model's resolved vision
@@ -171,8 +199,7 @@ impl MultimodalModelInfo {
 fn build_video_item(
     support: &VisionModalitySupport,
     preprocessed: PreprocessedEncoderInputs,
-    hash: String,
-    uuid: Option<String>,
+    mm_hash: String,
     model_dtype: ModelDtype,
 ) -> Result<PreparedItem> {
     let tensors = tensor::collect_tensors(preprocessed, support.spec.primary_key(), model_dtype)?;
@@ -220,7 +247,7 @@ fn build_video_item(
         );
     }
 
-    Ok(PreparedItem { data, hash, uuid })
+    Ok(PreparedItem { data, mm_hash })
 }
 
 #[cfg(test)]
@@ -262,6 +289,8 @@ mod tests {
                 Arc::new(qwen3_vl_tokenizer()),
                 std::collections::HashMap::new(),
                 &std::collections::HashMap::new(),
+                &Default::default(),
+                &crate::multimodal::models::test_helpers::builtin(),
             )
         };
 
@@ -343,7 +372,6 @@ mod tests {
             info.video.as_ref().unwrap(),
             preprocessed,
             "<hash>".to_string(),
-            None,
             ModelDtype::Float32,
         )
         .unwrap();
@@ -366,7 +394,7 @@ mod tests {
         };
         assert_eq!(grid_tensor.shape, vec![3]);
 
-        assert_eq!(item.hash, "<hash>");
+        assert_eq!(item.mm_hash, "<hash>");
     }
 
     /// GLM-5.3-Flash stamps each temporal group with the whole second of its
@@ -400,25 +428,31 @@ mod tests {
 
         // Eight frames the loader picked from a 30 fps source; the temporal
         // groups of two start at frames 0, 17, 35, 53.
-        let sampled = info
-            .prepare_videos(
-                vec![clip(Some(VideoSamplingInfo {
+        let support = info.video.as_ref().unwrap();
+        let (sampled, _) = info
+            .preprocess_video_item(
+                support,
+                clip(Some(VideoSamplingInfo {
                     source_fps: 30.0,
                     frame_indices: vec![0, 8, 17, 26, 35, 44, 53, 62],
-                }))],
-                vec![None],
+                })),
+                "content:<hash>".to_string(),
                 ModelDtype::Float32,
             )
             .await
             .unwrap();
-        let fallback = info
-            .prepare_videos(vec![clip(None)], vec![None], ModelDtype::Float32)
+        let (fallback, _) = info
+            .preprocess_video_item(
+                support,
+                clip(None),
+                "content:<hash>".to_string(),
+                ModelDtype::Float32,
+            )
             .await
             .unwrap();
 
-        let text = |prepared: &PreparedMedia| {
-            let ids: Vec<u32> =
-                prepared.replacements[0].tokens.iter().map(|&token| token as u32).collect();
+        let text = |replacement: &PromptReplacement| {
+            let ids: Vec<u32> = replacement.tokens.iter().map(|&token| token as u32).collect();
             info.context.tokenizer().decode(&ids, false).unwrap()
         };
         let sampled_text = text(&sampled);
@@ -481,10 +515,23 @@ mod tests {
             1.0,
         )
         .with_sampling(clip.sampling.clone());
+        let support = info.video.as_ref().unwrap();
         let prepare = async |clip| {
-            info.prepare_videos(vec![Arc::new(clip)], vec![None], ModelDtype::Float32)
+            let (replacement, item) = info
+                .preprocess_video_item(
+                    support,
+                    Arc::new(clip),
+                    "content:<hash>".to_string(),
+                    ModelDtype::Float32,
+                )
                 .await
-                .unwrap()
+                .unwrap();
+            PreparedMedia::from_preprocessed(
+                Modality::Video,
+                support.placeholder.clone(),
+                vec![replacement],
+                vec![item],
+            )
         };
         let from_images = prepare(image_clip).await;
         let prepared = prepare(clip).await;

@@ -10,7 +10,6 @@ import torch
 import torch.distributed as dist
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import (
     aiter_requires_tcp_store,
@@ -25,8 +24,6 @@ from vllm.v1.executor.vllm_net_devices import set_worker_net_device
 from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 from vllm.v1.serial_utils import run_method
 from vllm.v1.worker.worker_base import WorkerWrapperBase
-
-logger = init_logger(__name__)
 
 
 class AsyncOutputFuture(Future):

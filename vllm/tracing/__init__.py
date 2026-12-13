@@ -148,8 +148,7 @@ def is_tracing_available() -> bool:
     """Returns True if any tracing backend (OTel, Profiler, etc.) is available.
     Use this to guard expensive tracing logic in the main code.
     """
-    check_available = [
-        is_available
+    return any(
+        is_available()
         for is_available, _, _, _, _ in _REGISTERED_TRACING_BACKENDS.values()
-    ]
-    return any(check_available)
+    )

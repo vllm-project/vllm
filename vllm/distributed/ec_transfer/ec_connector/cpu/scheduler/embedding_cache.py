@@ -4,7 +4,13 @@
 
 Manages a fixed pool of block IDs keyed by content identity (mm_hash).
 Entries transition through: not-ready → ready (evictable) → pinned.
-Eviction targets ready + unpinned entries in FIFO order.
+Eviction targets ready + unpinned entries in FIFO order. `reset` drops the
+evictable entries and marks held ones stale: a stale entry is never ready and
+is dropped as soon as its in-flight transfer releases it.
+When events are enabled, entries report `ECStored` once ready and `ECRemoved`
+once evicted, with `medium="CPU"`. `reset` discards queued events and reports
+none for the entries it drops, now or on release: the scheduler's
+`AllECCleared` for the same reset covers them.
 
 All public methods are thread-safe.
 """
@@ -12,16 +18,23 @@ All public methods are thread-safe.
 import threading
 from collections import OrderedDict
 
+from vllm.distributed.ec_transfer.ec_events import (
+    ECCacheEvent,
+    ECRemoved,
+    ECStored,
+)
+from vllm.distributed.kv_events import MEDIUM_CPU
+
 
 class CacheEntry:
-    """A single cache entry. Read `.block_ids`, `.shape` and `.ready` freely;
-    mutations only through EmbeddingCache methods.
+    """A single cache entry. Read `.block_ids`, `.shape`, `.ready` and `.stale`
+    freely; mutations only through EmbeddingCache methods.
 
     `shape` is the encoder output the blocks hold, so a load can restore it
     without knowing how wide this model's encoder output is.
     """
 
-    __slots__ = ("block_ids", "shape", "_pin_count")
+    __slots__ = ("block_ids", "shape", "_pin_count", "_stale")
 
     def __init__(
         self, block_ids: tuple[int, ...], shape: tuple[int, int] | None = None
@@ -29,10 +42,15 @@ class CacheEntry:
         self.block_ids = block_ids
         self.shape = shape
         self._pin_count = -1  # not ready
+        self._stale = False  # held across a reset; never served again
 
     @property
     def ready(self) -> bool:
-        return self._pin_count >= 0
+        return self._pin_count >= 0 and not self._stale
+
+    @property
+    def stale(self) -> bool:
+        return self._stale
 
     @property
     def evictable(self) -> bool:
@@ -57,8 +75,11 @@ class EmbeddingCache:
     completed the write).
     """
 
-    def __init__(self, num_blocks: int) -> None:
+    def __init__(self, num_blocks: int, enable_events: bool = False) -> None:
         self._num_blocks = num_blocks
+        self._enable_events = enable_events
+        # Stores and evictions since the last take_events() call.
+        self._events: list[ECCacheEvent] = []
         self._lock = threading.Lock()
         # Available block IDs, LIFO stack.
         self._free_blocks: list[int] = list(range(num_blocks))
@@ -114,12 +135,57 @@ class EmbeddingCache:
         """Mark an entry as ready (data is CPU-visible)."""
         with self._lock:
             entry = self._entries[key]
+            if entry._stale:
+                # Not-ready when reset ran: drop it now that its write landed.
+                # A ready one is still pinned and dropped by its last unpin.
+                if entry._pin_count == -1:
+                    self._drop(key)
+                return
             assert entry._pin_count == -1, (
                 f"EmbeddingCache: mark_ready on already-ready entry {key!r}"
             )
             entry.mark_ready()
             self._entries_free_list[key] = None
             self._evictable_block_count += len(entry.block_ids)
+            # A not-ready entry cannot be loaded yet, so it is announced only
+            # once its data is CPU-visible.
+            if self._enable_events:
+                self._events.append(ECStored([key], MEDIUM_CPU))
+
+    def pins_to_release_for_allocation(
+        self, n_blocks: int, releasable: dict[str, int]
+    ) -> set[str]:
+        """Find entries whose supplied pins can make a failed allocation fit."""
+        with self._lock:
+            needed = n_blocks - len(self._free_blocks) - self._evictable_block_count
+            eligible = [
+                (key, len(entry.block_ids))
+                for key, count in releasable.items()
+                if (entry := self._entries[key])._pin_count == count
+            ]
+            single = min(
+                ((key, size) for key, size in eligible if size >= needed),
+                key=lambda item: item[1],
+                default=None,
+            )
+            keys: set[str] = set()
+            reclaimed = 0
+            for key, size in eligible:
+                keys.add(key)
+                reclaimed += size
+                if reclaimed >= needed:
+                    # Prefer one victim when it also frees no more blocks.
+                    if single is not None and single[1] <= reclaimed:
+                        return {single[0]}
+                    return keys
+            return set()
+
+    def take_events(self) -> list[ECCacheEvent]:
+        """Take the cache events recorded since the last call."""
+        with self._lock:
+            events = self._events
+            self._events = []
+            return events
 
     def pin(self, key: str) -> None:
         """Pin an entry (prevent eviction)."""
@@ -156,7 +222,9 @@ class EmbeddingCache:
                 f"EmbeddingCache: unpin of unpinned entry {key!r}"
             )
             entry._pin_count -= 1
-            if entry._pin_count == 0:
+            if entry._pin_count == 0 and entry._stale:
+                self._drop(key)
+            elif entry._pin_count == 0:
                 self._entries_free_list[key] = None
                 self._evictable_block_count += len(entry.block_ids)
 
@@ -175,6 +243,30 @@ class EmbeddingCache:
             del self._entries[key]
             self._free_blocks.extend(entry.block_ids)
 
+    def reset(self) -> None:
+        """Stop serving every entry, e.g. after a model weight update.
+
+        Ready, unpinned entries are freed now. Entries held by an in-flight
+        transfer keep their blocks, since a copy may still touch them, but are
+        marked stale: they are never ready again and are dropped when the
+        transfer releases them (mark_ready, last unpin, or discard).
+        Queued events are discarded and none are reported for the dropped
+        entries: the scheduler publishes `AllECCleared` for the same reset, and
+        a pre-reset event published after it would announce a stale entry.
+        """
+        with self._lock:
+            self._events.clear()
+            for key in self._entries_free_list:
+                self._free_blocks.extend(self._entries.pop(key).block_ids)
+            self._entries_free_list.clear()
+            self._evictable_block_count = 0
+            for entry in self._entries.values():
+                entry._stale = True
+
+    def _drop(self, key: str) -> None:
+        """Remove a held entry and free its blocks. Lock held."""
+        self._free_blocks.extend(self._entries.pop(key).block_ids)
+
     def _evict_until(self, n_blocks: int) -> None:
         """Evict ready+unpinned entries FIFO until enough space. Lock held."""
         while len(self._free_blocks) < n_blocks:
@@ -182,3 +274,5 @@ class EmbeddingCache:
             entry = self._entries.pop(key)
             self._evictable_block_count -= len(entry.block_ids)
             self._free_blocks.extend(entry.block_ids)
+            if self._enable_events:
+                self._events.append(ECRemoved([key], MEDIUM_CPU))

@@ -260,6 +260,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
     get_and_maybe_dequant_weights,
+    get_fp8_min_max,
     kFp8Dynamic64Sym,
     kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
@@ -461,6 +462,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     supports_dense_mha_prefill: ClassVar[bool] = True
     # PCP+DCP is validated per model; subclasses opt in.
     supports_pcp_dcp: ClassVar[bool] = False
+    # Sparse MLA PCP CUDA graphs (dcp == 1) are validated per model; subclasses opt in.
+    supports_sparse_pcp_cudagraph: bool = False
     # Models using a compatible paged sparse backend may opt in.
     supports_fp8_ds_mla_sliding_window: ClassVar[bool] = False
 
@@ -488,6 +491,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         sliding_window: int | None = None,
         prefill_backend_cls: type[MLAPrefillBackend] | None = None,
         kv_sharing_target_layer_name: str | None = None,
+        writes_shared_kv_cache: bool = False,
         **extra_impl_args,
     ):
         super().__init__()
@@ -505,6 +509,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.head_size = kv_lora_rank + qk_rope_head_dim
         self.layer_name = prefix
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
+        self.writes_shared_kv_cache = writes_shared_kv_cache
         self.indexer = indexer
         self.non_causal_multi_token_decode = non_causal_multi_token_decode
         self.sliding_window = sliding_window
@@ -769,10 +774,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 f"{type(self).__name__} does not support PCP+DCP."
             )
         # MHA prefill attends over the layer's own new latent KV, which a
-        # KV-sharing layer lacks, and the MHA/MQA split must match across
-        # layers (FlashMLA's FP8 scheduler metadata is shared per batch).
+        # read-only KV-sharing layer lacks, and the MHA/MQA split must match
+        # across layers (FlashMLA's FP8 scheduler metadata is shared per batch).
         if (
-            kv_sharing_target_layer_name is not None
+            not self.writes_kv_cache
             and self.impl.is_sparse
             and not vllm_config.attention_config.sparse_mla_force_mqa
         ):
@@ -896,6 +901,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             backend == "FLASHMLA_SPARSE"
             and self.kv_cache_dtype not in ("fp8_ds_mla", "nvfp4_ds_mla")
         )
+
+    @property
+    def writes_kv_cache(self) -> bool:
+        return self.kv_sharing_target_layer_name is None or self.writes_shared_kv_cache
 
     @property
     def chunked_prefill_workspace_size(self) -> int:
@@ -1031,7 +1040,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             layer_slot_mapping = slot_mapping.get(self.layer_name)
             if mqa_q_prepared is None:
                 self.prepare_kv_cache_update(attn_metadata)
-            if self.kv_sharing_target_layer_name is None and mqa_q_prepared is None:
+            if self.writes_kv_cache and mqa_q_prepared is None:
                 self.update_kv_cache(
                     kv_c_normed,
                     k_pe,
@@ -1058,7 +1067,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         else:
             encoded = _encode_layer_name(self.layer_name)
             kv_cache_dummy_dep = None
-            if self.kv_sharing_target_layer_name is None and mqa_q_prepared is None:
+            if self.writes_kv_cache and mqa_q_prepared is None:
                 kv_cache_dummy_dep = torch.ops.vllm.unified_mla_kv_cache_update(
                     kv_c_normed,
                     k_pe,
@@ -1354,15 +1363,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     "Group FP8 output quant requested but "
                     "quant_group_size not passed through custom op"
                 )
-                finfo = torch.finfo(_FP8_DTYPE)
+                fp8_min, fp8_max = get_fp8_min_max()
                 torch.ops._C.per_token_group_fp8_quant(
                     actual,
                     quant_output[:quant_idx],
                     output_block_scale[:quant_idx],
                     quant_group_size,
                     1e-10,  # eps
-                    finfo.min,
-                    finfo.max,
+                    fp8_min,
+                    fp8_max,
                     quant_scale_ue8m0,
                     quant_col_major,
                     quant_tma_aligned,
@@ -1427,7 +1436,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # DCP ShardQ steps do not gather the query.
             if getattr(attn_metadata, "dcp_gathered_context", None) is not None:
                 return None
-        if self.kv_sharing_target_layer_name is None:
+        if self.writes_kv_cache:
             torch.ops.vllm.unified_mla_kv_cache_update(
                 kv_c_normed,
                 k_pe,
@@ -1893,9 +1902,9 @@ def unified_mla_attention_with_output(
     del kv_cache_dummy_dep
     layer_name = _resolve_layer_name(layer_name)
     attn_metadata, layer, kv_cache, _ = get_attention_context(layer_name)
-    if layer.kv_sharing_target_layer_name is not None:
-        # KV-sharing layers skip unified_mla_kv_cache_update, which prepares
-        # the HiSparse cache for this batch.
+    if not layer.writes_kv_cache:
+        # Read-only KV-sharing layers skip unified_mla_kv_cache_update, which
+        # prepares the HiSparse cache for this batch.
         layer.prepare_kv_cache_update(attn_metadata)
     if layer.hisparse_cache is not None:
         layer.hisparse_cache.finish_kv_update()

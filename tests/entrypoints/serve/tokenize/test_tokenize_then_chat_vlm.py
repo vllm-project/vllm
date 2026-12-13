@@ -1,13 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Regression test: calling `/tokenize` with multimodal data followed by
-`/v1/chat/completions` with the same data must not cause an error.
-
-Ensures that the `/tokenize` endpoint does not pollute internal caches
-(e.g. multimodal feature caches) and that a subsequent
-`/v1/chat/completions` request with the same multimodal payload
-completes successfully.
-"""
+"""Regression tests for cache isolation between token counting and generation."""
 
 import json
 
@@ -15,8 +8,10 @@ import openai
 import pytest
 import pytest_asyncio
 import requests
+from PIL import Image
 
 from tests.utils import RemoteOpenAIServer
+from vllm.multimodal.utils import encode_image_base64
 
 MODEL_NAME = "Qwen/Qwen2.5-VL-3B-Instruct"
 
@@ -81,3 +76,39 @@ async def test_tokenize_then_chat_completion_with_image(
     assert chat_completion.choices[0].message.content, (
         "Chat completion must produce non-empty content after tokenize"
     )
+
+
+@pytest.mark.asyncio
+async def test_anthropic_count_tokens_then_messages_with_image(
+    server: RemoteOpenAIServer,
+):
+    image = encode_image_base64(Image.new("RGB", (112, 112), "blue"))
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": image,
+                    },
+                },
+                {"type": "text", "text": "What color is the image?"},
+            ],
+        }
+    ]
+
+    async with server.get_async_client_anthropic() as client:
+        count = await client.messages.count_tokens(model=MODEL_NAME, messages=messages)
+        assert count.input_tokens > 0
+
+        response = await client.messages.create(
+            model=MODEL_NAME,
+            messages=messages,
+            max_tokens=4,
+            extra_body={"temperature": 0.0},
+        )
+        assert response.usage.input_tokens == count.input_tokens
+        assert response.usage.output_tokens > 0

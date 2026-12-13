@@ -367,7 +367,7 @@ def iterative_moe(
         else:
             final_hidden_states = final_hidden_states + current_hidden_states
 
-    return final_hidden_states.view(orig_shape)  # type: ignore
+    return final_hidden_states.view(orig_shape)
 
 
 NUM_EXPERTS = [8, 64, 192]
@@ -2116,6 +2116,7 @@ def test_batched_marlin_activation_uses_expert_token_counts(
         activation_config=ApplyMoEActivationConfig(
             clamp_limit=3.0, alpha=1.3, beta=0.5
         ),
+        _maybe_emulate_act_quant=lambda x: x,
     )
     hidden_states = torch.empty(2, 3, 4)
     expert_num_tokens = torch.tensor([1, 2], dtype=torch.int32)
@@ -2661,6 +2662,8 @@ def test_deepep_v2_padded_scale_ignores_padding_tail():
     )
 
     prepare_finalize = object.__new__(DeepEPV2PrepareAndFinalize)
+    prepare_finalize.do_expand = False
+    prepare_finalize.do_cpu_sync = False
     prepare_finalize.defer_globalize = False
     prepare_finalize.rank_expert_offset = 0
     prepare_finalize.num_experts = 8
@@ -2673,13 +2676,16 @@ def test_deepep_v2_padded_scale_ignores_padding_tail():
     )
     # Per-rank prefix sums; the last entry is the received token count.
     psum_recv_per_rank = torch.tensor([3, m_valid], dtype=torch.int32, device="cuda")
+    handle = SimpleNamespace(
+        psum_num_recv_tokens_per_scaleup_rank=psum_recv_per_rank,
+    )
 
     x_q, scale, meta, topk_ids, _ = prepare_finalize._receiver(
         SimpleNamespace(event=None),
         expert_x,
         recv_topk_idx,
         recv_topk_weights,
-        psum_recv_per_rank,
+        handle,
         None,
         quant_config,
         False,

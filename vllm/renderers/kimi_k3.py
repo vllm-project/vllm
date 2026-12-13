@@ -22,6 +22,7 @@ from vllm.tokenizers.hf import HfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.transformers_utils.processors.kimi_k3 import encode_k3_text_prompt
 from vllm.utils.async_utils import make_async
 
+from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
@@ -202,6 +203,8 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
     their special-token ids while user- and tool-supplied text stays ordinary.
     """
 
+    _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+
     def __init__(self, config: VllmConfig, tokenizer: HfTokenizer | None) -> None:
         super().__init__(config, tokenizer)
 
@@ -246,7 +249,11 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         if params.response_format is not None:
             kwargs["response_format"] = _dump_k3_template_value(params.response_format)
         kwargs["tokenize"] = True
-        return tokenizer.apply_chat_template(conversation, **kwargs)
+        try:
+            return tokenizer.apply_chat_template(conversation, **kwargs)
+        except AssertionError as e:
+            # The checkpoint's encoder asserts on request values it rejects.
+            raise VLLMValidationError(str(e)) from e
 
     def _tokenize_prompt(
         self,
