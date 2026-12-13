@@ -408,6 +408,11 @@ def test_get_transfer_results_delegates_to_store_worker():
     worker.get_transfer_results.assert_called_once_with(finished_req_ids, metadata)
     assert result is transfer_results
 
+    # Polls between steps have no metadata.
+    connector.clear_connector_metadata()
+    assert connector.get_transfer_results(set()) is transfer_results
+    worker.get_transfer_results.assert_called_with(set(), None)
+
 
 def test_get_kv_connector_kv_cache_events_returns_none_when_disabled():
     vllm_config = _make_vllm_config()
@@ -1143,10 +1148,9 @@ def test_get_num_new_matched_tokens_async_defers_then_reports():
     mock_client = mock_client_cls.return_value
 
     block_size = sched._block_size
-    request = MagicMock()
-    request.request_id = "r1"
-    request.num_tokens = 4 * block_size
-    request.block_hashes = []
+    request = Request(
+        "r1", list(range(4 * block_size)), SamplingParams(max_tokens=1), None
+    )
 
     # Lookup not ready -> defer.
     mock_client.lookup.return_value = None
