@@ -70,9 +70,6 @@ The helpers live in `vllm.model_executor.utils` (`copy_weight_`,
 - **Leave the incoming tensor untouched.** It may be the trainer's buffer,
   which the trainer reuses. Instead, write it into the parameter and modify
   the parameter, or work on a copy: `torch.zeros_like(w)`, not `w.zero_()`.
-  For example, Mamba's `A = -exp(A_log)` uses `composed_weight_loader`, which
-  loads the checkpoint tensor into the parameter and then transforms the
-  parameter.
 - **Prefer plain copies.** A loader that only views and copies can be
   replayed by a [load plan](#load-plans); one that computes still works,
   but its tensors are sent in full.
@@ -150,7 +147,7 @@ What the tracer accepts, and what makes a name fall back:
 | Function or property forms (`torch.narrow(w, ...)`, `w.T`, `w.detach()`, `w.data`), step slices (`w[::2]`), or a `reshape`/`flatten`/`view` that is not a view of the checkpoint tensor | Falls back | Use the tensor method on a unit-step slice; transpose after reshaping, not before |
 | `copy_` that casts from the checkpoint dtype, or reinterprets an integer type of the same width | Yes | |
 | Any other op on the incoming tensor (`-w`, `w.exp()`, `w.to(dtype)`, indexing with a tensor) | Falls back | Copy the bytes; derive in post-load processing |
-| Reads the destination, e.g. `composed_weight_loader` (Mamba's `A = -exp(A_log)`) | Falls back | To be planned: load `A_log` as is and compute `A` in post-load processing |
+| Reads the destination, e.g. transforms the parameter after copying into it | Falls back | Copy the bytes; derive in post-load processing |
 | Combines several incoming tensors (`torch.cat`, `a + b`, a scale from another tensor) | Planning raises | Load each as is; combine in `process_weights_after_loading` |
 | Reads tensor values (`.item()`, `bool()`) | Falls back | Decide from names, shapes and config |
 | Writes without `copy_` (an in-place op, `out=`) | Falls back | Use `param.copy_(w)` through the weight loader |
