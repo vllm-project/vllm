@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from .utils import compute_meta, convert_mapping
+from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
+from vllm.utils.platform_utils import is_uva_available
+
+from .utils import LoRAMappingUvaUploader, compute_meta, convert_mapping
 
 if TYPE_CHECKING:
     # avoid circuit import
@@ -153,8 +157,18 @@ class PunicaWrapperBase(PunicaWrapperABC):
         self._lora_indices_per_batch = torch.empty(
             max_batches, dtype=torch.long, device=device
         )
-        self.device: torch.device = device
+        self.device: torch.device = self._token_lora_indices.device
         self.max_length: int = 0
+        self._uva_mapping_uploader: LoRAMappingUvaUploader | None = None
+        if (
+            self.device.type == "cuda"
+            and current_platform.is_cuda()
+            and is_uva_available()
+            and HAS_TRITON
+        ):
+            self._uva_mapping_uploader = LoRAMappingUvaUploader(
+                max_num_batched_tokens, self.device
+            )
         self.token_nums: int = 0
         self.batch_size: int = -1
         self.is_prefill = False
@@ -166,6 +180,21 @@ class PunicaWrapperBase(PunicaWrapperABC):
         lora_index_to_id: list[int | None],
         max_loras: int,
     ):
+        if (
+            self._uva_mapping_uploader is not None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            self.indices_len[:] = self._uva_mapping_uploader.update(
+                mapping,
+                lora_index_to_id,
+                max_loras,
+                self._token_lora_indices,
+                self._embeddings_indices,
+                self._sampler_indices,
+                self._sampler_indices_padded,
+            )
+            return
+
         (
             base_indices,
             sampler_indices,
