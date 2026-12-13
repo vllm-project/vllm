@@ -1084,7 +1084,7 @@ class ROCMAiterMLASparseMetadataBuilder(
         self._prev_req_extent: int = 0
         self._prev_indices_extent: int = 0
         self._prev_metadata_key: tuple | None = None
-        # Async spec decode overstates seq_lens by up to K. Adaptive verification
+        # seq_lens overstate by K per unsettled async step. Adaptive verification
         # splits queries on device, so host lengths cannot bound its rows.
         spec_config = vllm_config.speculative_config
         self._seq_lens_slack: int | None = 0
@@ -1093,6 +1093,7 @@ class ROCMAiterMLASparseMetadataBuilder(
                 None
                 if spec_config.enable_adaptive_verification
                 else spec_config.num_speculative_tokens
+                * (vllm_config.max_concurrent_batches - 1)
             )
 
         if self.use_pcp and self.dcp_world_size > 1:

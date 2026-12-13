@@ -4338,9 +4338,7 @@ def _rocm_sparse_attn_prefill_aiter_pp(
     ):
         return False
     logger.info_once("Using AITER FlyDSL sparse_mla_pp for sparse MLA prefill")
-    pp.sparse_mla_pp_fwd_flydsl(
-        q, kv, _as_int32_contiguous_1d(indices), output, softmax_scale=float(scale)
-    )
+    pp.sparse_mla_pp_fwd_flydsl(q, kv, indices, output, softmax_scale=scale)
     return True
 
 
@@ -5118,9 +5116,8 @@ def rocm_sparse_attn_prefill(
     ragged_indices: torch.Tensor | None = None,
     ragged_indptr: torch.Tensor | None = None,
     kv_cache_dtype: str = "auto",
-    uniform_topk: int | None = None,
+    uniform_topk: int | None = None,  # Every ragged row holds this many indices.
 ) -> None:
-    """`uniform_topk`, if set: every ragged row holds exactly this many indices."""
     assert kv.ndim == 3 and kv.shape[1] == 1, (
         f"ROCm Triton sparse prefill expects kv=[skv,1,d], got {kv.shape}"
     )

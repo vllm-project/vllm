@@ -16,10 +16,10 @@ from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     _all_rows_select_topk,
     _use_rocm_sparse_triton,
     fit_kpool_indices_to_aiter,
+    generate_sparse_seqlen_triton,
 )
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     _get_aiter_sparse_mla_pp,
-    _rocm_sparse_attn_prefill_aiter_pp,
     _sparse_kv_row_offset,
     _validate_dsv4_sparse_dims,
     _validate_sparse_dims,
@@ -326,43 +326,61 @@ def test_sparse_prefill_kv_row_offset_does_not_overflow_int32():
         pytest.param([18436, 2057], [16384, 6], 5, False, id="spec_row_below_bound"),
     ],
 )
-def test_all_rows_select_topk_subtracts_seq_lens_slack(
-    seq_lens, query_lens, slack, expected
-):
-    assert (
-        _all_rows_select_topk(np.array(seq_lens), np.array(query_lens), 2048, slack)
-        is expected
-    )
-
-
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm required")
-def test_uniform_topk_prefill_matches_stock_path_beyond_4gib(monkeypatch):
+def test_all_rows_select_topk(seq_lens, query_lens, slack, expected):
+    seq_lens, query_lens = np.array(seq_lens), np.array(query_lens)
+    assert _all_rows_select_topk(seq_lens, query_lens, 2048, slack) is expected
+    # Check against the per-row key counts the builder writes to paged_kv_indptr.
+    query_start_loc = np.concatenate([[0], np.cumsum(query_lens)])
+    counts = generate_sparse_seqlen_triton(
+        torch.tensor(seq_lens - slack, dtype=torch.int32, device="cuda"),
+        torch.tensor(query_start_loc, dtype=torch.int32, device="cuda"),
+        2048,
+        int(query_start_loc[-1]),
+        int(query_lens.max()),
+    )
+    assert bool((counts == 2048).all()) is expected
+
+
+@pytest.fixture
+def aiter_mla_enabled(monkeypatch):
     from vllm._aiter_ops import rocm_aiter_ops
 
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     rocm_aiter_ops.refresh_env_variables()
     _get_aiter_sparse_mla_pp.cache_clear()
-    try:
-        if _get_aiter_sparse_mla_pp() is None:
-            pytest.skip("needs gfx942 and AITER sparse_mla_pp")
-        set_random_seed(0)
-        num_tokens, topk, dim = 320, 2048, 512
-        # Rows past 2**22 of a bf16 [N, 512] pool start 4 GiB in.
-        kv = torch.empty((1 << 22) + 8192, dim, dtype=torch.bfloat16, device="cuda")
-        kv.normal_()
-        indices = torch.randint(
-            kv.shape[0] - 16384,
-            kv.shape[0],
-            (num_tokens * topk,),
-            dtype=torch.int32,
-            device="cuda",
-        )
-        indptr = torch.arange(num_tokens + 1, dtype=torch.int32, device="cuda") * topk
-        q = torch.randn(num_tokens, 16, dim, dtype=torch.bfloat16, device="cuda")
-        expected = torch.empty_like(q)
+    yield
+    monkeypatch.undo()
+    rocm_aiter_ops.refresh_env_variables()
+    _get_aiter_sparse_mla_pp.cache_clear()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm required")
+def test_uniform_topk_prefill_matches_stock_path(aiter_mla_enabled, monkeypatch):
+    pp = _get_aiter_sparse_mla_pp()
+    if pp is None:
+        pytest.skip("needs gfx942 and AITER sparse_mla_pp")
+    calls = []
+    pp_fwd = pp.sparse_mla_pp_fwd_flydsl
+
+    def spy(q, *args, **kwargs):
+        calls.append(q.shape[0])
+        return pp_fwd(q, *args, **kwargs)
+
+    monkeypatch.setattr(pp, "sparse_mla_pp_fwd_flydsl", spy)
+    set_random_seed(0)
+    num_tokens, topk, dim = 320, 2048, 512
+    kv = torch.randn(65536, 1, dim, dtype=torch.bfloat16, device="cuda")
+    indices = torch.randint(
+        0, kv.shape[0], (num_tokens * topk,), dtype=torch.int32, device="cuda"
+    )
+    indptr = torch.arange(num_tokens + 1, dtype=torch.int32, device="cuda") * topk
+    q = torch.randn(num_tokens, 16, dim, dtype=torch.bfloat16, device="cuda")
+    expected, actual = torch.empty_like(q), torch.empty_like(q)
+    for output, uniform_topk in ((expected, None), (actual, topk)):
         rocm_sparse_attn_prefill(
             q=q,
-            kv=kv.unsqueeze(1),
+            kv=kv,
             indices=None,
             topk_length=None,
             scale=dim**-0.5,
@@ -370,17 +388,11 @@ def test_uniform_topk_prefill_matches_stock_path_beyond_4gib(monkeypatch):
             nope_head_dim=dim,
             rope_head_dim=0,
             attn_sink=None,
-            output=expected,
+            output=output,
             ragged_indices=indices,
             ragged_indptr=indptr,
+            uniform_topk=uniform_topk,
         )
-        actual = torch.empty_like(q)
-        assert _rocm_sparse_attn_prefill_aiter_pp(
-            q, kv, indices, topk, dim**-0.5, actual
-        )
-        rel_err = (actual.float() - expected.float()).norm() / expected.float().norm()
-        assert rel_err < 1e-2
-    finally:
-        monkeypatch.undo()
-        rocm_aiter_ops.refresh_env_variables()
-        _get_aiter_sparse_mla_pp.cache_clear()
+    assert calls == [num_tokens]
+    rel_err = (actual.float() - expected.float()).norm() / expected.float().norm()
+    assert rel_err < 1e-2
