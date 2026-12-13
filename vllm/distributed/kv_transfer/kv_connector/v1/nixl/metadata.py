@@ -229,7 +229,7 @@ def compute_nixl_compatibility_hash(
         "transfer_mode": transfer_mode,
     }
     if per_layer := cache_config.get_kv_cache_dtype_per_layer():
-        factors["cache_dtype_per_layer"] = per_layer
+        factors["cache_dtype_per_layer"] = dict(per_layer)
     # Push mode registers the decoder's blocks at the cut it mirrors before the
     # prefiller computes, so both must agree on the Mamba checkpoint backoff
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.
