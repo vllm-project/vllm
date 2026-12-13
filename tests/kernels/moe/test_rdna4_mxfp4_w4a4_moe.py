@@ -534,13 +534,21 @@ def test_rdna4_mxfp4_experts_extreme_e8m0_scales(
 
 @rdna4_only
 @pytest.mark.parametrize(
-    "layout", ["strided_experts", "misaligned_x", "flat_scales", "strided_expert_map"]
+    "layout,M",
+    [
+        ("strided_experts", 4),
+        ("misaligned_x", 4),
+        ("flat_scales", 4),
+        ("strided_expert_map", 4),
+        ("strided_topk_ids", 65),
+    ],
 )
 @torch.inference_mode()
-def test_rdna4_mxfp4_experts_other_layouts(layout, monkeypatch):
+def test_rdna4_mxfp4_experts_other_layouts(layout, M, monkeypatch):
     """Layouts the emulation reads: experts each contiguous but strided in a
     larger tensor and a contiguous x off 16-byte alignment run the emulation;
-    scales flattened per expert and a strided expert_map run the kernel."""
+    scales flattened per expert, a strided expert_map and strided top-k ids
+    run the kernels."""
     from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
         RDNA4Mxfp4W4A4Experts,
     )
@@ -548,7 +556,7 @@ def test_rdna4_mxfp4_experts_other_layouts(layout, monkeypatch):
 
     init_workspace_manager(torch.accelerator.current_device_index())
     routing = "ep" if layout == "strided_expert_map" else "topk"
-    args = _inputs(4, 16, 1024, 64, 4, routing, 0)
+    args = _inputs(M, 16, 1024, 128, 4, routing, 0)
     x, topk_w, topk_ids, w13, s13, w2, s2, emap = args
     if layout == "strided_experts":
         w13 = torch.stack([w13, w13], 1).flatten(0, 1)[::2]
@@ -556,18 +564,22 @@ def test_rdna4_mxfp4_experts_other_layouts(layout, monkeypatch):
         x = torch.cat([x.new_zeros(1), x.flatten()])[1:].view(x.shape)
     elif layout == "flat_scales":
         s13, s2 = s13.flatten(1), s2.flatten(1)
-    else:
+    elif layout == "strided_expert_map":
         emap = torch.stack([emap, emap], 1).flatten()[::2]
+    else:
+        topk_ids = torch.stack([topk_ids, topk_ids], -1).flatten(1)[:, ::2]
     args = x, topk_w, topk_ids, w13, s13, w2, s2, emap
     calls = _spy_kernel(monkeypatch)
+    prefill_calls = _spy_prefill(monkeypatch)
     out = _run_moe(RDNA4Mxfp4W4A4Experts, True, *args)
     # The emulation misreads a strided expert_map: compare with the same map
     # made contiguous.
     ref_args = *args[:-1], None if emap is None else emap.contiguous()
     ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, *ref_args)
 
-    native = layout in ("flat_scales", "strided_expert_map")
-    assert calls == ([4] if native else [])
+    native = layout in ("flat_scales", "strided_expert_map", "strided_topk_ids")
+    assert calls == ([M] if native and M <= 64 else [])
+    assert prefill_calls == ([M] if native and M > 64 and has_flydsl() else [])
     _assert_bitwise_equal(out, ref)
 
 
@@ -577,7 +589,8 @@ def test_rdna4_experts_without_intermediate_columns(default_vllm_config):
     u8 = dict(dtype=torch.uint8, device="cuda")
     s13 = torch.zeros((8, 0, 8), **u8)
     s2 = torch.zeros((8, 256, 0), **u8)
-    assert _make_experts(s13, s2).decode_max_tokens == 0
+    experts = _make_experts(s13, s2)
+    assert experts.decode_max_tokens == experts.prefill_max_tokens == 0
 
 
 @rdna4_only

@@ -101,7 +101,9 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
         self._w13_fold_ref = self._w2_fold_ref = None
         if (
             w4a4
+            and H > 0
             and H % 256 == 0
+            and inter > 0
             and inter % 128 == 0
             and moe_config.num_local_experts * inter * H < 2**32
             and not moe_config.moe_parallel_config.use_ep
@@ -269,7 +271,7 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
                 w2,
                 self.w2_scale_val,
                 topk_weights.float().contiguous(),
-                topk_ids,
+                topk_ids.contiguous(),
                 output,
                 workspace2,
                 self._w13_fold_ref,
