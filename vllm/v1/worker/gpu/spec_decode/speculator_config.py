@@ -148,6 +148,14 @@ class SpeculatorConfig:
         unlimited. A smaller limit lowers overall max_model_len."""
         return None
 
+    def max_num_target_forward_tokens(
+        self, max_num_batched_tokens: int, max_num_seqs: int
+    ) -> int:
+        """The most tokens one target model forward runs, which bounds the
+        compile ranges: more than max_num_batched_tokens when the speculator
+        runs rows of its own through the target."""
+        return max_num_batched_tokens
+
     @property
     def num_prefill_lookahead_tokens(self) -> int:
         """See `VllmConfig.num_prefill_lookahead_tokens`."""
@@ -377,6 +385,12 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
+    "single_forward": _builtin(
+        "single_forward.config", "SingleForwardSpeculatorConfig"
+    ),
+    "double_forward": _builtin(
+        "single_forward.config", "DoubleForwardSpeculatorConfig"
+    ),
 }
 
 # Combined checkpoints need a model-specific transform before the draft's
