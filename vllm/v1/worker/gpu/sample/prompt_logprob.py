@@ -210,7 +210,7 @@ class PromptLogprobsWorker:
                 else LogprobsTensors(
                     logprob_token_ids=prompt_token_ids[start_idx:end_idx, :width],
                     logprobs=prompt_logprobs[start_idx:end_idx, :width],
-                    selected_token_ranks=prompt_ranks[start_idx:end_idx],
+                    selected_token_ranks=prompt_ranks[start_idx:end_idx, :width],
                 )
             )
 
@@ -321,10 +321,11 @@ def compute_prompt_logprobs_with_chunking(
                 requested_num,
                 tgt_token_ids.clamp(0, vocab_size - 1),
                 logits_mode=logits_mode,
+                dedup_token_ids=tgt_token_ids,
             )
             result.logprob_token_ids[:, 0] = tgt_token_ids
             result.logprobs[:, 0].masked_fill_(oov_mask, float("-inf"))
-            result.selected_token_ranks.masked_fill_(oov_mask, vocab_size + 1)
+            result.selected_token_ranks[:, 0].masked_fill_(oov_mask, vocab_size + 1)
             # Return token_ids as int32 to reduce peak memory usage.
             if num_logits == num_tokens:
                 logprob_token_ids = result.logprob_token_ids.to(torch.int32)

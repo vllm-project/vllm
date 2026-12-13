@@ -2038,17 +2038,27 @@ def test_prompt_logprobs_out_of_vocab(
 
     torch.testing.assert_close(token_ids[:, 0].long(), prompt_token_ids)
     assert torch.isneginf(scores[oov_mask, 0]).all()
-    assert (ranks[oov_mask] == vocab_size + 1).all()
+    assert (ranks[oov_mask, 0] == vocab_size + 1).all()
     reference = logits if logprobs_mode == "raw_logits" else logits.log_softmax(-1)
     expected = (
         reference[~oov_mask].gather(1, prompt_token_ids[~oov_mask, None]).squeeze(1)
     )
     torch.testing.assert_close(scores[~oov_mask, 0], expected)
-    assert (ranks[~oov_mask] == vocab_size - prompt_token_ids[~oov_mask]).all()
+    assert (ranks[~oov_mask, 0] == vocab_size - prompt_token_ids[~oov_mask]).all()
+    if num_prompt_logprobs == 0:
+        assert token_ids.shape[1] == 1
+        assert scores.shape[1] == 1
+        assert ranks.shape[1] == 1
+        return
     num_logprobs = vocab_size if num_prompt_logprobs == -1 else num_prompt_logprobs
-    expected_scores, expected_ids = reference.topk(num_logprobs, dim=-1)
+    k = min(num_logprobs + 1, vocab_size)
+    expected_ids, expected_ranks = _drop_sampled_token_from_topk(
+        reference.topk(k, dim=-1).indices, prompt_token_ids, num_logprobs
+    )
+    expected_scores = reference.gather(1, expected_ids)
     torch.testing.assert_close(token_ids[:, 1:].long(), expected_ids)
     torch.testing.assert_close(scores[:, 1:], expected_scores)
+    torch.testing.assert_close(ranks[:, 1:], expected_ranks)
 
 
 @pytest.fixture(scope="module")

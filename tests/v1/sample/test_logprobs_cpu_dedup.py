@@ -384,3 +384,145 @@ def test_flat_logprobs_append_rows_keeps_per_slot_ranks() -> None:
     rows = canonical.rows()
     assert rows is not None
     assert rows[2].tolist() == [9]
+
+
+def _load_prompt_logprob_module_isolated():
+    saved: dict[str, object] = {}
+
+    def _install(name: str, module: types.ModuleType) -> None:
+        saved[name] = sys.modules.get(name, _MISSING)
+        sys.modules[name] = module
+
+    _install("vllm.config.model", _stub_module("vllm.config.model", LogprobsMode=str))
+    _install(
+        "vllm.sampling_params",
+        _stub_module("vllm.sampling_params", SamplingParams=object),
+    )
+    _install(
+        "vllm.utils.torch_utils",
+        _stub_module("vllm.utils.torch_utils", async_tensor_h2d=lambda x, *a, **kw: x),
+    )
+    _install(
+        "vllm.v1.outputs",
+        _stub_module("vllm.v1.outputs", LogprobsTensors=_LOGPROB_MOD.LogprobsTensors),
+    )
+    _install(
+        "vllm.v1.worker.gpu.input_batch",
+        _stub_module("vllm.v1.worker.gpu.input_batch", InputBatch=object),
+    )
+    _install("vllm.v1.worker.gpu.sample.logprob", _LOGPROB_MOD)
+
+    path = (
+        _REPO_ROOT / "vllm" / "v1" / "worker" / "gpu" / "sample" / "prompt_logprob.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "_vllm_prompt_logprob_cpu_dedup_test", path
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        for name, previous in saved.items():
+            if previous is _MISSING:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous  # type: ignore[assignment]
+    return module
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("logprobs_mode", ["raw_logprobs", "raw_logits"])
+@pytest.mark.parametrize("num_prompt_logprobs", [0, 3, -1])
+def test_prompt_logprobs_out_of_vocab_cpu(
+    logprobs_mode: str, num_prompt_logprobs: int
+) -> None:
+    prompt_mod = _load_prompt_logprob_module_isolated()
+    chunk_size = prompt_mod.CHUNK_SIZE
+    vocab_size = 32
+    backing = torch.full((chunk_size + 3, vocab_size + 1), 7.0)
+    logits = backing[:, :vocab_size]
+    logits[:] = torch.arange(vocab_size, dtype=torch.float32) / vocab_size
+    prompt_token_ids = torch.arange(len(logits), dtype=torch.int64) % vocab_size
+    prompt_token_ids[[0, chunk_size - 1, chunk_size]] = vocab_size
+    prompt_token_ids[chunk_size + 2] = -1
+    oov_mask = (prompt_token_ids < 0) | (prompt_token_ids >= vocab_size)
+
+    token_ids, scores, ranks = prompt_mod.compute_prompt_logprobs_with_chunking(
+        prompt_token_ids,
+        logits,
+        lambda hidden_states: hidden_states,
+        num_prompt_logprobs,
+        logprobs_mode,
+    )
+
+    assert torch.equal(token_ids[:, 0].long(), prompt_token_ids)
+    assert torch.isneginf(scores[oov_mask, 0]).all()
+    assert (ranks[oov_mask, 0] == vocab_size + 1).all()
+    reference = logits if logprobs_mode == "raw_logits" else logits.log_softmax(-1)
+    expected_sel = (
+        reference[~oov_mask].gather(1, prompt_token_ids[~oov_mask, None]).squeeze(1)
+    )
+    torch.testing.assert_close(scores[~oov_mask, 0], expected_sel)
+    assert (ranks[~oov_mask, 0] == vocab_size - prompt_token_ids[~oov_mask]).all()
+    if num_prompt_logprobs == 0:
+        assert token_ids.shape[1] == 1
+        assert scores.shape[1] == 1
+        assert ranks.shape[1] == 1
+        return
+    num_logprobs = vocab_size if num_prompt_logprobs == -1 else num_prompt_logprobs
+    k = min(num_logprobs + 1, vocab_size)
+    expected_ids, expected_ranks = _drop_sampled_token_from_topk(
+        reference.topk(k, dim=-1).indices, prompt_token_ids, num_logprobs
+    )
+    expected_scores = reference.gather(1, expected_ids)
+    assert torch.equal(token_ids[:, 1:].long(), expected_ids)
+    torch.testing.assert_close(scores[:, 1:], expected_scores)
+    assert torch.equal(ranks[:, 1:], expected_ranks)
+    # Clamping OOV tokens to [0, vocab_size - 1] must not drop token 0 or
+    # vocab_size - 1 from the top-k candidates of OOV rows.
+    oov_top = reference[oov_mask].topk(expected_ids.shape[1], dim=-1).indices
+    assert torch.equal(token_ids[oov_mask, 1:].long(), oov_top)
+    assert torch.equal(
+        ranks[oov_mask, 1:],
+        torch.arange(1, expected_ids.shape[1] + 1).expand(int(oov_mask.sum()), -1),
+    )
+
+
+@pytest.mark.cpu_test
+def test_prompt_logprobs_worker_slices_2d_ranks_to_request_width() -> None:
+    import numpy as np
+
+    prompt_mod = _load_prompt_logprob_module_isolated()
+    worker = prompt_mod.PromptLogprobsWorker(max_num_reqs=2, device=torch.device("cpu"))
+    worker.uses_prompt_logprobs[:] = True
+    worker.num_prompt_logprobs[:] = [1, 3]
+    worker.in_progress_prompt_logprobs = {"r0": [], "r1": []}
+
+    prompt_mod.get_prompt_logprobs_token_ids = lambda *a, **kw: torch.tensor(
+        [0, 1, 2, 3, 4, 5], dtype=torch.int64
+    )
+    batch = types.SimpleNamespace(
+        req_ids=["r0", "r1"],
+        idx_mapping=torch.tensor([0, 1], dtype=torch.int32),
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
+        num_tokens=6,
+        query_start_loc=torch.tensor([0, 3, 6], dtype=torch.int32),
+        query_start_loc_np=np.array([0, 3, 6], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array([0, 0], dtype=np.int32),
+        num_scheduled_tokens=np.array([3, 3], dtype=np.int32),
+        prefill_len_np=np.array([3, 3], dtype=np.int32),
+    )
+    hidden = torch.arange(6 * 8, dtype=torch.float32).view(6, 8)
+    out = worker.compute_prompt_logprobs(
+        lambda h: h,
+        hidden,
+        batch,
+        torch.zeros((2, 4), dtype=torch.int64),
+        torch.zeros(2, dtype=torch.int32),
+        np.array([3, 3], dtype=np.int32),
+    )
+    assert out["r0"].logprob_token_ids.shape == (2, 2)
+    assert out["r0"].selected_token_ranks.shape == (2, 2)
+    assert out["r1"].logprob_token_ids.shape == (2, 4)
+    assert out["r1"].selected_token_ranks.shape == (2, 4)

@@ -184,6 +184,7 @@ def compute_topk_scores(
     max_per_req_token_ids: int = 0,
     logits_mode: bool = False,
     drop_sampled_from_topk: bool = True,
+    dedup_token_ids: torch.Tensor | None = None,
 ) -> LogprobsTensors:
     """Logprobs of the sampled token, then its top-k or requested tokens.
 
@@ -205,7 +206,9 @@ def compute_topk_scores(
             return torch.topk(logits, num_logprobs, dim=-1).indices
         k = min(num_logprobs + 1, vocab_size)
         indices, topk_ranks = _drop_sampled_token_from_topk(
-            torch.topk(logits, k, dim=-1).indices, sampled_token_ids, num_logprobs
+            torch.topk(logits, k, dim=-1).indices,
+            sampled_token_ids if dedup_token_ids is None else dedup_token_ids,
+            num_logprobs,
         )
         return indices
 
