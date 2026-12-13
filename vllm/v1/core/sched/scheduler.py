@@ -57,12 +57,20 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
+from vllm.v1.core.sched.policies import (
+    RequestSelector,
+    ScoreBinding,
+    create_filter_policy,
+    create_preemption_policy,
+    create_queue_sort_policy,
+    create_score_policy,
+)
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
-    create_request_queue,
+    TalliedRequestQueue,
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -253,20 +261,43 @@ class Scheduler(SchedulerInterface):
             raise ValueError(
                 f"Unknown scheduling policy: {self.scheduler_config.policy}"
             ) from e
+        scheduler_policies = self.scheduler_config.scheduler_policies
+        if (
+            scheduler_policies.queue_sort is None
+            or scheduler_policies.preemption is None
+        ):
+            raise ValueError(
+                "Scheduler policies must be resolved via SchedulerConfig "
+                "before creating the scheduler."
+            )
+        self._queue_sort = create_queue_sort_policy(scheduler_policies.queue_sort)
+        self._preemption = create_preemption_policy(scheduler_policies.preemption)
+        self._request_selector = RequestSelector(
+            [create_filter_policy(name) for name in scheduler_policies.filters],
+            [
+                ScoreBinding(create_score_policy(name), weight)
+                for name, weight in scheduler_policies.scores
+            ],
+            scheduler_policies.candidate_window,
+        )
         # Running summary of the waiting requests, read by make_stats().
         self.queued_workload_tally: QueuedWorkloadTally | None = None
         if collect_stats and self.observability_config.enable_logging_iteration_details:
             self.queued_workload_tally = QueuedWorkloadTally()
         tally = self.queued_workload_tally
-        # Priority queues for requests.
-        self.waiting = create_request_queue(self.policy, tally)
-        # Waiting requests that hold KV blocks are always drained before
-        # self.waiting: a block-holder must never sit behind a request whose
-        # failed allocation would stop the scheduling scan.
-        self.kv_holding_waiting = create_request_queue(self.policy, tally)
+
+        def new_queue() -> RequestQueue:
+            queue = self._queue_sort.create_request_queue()
+            return queue if tally is None else TalliedRequestQueue(queue, tally)
+
+        # KV-holding requests are always drained before self.waiting: a
+        # block-holder must never sit behind a request whose failed
+        # allocation would stop the scan.
+        self.waiting = new_queue()
+        self.kv_holding_waiting = new_queue()
         # With either async-load limit, keep requests that may load KV async
         # separate so throttling their loads doesn't block local requests.
-        self.async_kv_waiting = create_request_queue(self.policy, tally)
+        self.async_kv_waiting = new_queue()
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
@@ -1000,20 +1031,19 @@ class Scheduler(SchedulerInterface):
                         break
 
                     # The request cannot be scheduled.
-                    # Preempt the lowest-priority request.
-                    if self.policy == SchedulingPolicy.PRIORITY:
-                        preempted_req = max(
-                            self.running,
-                            key=lambda r: (r.priority, r.arrival_time),
-                        )
-                    else:
-                        preempted_req = self.running[-1]
+                    # Hand off victim choice. The scheduler frees the blocks.
+                    preempted_req = self._preemption.select_victim(self.running)
 
                     # A deferred free will not help with immediate allocation.
                     if not self._request_blocks_can_be_freed(preempted_req):
                         break
 
-                    if self.policy == SchedulingPolicy.PRIORITY:
+                    # Default FCFS victim is the tail, so it is a pop. Priority,
+                    # and any other victim, may already be scheduled this step.
+                    if (
+                        self.policy == SchedulingPolicy.PRIORITY
+                        or preempted_req is not self.running[-1]
+                    ):
                         preempted_encoder_inputs = scheduled_encoder_inputs.get(
                             preempted_req.request_id
                         )
@@ -1177,8 +1207,10 @@ class Scheduler(SchedulerInterface):
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
 
-            def skip_request(from_queue: RequestQueue) -> None:
-                request_to_skip = from_queue.pop_request()
+            def skip_request(
+                request_to_skip: Request, from_queue: RequestQueue
+            ) -> None:
+                self._request_selector.remove_request(from_queue, request_to_skip)
                 self.deferred_waiting.add(request_to_skip)
                 holds_blocks = self._holds_kv_blocks(request_to_skip)
                 if holds_blocks and from_queue is not self.kv_holding_waiting:
@@ -1203,6 +1235,7 @@ class Scheduler(SchedulerInterface):
                 loads_only = (
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
+                picked_request: Request | None = None
                 if not loads_only:
                     # Requests holding KV blocks are always drained first, and are
                     # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
@@ -1224,25 +1257,33 @@ class Scheduler(SchedulerInterface):
                 ):
                     break
 
-                request = request_queue.peek_request()
+                # Block-holders are drained first, in queue order.
+                # RequestSelector is applied only to waiting / async KV.
+                if request_queue is self.kv_holding_waiting:
+                    request = request_queue.peek_request()
+                else:
+                    picked_request = self._request_selector.next_request(request_queue)
+                    if picked_request is None:
+                        break
+                    request = picked_request
                 request_id = request.request_id
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
-                    skip_request(request_queue)
+                    skip_request(request, request_queue)
                     continue
 
                 if request.num_stale_output_tokens and not request.drop_stale_output:
                     # Deliverable stale output still in flight: resuming now
                     # could resample a position that output later delivers.
                     # It drains within the pipeline depth.
-                    skip_request(request_queue)
+                    skip_request(request, request_queue)
                     continue
 
                 # Check that adding the request still respects the max_loras constraint.
                 if self.lora_config and waiting_lora_blocked(request):
                     # Scheduling would exceed max_loras, skip.
-                    skip_request(request_queue)
+                    skip_request(request, request_queue)
                     continue
 
                 num_external_computed_tokens = 0
@@ -1301,7 +1342,7 @@ class Scheduler(SchedulerInterface):
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
                             # the number of matched tokens.
-                            skip_request(request_queue)
+                            skip_request(request, request_queue)
                             continue
 
                         if self.prefix_replay_tokens and not (
@@ -1409,10 +1450,10 @@ class Scheduler(SchedulerInterface):
                         num_new_local_computed_tokens > 0
                         and self.kv_cache_manager.defers_hit(new_computed_blocks)
                     ):
-                        skip_request(request_queue)
+                        skip_request(request, request_queue)
                         continue
                     if self._ec_transfer_pending(request, effective_computed_tokens):
-                        skip_request(request_queue)
+                        skip_request(request, request_queue)
                         continue
 
                     # Track first scheduled prefill, not post-preemption repeat prefills
@@ -1437,7 +1478,7 @@ class Scheduler(SchedulerInterface):
                     effective_computed_tokens = num_computed_tokens
 
                     if self._ec_transfer_pending(request, effective_computed_tokens):
-                        skip_request(request_queue)
+                        skip_request(request, request_queue)
                         continue
 
                 encoder_inputs_to_schedule = None
@@ -1602,7 +1643,7 @@ class Scheduler(SchedulerInterface):
                         ):
                             self.encoder_cache_manager.free(request)
                         # Requeue it so it does not stall the requests behind it.
-                        skip_request(request_queue)
+                        skip_request(request, request_queue)
                         continue
 
                 # During async KV load, no forward pass is run yet.
@@ -1752,10 +1793,12 @@ class Scheduler(SchedulerInterface):
                         )
                     self._reserve_parked(request)
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
-                    skip_request(request_queue)
+                    skip_request(request, request_queue)
                     continue
 
-                request = request_queue.pop_request()
+                request = self._request_selector.remove_request(
+                    request_queue, picked_request
+                )
                 self.deferred_waiting.discard(request)
                 self.running.append(request)
                 if num_external_computed_tokens > 0:
@@ -3237,9 +3280,9 @@ class Scheduler(SchedulerInterface):
         if not self.waiting:
             return async_kv
         async_head, head = async_kv.peek_request(), self.waiting.peek_request()
-        if self.policy == SchedulingPolicy.PRIORITY:
-            return async_kv if async_head < head else self.waiting
-        return async_kv if async_head.arrival_time < head.arrival_time else self.waiting
+        if self._queue_sort.comes_before(async_head, head):
+            return async_kv
+        return self.waiting
 
     def _admits_inflight_kv_load(self) -> bool:
         """Whether a new async KV load stays within --max-num-inflight-kv-loads."""
