@@ -2376,3 +2376,103 @@ class TestThinkMarkupWithoutReasoningParser:
         assert tool_calls is not None and len(tool_calls) == 1
         assert tool_calls[0].name == "get_weather"
         assert content == think
+
+
+class TestJsonEnvelopeStreamingWithoutArgConverter:
+    """Streaming parity for JSON-envelope configs that omit `arg_converter`."""
+
+    @staticmethod
+    def _stream_tool_call(
+        config: ParserEngineConfig,
+        request: ChatCompletionRequest,
+        chunks: list[str],
+    ) -> tuple[str, str]:
+        engine = _make_engine(config)
+        engine.initialize_streaming()
+        name, args = "", ""
+        for chunk in chunks:
+            delta = engine.parse_delta(chunk, [], request, finished=False)
+            for tc in delta.tool_calls if delta and delta.tool_calls else ():
+                if tc.function and tc.function.name:
+                    name += tc.function.name
+                if tc.function and tc.function.arguments:
+                    args += tc.function.arguments
+        final = engine.parse_delta("", [], request, finished=True)
+        for tc in final.tool_calls if final and final.tool_calls else ():
+            if tc.function and tc.function.name:
+                name += tc.function.name
+            if tc.function and tc.function.arguments:
+                args += tc.function.arguments
+        return name, args
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param(
+                '{"name": "get_weather", "arguments": {"city": "NYC"}}',
+                id="arguments_object",
+            ),
+            pytest.param(
+                '{"name": "post", "arguments": {"note": "hello 😀 world"}}',
+                id="unicode_arguments",
+            ),
+            pytest.param(
+                '{"name": "get_weather", "parameters": {"city": "NYC"}}',
+                id="parameters_object",
+            ),
+            pytest.param(
+                '{"arguments": {"city": "NYC"}, "name": "get_weather"}',
+                id="arguments_before_name",
+            ),
+            pytest.param(
+                '{"name": "ping", "arguments": {}}',
+                id="empty_arguments",
+            ),
+            pytest.param(
+                '{"name": "get_weather", "arguments": "{\\"city\\": \\"NYC\\"}"}',
+                id="string_encoded_arguments",
+            ),
+            pytest.param(
+                '{"name": "get_weather", "city": "NYC"}',
+                id="flat_envelope_without_args_key",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("chunk_mode", ["char", "single"])
+    def test_streaming_matches_non_streaming(self, mock_request, payload, chunk_mode):
+        config = _hermes_config()
+        text = f"<tool_call>{payload}</tool_call>"
+        non_stream = _make_engine(config).extract_tool_calls(text, mock_request)
+        assert non_stream.tools_called is True
+        assert len(non_stream.tool_calls) == 1
+        expected_name = non_stream.tool_calls[0].function.name
+        expected_args = non_stream.tool_calls[0].function.arguments
+
+        chunks = list(text) if chunk_mode == "char" else [text]
+        streamed_name, streamed_args = self._stream_tool_call(
+            config, mock_request, chunks
+        )
+
+        assert streamed_name == expected_name
+        assert streamed_args == expected_args
+        assert json.loads(streamed_args) == json.loads(expected_args)
+
+    def test_explicit_tool_name_state_still_streams_raw_args(self):
+        """Configs that populate `slot.name` via `EventType.TOOL_NAME` must
+        continue streaming raw argument deltas unchanged."""
+        engine = _make_engine(_combined_config())
+        d1 = engine._events_to_delta(
+            [
+                SemanticEvent(EventType.TOOL_CALL_START, tool_index=0),
+                SemanticEvent(EventType.TOOL_NAME, "get_weather", tool_index=0),
+                SemanticEvent(EventType.ARG_VALUE_CHUNK, '{"city": ', tool_index=0),
+            ]
+        )
+        d2 = engine._events_to_delta(
+            [
+                SemanticEvent(EventType.ARG_VALUE_CHUNK, '"NYC"}', tool_index=0),
+                SemanticEvent(EventType.TOOL_CALL_END, tool_index=0),
+            ]
+        )
+        assert d1 is not None and d1.tool_calls[0].function.name == "get_weather"
+        assert d2 is not None and d2.tool_calls[0].function.arguments == '"NYC"}'
