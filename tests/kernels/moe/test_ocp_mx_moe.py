@@ -4067,18 +4067,6 @@ def test_packed_mxfp4_w4a8_executes_block_fp8(
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
 
 
-def _dequant_ct_mxfp6(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """mxfp6-pack-quantized: four E2M3 codes LSB-first in three bytes."""
-    b = packed.view(*packed.shape[:-1], -1, 3).int()
-    word = b[..., 0] | b[..., 1] << 8 | b[..., 2] << 16
-    code = torch.stack([word >> (6 * i) & 63 for i in range(4)], -1).flatten(-2)
-    exp, man = code >> 3 & 3, (code & 7).float()
-    mag = torch.where(exp == 0, man / 8, (1 + man / 8) * torch.exp2(exp - 1.0))
-    value = torch.where(code >> 5 == 1, -mag, mag)
-    value = value.view(*scale.shape, 32) * torch.exp2(scale.float() - 127)[..., None]
-    return value.flatten(-2).to(torch.bfloat16)
-
-
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(100) or not has_humming(),
     reason="Requires SM100 and Humming",
@@ -4088,6 +4076,7 @@ def test_compressed_tensors_mxfp6_moe_executes(
     default_vllm_config, dist_init, workspace_init, mxfp8_activations
 ):
     """CT MXFP6 experts run W6A8 (or W6A16 for weight-only) on Humming."""
+    from tests.quantization.reference_mxfp6 import dq_mxfp6_torch
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
         CompressedTensorsConfig,
     )
@@ -4122,24 +4111,26 @@ def test_compressed_tensors_mxfp6_moe_executes(
     )
     act = mxfp8_e4m3_quant_dequant if mxfp8_activations else (lambda t: t)
 
-    torch.manual_seed(0)
+    gen = torch.Generator("cuda").manual_seed(0)
     with torch.device("cuda"):
         layer = _make_packed_mxfp4_layer(quant_config, "auto")
     method = layer.quant_method
     assert isinstance(method, CompressedTensorsW6A8Mxfp6MoEMethod)
     for param in (layer.w13_weight_packed, layer.w2_weight_packed):
-        param.data.random_(0, 256)
-    layer.w13_weight_scale.data.random_(122, 126)
-    layer.w2_weight_scale.data.random_(122, 126)
-    w13 = _dequant_ct_mxfp6(layer.w13_weight_packed, layer.w13_weight_scale)
-    w2 = _dequant_ct_mxfp6(layer.w2_weight_packed, layer.w2_weight_scale)
+        param.data.random_(0, 256, generator=gen)
+    layer.w13_weight_scale.data.random_(122, 126, generator=gen)
+    layer.w2_weight_scale.data.random_(122, 126, generator=gen)
+    w13 = dq_mxfp6_torch(
+        layer.w13_weight_packed, layer.w13_weight_scale, torch.bfloat16
+    )
+    w2 = dq_mxfp6_torch(layer.w2_weight_packed, layer.w2_weight_scale, torch.bfloat16)
     method.process_weights_after_loading(layer)
     assert method.moe_quant_config is not None
     assert method.moe_quant_config.quant_dtype == (
         "float8e4m3" if mxfp8_activations else None
     )
 
-    x = torch.randn(4, 256, dtype=torch.bfloat16, device="cuda") / 10
+    x = torch.randn(4, 256, dtype=torch.bfloat16, device="cuda", generator=gen) / 10
     ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32, device="cuda")
     weights = torch.ones(4, 1, dtype=torch.float32, device="cuda")
     expected = torch.empty_like(x)
