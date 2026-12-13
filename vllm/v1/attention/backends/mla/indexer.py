@@ -8,7 +8,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import ParallelGroup, VllmConfig, get_current_vllm_config
-from vllm.distributed import get_dcp_group, get_pcp_group
+from vllm.distributed import get_dcp_group, get_dcp_world_size_and_rank, get_pcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     FUSED_MQA_TOPK_MAX_KEYS,
@@ -54,7 +54,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.attention.ops.attention_pcp import (
     AttentionPCPBatch,
-    make_rank_local_planner,
+    make_prefill_planners,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -64,10 +64,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.ops.gathered_context.context import (
-        GatheredContext,
-        GatheredContextPlanner,
-    )
+    from vllm.v1.attention.ops.gathered_context.context import GatheredContext
 
 logger = init_logger(__name__)
 
@@ -1018,43 +1015,17 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     def __init__(self, *args, block_table_width: int, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         scheduler_config = self.vllm_config.scheduler_config
-        parallel_config = self.vllm_config.parallel_config.for_group(
-            ParallelGroup.INDEXER
-        )
-        self.dcp_world_size = parallel_config.decode_context_parallel_size
-        self.dcp_rank = (
-            get_dcp_group(ParallelGroup.INDEXER).rank_in_group
-            if self.dcp_world_size > 1
-            else 0
+        parallel_config = self.vllm_config.parallel_config
+        self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
+            self.kv_cache_spec.dcp_sharded, ParallelGroup.INDEXER
         )
         self.pcp_world_size = parallel_config.prefill_context_parallel_size
         self.use_pcp = self.pcp_world_size > 1
         self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
-        # Plans the rank-local batch when these indexers split prefill tokens
-        # (-pcp.attention).
-        self.plan_rank_local = make_rank_local_planner(
-            self.vllm_config, self.layer_names
+        self.plan_rank_local, self.plan_context = make_prefill_planners(
+            self, self.dcp_world_size
         )
-        # Under DCP, the prefill rows of a rank-local batch score over a
-        # gathered copy of their keys.
-        self.plan_context: GatheredContextPlanner | None = None
-        if (
-            self.dcp_world_size > 1
-            and (self.use_pcp or self.plan_rank_local)
-            and current_platform.is_cuda()
-        ):
-            from vllm.v1.attention.ops.gathered_context.context import (
-                make_gathered_context_planner,
-            )
-
-            self.plan_context = make_gathered_context_planner(
-                self.kv_cache_spec, self.vllm_config, self.device
-            )
-            if self.plan_context is None:
-                raise NotImplementedError(
-                    "PCP+DCP sparse MLA needs the DCP gathered context."
-                )
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
@@ -1543,7 +1514,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         seq_lens = common_attn_metadata.seq_lens
         slot_mapping = common_attn_metadata.slot_mapping
         block_table = common_attn_metadata.block_table_tensor
-        dcp_local_seq_lens = common_attn_metadata.dcp_local_seq_lens
 
         compressed_slot_mapping = slot_mapping
         if self.compress_ratio > 1:
@@ -1606,7 +1576,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
             seq_lens = common_attn_metadata.seq_lens
             block_table = common_attn_metadata.block_table_tensor
-            dcp_local_seq_lens = common_attn_metadata.dcp_local_seq_lens
 
         # A rank-local batch's prefill segments may be short.
         rank_local = common_attn_metadata.pcp_partitioned or batch is not None
@@ -1641,10 +1610,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
             )
             max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
-            # Upper bound is exact for prefill rows (the `[num_decodes:]`
-            # slice below).
-            assert common_attn_metadata.seq_lens_cpu_upper_bound is not None
-            seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             gathered_context = None
             chunk_block_table, chunk_dcp_world_size = block_table, self.dcp_world_size
             if self.plan_context is not None and rank_local:
@@ -1654,11 +1619,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 gathered_context = self.plan_context(
                     common_attn_metadata, num_decodes, *step_rows
                 )
-                if gathered_context is None:
-                    raise NotImplementedError(
-                        "The step's PCP+DCP prefill requests exceed the "
-                        "gathered-context workspace."
-                    )
                 chunk_block_table = gathered_context.block_table
                 chunk_dcp_world_size = 1
             req_idx = shard_rows = None
@@ -1752,10 +1712,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             # the first decode token would run top-k against too short a local KV
             # range and miss valid tokens. Keep the global seq_lens here and
             # localize the expanded bounds further down.
-            global_seq_lens_for_decode: torch.Tensor | None = None
-            if dcp_local_seq_lens is not None:
-                global_seq_lens_for_decode = common_attn_metadata.seq_lens[:num_decodes]
             seq_lens = common_attn_metadata.seq_lens[:num_decodes]
+            global_seq_lens_for_decode = seq_lens if self.dcp_world_size > 1 else None
             block_table = common_attn_metadata.block_table_tensor[:num_decodes, ...]
 
             max_decode_len = int(decode_lens_cpu.max().item())
@@ -1865,7 +1823,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             # DCP: localize the now-expanded per-token global bounds to this
             # rank's owned KV. Done here (after expansion) so each token's global
             # causal length is localized individually; see the comment above.
-            if dcp_local_seq_lens is not None:
+            if self.dcp_world_size > 1:
                 seq_lens = self._dcp_localize_decode_seq_lens(
                     seq_lens, num_decodes, seq_lens_is_buffer_view
                 )

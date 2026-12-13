@@ -12,7 +12,6 @@ from torch.nn.parameter import Parameter
 import vllm.envs as envs
 from vllm.config import (
     ParallelGroup,
-    get_current_vllm_config,
     get_current_vllm_config_or_none,
 )
 from vllm.distributed import (
@@ -234,11 +233,20 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        return self.apply_weights(layer, x, layer.weight, bias)
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if envs.VLLM_BATCH_INVARIANT and (
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         ):
-            return linear_batch_invariant(x, layer.weight, bias)
-        return self._gemm_impl(layer, x, layer.weight, bias)
+            return linear_batch_invariant(x, weight, bias)
+        return self._gemm_impl(layer, x, weight, bias)
 
 
 def apply_flattened(
@@ -472,8 +480,7 @@ class ColumnParallelLinear(LinearBase):
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
         tp_rank: Override the tensor-parallel rank used for sharding. Defaults to
-            the global TP rank. Used to shard at a coarser granularity than one
-            shard per rank (see `DCPGroupColumnParallelLinear`).
+            the global TP rank.
         tp_size: Override the tensor-parallel world size used for sharding.
             Defaults to the global TP world size.
 
@@ -657,52 +664,6 @@ class ColumnParallelLinear(LinearBase):
         s += f", tp_size={self.tp_size}"
         s += f", gather_output={self.gather_output}"
         return s
-
-
-class DCPGroupColumnParallelLinear(ColumnParallelLinear):
-    """Column-parallel linear whose weight is sharded across DCP groups.
-
-    With Decode Context Parallelism (DCP) the KV cache is sharded across a DCP
-    group, so MLA decode must attend the group's full head set. This layer shards
-    its output across DCP *groups* (effective tp size `tp_size //
-    dcp_world_size`) rather than across every rank, so each rank in a group
-    holds the whole group's heads, letting decode skip the query all-gather.
-
-    `forward` returns the group's full head set. `_local_view`
-    extracts this rank's TP shard for prefill.
-    """
-
-    def __init__(self, *args, **kwargs):
-        dcp_world_size = (
-            get_current_vllm_config().parallel_config.decode_context_parallel_size
-        )
-        rank = get_tensor_model_parallel_rank()
-        world_size = get_tensor_model_parallel_world_size()
-        self.group_size = max(dcp_world_size, 1)
-        # A smaller query projection TP group is the one this layer shards over.
-        assert get_tp_group(ParallelGroup.Q_PROJ).world_size in (
-            world_size,
-            world_size // self.group_size,
-        )
-        self.qrep_active = self.group_size > 1
-        self.rank_in_group = rank % self.group_size
-        super().__init__(
-            *args,
-            **kwargs,
-            tp_rank=rank // self.group_size,
-            tp_size=world_size // self.group_size,
-        )
-
-    def _local_view(self, out: torch.Tensor) -> torch.Tensor:
-        """Slice this rank's tp head shard from a group-heads output.
-
-        `out` is head-shaped, i.e. `(..., group_heads, head_dim)`.
-        """
-        if self.group_size == 1:
-            return out
-        n = out.shape[-2] // self.group_size
-        start = self.rank_in_group * n
-        return out[..., start : start + n, :].contiguous()
 
 
 class StackedColumnParallelLinear(ColumnParallelLinear):

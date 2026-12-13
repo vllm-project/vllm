@@ -202,6 +202,7 @@ def _hisparse_mla_layout_inputs(
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             distributed_executor_backend="mp",
             nnodes_within_dp=1,
         ),
@@ -264,9 +265,12 @@ def test_hisparse_host_pool_shared_with_indexer_offload(monkeypatch, managed):
     )
 
 
-@pytest.mark.parametrize("shared_region,indexer_copies", [(True, 1), (False, 4)])
+@pytest.mark.parametrize(
+    "shared_region,indexer_dcp,indexer_copies",
+    [(True, 1, 1), (False, 1, 4), (True, 2, 4)],
+)
 def test_hisparse_host_pool_counts_indexer_offload_copies(
-    monkeypatch, shared_region, indexer_copies
+    monkeypatch, shared_region, indexer_dcp, indexer_copies
 ):
     """Under TP, the indexer tier's share of auto_total_host_mem_gib counts one
     copy when the ranks share it and one per rank otherwise."""
@@ -296,6 +300,7 @@ def test_hisparse_host_pool_counts_indexer_offload_copies(
         HiSparseConfig(auto_total_host_mem_gib=1),
         tp_size=4,
     )
+    config.parallel_config.max_dcp_size = indexer_dcp
     (indexer,) = [g for g in groups if g.role is KVCacheGroupRole.HISPARSE_INDEXER]
     host_budget = 1000 * 64 * 1024
 
@@ -303,7 +308,7 @@ def test_hisparse_host_pool_counts_indexer_offload_copies(
 
     indexer_bytes_per_block = cdiv(
         round_up(indexer.page_size_bytes, mmap.PAGESIZE) * 64 * indexer_copies,
-        indexer.block_size,
+        indexer.block_size * indexer_dcp,
     )
     assert layout.host_num_blocks == host_budget // (
         layout.host_block_stride + indexer_bytes_per_block

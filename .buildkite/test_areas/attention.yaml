@@ -93,9 +93,14 @@ steps:
     - vllm/model_executor/layers/attention/sparse_mla_attention.py
     - vllm/models/kimi_k3/nvidia/dsa.py
     - tests/v1/attention/test_attention_pcp.py
+    - tests/v1/attention/test_dcp_attention_pcp.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/v1/attention/test_attention_pcp.py -k builder_selects
+    - >-
+      pytest -v -s
+      tests/v1/attention/test_attention_pcp.py
+      tests/v1/attention/test_dcp_attention_pcp.py
+      -k 'builder_selects or dsa_layer'
 
 - label: ":nvidia: (B200) V1 Attention"
   key: v1-attention-b200

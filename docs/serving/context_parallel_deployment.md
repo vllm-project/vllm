@@ -143,19 +143,41 @@ Use combined mode on a supported sparse MLA model when you need faster long-prom
 
 ### Parallelism Groups
 
-Some layers can use a TP, PCP or DCP size that differs from the rest of the model's. They belong to a parallelism group, whose size is set by appending the group's name to the flag: `-tp.<group>`, `-pcp.<group>` or `-dcp.<group>`. `-qp` and `-kvp` are aliases of `-pcp` and `-dcp`. Groups are nested, and a group without a size of its own uses its parent's. When a group flag is passed, the server logs each group's resolved sizes at startup, and each worker warns about a TP or DCP size that no layer of the model uses.
+Append a group name to a parallelism flag to change how specific layers split work on the existing ranks. For example, `-tp 4 -dcp.indexer 4` shards the indexer's KV cache across four ranks while keeping the main KV cache replicated.
 
-| Group | Layers | Example |
-| ----- | ------ | ------- |
-| `q_proj` | The query projection of the attention layers (on GQA models, the whole QKV projection). | `-tp 4 -tp.q_proj 2 -dcp 2` shards the heads over 2 ranks, so the 2 ranks of each DCP group hold the same heads and shard their KV cache along `T` without gathering the query: Helix attention on GQA models (`FLASH_ATTN` and Llama or the Transformers modeling backend only), query replication on MLA models (`deepseek_v2.py`, dots3). |
-| `attention` | The attention between the projections. Its TP size is `tp_size / max(dcp_size, pcp.attention)` and cannot be set. | `-tp 4 -pcp.attention 2` splits the prefill queries of sparse-MLA (DSA) models by token across pairs of ranks, each attending twice the heads. |
-| `attention.indexer` | The sparse-attention indexer of models such as GLM-5.3 and Mistral Large 4. | `-tp 4 -dcp.indexer 4` shards only the indexer's key cache along `T`; the main KV cache stays replicated, as [HiSparse](../design/hisparse.md) requires. |
+| Example | What changes |
+| ------- | ------------ |
+| `-tp 4 -dcp 4 -dcp.indexer 1` | Shard the main KV cache and replicate the indexer's cache. |
+| `-tp 4 -dcp 2 -tp.q_proj 2` | Give each pair of DCP ranks the same query heads so they can skip gathering queries. |
+| `-tp 4 -pcp.attention 2` | Split sparse MLA prefill tokens across pairs of ranks. Each rank attends to twice as many heads. |
+| `-tp 4 -pcp.q_proj 4` | Split tokens before the query projection, skipping the query all-to-all. The output all-to-all remains. |
 
-`-tp.q_proj` must be `tp_size` or `tp_size / dcp_size`, every DCP size above 1 must be the same, and `-dcp.attention` is `-dcp`. `-pcp.attention` defaults to `tp_size` for sparse-MLA models when model-wide PCP is off and attention and the indexer have the same DCP size (1 or `tp_size`). This includes HiSparse. Set `-pcp.attention 1` to turn it off. It applies to prefill steps of at least `sparse_mla_attention_pcp_min_tokens` tokens on the FlashInfer and FlashAttention sparse MLA backends, FlashMLA sparse with an FP8 DeepSeek KV cache, and on ROCm for models that opt in. `pcp.attention` must divide `tp_size` and cannot be combined with a model-wide `-pcp`.
+`-qp` and `-kvp` are aliases for `-pcp` and `-dcp`. The server logs resolved group sizes at startup. Workers warn about unused TP and DCP overrides.
 
-On NVIDIA GPUs, `-tp 4 -pcp.q_proj 4` starts the token split at the query projection for DeepSeek-V3.2 and models that share its attention layer, including GLM-5.2. Each rank keeps a copy of the query weights and projects a contiguous shard of tokens. This skips the query all-to-all and retains the output all-to-all. Contiguous shards can make causal indexer work less balanced. GLM-5.3 uses a different projection and still splits tokens at attention.
+#### Cache sharding and query replication
 
-`-pcp.q_proj` and `-pcp.attention` must both equal `-tp` when projection sharding is enabled. The attention size defaults to `-tp`. This requires DCP and model-wide PCP to be off. Layers using pipeline parallelism, LoRA or HiSparse, and steps with incompatible padding or graph capture, keep the usual head-sharded query layout.
+The indexer inherits the attention layer's DCP size unless you pass `-dcp.indexer`. `-dcp.attention` sets the model's `-dcp`. All DCP sizes above 1 must match. Use indexer-only DCP to keep the main cache replicated with [HiSparse](../design/hisparse.md).
+
+The query projection has no KV cache of its own. Set `-tp.q_proj` to `tp_size / dcp_size` to replicate queries, or leave it at `tp_size` (required with model-wide PCP). For GQA this replicates the entire QKV projection (Helix) and requires `FLASH_ATTN` with Llama, Qwen3 or the Transformers modeling backend. DeepSeek-V2 and Dots3 support query replication for MLA.
+
+#### Sparse MLA prefill
+
+`-pcp.attention` must divide `tp_size` and requires model-wide PCP to be off. It defaults to `tp_size` when attention and the indexer have the same DCP size (1 or `tp_size`). Set `-pcp.attention 1` to disable it.
+
+The split applies to prefill steps of at least `sparse_mla_attention_pcp_min_tokens` tokens on FlashInfer and FlashAttention sparse MLA, and on ROCm for models that opt in. FlashMLA sparse requires a DeepSeek quantized KV cache and fewer than 32 query heads per TP rank. Look for `Sharding sparse MLA prefill` in the worker log to confirm which groups the backend enabled.
+
+On NVIDIA GPUs, DeepSeek-V3.2 and models sharing its attention layer (including GLM-5.3 with `GlmMoeDsaForCausalLM`) can start the split at `q_proj`. Each rank keeps a copy of the query weights and projects a contiguous shard of tokens. This can make causal indexer work less balanced.
+
+This requires `-pcp.q_proj` and `-pcp.attention` to equal `tp_size` with DCP and model-wide PCP off. The projection keeps its usual head layout with pipeline parallelism, LoRA, HiSparse or incompatible padding or graph capture.
+
+#### Migrating existing settings
+
+| Previous setting | Replacement at `-tp 4` |
+| ---------------- | ---------------------- |
+| `--dcp-q-replicate` or `VLLM_DCP_Q_REPLICATE=1` with `-dcp 2` | `-dcp 2 -tp.q_proj 2` |
+| `sparse_mla_shard_q=false` | `-pcp.attention 1` |
+| `sparse_mla_shard_q_mode=fuse_sp` | `-pcp.q_proj 4` |
+| `sparse_mla_shard_q_min_tokens` | `--attention-config.sparse_mla_attention_pcp_min_tokens` |
 
 ## Technical Discussions
 

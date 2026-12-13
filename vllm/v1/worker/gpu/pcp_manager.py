@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
+from vllm.distributed.parallel_state import get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -65,17 +65,11 @@ class PCPManager:
         max_num_reqs: int | None = None,
         max_num_tokens: int | None = None,
         block_tables: BlockTables | None = None,
-        dcp_world_size: int = 1,
-        dcp_rank: int = 0,
-        cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
         self.device = device
-        self.dcp_world_size = dcp_world_size
-        self.dcp_rank = dcp_rank
-        self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
         self.moe_gathers_tokens = moe_gathers_tokens
 
@@ -107,8 +101,6 @@ class PCPManager:
     def set_block_tables(self, block_tables: BlockTables | None) -> None:
         """Attach the KV block tables, which only exist after KV cache init."""
         self._block_tables = block_tables
-        if block_tables is not None:
-            self.cp_interleave = block_tables.cp_interleave
         max_num_local_reqs = self._max_num_local_reqs
         max_num_tokens = self._max_num_tokens
         device, pcp_world_size = self.device, self.pcp_world_size
@@ -196,7 +188,7 @@ class PCPManager:
             raise NotImplementedError(reason)
         cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
         is_sparse_mla = hasattr(model_config.hf_text_config, "index_topk")
-        if parallel_config.decode_context_parallel_size > 1 and not is_sparse_mla:
+        if parallel_config.max_dcp_size > 1 and not is_sparse_mla:
             # Dense MLA prefill sizes its DCP KV gather from each rank's own
             # chunk rows, so the ranks' collectives diverge (#53573).
             raise NotImplementedError("MRV2 PCP + DCP supports sparse MLA models only.")
@@ -209,7 +201,7 @@ class PCPManager:
                 "Use FULL_DECODE_ONLY, FULL_AND_PIECEWISE, PIECEWISE, or NONE."
             )
         if (
-            parallel_config.decode_context_parallel_size > 1
+            parallel_config.max_dcp_size > 1
             and parallel_config.dcp_comm_backend != "ag_rs"
         ):
             raise NotImplementedError(
@@ -227,7 +219,7 @@ class PCPManager:
             num_scheduled_tokens, world, request_order=order, pad=True
         )
         whole = ~is_prefilling[order]
-        if self.dcp_world_size > 1:
+        if not self.shard_decode_requests:
             # DCP peers need identical rows. Replicate a prefill if the last
             # chunk (rank zero's late chunk) would be empty.
             whole |= layout.lengths[0, :, 1] == 0
@@ -744,8 +736,6 @@ def maybe_build_pcp_manager(
     cls.validate_config(vllm_config, supports_mm_inputs)
 
     pcp_rank = get_pcp_group().rank_in_group
-    dcp_size = parallel_config.decode_context_parallel_size
-    dcp_rank = get_dcp_group().rank_in_group if dcp_size > 1 else 0
 
     return cls(
         pcp_world_size=pcp_size,
@@ -755,9 +745,6 @@ def maybe_build_pcp_manager(
         max_num_reqs=vllm_config.scheduler_config.max_num_seqs,
         max_num_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
         block_tables=block_tables,
-        dcp_world_size=dcp_size,
-        dcp_rank=dcp_rank,
-        cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
     )

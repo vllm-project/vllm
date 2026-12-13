@@ -9,10 +9,12 @@ import pytest
 import torch
 
 import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
-import vllm.models.deepseek_v32.attention as deepseek_attention
 from vllm.config import CUDAGraphMode
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
+)
+from vllm.model_executor.layers.rotary_embedding.deepseek_scaling_rope import (
+    DeepseekScalingRotaryEmbedding,
 )
 from vllm.models.deepseek_v32 import attention as deepseek_v32_attention
 from vllm.models.deepseek_v32.attention import DeepseekV32Attention
@@ -49,7 +51,7 @@ def test_sparse_attention_refreshes_batch_state_inside_eager_segment(
         ),
     )
     monkeypatch.setattr(
-        deepseek_attention,
+        deepseek_v32_attention,
         "get_attention_context",
         lambda layer_name: (metadata, None, torch.empty(1), None),
     )
@@ -122,7 +124,6 @@ def make_mla_metadata(
     return SimpleNamespace(
         num_decode_tokens=num_decode_tokens,
         prefill=SimpleNamespace(route=route),
-        prefill_rows=None,
     )
 
 
@@ -477,6 +478,7 @@ def test_skipped_k_cache_insert_accepts_no_k(
 @pytest.mark.parametrize("fp8_query", [False, True])
 @pytest.mark.parametrize("prepared_mha", [False, True])
 def test_deepseek_v32_dispatches_selected_mha(
+    default_vllm_config,
     monkeypatch: pytest.MonkeyPatch,
     fp8_query: bool,
     prepared_mha: bool,
@@ -502,7 +504,9 @@ def test_deepseek_v32_dispatches_selected_mha(
         dcp_q_replicate=False,
         _fp8_query=fp8_query,
         _use_sparse_mha=lambda _: True,
-        rotary_emb=lambda _positions, q: (q + 1, None),
+        rotary_emb=DeepseekScalingRotaryEmbedding(
+            2, 2, 32, 10000, False, 2, torch.float32
+        ),
         impl=SimpleNamespace(
             record_logical_topk_ready=lambda: None,
             prepare_for_batch=lambda _: None,
@@ -514,9 +518,9 @@ def test_deepseek_v32_dispatches_selected_mha(
     mqa_q = torch.randn(2, 1, 2)
     if fp8_query and not prepared_mha:
         mqa_q = mqa_q.to(torch.float8_e4m3fn)
-    mha_q = torch.cat(
-        (q_nope, q_pe + 1 if fp8_query and not prepared_mha else mqa_q), dim=-1
-    )
+    rotated_q, _ = layer.rotary_emb(torch.arange(2), q_pe.clone(), q_pe.clone())
+    expected_pe = rotated_q if fp8_query and not prepared_mha else mqa_q
+    mha_q = torch.cat((q_nope, expected_pe), dim=-1)
     kv_c = torch.empty(2, 2)
     k_pe = torch.empty(2, 2)
     output = torch.empty(2, 2)

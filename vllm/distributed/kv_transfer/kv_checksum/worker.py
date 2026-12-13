@@ -33,7 +33,7 @@ from vllm.distributed.kv_transfer.kv_checksum.checksum import (
 from vllm.distributed.kv_transfer.kv_checksum.kernels import DCPLayout, layers_checksum
 from vllm.distributed.kv_transfer.kv_connector.utils import draft_layer_names
 from vllm.distributed.parallel_state import (
-    get_dcp_world_size_and_rank,
+    get_max_dcp_group,
     get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -743,7 +743,7 @@ def create_kv_checksum_worker(
     if not kv_checksum_enabled(vllm_config):
         return None
     pcp = get_pcp_group()
-    dcp_size, dcp_rank = get_dcp_world_size_and_rank()
+    dcp = get_max_dcp_group()
     interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
     return KVChecksumWorker(
         kv_cache_config,
@@ -753,7 +753,7 @@ def create_kv_checksum_worker(
         pp_rank=get_pp_group().rank_in_group,
         pcp_rank=pcp.rank_in_group,
         pcp_size=pcp.world_size,
-        dcp=DCPLayout(dcp_rank, dcp_size, interleave),
+        dcp=DCPLayout(dcp.rank_in_group, dcp.world_size, interleave),
         uniform_kv_heads=_uniform_kv_heads(vllm_config),
         draft_layer_names=draft_layer_names(vllm_config),
     )

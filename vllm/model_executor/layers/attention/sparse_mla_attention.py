@@ -13,7 +13,7 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.config import CUDAGraphMode, ParallelGroup, get_current_vllm_config
 from vllm.distributed import (
-    get_dcp_group,
+    get_dcp_world_size_and_rank,
     get_tensor_model_parallel_world_size,
 )
 from vllm.logger import init_logger
@@ -57,7 +57,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_filter_and_convert_dcp_index,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.attention.ops.attention_pcp import make_rank_local_planner
+from vllm.v1.attention.ops.attention_pcp import make_prefill_planners
 from vllm.v1.attention.ops.cp_common import symm_mem_available
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
@@ -72,9 +72,6 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_context
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.linear import ColumnParallelLinear
-    from vllm.v1.attention.ops.gathered_context.context import (
-        GatheredContextPlanner,
-    )
     from vllm.v1.kv_cache_interface import AttentionSpec
 
 logger = init_logger(__name__)
@@ -340,8 +337,6 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.vllm_config = vllm_config
-        self.device = device
         self.model_config = vllm_config.model_config
         self.mla_dims = get_mla_dims(self.model_config)
         self.topk_tokens: int = vllm_config.model_config.hf_text_config.index_topk
@@ -364,11 +359,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             device="cpu",
             pin_memory=PIN_MEMORY,
         )
-        try:
-            self.dcp_world_size = get_dcp_group().world_size
-        except AssertionError:
-            # DCP might not be initialized in testing
-            self.dcp_world_size = 1
+        self.dcp_world_size, _ = get_dcp_world_size_and_rank(kv_cache_spec.dcp_sharded)
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
         self.dcp_local_block_size = self.cp_kv_cache_interleave_size
         self.dcp_virtual_block_size = self.dcp_local_block_size * self.dcp_world_size
@@ -452,28 +443,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self._prefill_backend = (
             layer_prefill_backend.clone() if layer_prefill_backend is not None else None
         )
-        # Plans the rank-local batch when these layers split prefill tokens
-        # (-pcp.attention).
-        self.plan_rank_local = make_rank_local_planner(vllm_config, layer_names)
-        # Under DCP, the prefill rows of a rank-local batch (PCP or attention
-        # PCP) attend a gathered copy of their context.
-        self.plan_context: GatheredContextPlanner | None = None
-        if (
-            (self.plan_rank_local or self.use_pcp)
-            and self.dcp_world_size > 1
-            and current_platform.is_cuda()
-        ):
-            from vllm.v1.attention.ops.gathered_context.context import (
-                make_gathered_context_planner,
-            )
-
-            self.plan_context = make_gathered_context_planner(
-                kv_cache_spec, vllm_config, self.device
-            )
-            if self.plan_context is None:
-                raise NotImplementedError(
-                    "PCP+DCP sparse MLA needs the DCP gathered context."
-                )
+        self.plan_rank_local, self.plan_context = make_prefill_planners(
+            self, self.dcp_world_size
+        )
         # The rows attending as their own batch keep their own request ids.
         self.rows_req_id_per_token_buffer = (
             torch.empty_like(self.req_id_per_token_buffer)
@@ -589,11 +561,6 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         if self.plan_context is not None:
             step = () if batch is None else (cam, batch.row_requests)
             context = self.plan_context(local, num_decodes, *step)
-            if context is None:
-                raise NotImplementedError(
-                    "The step's PCP+DCP prefill requests exceed the "
-                    "gathered-context workspace."
-                )
             block_table = context.block_table
         # The indexer wrote the rows' top-k after the decodes'.
         rows = self._build_batch(
@@ -1133,9 +1100,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     self.supports_gathered_context
                     and not decode_instance
                     and dcp_size == qp_size == parallel_config.tensor_parallel_size
-                    # The gathered context is laid out for interleave 1, in
-                    # one workspace that micro-batches would share, and its
-                    # exchanges need symmetric memory.
+                    # Attention PCP shares one symmetric workspace across layers.
                     and parallel_config.cp_kv_cache_interleave_size == 1
                     and not parallel_config.use_ubatching
                     and current_platform.is_device_capability_family(100)
