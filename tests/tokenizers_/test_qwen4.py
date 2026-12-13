@@ -6,6 +6,9 @@ Golden vectors (inputs and expected outputs) were generated with the
 reference implementation shipped in the checkpoint (`tokenization_qwen4.py`
 / `encoding_qwen4.py`, loaded with `trust_remote_code`). The native
 tokenizer must reproduce them without executing any checkpoint code.
+
+Fixtures pin the hub revision and download it on first use; offline runs
+need a pre-seeded HF cache.
 """
 
 import json
