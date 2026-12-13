@@ -16,7 +16,7 @@ import bisect
 import functools
 import importlib
 import inspect
-from collections.abc import Callable
+from typing import Any
 
 import torch
 from torch import nn
@@ -648,22 +648,24 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         """GDP and the gated norm, with FlashInfer's `gdp_conv_replay` for
         decode and spec-verify rows.
 
-        Decode rows take the op on whole in_proj rows (it slices the conv
-        channels, gate logits and norm gate itself); prefill rows take the
+        Replay rows take the op on whole in_proj rows (it slices the conv
+        channels, gate logits and norm gate itself); the other rows take the
         regular prefill and FlashInfer's `gated_rmsnorm`, and reset their
         trackers. A row with replay history must not reach the prefill path,
-        which starts from the checkpoint alone. GDP replay requires spec
-        decode, so every decoding row is a spec row. A one-token prompt chunk
-        with prior state still runs as a decode (as for every ReplaySSM
-        model), and would lose its token if the prompt then prefilled again;
-        the scheduler gives a prompt such a chunk mid-prompt only in contrived
-        budgets, not under ordinary loads. Plain decode rows appear only in
-        warmup batches.
+        which starts from the checkpoint alone. A one-token prompt chunk with
+        prior state still runs as a decode (as for every ReplaySSM model), and
+        would lose its token if the prompt then prefilled again; the scheduler
+        gives a prompt such a chunk mid-prompt only in contrived budgets, not
+        under ordinary loads.
 
-        The model plans the step for every KV-cache group before its first
-        in_proj (`plan_replay_step`), else the forward's first GDP layer does
-        (`_replay_step`); the first layer of each group resets that group's
-        prefilled blocks.
+        The batch reorder puts decoding requests first, so the replay rows are
+        usually the step's leading tokens and the prefill tokens follow; both
+        parts then read their rows and write their outputs in place. A short
+        prefill chunk can sort among the spec requests; such a step gathers
+        and scatters its rows. The model plans the step for every KV-cache
+        group before its first in_proj (`plan_replay_step`), else the
+        forward's first GDP layer does; the first layer of each group resets
+        that group's prefilled blocks.
         """
         md = self._gdn_metadata()
         if md is None:
@@ -678,121 +680,85 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             raise RuntimeError(
                 f"{self.prefix}: A_log / dt_bias no longer alias the replay gate params"
             )
+        num_tokens = md.num_actual_tokens
         # Rows past the step's tokens pad a captured graph; nothing below writes
         # them.
-        core_out[md.num_actual_tokens :].zero_()
-        if md.spec_sequence_masks is not None:
-            self._forward_replay_spec(md, projected, core_out, resets)
-            return
-        projected = projected[: md.num_actual_tokens]
-        core_out = core_out[: md.num_actual_tokens]
-
-        num_decode_tokens = md.num_decode_tokens
-        if md.num_decodes > 0:
-            step = self._decode_step(md)
-            self._replay(
-                projected[:num_decode_tokens], step, core_out[:num_decode_tokens]
-            )
-        if md.num_prefills > 0:
-            if md.num_decodes > 0:
-                # The conv's launch metadata covers the decode rows too, so let
-                # it derive its own from the prefill rows.
-                assert md.prefill_query_start_loc is not None
-                assert md.prefill_state_indices is not None
-                loc = md.prefill_query_start_loc
-                state_indices = md.prefill_state_indices
-                has_initial_state = md.prefill_has_initial_state
-                conv_metadata = None
-            else:
-                assert md.non_spec_query_start_loc is not None
-                assert md.non_spec_state_indices_tensor is not None
-                loc = md.non_spec_query_start_loc
-                state_indices = md.non_spec_state_indices_tensor
-                has_initial_state = md.has_initial_state
-                conv_metadata = md
-            self._replay_prefill(
-                projected[num_decode_tokens:],
-                loc,
-                state_indices,
-                has_initial_state,
-                conv_metadata,
-                resets,
-                out=core_out[num_decode_tokens:],
-            )
-
-    def _forward_replay_spec(
-        self,
-        md: GDNAttentionMetadata,
-        projected: torch.Tensor,
-        core_out: torch.Tensor,
-        resets: bool,
-    ) -> None:
-        """A spec-decode step: the replay op on the spec rows, the regular
-        prefill on the others (with spec decode on, every non-spec row is a
-        prefill).
-
-        The batch reorder puts decoding requests first, so the spec rows are
-        usually the step's leading tokens and the prefill tokens follow. Both
-        parts then read their rows and write their outputs in place. A short
-        prefill chunk can sort among the decodes; such a step gathers and
-        scatters its rows."""
-        num_spec_tokens = md.num_spec_decode_tokens
-        only_spec = md.num_prefills == 0 and md.num_decodes == 0
-        if only_spec or _spec_rows_lead(md):
+        core_out[num_tokens:].zero_()
+        step = self._replay_step(md)
+        num_replay = 0 if step is None else step.num_rows
+        if (
+            step is None
+            or num_replay == num_tokens
+            or md.spec_sequence_masks is None
+            or _spec_rows_lead(md)
+        ):
             # The prefill runs after the replay, so it overwrites the +0 the op
             # stores for padding requests on rows that are the prefill's.
-            self._replay_spec(md, projected, num_spec_tokens, core_out)
-            if not only_spec:
-                rows = slice(num_spec_tokens, md.num_actual_tokens)
-                self._spec_step_prefill(md, projected[rows], resets, core_out[rows])
+            if step is not None:
+                self._replay_rows(projected, step, core_out)
+            if num_replay < num_tokens:
+                rows = slice(num_replay, num_tokens)
+                self._replay_prefill(
+                    projected[rows],
+                    *self._prefill_inputs(md),
+                    resets,
+                    out=core_out[rows],
+                )
             return
         spec_idx, prefill_idx = md.spec_token_indx, md.non_spec_token_indx
         assert spec_idx is not None and prefill_idx is not None
-        spec_rows = projected.index_select(0, spec_idx)
-        spec_out = self._replay_spec(md, spec_rows, num_spec_tokens, None)
+        spec_out = self._replay_rows(projected.index_select(0, spec_idx), step)
         core_out.index_copy_(0, spec_idx, spec_out)
         prefill_rows = projected.index_select(0, prefill_idx)
-        prefill_out = self._spec_step_prefill(md, prefill_rows, resets)
+        prefill_out = self._replay_prefill(
+            prefill_rows, *self._prefill_inputs(md), resets
+        )
         core_out.index_copy_(0, prefill_idx, prefill_out)
 
-    def _spec_step_prefill(
-        self,
+    @staticmethod
+    def _prefill_inputs(
         md: GDNAttentionMetadata,
-        rows: torch.Tensor,
-        resets: bool,
-        out: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """The prefill rows of a spec-decode step."""
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor | None, GDNAttentionMetadata | None
+    ]:
+        """The prefill rows' query starts, blocks, initial-state flags and
+        conv launch metadata. In a step without drafts that also decodes, the
+        conv's launch metadata covers the decode rows, so the conv derives its
+        own from the prefill rows."""
+        if md.spec_sequence_masks is None and md.num_decodes > 0:
+            assert md.prefill_query_start_loc is not None
+            assert md.prefill_state_indices is not None
+            return (
+                md.prefill_query_start_loc,
+                md.prefill_state_indices,
+                md.prefill_has_initial_state,
+                None,
+            )
         assert md.non_spec_query_start_loc is not None
         assert md.non_spec_state_indices_tensor is not None
-        return self._replay_prefill(
-            rows,
+        return (
             md.non_spec_query_start_loc,
             md.non_spec_state_indices_tensor,
             md.has_initial_state,
-            conv_metadata=md,
-            resets=resets,
-            out=out,
+            md,
         )
 
-    def _replay_spec(
+    def _replay_rows(
         self,
-        md: GDNAttentionMetadata,
         rows: torch.Tensor,
-        num_rows: int,
-        out: torch.Tensor | None,
+        step: GdpReplayStep,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Verify windows of up to 1 + num_spec tokens per request: the first
-        `num_rows` of `rows`. The op wants them rectangular, so ragged windows
-        are padded and the padding is dropped from the output. With `out`, full
-        windows write their output there (rows of padding requests get +0);
-        `rows` and `out` past `num_rows` may serve as the padding requests'
-        rows, which the op does not read."""
-        batch = md.num_spec_decodes
-        step = self._spec_step(md)
+        """The replay op on the step's first `step.num_rows` rows of `rows`.
+        The op wants windows rectangular, so ragged ones are padded and the
+        padding is dropped from the output. With `out`, full windows write
+        their output there (rows of padding requests get +0); `rows` and `out`
+        past the replay rows may serve as the padding requests' rows, which
+        the op does not read."""
         if step.dst is None:
             return self._replay(rows, step, out)
-        rows = _pad_spec_window(rows[:num_rows], step.dst, batch * step.tokens)
+        num_rows = step.num_rows
+        rows = _pad_spec_window(rows[:num_rows], step.dst, step.batch * step.tokens)
         result = self._replay(rows, step).index_select(0, step.dst)
         if out is not None:
             out[:num_rows].copy_(result)
@@ -808,69 +774,52 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         its PDL wait are written long before it starts. A layer that finds no
         plan for its step makes one itself (`_replay_step`)."""
         md = self._gdn_metadata()
-        if md is None:
-            return
-        if md.spec_sequence_masks is not None:
-            self._spec_step(md)
-        elif md.num_decodes > 0:
-            self._decode_step(md)
+        if md is not None:
+            self._replay_step(md)
 
-    def _spec_step(self, md: GDNAttentionMetadata) -> GdpReplayStep:
-        """The step's op inputs for spec-verify windows of up to 1 + num_spec
-        tokens per request."""
-        assert md.spec_state_indices_tensor is not None
-        assert md.spec_query_start_loc is not None
-        batch = md.num_spec_decodes
-        return self._replay_step(
-            md,
-            lambda m: m.spec_state_indices_tensor[:batch, 0],
-            md.spec_query_start_loc,
-            tokens=self.num_spec + 1,
-            num_rows=md.num_spec_decode_tokens,
-        )
-
-    def _decode_step(self, md: GDNAttentionMetadata) -> GdpReplayStep:
-        """The step's op inputs for plain decode rows, one token each: a step
-        in which no request drafts (warmup, or one-token chunks)."""
-        assert md.non_spec_state_indices_tensor is not None
-        batch = md.num_decodes
-        device = md.non_spec_state_indices_tensor.device
-        return self._replay_step(
-            md,
-            lambda m: m.non_spec_state_indices_tensor[:batch],
-            torch.arange(batch + 1, dtype=torch.int32, device=device),
-            tokens=1,
-            num_rows=md.num_decode_tokens,
-        )
-
-    def _replay_step(
-        self,
-        md: GDNAttentionMetadata,
-        slots_of: Callable[[GDNAttentionMetadata], torch.Tensor],
-        query_start_loc: torch.Tensor,
-        tokens: int,
-        num_rows: int,
-    ) -> GdpReplayStep:
-        """This step's op inputs for this layer's KV-cache group. The forward's
-        first GDP layer plans every group in one launch; `slots_of` gives a
-        group's slot column from its metadata."""
+    def _replay_step(self, md: GDNAttentionMetadata) -> GdpReplayStep | None:
+        """This step's op inputs for this layer's KV-cache group: spec-verify
+        windows of up to 1 + num_spec tokens per request, or one-token decodes
+        in a step in which no request drafts (warmup, or one-token chunks);
+        None for a step without either. The forward's first GDP layer plans
+        every group in one launch."""
         trackers = self.gdp_replay_trackers
         assert trackers is not None
         step = trackers.step_of(md)
         if step is not None:
             return step
+        if md.spec_sequence_masks is not None:
+            assert md.spec_query_start_loc is not None
+            batch, tokens = md.num_spec_decodes, self.num_spec + 1
+            loc, num_rows = md.spec_query_start_loc, md.num_spec_decode_tokens
+
+            def slots_of(group: Any) -> torch.Tensor:
+                assert group.spec_state_indices_tensor is not None
+                return group.spec_state_indices_tensor[:batch, 0]
+
+        elif md.num_decodes > 0:
+            assert md.non_spec_state_indices_tensor is not None
+            batch, tokens, num_rows = md.num_decodes, 1, md.num_decode_tokens
+            device = md.non_spec_state_indices_tensor.device
+            loc = torch.arange(batch + 1, dtype=torch.int32, device=device)
+
+            def slots_of(group: Any) -> torch.Tensor:
+                assert group.non_spec_state_indices_tensor is not None
+                return group.non_spec_state_indices_tensor[:batch]
+
+        else:
+            return None
         context = get_forward_context().attn_metadata
         groups = trackers.group_metadata(
             context if isinstance(context, dict) else None, md
         )
-        batch = slots_of(md).size(0)
         batches = self._replay_batches(tokens)
         i = bisect.bisect_left(batches, batch)
         padded = batches[i] if i < len(batches) else batch
         steps = trackers.plan_step(
             groups,
             [slots_of(group) for group in groups],
-            query_start_loc,
+            loc,
             tokens,
             padded,
             num_rows,

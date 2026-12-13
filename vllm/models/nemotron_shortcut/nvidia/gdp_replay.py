@@ -81,7 +81,7 @@ class GdpReplayStep:
 
     slots: torch.Tensor  # int32 block ids; NULL_BLOCK_ID on padding rows
     valid_len: torch.Tensor  # int32 tokens per row; 0 on padding rows
-    base: torch.Tensor  # int32 cursors after the commit
+    base: torch.Tensor  # int32 cursors, as the last commit left them
     hist_len: torch.Tensor
     ring_bank: torch.Tensor
     batch: int  # live rows
@@ -90,6 +90,11 @@ class GdpReplayStep:
     dst: torch.Tensor | None = None
     """Where each ragged-window token goes in the `batch * tokens`
     rectangle; None when every window is full."""
+
+    @property
+    def num_rows(self) -> int:
+        """The step's replay tokens."""
+        return self.batch * self.tokens if self.dst is None else self.dst.numel()
 
 
 @triton.jit
