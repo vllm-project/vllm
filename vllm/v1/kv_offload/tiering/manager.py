@@ -1473,7 +1473,6 @@ class TieringOffloadingManager(OffloadingManager):
         *,
         trigger: StoreTrigger,
         success: bool = True,
-        fatal: bool = False,
     ) -> None:
         """Mark chunks as done storing from GPU to primary tier.
 
@@ -1492,18 +1491,10 @@ class TieringOffloadingManager(OffloadingManager):
             req_context: Per-request context forwarded to primary.prepare_read().
             trigger: The trigger given to the matching prepare_store().
             success: Whether the GPU→primary transfer succeeded.
-            fatal: Whether the workers gave up; its chunks are quarantined.
 
         """
         req_id = req_context.req_id
         state = self._get_req_state(req_context)
-        if fatal:
-            # Hold the primary chunks: a late write may still reach them.
-            self.primary_tier.quarantine_store(keys)
-            assert state.pending_primary_stores > 0
-            state.pending_primary_stores -= 1
-            self._maybe_finalize_request(req_id)
-            return
 
         # Step 1: Complete store in primary tier (makes chunks loadable)
         dropped_keys = self.primary_tier.complete_store(
@@ -1531,6 +1522,17 @@ class TieringOffloadingManager(OffloadingManager):
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
+        assert state.pending_primary_stores > 0
+        state.pending_primary_stores -= 1
+        self._maybe_finalize_request(req_id)
+
+    def _quarantine_store(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> None:
+        """Hold the primary chunks: a late write may still reach them."""
+        self.primary_tier.quarantine_store(keys)
+        req_id = req_context.req_id
+        state = self._get_req_state(req_context)
         assert state.pending_primary_stores > 0
         state.pending_primary_stores -= 1
         self._maybe_finalize_request(req_id)
@@ -1706,13 +1708,7 @@ class TieringOffloadingManager(OffloadingManager):
         for transfer in context.transfers:
             if transfer.fatal:
                 if transfer.trigger is not None:
-                    self.complete_store(
-                        transfer.keys,
-                        transfer.req_context,
-                        trigger=transfer.trigger,
-                        success=False,
-                        fatal=True,
-                    )
+                    self._quarantine_store(transfer.keys, transfer.req_context)
                 # A fatal load keeps its pins: the copy may still read the
                 # source chunks, so complete_load() must not release them.
                 continue

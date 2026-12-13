@@ -596,6 +596,9 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
     def _direction_name(self) -> str:
         return "device->CPU" if self.device_to_cpu else "CPU->device"
 
+    def _mark_fatal(self, error: Exception) -> None:
+        self._fatal = self._fatal or error
+
     def transfer_async(
         self,
         job_id: int,
@@ -652,7 +655,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 self._direction_name,
                 job_id,
             )
-            self._fatal = self._fatal or e
+            self._mark_fatal(e)
             failed = True
 
         transfer = Transfer(
@@ -701,10 +704,12 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 continue
             except Exception as e:
                 logger.exception(
-                    "KV offload %s direction failed while polling; disabling it",
+                    "KV offload %s transfer for job %d failed while polling; "
+                    "disabling it",
                     self._direction_name,
+                    transfer.job_id,
                 )
-                self._fatal = self._fatal or e
+                self._mark_fatal(e)
                 continue
 
             self._transfers.popleft()
@@ -756,7 +761,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                     self._direction_name,
                     job_id,
                 )
-                self._fatal = self._fatal or e
+                self._mark_fatal(e)
                 transfer.failed = True
                 transfer.num_bytes = 0
         # A fatal load must fail its wait before the request runs on unloaded

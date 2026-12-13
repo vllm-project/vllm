@@ -6427,7 +6427,12 @@ def test_fatal_store_is_quarantined(request_runner, async_scheduling: bool):
     )
 
     assert job_id not in runner.connector_scheduler._job_statuses
-    assert runner.manager._quarantined_chunk_ids
+    completed = [
+        transfer
+        for call in runner.manager.on_step_end.call_args_list
+        for transfer in call.args[0].transfers
+    ]
+    assert any(t.fatal and t.trigger is not None for t in completed)
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
