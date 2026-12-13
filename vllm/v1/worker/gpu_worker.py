@@ -1661,6 +1661,9 @@ class Worker(WorkerBase):
             num_active_loras=0,
             allow_skip_drafts=True,
         )
+        if envs.VLLM_DP_DUMMY_BATCH_SYNC:
+            # The dummy path never reads results back; bound host run-ahead.
+            self.synchronize_device()
 
     def probe_forward(self) -> str | None:
         try:
