@@ -13,7 +13,6 @@ from typing import (
     TypeAlias,
     TypeGuard,
     TypeVar,
-    assert_never,
 )
 
 import numpy as np
@@ -381,7 +380,7 @@ class ImageProcessorItems(ProcessorBatchItems[HfImageItem | None]):
                 _, h, w = image.shape
             return ImageSize(w, h)
 
-        assert_never(image)
+        raise TypeError(f"Unexpected image type: {type(image).__name__}")
 
 
 class ImageEmbeddingItems(EmbeddingItems):
@@ -446,7 +445,7 @@ class VideoProcessorItems(ProcessorBatchItems[HfVideoItem | None]):
                 _, h, w = image.shape
             return ImageSize(w, h)
 
-        assert_never(image)
+        raise TypeError(f"Unexpected video frame type: {type(image).__name__}")
 
 
 class VideoEmbeddingItems(EmbeddingItems):
@@ -725,7 +724,7 @@ class MultiModalDataParser:
         if isinstance(audio, torch.Tensor):
             return audio.detach().cpu().numpy(), None
 
-        assert_never(audio)
+        raise TypeError(f"Unexpected audio type: {type(audio).__name__}")
 
     def _get_video_with_metadata(
         self,
@@ -745,7 +744,7 @@ class MultiModalDataParser:
             # stay on-device to avoid a D2H round-trip.
             return video, None
 
-        assert_never(video)
+        raise TypeError(f"Unexpected video type: {type(video).__name__}")
 
     def _parse_audio_embedding_data(
         self, data: dict[str, torch.Tensor]
@@ -880,9 +879,12 @@ class MultiModalDataParser:
         if (
             (is_list_of(data, PILImage.Image) and len(data) > 0)
             or (
-                is_list_of(data, (np.ndarray, torch.Tensor), check="all")
+                isinstance(data, list)
                 and len(data) > 0
-                and all(item.ndim == 3 for item in data)
+                and all(
+                    isinstance(item, (np.ndarray, torch.Tensor)) and item.ndim == 3
+                    for item in data
+                )
             )
             or (isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim == 4)
         ):

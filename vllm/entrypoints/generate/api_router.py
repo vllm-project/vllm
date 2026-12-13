@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 from fastapi import FastAPI
 
@@ -12,10 +12,33 @@ if TYPE_CHECKING:
     from starlette.datastructures import State
 
     from vllm.engine.protocol import EngineClient
+    from vllm.entrypoints.openai.models.serving import OpenAIServingModels
     from vllm.entrypoints.serve.utils.request_logger import RequestLogger
+    from vllm.renderers.online_renderer import OnlineRenderer
     from vllm.tasks import SupportedTask
 else:
     RequestLogger = object
+
+
+class _ChatServingKwargs(TypedDict):
+    """Keyword arguments shared by the chat and chat-batch serving classes."""
+
+    engine_client: "EngineClient"
+    models: "OpenAIServingModels"
+    response_role: str
+    online_renderer: "OnlineRenderer"
+    request_logger: RequestLogger | None
+    return_tokens_as_token_ids: bool
+    enable_auto_tools: bool
+    exclude_tools_when_tool_choice_none: bool
+    tool_parser: str | None
+    tool_strict_level: str | None
+    reasoning_parser: str
+    enable_prompt_tokens_details: bool
+    enable_force_include_usage: bool
+    enable_log_outputs: bool
+    enable_log_deltas: bool
+    enable_per_request_metrics: bool
 
 
 def register_generate_api_routers(app: FastAPI):
@@ -117,24 +140,26 @@ async def init_generate_state(
         if "generate" in supported_tasks
         else None
     )
-    _chat_kwargs = dict(
-        engine_client=engine_client,
-        models=state.openai_serving_models,
-        response_role=args.response_role,
-        online_renderer=state.online_renderer,
-        request_logger=request_logger,
-        return_tokens_as_token_ids=args.return_tokens_as_token_ids,
-        enable_auto_tools=args.enable_auto_tool_choice,
-        exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
-        tool_parser=args.tool_call_parser,
-        tool_strict_level=args.tool_strict_level,
-        reasoning_parser=args.structured_outputs_config.reasoning_parser,
-        enable_prompt_tokens_details=args.enable_prompt_tokens_details,
-        enable_force_include_usage=args.enable_force_include_usage,
-        enable_log_outputs=args.enable_log_outputs,
-        enable_log_deltas=args.enable_log_deltas,
-        enable_per_request_metrics=args.enable_per_request_metrics,
-    )
+    _chat_kwargs: _ChatServingKwargs = {
+        "engine_client": engine_client,
+        "models": state.openai_serving_models,
+        "response_role": args.response_role,
+        "online_renderer": state.online_renderer,
+        "request_logger": request_logger,
+        "return_tokens_as_token_ids": args.return_tokens_as_token_ids,
+        "enable_auto_tools": args.enable_auto_tool_choice,
+        "exclude_tools_when_tool_choice_none": (
+            args.exclude_tools_when_tool_choice_none
+        ),
+        "tool_parser": args.tool_call_parser,
+        "tool_strict_level": args.tool_strict_level,
+        "reasoning_parser": args.structured_outputs_config.reasoning_parser,
+        "enable_prompt_tokens_details": args.enable_prompt_tokens_details,
+        "enable_force_include_usage": args.enable_force_include_usage,
+        "enable_log_outputs": args.enable_log_outputs,
+        "enable_log_deltas": args.enable_log_deltas,
+        "enable_per_request_metrics": args.enable_per_request_metrics,
+    }
     state.openai_serving_chat = (
         OpenAIServingChat(**_chat_kwargs) if "generate" in supported_tasks else None
     )

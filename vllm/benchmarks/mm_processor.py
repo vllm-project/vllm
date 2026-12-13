@@ -195,9 +195,8 @@ def validate_args(args):
             "'lmarena-ai/VisionArena-Chat'."
         )
     if args.dataset_name == "hf":
-        supported_mm_datasets = (
-            VisionArenaDataset.SUPPORTED_DATASET_PATHS.keys()
-            | MultiModalConversationDataset.SUPPORTED_DATASET_PATHS
+        supported_mm_datasets = set(VisionArenaDataset.SUPPORTED_DATASET_PATHS) | set(
+            MultiModalConversationDataset.SUPPORTED_DATASET_PATHS
         )
         if args.dataset_path not in supported_mm_datasets:
             raise ValueError(

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 from collections.abc import Callable
 from functools import lru_cache
@@ -12,7 +13,8 @@ from typing import Any
 import regex as re
 
 try:
-    from re import _parser  # type: ignore[attr-defined]
+    # Private stdlib module, absent from typeshed.
+    _parser = importlib.import_module("re._parser")
 except ImportError:  # Python 3.10
     import sre_parse as _parser
 
@@ -611,12 +613,15 @@ def _xml_arguments_format(
     if not key_split or not value_split:
         return None
     key_pattern = key_split[1]
-    begins, middles = _literals(key_split[0]), _literals(value_split[0])
-    ends = _literals(value_split[2], lookahead=True)
-    if not begins or not middles or not ends:
+    raw_begins = _literals(key_split[0])
+    raw_middles = _literals(value_split[0])
+    raw_ends = _literals(value_split[2], lookahead=True)
+    if not raw_begins or not raw_middles or not raw_ends:
         return None
-    aheads = [end.split(_AHEAD) for end in ends if _AHEAD in end]
-    ends = [end for end in ends if _AHEAD not in end]
+    begins: list[str] = raw_begins
+    middles: list[str] = raw_middles
+    aheads = [end.split(_AHEAD) for end in raw_ends if _AHEAD in end]
+    ends = [end for end in raw_ends if _AHEAD not in end]
     # A value may also end where the next parameter opens, if the template
     # looks ahead for its only opener.
     if not ends or (
@@ -938,12 +943,17 @@ def tool_call_structural_tag(
             names = [name for name, e in zip(names, enforced) if e] + [f"(?:{others})"]
             arguments = [args for args, e in zip(arguments, enforced) if e] + [loose]
     closers = _const_strings(closer_literals) if closer_literals else None
+    # Bind the narrowed value for the closure below.
+    opener_parts = opener
 
     def call(start: list[str] | None) -> dict[str, Any]:
         return _one_of(
             [
                 _sequence(
-                    {"type": "regex", "pattern": _call_opener(opener, name, start)},
+                    {
+                        "type": "regex",
+                        "pattern": _call_opener(opener_parts, name, start),
+                    },
                     function_arguments,
                 )
                 for name, function_arguments in zip(names, arguments)

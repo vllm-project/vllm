@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from functools import cached_property
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 import regex as re
 
@@ -49,6 +49,12 @@ if TYPE_CHECKING:
     from vllm.tool_parsers.abstract_tool_parser import Tool
 
 logger = init_logger(__name__)
+
+
+class _DeltaMessageKwargs(TypedDict, total=False):
+    content: str
+    reasoning: str
+    tool_calls: list[DeltaToolCall]
 
 
 class ReasoningEnd(NamedTuple):
@@ -1007,7 +1013,7 @@ class ParserEngine(Parser):
         reasoning = "".join(reasoning_parts) or None
 
         if content or tool_call_deltas or reasoning:
-            kwargs: dict[str, object] = {}
+            kwargs: _DeltaMessageKwargs = {}
             if content is not None:
                 kwargs["content"] = content
             if reasoning is not None:

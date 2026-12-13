@@ -4,7 +4,7 @@
 # Adapted from
 # https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py
 import time
-from typing import Annotated, Any, ClassVar, Literal, TypeAlias
+from typing import Annotated, Any, ClassVar, Literal, TypeAlias, TypeGuard
 
 from openai.types.responses import (
     ResponseCodeInterpreterCallCodeDeltaEvent,
@@ -209,7 +209,7 @@ def _merge_additional_tools(tools: list[Any], added: list[Any]) -> list[Any]:
     present is updated and gains only its new tools.
     """
 
-    def is_namespace(tool: Any) -> bool:
+    def is_namespace(tool: Any) -> TypeGuard[dict[str, Any]]:
         return (
             isinstance(tool, dict)
             and tool.get("type") == "namespace"
@@ -1383,6 +1383,8 @@ class ResponsesResponse(OpenAIBaseModel):
         incomplete_details: IncompleteDetails | None = None
         if status == "incomplete":
             incomplete_details = IncompleteDetails(reason="max_output_tokens")
+        # to_sampling_params always resolves max_tokens to an int.
+        assert sampling_params.max_tokens is not None
         # TODO: implement the other reason for incomplete_details,
         # which is content_filter
         # incomplete_details = IncompleteDetails(reason='content_filter')
@@ -1404,7 +1406,9 @@ class ResponsesResponse(OpenAIBaseModel):
             # The declared tools, without the ones only tool search loaded.
             tools=request.template_tools(),
             top_p=sampling_params.top_p,
-            background=request.background,
+            background=request.background
+            if request.background is not None
+            else ResponsesRequest.model_fields["background"].default,
             max_output_tokens=sampling_params.max_tokens,
             max_tool_calls=request.max_tool_calls,
             previous_response_id=request.previous_response_id,
@@ -1424,7 +1428,9 @@ class ResponsesResponse(OpenAIBaseModel):
             status=status,
             text=request.text,
             top_logprobs=sampling_params.logprobs,
-            truncation=request.truncation,
+            truncation=request.truncation
+            if request.truncation is not None
+            else ResponsesRequest.model_fields["truncation"].default,
             user=request.user,
             usage=usage,
             metrics=metrics,

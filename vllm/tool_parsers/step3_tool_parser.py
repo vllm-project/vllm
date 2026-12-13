@@ -190,7 +190,10 @@ class Step3ToolParser(ToolParser):
                 if not function_name:
                     return None
 
-                tool_call_arr = {"name": function_name, "parameters": arguments or {}}
+                tool_call_arr: dict[str, Any] = {
+                    "name": function_name,
+                    "parameters": arguments or {},
+                }
 
                 # Send the function name as soon as it's parsed.
                 if not self.current_tool_name_sent:

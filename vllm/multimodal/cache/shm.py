@@ -5,7 +5,7 @@
 from collections.abc import Sequence
 from dataclasses import replace
 from multiprocessing.synchronize import Lock as LockType
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING, TypeAlias, cast
 
 from typing_extensions import override
 
@@ -58,7 +58,7 @@ def _get_shm_handle(mm_item: MultiModalKwargsItem) -> ShmHandle | None:
     ):
         raise ValueError("Invalid SHM handle signature for cache key.")
 
-    return address, monotonic_id, signature
+    return cast(ShmHandle, (address, monotonic_id, signature))
 
 
 class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):

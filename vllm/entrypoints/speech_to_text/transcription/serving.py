@@ -22,7 +22,6 @@ from .protocol import (
     TranscriptionResponseDiarized,
     TranscriptionResponseStreamChoice,
     TranscriptionResponseVerbose,
-    TranscriptionStreamResponse,
     TranscriptionTextDeltaEvent,
     TranscriptionTextDoneEvent,
     TranscriptionUsageTokens,
@@ -104,7 +103,6 @@ class OpenAIServingTranscription(SpeechToTextBaseServing):
             audio_duration_s=audio_duration_s,
             chunk_object_type="transcription.chunk",
             response_stream_choice_class=TranscriptionResponseStreamChoice,
-            stream_response_class=TranscriptionStreamResponse,
             separator=separator,
         )
         async for chunk in generator:

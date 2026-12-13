@@ -12,7 +12,7 @@ import traceback
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypeGuard, cast
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -355,7 +355,7 @@ def _get_chat_content(
             for item in prompt
         )
     ):
-        prompt_dicts: list[dict[str, Any]] = prompt  # type: ignore[assignment]
+        prompt_dicts = cast(list[dict[str, Any]], prompt)
         if mm_position == "first":
             return mm_contents + prompt_dicts
 
@@ -369,7 +369,7 @@ def _get_chat_content(
     return text_contents + mm_contents
 
 
-def _is_chat_messages(prompt: Any) -> bool:
+def _is_chat_messages(prompt: Any) -> TypeGuard[list[dict[str, Any]]]:
     if not isinstance(prompt, list):
         return False
     if not prompt:
@@ -388,7 +388,7 @@ def _get_chat_messages(
 ) -> list[dict[str, Any]]:
     prompt = request_func_input.prompt
     if _is_chat_messages(prompt):
-        return prompt  # type: ignore[return-value]
+        return prompt
 
     return [
         {

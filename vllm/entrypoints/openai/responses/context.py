@@ -9,7 +9,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, Union, cast
 
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputItem
 from openai.types.responses.response_function_tool_call_output_item import (
@@ -51,7 +51,7 @@ from vllm.utils.gc_utils import untracked_list
 if TYPE_CHECKING:
     from mcp.client import ClientSession
 
-    from vllm.parser.harmony import Segment
+    from vllm.parser.harmony import HarmonyParser, Segment
     from vllm.v1.metrics.stats import RequestStateStats
 
 logger = logging.getLogger(__name__)
@@ -703,7 +703,10 @@ class HarmonyContext(ConversationContext):
             self._update_prefill_token_usage(output)
 
         output_token_ids = output.outputs[0].token_ids
-        result = self.response_parser.process_chunk(output_token_ids)
+        # __init__ asserts the parser is a HarmonyParser; the base class
+        # attribute is typed as the wider Parser | None.
+        response_parser = cast("HarmonyParser", self.response_parser)
+        result = response_parser.process_chunk(output_token_ids)
         segments = result.segments
         self.num_reasoning_tokens += result.reasoning_token_count
 
@@ -716,7 +719,7 @@ class HarmonyContext(ConversationContext):
 
         if output.finished:
             self.finish_reason = output.outputs[0].finish_reason
-            flushed_segments = self.response_parser.flush()
+            flushed_segments = response_parser.flush()
             if flushed_segments:
                 segments.extend(flushed_segments)
             self.last_append_flush_status = len(flushed_segments) > 0

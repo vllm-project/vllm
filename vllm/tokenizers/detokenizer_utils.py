@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from typing import cast
 
 from vllm.tokenizers import TokenizerLike
 
@@ -174,7 +175,7 @@ def convert_prompt_ids_to_tokens(
     read_offset = len(new_tokens)
     prefix_offset = max(read_offset - INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET, 0)
     # This is required to guard against out-of-vocab prompt token ids
-    _replace_none_with_empty(new_tokens)  # type: ignore[arg-type]
+    _replace_none_with_empty(cast(list[str | None], new_tokens))
     return new_tokens, prefix_offset, read_offset
 
 
@@ -258,6 +259,7 @@ def detokenize_incrementally(
         )
     assert prev_tokens is not None
 
+    new_tokens: list[str]
     # If the new token id is out of bounds, return an empty string.
     if 0 <= new_token_id < len(tokenizer):
         # Put new_token_id in a list so skip_special_tokens is respected
@@ -269,7 +271,7 @@ def detokenize_incrementally(
         else:
             # This is required to guard against out-of-vocab prompt token ids
             # (for example when using dummy weights)
-            _replace_none_with_empty(new_tokens)  # type: ignore[arg-type]
+            _replace_none_with_empty(cast(list[str | None], new_tokens))
     else:
         new_tokens = [""]
     output_token_count = len(prev_tokens) + len(new_tokens)
