@@ -679,6 +679,59 @@ def test_rdna4_mxfp4_prefill_in_cuda_graph_with_padding_rows(monkeypatch):
     assert prefill_calls == [M, M]
 
 
+def _span_scales(s, w_span):
+    """Weight scales drawn from 120..123 spread over 124 - w_span .. 124, both
+    ends in every fourth column."""
+    t = ((s.to(torch.int32) - 120) * w_span // 3 + 124 - w_span).to(torch.uint8)
+    t[:, ::4, 0], t[:, ::4, -1] = 124 - w_span, 124
+    return t
+
+
+@rdna4_only
+@flydsl_only
+@pytest.mark.parametrize("first_span,new_span", [(3, 12), (12, 3)])
+@torch.inference_mode()
+def test_rdna4_mxfp4_prefill_weight_reload_under_cuda_graph(first_span, new_span):
+    """A weight reload rebuilds the experts and refills their kept constants
+    on the layer, while a captured CUDA graph replays the first build's
+    kernels. W scales that only the unfolded kernels take (span 12) cannot
+    follow folded ones (span 3): the rebuild fails. The other way, the replay
+    equals the emulation on the new weights."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4Mxfp4W4A4Experts,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    init_workspace_manager(torch.accelerator.current_device_index())
+    E, H, inter, top_k, M = 16, 1024, 128, 4, 80
+    x, topk_w, topk_ids, w13, s13, w2, s2, _ = _inputs(M, E, H, inter, top_k, "topk", 0)
+    base = s13.clone(), s2.clone()
+    for s, b in zip((s13, s2), base):
+        s.copy_(_span_scales(b, first_span))
+    layer = torch.nn.Module()
+    with set_current_vllm_config(VllmConfig()):
+        kernel = _make_kernel(RDNA4Mxfp4W4A4Experts, True, E, s13, s2, top_k)
+        kernel.fused_experts.keep_constants(layer)
+        _apply(kernel, x, topk_w, topk_ids, w13, w2, None, E)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = _apply(kernel, x, topk_w, topk_ids, w13, w2, None, E)
+        # The reload writes the new scales in place and rebuilds the experts.
+        for s, b in zip((s13, s2), base):
+            s.copy_(_span_scales(b, new_span))
+        reloaded = _make_kernel(RDNA4Mxfp4W4A4Experts, True, E, s13, s2, top_k)
+        if new_span > first_span:
+            with pytest.raises(ValueError, match="restart vLLM"):
+                reloaded.fused_experts.keep_constants(layer)
+            return
+        reloaded.fused_experts.keep_constants(layer)
+        graph.replay()
+    ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, x, topk_w, topk_ids,
+                   w13, s13, w2, s2, None)  # fmt: skip
+    _assert_bitwise_equal(out, ref)
+
+
 E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
 
 
@@ -771,9 +824,7 @@ def test_rdna4_mxfp4_prefill_matches_block_order_model(spread, w_span):
     w13, s13 = _mxfp4_weights(E, 2 * inter, H, gen)
     w2, s2 = _mxfp4_weights(E, H, inter, gen)
     for s in (s13, s2):
-        # Scales 124 - w_span .. 124, both ends in every fourth column.
-        s.copy_((s.to(torch.int32) - 120) * w_span // 3 + 124 - w_span)
-        s[:, ::4, 0], s[:, ::4, -1] = 124 - w_span, 124
+        s.copy_(_span_scales(s, w_span))
     r13, r2 = fly.w_fold_ref(s13), fly.w_fold_ref(s2)
     assert (r13 is None) == (r2 is None) == (w_span > fly.WF_SPAN)
     ch = torch.exp(0.5 * torch.randn(H, generator=gen))

@@ -128,9 +128,9 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
                     )
 
     def keep_constants(self, layer: torch.nn.Module, prefix: str = "_experts_") -> None:
-        # CUDA graphs captured after the first build replay its kernel through
+        # CUDA graphs captured after the first build replay its kernels through
         # weight reloads, which rebuild the experts: keep the first build's
-        # choice, and refuse weights the kernel cannot take.
+        # decode choice, and refuse weights its kernels cannot take.
         name = prefix + "decode_max_tokens"
         first = getattr(layer, name, self.decode_max_tokens)
         if first and not self.decode_max_tokens:
@@ -139,6 +139,22 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
                 "captured ones; restart vLLM to load them."
             )
         self.decode_max_tokens = first
+        setattr(layer, name, first)
+        name = prefix + "prefill_folds"
+        folds = (
+            (self._w13_fold_ref is not None, self._w2_fold_ref is not None)
+            if self.prefill_max_tokens
+            else None
+        )
+        first = getattr(layer, name, folds)
+        if first is not None and (
+            folds is None or any(f and not g for f, g in zip(first, folds))
+        ):
+            raise ValueError(
+                "These W4A4 MXFP4 MoE weights need other prefill kernels than "
+                f"the captured ones (W scales folded: {folds}, captured: "
+                f"{first}); restart vLLM to load them."
+            )
         setattr(layer, name, first)
         super().keep_constants(layer, prefix)
 
