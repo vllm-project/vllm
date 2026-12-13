@@ -681,6 +681,42 @@ def test_rdna4_mxfp4_prefill_in_cuda_graph_with_padding_rows(monkeypatch):
 
 @rdna4_only
 @flydsl_only
+@torch.inference_mode()
+def test_rdna4_mxfp4_prefill_adds_in_another_order_than_the_emulation(monkeypatch):
+    """Where fp32 partial sums round, the order of the additions shows. Gate
+    column 0's 128-element chunks sum to [2^25, 1, 0, -2^25]. The emulation
+    adds them in K order: 2^25 + 1 rounds to 2^25, gate is 0 and so is the
+    output. gate_up starts expert 1 at chunk 7 % 4 = 3: gate is 1, and expert
+    1's tokens get bf16(silu(1)) in MXFP4, 0.75. Expert 0 starts at chunk 0."""
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4Mxfp4W4A4Experts,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    init_workspace_manager(torch.accelerator.current_device_index())
+    M, H, inter = 65, 512, 128
+    args = x, _, topk_ids, w13, s13, w2, _, _ = _one_hot_layer(M, H, inter)
+    topk_ids[1::2] = 1
+    x[:, [0, 128, 384]] = 1.0
+    for e in (0, 1):
+        # gate: 2^25 at k = 0, 1 at k = 128, -2^25 at k = 384; up: 1 at k = 128.
+        w13[e, 0, [0, 64]] = ONE
+        w13[e, 0, 192] = ONE | 8
+        s13[e, 0, [0, 12]] = 127 + 25
+        w13[e, inter, 64] = ONE
+        w2[e, 0, 0] = ONE
+    prefill_calls = _spy_prefill(monkeypatch)
+    out = _run_moe(RDNA4Mxfp4W4A4Experts, True, *args)
+    ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, *args)
+
+    assert prefill_calls == [M]
+    assert (ref == 0).all()
+    assert (out[0::2] == 0).all() and (out[1::2, 1:] == 0).all()
+    assert (out[1::2, 0] == 0.75).all()
+
+
+@rdna4_only
+@flydsl_only
 def test_rdna4_mxfp4_prefill_token_limit_covers_every_buffer(default_vllm_config):
     """The prefill kernels address the top-k slot rows (2H bytes each) and
     their MXFP4 SiLU-and-mul codes (I/2 bytes each) with 32-bit offsets: the
