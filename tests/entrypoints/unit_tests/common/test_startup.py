@@ -3,10 +3,7 @@
 from argparse import Namespace
 
 from vllm.entrypoints.common import startup
-from vllm.entrypoints.common.startup import (
-    redact_sensitive_args,
-    redact_sensitive_namespace,
-)
+from vllm.entrypoints.common.startup import redact_sensitive_args
 
 
 class TestRedactSensitiveArgs:
@@ -70,14 +67,3 @@ class TestRedactSensitiveArgs:
         assert hf_token not in message
         assert "'hf_token': '***'" in message
         assert "org/model" in message
-
-    def test_namespace_redacts_set_values_only(self):
-        """Launchers that log the full namespace must not print credentials."""
-        args = Namespace(api_key=self.API_KEY, hf_token=None, model="org/model")
-        redacted = redact_sensitive_namespace(args)
-        assert vars(redacted) == {
-            "api_key": "***",
-            "hf_token": None,
-            "model": "org/model",
-        }
-        assert args.api_key == self.API_KEY

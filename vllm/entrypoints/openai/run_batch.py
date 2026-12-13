@@ -17,7 +17,7 @@ warnings.warn(
 
 
 if __name__ == "__main__":
-    from vllm.entrypoints.common.startup import redact_sensitive_namespace
+    from vllm.entrypoints.common.startup import redact_sensitive_args
     from vllm.entrypoints.launchers.run_batch import main, parse_args
 
     logger = init_logger(__name__)
@@ -25,7 +25,7 @@ if __name__ == "__main__":
     args = parse_args()
 
     logger.info("vLLM batch processing API version %s", VLLM_VERSION)
-    logger.info("args: %s", redact_sensitive_namespace(args))
+    logger.info("args: %s", redact_sensitive_args(vars(args)))
 
     # Start the Prometheus metrics server. LLMEngine uses the Prometheus client
     # to publish metrics at the /metrics endpoint.
