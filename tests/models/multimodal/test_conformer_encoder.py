@@ -79,7 +79,7 @@ def tp1_cpu(tmp_path, default_vllm_config):
         destroy_distributed_environment()
 
 
-@pytest.mark.parametrize("sequence", [2, 8])
+@pytest.mark.parametrize("sequence", [2, 3, 8, 33])
 def test_relative_attention_matches_reference(tp1_cpu, sequence: int) -> None:
     torch.manual_seed(7)
     batch, heads, model_dim = 2, 4, 32
@@ -109,3 +109,28 @@ def test_relative_attention_matches_reference(tp1_cpu, sequence: int) -> None:
     assert attention.shape == (batch, heads, sequence, sequence)
     assert output.is_contiguous()
     assert attention.is_contiguous()
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (2, 4, 8, 15),  # what this encoder produces: position_len == 2 * T - 1
+        (1, 1, 5, 9),
+        (2, 4, 8, 16),  # any other width takes the padded path
+        (2, 4, 8, 8),
+    ],
+)
+def test_rel_shift_matches_reference(tp1_cpu, shape: tuple[int, ...]) -> None:
+    torch.manual_seed(11)
+    attention = RelPosMultiHeadAttention(4, 32)
+    scores = torch.randn(*shape)
+    reference = _ReferenceRelPosMultiHeadAttention._reference_rel_shift
+
+    torch.testing.assert_close(attention._rel_shift(scores), reference(scores))
+
+    # A non-contiguous input keeps taking the padded path.
+    non_contiguous = scores.transpose(-2, -1).contiguous().transpose(-2, -1)
+    assert not non_contiguous.is_contiguous()
+    torch.testing.assert_close(
+        attention._rel_shift(non_contiguous), reference(non_contiguous)
+    )
