@@ -1101,6 +1101,46 @@ def test_adaptive_verification_profiles_against_the_final_cache(
 
 
 @requires_vmm_device
+def test_adaptive_verification_profile_fits_the_reserve(vmm, vllm_runner, monkeypatch):
+    """The profile extend_kv_cache runs on the final cache must fit in the
+    transient reserve the cache was sized with."""
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    peak_and_reserve = []
+    profile = GPUModelRunner.profile_adaptive_verification
+
+    def measuring_profile(self):
+        kv_cache = self.extensible_kv_cache
+        if kv_cache.num_committed_blocks == 1:
+            return profile(self)
+        torch.accelerator.reset_peak_memory_stats()
+        allocated = torch.accelerator.memory_allocated()
+        profile(self)
+        peak = torch.accelerator.max_memory_allocated() - allocated
+        peak_and_reserve.append((peak, kv_cache.reserved_headroom_bytes))
+
+    monkeypatch.setattr(
+        GPUModelRunner, "profile_adaptive_verification", measuring_profile
+    )
+    with vllm_runner(
+        "Qwen/Qwen3.5-0.8B",
+        max_model_len=8192,
+        max_num_seqs=256,
+        max_num_batched_tokens=8192,
+        enable_extensible_kv_cache=True,
+        speculative_config={
+            "method": "mtp",
+            "num_speculative_tokens": 3,
+            "enable_adaptive_verification": True,
+        },
+    ):
+        pass
+    [(peak, reserve)] = peak_and_reserve
+    assert peak <= reserve
+
+
+@requires_vmm_device
 def test_drafter_capture_writes_kv_only_to_the_null_block(
     vmm, vllm_runner, monkeypatch
 ):

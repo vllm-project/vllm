@@ -317,13 +317,20 @@ class AdaptiveVerificationManager:
 
         Run these inside StepTimingCollector.collect(), then hand the block's
         timings to set_initial_cost_curves."""
-        max_num_tokens = self.req_states.max_num_batched_tokens
+        # Stop at the largest decode step: larger steps also carry prefill
+        # tokens, and decode shapes that large are never run. They can need
+        # more memory than the KV cache sizing reserves.
+        max_num_tokens = min(
+            self.req_states.max_num_batched_tokens,
+            self.req_states.max_num_reqs
+            * (self.num_speculative_steps + self.num_bonus_tokens),
+        )
         size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
         # Also profile beyond the capture limit: real steps run there
         # (piecewise/eager) and linear extrapolation badly underestimates
         # them. These runs double as JIT warmup for the piecewise shapes.
         tail_sizes: set[int] = set()
-        if size:
+        if 0 < size < max_num_tokens:
             tail_sizes.add(min(size + size // 2, max_num_tokens))
             while size < max_num_tokens:
                 size = min(size * 2, max_num_tokens)
