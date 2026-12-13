@@ -3,6 +3,7 @@
 
 import prometheus_client
 import pytest
+from prometheus_client.core import CounterMetricFamily
 
 from vllm.v1.metrics.reader import (
     Counter,
@@ -85,6 +86,23 @@ def test_counter_metric_preserves_fractional_value(test_registry):
     m = metrics[0]
     assert isinstance(m, Counter)
     assert m.value == 3.75
+
+
+def test_counter_metric_custom_collector_int_value(test_registry):
+    class IntCounterCollector:
+        def collect(self):
+            yield CounterMetricFamily(
+                "vllm:test_int_counter", "Custom int counter", value=3
+            )
+
+    test_registry.register(IntCounterCollector())
+
+    metrics = get_metrics_snapshot()
+    assert len(metrics) == 1
+    m = metrics[0]
+    assert isinstance(m, Counter)
+    assert m.value == 3
+    assert isinstance(m.value, int)
 
 
 @pytest.mark.parametrize("num_engines", [1, 4])

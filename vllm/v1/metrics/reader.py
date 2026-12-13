@@ -111,15 +111,14 @@ def get_metrics_snapshot() -> list[Metric]:
                     )
             else:
                 for s in samples:
-                    # Prometheus stores counter values as float64, so keep
-                    # fractional counters (e.g. accumulated seconds) intact.
+                    # Counter values are normally float64, but custom
+                    # collectors may supply ints. Keep fractional counters
+                    # (e.g. accumulated seconds) intact.
                     value = s.value
+                    if isinstance(value, float) and value.is_integer():
+                        value = int(value)
                     collected.append(
-                        Counter(
-                            name=metric.name,
-                            labels=s.labels,
-                            value=int(value) if value.is_integer() else value,
-                        )
+                        Counter(name=metric.name, labels=s.labels, value=value)
                     )
 
         elif metric.type == "histogram":
