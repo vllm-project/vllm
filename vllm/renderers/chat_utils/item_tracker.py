@@ -78,7 +78,7 @@ def use_media_request_budgets(budgets: MediaRequestBudgets) -> Generator[None]:
 
 
 @contextmanager
-def use_media_request_budgets_if_needed() -> Iterator[MediaRequestBudgets]:
+def use_media_request_budgets_if_needed() -> Generator[MediaRequestBudgets]:
     """Install request budgets only when the caller has not supplied them."""
     budgets = _media_request_budgets.get()
     if budgets is not None:
