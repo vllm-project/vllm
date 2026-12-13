@@ -15,7 +15,10 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     pad_nvfp4_activation_for_cutlass,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
     kNvfp4Dynamic,
+    kNvfp4DynamicToken,
+    kNvfp4Static,
 )
 
 from ..base import LinearKernel
@@ -39,9 +42,30 @@ class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
 
     Each subclass implements a specific GEMM backend (CUTLASS, Marlin, etc).
     The kernel selection mechanism iterates over registered subclasses in
-    priority order,calling `is_supported` and `can_implement` to find the best
-    match for the current hardware.
+    priority order, calling `is_supported`, `_supports_quant_scheme` and
+    `can_implement` to find the best match for the current hardware.
     """
+
+    @classmethod
+    def _supports_quant_scheme(
+        cls,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        """Return whether this kernel implements *weight_key* x *activation_key*.
+
+        Selection uses this to dispatch on the requested activation format
+        (from the checkpoint or `--quantization-config.linear.activation`).
+        NVFP4 weights run W4A4 (`kNvfp4Dynamic` / `kNvfp4DynamicToken`) or
+        weight-only (`None`); the W4A16-only vs W4A4-only split between kernel
+        classes is still applied separately by the selector. Kernels for other
+        activation formats override this.
+        """
+        return weight_key == kNvfp4Static and activation_key in (
+            None,
+            kNvfp4Dynamic,
+            kNvfp4DynamicToken,
+        )
 
     def prepare_input(
         self,
