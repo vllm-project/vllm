@@ -48,9 +48,12 @@ from vllm.v1.kv_offload.base import (
     StepEndContext,
     StepResult,
     StoreTrigger,
+    TierFilter,
 )
+from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
@@ -294,6 +297,112 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         """Complete a secondary-to-primary write."""
         self._complete_store(keys, req_context, success)
 
+    def lookup_status(self, key: OffloadKey) -> tuple[LookupResult, bool]:
+        """Return `(LookupResult, is_evictable)` in a single policy lookup."""
+        chunk = self._policy.get(key)
+        if chunk is None or chunk.invalidated:
+            return LookupResult.MISS, False
+        if not chunk.is_ready:
+            return LookupResult.HIT_PENDING, False
+        return LookupResult.HIT, chunk.ref_cnt == 0
+
+    def complete_store_and_pin(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+        *,
+        select_num_pins: Callable[[int], int],
+    ) -> tuple[list[OffloadKey], np.ndarray]:
+        """Complete a successful store and pin resident chunks for cascading.
+
+        Pending non-invalidated chunks transition directly from write-pending
+        (`ref_cnt == -1`) to `ref_cnt == num_pins`, skipping the intermediate
+        `mark_evictable` -> `mark_non_evictable` round-trip when cascading.
+        """
+        now = time.monotonic()
+        policy = self._policy
+        pending_entries: list[tuple[OffloadKey, ChunkStatus]] = []
+        ready_entries: list[tuple[OffloadKey, ChunkStatus]] = []
+        removed_keys: list[OffloadKey] = []
+
+        for key in keys:
+            chunk = policy.get(key)
+            if chunk is None:
+                continue
+            if not chunk.is_ready:
+                self._num_write_pending_chunks -= 1
+                if chunk.invalidated:
+                    self._remove_chunk(key, chunk)
+                    removed_keys.append(key)
+                else:
+                    pending_entries.append((key, chunk))
+            elif not chunk.invalidated:
+                ready_entries.append((key, chunk))
+
+        resident_count = len(pending_entries) + len(ready_entries)
+        num_pins = select_num_pins(resident_count) if resident_count else 0
+
+        stored_keys: list[OffloadKey] = []
+        if num_pins > 0:
+            for key, chunk in pending_entries:
+                chunk.ref_cnt = num_pins
+                chunk.ready_time = chunk.last_demand_time = now
+                stored_keys.append(key)
+            for key, chunk in ready_entries:
+                if chunk.ref_cnt == 0:
+                    policy.mark_non_evictable(key)
+                    self._num_evictable_cache_chunks -= 1
+                    assert self._num_evictable_cache_chunks >= 0
+                chunk.ref_cnt += num_pins
+        else:
+            for key, chunk in pending_entries:
+                chunk.ref_cnt = 0
+                chunk.ready_time = chunk.last_demand_time = now
+                self._num_evictable_cache_chunks += 1
+                policy.mark_evictable(key)
+                stored_keys.append(key)
+
+        if removed_keys and self.events is not None:
+            self.events.append(
+                OffloadingEvent(
+                    keys=removed_keys,
+                    medium=self.medium,
+                    removed=True,
+                    metadata_only=True,
+                )
+            )
+        if stored_keys and self.events is not None:
+            self.events.append(
+                OffloadingEvent(
+                    keys=stored_keys,
+                    medium=self.medium,
+                    removed=False,
+                    removal_expected=True,
+                    req_id=req_context.req_id,
+                    positions=[
+                        req_context.get_offload_key_position(key) for key in stored_keys
+                    ],
+                )
+            )
+
+        if num_pins == 0:
+            return [], np.empty(0, dtype=np.int32)
+        if not ready_entries:
+            chunk_ids = np.fromiter(
+                (chunk.chunk_id for _, chunk in pending_entries),
+                dtype=np.int32,
+                count=len(pending_entries),
+            )
+            return stored_keys, chunk_ids
+        resident_keys: list[OffloadKey] = []
+        resident_cids: list[int] = []
+        for key in keys:
+            chunk = policy.get(key)
+            if chunk is not None and not chunk.invalidated:
+                resident_keys.append(key)
+                resident_cids.append(chunk.chunk_id)
+        return resident_keys, np.array(resident_cids, dtype=np.int32)
+
     def prepare_read(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> LoadStoreSpec:
@@ -496,6 +605,27 @@ class TieringOffloadingManager(OffloadingManager):
         self._tier_index: dict[SecondaryTierManager, int] = {
             tier: i for i, tier in enumerate(self.secondary_tiers)
         }
+        # Precomputed per-tier dispatch metadata to avoid dict lookups and
+        # no-op report_demand() calls on the polling hot path.
+        self._all_tier_entries: tuple[
+            tuple[int, SecondaryTierManager, _SecondaryTierFacingParent, bool], ...
+        ] = tuple(
+            (
+                i,
+                tier,
+                self._tier_parents[tier],
+                type(tier).report_demand is not SecondaryTierManager.report_demand,
+            )
+            for i, tier in enumerate(self.secondary_tiers)
+        )
+
+        # Narrow indexes over self._req_state so per-step hooks skip O(N_reqs)
+        # scans when no requests hold plans, pins, promotion budgets, or parked
+        # cascades.
+        self._reqs_with_plans: set[str] = set()
+        self._reqs_with_commit_pins: set[str] = set()
+        self._reqs_with_promotion_state: set[str] = set()
+        self._reqs_with_pending_cascades: set[str] = set()
 
         # Tiers that serve external requests, and so must also be serviced
         # between engine steps.
@@ -708,7 +838,8 @@ class TieringOffloadingManager(OffloadingManager):
     ):
         """Update request load sources for failed keys of a transfer job"""
         transfer_job = job_metadata.transfer_job
-        state = self._req_state.get(transfer_job.req_context.req_id)
+        req_id = transfer_job.req_context.req_id
+        state = self._req_state.get(req_id)
         if state is not None:
             source = self.secondary_tiers[job_metadata.tier_idx].cache_hit_source
             for key in failed_keys:
@@ -716,6 +847,8 @@ class TieringOffloadingManager(OffloadingManager):
                     del state.promotion_sources[key]
                 if state.plan_sources.get(key) == source:
                     del state.plan_sources[key]
+            if not state.plan_sources:
+                self._reqs_with_plans.discard(req_id)
 
     def _complete_promotion(
         self, job_metadata: JobMetadata, completed_job: JobResult
@@ -800,11 +933,23 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         if tiers is None:
-            tiers = self.secondary_tiers
-        for tier in tiers:
-            i = self._tier_index[tier]
-            finished_jobs = list(tier.get_finished_jobs())
-            tier.report_demand(self._tier_parents[tier])
+            entries = self._all_tier_entries
+        else:
+            entries = tuple(
+                (
+                    self._tier_index[tier],
+                    tier,
+                    self._tier_parents[tier],
+                    type(tier).report_demand is not SecondaryTierManager.report_demand,
+                )
+                for tier in tiers
+            )
+        for i, tier, parent, has_report_demand in entries:
+            finished_jobs = tier.get_finished_jobs()
+            if not isinstance(finished_jobs, list):
+                finished_jobs = list(finished_jobs)
+            if has_report_demand:
+                tier.report_demand(parent)
             for completed_job in finished_jobs:
                 job_id = completed_job.job_id
                 job_metadata = self._pop_job(job_id)
@@ -933,22 +1078,25 @@ class TieringOffloadingManager(OffloadingManager):
         # so chunks freed by cascade or promotion completions are evictable
         # in time for a promotion this lookup may initiate.
         self._maybe_process_finished_jobs()
+        req_id = req_context.req_id
         state = self._record_req_context(req_context)
 
-        start_time = time.monotonic()
-        primary_hit = self.primary_tier.lookup(key, req_context)
-        lookup_duration = time.monotonic() - start_time
-        self._metrics.on_lookup(
-            req_context,
+        t0 = time.monotonic()
+        primary_hit, primary_evictable = self.primary_tier.lookup_status(key)
+        t1 = time.monotonic()
+        self._metrics.on_lookup_tier(
+            req_id,
             key,
-            self._metrics.primary_tier_label,
+            0,
             primary_hit,
-            lookup_duration,
+            t1 - t0,
+            t1,
         )
         if primary_hit is LookupResult.HIT:
-            if self.primary_tier.is_evictable(key):
+            if primary_evictable:
                 assert state is not None
                 state.on_evictable_primary_hit(key)
+                self._reqs_with_promotion_state.add(req_id)
             return LookupResult.HIT
         if primary_hit is LookupResult.HIT_PENDING:
             return LookupResult.HIT_PENDING
@@ -956,37 +1104,33 @@ class TieringOffloadingManager(OffloadingManager):
             return LookupResult.MISS
 
         any_retry = False
+        load_filter = req_context.load_tier_filter
+        filter_all = load_filter is TierFilter.ALL
+        t_tier_start = t1
         for i, tier in enumerate(self.secondary_tiers):
             if i == exclude_tier_idx:
                 continue
-            if not tier.access_mode.can_read:
+            if tier.access_mode is OffloadAccessMode.WRITE:
                 # A write-only tier never serves loads.
                 continue
-            if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
+            if not filter_all and not load_filter.allows(tier.medium, tier.locality):
                 continue
-            labelvalues = self._metrics.tier_label(i)
-            start_time = time.monotonic()
             result = tier.lookup(key, req_context)
-            lookup_duration = time.monotonic() - start_time
+            t_tier_end = time.monotonic()
+            self._metrics.on_lookup_tier(
+                req_id,
+                key,
+                i + 1,
+                result,
+                t_tier_end - t_tier_start,
+                t_tier_end,
+            )
+            t_tier_start = t_tier_end
             if result is LookupResult.HIT:
-                self._metrics.on_lookup(
-                    req_context,
-                    key,
-                    labelvalues,
-                    result,
-                    lookup_duration,
-                )
                 promoted = self._initiate_promotion(i, key, req_context)
                 return LookupResult.MISS if not promoted else LookupResult.HIT_PENDING
             if result is LookupResult.RETRY:
                 any_retry = True
-            self._metrics.on_lookup(
-                req_context,
-                key,
-                labelvalues,
-                result,
-                lookup_duration,
-            )
 
         if any_retry:
             return LookupResult.RETRY
@@ -1025,37 +1169,53 @@ class TieringOffloadingManager(OffloadingManager):
             return None
         keys = list(dict.fromkeys(keys))
 
-        wanted = set(keys)
-        for key in [k for k in state.plan_sources if k not in wanted]:
-            del state.plan_sources[key]
-        # A key the re-commit dropped needs no protection.
-        self._unpin(state, [k for k in state.commit_pins if k not in wanted])
+        if state.plan_sources or state.commit_pins:
+            wanted = set(keys)
+            for key in [k for k in state.plan_sources if k not in wanted]:
+                del state.plan_sources[key]
+            # A key the re-commit dropped needs no protection.
+            self._unpin(state, [k for k in state.commit_pins if k not in wanted])
 
-        # A recorded key can be evicted while the plan waits; check every key.
+        # A recorded key can be evicted while the plan waits; check every key
+        # and collect newly readable keys to pin in the same pass.
+        to_pin: list[OffloadKey] = []
+        commit_pins = state.commit_pins
+        inflight_promotions = self._inflight_promotion_keys
+        primary_lookup = self.primary_tier.lookup
         for key in keys:
-            result = self.primary_tier.lookup(key, req_context)
-            promotion_pending = key in self._inflight_promotion_keys
+            result = primary_lookup(key, req_context)
+            promotion_pending = key in inflight_promotions
 
             if result is LookupResult.MISS and not promotion_pending:
                 self._release_plan(req_id)
                 return None
 
-            if result is LookupResult.HIT and promotion_pending:
-                # The CPU copy became ready before the promotion finished.
-                state.promotion_sources.pop(key, None)
-                state.plan_sources[key] = CacheHitSource.HOST
+            if result is LookupResult.HIT:
+                if promotion_pending:
+                    # The CPU copy became ready before the promotion finished.
+                    state.promotion_sources.pop(key, None)
+                    state.plan_sources[key] = CacheHitSource.HOST
+                if key not in commit_pins:
+                    to_pin.append(key)
 
         # Adopt fresh promotion provenance over prior plan sources; classify
         # remaining new keys as host hits.
+        plan_sources = state.plan_sources
+        promotion_sources = state.promotion_sources
         for key in keys:
-            source = state.promotion_sources.pop(key, None)
+            source = promotion_sources.pop(key, None)
             if source is not None:
-                state.plan_sources[key] = source
-            elif key not in state.plan_sources:
-                state.plan_sources[key] = CacheHitSource.HOST
-        state.promotion_sources.clear()
-        self._pin_readable(state, keys)
-        return {key: state.plan_sources[key] for key in keys}
+                plan_sources[key] = source
+            elif key not in plan_sources:
+                plan_sources[key] = CacheHitSource.HOST
+        promotion_sources.clear()
+        self._reqs_with_plans.add(req_id)
+        if to_pin:
+            # Internal housekeeping; prepare_load records the request access.
+            self.primary_tier.prepare_read(to_pin, req_context)
+            commit_pins.update(to_pin)
+            self._reqs_with_commit_pins.add(req_id)
+        return {key: plan_sources[key] for key in keys}
 
     def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
         """Pin the plan's `keys` that are readable and not pinned yet."""
@@ -1071,6 +1231,7 @@ class TieringOffloadingManager(OffloadingManager):
         # Internal housekeeping; prepare_load records the request access.
         self.primary_tier.prepare_read(to_pin, req_context)
         state.commit_pins.update(to_pin)
+        self._reqs_with_commit_pins.add(req_context.req_id)
 
     def _unpin(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
         """Release the plan's commit pins on `keys`; a load's own pins are
@@ -1079,6 +1240,8 @@ class TieringOffloadingManager(OffloadingManager):
         if not to_release:
             return
         state.commit_pins.difference_update(to_release)
+        if not state.commit_pins:
+            self._reqs_with_commit_pins.discard(state.req_context.req_id)
         # Drops the one reference `_pin_readable`'s prepare_read took per key.
         self.primary_tier.complete_load(to_release, state.req_context)
 
@@ -1099,9 +1262,11 @@ class TieringOffloadingManager(OffloadingManager):
         """Drop a request's committed plan, releasing everything it took."""
         state = self._req_state.get(req_id)
         if state is not None:
-            self._unpin(state, list(state.commit_pins))
+            if state.commit_pins:
+                self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
             state.promotion_sources.clear()
+            self._reqs_with_plans.discard(req_id)
 
     def _promotion_allocation(
         self,
@@ -1163,6 +1328,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         # Verify if the promotion would exceed budget.
         state = self._req_state[req_context.req_id]
+        self._reqs_with_promotion_state.add(req_context.req_id)
         if not state.on_initiate_promotion(self.primary_tier):
             return False
 
@@ -1187,9 +1353,12 @@ class TieringOffloadingManager(OffloadingManager):
         self, keys: Collection[OffloadKey]
     ) -> list[tuple[RequestState, list[OffloadKey]]]:
         """Committed plans holding any of `keys`, each with those keys."""
+        if not self._reqs_with_plans:
+            return []
         plans: list[tuple[RequestState, list[OffloadKey]]] = []
-        for state in self._req_state.values():
-            if not state.plan_sources:
+        for req_id in self._reqs_with_plans:
+            state = self._req_state.get(req_id)
+            if state is None or not state.plan_sources:
                 continue
             common = [key for key in keys if key in state.plan_sources]
             if common:
@@ -1374,8 +1543,11 @@ class TieringOffloadingManager(OffloadingManager):
         # the freshest completions, and on_schedule_end now runs at the very end
         # of the step, so the once-per-step gate would otherwise still be set by
         # this step's first lookup() and skip the poll.
-        self._processed_jobs_this_step = True
-        self._process_finished_jobs()
+        if self._jobs or self._deferred_releases:
+            self._processed_jobs_this_step = True
+            self._process_finished_jobs()
+        else:
+            self._maybe_process_finished_jobs()
         state = self._get_req_state(req_context)
 
         # Step 2: Store to primary tier (new chunks only).
@@ -1434,6 +1606,7 @@ class TieringOffloadingManager(OffloadingManager):
                 ready_keys.append(key)
             elif result is LookupResult.HIT_PENDING:
                 state.pending_cascade_keys.append(key)
+                self._reqs_with_pending_cascades.add(req_context.req_id)
             else:
                 assert result is LookupResult.MISS, (
                     f"primary tier returned {result} for a cascade key"
@@ -1456,8 +1629,13 @@ class TieringOffloadingManager(OffloadingManager):
         A parked key always resolves, to HIT or to MISS, so the set drains and
         a request cannot be held from finalization forever.
         """
-        for req_id, state in list(self._req_state.items()):
-            if not state.pending_cascade_keys:
+        if not self._reqs_with_pending_cascades:
+            return
+        req_ids = list(self._reqs_with_pending_cascades)
+        self._reqs_with_pending_cascades.clear()
+        for req_id in req_ids:
+            state = self._req_state.get(req_id)
+            if state is None or not state.pending_cascade_keys:
                 continue
             assert state.request_level_tiers
             keys, state.pending_cascade_keys = state.pending_cascade_keys, []
@@ -1493,31 +1671,56 @@ class TieringOffloadingManager(OffloadingManager):
             success: Whether the GPU→primary transfer succeeded.
 
         """
-        # Step 1: Complete store in primary tier (makes chunks loadable)
-        dropped_keys = self.primary_tier.complete_store(
-            keys, req_context, trigger=trigger, success=success
-        )
-        if success:
-            self._pin_for_plans(keys)
-
         req_id = req_context.req_id
         state = self._get_req_state(req_context)
-        if success and dropped_keys:
-            # Invalidated keys were dropped instead of stored.
-            dropped = set(dropped_keys)
-            keys = [key for key in keys if key not in dropped]
-        if success and keys:
-            # Each participating tier gets its own pin for the async transfer.
-            skip_tiers = state.skip_cascade_tiers
-            for tier_idx, tier in enumerate(self.secondary_tiers):
-                if skip_tiers is not None and tier_idx in skip_tiers:
-                    continue
-                if not self._should_store_to_tier(tier, len(keys)):
-                    continue
-                claim = self._claim(keys, req_context, tier_idx, promote=False)
-                assert not claim.pending_keys and not claim.missing_keys
-                if claim.job is not None:
-                    tier.submit_store(claim.job)
+        skip_tiers = state.skip_cascade_tiers
+        eligible_tiers: list[int] = (
+            [
+                tier_idx
+                for tier_idx, tier in enumerate(self.secondary_tiers)
+                if (skip_tiers is None or tier_idx not in skip_tiers)
+                and tier.access_mode is not OffloadAccessMode.READ
+            ]
+            if success and keys and self.secondary_tiers
+            else []
+        )
+
+        if eligible_tiers:
+            dedup_keys = list(dict.fromkeys(keys))
+            cascade_tiers: list[int] = []
+
+            def _select_cascade_pins(num_blocks: int) -> int:
+                for tier_idx in eligible_tiers:
+                    tier = self.secondary_tiers[tier_idx]
+                    if self._should_store_to_tier(tier, num_blocks):
+                        cascade_tiers.append(tier_idx)
+                return len(cascade_tiers)
+
+            resident_keys, chunk_ids = self.primary_tier.complete_store_and_pin(
+                dedup_keys,
+                req_context,
+                select_num_pins=_select_cascade_pins,
+            )
+            if self._reqs_with_plans:
+                self._pin_for_plans(dedup_keys)
+            if cascade_tiers and resident_keys:
+                for tier_idx in cascade_tiers:
+                    job = TieringTransferJob(
+                        is_promotion=False,
+                        job_id=self._next_job_id(),
+                        req_context=req_context,
+                        keys=resident_keys,
+                        chunk_ids=chunk_ids,
+                    )
+                    self._register_job(job, tier_idx)
+                    self.secondary_tiers[tier_idx].submit_store(job)
+        else:
+            # Step 1: Complete store in primary tier (makes chunks loadable)
+            self.primary_tier.complete_store(
+                keys, req_context, trigger=trigger, success=success
+            )
+            if success and self._reqs_with_plans:
+                self._pin_for_plans(keys)
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
@@ -1689,6 +1892,10 @@ class TieringOffloadingManager(OffloadingManager):
             tier.on_request_finished(state.req_context)
         self._metrics.on_request_finished(state.req_context)
         del self._req_state[req_id]
+        self._reqs_with_plans.discard(req_id)
+        self._reqs_with_commit_pins.discard(req_id)
+        self._reqs_with_promotion_state.discard(req_id)
+        self._reqs_with_pending_cascades.discard(req_id)
         self._promotion_failed_requests.discard(req_id)
 
     @override
@@ -1736,19 +1943,26 @@ class TieringOffloadingManager(OffloadingManager):
         # invites evictions that the next commit would have to repair.
         # Release before the flush, so a promotion that claims its slot as it is
         # submitted finds the space these pins held.
-        live = context.live_plan_req_ids
-        for req_id, req_state in self._req_state.items():
-            if req_id in live or not req_state.commit_pins:
-                continue
-            if self._plan_has_pending_key(req_state):
-                continue
-            self._unpin(req_state, list(req_state.commit_pins))
+        if self._reqs_with_commit_pins:
+            live = context.live_plan_req_ids
+            for req_id in list(self._reqs_with_commit_pins):
+                req_state = self._req_state.get(req_id)
+                if req_state is None or req_id in live or not req_state.commit_pins:
+                    continue
+                if self._plan_has_pending_key(req_state):
+                    continue
+                self._unpin(req_state, list(req_state.commit_pins))
         self._flush_pending_promotions()
-        self._promotion_failed_requests.difference_update(context.preempted_req_ids)
+        if self._promotion_failed_requests and context.preempted_req_ids:
+            self._promotion_failed_requests.difference_update(context.preempted_req_ids)
         # The demand budget is per step: a request's next lookup walk starts
         # from the primary tier's availability at that time.
-        for req_state in self._req_state.values():
-            req_state.reset_promotion_budget()
+        if self._reqs_with_promotion_state:
+            for req_id in self._reqs_with_promotion_state:
+                req_state = self._req_state.get(req_id)
+                if req_state is not None:
+                    req_state.reset_promotion_budget()
+            self._reqs_with_promotion_state.clear()
 
         # Keys parked by this step's prepare_store cannot have completed yet, so
         # they are simply re-parked here and retried on the next step. That is
@@ -1781,13 +1995,13 @@ class TieringOffloadingManager(OffloadingManager):
             if thread is None or not thread.is_alive() or len(self.secondary_tiers) > 1:
                 return True
             # Promotions emit stored events; see StepResult.pending.
-            return any(
-                state.pending_cascade_keys for state in self._req_state.values()
-            ) or any(job.transfer_job.is_promotion for job in self._jobs.values())
+            return bool(self._reqs_with_pending_cascades) or any(
+                job.transfer_job.is_promotion for job in self._jobs.values()
+            )
         return (
             bool(self._jobs)
             or bool(self._deferred_releases)
-            or any(state.pending_cascade_keys for state in self._req_state.values())
+            or bool(self._reqs_with_pending_cascades)
             or any(tier.has_pending_work() for tier in self.secondary_tiers)
         )
 
@@ -1853,6 +2067,10 @@ class TieringOffloadingManager(OffloadingManager):
             state.promotion_sources.clear()
             state.plan_sources.clear()
             state.commit_pins.clear()
+        self._reqs_with_plans.clear()
+        self._reqs_with_commit_pins.clear()
+        self._reqs_with_promotion_state.clear()
+        self._reqs_with_pending_cascades.clear()
         self._promotion_failed_requests.clear()
         self._metrics.assert_idle()
 
@@ -1888,13 +2106,12 @@ class TieringOffloadingManager(OffloadingManager):
         if stats is not None and stats.is_empty():
             stats = None
 
-        self._metrics.record_backpressure(self.secondary_tiers)
-        metrics_stats = self._metrics.take_stats()
-        if metrics_stats is not None:
-            if stats is None:
-                stats = metrics_stats
-            else:
-                stats.aggregate(metrics_stats)
+        if stats is not None:
+            self._metrics.record_backpressure(self.secondary_tiers, stats)
+            self._metrics.flush_into(stats)
+        else:
+            self._metrics.record_backpressure(self.secondary_tiers)
+            stats = self._metrics.take_stats()
 
         for tier in self.secondary_tiers:
             tier_stats = tier.get_stats()

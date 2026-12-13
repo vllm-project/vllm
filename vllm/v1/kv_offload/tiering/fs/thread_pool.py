@@ -48,7 +48,8 @@ class JobState:
         self._completed = 0
         self._success = True
         self._transfer_time = 0.0
-        self._lock = threading.Lock()
+        # Single-task jobs complete from one worker thread and need no lock.
+        self._lock = threading.Lock() if n_tasks > 1 else None
 
     @property
     def job_id(self) -> JobId:
@@ -58,6 +59,11 @@ class JobState:
         self, success: bool, transfer_time: float
     ) -> tuple[bool, bool, float]:
         """Returns if job completed and success flag."""
+        if self._lock is None:
+            self._completed = 1
+            self._transfer_time = transfer_time
+            self._success = success
+            return True, success, transfer_time
         with self._lock:
             self._completed += 1
             self._transfer_time += transfer_time

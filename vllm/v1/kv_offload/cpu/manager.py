@@ -276,12 +276,6 @@ class CPUOffloadingManager(OffloadingManager):
         """Chunks allocatable now: free plus idle (evictable) cached chunks."""
         return self._get_num_free_chunks() + self._num_evictable_cache_chunks
 
-    def is_evictable(self, key: OffloadKey) -> bool | None:
-        chunk = self._policy.get(key)
-        if chunk is None:
-            return None
-        return chunk.ref_cnt == 0
-
     def is_invalidated(self, key: OffloadKey) -> bool:
         """Whether an invalidated chunk of the key waits for its transfers."""
         chunk = self._policy.get(key)
