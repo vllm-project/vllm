@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import Any
 
-import torch
 from typing_extensions import override
 
 from vllm.distributed.device_communicators.shm_broadcast import check_shm_free_space
@@ -37,43 +36,26 @@ logger = init_logger(__name__)
 _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
 
 
-def _all_workers_group():
+def _all_workers_barrier() -> None:
+    """Block until every worker rank has reached this point (gloo cpu group).
+
+    A superset of the node-local mmap openers suffices: once the barrier
+    releases, every worker sharing the region file has mapped it."""
     from vllm.distributed.parallel_state import (
         get_inner_dp_world_group,
         get_world_group,
     )
 
     try:
-        return get_inner_dp_world_group()
+        group = get_inner_dp_world_group()
     except AssertionError:
-        return get_world_group()
-
-
-def _all_workers_barrier() -> None:
-    """Block until every worker rank has reached this point (gloo cpu group).
-
-    A superset of the node-local mmap openers suffices: once the barrier
-    releases, every worker sharing the region file has mapped it."""
-    _all_workers_group().barrier()
-
-
-def _all_workers_min_max(value: int) -> tuple[int, int]:
-    """The smallest and largest `value` over every worker rank (gloo cpu group)."""
-    values = torch.tensor([-value, value], dtype=torch.int64)
-    torch.distributed.all_reduce(
-        values,
-        op=torch.distributed.ReduceOp.MAX,
-        group=_all_workers_group().cpu_group,
-    )
-    return -int(values[0]), int(values[1])
+        group = get_world_group()
+    group.barrier()
 
 
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
-    # Set when the shared region does not fit the platform's host registration
-    # limit; the CPU tier is then re-sized for private buffers.
-    _over_host_registration_limit = False
 
     @classmethod
     def build_metric_definitions(
@@ -198,12 +180,14 @@ class CPUOffloadingSpec(OffloadingSpec):
                 "cpu_bytes_to_use must be specified in kv_connector_extra_config"
             )
 
-        region_copies, shared_row_chunks = self._size_cpu_tier(int(cpu_bytes_to_use))
+        cpu_bytes_to_use = int(cpu_bytes_to_use)
+        # Cleared when the shared region does not fit the platform's host
+        # registration limit; the CPU tier is then re-sized for private buffers.
+        self._shared_region_fits = True
+        region_copies, shared_row_chunks = self._size_cpu_tier(cpu_bytes_to_use)
         if self._uses_shared_region() and not self._check_shared_region_fits():
-            self._over_host_registration_limit = True
-            region_copies, shared_row_chunks = self._size_cpu_tier(
-                int(cpu_bytes_to_use)
-            )
+            self._shared_region_fits = False
+            region_copies, shared_row_chunks = self._size_cpu_tier(cpu_bytes_to_use)
         if self.num_chunks < shared_row_chunks and config.parallel.rank == 0:
             logger.info(
                 "Per-rank CPU offload regions page-align each rank's slot: "
@@ -314,74 +298,67 @@ class CPUOffloadingSpec(OffloadingSpec):
     def _uses_shared_region(self) -> bool:
         """Whether the worker CPU buffer is the shared mmap region (vs a private
         per-rank tensor); replicated-layout dedup is gated on this being True."""
-        return (
-            self._runtime.capabilities.shared_region
-            and not self._over_host_registration_limit
-        )
+        return self._runtime.capabilities.shared_region and self._shared_region_fits
 
     def _check_shared_region_fits(self) -> bool:
-        """Whether the shared region sized by _size_cpu_tier() fits the host
-        registration limit; logs why when it does not. A subclass that always
-        uses the shared region must override this to fail instead."""
-        # Count every DP engine as if on this node: overcounting only keeps
-        # the private buffers.
-        reason = self._host_registration_over_limit(
-            num_engines=self.config.parallel.data_parallel_size
-        )
+        """Whether the shared region sized by _size_cpu_tier() may be used; logs
+        why when not. A subclass without a private-buffer fallback overrides
+        this to fail instead."""
+        parallel = self.config.parallel
+        reason: str | None
+        if (
+            self._runtime.capabilities.host_registration_limit
+            and parallel.local_world_size < parallel.world_size
+        ):
+            # Each node has its own limit, so nodes could size the tier
+            # differently from the scheduler.
+            reason = "workers span nodes with node-local limits"
+        else:
+            # Count every DP engine as if on this node: overcounting only keeps
+            # the private buffers.
+            reason = self._shared_region_over_limit(parallel.data_parallel_size)
         if reason is None:
             return True
-        parallel = self.config.parallel
-        if parallel.rank % max(parallel.local_world_size, 1) == 0:
-            logger.warning_once(
-                "CPU KV offload: %s. Falling back to a private buffer per "
-                "worker, without replicated-layout deduplication.",
+        if parallel.rank == 0:
+            logger.warning(
+                "CPU KV offload: %s. Using a private buffer per worker.",
                 reason,
             )
         return False
 
     def _host_registered_bytes(self) -> int:
-        """Bytes the workers of the fullest host register for the shared
+        """Upper bound on the bytes one host's workers register for the shared
         region, following pin_mmap_region()."""
-        parallel = self.config.parallel
-        world_size, local_world_size = parallel.world_size, parallel.local_world_size
-        if self.num_chunks <= 0 or local_world_size <= 0:
-            return 0
         stride, slot = self._region_row_bytes, self.cpu_page_size_per_worker
         page = self.BLOCK_SIZE_ALIGNMENT
-        if self.config.canonical_layout or not registers_worker_slots(
+        per_worker = stride
+        if not self.config.canonical_layout and registers_worker_slots(
             stride, slot, page
         ):
-            return self.num_chunks * local_world_size * stride
-        # Only rows with several distinct slots get here, so region rank is the
-        # worker's rank: canonical_kv_replicas > 1 implies the canonical layout.
-        return self.num_chunks * max(
-            sum(
-                round_up(rank * slot % page + slot, page)
-                for rank in range(start, min(start + local_world_size, world_size))
-            )
-            for start in range(0, world_size, local_world_size)
-        )
+            # A page-rounded slot that need not start on a page boundary.
+            per_worker = round_up(slot, page) + page
+        return self.num_chunks * self.config.parallel.local_world_size * per_worker
 
-    def _host_registration_over_limit(self, num_engines: int) -> str | None:
-        """Why host-registering the shared regions of `num_engines` engines would
-        exceed the platform's host registration limit, or None when they fit."""
+    def _shared_region_over_limit(self, num_engines: int) -> str | None:
+        """Why the shared regions of `num_engines` engines on one host exceed the
+        platform's host registration budget, or None when they fit."""
         registered = self._host_registered_bytes() * num_engines
-        over = self._runtime.host_registration_over_limit(
-            registered, num_engines * self.config.parallel.local_world_size
+        budget = self._runtime.host_registration_budget(
+            num_engines * self.config.parallel.local_world_size
         )
-        if over is None:
+        if budget is None:
             return None
-        cpu_bytes_to_use = int(self.extra_config["cpu_bytes_to_use"])
-        fits = (
-            f"cpu_bytes_to_use up to about "
-            f"{cpu_bytes_to_use * over.budget_bytes / registered / GiB_bytes:.1f} "
-            "GiB fits, or "
-            if over.budget_bytes > 0
-            else "no cpu_bytes_to_use fits; "
-        )
+        budget = max(budget, 0)
+        if registered <= budget:
+            return None
+        cpu_bytes = int(self.extra_config["cpu_bytes_to_use"])
         return (
-            f"host-registering cpu_bytes_to_use={cpu_bytes_to_use / GiB_bytes:.1f} "
-            f"GiB {over.reason}; {fits}{over.remedy}"
+            f"cpu_bytes_to_use={cpu_bytes / GiB_bytes:.1f} GiB registers "
+            f"{registered / GiB_bytes:.1f} GiB per host, over the host "
+            f"registration budget of {budget / GiB_bytes:.1f} GiB; about "
+            f"{cpu_bytes * budget // registered / GiB_bytes:.1f} GiB fits (see "
+            "https://docs.vllm.ai/en/latest/features/kv_offloading_usage/"
+            "#rocm-host-memory-limit)"
         )
 
     @property
@@ -393,23 +370,6 @@ class CPUOffloadingSpec(OffloadingSpec):
 
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         runtime = self._runtime
-        parallel = self.config.parallel
-        if (
-            runtime.capabilities.host_registration_limit
-            and parallel.local_world_size < parallel.world_size
-        ):
-            # Each node checks its own host registration limit, so nodes can size
-            # the CPU tier differently from the scheduler, which sized it on the
-            # first node.
-            fewest, most = _all_workers_min_max(self.num_chunks)
-            if fewest != most:
-                raise RuntimeError(
-                    f"CPU KV offload: nodes sized the CPU tier from {fewest} to "
-                    f"{most} chunks (this node: {self.num_chunks}) because the "
-                    "shared region fits the host registration limit on only some "
-                    "nodes. Use the same host memory configuration on every node, "
-                    "or a cpu_bytes_to_use that fits on all of them."
-                )
         mmap_region: SharedOffloadRegion | None = None
         prefault_shard: tuple[int, int] | None = None
         # num_chunks == 0 would size the region to zero bytes, which cannot be

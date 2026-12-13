@@ -26,21 +26,9 @@ class RuntimeCapabilities:
     shared_region: bool = False
     # Whether host setup may be deferred and run while the engine serves.
     async_init: bool = False
-    # Whether host registrations are capped by a node-local limit, so nodes
-    # can size the CPU tier differently.
+    # Whether host registrations count against a per-node limit (see
+    # `DeviceRuntime.host_registration_budget`).
     host_registration_limit: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class HostRegistrationOverLimit:
-    """Why one host's registrations do not fit the platform's limit."""
-
-    # What was charged against which limit.
-    reason: str
-    # How to lift the limit.
-    remedy: str
-    # Bytes that would have fit; <= 0 when nothing fits.
-    budget_bytes: int
 
 
 class DeviceRuntime(ABC):
@@ -73,9 +61,7 @@ class DeviceRuntime(ABC):
     def unregister_host(self, ptr: int) -> None:  # noqa: B027
         """Release a range previously registered by `register_host`."""
 
-    def host_registration_over_limit(
-        self, registered_bytes: int, num_processes: int
-    ) -> HostRegistrationOverLimit | None:
-        """Why `num_processes` workers on one host cannot register
-        `registered_bytes` in total, or None when they can."""
+    def host_registration_budget(self, num_processes: int) -> int | None:
+        """Bytes `num_processes` workers on one host may register in total, or
+        None when the platform sets no limit."""
         return None

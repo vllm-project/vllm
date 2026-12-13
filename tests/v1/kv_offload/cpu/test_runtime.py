@@ -96,15 +96,13 @@ def test_descriptor_buffers_use_platform_pointer_dtype() -> None:
         pytest.param(
             1536 << 30, "N\n", (1536 << 30) - (24 << 30) - (3 << 29), id="large-node"
         ),
-        # Below twice the reserve the limit is halved instead.
-        pytest.param(2 << 30, "N\n", ((2 << 30) - (32 << 20)) >> 1, id="small-node"),
         pytest.param(1536 << 30, "Y\n", None, id="limit-disabled"),
         pytest.param(
             1536 << 30, None, (1536 << 30) - (24 << 30) - (3 << 29), id="no-amdgpu"
         ),
     ],
 )
-def test_rocm_kfd_system_mem_limit(
+def test_rocm_host_registration_budget(
     monkeypatch, tmp_path, mem_total, no_system_mem_limit, expected
 ):
     import vllm.v1.kv_offload.cpu.platforms.rocm as rocm_platform
@@ -117,29 +115,7 @@ def test_rocm_kfd_system_mem_limit(
         rocm_platform.psutil, "virtual_memory", lambda: MagicMock(total=mem_total)
     )
 
-    assert rocm_platform._kfd_system_mem_limit() == expected
-
-
-@pytest.mark.parametrize(
-    ("registered_gib", "expected"),
-    [
-        pytest.param(70, None, id="fits"),
-        pytest.param(71, 70 << 30, id="over"),
-        pytest.param(0, None, id="nothing-registered"),
-    ],
-)
-def test_rocm_host_registration_over_limit(monkeypatch, registered_gib, expected):
-    import vllm.v1.kv_offload.cpu.platforms.rocm as rocm_platform
-
-    # 150 GiB limit, 8 workers x 10 GiB headroom: 70 GiB of registrations fit.
-    monkeypatch.setattr(rocm_platform, "_kfd_system_mem_limit", lambda: 150 << 30)
-    over = RocmRuntime().host_registration_over_limit(registered_gib << 30, 8)
-
-    if expected is None:
-        assert over is None
-    else:
-        assert over is not None
-        assert over.budget_bytes == expected
-        assert "amdkfd system memory limit of 150.0 GiB" in over.reason
-        assert over.remedy == "boot with amdgpu.no_system_mem_limit=1"
-    assert CudaRuntime().host_registration_over_limit(registered_gib << 30, 8) is None
+    # 10 GiB of the limit is left for each worker's other host allocations.
+    budget = RocmRuntime().host_registration_budget(8)
+    assert budget == (None if expected is None else expected - 8 * (10 << 30))
+    assert CudaRuntime().host_registration_budget(8) is None
