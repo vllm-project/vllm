@@ -535,21 +535,13 @@ class KVCacheCoordinator:
             and boundary > request.num_prompt_tokens
             and request.block_hashes[boundary // hash_size - 1] not in cache.nodes
         ):
-            overlaps_prompt = False
             for group in self.state_groups:
                 first = get_first_required_block(group, boundary, boundary)
-                if first * group.block_size < request.num_prompt_tokens:
-                    overlaps_prompt = True
                 for gid in group.group_ids:
                     self.single_type_managers[gid].cache_blocks_on_free(
                         request, first, boundary // group.block_size
                     )
             self._cache_prefixes(request, boundary, boundary)
-            key = request.block_hashes[boundary // hash_size - 1]
-            if key in cache.nodes:
-                cache.nodes[key].generated = True
-                if not overlaps_prompt:
-                    cache.eviction_order.move_to_end(key, last=False)
 
     def _finish_prompt(self, request: Request, processed: int) -> None:
         cache = self.block_pool.checkpoint_cache

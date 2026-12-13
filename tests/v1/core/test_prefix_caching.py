@@ -8185,6 +8185,92 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     assert pool.get_cached_block(root_a.block_hashes[1], [1]) is not None
 
 
+def test_decode_tail_checkpoint_keeps_lru_and_survives_sibling_branch():
+    """Decode-tail checkpoints keep normal LRU order (behind older completed
+    prompts) and are not eagerly evicted when a sibling branches from the same
+    prompt at zero memory pressure."""
+    block_size = 16
+    manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    pool = manager.block_pool
+    cache = pool.checkpoint_cache
+
+    older = make_request("older", [9] * 32, block_size, sha256)
+    assert _run_finished_request(manager, older, [32]) == 0
+
+    # First rollout generates >= 1 full Mamba block past its prompt.
+    rollout_a = make_request("a", [1] * 32, block_size, sha256)
+    manager.new_step_starts()
+    assert manager.allocate_slots(rollout_a, 32) is not None
+    rollout_a.num_computed_tokens = 32
+    manager.coordinator.cache_checkpoints(rollout_a)
+    for tok in range(100, 117):
+        rollout_a.append_output_token_ids([tok])
+        manager.new_step_starts()
+        assert manager.allocate_slots(rollout_a, 1) is not None
+        rollout_a.num_computed_tokens += 1
+    rollout_a.status = RequestStatus.FINISHED_STOPPED
+    manager.free(rollout_a)
+
+    tail_a = rollout_a.block_hashes[2]
+    assert tail_a in cache.nodes
+    # Under pressure, the older prompt is evicted before the fresh decode tail.
+    _evict_one_prefix(pool)
+    assert pool.get_cached_block(older.block_hashes[1], [1]) is None
+    assert tail_a in cache.nodes
+
+    # A second sibling branching from the same prompt must not evict tail_a.
+    rollout_b = make_request("b", [1] * 32 + [200] * 16, block_size, sha256)
+    assert _run_finished_request(manager, rollout_b, [48]) == 32
+    assert tail_a in cache.nodes
+    replay_a = make_request(
+        "a_next", [1] * 32 + list(range(100, 117)), block_size, sha256
+    )
+    assert manager.get_computed_blocks(replay_a)[1] == 48
+
+
+def test_evict_preserves_live_branch_children_under_pressure():
+    """Reclaiming an idle detached state from a branch root must not evict its
+    live child checkpoints."""
+    block_size = 16
+    manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    pool = manager.block_pool
+    cache = pool.checkpoint_cache
+
+    root = make_request("root", [1] * 32, block_size, sha256)
+    assert _run_finished_request(manager, root, [32]) == 0
+
+    # Two sibling rollouts branch from root; pin both children's states so
+    # root's own Mamba state is idle while both children remain live.
+    child_keys = []
+    held_blocks = []
+    for idx, tok in enumerate((2, 3)):
+        child = make_request(f"r{idx}", [1] * 32 + [tok] * 16, block_size, sha256)
+        assert _run_finished_request(manager, child, [48]) == 32
+        child_key = child.block_hashes[2]
+        child_keys.append(child_key)
+        blocks = pool.get_cached_block(child_key, [0, 1])
+        assert blocks is not None
+        pool.touch(blocks)
+        held_blocks.extend(blocks)
+
+    root_key = root.block_hashes[1]
+    assert len(cache.nodes[root_key].children) == 2
+    root_state = pool.get_cached_block(root_key, [1])
+    assert root_state is not None and root_state[0].ref_cnt == 0
+
+    num_uncached = pool.get_num_uncached_free_blocks(pool.num_gpu_blocks)
+    allocated = pool.get_new_blocks(num_uncached + 1)
+
+    assert root_key not in cache.nodes
+    for idx, (tok, child_key) in enumerate(zip((2, 3), child_keys)):
+        assert child_key in cache.nodes
+        probe = make_request(f"p{idx}", [1] * 32 + [tok] * 16 + [9], block_size, sha256)
+        assert manager.get_computed_blocks(probe)[1] == 48
+
+    pool.free_blocks(allocated)
+    pool.free_blocks(held_blocks)
+
+
 @pytest.mark.parametrize(
     (
         "num_local_tokens",
