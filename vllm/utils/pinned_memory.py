@@ -9,6 +9,7 @@ above a power of two pins up to twice its size in page-locked RAM.
 """
 
 import ctypes
+import sys
 import weakref
 from collections.abc import Sequence
 
@@ -33,7 +34,8 @@ def empty_pinned(
     Meant for buffers that live as long as the process. On CUDA and ROCm the
     memory comes from cudaHostAlloc / hipHostMalloc and is freed when the last
     tensor viewing it is collected; the caller must not drop it while an
-    asynchronous copy still reads or writes it. Elsewhere this falls back to
+    asynchronous copy still reads or writes it, nor during a CUDA graph
+    capture (cudaFreeHost synchronizes). Elsewhere this falls back to
     torch's pinned allocator (still rounded), or to pageable memory when
     pinning is unavailable.
 
@@ -43,6 +45,8 @@ def empty_pinned(
         stride: Strides in elements; contiguous for `size` when omitted.
 
     Raises:
+        ValueError: `size` and `stride` span a negative byte count or
+            more than fits in a size_t.
         RuntimeError: cudaHostAlloc / hipHostMalloc failed. There is no
             fallback to torch's pinned allocator, which would ask for up to
             twice the bytes.
@@ -79,6 +83,9 @@ def _cudart():
 
 def _alloc(nbytes: int) -> torch.Tensor:
     """Allocate with cudaHostAlloc / hipHostMalloc; free with the last view."""
+    # ctypes would wrap a size_t silently, so cudaHostAlloc gets a smaller size.
+    if not 0 < nbytes <= sys.maxsize:
+        raise ValueError(f"cannot pin {nbytes} bytes")
     cudart = _cudart()
     ptr, status = cudart.cudaHostAlloc(nbytes, _HOST_ALLOC_FLAGS)
     if status != 0:
@@ -95,5 +102,5 @@ def _alloc(nbytes: int) -> torch.Tensor:
 
 
 def _free_host(cudart, ptr: int) -> None:
-    cudart.cudaFreeHost(ptr)
-    cudart.cudaGetLastError()
+    if cudart.cudaFreeHost(ptr):
+        cudart.cudaGetLastError()  # or the next launch check raises this
