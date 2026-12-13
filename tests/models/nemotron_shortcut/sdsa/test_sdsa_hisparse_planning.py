@@ -10,14 +10,18 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import CacheConfig, ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import HiSparseConfig
-from vllm.models.nemotron_shortcut.nvidia.sdsa.attention import SdsaCoreAttention
+from vllm.models.nemotron_shortcut.nvidia.sdsa.attention import (
+    SdsaCoreAttention,
+    SdsaIndexerCache,
+)
 from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SdsaAttentionBackend,
     SdsaHiSparseAttentionBackend,
     SdsaIndexerBackend,
 )
+from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import SdsaConfig
 from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (
     packed_sdsa_block_size,
 )
@@ -255,6 +259,15 @@ def _super_like_layers(num_sdsa: int, num_gdp: int, block_size: int, gdp_page: i
     return layers
 
 
+def _sdsa_indexer_layer(name: str, block_size: int, dtype: str, config: VllmConfig):
+    """Build an indexer cache spec through Nemotron Shortcut's cache module."""
+    with set_current_vllm_config(config):
+        cache = SdsaIndexerCache(
+            SdsaConfig(indexer_dtype=dtype), name, CacheConfig(block_size=block_size)
+        )
+    return cache.get_kv_cache_config(config)
+
+
 class _OptInModel:
     @classmethod
     def get_hisparse_state_group_layers(cls, vllm_config, num_sparse_layers):
@@ -307,6 +320,43 @@ def test_hisparse_keeps_state_layers_whole_when_not_far_above_sparse_count():
         if isinstance(next(iter(g.kv_cache_specs.values())), MambaSpec)
     ]
     assert [len(g.layer_names) for g in state_groups] == [13]
+
+
+def test_hisparse_spread_indexer_pages_fit_mtp_cache_specs():
+    """The MTP's BF16 indexer page must fit beside the target's NVFP4 pages."""
+    from vllm.v1.hisparse.layout import _fill_hisparse_groups
+
+    block_size = PAGE
+    core_page = block_size * 288
+    layers = _super_like_layers(12, 40, block_size, core_page)
+    config = VllmConfig(model_config=ModelConfig(max_model_len=4096))
+    config.attention_config.hisparse_config = HiSparseConfig()
+    config.model_config.hf_text_config.index_topk = TOP_K
+    for index in range(12):
+        name = f"model.layers.{index}.self_attn.attn.indexer.cache"
+        layers[name] = _sdsa_indexer_layer(name, block_size, "nvfp4", config)
+    # A checkpoint can quantize the target indexers to NVFP4 and keep the MTP
+    # layer in BF16, so the draft indexer page is larger.
+    name = "model.mtp.layers.0.self_attn.indexer.cache"
+    layers[name] = _sdsa_indexer_layer(name, block_size, "bf16", config)
+
+    groups = _fill_hisparse_groups(
+        config,
+        {
+            name: layer
+            for name, layer in layers.items()
+            if name.endswith((".core", ".cache"))
+        },
+        regular_groups=[],
+        block_bytes=13 * core_page,
+        spread_indexer_pages=True,
+    )
+    indexer_group = next(
+        g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER
+    )
+    assert indexer_group.page_size_bytes >= max(
+        spec.unpadded_page_size_bytes for spec in indexer_group.kv_cache_specs.values()
+    )
 
 
 def _hook_config(*, hisparse: bool, layer_types: list[str]) -> SimpleNamespace:

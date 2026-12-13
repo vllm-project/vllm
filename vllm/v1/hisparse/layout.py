@@ -372,7 +372,7 @@ def _fill_hisparse_groups(
     granule = max(host_block // indexer_block, 1)
     page_stride = None
     if spread_indexer_pages:
-        page_bytes = indexer_page_bytes // len(indexer_specs)
+        page_bytes = max(spec.page_size_bytes for spec in indexer_specs.values())
         page_stride = block_bytes // next(
             pages
             for pages in range(block_bytes // page_bytes, 0, -1)
