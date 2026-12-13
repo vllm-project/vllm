@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import CacheConfig, ModelConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig
 from vllm.config.mamba import MambaBackendEnum
 from vllm.model_executor.layers.mamba.abstract import get_mamba_num_speculative_blocks
 from vllm.models.nemotron_shortcut.nvidia import gdp as gdp_module
@@ -23,6 +23,10 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
     gdp_replay_state_shape,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import validate_gdp_replay
+from vllm.models.nemotron_shortcut.nvidia.model import NemotronShortcutForCausalLM
+from vllm.models.nemotron_shortcut.nvidia.vision import (
+    NemotronShortcutForConditionalGeneration,
+)
 
 from .utils import make_config
 
@@ -177,7 +181,7 @@ def _vllm_config(
             hf_text_config=text_config,
             architecture="X",
             dtype=dtype,
-            is_gated_delta_product=heads is not None,
+            manages_replayssm=heads is not None,
         ),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp_size,
@@ -245,19 +249,19 @@ def test_validator_rejects_other_gpus(monkeypatch):
     "use_replayssm,heads,expected",
     [(True, 16, True), (True, None, False), (False, 16, False)],
 )
-def test_replayssm_selects_gdp_replay_only_on_gdp_models(
+def test_replayssm_is_model_managed_only_on_models_that_declare_it(
     use_replayssm, heads, expected
 ):
-    """`--use-replayssm` selects GDP replay on GDP models only."""
+    """`--use-replayssm` leaves ReplaySSM to the model only when the model class
+    declares `manages_replayssm`, not for any model with GDP layers."""
     config = _vllm_config(heads=heads)
     config.cache_config.use_replayssm = use_replayssm
-    assert VllmConfig.use_gdp_replayssm.fget(config) is expected
+    assert VllmConfig.use_model_managed_replayssm.fget(config) is expected
 
 
-@pytest.mark.parametrize("heads,expected", [(16, True), (None, False)])
-def test_a_model_with_gdp_heads_is_a_gated_delta_product_model(heads, expected):
-    model_config = SimpleNamespace(hf_text_config=SimpleNamespace(gdp_num_heads=heads))
-    assert ModelConfig.is_gated_delta_product.fget(model_config) is expected
+def test_nemotron_shortcut_manages_its_replayssm():
+    assert NemotronShortcutForCausalLM.manages_replayssm
+    assert NemotronShortcutForConditionalGeneration.manages_replayssm
 
 
 @pytest.mark.parametrize("heads,expected", [(16, False), (None, True)])
@@ -266,5 +270,7 @@ def test_gdp_replay_stays_off_the_mamba2_flashinfer_replay(heads, expected):
     (its page alignment and autotune runs) only on models without GDP layers."""
     config = _vllm_config(heads=heads)
     config.mamba_config = SimpleNamespace(backend=MambaBackendEnum.FLASHINFER)
-    config.use_gdp_replayssm = VllmConfig.use_gdp_replayssm.fget(config)
+    config.use_model_managed_replayssm = VllmConfig.use_model_managed_replayssm.fget(
+        config
+    )
     assert VllmConfig.use_flashinfer_replayssm.fget(config) is expected

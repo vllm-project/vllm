@@ -119,10 +119,10 @@ class MambaHybridModelState(DefaultModelState):
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
-        # Model-owned recurrent-state bookkeeping (GDP replay's trackers): each
-        # distinct `state_hook` of the model's layers. It gets each step's
-        # sampled counts and, with prefix caching, moves its layers' states
-        # between blocks itself; the generic align copies skip them.
+        # Model-owned recurrent-state bookkeeping: each distinct `state_hook`
+        # of the model's layers. It gets each step's sampled counts and, with
+        # prefix caching, moves its layers' states between blocks itself; the
+        # generic align copies skip them.
         hooks: dict[int, MambaStateHook] = {}
         for layer in vllm_config.compilation_config.static_forward_context.values():
             hook = getattr(layer, "state_hook", None)

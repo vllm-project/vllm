@@ -799,6 +799,10 @@ class NemotronShortcutTextModel(nn.Module):
 
 
 class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SupportsReplaySSM):
+    # Under --use-replayssm the GDP layers decode with GDP replay, which keeps
+    # its own cursors and rings.
+    manages_replayssm = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.language_model.mtp.": None,  # consumed by NemotronShortcutMTP

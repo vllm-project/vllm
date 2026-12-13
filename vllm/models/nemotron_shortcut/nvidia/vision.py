@@ -1187,6 +1187,7 @@ class NemotronShortcutForConditionalGeneration(
     IsHybrid,
     SupportsReplaySSM,
 ):
+    manages_replayssm = True  # See NemotronShortcutForCausalLM.
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
