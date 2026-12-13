@@ -45,8 +45,8 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
-    flashinfer_trtllm_fused_allreduce_norm,
     fused_allreduce_gemma_rms_norm,
+    get_flashinfer_fused_allreduce_norm,
 )
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.fusion.quant_activation import (
@@ -314,7 +314,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             get_tensor_model_parallel_world_size() > 1
             and parallel_config.pipeline_parallel_size == 1
             and not self.use_attn_reduce_scatter_for_moe
-            and flashinfer_trtllm_fused_allreduce_norm is not None
+            and get_flashinfer_fused_allreduce_norm() is not None
         )
         # Whether this layer's MLP/MoE leaves an un-reduced partial, i.e.
         # whether the *next* norm (or the final norm) must do the all-reduce.

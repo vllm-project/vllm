@@ -402,24 +402,24 @@ class LatentMoERunner(MoERunner):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """All-reduce + add residual + (standard) RMSNorm, fused via flashinfer."""
         from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
-            _AR_RESIDUAL_RMS_NORM,
             _can_use_flashinfer,
-            flashinfer_trtllm_fused_allreduce_norm,
+            get_flashinfer_fused_allreduce_norm,
         )
 
         if self.moe_config.tp_size == 1:
             return norm(hidden_states)
 
-        if flashinfer_trtllm_fused_allreduce_norm is not None:
+        if (fused := get_flashinfer_fused_allreduce_norm()) is not None:
             ok, max_token_num = _can_use_flashinfer(
                 hidden_states, self.moe_config.tp_size
             )
             if ok:
+                fused_allreduce_norm, pattern_code = fused
                 norm_out = torch.empty_like(hidden_states)
                 # With norm_out provided, the kernel writes the new residual
                 # (all_reduce(hidden_states) + residual) into the hidden_states
                 # buffer and the normalized result into norm_out.
-                flashinfer_trtllm_fused_allreduce_norm(
+                fused_allreduce_norm(
                     allreduce_in=hidden_states,
                     residual=self._get_zero_residual(hidden_states, max_token_num),
                     rms_gamma=norm.weight,
@@ -429,7 +429,7 @@ class LatentMoERunner(MoERunner):
                     launch_with_pdl=True,
                     fp32_acc=True,
                     max_token_num=max_token_num,
-                    pattern_code=_AR_RESIDUAL_RMS_NORM,
+                    pattern_code=pattern_code,
                     norm_out=norm_out,
                 )
                 return norm_out

@@ -175,6 +175,17 @@ def test_registry_inspect_does_not_init_cuda(model_arch):
         )
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@create_new_process_for_each_test("spawn")
+def test_registry_load_does_not_init_cuda():
+    """The frontend imports these model classes while it builds the engine
+    config. If that initialized CUDA, vLLM would have to spawn the engine
+    instead of forking it, and scripts without a `__main__` guard would fail."""
+    for model_arch in ("Qwen3_5ForConditionalGeneration", "Qwen3_5MoeMTP"):
+        assert ModelRegistry._try_load_model_cls(model_arch) is not None
+        assert not torch.cuda.is_initialized(), model_arch
+
+
 @pytest.mark.parametrize(
     "model_arch,supported",
     [

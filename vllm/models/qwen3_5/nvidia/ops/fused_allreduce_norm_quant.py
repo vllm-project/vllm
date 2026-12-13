@@ -19,7 +19,6 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm.config.compilation import PassConfig
-from vllm.distributed.device_communicators import flashinfer_all_reduce as fi_ar
 from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -53,6 +52,10 @@ _workspace_unsupported = False
 def _get_workspace(hidden_states: torch.Tensor, tp_size: int):
     """The FlashInfer quant workspace if it can take `hidden_states`, else
     None."""
+    # Imported here: it imports flashinfer, which initializes CUDA, and the
+    # model module imports this file in the frontend process.
+    from vllm.distributed.device_communicators import flashinfer_all_reduce as fi_ar
+
     global _workspace_unsupported
     if not fi_ar.fi_ar_available or _workspace_unsupported:
         return None
@@ -122,6 +125,8 @@ def fused_allreduce_gemma_rms_norm_quant(
     workspace = _get_workspace(hidden_states, tp_size)
     if workspace is None:
         return None
+
+    from vllm.distributed.device_communicators import flashinfer_all_reduce as fi_ar
 
     flashinfer_comm = fi_ar.flashinfer_comm
     patterns = flashinfer_comm.AllReduceFusionPattern
