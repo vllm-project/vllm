@@ -1,24 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import inspect
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import torch
 import torch.distributed as dist
 
 import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.model_executor.determinism.batch_invariant_configs import (
     _get_descriptor_matmul_config,
     _get_matmul_config,
+    _get_matmul_m_buckets,
     resolve_tuned_matmul_configs,
+)
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    TritonWarmupTensor,
+    VllmTritonJitKernel,
+    compile_triton_warmup,
+    triton_scalar_specialization_rep,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.nccl import pin_nccl_env
 from vllm.utils.platform_utils import num_compute_units
+
+logger = init_logger(__name__)
 
 
 def _matmul_launch_metadata(
@@ -28,7 +39,7 @@ def _matmul_launch_metadata(
     m, n, k = args["M"], args["N"], args["K"]
     ret["name"] = f"{kernel.name} [M={m}, N={n}, K={k}]"
 
-    bytes_per_elem = args["c_ptr"].element_size()
+    bytes_per_elem = args["c_ptr"].dtype.itemsize
     ret[f"flops{bytes_per_elem * 8}"] = 2.0 * m * n * k
     ret["bytes"] = bytes_per_elem * (m * k + n * k + m * n)
     return ret
@@ -280,6 +291,26 @@ def matmul_descriptor_persistent(
     return c
 
 
+_MATMUL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def _default_matmul_config(dtype: torch.dtype, n: int) -> dict[str, int]:
+    if not _BLOCK_SIZES_RESOLVED:
+        _resolve_block_sizes()
+    if dtype not in _MATMUL_DTYPES:
+        raise KeyError(dtype)
+    fp32_n1 = dtype == torch.float32 and n == 1
+    bn = _fp16_block_size_n if dtype == torch.float16 else 128
+    return {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": _fp32_block_size_n if fp32_n1 else bn,
+        "BLOCK_SIZE_K": 32 if dtype == torch.float32 else 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 8,
+        "num_stages": _fp32_num_stages if fp32_n1 else 3,
+    }
+
+
 def matmul_persistent(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -309,34 +340,6 @@ def matmul_persistent(
             ),
         )
 
-    if not _BLOCK_SIZES_RESOLVED:
-        _resolve_block_sizes()
-    configs = {
-        torch.bfloat16: {
-            "BLOCK_SIZE_M": 128,
-            "BLOCK_SIZE_N": 128,
-            "BLOCK_SIZE_K": 64,
-            "GROUP_SIZE_M": 8,
-            "num_stages": 3,
-            "num_warps": 8,
-        },
-        torch.float16: {
-            "BLOCK_SIZE_M": 128,
-            "BLOCK_SIZE_N": _fp16_block_size_n,
-            "BLOCK_SIZE_K": 64,
-            "GROUP_SIZE_M": 8,
-            "num_stages": 3,
-            "num_warps": 8,
-        },
-        torch.float32: {
-            "BLOCK_SIZE_M": 128,
-            "BLOCK_SIZE_N": _fp32_block_size_n if N == 1 else 128,
-            "BLOCK_SIZE_K": 32,
-            "GROUP_SIZE_M": 8,
-            "num_stages": _fp32_num_stages if N == 1 else 3,
-            "num_warps": 8,
-        },
-    }
     matmul_kernel_persistent[grid](
         a,
         b,
@@ -357,9 +360,109 @@ def matmul_persistent(
         B_LARGE=b.numel() > 2**31,
         C_LARGE=c.numel() > 2**31,
         HAS_BIAS=bias is not None,
-        **_get_matmul_config(M, N, K, dtype, configs[dtype]),
+        **_get_matmul_config(M, N, K, dtype, _default_matmul_config(dtype, N)),
     )
     return c
+
+
+class BatchInvariantMatmulKernel(VllmTritonJitKernel[Any]):
+    kernel: Any = staticmethod(matmul_kernel_persistent)
+    _fn = getattr(matmul_kernel_persistent, "fn", matmul_kernel_persistent)
+    _pos_args = tuple(inspect.signature(_fn).parameters)[:14]
+
+    @property
+    def supports_parallel_compile(self) -> bool:
+        return False
+
+    def get_warmup_keys(self, shape, dtypes, max_num_tokens: int) -> list[Any]:
+        if max_num_tokens <= 0:
+            return []
+        n, k, sbk, sbn, sbias = shape
+        dtype, spec = dtypes[0], triton_scalar_specialization_rep
+        dcfg = _default_matmul_config(dtype, n)
+        sms = 0
+        if current_platform.is_cuda():
+            sms = num_compute_units(torch.accelerator.current_device_index())
+        raw = (*_get_matmul_m_buckets(n, k, dtype), 2**31 // k, 2**31 // n)
+        cuts = [*sorted({c for c in raw if 1 <= c < max_num_tokens}), max_num_tokens]
+        keys: dict[Any, None] = {}
+        tail = tuple(spec(v) for v in (n, k, sbk, sbn, sbias))
+        lo = 1
+        for hi in cuts:
+            m_nd = max(lo, 2) + (max(lo, 2) % 16 == 0)
+            for m in ((1,) if lo == 1 else ()) + (m_nd, ((lo + 15) // 16) * 16):
+                if m <= hi:
+                    # Preserve _get_matmul_config key order (num_warps before
+                    # num_stages): Triton's compute_cache_key hashes str(options).
+                    c = tuple(_get_matmul_config(m, n, k, dtype, dcfg).items())
+                    lg = (m * k > 2**31, k * n > 2**31, m * n > 2**31)
+                    keys[(dtypes, (spec(m), *tail), lg, c, sms)] = None
+            lo = hi + 1
+        return list(keys)
+
+    def warmup_inputs(self, compile_key: Any) -> dict[str, Any]:
+        (dt, out_dt, b_dt), dims, (a_l, b_l, c_l), cfg, sms = compile_key
+        m, n, k, sbk, sbn, sbias = dims
+        t = TritonWarmupTensor
+        pos = (t(dt), t(dt), t(out_dt), t(b_dt) if b_dt is not None else None)
+        vals = (*pos, m, n, k, k, 1, sbk, sbn, n, 1, sbias)
+        kw = {"NUM_SMS": sms, "A_LARGE": a_l, "B_LARGE": b_l, "C_LARGE": c_l}
+        kw["HAS_BIAS"] = b_dt is not None
+        return dict(zip(self._pos_args, vals), **kw, **dict(cfg))
+
+    def compile(self, compile_key: Any) -> None:
+        self.kernel.warmup(grid=(1,), **self.warmup_inputs(compile_key))
+
+    def compile_many(self, compile_keys: Iterable[Any]) -> None:
+        if not (keys := list(compile_keys)):
+            return
+        fn = super().compile_many
+        try:
+            if super().supports_parallel_compile:
+                compile_triton_warmup(lambda: fn(keys), len(keys))
+            else:
+                fn(keys)
+        except Exception:
+            logger.warning("Skipping batch-invariant matmul warmup.", exc_info=True)
+
+
+_MATMUL_PERSISTENT_KERNEL = BatchInvariantMatmulKernel()
+
+
+def register_batch_invariant_matmul_warmup(layer: torch.nn.Module) -> None:
+    if not (envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda()):
+        return
+    w = getattr(layer, "weight", None)
+    if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.dtype not in _MATMUL_DTYPES:
+        return
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.model_executor.layers import vocab_parallel_embedding as vpe
+    from vllm.model_executor.layers.linear import RowParallelLinear
+
+    vcfg = get_current_vllm_config_or_none()
+    max_tok = vcfg.scheduler_config.max_num_batched_tokens if vcfg else None
+    n, k = w.shape
+    if n <= 0 or k <= 0 or vcfg is None or not max_tok or max_tok <= 0:
+        return
+    b = getattr(layer, "bias", None)
+    skip = getattr(layer, "skip_bias_add", False) or (
+        isinstance(layer, RowParallelLinear) and layer.tp_rank > 0
+    )
+    if skip or not isinstance(b, torch.Tensor) or b.ndim != 1:
+        b = None
+    if b is not None and (b.shape[0] not in (1, n) or b.dtype not in _MATMUL_DTYPES):
+        b = None
+    sbk, sbn = w.stride(1), w.stride(0)
+    sbias = b.expand(n).stride(0) if b is not None else 1
+    variants = [((w.dtype, w.dtype, b.dtype if b is not None else None), sbias)]
+    if isinstance(layer, vpe.VocabParallelEmbedding) and vcfg.model_config:
+        hd = vcfg.model_config.head_dtype
+        if hd == torch.float32 and w.dtype in (torch.bfloat16, torch.float16):
+            variants.append(((w.dtype, hd, None), 1))
+        elif hd in _MATMUL_DTYPES and hd != w.dtype:
+            variants.append(((hd, hd, hd if b is not None else None), sbias))
+    for dtypes, sb in variants:
+        _MATMUL_PERSISTENT_KERNEL.register_warmup((n, k, sbk, sbn, sb), dtypes, max_tok)
 
 
 @triton.jit

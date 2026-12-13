@@ -1554,6 +1554,22 @@ def resolve_tuned_matmul_configs() -> None:
     _TUNED_MATMUL_CONFIGS_RESOLVED = True
 
 
+def _get_matmul_shape_config(N: int, K: int, dtype: torch.dtype):
+    if not _TUNED_MATMUL_CONFIGS_RESOLVED:
+        resolve_tuned_matmul_configs()
+    if dtype != torch.bfloat16 or _TUNED_MATMUL_CONFIGS_FOR_DEVICE is None:
+        return None
+    cfg = _TUNED_MATMUL_CONFIGS_FOR_DEVICE.get((N, K))
+    if cfg is None and _TUNED_MATMUL_ARCH_FAMILY == "hopper":
+        return _HOPPER_GENERIC_MATMUL_CONFIG
+    return cfg
+
+
+def _get_matmul_m_buckets(N: int, K: int, dtype: torch.dtype) -> tuple[int, ...]:
+    cfg = _get_matmul_shape_config(N, K, dtype)
+    return () if cfg is None else tuple(m for m, _ in cfg.m_buckets)
+
+
 def _get_matmul_config(
     M: int,
     N: int,
@@ -1561,19 +1577,9 @@ def _get_matmul_config(
     dtype: torch.dtype,
     default: dict[str, int],
 ) -> dict[str, int]:
-    if not _TUNED_MATMUL_CONFIGS_RESOLVED:
-        resolve_tuned_matmul_configs()
-    if dtype != torch.bfloat16:
-        return default
-    device_configs = _TUNED_MATMUL_CONFIGS_FOR_DEVICE
-    if device_configs is None:
-        return default
-    shape_config = device_configs.get((N, K))
+    shape_config = _get_matmul_shape_config(N, K, dtype)
     if shape_config is None:
-        if _TUNED_MATMUL_ARCH_FAMILY == "hopper":
-            shape_config = _HOPPER_GENERIC_MATMUL_CONFIG
-        else:
-            return default
+        return default
     # Values above the tuned range reuse the largest bucket;
     # shape-wide BLOCK_K keeps this batch-invariant.
     m_config = shape_config.m_buckets[-1][1]

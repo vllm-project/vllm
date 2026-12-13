@@ -8,8 +8,9 @@ item doesn't change based on other items in the batch).
 
 import pytest
 import torch
-from utils import skip_unsupported
+from utils import skip_if_not_cuda, skip_unsupported
 
+import vllm.config as vcfg
 import vllm.model_executor.determinism.batch_invariant as bi
 import vllm.model_executor.determinism.batch_invariant_configs as bi_configs
 from vllm.model_executor.determinism.batch_invariant import (
@@ -22,6 +23,10 @@ from vllm.model_executor.determinism.batch_invariant_configs import (
     _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS,
     _get_tuned_matmul_arch_family,
 )
+from vllm.model_executor.layers.linear import ReplicatedLinear, RowParallelLinear
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 
@@ -353,3 +358,82 @@ def test_bmm_graph_replay_preserves_tile_invariance(dtype):
         actual = out.clone()
         eager = bmm_batch_invariant(x, weights)
         assert torch.equal(actual.contiguous().view(bit_dtype), eager.view(bit_dtype))
+
+
+@pytest.mark.usefixtures("dist_init")
+def test_matmul_warmup_registry_keys_and_safety(monkeypatch, caplog):
+    """Registry covers M buckets, Hopper fallback, fp32 head, bad bias, and errors."""
+    ov = {"head_dtype": "float32"}
+    m = vcfg.ModelConfig("facebook/opt-125m", skip_tokenizer_init=True, hf_overrides=ov)
+    cfg, bf16 = vcfg.VllmConfig(model_config=m), torch.bfloat16
+    cfg.scheduler_config.max_num_batched_tokens = 16384
+    hopper = _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS["hopper"]
+    mp = monkeypatch.setattr
+    mp(bi_configs, "_TUNED_MATMUL_CONFIGS_FOR_DEVICE", hopper)
+    mp(bi_configs, "_TUNED_MATMUL_ARCH_FAMILY", "hopper")
+    mp(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", True)
+    mp(bi.envs, "VLLM_BATCH_INVARIANT", True)
+    mp(bi.current_platform, "is_cuda", lambda: True)
+    mp(bi, "num_compute_units", lambda _=0: 132)
+    mp(torch.accelerator, "current_device_index", lambda: 0)
+    reg = JitWarmupRegistry(cfg)
+    with vcfg.set_current_vllm_config(cfg), reg.activate(), torch.device("meta"):
+        assert LogitsProcessor(151936).head_dtype == torch.float32
+        row = RowParallelLinear(12288, 4096, bias=True, params_dtype=bf16)
+        row.tp_rank = 1
+        bad = torch.nn.Linear(512, 1024, bias=False, dtype=bf16)
+        bad.bias = torch.nn.Parameter(torch.empty(3, dtype=bf16))
+        rep = ReplicatedLinear(4096, 6144, bias=True, params_dtype=bf16)
+        lm = ParallelLMHead(151936, 4096, bias=False, params_dtype=bf16)
+        for layer in (rep, row, lm, bad):
+            bi.register_batch_invariant_matmul_warmup(layer)
+    kern, gm = bi._MATMUL_PERSISTENT_KERNEL, bi_configs._get_matmul_config
+    keys = {k for a, _ in reg._registrations[kern] for k in kern.get_warmup_keys(*a)}
+    c1 = ((6144, 4096, bf16, bf16), (4096, 12288, bf16, None), (1024, 512, bf16, None))
+    c2 = ((151936, 4096, bf16, None), (151936, 4096, torch.float32, None))
+    for n, k, out_dt, b_dt in (*c1, *c2):
+        dcfg = bi._default_matmul_config(bf16, n)
+        for m in (*range(1, 2050), 8192, 14134, 14135, 14144, 16384):
+            ct = tuple(gm(m, n, k, bf16, dcfg).items())
+            vs = (m, n, k, 1, k, 1)
+            dims = tuple(1 if v == 1 else 16 if v % 16 == 0 else 2 for v in vs)
+            lg = (m * k > 2**31, k * n > 2**31, m * n > 2**31)
+            assert ((bf16, out_dt, b_dt), dims, lg, ct, 132) in keys
+    sample_in = kern.warmup_inputs(next(iter(keys)))
+    assert list(sample_in)[-2:] == ["num_warps", "num_stages"]
+    mp(bi, "compile_triton_warmup", lambda *_: 1 / 0)
+    mp(kern, "kernel", type("K", (), {"warmup": staticmethod(lambda **_: 1 / 0)})())
+    with caplog.at_level("WARNING"):
+        reg.warmup()
+    assert "Skipping batch-invariant matmul warmup" in caplog.text
+
+
+@skip_if_not_cuda
+@pytest.mark.usefixtures("dist_init")
+def test_warmup_batch_invariant_matmul_zero_live_jits(monkeypatch):
+    """Registry warmup eliminates live matmul_kernel_persistent JITs."""
+    from triton import knobs
+
+    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
+    cfg, bf16 = vcfg.VllmConfig(), torch.bfloat16
+    cfg.scheduler_config.max_num_batched_tokens = 2048
+    reg = JitWarmupRegistry(cfg)
+    with vcfg.set_current_vllm_config(cfg), reg.activate(), torch.device("cuda"):
+        lin = ReplicatedLinear(2048, 4096, bias=True, params_dtype=bf16)
+        lm = ParallelLMHead(151936, 2048, bias=False, params_dtype=bf16)
+        for mod in (lin, lm):
+            mod.quant_method.process_weights_after_loading(mod)
+    reg.warmup()
+    live: list[str] = []
+
+    def _hook(**kw):
+        if getattr(kw.get("fn"), "name", "") == "matmul_kernel_persistent":
+            live.append(str(kw.get("compile", {}).get("key", "")))
+
+    monkeypatch.setattr(knobs.runtime, "jit_post_compile_hook", _hook)
+    x = torch.randn((2048, 2048), dtype=bf16, device="cuda")
+    for m in (1, 2, 4, 8, 16, 17, 32, 33, 64, 256, 512, 513, 1024, 1025, 2048):
+        bi.linear_batch_invariant(x[:m], lin.weight, lin.bias)
+        bi.linear_batch_invariant(x[:m], lm.weight, None)
+    torch.accelerator.synchronize()
+    assert not live, f"Unexpected live matmul JITs: {live}"
