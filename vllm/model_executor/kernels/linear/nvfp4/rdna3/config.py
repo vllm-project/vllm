@@ -20,8 +20,8 @@ __all__ = [
 
 @lru_cache(maxsize=512)
 def select_schedule(
-    m: int, n: int, k: int, num_cu: int, *, gfx1100: bool, aligned: bool, bf16: bool
+    m: int, n: int, k: int, num_cu: int, *, is_rdna35: bool, aligned: bool, bf16: bool
 ) -> Schedule:
-    """Dispatch the supported gfx1100 and gfx1151 devices by generation."""
-    selector = rdna3.select_schedule if gfx1100 else rdna35.select_schedule
+    """Dispatch by generation and cache the schedule for this grid size."""
+    selector = rdna35.select_schedule if is_rdna35 else rdna3.select_schedule
     return selector(m, n, k, num_cu, aligned=aligned, bf16=bf16)

@@ -999,21 +999,22 @@ def test_nvfp4_dense_emulation(
     assert torch.equal(layer.weight_scale.view(torch.uint8), original_scale)
 
 
-def test_gfx1100_nvfp4_split_k_tracks_grid_size():
+@pytest.mark.parametrize(("n", "splits"), [(2048, (2, 6, 9)), (2304, (2, 4, 8))])
+def test_rdna3_nvfp4_split_k_tracks_grid_size(n, splits):
     from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
         NvFp4GemmConfig,
         select_schedule,
     )
 
-    for num_cu, split_k in [(16, 1), (32, 4), (48, 9)]:
+    for num_cu, split_k in zip((16, 32, 48), splits, strict=True):
         schedule = select_schedule(
-            17, 2048, 8192, num_cu, gfx1100=True, aligned=True, bf16=True
+            17, n, 8192, num_cu, is_rdna35=False, aligned=True, bf16=True
         )
         assert isinstance(schedule.config, NvFp4GemmConfig)
         assert schedule.config.split_k == split_k
 
 
-def test_gfx1100_measured_nvfp4_schedules():
+def test_rdna3_nvfp4_schedules():
     from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
         NvFp4GemmConfig,
         Schedule,
@@ -1021,22 +1022,26 @@ def test_gfx1100_measured_nvfp4_schedules():
         select_schedule,
     )
 
-    def select(m, n, k, cu=48, gfx1100=True, aligned=True, bf16=True):
-        return select_schedule(m, n, k, cu, gfx1100=gfx1100, aligned=aligned, bf16=bf16)
+    def select(m, n, k, cu=48, is_rdna35=False, aligned=True, bf16=True):
+        return select_schedule(
+            m, n, k, cu, is_rdna35=is_rdna35, aligned=aligned, bf16=bf16
+        )
 
     assert select(8192, 576, 7168) == Schedule(None, 512, True)
     assert select(8192, 5120, 2048) == Schedule(None)
+    assert select(8192, 640, 7296, cu=40) == Schedule(None, 512, True)
+    assert select(8192, 640, 7296, cu=32) != Schedule(None, 512, True)
     shape = (128, 5120, 2048)
     config = select(*shape).config
     assert isinstance(config, NvFp4GemmConfig) and config.packed_stage_offset
-    for cu, gfx1100, aligned, bf16 in [
-        (48, False, True, True),
-        (40, True, True, True),
-        (48, True, False, True),
-        (48, True, True, False),
+    for cu, is_rdna35, aligned, bf16 in [
+        (48, True, True, True),
+        (20, True, True, True),
+        (48, False, False, True),
+        (48, False, True, False),
     ]:
         expected = select_config(*shape, cu, bf16_aligned=aligned and bf16)
-        assert select(*shape, cu, gfx1100, aligned, bf16).config == expected
+        assert select(*shape, cu, is_rdna35, aligned, bf16).config == expected
 
 
 @pytest.mark.skipif(
@@ -1046,6 +1051,33 @@ def test_gfx1100_measured_nvfp4_schedules():
 @pytest.mark.parametrize(
     ("checkpoint_format", "use_a16", "dtype", "n", "k", "rows"),
     [
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            2304,
+            8192,
+            17,
+            id="rdna3-grid-split",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            1536,
+            24576,
+            73,
+            id="rdna3-five-fragment-tile",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            224,
+            5248,
+            3,
+            id="rdna3-dot-partial-stage",
+        ),
         pytest.param(
             "compressed-tensors",
             False,
@@ -1062,7 +1094,7 @@ def test_gfx1100_measured_nvfp4_schedules():
             5120,
             2048,
             128,
-            id="gfx1100-packed-stage",
+            id="rdna3-packed-stage",
         ),
         pytest.param(
             "compressed-tensors",
@@ -1071,7 +1103,7 @@ def test_gfx1100_measured_nvfp4_schedules():
             576,
             7168,
             8192,
-            id="gfx1100-decoded-batched",
+            id="rdna3-decoded-batched",
         ),
         pytest.param(
             "compressed-tensors", True, torch.float16, 96, 1280, 3, id="split-k-w4a16"

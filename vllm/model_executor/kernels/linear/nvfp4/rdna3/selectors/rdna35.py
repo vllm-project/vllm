@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""CU-based RDNA 3.5 policy, also used for unmeasured RDNA 3 inputs."""
+"""CU-based RDNA 3.5 policy, also used for RDNA 3 fallback layouts."""
 
 from dataclasses import replace
 from functools import lru_cache

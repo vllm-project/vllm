@@ -101,9 +101,9 @@ def _run_fused_gemm(
 
 
 @cache
-def _is_gfx1100(device: torch.device) -> bool:
+def _is_rdna35(device: torch.device) -> bool:
     arch = torch.cuda.get_device_properties(device).gcnArchName
-    return arch.partition(":")[0] == "gfx1100"
+    return arch.startswith("gfx115")
 
 
 def _rdna3_nvfp4_gemm(
@@ -123,7 +123,7 @@ def _rdna3_nvfp4_gemm(
         out_features,
         k,
         num_cu,
-        gfx1100=_is_gfx1100(x.device),
+        is_rdna35=_is_rdna35(x.device),
         aligned=aligned,
         bf16=x.dtype == torch.bfloat16,
     )

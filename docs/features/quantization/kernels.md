@@ -84,8 +84,9 @@ kernels:
 
 The FlyDSL backend for dense NVFP4 layers supports ROCm gfx1100 and gfx1151. It
 requires `flydsl>=0.4.1`. It repacks the compressed weights at load time.
-On gfx1100 with 48 reported multiprocessors, aligned BF16 inputs use measured
-schedules for matching (M, N, K) shapes. Other inputs use the shared selector.
+For aligned BF16 inputs, RDNA 3 selects tiles and K partitions from the
+matrix dimensions and the device's reported multiprocessor count. RDNA 3.5
+uses its own scheduling rules, which also cover other RDNA 3 layouts.
 Small BF16 batches can use fused weight decode and BF16 pair dots. The switch
 to wave32 WMMA depends on the token count, projection width, and K alignment.
 Some narrow WMMA schedules reduce K slices within a workgroup or share the
