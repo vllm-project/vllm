@@ -801,6 +801,38 @@ def test_max_num_active_seqs_caps_admission():
     assert scheduler.max_num_running_reqs == 16
 
 
+def test_new_request_sends_only_uncached_prompt_embeds():
+    """A request sends workers only the prompt_embeds rows past its prefix-cache
+    hit: B shares two cached 16-row blocks with A."""
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    init_none_hash(sha256)
+    block_hasher = get_request_block_hasher(16, sha256)
+    shared = torch.randn(40, 8)
+
+    def request(request_id: str) -> Request:
+        sampling_params = SamplingParams(max_tokens=4)
+        sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+        return Request(
+            request_id=request_id,
+            prompt_token_ids=None,
+            sampling_params=sampling_params,
+            pooling_params=None,
+            prompt_embeds=torch.cat([shared, torch.randn(8, 8)]),
+            block_hasher=block_hasher,
+        )
+
+    scheduler.add_request(request("a"))
+    (new_a,) = scheduler.schedule().scheduled_new_reqs
+    assert new_a.prompt_embeds_offset == 0
+    scheduler.add_request(b := request("b"))
+    (new_b,) = scheduler.schedule().scheduled_new_reqs
+
+    assert new_b.prompt_embeds_offset == 32
+    assert b.prompt_embeds is not None and new_b.prompt_embeds is not None
+    torch.testing.assert_close(new_b.prompt_embeds, b.prompt_embeds[32:])
+    assert new_b.prompt_len == 48
+
+
 def _bind_hisparse_connector(scheduler):
     connector = object.__new__(HiSparseConnector)
     connector.connector_scheduler = HiSparseConnectorScheduler(async_speculative=False)
@@ -814,11 +846,11 @@ def _bind_hisparse_connector(scheduler):
     return coordinator
 
 
-def test_pending_hisparse_spill_keeps_scheduler_alive():
-    """A final host spill must complete after the last request finishes."""
+def test_pending_hisparse_write_back_keeps_scheduler_alive():
+    """A final host write-back must complete after the last request finishes."""
     scheduler = create_scheduler()
     coordinator = _bind_hisparse_connector(scheduler)
-    pending = coordinator.pending_spills
+    pending = coordinator.pending_transfers
     pending[0] = Mock()
     assert scheduler.has_requests()
     pending.clear()
@@ -1740,6 +1772,104 @@ def test_cache_aware_admission_is_safe_on_a_mamba_spec():
 def test_cache_aware_admission_requires_fcfs_and_prefix_caching(kwargs: dict):
     scheduler = create_scheduler(cache_aware_admission_window=4, **kwargs)
     assert scheduler.cache_aware_window == 0
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_short_conv_same_step_hit_waits_a_step(async_scheduling: bool):
+    """A group that writes and reads its state in one launch (Inkling's short
+    conv, `same_step_hits=False`) cannot read blocks another request fills in
+    the same step. A copy of a prompt scheduled with it waits one step, then
+    takes the full hit, even once it is the only request left: the deferral
+    skips it for this step and never rejects it."""
+    block_size = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        async_scheduling=async_scheduling,
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=4,
+            same_step_hits=False,
+        ),
+    )
+    num_tokens = 3 * block_size + 5
+    (a,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a"]
+    )
+    (a_copy,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a_copy"]
+    )
+    scheduler.add_request(a)
+    scheduler.add_request(a_copy)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a"]
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[0]])
+    )
+    assert a.is_finished()
+    assert scheduler.get_request_counts() == (0, 1)
+    assert a_copy.status == RequestStatus.WAITING
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a_copy"]
+    assert output.num_scheduled_tokens["a_copy"] == num_tokens - 3 * block_size
+    engine_outputs = scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a_copy"], sampled_token_ids=[[0]])
+    )
+    assert [o.finish_reason for o in engine_outputs[0].outputs] == [FinishReason.LENGTH]
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_short_conv_same_step_hit_admits_independent_request(async_scheduling: bool):
+    """A deferred same-step hit on a `same_step_hits=False` group skips only
+    the copy: an independent request queued behind it joins the first step
+    when KV space allows, while the copy waits one step and takes the hit."""
+    block_size = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        async_scheduling=async_scheduling,
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=4,
+            same_step_hits=False,
+        ),
+    )
+    num_tokens = 3 * block_size + 5
+    a, c = create_requests(
+        num_requests=2, num_tokens=num_tokens, max_tokens=1, req_ids=["a", "c"]
+    )
+    (a_copy,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a_copy"]
+    )
+    scheduler.add_request(a)
+    scheduler.add_request(a_copy)
+    scheduler.add_request(c)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a", "c"]
+    assert [r.request_id for r in scheduler.waiting] == ["a_copy"]
+    assert a_copy.status == RequestStatus.WAITING
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a", "c"], sampled_token_ids=[[0], [0]])
+    )
+    assert a.is_finished() and c.is_finished()
+    assert scheduler.get_request_counts() == (0, 1)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a_copy"]
+    assert output.scheduled_new_reqs[0].num_computed_tokens == 3 * block_size
+    assert output.num_scheduled_tokens["a_copy"] == num_tokens - 3 * block_size
+    engine_outputs = scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a_copy"], sampled_token_ids=[[0]])
+    )
+    assert [o.finish_reason for o in engine_outputs[0].outputs] == [FinishReason.LENGTH]
+    assert scheduler.get_request_counts() == (0, 0)
 
 
 def _setup_remote_kv_resume(num_prompt_tokens: int, matched_tokens: int):
@@ -2766,8 +2896,8 @@ def test_preempt_during_execution():
     assert requests[1].output_token_ids[0] == 42
 
 
-def test_pending_hisparse_reclamation_defers_preemption(monkeypatch):
-    """Pending reclamation must stall rather than preempt its owning request."""
+def test_pending_hisparse_block_frees_defer_preemption(monkeypatch):
+    """Pending block frees must stall rather than preempt its owning request."""
     scheduler = create_scheduler(enable_prefix_caching=False)
     request = create_requests(num_requests=1, num_tokens=16, block_size=16)[0]
     scheduler.add_request(request)
@@ -2792,7 +2922,7 @@ def test_pending_hisparse_reclamation_defers_preemption(monkeypatch):
     )
     monkeypatch.setattr(
         coordinator,
-        "has_pending_reclamation",
+        "has_pending_block_frees",
         Mock(return_value=True),
     )
 
@@ -7689,6 +7819,8 @@ def _create_encoder_decoder_scheduler(
     from vllm.v1.core.encoder_cache_manager import EncoderDecoderCacheManager
 
     model_config = ModelConfig(model="facebook/opt-125m", dtype="float16", seed=42)
+    # Without chunked prefill the config rejects a context longer than the step.
+    model_config.max_model_len = min(model_config.max_model_len, max_num_batched_tokens)
     scheduler_config = SchedulerConfig(
         max_num_seqs=max_num_seqs,
         max_num_batched_tokens=max_num_batched_tokens,
@@ -11005,7 +11137,8 @@ def test_cpu_encoder_input_updates_restore_after_kv_load_failure(prefix_hit):
     assert scheduler.schedule().encoder_input_updates == {request.request_id: {0: None}}
 
 
-def test_cpu_encoder_input_updates_preserve_shm_handles():
+@pytest.mark.parametrize("reuse_shm", [False, True])
+def test_cpu_encoder_input_updates_preserve_shm_handles(reuse_shm):
     """Only tensor payloads participate; SHM ACK descriptors are untouched."""
     scheduler = create_scheduler(model="llava-hf/llava-1.5-7b-hf")
     (request,) = create_requests(
@@ -11029,6 +11162,8 @@ def test_cpu_encoder_input_updates_preserve_shm_handles():
         }
     )
     request.mm_features[0].data = handle
+    if reuse_shm:
+        request.mm_features[1].shm_encoder_input_source = 0
     scheduler.add_request(request)
     first = scheduler.schedule()
     scheduler.update_from_output(
@@ -11041,7 +11176,8 @@ def test_cpu_encoder_input_updates_preserve_shm_handles():
             pooler_output=[],
         ),
     )
-    assert scheduler.schedule().encoder_input_updates == {request.request_id: {1: None}}
+    expected = {} if reuse_shm else {request.request_id: {1: None}}
+    assert scheduler.schedule().encoder_input_updates == expected
     assert request.mm_features[0].data is handle
 
 

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import uuid
+from unittest.mock import MagicMock
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
@@ -505,6 +506,50 @@ def test_has_pending_push_work_tracks_inflight_load(monkeypatch):
     s.update_connector_output(_WorkerOutput(loads=_load_ids(meta)))
     assert s.has_pending_push_work() is False
     s.shutdown()
+
+
+def test_request_shutdown_drops_p2p_keep_alive(monkeypatch):
+    """An idle P2P scheduler stops keeping the engine alive at shutdown."""
+    s = _make_scheduler(monkeypatch)
+    s._nixl_enabled = True
+    s._producer_session = MagicMock()
+    assert s.has_pending_push_work() is True
+
+    s.request_shutdown()
+    assert s.has_pending_push_work() is False
+    s._producer_session.stop_granting.assert_called_once_with()
+
+    s._nixl_enabled = False
+    s.shutdown()
+
+
+def test_request_shutdown_keeps_inflight_work_pending(monkeypatch):
+    """In-flight work still holds the engine after a shutdown request."""
+    s = _make_scheduler(monkeypatch)
+    s._nixl_enabled = True
+    s.update_state_after_alloc(_Request([_Feature("h1", length=1)]), 0)
+    s.build_connector_meta(scheduler_output=None)
+
+    s.request_shutdown()
+    assert s.has_pending_push_work() is True
+
+    s.update_connector_output(_WorkerOutput(saves=["h1"]))
+    assert s.has_pending_push_work() is False
+
+    s._nixl_enabled = False
+    s.shutdown()
+
+
+def test_connector_forwards_request_shutdown(monkeypatch):
+    c = _make_events_connector(monkeypatch, num_blocks=4)
+    c.connector_scheduler._nixl_enabled = True
+    assert c.has_pending_push_work() is True
+
+    c.request_shutdown()
+    assert c.has_pending_push_work() is False
+
+    c.connector_scheduler._nixl_enabled = False
+    c.shutdown()
 
 
 # ── reset ───────────────────────────────────────────────────────────────────

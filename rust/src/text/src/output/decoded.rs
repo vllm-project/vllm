@@ -8,7 +8,7 @@ use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tracing::{Level, debug, trace};
 use vllm_engine_core_client::AbortCause;
-use vllm_engine_core_client::protocol::output::{RequestSpecDecodeMetrics, StopReason};
+use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetrics, StopReason};
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{
@@ -122,6 +122,10 @@ pub struct Finished {
     /// Routed-expert rows for the whole request, without the rows of tokens
     /// cut off by a stop string. Boxed like `kv_transfer_params`.
     pub routed_experts: Option<Box<WireNdArray>>,
+    /// Listing of the request's auxiliary outputs in the object store, when
+    /// the engine writes them there. Absent when a stop string finished the
+    /// request before its terminal engine output.
+    pub aux_objects: Option<Vec<AuxObject>>,
     pub timestamps: RequestTimestamps,
 }
 
@@ -277,6 +281,7 @@ pub async fn decoded_text_event_stream(
         let kv_transfer_params = output.kv_transfer_params;
         let ec_transfer_params = output.ec_transfer_params;
         let spec_decode_metrics = output.spec_decode_metrics.map(|metrics| *metrics);
+        let aux_objects = output.aux_objects;
         let mut finish_reason = output.finish_reason;
         let mut stop_str_matched = false;
         // A backend that matched a stop string itself, such as a remote server
@@ -436,6 +441,7 @@ pub async fn decoded_text_event_stream(
                     spec_decode_metrics,
                     weight_versions,
                     routed_experts: routed_experts.map(Box::new),
+                    aux_objects,
                     timestamps: output.timestamps,
                 })),
             })
@@ -723,6 +729,7 @@ mod tests {
                             },
                             weight_versions: None,
                             routed_experts: None,
+                            aux_objects: None,
                         }),
                     ),
                 ],
@@ -759,6 +766,7 @@ mod tests {
                             spec_decode_metrics: None,
                             weight_versions: None,
                             routed_experts: None,
+                            aux_objects: None,
                             timestamps: Default::default(),
                         }),
                     ),

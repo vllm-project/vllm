@@ -716,6 +716,8 @@ class TritonAttentionImpl(AttentionImpl):
         softmax_segm_expsum = attn_metadata.softmax_segm_expsum
 
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
+        if mm_prefix_range_tensor is not None and not layer.use_mm_prefix:
+            mm_prefix_range_tensor = None
 
         unified_attention(
             q=query[:num_actual_tokens],
