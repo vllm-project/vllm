@@ -64,7 +64,7 @@ def _attach_cpu_manager(
     return manager
 
 
-def test_store_trigger_config_and_prompt_only_default(tmp_path):
+def test_store_trigger_config_and_allowed_specs(tmp_path):
     spec_default = CPUOffloadingSpec(
         make_offloading_config(cpu_bytes_to_use=1024 * 1024)
     )
@@ -74,52 +74,60 @@ def test_store_trigger_config_and_prompt_only_default(tmp_path):
     spec_preempt = CPUOffloadingSpec(
         make_offloading_config(
             cpu_bytes_to_use=1024 * 1024,
-            extra_config={"store_trigger": " ON_PREEMPTION "},
-        )
-    )
-    assert spec_preempt.store_triggers == (StoreTrigger.ON_PREEMPTION,)
-    assert spec_preempt.offload_prompt_only is False
-
-    spec_prompt_only = CPUOffloadingSpec(
-        make_offloading_config(
-            cpu_bytes_to_use=1024 * 1024,
-            extra_config={
-                "store_trigger": "on_preemption",
-                "offload_prompt_only": True,
-            },
-        )
-    )
-    assert spec_prompt_only.store_triggers == (StoreTrigger.ON_PREEMPTION,)
-    assert spec_prompt_only.offload_prompt_only is True
-
-    # Built-in specs inherit store_trigger parsing from OffloadingSpec.
-    tiering_spec = TieringOffloadingSpec(
-        make_offloading_config(
-            spec_name="TieringOffloadingSpec",
-            cpu_bytes_to_use=1024 * 1024,
             extra_config={"store_trigger": "on_preemption"},
         )
     )
-    assert tiering_spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
-    assert tiering_spec.offload_prompt_only is False
+    assert spec_preempt.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    # offload_prompt_only keeps its fixed default (True) unless set explicitly.
+    assert spec_preempt.offload_prompt_only is True
 
-    fs_spec = FSOffloadingSpec(
+    spec_decode_kv = CPUOffloadingSpec(
         make_offloading_config(
-            spec_name="FSOffloadingSpec",
-            cpu_bytes_to_use=None,
+            cpu_bytes_to_use=1024 * 1024,
             extra_config={
-                "root_dir": str(tmp_path),
                 "store_trigger": "on_preemption",
+                "offload_prompt_only": False,
             },
         )
     )
-    assert fs_spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
-    assert fs_spec.offload_prompt_only is False
+    assert spec_decode_kv.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    assert spec_decode_kv.offload_prompt_only is False
+
+    # TieringOffloadingSpec and FSOffloadingSpec only allow on_compute.
+    with pytest.raises(ValueError, match="Invalid store_trigger"):
+        TieringOffloadingSpec(
+            make_offloading_config(
+                spec_name="TieringOffloadingSpec",
+                cpu_bytes_to_use=1024 * 1024,
+                extra_config={"store_trigger": "on_preemption"},
+            )
+        )
+
+    with pytest.raises(ValueError, match="Invalid store_trigger"):
+        FSOffloadingSpec(
+            make_offloading_config(
+                spec_name="FSOffloadingSpec",
+                cpu_bytes_to_use=None,
+                extra_config={
+                    "root_dir": str(tmp_path),
+                    "store_trigger": "on_preemption",
+                },
+            )
+        )
 
 
 @pytest.mark.parametrize(
     "bad_value",
-    ["on_handoff", "on_overwrite", "unknown", 123, StoreTrigger.ON_HANDOFF],
+    [
+        " ON_PREEMPTION ",
+        "ON_PREEMPTION",
+        "on_handoff",
+        "on_overwrite",
+        "unknown",
+        123,
+        None,
+        StoreTrigger.ON_HANDOFF,
+    ],
 )
 def test_store_trigger_rejects_invalid_values(bad_value):
     with pytest.raises(ValueError, match="store_trigger"):
@@ -472,34 +480,6 @@ def test_on_preemption_rejects_mamba_prefix_caching_group(request_runner):
             async_scheduling=False,
             kv_cache_groups=kv_cache_groups,
             extra_config_overrides={"store_trigger": "on_preemption"},
-        )
-
-
-@pytest.mark.parametrize(
-    "tier_cfg",
-    [
-        {"type": "p2p"},
-        {"type": "p2p", "access_mode": "write"},
-        {"type": "p2p", "access_mode": "read"},
-    ],
-)
-def test_on_preemption_rejects_p2p_secondary_tier(tier_cfg):
-    """P2P secondary tiers can emit REQUEST_LEVEL contexts and must reject
-    store_trigger='on_preemption' at spec initialization."""
-    with pytest.raises(
-        ValueError,
-        match="P2PSecondaryTierManager secondary tier requires "
-        "store_trigger='on_compute'",
-    ):
-        TieringOffloadingSpec(
-            make_offloading_config(
-                spec_name="TieringOffloadingSpec",
-                cpu_bytes_to_use=1024 * 1024,
-                extra_config={
-                    "store_trigger": "on_preemption",
-                    "secondary_tiers": [tier_cfg],
-                },
-            )
         )
 
 

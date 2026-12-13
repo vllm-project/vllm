@@ -88,7 +88,6 @@ from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
 )
-from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 logger = init_logger(__name__)
 
@@ -109,6 +108,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     SHARED_REGION_PER_RANK = False
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
+    STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)
 
     @classmethod
     @override
@@ -369,17 +369,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         self.secondary_tier_configs = self.extra_config.get("secondary_tiers", [])
         if not isinstance(self.secondary_tier_configs, list):
             raise ValueError("secondary_tiers must be a list of tier configurations")
-
-        if (
-            StoreTrigger.ON_COMPUTE not in self.store_triggers
-            and self.access_mode.can_write
-        ):
-            for _, tier_cls in self._get_secondary_tiers(self.extra_config):
-                if tier_cls.cache_hit_source == CacheHitSource.P2P:
-                    raise ValueError(
-                        f"{tier_cls.__name__} secondary tier requires "
-                        "store_trigger='on_compute' (for REQUEST_LEVEL offloading)."
-                    )
 
         if self.async_init:
             for _, tier_cls in self._get_secondary_tiers(self.extra_config):

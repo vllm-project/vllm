@@ -75,8 +75,7 @@ logger = init_logger(__name__)
 _RESET_FENCE_WARN_S = 60
 
 _STORE_HANDLER_CLASSES: dict[StoreTrigger, type[StoreTriggerHandler]] = {
-    StoreTrigger.ON_COMPUTE: OnComputeStoreHandler,
-    StoreTrigger.ON_PREEMPTION: OnPreemptionStoreHandler,
+    cls.trigger: cls for cls in (OnComputeStoreHandler, OnPreemptionStoreHandler)
 }
 
 
@@ -1537,7 +1536,11 @@ class OffloadingConnectorScheduler:
                                 chunk_end - chunk_start
                             )
             if self._sliding_window_groups:
-                preempted = scheduler_output.preempted_req_ids or ()
+                preempted = (
+                    scheduler_output.preempted_req_ids or ()
+                    if StoreTrigger.ON_PREEMPTION in self._store_handlers
+                    else ()
+                )
                 for req_id, req_status in self._req_status.items():
                     if req_id in drains or req_id in preempted:
                         continue

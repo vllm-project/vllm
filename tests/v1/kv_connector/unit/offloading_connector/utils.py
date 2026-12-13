@@ -69,6 +69,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     StepEndContext,
     StepResult,
+    StoreTrigger,
     TransferResult,
     make_offload_key,
 )
@@ -237,6 +238,11 @@ def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
 
 
 class MockOffloadingSpec(OffloadingSpec):
+    STORE_TRIGGERS_ALLOWED = (
+        StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_PREEMPTION,
+    )
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self.async_init = bool(self.extra_config.get("async_init", False))

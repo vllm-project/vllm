@@ -153,38 +153,6 @@ class StoreTrigger(Enum):
     # The request is preempted and its GPU blocks are about to be freed.
     ON_PREEMPTION = "on_preemption"
 
-    @classmethod
-    def from_config(cls, value: "str | StoreTrigger | None") -> "StoreTrigger":
-        """Parse a configured `store_trigger` value, defaulting to `on_compute`."""
-        if value is None:
-            return cls.ON_COMPUTE
-        if isinstance(value, cls):
-            trigger = value
-        elif isinstance(value, str):
-            try:
-                trigger = cls(value.strip().lower())
-            except ValueError:
-                valid = ", ".join(repr(t.value) for t in _CONFIGURABLE_STORE_TRIGGERS)
-                raise ValueError(
-                    f"Invalid store_trigger {value!r}; expected one of {valid}"
-                ) from None
-        else:
-            raise ValueError(
-                f"store_trigger must be a string, got {type(value).__name__}: {value!r}"
-            )
-        if trigger not in _CONFIGURABLE_STORE_TRIGGERS:
-            valid = ", ".join(repr(t.value) for t in _CONFIGURABLE_STORE_TRIGGERS)
-            raise ValueError(
-                f"Invalid store_trigger {value!r}; expected one of {valid}"
-            )
-        return trigger
-
-
-_CONFIGURABLE_STORE_TRIGGERS: tuple[StoreTrigger, ...] = (
-    StoreTrigger.ON_COMPUTE,
-    StoreTrigger.ON_PREEMPTION,
-)
-
 
 class OffloadPolicy(Enum):
     # Offload only newly-computed chunks as they arrive; prefix-hit
@@ -848,6 +816,9 @@ class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
+    STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
+        StoreTrigger.ON_COMPUTE,
+    )
 
     @classmethod
     def build_metric_definitions(
@@ -889,20 +860,27 @@ class OffloadingSpec(ABC):
         )
 
         # When to initiate KV offload stores (e.g. "on_compute", "on_preemption").
-        store_trigger = StoreTrigger.from_config(self.extra_config.get("store_trigger"))
+        raw_trigger = self.extra_config.get(
+            "store_trigger", StoreTrigger.ON_COMPUTE.value
+        )
+        try:
+            store_trigger = StoreTrigger(raw_trigger)
+        except ValueError:
+            store_trigger = None
+        if store_trigger is None or store_trigger not in self.STORE_TRIGGERS_ALLOWED:
+            valid = ", ".join(repr(t.value) for t in self.STORE_TRIGGERS_ALLOWED)
+            raise ValueError(
+                f"Invalid store_trigger {raw_trigger!r} for {type(self).__name__}; "
+                f"expected one of {valid}"
+            )
         self.store_triggers: tuple[StoreTrigger, ...] = (store_trigger,)
 
         # When True, only prompt (prefill) blocks are offloaded; decode-phase
         # blocks (KV generated after the prompt) are skipped. Useful when prior
         # turns' generated tokens are dropped before the next turn (e.g.
-        # reasoning models that strip thinking). Defaults to False for
-        # on_preemption so mid-decode preemptions preserve generated KV unless
-        # explicitly configured otherwise.
+        # reasoning models that strip thinking).
         self.offload_prompt_only: bool = bool(
-            self.extra_config.get(
-                "offload_prompt_only",
-                StoreTrigger.ON_PREEMPTION not in self.store_triggers,
-            )
+            self.extra_config.get("offload_prompt_only", True)
         )
 
         # Direction(s) in which this connector's managers may transfer data.

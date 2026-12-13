@@ -198,9 +198,7 @@ class SchedulerOffloadConfig(NamedTuple):
         has_partial_recurrent_group = any(
             config.requires_cow_source for config in kv_group_configs
         )
-        store_triggers: tuple[StoreTrigger, ...] = tuple(
-            getattr(spec, "store_triggers", (StoreTrigger.ON_COMPUTE,))
-        )
+        store_triggers = spec.store_triggers
         if StoreTrigger.ON_PREEMPTION in store_triggers and has_partial_recurrent_group:
             raise ValueError(
                 "store_trigger='on_preemption' is not supported for models with "

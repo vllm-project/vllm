@@ -21,7 +21,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
-    GPULoadStoreSpec,
     OffloadKey,
     StoreTrigger,
 )
@@ -91,7 +90,15 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
                 # Cache-reset same-step reload; GPU blocks are already replaced.
                 continue
             req_status = req_states.get(req_id)
-            if req_status is None or req_status.transfer_jobs:
+            if req_status is None:
+                continue
+            if req_status.transfer_jobs:
+                logger.debug(
+                    "Request %s: skipping preemption spill while %d "
+                    "transfer job(s) are in flight",
+                    req_id,
+                    len(req_status.transfer_jobs),
+                )
                 continue
             # Bound to the committed KV horizon so rejected speculative drafts
             # or unconfirmed sampled slots are never stored.
@@ -118,8 +125,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         computed_tokens: int,
         sink: StoreJobSink,
     ) -> None:
-        req = req_status.req
-        req_id = req.request_id
+        req_id = req_status.req.request_id
         blocks_per_chunk = self._config.blocks_per_chunk
         num_offloadable = req_status.num_offloadable_tokens(computed_tokens)
 
@@ -165,50 +171,11 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         if not store_output.keys_to_store:
             return
 
-        ordered_keys = tuple(dict.fromkeys(store_output.keys_to_store))
-        keys_to_store = set(ordered_keys)
-        store_chunks: list[list[tuple[int, OffloadKey]]] = [
-            [] for _ in self._config.kv_group_configs
-        ]
-        for key, (group_idx, chunk_idx) in zip(candidate_keys, key_chunks, strict=True):
-            if key in keys_to_store:
-                store_chunks[group_idx].append((chunk_idx, key))
-
-        group_sizes: list[int] = []
-        block_indices: list[int] = []
-        src_block_ids: list[int] = []
-        fenced_block_ids: list[int] = []
-        for group_config, group_state, chunks in zip(
-            self._config.kv_group_configs,
-            req_status.group_states,
-            store_chunks,
-        ):
-            block_ids = group_state.block_ids
-            num_group_blocks = 0
-            start_gpu_block_idx: int | None = None
-            for chunk_idx, offload_key in chunks:
-                self._events_tracker.record_store(
-                    req, group_config, chunk_idx, offload_key
-                )
-                gpu_block_idx = chunk_idx * blocks_per_chunk
-                if start_gpu_block_idx is None:
-                    start_gpu_block_idx = gpu_block_idx
-                for i in range(blocks_per_chunk):
-                    bid = block_ids[gpu_block_idx + i]
-                    src_block_ids.append(bid)
-                    num_group_blocks += 1
-                    fenced_block_ids.append(bid)
-            group_sizes.append(num_group_blocks)
-            block_indices.append(start_gpu_block_idx or 0)
-
-        sink.add_job(
-            req_id,
-            ordered_keys,
-            GPULoadStoreSpec(
-                src_block_ids,
-                group_sizes=group_sizes,
-                block_indices=block_indices,
-            ),
-            store_output.store_spec,
-            fenced_block_ids=fenced_block_ids or None,
+        self._add_store_job(
+            req_status,
+            candidate_keys,
+            key_chunks,
+            store_output,
+            sink,
+            fence_all=True,
         )
