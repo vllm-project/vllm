@@ -151,6 +151,12 @@ states and the attention blocks it can overwrite, including packed KV layouts.
 The snapshots consume extra GPU memory, but their restoration is outside the
 measured forward interval.
 
+Without pipeline parallelism, the benchmark compares hidden states from two
+untimed graph replays. For each rank, `--output-json` reports exact equality
+in `graph_deterministic` and the size of any difference in `graph_repeat.max_abs`
+and `graph_repeat.relative_rms` (relative to the first replay). The CLI prints
+both errors for ranks whose replays differ.
+
 PCP uses `--prefill-context-parallel-size` with the model runner's supported
 MLA models. Cases describe the global batch per DP rank, before PCP splits it;
 `num_local_tokens`, `num_tokens_after_padding`, and `batch_order` in each rank's

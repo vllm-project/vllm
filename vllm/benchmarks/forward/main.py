@@ -313,6 +313,15 @@ def main(args: argparse.Namespace) -> None:
                 f"eager rel rms {rank0['graph_vs_eager']['relative_rms']:.1e}",
                 flush=True,
             )
+            for rank, metrics in enumerate(gathered):
+                if metrics.get("graph_deterministic") is False:
+                    repeat = metrics["graph_repeat"]
+                    print(
+                        f"[forward] {case.name} rank {rank}: graph replays differ, "
+                        f"rel rms {repeat['relative_rms']:.1e}, "
+                        f"max abs {repeat['max_abs']:.1e}",
+                        flush=True,
+                    )
             if profile := rank0.get("profile"):
                 from vllm.benchmarks.forward.profile import format_summary
 
