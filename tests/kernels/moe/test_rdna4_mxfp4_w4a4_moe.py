@@ -18,7 +18,13 @@ from vllm.model_executor.layers.fused_moe.experts.ocp_mx_emulation_moe import (
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
+    Mxfp4MoEKernelOracle,
     backend_to_kernel_cls,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp4Dynamic,
+    kMxfp4Static,
+    kMxfp6E3M2Dynamic,
 )
 from vllm.platforms import current_platform
 
@@ -34,15 +40,26 @@ def _on_rdna4() -> bool:
 rdna4_only = pytest.mark.skipif(not _on_rdna4(), reason="Requires gfx1200/gfx1201")
 
 
-def test_emulation_backend_lists_rdna4_experts_on_rdna4_only():
+@pytest.mark.parametrize("activation_key", [kMxfp4Dynamic, None])
+def test_emulation_lists_rdna4_experts_for_w4a4_on_rdna4_only(
+    activation_key, default_vllm_config
+):
+    """The oracle puts the class ahead of the emulation experts for W4A4 MXFP4
+    on RDNA4 only; the backend's own class list, which Quark takes as is for
+    the OCP MX schemes the oracle does not select for, stays the emulation's."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
         RDNA4Mxfp4W4A4Experts,
     )
 
+    oracle = Mxfp4MoEKernelOracle(make_dummy_moe_config(), kMxfp4Static, activation_key)
     expected = [OCP_MXQuantizationEmulationTritonExperts]
-    if _on_rdna4():
+    if _on_rdna4() and activation_key == kMxfp4Dynamic:
         expected.insert(0, RDNA4Mxfp4W4A4Experts)
-    assert backend_to_kernel_cls(Mxfp4MoeBackend.EMULATION) == expected
+    assert oracle.backend_to_kernel_cls(Mxfp4MoeBackend.EMULATION) == expected
+    assert backend_to_kernel_cls(Mxfp4MoeBackend.EMULATION) == [
+        OCP_MXQuantizationEmulationTritonExperts
+    ]
     assert RDNA4Mxfp4W4A4Experts._supports_current_device() == _on_rdna4()
 
 
@@ -73,6 +90,40 @@ def test_batch_invariant_mode_selects_the_emulation(
         assert experts_cls is OCP_MXQuantizationEmulationTritonExperts
     else:
         assert experts_cls is RDNA4Mxfp4W4A4Experts
+
+
+@rdna4_only
+@pytest.mark.parametrize("batch_invariant", [False, True])
+@pytest.mark.parametrize("activation_key", [kMxfp4Dynamic, kMxfp6E3M2Dynamic])
+def test_quark_ocp_mx_moe_uses_rdna4_experts_for_w4a4_only(
+    activation_key, batch_invariant, monkeypatch, default_vllm_config
+):
+    """Quark's OCP MX MoE method on RDNA4 builds the class for W4A4 only. Its
+    other schemes (W4A6 here) take the emulation backend's class as is, so it
+    must be the emulation experts: under VLLM_BATCH_INVARIANT=1 the class
+    would fail the experts' validation when the layer is built."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.config import ModelConfig
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4Mxfp4W4A4Experts,
+    )
+    from vllm.model_executor.layers.quantization.quark.quark_moe import (
+        QuarkOCP_MX_MoEMethod,
+    )
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1" if batch_invariant else "0")
+    default_vllm_config.model_config = ModelConfig()
+    method = QuarkOCP_MX_MoEMethod(
+        moe=make_dummy_moe_config(
+            num_experts=8, experts_per_token=2, hidden_dim=256, intermediate_size=128
+        ),
+        weight_quant_key=kMxfp4Static,
+        activation_quant_key=activation_key,
+    )
+    if activation_key == kMxfp4Dynamic and not batch_invariant:
+        assert method.experts_cls is RDNA4Mxfp4W4A4Experts
+    else:
+        assert method.experts_cls is OCP_MXQuantizationEmulationTritonExperts
 
 
 def _mxfp4_weights(E, rows, cols, gen):

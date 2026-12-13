@@ -11,7 +11,7 @@ GEMMs. The kernel applies the emulation's MXFP4 quantize-dequantize to the
 activations and rounds where the emulation rounds. Larger batches and other
 configurations run the emulation.
 
-Selected by the oracle for `Mxfp4MoeBackend.EMULATION` on RDNA4.
+Selected by the oracle for W4A4 MXFP4 layers on RDNA4 (`Mxfp4MoeBackend.EMULATION`).
 """
 
 import torch
