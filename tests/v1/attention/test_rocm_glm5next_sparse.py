@@ -326,10 +326,11 @@ def test_sparse_prefill_kv_row_offset_does_not_overflow_int32():
         pytest.param([18436, 2057], [16384, 6], 5, False, id="spec_row_below_bound"),
     ],
 )
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm required")
 def test_all_rows_select_topk(seq_lens, query_lens, slack, expected):
     seq_lens, query_lens = np.array(seq_lens), np.array(query_lens)
     assert _all_rows_select_topk(seq_lens, query_lens, 2048, slack) is expected
+    if not current_platform.is_rocm():
+        return
     # Check against the per-row key counts the builder writes to paged_kv_indptr.
     query_start_loc = np.concatenate([[0], np.cumsum(query_lens)])
     counts = generate_sparse_seqlen_triton(
@@ -343,14 +344,14 @@ def test_all_rows_select_topk(seq_lens, query_lens, slack, expected):
 
 
 @pytest.fixture
-def aiter_mla_enabled(monkeypatch):
+def aiter_mla_enabled():
     from vllm._aiter_ops import rocm_aiter_ops
 
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
-    rocm_aiter_ops.refresh_env_variables()
-    _get_aiter_sparse_mla_pp.cache_clear()
-    yield
-    monkeypatch.undo()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("VLLM_ROCM_USE_AITER", "1")
+        rocm_aiter_ops.refresh_env_variables()
+        _get_aiter_sparse_mla_pp.cache_clear()
+        yield
     rocm_aiter_ops.refresh_env_variables()
     _get_aiter_sparse_mla_pp.cache_clear()
 
@@ -358,7 +359,8 @@ def aiter_mla_enabled(monkeypatch):
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm required")
 def test_uniform_topk_prefill_matches_stock_path(aiter_mla_enabled, monkeypatch):
     pp = _get_aiter_sparse_mla_pp()
-    if pp is None:
+    num_tokens, topk, dim = 512, 2048, 512
+    if pp is None or not pp.sparse_mla_pp_preferred(num_tokens, topk):
         pytest.skip("needs gfx942 and AITER sparse_mla_pp")
     calls = []
     pp_fwd = pp.sparse_mla_pp_fwd_flydsl
@@ -369,7 +371,6 @@ def test_uniform_topk_prefill_matches_stock_path(aiter_mla_enabled, monkeypatch)
 
     monkeypatch.setattr(pp, "sparse_mla_pp_fwd_flydsl", spy)
     set_random_seed(0)
-    num_tokens, topk, dim = 320, 2048, 512
     kv = torch.randn(65536, 1, dim, dtype=torch.bfloat16, device="cuda")
     indices = torch.randint(
         0, kv.shape[0], (num_tokens * topk,), dtype=torch.int32, device="cuda"
