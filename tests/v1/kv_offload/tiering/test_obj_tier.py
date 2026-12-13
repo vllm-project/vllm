@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import pytest
@@ -632,38 +632,60 @@ class TestMockObjTierFailures:
         )
         assert lookup_and_wait(tier, [key(1)]) == [LookupResult.MISS]
 
-    def test_submit_store_register_memory_failure_reported_in_get_finished(
-        self, make_tier
+    @pytest.mark.parametrize("submit_method", ["submit_store", "submit_load"])
+    @pytest.mark.parametrize("raises", [False, True], ids=["sentinel", "exception"])
+    @pytest.mark.parametrize(
+        ("failed_step", "sentinel", "acquired"),
+        [
+            ("register_memory", None, 0),
+            ("prep_xfer_dlist", None, 1),
+            ("make_prepped_xfer", None, 2),
+            ("transfer", "ERR", 3),
+        ],
+    )
+    def test_submission_failure_releases_acquired_handles(
+        self, make_tier, submit_method, raises, failed_step, sentinel, acquired
     ):
-        tier, agent = make_tier(num_blocks=4)
-        agent.register_memory = lambda *a, **k: None
-        tier.submit_store(make_job(1, [key(1)], [0]))
-        results = list(tier.get_finished_jobs())
-        assert len(results) == 1
-        assert results[0].job_id == 1
-        assert not results[0].success
+        tier, agent = make_tier()
+        files_desc, obj_handle, xfer_handle = MagicMock(), object(), object()
+        setup = {
+            "register_memory": MagicMock(return_value=files_desc),
+            "prep_xfer_dlist": MagicMock(return_value=obj_handle),
+            "make_prepped_xfer": MagicMock(return_value=xfer_handle),
+            "transfer": MagicMock(return_value="PROC"),
+        }
+        if raises:
+            setup[failed_step].side_effect = RuntimeError("submission failed")
+        else:
+            setup[failed_step].return_value = sentinel
 
-    def test_submit_load_register_memory_failure_reported_in_get_finished(
-        self, make_tier
-    ):
-        tier, agent = make_tier(num_blocks=4)
-        agent.register_memory = lambda *a, **k: None
-        tier.submit_load(make_job(2, [key(1)], [0]))
-        results = list(tier.get_finished_jobs())
-        assert len(results) == 1
-        assert results[0].job_id == 2
-        assert not results[0].success
+        cleanup = MagicMock()
+        if failed_step == "transfer" and raises:
+            cleanup.release_xfer_handle.side_effect = RuntimeError("release failed")
+            cleanup.release_dlist_handle.side_effect = RuntimeError("release failed")
+            cleanup.deregister_memory.side_effect = RuntimeError("deregister failed")
+        with patch.multiple(
+            agent,
+            **setup,
+            release_xfer_handle=cleanup.release_xfer_handle,
+            release_dlist_handle=cleanup.release_dlist_handle,
+            deregister_memory=cleanup.deregister_memory,
+        ):
+            getattr(tier, submit_method)(make_job(1, [key(1)], [0]))
+            assert tier._transfers == {}
+            assert list(tier.get_finished_jobs()) == [
+                JobResult(job_id=1, success=False)
+            ]
+            assert tier._store_jobs == {}
+            assert tier._load_job_keys == {}
+            assert list(tier.get_finished_jobs()) == []
 
-    def test_submit_store_make_prepped_xfer_failure_reported_in_get_finished(
-        self, make_tier
-    ):
-        tier, agent = make_tier(num_blocks=4)
-        agent.make_prepped_xfer = lambda *a, **k: None
-        tier.submit_store(make_job(3, [key(1)], [0]))
-        results = list(tier.get_finished_jobs())
-        assert len(results) == 1
-        assert results[0].job_id == 3
-        assert not results[0].success
+        expected_cleanup = [
+            call.deregister_memory(files_desc),
+            call.release_dlist_handle(obj_handle),
+            call.release_xfer_handle(xfer_handle),
+        ]
+        assert cleanup.mock_calls == expected_cleanup[:acquired][::-1]
 
     def test_failure_and_success_both_returned_by_get_finished(self, make_tier):
         # One job fails at submission, another succeeds in flight.
@@ -755,10 +777,10 @@ class TestMockObjTierFailures:
         assert not tier._transfers
         assert list(tier.get_finished_jobs()) == []
 
-    def test_xfer_cleanup_retry_finalizes_parent_job_and_primary_pin(
-        self, monkeypatch, manager_lock, make_tier
-    ):
+    @pytest.fixture
+    def tiering_manager(self, make_tier):
         num_blocks = 4
+        manager_lock = threading.Lock()
         tensor = torch.zeros((num_blocks, _BLOCK_ELEMENTS), dtype=_DTYPE)
         primary_kv_view = memoryview(tensor.numpy())
         mmap_region = MagicMock()
@@ -774,7 +796,41 @@ class TestMockObjTierFailures:
             primary_tier=primary_tier,
             secondary_tiers=[obj_tier],
         )
+        return manager, obj_tier, agent
 
+    def test_submission_exception_releases_primary_pin(self, tiering_manager):
+        manager, obj_tier, agent = tiering_manager
+        keys = [key(1)]
+        schedule_context = ScheduleEndContext(
+            new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+        )
+        manager.on_new_request(_CTX)
+        assert manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        manager.on_schedule_end(schedule_context)
+
+        with patch.object(
+            agent, "transfer", side_effect=RuntimeError("transfer failed")
+        ):
+            manager.complete_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+        block = manager.primary_tier._policy.get(keys[0])
+        assert block is not None
+        assert block.ref_cnt == 1
+        assert len(manager._transfer_jobs) == 1
+
+        manager.on_schedule_end(schedule_context)
+
+        assert block.ref_cnt == 0
+        assert manager._transfer_jobs == {}
+        assert obj_tier._transfers == {}
+        assert obj_tier._store_jobs == {}
+        assert not manager.has_pending_work()
+
+    def test_xfer_cleanup_retry_finalizes_parent_job_and_primary_pin(
+        self, monkeypatch, tiering_manager
+    ):
+        manager, obj_tier, agent = tiering_manager
+        primary_tier = manager.primary_tier
         keys = [key(1)]
         primary_result = primary_tier.prepare_store(
             keys, _CTX, trigger=StoreTrigger.ON_COMPUTE

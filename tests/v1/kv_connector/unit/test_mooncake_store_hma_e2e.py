@@ -22,6 +22,11 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     mamba_layer,
     sliding_window_layer,
 )
+from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
+    _ADDR0,
+    _ADDR1,
+    _rank_local_db,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     worker as mooncake_store_worker,
 )
@@ -30,7 +35,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator imp
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     BoundaryPut,
-    ChunkedTokenDatabase,
     LoadSpec,
     ReqMeta,
 )
@@ -378,18 +382,9 @@ def test_hybrid_mamba_values_hold_only_group_states():
         _minimal_vllm_config(cache_block_size=16), cfg, _DictStore()
     )
     kv_caches = allocate_kv_cache(cfg, torch.device("cpu"), KVCacheLayout.LBNHC)
-    # Like a Mamba backend, view each layer's page as its two states, here
-    # with a gap between them.
-    for name in ("M0", "M1"):
-        page_view = kv_caches[name]
-        kv_caches[name] = [
-            page_view[..., :128].view(torch.float32),
-            page_view[..., 136:160].view(torch.float16),
-        ]
     _register_with_fake_threads(worker, kv_caches)
 
-    states = [state for name in ("M0", "M1") for state in kv_caches[name]]
-    state_lens = [state[0].numel() * state.element_size() for state in states]
+    states = [kv_caches[name] for name in ("M0", "M1")]
     attn_db, mamba_db = worker.token_dbs
     attn_layout, mamba_layout = attn_db.store_layout, mamba_db.store_layout
     assert attn_layout.prepare_values([(0, 16)], [2], [0])[1] == [[page] * num_layers]
@@ -400,13 +395,13 @@ def test_hybrid_mamba_values_hold_only_group_states():
     chunk_addrs, chunk_sizes, _ = mamba_layout.prepare_values([(0, 16)], [2], [0])
     addrs, sizes = chunk_addrs[0], chunk_sizes[0]
     saved = [ctypes.string_at(addr, size) for addr, size in zip(addrs, sizes)]
-    # The value is each state of block 2 in turn.
+    # Each layer contributes both packed states of block 2.
     assert saved == [
         state[2].contiguous().view(torch.int8).numpy().tobytes() for state in states
     ]
 
     # Clobber block 2 of every layer slot, then load the saved value: only the
-    # Mamba states come back; the gap, the padding and slot A2 keep the clobber.
+    # Mamba states come back; the padding and slot A2 keep the clobber.
     def block_2(addr, length):
         start = addr - raw.data_ptr() + 2 * page
         return slice(start, start + length)
@@ -414,10 +409,9 @@ def test_hybrid_mamba_values_hold_only_group_states():
     for name in ("A0", "A1", "A2"):
         raw[block_2(kv_caches[name].data_ptr(), page)] = 7
     expected = raw.clone()
-    for state, length in zip(states, state_lens):
-        expected[block_2(state.data_ptr(), length)] = before[
-            block_2(state.data_ptr(), length)
-        ]
+    for state in states:
+        contents = block_2(state.data_ptr(), mamba.spec.state_content_size_bytes)
+        expected[contents] = before[contents]
     for addr, data in zip(addrs, saved):
         ctypes.memmove(addr, data, len(data))
     assert torch.equal(raw, expected)
@@ -795,12 +789,10 @@ def test_recv_skips_swa_blocks_before_window():
     ]
     md0 = KeyMetadata("m", 0, 0, 0, (0, 1), group_id=0)
     md1 = KeyMetadata("m", 0, 0, 0, (0, 1), group_id=1)
-    db_full = ChunkedTokenDatabase(md0, chunk_size=16, hash_block_size=16)
-    db_swa = ChunkedTokenDatabase(md1, chunk_size=16, hash_block_size=16)
-    db_full.set_kv_caches_base_addr([0])
-    db_full.set_block_len([1024])
-    db_swa.set_kv_caches_base_addr([1 << 20])
-    db_swa.set_block_len([1024])
+    db_full = _rank_local_db(md0, chunk_size=16, hash_block_size=16, block_len=1024)
+    db_swa = _rank_local_db(
+        md1, chunk_size=16, hash_block_size=16, block_len=1024, buffers=(1,)
+    )
 
     requested_keys: list[str] = []
 
@@ -849,9 +841,7 @@ def test_chunked_token_database_hash_block_size_smaller_than_block_size():
     """DSv4-style: hash_block_size=4, group block_size=16 — process_tokens
     keys each chunk by its ending fine hash, including a partial tail."""
     md = KeyMetadata("m", 0, 0, 0, (0, 1), group_id=3)
-    db = ChunkedTokenDatabase(md, chunk_size=16, hash_block_size=4)
-    db.set_kv_caches_base_addr([0])
-    db.set_block_len([512])
+    db = _rank_local_db(md, chunk_size=16, hash_block_size=4, block_len=512)
     fine_hashes = [BlockHash(bytes([i + 1]) * 4) for i in range(8)]
 
     # 8 fine-grained hashes (32 tokens at hash_block_size=4) → 2 group chunks.
@@ -933,13 +923,13 @@ def test_sub_block_partial_tail_offload_reads_cow_block():
     store = _RecordingStore()
     token_dbs = []
     for g_idx in range(2):
-        db = ChunkedTokenDatabase(
+        db = _rank_local_db(
             KeyMetadata("m", 0, 0, 0, (0, 1), group_id=g_idx),
             chunk_size=16,
             hash_block_size=4,
+            block_len=512,
+            buffers=(g_idx,),
         )
-        db.set_kv_caches_base_addr([g_idx * 10_000])
-        db.set_block_len([512])
         token_dbs.append(db)
 
     send = KVCacheStoreSendingThread(
@@ -978,9 +968,9 @@ def test_sub_block_partial_tail_offload_reads_cow_block():
     mamba_key = token_dbs[1].store_layout.key_for(0, partial_hash)
     assert set(store.puts) == {fa_key, mamba_key}
     # FA reads block_ids[0][0] = block 1: addr = base(0) + 1 * 512.
-    assert store.puts[fa_key] == [512]
+    assert store.puts[fa_key] == [_ADDR0 + 512]
     # Mamba reads the CoW block 7, not block_ids[1][0]=2.
-    assert store.puts[mamba_key] == [10_000 + mamba_cow_block * 512]
+    assert store.puts[mamba_key] == [_ADDR1 + mamba_cow_block * 512]
 
 
 def test_offload_syncs_event_before_put():
@@ -1014,13 +1004,13 @@ def test_offload_syncs_event_before_put():
     store = _FencedStore()
     token_dbs = []
     for g_idx in range(2):
-        db = ChunkedTokenDatabase(
+        db = _rank_local_db(
             KeyMetadata("m", 0, 0, 0, (0, 1), group_id=g_idx),
             chunk_size=16,
             hash_block_size=4,
+            block_len=512,
+            buffers=(g_idx,),
         )
-        db.set_kv_caches_base_addr([g_idx * 10_000])
-        db.set_block_len([512])
         token_dbs.append(db)
 
     send = KVCacheStoreSendingThread(
@@ -1097,13 +1087,13 @@ def test_sub_block_partial_tail_offload_covers_smaller_group_blocks():
     store = _RecordingStore()
     token_dbs = []
     for g_idx, block_size in enumerate([4, 16]):
-        db = ChunkedTokenDatabase(
+        db = _rank_local_db(
             KeyMetadata("m", 0, 0, 0, (0, 1), group_id=g_idx),
             chunk_size=block_size,
             hash_block_size=4,
+            block_len=512,
+            buffers=(g_idx,),
         )
-        db.set_kv_caches_base_addr([g_idx * 10_000])
-        db.set_block_len([512])
         token_dbs.append(db)
 
     send = KVCacheStoreSendingThread(
@@ -1137,9 +1127,9 @@ def test_sub_block_partial_tail_offload_covers_smaller_group_blocks():
     # block-end hashes; mamba (block 16): the partial boundary block under
     # the boundary sub-hash, read from the CoW target.
     expected = {
-        token_dbs[0].store_layout.key_for(0, hs[0]): [1 * 512],
-        token_dbs[0].store_layout.key_for(0, hs[1]): [2 * 512],
-        token_dbs[1].store_layout.key_for(0, hs[1]): [10_000 + mamba_cow_block * 512],
+        token_dbs[0].store_layout.key_for(0, hs[0]): [_ADDR0 + 512],
+        token_dbs[0].store_layout.key_for(0, hs[1]): [_ADDR0 + 2 * 512],
+        token_dbs[1].store_layout.key_for(0, hs[1]): [_ADDR1 + mamba_cow_block * 512],
     }
     assert store.puts == expected
 
