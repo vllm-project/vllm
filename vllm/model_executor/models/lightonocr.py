@@ -137,6 +137,7 @@ class LightOnOCRMultiModalProcessor(BaseMultiModalProcessor[LightOnOCRProcessing
 )
 class LightOnOCRForConditionalGeneration(Mistral3ForConditionalGeneration):
     supports_mm_device_do_normalize = False
+    supports_tower_connector_lora = False
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={

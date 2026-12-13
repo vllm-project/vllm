@@ -305,8 +305,8 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             if self.connector_scheduler.codec is not None:
                 self.connector_scheduler.codec = self._codec(self._namespace)
             return
-        # Reports are keyed by worker rank, but ranks may share a key (PCP
-        # without DCP), so require agreement rather than one per rank.
+        # Not every rank reports (PCP without DCP), so require agreement
+        # rather than one report per rank.
         namespaces = {report.namespace for report in reports}
         if len(namespaces) != 1:
             raise ValueError(

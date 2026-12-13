@@ -76,6 +76,7 @@ from vllm.config.cache import (
     CacheDType,
     KVOffloadingBackend,
     MambaDType,
+    MambaSSMDType,
     PrefixCachingHashAlgo,
 )
 from vllm.config.device import Device
@@ -106,6 +107,7 @@ from vllm.config.multimodal import (
     MMTensorIPC,
 )
 from vllm.config.observability import DetailedTraceModules
+from vllm.config.offload import OffloadBackend
 from vllm.config.parallel import (
     All2AllBackend,
     DataParallelBackend,
@@ -115,7 +117,7 @@ from vllm.config.parallel import (
     ExpertPlacementStrategy,
 )
 from vllm.config.scheduler import SchedulerPolicy
-from vllm.config.utils import get_field, replace
+from vllm.config.utils import get_field, is_runtime_default, replace
 from vllm.config.vllm import OptimizationLevel, PerformanceMode
 from vllm.config.watermarking import WatermarkConfig
 from vllm.logger import configure_logging_if_needed, init_logger, suppress_logging
@@ -326,7 +328,7 @@ def _expand_json_human_readable_numbers(val: str) -> str:
 def _compute_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
     # Save time only getting attr docs if we're generating help text
     cls_docs = get_attr_docs(cls) if NEEDS_HELP else {}
-    kwargs = {}
+    kwargs: dict[str, dict[str, Any]] = {}
     for field in fields(cls):
         # Get the set of possible types for the field
         type_hints: set[TypeHint] = get_type_hints(field.type)
@@ -351,6 +353,8 @@ def _compute_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
                         default = default.default_factory()  # type: ignore[call-arg]
         elif field.default_factory is not MISSING:
             default = field.default_factory()
+        if is_runtime_default(default):
+            default = None
 
         # Get the help text for the field
         name = field.name
@@ -553,6 +557,7 @@ class EngineArgs:
         KernelConfig.sparse_indexer_topk_backend
     )
     all2all_backend: All2AllBackend = ParallelConfig.all2all_backend
+    all2all_timeout_seconds: int | None = ParallelConfig.all2all_timeout_seconds
     enable_elastic_ep: bool = ParallelConfig.enable_elastic_ep
     elastic_ep_max_dp_size: int = ParallelConfig.elastic_ep_max_dp_size
     enable_dbo: bool = ParallelConfig.enable_dbo
@@ -583,7 +588,7 @@ class EngineArgs:
         CacheConfig, "prefix_cache_retention_interval"
     )
     disable_sliding_window: bool = ModelConfig.disable_sliding_window
-    offload_backend: str = OffloadConfig.offload_backend
+    offload_backend: OffloadBackend = OffloadConfig.offload_backend
     cpu_offload_gb: float = UVAOffloadConfig.cpu_offload_gb
     cpu_offload_params: set[str] = get_field(UVAOffloadConfig, "cpu_offload_params")
     offload_group_size: int = PrefetchOffloadConfig.offload_group_size
@@ -682,7 +687,7 @@ class EngineArgs:
     mm_ipc_gpu_memory_gb: float = MultiModalConfig.mm_ipc_gpu_memory_gb
     mm_device_do_normalize: bool | None = MultiModalConfig.mm_device_do_normalize
     # LoRA fields
-    enable_lora: bool = False
+    enable_lora: bool | None = None
     max_loras: int = LoRAConfig.max_loras
     max_lora_rank: MaxLoRARanks = LoRAConfig.max_lora_rank
     max_expert_lora_rank: int | None = get_field(LoRAConfig, "max_expert_lora_rank")
@@ -775,7 +780,7 @@ class EngineArgs:
     engram_config: EngramConfig | None = VllmConfig.engram_config
     mamba_config: MambaConfig = get_field(VllmConfig, "mamba_config")
     kernel_config: KernelConfig = get_field(VllmConfig, "kernel_config")
-    enable_flashinfer_autotune: bool = get_field(
+    enable_flashinfer_autotune: bool | None = get_field(
         KernelConfig, "enable_flashinfer_autotune"
     )
     monokernel: bool = get_field(KernelConfig, "monokernel")
@@ -818,7 +823,7 @@ class EngineArgs:
         CacheConfig, "kv_cache_dtype_skip_layers"
     )
     mamba_cache_dtype: MambaDType = CacheConfig.mamba_cache_dtype
-    mamba_ssm_cache_dtype: MambaDType = CacheConfig.mamba_ssm_cache_dtype
+    mamba_ssm_cache_dtype: MambaSSMDType = CacheConfig.mamba_ssm_cache_dtype
     mamba_block_size: int | None = get_field(CacheConfig, "mamba_block_size")
     prefix_match_unit: int | None = get_field(CacheConfig, "prefix_match_unit")
     enable_mamba_shared_prefix_checkpoint: bool = (
@@ -838,6 +843,7 @@ class EngineArgs:
     additional_config: dict[str, Any] = get_field(VllmConfig, "additional_config")
 
     use_tqdm_on_load: bool = LoadConfig.use_tqdm_on_load
+    release_weight_page_cache: bool = LoadConfig.release_weight_page_cache
     pt_load_map_location: str | dict[str, str] = LoadConfig.pt_load_map_location
     shuffle_safetensors_files: bool = LoadConfig.shuffle_safetensors_files
 
@@ -884,6 +890,13 @@ class EngineArgs:
     kda_decode_backend: Literal["auto", "native", "flashinfer", "triton"] | None = None
 
     def __post_init__(self):
+        if self.enable_lora is None:
+            self.enable_lora = self.enable_tower_connector_lora
+        elif not self.enable_lora and self.enable_tower_connector_lora:
+            raise ValueError(
+                "enable_tower_connector_lora=True conflicts with enable_lora=False."
+            )
+
         # support `EngineArgs(compilation_config={...})`
         # without having to manually construct a
         # CompilationConfig object
@@ -1107,6 +1120,10 @@ class EngineArgs:
         )
         load_group.add_argument("--ignore-patterns", **load_kwargs["ignore_patterns"])
         load_group.add_argument("--use-tqdm-on-load", **load_kwargs["use_tqdm_on_load"])
+        load_group.add_argument(
+            "--release-weight-page-cache",
+            **load_kwargs["release_weight_page_cache"],
+        )
         load_group.add_argument(
             "--pt-load-map-location", **load_kwargs["pt_load_map_location"]
         )
@@ -1334,6 +1351,9 @@ class EngineArgs:
         )
         parallel_group.add_argument(
             "--all2all-backend", **parallel_kwargs["all2all_backend"]
+        )
+        parallel_group.add_argument(
+            "--all2all-timeout-seconds", **parallel_kwargs["all2all_timeout_seconds"]
         )
         parallel_group.add_argument("--enable-dbo", **parallel_kwargs["enable_dbo"])
         parallel_group.add_argument(
@@ -2160,6 +2180,7 @@ class EngineArgs:
             model_loader_extra_config=self.model_loader_extra_config,
             ignore_patterns=self.ignore_patterns,
             use_tqdm_on_load=self.use_tqdm_on_load,
+            release_weight_page_cache=self.release_weight_page_cache,
             pt_load_map_location=self.pt_load_map_location,
             shuffle_safetensors_files=self.shuffle_safetensors_files,
         )
@@ -2655,6 +2676,7 @@ class EngineArgs:
             enable_batch_sharded_sampling=self.enable_batch_sharded_sampling,
             enable_ep_weight_filter=self.enable_ep_weight_filter,
             all2all_backend=self.all2all_backend,
+            all2all_timeout_seconds=self.all2all_timeout_seconds,
             enable_elastic_ep=self.enable_elastic_ep,
             elastic_ep_max_dp_size=self.elastic_ep_max_dp_size,
             enable_dbo=self.enable_dbo,
@@ -2796,20 +2818,6 @@ class EngineArgs:
             else None
         )
 
-        if (
-            lora_config is not None
-            and speculative_config is not None
-            and scheduler_config.max_num_batched_tokens
-            < (
-                scheduler_config.max_num_seqs
-                * (speculative_config.num_speculative_tokens + 1)
-            )
-        ):
-            raise ValueError(
-                "Consider increasing max_num_batched_tokens or "
-                "decreasing num_speculative_tokens"
-            )
-
         # Attention config overrides
         attention_config = copy.deepcopy(self.attention_config)
         if self.attention_backend is not None:
@@ -2881,7 +2889,7 @@ class EngineArgs:
         # Kernel config overrides
         kernel_config = copy.deepcopy(self.kernel_config)
         if self.enable_flashinfer_autotune is not None:
-            if kernel_config.enable_flashinfer_autotune is not None:
+            if not is_runtime_default(kernel_config.enable_flashinfer_autotune):
                 raise ValueError(
                     "enable_flashinfer_autotune and "
                     "kernel_config.enable_flashinfer_autotune "
