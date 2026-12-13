@@ -111,7 +111,8 @@ def _copy_slots(
 # step whose counts fall in a class warmup missed would compile mid-serving.
 @triton.jit(
     do_not_specialize=[
-        "st0", "st1", "st2", "st3", "st4", "st5", "st6", "st7",
+        "sp0", "sp1", "sp2", "sp3", "sp4", "sp5", "sp6", "sp7",
+        "st0", "st1", "st2", "st3", "st4", "st5", "st6", "st7", "loc_ptr",
         "capacity", "out_stride", "batch", "padded", "write_dst",
     ]
 )  # fmt: skip
@@ -855,7 +856,7 @@ class GdpReplayTrackers:
                 # block-table column. Unused pointers repeat the last group.
                 group_slots = chunk[min(g, len(chunk) - 1)]
                 pointers += [group_slots, group_slots.stride(0)]
-            _plan_step_kernel[(triton.cdiv(padded, block),)](
+            args = (
                 *pointers,
                 loc,
                 self.trackers,
@@ -871,6 +872,8 @@ class GdpReplayTrackers:
                 self.step_batch,
                 batch,
                 padded,
+            )
+            constants = dict(
                 NUM_GROUPS=len(chunk),
                 FIRST_CHUNK=first == 0,
                 NUM_SEEDS=num_seeds,
@@ -880,6 +883,9 @@ class GdpReplayTrackers:
                 NULL_BLOCK_ID=NULL_BLOCK_ID,
                 BLOCK=block,
             )
+            key = ("plan", len(chunk), first == 0, tokens, loc.dtype, chunk[0].dtype)
+            grid = (triton.cdiv(padded, block), 1, 1)
+            self._launch_compiled(_plan_step_kernel, key, args, grid, constants)
 
     def commit_sampled(
         self,

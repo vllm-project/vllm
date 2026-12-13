@@ -181,10 +181,10 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
     cached_turns, prompts, cached, block_size, launches = _turns(
         tmp_path, True, prefix_match_unit=prefix_match_unit
     )
-    # Start-up's warmup steps compiled the migration and the publish and
+    # Start-up's warmup steps compiled the plan, the migration and the publish and
     # captured the materialize launch; serving compiled nothing more.
     (names, capture_failed), served = launches
-    assert {"copy", "migrate", "publish"} <= set(names), names
+    assert {"copy", "migrate", "plan", "publish"} <= set(names), names
     assert not capture_failed
     assert served == launches[0], launches
     # The same prompts: a greedy flip in the first turn must not change what
@@ -192,7 +192,7 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
     baseline, _, uncached, _, launches = _turns(tmp_path, False, prompts)
     # Without prefix caching the runner only commits after sampling.
     (names, capture_failed), served = launches
-    assert names == ["commit"] and not capture_failed, launches
+    assert set(names) == {"commit", "plan"} and not capture_failed, launches
     assert served == launches[0], launches
     assert uncached == [0, 0, 0, 0]
 
