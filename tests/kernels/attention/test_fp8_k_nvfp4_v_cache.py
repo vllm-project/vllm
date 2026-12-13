@@ -183,6 +183,56 @@ def test_fp8_k_nvfp4_v_store_rejects_fp16() -> None:
 @requires_blackwell
 @torch.inference_mode()
 @pytest.mark.parametrize("head_size", [64, 128, 256])
+def test_mixed_store_strided_slots_with_padded_pages(head_size):
+    d, h, p = head_size, 2, 64
+    width = d + d // 2 + d // 16
+    data = torch.full((2, p * h * width + 32), 37, device="cuda", dtype=torch.uint8)
+    ref = data.clone()
+    # The backing array contains valid *other* slots between the live slots.
+    slots = torch.tensor([9, 65, 2, -1, 11, 0], device="cuda")[1::2]
+    k = torch.randn(5, h, d, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn_like(k)
+    scale = torch.ones(1, device="cuda")
+    for raw, mapping in ((data, slots), (ref, slots.contiguous())):
+        view = raw[:, :-32].view(2, p, h, width)
+        torch.ops._C_cache_ops.reshape_and_cache_flash(
+            k, v, view, view, mapping, "fp8_k_nvfp4_v", scale, scale
+        )
+    assert torch.equal(data, ref)
+    assert (data[:, -32:] == 37).all()
+
+
+@requires_blackwell
+@torch.inference_mode()
+def test_mixed_store_checks_page_and_slot_bounds():
+    k = torch.ones(1, 2, 128, dtype=torch.bfloat16, device="cuda")
+    cache = torch.full((2, 64, 2, 200), 37, dtype=torch.uint8, device="cuda")
+    slots = torch.zeros(2, dtype=torch.long, device="cuda")
+    scale = torch.ones(1, device="cuda")
+    store = torch.ops._C_cache_ops.reshape_and_cache_flash
+
+    def write(c, s):
+        store(k, k, c, c, s, "fp8_k_nvfp4_v", scale, scale)
+
+    write(cache, slots[:0])
+    with pytest.raises(RuntimeError, match="one slot per K/V row"):
+        write(cache, slots)
+    with pytest.raises(RuntimeError, match="must not overlap"):
+        write(cache.as_strided(cache.shape, (8, *cache.stride()[1:])), slots[:1])
+    raw = torch.empty(cache.numel() + 1, dtype=torch.uint8, device="cuda")
+    with pytest.raises(RuntimeError, match="align packed V stores"):
+        write(raw[1:].view_as(cache), slots[:1])
+    unaligned_v = torch.empty(k.numel() + 1, device="cuda", dtype=k.dtype)[1:].view_as(
+        k
+    )
+    with pytest.raises(RuntimeError, match="align BF16 pairs"):
+        store(k, unaligned_v, cache, cache, slots[:1], "fp8_k_nvfp4_v", scale, scale)
+    assert (cache == 37).all()
+
+
+@requires_blackwell
+@torch.inference_mode()
+@pytest.mark.parametrize("head_size", [64, 128, 256])
 @pytest.mark.parametrize("num_heads", [1, 4])
 @pytest.mark.parametrize("layout", ["HND", "NHD"])
 def test_mixed_store_matches_homogeneous(

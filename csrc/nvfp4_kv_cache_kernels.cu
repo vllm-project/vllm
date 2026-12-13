@@ -320,7 +320,7 @@ __global__ void reshape_and_cache_fp8_k_nvfp4_v_kernel(
     const scalar_t* __restrict__ key, const scalar_t* __restrict__ value,
     uint8_t* __restrict__ key_cache, uint8_t* __restrict__ value_data_cache,
     uint8_t* __restrict__ value_scale_cache,
-    const int64_t* __restrict__ slot_mapping,
+    const int64_t* __restrict__ slot_mapping, const int64_t slot_stride,
     const float* __restrict__ k_scale_ptr,
     const float* __restrict__ v_scale_ptr, const int64_t key_stride,
     const int64_t value_stride, const int num_heads, const int head_size,
@@ -336,7 +336,7 @@ __global__ void reshape_and_cache_fp8_k_nvfp4_v_kernel(
   constexpr int THREADS_PER_SF = CVT_FP4_SF_VEC_SIZE / ELTS;
 
   const int64_t token_idx = blockIdx.x;
-  const int64_t slot_idx = slot_mapping[token_idx];
+  const int64_t slot_idx = slot_mapping[token_idx * slot_stride];
   if (slot_idx < 0) return;
 
   const int64_t block_idx = slot_idx / block_size;
@@ -439,6 +439,9 @@ void reshape_and_cache_nvfp4_dispatch(
     int full_dim = head_size + data_dim + scale_dim;
     STD_TORCH_CHECK(key.sizes().equals(value.sizes()),
                     "FP8-K/NVFP4-V requires matching K/V shapes");
+    STD_TORCH_CHECK(key.dim() == 3 && slot_mapping.dim() == 1 &&
+                        slot_mapping.size(0) <= key.size(0),
+                    "FP8-K/NVFP4-V requires at most one slot per K/V row");
     // At TP sizes with one local KV head, its stride never enters an address.
     STD_TORCH_CHECK(
         key.stride(2) == 1 && value.stride(2) == 1 &&
@@ -480,6 +483,11 @@ void reshape_and_cache_nvfp4_dispatch(
         "FP8-K/NVFP4-V cache must use a dense NHD or HND inner layout");
 
     int64_t page_stride = key_cache.stride(0);
+    STD_TORCH_CHECK(
+        key_cache.size(0) <= 1 ||
+            page_stride >= int64_t(block_size) * num_heads * full_dim,
+        "FP8-K/NVFP4-V cache pages must not overlap");
+    if (num_tokens == 0) return;
     int64_t key_head_stride =
         is_hnd ? (int64_t)block_size * head_size : head_size;
     int64_t key_token_stride =
@@ -496,6 +504,18 @@ void reshape_and_cache_nvfp4_dispatch(
     int64_t key_items = (int64_t)num_heads * block_size * head_size;
     int64_t value_items = (int64_t)num_heads * block_size * data_dim;
     uint8_t* base = key_cache.mutable_data_ptr<uint8_t>();
+    constexpr int store_bytes = CVT_FP4_ELTS_PER_THREAD / 2;
+    STD_TORCH_CHECK(
+        reinterpret_cast<uintptr_t>(base) % store_bytes == 0 &&
+            (key_cache.size(0) <= 1 || page_stride % store_bytes == 0),
+        "FP8-K/NVFP4-V cache must align packed V stores");
+    // The V converter loads pairs of BF16 values even for strided QKV rows.
+    STD_TORCH_CHECK(
+        reinterpret_cast<uintptr_t>(value.const_data_ptr<scalar_t>()) %
+                    (2 * sizeof(scalar_t)) ==
+                0 &&
+            (num_tokens <= 1 || value.stride(0) % 2 == 0),
+        "FP8-K/NVFP4-V input V rows must align BF16 pairs");
     uint8_t* value_data = base + key_items;
     uint8_t* value_scales = value_data + value_items;
 
@@ -514,7 +534,7 @@ void reshape_and_cache_nvfp4_dispatch(
         <<<dim3(num_tokens), dim3(num_threads), 0, stream>>>(
             key.const_data_ptr<scalar_t>(), value.const_data_ptr<scalar_t>(),
             base, value_data, value_scales,
-            slot_mapping.const_data_ptr<int64_t>(),
+            slot_mapping.const_data_ptr<int64_t>(), slot_mapping.stride(0),
             k_scale.const_data_ptr<float>(), v_scale.const_data_ptr<float>(),
             key.stride(0), value.stride(0), num_heads, head_size, block_size,
             page_stride, key_head_stride, key_token_stride, page_stride,
