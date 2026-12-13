@@ -172,8 +172,9 @@ def _small_head_sparse_decode_kernel(
 
     empty = l_i == 0.0
     # log2-domain LSE; -inf marks a split that saw no valid key.
-    lse = tl.where(empty, float("-inf"), m_i + tl.log2(tl.where(empty, 1.0, l_i)))
-    acc = acc * tl.where(empty, 0.0, 1.0 / l_i)[:, None]
+    safe_l = tl.where(empty, 1.0, l_i)
+    lse = tl.where(empty, float("-inf"), m_i + tl.log2(safe_l))
+    acc = acc * tl.where(empty, 0.0, 1.0 / safe_l)[:, None]
 
     part = (tok.to(tl.int64) * NUM_SPLITS + split) * BLOCK_H
     tl.store(part_o_ptr + (part + h[:, None]) * 512 + d[None, :], acc)
