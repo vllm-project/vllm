@@ -160,6 +160,10 @@ pub struct EngineCoreOutput {
     /// output when `AuxOutputConfig.object_key_prefix` is set.
     #[serde(default)]
     pub aux_objects: Option<Vec<AuxObject>>,
+    /// Per-token model values `[len(new_token_ids), k]` (float32), set on
+    /// outputs with new tokens when the model declares `k` value names.
+    #[serde(default)]
+    pub new_token_values: Option<Box<WireNdArray>>,
 }
 
 /// One entry of an auxiliary-output object listing: token positions
@@ -255,6 +259,9 @@ impl EngineCoreOutput {
         if let Some(value) = &mut self.routed_experts {
             value.extract_aux_frame(aux_frames, threshold);
         }
+        if let Some(value) = &mut self.new_token_values {
+            value.extract_aux_frame(aux_frames, threshold);
+        }
     }
 
     /// Resolve all wire-format fields in-place by looking up aux frames and
@@ -275,6 +282,11 @@ impl EngineCoreOutput {
             value
                 .resolve_aux_frame(frames)
                 .map_err(|message| ext_value_decode!("routed_experts: {message}"))?;
+        }
+        if let Some(value) = self.new_token_values.as_mut() {
+            value
+                .resolve_aux_frame(frames)
+                .map_err(|message| ext_value_decode!("new_token_values: {message}"))?;
         }
         Ok(())
     }
@@ -682,6 +694,7 @@ mod tests {
                             error: None,
                             watermarking: None,
                             aux_objects: None,
+                            new_token_values: None,
                         },
                     ],
                     scheduler_stats: None,

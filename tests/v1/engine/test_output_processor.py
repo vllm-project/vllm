@@ -76,6 +76,7 @@ def test_delta_output_without_new_tokens_returns_empty_logprobs(
     state.request_index = 0
     state.sampling_mask_chunks = []
     state.routed_experts_chunks = []
+    state.token_value_chunks = []
     state.aux_objects = None
     state.spec_decode_metrics = None
 
@@ -102,6 +103,7 @@ def test_completion_output_preserves_each_sampling_mask_position() -> None:
         SamplingMaskLists(token_ids=np.array([30, 31, 32])),
     ]
     state.routed_experts_chunks = []
+    state.token_value_chunks = []
     state.aux_objects = None
     state.spec_decode_metrics = None
     state.weight_version_starts = []
@@ -1983,6 +1985,7 @@ def test_sampling_masks_follow_output_kind(output_kind):
     state.request_index = 0
     state.sampling_mask_chunks = []
     state.routed_experts_chunks = []
+    state.token_value_chunks = []
     state.aux_objects = None
     state.spec_decode_metrics = None
     state.weight_version_starts = []
@@ -2207,3 +2210,156 @@ def test_aux_objects_reach_the_final_output(output_kind: RequestOutputKind):
     assert isinstance(final.outputs, list)
     assert final.outputs[0].token_ids == [10, 11]
     assert final.outputs[0].aux_objects == listing
+
+
+def _token_values_request(
+    output_processor: OutputProcessor, sampling_params: SamplingParams, prompt=None
+) -> RequestOutputCollector:
+    queue = RequestOutputCollector(sampling_params.output_kind, "request-0-int")
+    request = EngineCoreRequest(
+        request_id="request-0-int",
+        external_req_id="request-0",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=sampling_params,
+        pooling_params=None,
+    )
+    output_processor.add_request(request, prompt=prompt, queue=queue)
+    return queue
+
+
+def _rows(token_ids: list[int]) -> np.ndarray:
+    """Rows a sampler wrote for `token_ids`: the token itself, then its double."""
+    return np.array([[t, 2 * t] for t in token_ids], dtype=np.float32).reshape(-1, 2)
+
+
+@pytest.mark.parametrize("output_kind", list(RequestOutputKind))
+@pytest.mark.parametrize("num_token_values", [0, 2])
+def test_token_values_align_with_token_ids(
+    output_kind: RequestOutputKind, num_token_values: int
+):
+    """Every output of a declaring model carries one row per token, including
+    `[0, k]` for an output without tokens; a model that declares no columns
+    gets None."""
+    output_processor = OutputProcessor(
+        tokenizer=None, collect_stats=False, num_token_values=num_token_values
+    )
+    queue = _token_values_request(
+        output_processor, SamplingParams(detokenize=False, output_kind=output_kind)
+    )
+    steps = [([10, 11], None), ([12], None), ([], FinishReason.LENGTH)]
+    outputs = []
+    for token_ids, finish_reason in steps:
+        output_processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="request-0-int",
+                    new_token_ids=list(token_ids),
+                    finish_reason=finish_reason,
+                    new_token_values=_rows(token_ids)
+                    if num_token_values and token_ids
+                    else None,
+                )
+            ]
+        )
+        if (request_output := queue.get_nowait()) is not None:
+            assert isinstance(request_output.outputs, list)
+            outputs.append(request_output.outputs[0])
+
+    expected_token_ids = {
+        RequestOutputKind.DELTA: [[10, 11], [12], []],
+        RequestOutputKind.CUMULATIVE: [[10, 11], [10, 11, 12], [10, 11, 12]],
+        RequestOutputKind.FINAL_ONLY: [[10, 11, 12]],
+    }[output_kind]
+    assert len(outputs) == len(expected_token_ids)
+    if not num_token_values:
+        assert all(output.token_values is None for output in outputs)
+        return
+    # Checked after the last step: each retained output keeps its own tokens
+    # and rows.
+    assert [output.token_ids for output in outputs] == expected_token_ids
+    for output in outputs:
+        assert output.token_values is not None
+        assert output.token_values.dtype == np.float32
+        np.testing.assert_array_equal(output.token_values, _rows(output.token_ids))
+
+
+def test_token_values_survive_merge_and_abort():
+    """Unread deltas merge in the collector, rows concatenated in token order,
+    and the abort output adds no row."""
+    output_processor = OutputProcessor(
+        tokenizer=None, collect_stats=False, num_token_values=2
+    )
+    queue = _token_values_request(
+        output_processor,
+        SamplingParams(detokenize=False, output_kind=RequestOutputKind.DELTA),
+    )
+    for token_ids in ([10, 11], [12]):
+        output_processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="request-0-int",
+                    new_token_ids=list(token_ids),
+                    new_token_values=_rows(token_ids),
+                )
+            ]
+        )
+    output_processor.abort_requests(["request-0"], internal=False)
+    # An output for the aborted request still in flight is discarded.
+    output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="request-0-int",
+                new_token_ids=[13],
+                new_token_values=_rows([13]),
+            )
+        ]
+    )
+
+    final = queue.get_nowait()
+    assert final is not None and final.finished
+    assert isinstance(final.outputs, list)
+    assert list(final.outputs[0].token_ids) == [10, 11, 12]
+    np.testing.assert_array_equal(final.outputs[0].token_values, _rows([10, 11, 12]))
+    assert queue.get_nowait() is None
+
+
+@pytest.mark.parametrize(
+    "output_kind", [RequestOutputKind.DELTA, RequestOutputKind.FINAL_ONLY]
+)
+def test_token_values_trimmed_with_stop_string(
+    output_kind: RequestOutputKind, dummy_test_vectors
+):
+    """A stop string matched inside a multi-token output drops the rows of the
+    tokens it drops."""
+    tokenizer = dummy_test_vectors.tokenizer
+    generation = dummy_test_vectors.generation_tokens[0]
+    stop = dummy_test_vectors.generation_strings[0][4:12]
+    output_processor = OutputProcessor(
+        tokenizer, collect_stats=False, num_token_values=2
+    )
+    queue = _token_values_request(
+        output_processor,
+        SamplingParams(stop=[stop], output_kind=output_kind),
+        prompt=dummy_test_vectors.prompt_strings[0],
+    )
+    output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="request-0-int",
+                new_token_ids=list(generation),
+                new_token_values=_rows(generation),
+            )
+        ]
+    )
+
+    final = queue.get_nowait()
+    assert final is not None and final.finished
+    assert isinstance(final.outputs, list)
+    token_ids = list(final.outputs[0].token_ids)
+    assert 0 < len(token_ids) < len(generation)
+    np.testing.assert_array_equal(final.outputs[0].token_values, _rows(token_ids))
