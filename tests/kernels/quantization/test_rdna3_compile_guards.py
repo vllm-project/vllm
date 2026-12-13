@@ -383,15 +383,19 @@ class TestTorchBindingsGuards:
         not."""
         src = self._read_bindings()
         guard = None
+        registered = set()
         for i, line in enumerate(src.splitlines(), 1):
             if line.strip() in RDNA_GUARDS:
                 guard = line.strip()
             elif line.strip() == "#endif":
                 guard = None
-            if any(f'"{op}' in line for op in ops):
-                assert guard == expected_guard, (
-                    f"L{i}: op registered under {guard}: {line.strip()}"
-                )
+            for op in ops:
+                if f'"{op}' in line:
+                    assert guard == expected_guard, (
+                        f"L{i}: op registered under {guard}: {line.strip()}"
+                    )
+                    registered.add(op)
+        assert registered == set(ops), f"not registered: {set(ops) - registered}"
 
     def test_no_unconditional_rdna3_includes(self):
         """No #include of RDNA3-specific headers outside the guard."""

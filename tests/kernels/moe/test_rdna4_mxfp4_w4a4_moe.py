@@ -274,7 +274,6 @@ def test_rdna4_mxfp4_experts_match_emulation(
     M, E, H, inter, top_k, routing, monkeypatch
 ):
     from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
-        RDNA4_MXFP4_DECODE_MAX_TOKENS,
         RDNA4Mxfp4W4A4Experts,
     )
     from vllm.v1.worker.workspace import init_workspace_manager
@@ -285,9 +284,10 @@ def test_rdna4_mxfp4_experts_match_emulation(
     out = _run_moe(RDNA4Mxfp4W4A4Experts, True, *args)
     ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, *args)
 
-    assert calls == ([M] if M <= RDNA4_MXFP4_DECODE_MAX_TOKENS else [])
+    # The kernel runs batches of 1 to 64 tokens.
+    assert calls == ([M] if M <= 64 else [])
     assert out.abs().amax() > 0
-    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+    _assert_bitwise_equal(out, ref)
 
 
 @rdna4_only
@@ -306,7 +306,7 @@ def test_rdna4_mxfp4_experts_keep_w4a16_on_emulation(M, monkeypatch):
     ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, False, *args)
 
     assert calls == []
-    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+    _assert_bitwise_equal(out, ref)
 
 
 @rdna4_only
