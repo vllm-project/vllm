@@ -327,6 +327,10 @@ class SchedulerOutput:
     # the connector for finished transfers between steps.
     has_pending_kv_transfers: bool = False
 
+    # Whether this step finishes a KV-producer hand-off request, so EngineCore
+    # should drain it before launching the next step behind it.
+    has_finishing_kv_producer_req: bool = False
+
     # KV blocks the workers checksum this step, when KV checksums are enabled.
     kv_checksum_scheduled: KVChecksumScheduled | None = None
 
