@@ -7,6 +7,7 @@ from typing import ClassVar
 
 import torch
 
+from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import (
     VllmConfig,
@@ -19,7 +20,6 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
@@ -35,6 +35,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.utils import (
     split_decodes_prefills_and_extends,
@@ -46,6 +47,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayout,
     is_quantized_kv_cache,
 )
+
+logger = init_logger(__name__)
 
 _PARTITION_SIZE_ROCM = 256
 _CP_TOKENS_PER_ITER_ROCM = 32 * 1024
@@ -348,9 +351,6 @@ if current_platform.is_rocm():
         )
 
 
-logger = init_logger(__name__)
-
-
 @dataclass(slots=True)
 class AiterFlashAttentionDecodeMetadata:
     max_query_len: int
@@ -381,7 +381,7 @@ class AiterChunkSlidingWindowMetadata:
 
 @dataclass(slots=True)
 class AiterChunkContextMetadata:
-    workspace: torch.Tensor
+    workspace: torch.Tensor | None
     cu_seq_lens_chunk: torch.Tensor
     chunk_starts: torch.Tensor
     token_to_batch: torch.Tensor
@@ -625,11 +625,17 @@ class AiterFlashAttentionMetadataBuilder(
         # populated on first build() call.
         self.aot_sliding_window: tuple[int, int] | None = None
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        # build() reads extend lengths from seq_lens_cpu_upper_bound, which
+        # overshoots on async speculative rows; those rows must stay decodes.
+        assert self.reorder_batch_threshold is not None
+        assert self.reorder_batch_threshold >= max_decode_query_len(vllm_config)
 
         sliding_window_configs: set[tuple[int, int] | None] = set()
         kv_sharing_shape = None
         self._verify_kv_heads: int | None = None
         swa_tables_needed = False
+        fp8_query: list[bool] = []
+        windowed: list[bool] = []
         layers = get_layers_from_vllm_config(self.vllm_config, Attention)
         for name, layer in layers.items():
             if name not in layer_names:
@@ -639,6 +645,7 @@ class AiterFlashAttentionMetadataBuilder(
                 "with Aiter Flash Attention Impl."
             )
             sliding_window_configs.add(layer.impl.sliding_window)
+            windowed.append(layer.impl.sliding_window[0] != -1)
             if vllm_config.kernel_config.enable_jit_warmup:
                 _AITER_FA_EXTEND_KERNEL.register_warmup(
                     dtype=self.model_config.dtype,
@@ -653,6 +660,15 @@ class AiterFlashAttentionMetadataBuilder(
                 self._verify_kv_heads = layer.impl.num_kv_heads
             if layer.impl.sliding_window[0] != -1 and not layer.impl._fast_verify:
                 swa_tables_needed = True
+            # Per-head q scales are only known once the weights are loaded.
+            fp8_layer = layer.impl.use_fp8_extend_query
+            if fp8_layer and layer._q_scale.numel() != 1:
+                logger.info_once(
+                    "AITER FA: per-head q scales keep a BF16 query for prefill "
+                    "attention (attention_config.use_prefill_query_quantization)."
+                )
+                fp8_layer = False
+            fp8_query.append(fp8_layer)
             if (
                 layer.kv_sharing_target_layer_name is not None
                 or layer.kv_cache_update_bypass
@@ -666,6 +682,11 @@ class AiterFlashAttentionMetadataBuilder(
                     "Aiter Flash ATTENTION can only support one valid sliding window!"
                 )
                 self.aot_sliding_window = sliding_window_config
+
+        # Sliding-window layers extend through extend_for_sliding_window, which
+        # reads only swa_metadata. When every layer of this builder has a window,
+        # the chunked-context metadata is never read, so build() skips it.
+        self.all_layers_sliding_window = bool(windowed) and all(windowed)
 
         # Persistent so full CUDA graphs keep reading the same storage. Layers on
         # the `rocm_gqa_verify` kernels apply the window themselves.
@@ -694,10 +715,22 @@ class AiterFlashAttentionMetadataBuilder(
             )
         )
 
-        self.extend_workspace = torch.empty(
-            [2, _CP_TOKENS_PER_ITER_ROCM, self.num_heads_kv, self.headdim],
-            dtype=self.model_config.dtype,
-            device=device,
+        # When every layer of this KV-cache group prefills with an FP8 query
+        # over the paged cache, the chunked-context metadata and workspace of
+        # the BF16 path are unused. This is a conservative default: if the group
+        # also holds layers that keep the BF16 path (e.g. sliding-window layers
+        # sharing the group), the whole group keeps the BF16 prefill metadata
+        # and workspace, and its pure prefills keep the BF16 path, while its
+        # eligible layers' extends still take the FP8 call.
+        self.fp8_extend_query = bool(fp8_query) and all(fp8_query)
+        self.extend_workspace = (
+            None
+            if self.fp8_extend_query
+            else torch.empty(
+                [2, _CP_TOKENS_PER_ITER_ROCM, self.num_heads_kv, self.headdim],
+                dtype=self.model_config.dtype,
+                device=device,
+            )
         )
         self.k_scale: dict[str, torch.Tensor] | None = None
         self.v_scale: dict[str, torch.Tensor] | None = None
@@ -805,19 +838,29 @@ class AiterFlashAttentionMetadataBuilder(
             num_prefills,
             num_decode_tokens,
             num_extend_tokens,
-            _,
+            num_prefill_tokens,
         ) = split_ret
+        if (
+            self.fp8_extend_query
+            and num_prefills > 0
+            and common_attn_metadata.causal is True
+        ):
+            # The FP8 call reads the new tokens from the paged cache, so it
+            # covers pure prefills too. It is causal, so non-causal prefills
+            # keep the BF16 path.
+            num_extends += num_prefills
+            num_extend_tokens += num_prefill_tokens
+            num_prefills = 0
 
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
 
-        with gpu_sync_allowed():
-            # Only copy seq_lens to CPU when prefill or extend is present to avoid a
-            # blocking device→host transfer.
-            seq_lens = (
-                common_attn_metadata.seq_lens.cpu()
-                if num_prefills > 0 or num_extends > 0
-                else None
-            )
+        # Async speculative rows are always decodes (supports_spec_as_decode),
+        # so the bound is exact for the prefill and extend rows read here.
+        seq_lens = (
+            common_attn_metadata.seq_lens_cpu_upper_bound
+            if num_prefills > 0 or num_extends > 0
+            else None
+        )
 
         query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
 
@@ -943,10 +986,14 @@ class AiterFlashAttentionMetadataBuilder(
             # Split the workspace only among extends that have context to read.
             num_extends_with_context = max(int((computed_kv_lens > 0).sum()), 1)
             max_context_chunk = _CP_TOKENS_PER_ITER_ROCM // num_extends_with_context
-            num_chunks = cdiv(computed_kv_lens.max().item(), max_context_chunk)
+            num_chunks = (
+                0
+                if self.fp8_extend_query or self.all_layers_sliding_window
+                else cdiv(computed_kv_lens.max().item(), max_context_chunk)
+            )
 
             chunk_starts = (
-                torch.arange(num_chunks, dtype=torch.int32)
+                torch.arange(num_chunks, dtype=torch.int32, device="cpu")
                 .unsqueeze(1)
                 .expand(-1, num_extends)
                 * max_context_chunk
@@ -957,7 +1004,10 @@ class AiterFlashAttentionMetadataBuilder(
             chunk_seq_lens = chunk_ends - chunk_starts
             chunk_seq_lens.clamp_(min=0)  # [num_chunks, num_extends]
             cu_seq_lens_cpu = torch.zeros(
-                [num_chunks, num_extends + 1], dtype=torch.int32, pin_memory=True
+                [num_chunks, num_extends + 1],
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=True,
             )
             torch.cumsum(
                 chunk_seq_lens, dim=1, out=cu_seq_lens_cpu[:, 1:], dtype=torch.int32
@@ -968,12 +1018,15 @@ class AiterFlashAttentionMetadataBuilder(
                 cu_seq_lens_cpu[:, -1].max().item() if num_chunks > 0 else 0
             )
 
-            range_idx = torch.arange(max_cum_tokens, dtype=torch.int32)[None, None, :]
-            idx_to_batch_tensor = range_idx == cu_seq_lens_cpu[:, 1:][:, :, None]
-            idx_to_batch_tensor = idx_to_batch_tensor.sum(
-                dim=1
-            )  # [num_chunks, max_cum_tokens]
-            token_to_batch_tensor = torch.cumsum(idx_to_batch_tensor, dim=1)
+            # A token's row is the number of rows that end at or before it.
+            positions = torch.arange(
+                max_cum_tokens, dtype=torch.int32, device="cpu"
+            ).expand(num_chunks, -1)
+            token_to_batch_tensor = torch.searchsorted(
+                cu_seq_lens_cpu[:, 1:].contiguous(),
+                positions.contiguous(),
+                right=True,
+            )
 
             chunk_context_metadata = AiterChunkContextMetadata(
                 workspace=self.extend_workspace,
@@ -989,13 +1042,6 @@ class AiterFlashAttentionMetadataBuilder(
             query_start_loc_device = common_attn_metadata.query_start_loc[
                 num_decodes : num_decodes + num_extends + 1
             ]
-            seq_lens_device = common_attn_metadata.seq_lens[num_extends_slice]
-            cu_seq_lens = torch.zeros(
-                num_extends + 1, dtype=torch.int32, device=seq_lens_device.device
-            )
-            torch.cumsum(
-                seq_lens_device, dim=0, dtype=cu_seq_lens.dtype, out=cu_seq_lens[1:]
-            )
             extend_metadata = AiterFlashAttentionChunkPrefillMetadata(
                 max_query_len=query_lens_for_extend.max().item(),
                 max_seq_len=seq_lens[num_extends_slice].max().item(),
@@ -1197,6 +1243,38 @@ class AiterFlashAttentionImpl(AttentionImpl):
             sinks,
             self.logits_soft_cap,
         )
+        from vllm.platforms.rocm import get_cdna_version
+
+        # Prefill over the paged FP8 cache as one FP8 x FP8 unified_attention
+        # call instead of CK on the new tokens plus, for extends, the per-chunk
+        # gather/dequantize -> CK -> merge loop. Sliding-window layers keep the
+        # BF16 path: the window bounds their KV read.
+        vllm_config = get_current_vllm_config_or_none()
+        use_prefill_query_quantization = (
+            vllm_config is not None
+            and vllm_config.attention_config.use_prefill_query_quantization
+        )
+        self.use_fp8_extend_query = (
+            use_prefill_query_quantization
+            and kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and self.sliding_window[0] == -1
+            and alibi_slopes is None
+            and sinks is None
+            and not logits_soft_cap
+            and get_cdna_version() in (3, 4)
+            and not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+        )
+        if self.use_fp8_extend_query:
+            logger.info_once(
+                "AITER FA: FP8 query for prefill attention on full-attention "
+                "layers (attention_config.use_prefill_query_quantization)."
+            )
+        elif use_prefill_query_quantization:
+            logger.info_once(
+                "AITER FA: use_prefill_query_quantization is not used for "
+                "layers with a sliding window, ALiBi, sinks or soft cap; it "
+                "needs gfx942 or gfx950 and an FP8 KV cache in the default layout."
+            )
 
         if attn_type != AttentionType.DECODER:
             raise NotImplementedError(
@@ -1295,10 +1373,12 @@ class AiterFlashAttentionImpl(AttentionImpl):
         cu_seqlens_q: torch.Tensor,
         max_seqlen_q: int,
         max_seqlen_k: int,
+        seq_lens: torch.Tensor,
         block_table: torch.Tensor,
         slot_mapping: torch.Tensor,
         k_scale: torch.Tensor,
         v_scale: torch.Tensor,
+        q_scale: torch.Tensor,
     ):
         if self.sliding_window[0] != -1:
             self.extend_for_sliding_window(
@@ -1312,6 +1392,37 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 block_table,
                 k_scale,
                 v_scale,
+            )
+            return
+        if self.use_fp8_extend_query and q_scale.numel() == 1:
+            # The new tokens' K/V are already in the cache, so one causal call
+            # covers the cached prefix and the new tokens.
+            from aiter.ops.triton.unified_attention import unified_attention
+
+            num_tokens = query.shape[0]
+            query_fp8, _ = ops.scaled_fp8_quant(
+                query.reshape(num_tokens, -1), scale=q_scale
+            )
+            descale_shape = (seq_lens.shape[0], self.num_kv_heads)
+            unified_attention(
+                q=query_fp8.view(num_tokens, self.num_heads, self.head_size),
+                k=key_cache,
+                v=value_cache,
+                out=output,
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=max_seqlen_q,
+                seqused_k=seq_lens,
+                max_seqlen_k=max_seqlen_k,
+                softmax_scale=self.scale,
+                causal=True,
+                alibi_slopes=None,
+                window_size=self.sliding_window,
+                block_table=block_table,
+                softcap=0.0,
+                q_descale=q_scale.view(1),
+                k_descale=k_scale.expand(descale_shape),
+                v_descale=v_scale.expand(descale_shape),
+                sinks=None,
             )
             return
         out, lse = rocm_aiter_ops.flash_attn_varlen_func(
@@ -1340,6 +1451,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
         chunk_starts = chunk_context_metadata.chunk_starts
         token_to_batch = chunk_context_metadata.token_to_batch
         total_token_per_batch = chunk_context_metadata.total_token_per_batch
+        assert workspace is not None
         key_fetched, value_fetched = workspace[0], workspace[1]
         chunked_output = None
         chunked_lse = None
@@ -1544,6 +1656,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
             extend_outputs = output[extend_tokens_slice]
             k_scale = layer._k_scale
             v_scale = layer._v_scale
+            q_scale = layer._q_scale
             self.extend_forward(
                 attn_metadata=attn_metadata,
                 query=extend_queries,
@@ -1555,6 +1668,9 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 cu_seqlens_q=attn_metadata.extend_metadata.query_start_loc,
                 max_seqlen_q=attn_metadata.extend_metadata.max_query_len,
                 max_seqlen_k=attn_metadata.extend_metadata.max_seq_len,
+                seq_lens=attn_metadata.seq_lens[
+                    num_decodes : num_decodes + num_extends
+                ],
                 block_table=attn_metadata.block_table[
                     num_decodes : num_decodes + num_extends
                 ],
@@ -1563,6 +1679,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 ],
                 k_scale=k_scale,
                 v_scale=v_scale,
+                q_scale=q_scale,
             )
 
         # calculate for decodes
@@ -1937,6 +2054,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
         layer_slot_mapping: torch.Tensor,
         q_out_fp8: torch.Tensor | None = None,
         q_scale: torch.Tensor | None = None,
+        v_norm: bool = False,
     ):
         key_cache, value_cache = self._split_kv_cache(kv_cache)
         rocm_aiter_ops.do_qk_norm_rope_kvcache_update(
@@ -1962,6 +2080,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
             return_kv=True,
             q_out_fp8=q_out_fp8,
             q_scale=q_scale,
+            v_norm=v_norm,
         )
 
     def do_rope_and_kv_cache_update(

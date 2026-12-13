@@ -10,7 +10,7 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.cpu.swap_blocks_triton import (
+from vllm.v1.kv_offload.cpu.platforms.cuda import (
     MIN_N,
     THRESHOLD_BYTES,
     swap_blocks_batch,

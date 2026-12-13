@@ -11,7 +11,7 @@ from vllm.v1.kv_offload.cpu.load_path_autotune import (
     LoadPathAutotuneError,
     autotune_load_min_n,
 )
-from vllm.v1.kv_offload.cpu.swap_blocks_triton import MIN_N, THRESHOLD_BYTES
+from vllm.v1.kv_offload.cpu.platforms.cuda import MIN_N, THRESHOLD_BYTES
 
 BATCH_SIZES = load_path_autotune._BATCH_SIZES
 HOST = torch.zeros(1, dtype=torch.int8)

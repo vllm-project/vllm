@@ -11,12 +11,14 @@ import torch.nn.functional as F
 
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
     gdp_prefill,
     missing_gdp_kernels,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 from .utils import build, make_config
 
@@ -129,6 +131,68 @@ def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads):
     torch.accelerator.synchronize()
     torch.testing.assert_close(out.float(), expected, atol=2e-3, rtol=2e-2)
     torch.testing.assert_close(pool, expected_pool, atol=2e-4, rtol=2e-3)
+
+
+@pytest.mark.parametrize("drafts", [(3, 1, 0, 3), (0, 0)])
+def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts):
+    """Rows with fewer drafts than the MTP width (budget-trimmed, or none at all)
+    verify without a GPU-to-CPU sync and under graph capture; the replay
+    matches the eager result."""
+    mixer = _mixer(4).to(torch.bfloat16)
+    device = mixer.A_log.device
+    torch.manual_seed(5)
+    width, batch = 4, len(drafts)
+    lens = [d + 1 for d in drafts]
+    tokens, slots = sum(lens), batch * width + 1
+    conv_len = mixer.conv_kernel_size - 1 + width - 1
+    conv = torch.randn(slots, conv_len, mixer.conv_dim, device=device).bfloat16()
+    conv = conv.transpose(-1, -2).contiguous() if is_conv_state_dim_first() else conv
+    conv_view = conv if is_conv_state_dim_first() else conv.transpose(-1, -2)
+    ssm = torch.randn(slots, mixer.num_heads, VALUE, KEY, device=device) * 0.1
+    metadata = GDNAttentionMetadata(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=batch,
+        num_spec_decode_tokens=tokens,
+        num_actual_tokens=tokens,
+        spec_query_start_loc=torch.tensor([0, *lens], device=device)
+        .cumsum(0)
+        .to(torch.int32),
+        spec_state_indices_tensor=torch.arange(
+            1, slots, device=device, dtype=torch.int32
+        ).view(batch, width),
+        num_accepted_tokens=torch.ones(batch, device=device, dtype=torch.int32),
+    )
+    vkq = torch.randn(tokens, mixer.conv_dim, device=device).bfloat16()
+    b = torch.randn(tokens, mixer.num_householder * mixer.num_heads, device=device)
+    a = torch.randn(tokens, mixer.num_heads, device=device).bfloat16()
+    weights = mixer.conv1d.weight.view(mixer.conv1d.weight.size(0), -1)
+    # The branch updates both states, and the conv writes its output over vkq.
+    original = [t.clone() for t in (conv, ssm, vkq)]
+
+    def run():
+        return mixer._spec_branch(
+            metadata, vkq, b.bfloat16(), a, weights, conv_view, ssm
+        )
+
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        eager = run().clone()
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    eager_states = conv.clone(), ssm.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    for t, saved in zip((conv, ssm, vkq), original):
+        t.copy_(saved)
+    graph.replay()
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(captured, eager, atol=0, rtol=0)
+    torch.testing.assert_close(conv, eager_states[0], atol=0, rtol=0)
+    torch.testing.assert_close(ssm, eager_states[1], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("heads", [4, 24])

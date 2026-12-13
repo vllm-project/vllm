@@ -6,8 +6,8 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
-from vllm.v1.kv_offload.cpu import swap_blocks_triton
-from vllm.v1.kv_offload.cpu.swap_blocks_triton import swap_blocks_batch
+from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
+from vllm.v1.kv_offload.cpu.platforms.cuda import swap_blocks_batch
 
 
 def _addrs(buffers: list[torch.Tensor]) -> torch.Tensor:
@@ -35,7 +35,7 @@ def test_triton_swap_copies_source_bytes():
 def test_batches_below_min_n_use_dma(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = []
     monkeypatch.setattr(
-        swap_blocks_triton.ops,
+        cuda_module.ops,
         "swap_blocks_batch",
         lambda *args, **kwargs: calls.append(args[0].numel()),
     )
