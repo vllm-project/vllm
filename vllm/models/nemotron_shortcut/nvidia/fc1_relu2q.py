@@ -12,8 +12,8 @@ compiles it, x 16, NaN-propagating max with 0, square, BF16) and its NVFP4 recip
 the FP4 bytes and the 128x4-swizzled scale factors (zero on the padding rows). Same output bytes.
 
 Per call it uses the tactic the plain call uses (FlashInfer's untuned SM100 choice for the shape). Calls
-whose tactic is split-K or swap_ab (another accumulation order / layout), a kernel that fails to compile,
-or shapes outside the kernel's rules run the two kernels instead.
+whose tactic is split-K or swap_ab (another accumulation order / layout), or shapes outside the kernel's
+rules, run the two kernels instead. A tactic of another format or a kernel that fails to compile raises.
 
 The kernel is adapted from FlashInfer v0.7.6.post1 and imports FlashInfer's internals directly, so a
 FlashInfer release that moves or renames them fails when the model is built. A release that changes the GEMM
@@ -42,7 +42,7 @@ _KERNEL_MODULE = (
 
 _installed = False
 _PLANS: dict = {}  # (m, n, k, device index) -> compiled kernel, or None (fallback)
-_COMPILED: dict = {}  # (tactic, l2 policy, device index) -> compiled kernel, or None (failed)
+_COMPILED: dict = {}  # (tactic, l2 policy, device index) -> compiled kernel
 _MISSING = object()
 _WARM_M_MAX = 0  # plan + compile M in [1, _WARM_M_MAX] at the first call per shape; 0: compile on first use
 _WARM_SRC = ""
@@ -99,13 +99,11 @@ def install() -> bool:
 def usable(up_proj, down_proj) -> bool:
     """up_proj is a bias-free ModelOpt NVFP4 linear on FlashInfer's CuTe-DSL kernel with the default format
     hooks, and down_proj takes a pre-quantized NVFP4 input (checked by the caller: relu2_quant_ok)."""
-    try:
-        from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
-            FlashInferCuteDslNvFp4LinearKernel,
-        )
-        from vllm.model_executor.layers.quantization.modelopt import FormatScheme
-    except Exception:  # noqa: BLE001
-        return False
+    from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
+        FlashInferCuteDslNvFp4LinearKernel,
+    )
+    from vllm.model_executor.layers.quantization.modelopt import FormatScheme
+
     qm = getattr(up_proj, "quant_method", None)
     kernel = getattr(qm, "kernel", None)
     fmt = getattr(qm, "fmt", None)
@@ -147,64 +145,49 @@ def _compile(tactic, l2: str | None, dev: int):
     K = importlib.import_module(_KERNEL_MODULE)
     mma_tiler_mn, cluster_shape_mn, _, use_prefetch, _, slot = tactic
     t0 = time.perf_counter()
-    try:
-        gemm = K.NemotronShortcutFc1Relu2QGemmKernel(
-            16,
-            mma_tiler_mn,
-            cluster_shape_mn,
-            use_prefetch,
-            True,
-            None,
-            mma_inst_tile_k=slot or 4,
-            a_l2_evict_first=l2 == "a_ef",
-            b_l2_evict_first=l2 == "b_ef",
-            a_l2_evict_last=l2 == "ab_el",
-            b_l2_evict_last=l2 == "ab_el",
-        )
-        mac = get_max_active_clusters(cluster_shape_mn[0] * cluster_shape_mn[1])
-        sym_m, sym_k, sym_n, sym_nh, sym_s = (cute.sym_int() for _ in range(5))
-        fake = cute.runtime.make_fake_compact_tensor
-        a_fake = fake(
-            cutlass.Uint8, (sym_m, sym_k), stride_order=(1, 0), assumed_align=32
-        )
-        b_fake = fake(
-            cutlass.Uint8, (sym_n, sym_k), stride_order=(1, 0), assumed_align=32
-        )
-        q_fake = fake(
-            cutlass.Uint8, (sym_m, sym_nh), stride_order=(1, 0), assumed_align=16
-        )
-        a_sf_ptr = make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, 16)
-        b_sf_ptr = make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, 16)
-        alpha_fake = fake(cutlass.Float32, (1,), assumed_align=4)
-        sfo_fake = fake(cutlass.Uint8, (sym_s,), assumed_align=16)
-        gs_fake = fake(cutlass.Float32, (1,), assumed_align=4)
-        stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-        compiled = cute.compile(
-            gemm.nemotron_shortcut_wrapper,
-            a_fake,
-            b_fake,
-            q_fake,
-            1,
-            1,
-            1,
-            1,
-            a_sf_ptr,
-            b_sf_ptr,
-            alpha_fake,
-            sfo_fake,
-            gs_fake,
-            mac,
-            stream_fake,
-            options="--opt-level 2 --enable-tvm-ffi",
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "fused fc1 + relu2 + quant: compile failed for tactic %s (l2 %s): %r; these calls stay unfused",
-            tactic,
-            l2,
-            e,
-        )
-        compiled = None
+    gemm = K.NemotronShortcutFc1Relu2QGemmKernel(
+        16,
+        mma_tiler_mn,
+        cluster_shape_mn,
+        use_prefetch,
+        True,
+        None,
+        mma_inst_tile_k=slot or 4,
+        a_l2_evict_first=l2 == "a_ef",
+        b_l2_evict_first=l2 == "b_ef",
+        a_l2_evict_last=l2 == "ab_el",
+        b_l2_evict_last=l2 == "ab_el",
+    )
+    mac = get_max_active_clusters(cluster_shape_mn[0] * cluster_shape_mn[1])
+    sym_m, sym_k, sym_n, sym_nh, sym_s = (cute.sym_int() for _ in range(5))
+    fake = cute.runtime.make_fake_compact_tensor
+    a_fake = fake(cutlass.Uint8, (sym_m, sym_k), stride_order=(1, 0), assumed_align=32)
+    b_fake = fake(cutlass.Uint8, (sym_n, sym_k), stride_order=(1, 0), assumed_align=32)
+    q_fake = fake(cutlass.Uint8, (sym_m, sym_nh), stride_order=(1, 0), assumed_align=16)
+    a_sf_ptr = make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, 16)
+    b_sf_ptr = make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, 16)
+    alpha_fake = fake(cutlass.Float32, (1,), assumed_align=4)
+    sfo_fake = fake(cutlass.Uint8, (sym_s,), assumed_align=16)
+    gs_fake = fake(cutlass.Float32, (1,), assumed_align=4)
+    stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    compiled = cute.compile(
+        gemm.nemotron_shortcut_wrapper,
+        a_fake,
+        b_fake,
+        q_fake,
+        1,
+        1,
+        1,
+        1,
+        a_sf_ptr,
+        b_sf_ptr,
+        alpha_fake,
+        sfo_fake,
+        gs_fake,
+        mac,
+        stream_fake,
+        options="--opt-level 2 --enable-tvm-ffi",
+    )
     _COMPILED[key] = compiled
     if not _IN_WARM:
         logger.log(
@@ -224,10 +207,13 @@ def _plan_one(m: int, n: int, k: int, device: torch.device):
     from flashinfer.gemm.gemm_mm_fp4_cute_dsl import mm_fp4_l2_policy
 
     tac, why = _tactic(m, n, k, device)
-    compiled, l2 = None, None
     if not (isinstance(tac, tuple) and len(tac) == 6):
-        why = f"{why}: unexpected tactic"
-    elif tac[4] != "sm100":  # split-K ("sm100sk") or another kernel family
+        raise RuntimeError(
+            f"fused fc1 + relu2 + quant: FlashInfer's {why} tactic {tac!r} for "
+            f"M {m} N {n} K {k} is not the 6-tuple the kernel was adapted for"
+        )
+    compiled, l2 = None, None
+    if tac[4] != "sm100":  # split-K ("sm100sk") or another kernel family
         why = f"{why}: kernel {tac[4]} (fallback)"
     elif tac[2]:
         why = f"{why}: swap_ab (fallback)"
@@ -236,8 +222,6 @@ def _plan_one(m: int, n: int, k: int, device: torch.device):
     else:
         l2 = mm_fp4_l2_policy(m, tac[0], False, "sm100")
         compiled = _compile(tac, l2, device.index)
-        if compiled is None:
-            why = f"{why}: compile failed (fallback)"
     return compiled, tac, l2, why
 
 
@@ -277,7 +261,7 @@ def _warm(n: int, k: int, device: torch.device) -> None:
     n_fused = sum(hi - lo for lo, hi, _, _, fused, _ in runs if fused)
     logger.info(
         "fused fc1 + relu2 + quant: precompiled %d plans for N %d K %d on device %s (M 1..%d: %s): %d fused, %d unfused, "
-        "%d M ranges, %d kernels in use, %d compiled now (%d failed) in %.1f s",
+        "%d M ranges, %d kernels in use, %d compiled now in %.1f s",
         _WARM_M_MAX,
         n,
         k,
@@ -289,7 +273,6 @@ def _warm(n: int, k: int, device: torch.device) -> None:
         len(runs),
         len({(r[2], r[3]) for r in runs if r[4]}),
         len(new),
-        sum(_COMPILED[key] is None for key in new),
         time.perf_counter() - t0,
     )
 

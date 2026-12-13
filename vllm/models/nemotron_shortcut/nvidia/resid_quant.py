@@ -55,6 +55,15 @@ from typing import Any, NamedTuple
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation as _QuantizedActivation,
+)
+from vllm.model_executor.layers.fusion.quant_activation import (
+    get_input_quant_key as _get_input_quant_key,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kNvfp4Dynamic as _kNvfp4Dynamic,
+)
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
 
@@ -62,20 +71,6 @@ from . import resid_fast as _rf
 
 logger = init_logger(__name__)
 
-try:  # model glue only; the kernels need just torch + triton_utils
-    from vllm.model_executor.layers.fusion.quant_activation import (
-        QuantizedActivation as _QuantizedActivation,
-    )
-    from vllm.model_executor.layers.fusion.quant_activation import (
-        get_input_quant_key as _get_input_quant_key,
-    )
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kNvfp4Dynamic as _kNvfp4Dynamic,
-    )
-except Exception:  # pragma: no cover - standalone kernel tests
-    _QuantizedActivation = None  # type: ignore[misc,assignment]
-    _get_input_quant_key = None  # type: ignore[assignment]
-    _kNvfp4Dynamic = None  # type: ignore[assignment]
 
 # The boundary kernel's register cap where it holds two residual writes (the
 # MoE end, without PDL): two CTAs per SM instead of one.
@@ -1131,7 +1126,7 @@ def nvfp4_input_ok(linear) -> bool:
     input_quant_key, the same swizzled 128x4 layout as scaled_fp4_quant) with
     an unpadded K and no bias. Evaluated outside tracing (at module init: the
     key is exposed in create_weights)."""
-    if _kNvfp4Dynamic is None or _get_input_quant_key is None or linear is None:
+    if linear is None:
         return False
     if getattr(linear, "bias", None) is not None:
         return False
@@ -1146,12 +1141,7 @@ def fp8_static_input_ok(linear) -> bool:
     FP8 input whose GEMM takes its scale from layer.input_scale."""
     import vllm.envs as envs
 
-    if (
-        envs.VLLM_BATCH_INVARIANT
-        or _rf._kFp8StaticTensorSym is None
-        or _get_input_quant_key is None
-        or linear is None
-    ):
+    if envs.VLLM_BATCH_INVARIANT or linear is None:
         return False
     if _get_input_quant_key(linear) != _rf._kFp8StaticTensorSym:
         return False
@@ -1167,7 +1157,6 @@ def quantized(q: torch.Tensor, sf: torch.Tensor) -> Any:
     """NVFP4 data + swizzled scale factors as the QuantizedActivation an NVFP4
     linear consumes (bf16 [T, 2 * q.shape[1]] before quantization)."""
     # Only called where nvfp4_input_ok held, which needs the model glue.
-    assert _QuantizedActivation is not None and _kNvfp4Dynamic is not None
     return _QuantizedActivation(
         data=q,
         scale=sf.view(torch.float8_e4m3fn),
@@ -1180,10 +1169,11 @@ def quantized(q: torch.Tensor, sf: torch.Tensor) -> Any:
 def _native(op) -> bool:
     # The fused kernels transcribe the compiled native forward; a CustomOp
     # dispatched to its CUDA kernel computes differently.
-    try:
-        return not (getattr(op, "_enforce_enable", False) or op.enabled())
-    except Exception:  # pragma: no cover - not a CustomOp / no config
-        return False
+    from vllm.model_executor.custom_op import CustomOp
+
+    return isinstance(op, CustomOp) and not (
+        getattr(op, "_enforce_enable", False) or op.enabled()
+    )
 
 
 def relu2_quant_ok(act, down_proj) -> bool:
@@ -1469,10 +1459,7 @@ def fc2_q8_ok(norm, projection) -> bool:
 
     if not isinstance(norm, RMSNorm) or not fp8_static_input_ok(projection):
         return False
-    try:
-        has_op = hasattr(torch.ops._C, "rms_norm_static_fp8_quant")
-    except Exception:  # pragma: no cover - no _C extension
-        has_op = False
+    has_op = hasattr(torch.ops._C, "rms_norm_static_fp8_quant")
     return (
         has_op
         and current_platform.is_cuda()
@@ -1503,7 +1490,6 @@ def fc2_norm_quant_project(
     input (as the FP8 routed read)."""
     s = projection.input_scale
     # Only used where fp8_static_input_ok held, which needs the model glue.
-    assert _QuantizedActivation is not None and _rf._kFp8StaticTensorSym is not None
     q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
     torch.ops._C.rms_norm_static_fp8_quant(
         q, x, norm.weight.data, sc, norm.variance_epsilon

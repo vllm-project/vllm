@@ -43,20 +43,14 @@ from typing import Any, NamedTuple
 
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation as _QuantizedActivation,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8StaticTensorSym as _kFp8StaticTensorSym,
+)
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
-
-try:  # model glue only; the kernels / resid_fused need just torch + triton_utils
-    from vllm.model_executor.layers.fusion.quant_activation import (
-        QuantizedActivation as _QuantizedActivation,
-    )
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kFp8StaticTensorSym as _kFp8StaticTensorSym,
-    )
-except Exception:  # pragma: no cover - standalone kernel tests
-    _QuantizedActivation = None  # type: ignore[misc,assignment]
-    _kFp8StaticTensorSym = None  # type: ignore[assignment]
-
 
 # Inductor's autotuned R0_BLOCK of the kernels this path replaces (identical in
 # every cached compile checked): 1024 everywhere except
@@ -1261,7 +1255,7 @@ def _fp8_prequant_ok(layer) -> bool:
         get_input_quant_key,
     )
 
-    if envs.VLLM_BATCH_INVARIANT or _kFp8StaticTensorSym is None:
+    if envs.VLLM_BATCH_INVARIANT:
         return False
     attn = getattr(layer, "self_attn", None)
     indexer = getattr(attn, "indexer", None)
@@ -1397,7 +1391,6 @@ def _sdsa_prequant_projections(layer, q):
     """NemotronShortcutSparseAttention.project with pre-quantized FP8 inputs:
     (qkv, indexer_q, indexer_k), as forward_projected takes them."""
     # Only reached after _fp8_prequant_ok, which needs the model glue imported.
-    assert _QuantizedActivation is not None and _kFp8StaticTensorSym is not None
     outs = []
     for lin, data in zip(_fp8_linears(layer), q):
         qa = _QuantizedActivation(

@@ -673,9 +673,7 @@ _NVFP4_MAX_GROUPS = 256
 # Prefill takes 256-row launches, those of the earlier per-row conversion, so
 # its outputs are bit-identical to it. A decode conversion launch's rows attend
 # in one launch, in trtllm-gen's own configuration for that many rows (one CTA
-# per row once they fill the GPU, no KV split); a layer whose such launch
-# FlashInfer refuses takes 32-row launches from then on.
-_NVFP4_DECODE_FMHA_ROWS = 32
+# per row once they fill the GPU, no KV split).
 _NVFP4_PREFILL_FMHA_ROWS = 256
 # Conversion launch tuning (tokens per program, warps); no numerical effect.
 _NVFP4_CONVERT_TOKENS = 16
@@ -876,9 +874,6 @@ class SdsaAttentionImpl(AttentionImpl):
         # takes a bit per possible key.
         self.max_keys = vllm_config.model_config.max_model_len + drafts + 1
         self.decode_rows = 1 + drafts
-        # Rows per FMHA launch over a decode conversion launch's FP8 rows; 0:
-        # all of them in one launch, in trtllm-gen's own configuration.
-        self.decode_fmha_rows = 0
         # NVFP4 decode rows attend straight from the cache (nvfp4_native.py).
         # Its limits are checked here, once: a layer outside them raises.
         self.nvfp4_native = self.nvfp4_kv
@@ -1197,23 +1192,8 @@ class SdsaAttentionImpl(AttentionImpl):
 
         def decode_attention(tokens, tables, lengths) -> None:
             """converted_attention over a decode conversion launch's rows, in
-            launches of self.decode_fmha_rows rows; 0 is one launch, and if
-            FlashInfer refuses it (before launching), this layer takes
-            _NVFP4_DECODE_FMHA_ROWS-row launches from then on."""
-            if not self.decode_fmha_rows:
-                try:
-                    converted_attention(tokens, tables, lengths, 0)
-                    return
-                except (RuntimeError, ValueError) as e:
-                    logger.warning(
-                        "SDSA NVFP4 decode: one FMHA launch of %d rows failed (%s); "
-                        "this layer takes launches of %d rows from now on",
-                        len(lengths),
-                        e,
-                        _NVFP4_DECODE_FMHA_ROWS,
-                    )
-                    self.decode_fmha_rows = _NVFP4_DECODE_FMHA_ROWS
-            converted_attention(tokens, tables, lengths, self.decode_fmha_rows)
+            one launch."""
+            converted_attention(tokens, tables, lengths, 0)
 
         def nvfp4_prefill(plan, kv, scales, first_token, sizes) -> None:
             """NVFP4 prefill core for `plan`'s tokens (the step's tokens from
@@ -1348,11 +1328,10 @@ class SdsaAttentionImpl(AttentionImpl):
             union = rows_per_request > 1 and requests >= _NVFP4_UNION_MIN_DECODES
             logger.info_once(
                 "SDSA NVFP4 decode: %s conversion (%d+ requests x %d rows), "
-                "FMHA launches of %s rows",
+                "one FMHA launch per conversion launch",
                 "union (once per request)" if union else "per-row",
                 _NVFP4_UNION_MIN_DECODES if union else 1,
                 rows_per_request,
-                self.decode_fmha_rows or "all",
             )
             if union:
                 # Each request's selected keys once: its rows overlap.
