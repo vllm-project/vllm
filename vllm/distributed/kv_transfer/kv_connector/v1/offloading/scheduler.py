@@ -55,6 +55,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingManager,
     OffloadingSpec,
     OffloadKey,
+    OffloadPolicy,
     PrepareStoreOutput,
     ReqContext,
     RequestOffloadingContext,
@@ -978,6 +979,15 @@ class OffloadingConnectorScheduler:
         except Exception:
             del self._req_status[request.request_id]
             raise
+        if (
+            self.access_mode.can_write
+            and req_status.offloading_context.policy == OffloadPolicy.REQUEST_LEVEL
+            and StoreTrigger.ON_COMPUTE not in self._store_handlers
+        ):
+            logger.warning_once(
+                "OffloadPolicy.REQUEST_LEVEL requires store_trigger='on_compute'; "
+                "non-preempted blocks will not be stored."
+            )
         self._events_tracker.on_new_request(request, self.config.kv_group_configs)
 
     def get_num_new_matched_tokens(
