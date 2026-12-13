@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Renders `/inference/v1/generate` sample logprobs from `FlatLogprobs`
 engine rows without a Python object per entry: the same JSON values as
-`ServingTokens._create_tokens_logprobs` + `JSONResponse` (orjson may write a
+`ServingTokens._create_tokens_logprobs` + `JSONResponse` (meteorjson may write a
 float in other notation, e.g. `-0.00001` for `-1e-05`)."""
 
 import asyncio
@@ -12,8 +12,8 @@ import secrets
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import meteorjson
 import numpy as np
-import orjson
 
 from vllm.logprobs import FlatLogprobs
 
@@ -139,7 +139,7 @@ async def _render_tokens_logprobs(
             logprobs[start : start + rows], value_src, axis=1
         ).astype(np.float64)
         values = np.where(np.isnan(values), -9999.0, np.maximum(values, -9999.0))
-        # orjson would write inf as null; the per-entry path rejects it.
+        # meteorjson would write inf as null; the per-entry path rejects it.
         if not np.isfinite(values).all():
             return None
         sampled_ranks = np.where(has_dup, dup_col, engine_ranks[start : start + rows])
@@ -147,7 +147,9 @@ async def _render_tokens_logprobs(
         # Per row: lead, value and rank of the content entry, of the first
         # top entry and of each further one, then the row end, in one object
         # array (per-row lists would be GC-tracked).
-        encoded = orjson.dumps(values.ravel(), option=orjson.OPT_SERIALIZE_NUMPY)
+        encoded = meteorjson.dumps(
+            values.ravel(), option=meteorjson.OPT_SERIALIZE_NUMPY
+        )
         floats = _object_array(encoded[1:-1].split(b",")).reshape(rows, num_slots)
         sampled_rank_pieces = _object_array(_rank_pieces(sampled_ranks.tolist()))
         out = np.empty((rows, 3 * (num_slots + 1) + 1), dtype=object)

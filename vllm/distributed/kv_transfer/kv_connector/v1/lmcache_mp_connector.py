@@ -58,7 +58,6 @@ except ImportError:
 
 import torch
 import zmq
-from lmcache.banner import print_banner_once
 from lmcache.integration.vllm.experimental import dispatch
 from lmcache.integration.vllm.kv_cache_group_edits import (
     apply_kv_cache_group_edits,
@@ -91,8 +90,6 @@ from lmcache.integration.vllm.mp_server_launcher import (
 from lmcache.integration.vllm.utils import (
     vllm_layout_hints,
 )
-from lmcache.utils import CacheRemoveEvent
-from lmcache.utils import init_logger as lmcache_init_logger
 from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
 
 from vllm.v1.attention.backend import AttentionMetadata
@@ -100,6 +97,27 @@ from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
+
+try:
+    from lmcache.v1.common.banner import print_banner_once
+except ModuleNotFoundError as exc:
+    if exc.name != "lmcache.v1.common.banner":
+        raise
+    from lmcache.banner import print_banner_once
+
+try:
+    from lmcache.v1.common.logging import init_logger as lmcache_init_logger
+except ModuleNotFoundError as exc:
+    if exc.name != "lmcache.v1.common.logging":
+        raise
+    from lmcache.utils import init_logger as lmcache_init_logger
+
+try:
+    from lmcache.v1.common.utils import CacheRemoveEvent
+except ImportError as exc:
+    if exc.name != "lmcache.v1.common.utils":
+        raise
+    from lmcache.utils import CacheRemoveEvent
 
 try:
     from lmcache.integration.vllm.vllm_multi_process_adapter import (

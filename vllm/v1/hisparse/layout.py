@@ -10,9 +10,9 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
+    HiSparseDeviceManager,
+    HiSparseHostManager,
     HiSparseHotManager,
-    HiSparseResidentManager,
-    HiSparseSourceManager,
 )
 from vllm.v1.hisparse.runtime import (
     ResolvedHiSparseConfig,
@@ -40,15 +40,15 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 logger = init_logger(__name__)
 
 HISPARSE_HOT_SUFFIX = ".hisparse_hot"
-HISPARSE_RESIDENT_SUFFIX = ".hisparse_resident"
+HISPARSE_DEVICE_SUFFIX = ".hisparse_device"
 # DeepGEMM reads indexer pages through TMA.
 _INDEXER_PAGE_ALIGNMENT = 16
 
 
 @dataclass(frozen=True, slots=True)
 class HiSparseLayout:
-    source_group: KVCacheGroup
-    device_groups: list[KVCacheGroup]
+    host_group: KVCacheGroup
+    device_pool_groups: list[KVCacheGroup]
     host_num_blocks: int
     host_block_stride: int
     shared_host_pool: bool
@@ -58,10 +58,10 @@ def _is_sparse_spec(spec: KVCacheSpec) -> bool:
     return isinstance(spec, AttentionSpec) and spec.cache_role is not None
 
 
-def get_hisparse_source_layers(
+def get_hisparse_layers(
     layer_configs: dict[str, KVCacheLayerConfig],
 ) -> dict[str, KVCacheLayerConfig]:
-    """The layers participating in HiSparse as a sparse source or indexer."""
+    """The sparse attention and indexer layers HiSparse manages."""
     if any(
         isinstance(lc.spec, MLAAttentionSpec) and lc.spec.model_version == "deepseek_v4"
         for lc in layer_configs.values()
@@ -77,15 +77,15 @@ def get_hisparse_source_layers(
 def get_hisparse_kv_cache_groups(
     vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
 ) -> list[KVCacheGroup] | None:
-    """The groups HiSparse allocates: the host source group, then the GPU
-    groups sharing one device pool. Derived resident/hot specs in
+    """The groups HiSparse allocates: the host group, then the GPU
+    groups sharing one device pool. Derived device/hot specs in
     `layer_configs` (see `resolve_hisparse_specs`) are laid out again
     from the attention specs they belong to."""
     attention_config = getattr(vllm_config, "attention_config", None)
     if attention_config is None or attention_config.hisparse_config is None:
         return None
 
-    sparse_layers = get_hisparse_source_layers(layer_configs)
+    sparse_layers = get_hisparse_layers(layer_configs)
     other_specs = {
         name: lc
         for name, lc in layer_configs.items()
@@ -161,7 +161,7 @@ def _partition_hisparse_specs(
     if not all(_is_sparse_spec(spec) for spec in specs.values()):
         raise ValueError("HiSparse requires sparse attention cache specs.")
 
-    source_specs = {
+    host_specs = {
         name: spec
         for name, spec in specs.items()
         if isinstance(spec, AttentionSpec) and spec.cache_role is SparseCacheRole.SPARSE
@@ -172,21 +172,21 @@ def _partition_hisparse_specs(
         if isinstance(spec, MLAAttentionSpec)
         and spec.cache_role is SparseCacheRole.INDEXER
     }
-    if not source_specs or not indexer_specs:
+    if not host_specs or not indexer_specs:
         raise ValueError("HiSparse requires sparse attention and indexer cache specs.")
-    return source_specs, indexer_specs
+    return host_specs, indexer_specs
 
 
 def get_hisparse_page_layer_configs(
     vllm_config: VllmConfig, sparse_layers: dict[str, KVCacheLayerConfig]
 ) -> dict[str, KVCacheLayerConfig]:
-    """The resident and hot layers HiSparse derives from its source layers.
+    """The device and hot layers HiSparse derives from its host layers.
     They are per-layer, so they don't depend on the KV cache layout that
     groups them."""
-    source_specs, _ = _partition_hisparse_specs(
+    host_specs, _ = _partition_hisparse_specs(
         {name: lc.spec for name, lc in sparse_layers.items()}
     )
-    block_sizes = {spec.block_size for spec in source_specs.values()}
+    block_sizes = {spec.block_size for spec in host_specs.values()}
     if len(block_sizes) != 1:
         raise ValueError("HiSparse requires one resolved GPU block size.")
     gpu_block_size = block_sizes.pop()
@@ -196,19 +196,19 @@ def get_hisparse_page_layer_configs(
             spec.topk_buffer_width
             if spec.topk_buffer_width is not None
             else vllm_config.model_config.hf_text_config.index_topk
-            for spec in source_specs.values()
+            for spec in host_specs.values()
         ),
         gpu_block_size,
     )
     assert config is not None
-    resident_manager = HiSparseResidentManager.config()
+    device_manager = HiSparseDeviceManager.config()
     hot_manager = HiSparseHotManager.config(
         blocks_per_request=cdiv(config.device_buffer_size, gpu_block_size)
     )
     layer_configs: dict[str, KVCacheLayerConfig] = {}
-    for name, spec in source_specs.items():
-        layer_configs[f"{name}{HISPARSE_RESIDENT_SUFFIX}"] = KVCacheLayerConfig(
-            resident_manager,
+    for name, spec in host_specs.items():
+        layer_configs[f"{name}{HISPARSE_DEVICE_SUFFIX}"] = KVCacheLayerConfig(
+            device_manager,
             HiSparsePageSpec(block_size=gpu_block_size, page_size=spec.page_size_bytes),
         )
         layer_configs[f"{name}{HISPARSE_HOT_SUFFIX}"] = KVCacheLayerConfig(
@@ -229,7 +229,7 @@ def _fill_hisparse_groups(
     block_bytes: int,
     spread_indexer_pages: bool = False,
 ) -> list[KVCacheGroup]:
-    source_specs, indexer_specs = _partition_hisparse_specs(
+    host_specs, indexer_specs = _partition_hisparse_specs(
         {name: lc.spec for name, lc in sparse_layers.items()}
     )
     page_layer_configs = get_hisparse_page_layer_configs(vllm_config, sparse_layers)
@@ -264,12 +264,12 @@ def _fill_hisparse_groups(
 
     hot_group_page_limit = max(block_bytes, indexer_group.page_size_bytes)
     hot_units: list[list[tuple[str, AttentionSpec]]] = []
-    for layer_name, layer_spec in source_specs.items():
+    for layer_name, layer_spec in host_specs.items():
         if layer_spec.is_index_group_leader or not hot_units:
             hot_units.append([])
         hot_units[-1].append((layer_name, layer_spec))
 
-    resident_groups: list[KVCacheGroup] = []
+    device_groups: list[KVCacheGroup] = []
     hot_groups: list[KVCacheGroup] = []
 
     def append_hot_group(layers: list[tuple[str, AttentionSpec]]) -> None:
@@ -286,7 +286,7 @@ def _fill_hisparse_groups(
                 f"got {alignments}."
             )
         for suffix, groups in (
-            (HISPARSE_RESIDENT_SUFFIX, resident_groups),
+            (HISPARSE_DEVICE_SUFFIX, device_groups),
             (HISPARSE_HOT_SUFFIX, hot_groups),
         ):
             groups.append(
@@ -312,23 +312,23 @@ def _fill_hisparse_groups(
     if current:
         append_hot_group(current)
 
-    source_group = KVCacheGroup.from_layers(
+    host_group = KVCacheGroup.from_layers(
         {
             name: replace(
                 sparse_layers[name],
                 manager_config=ManagerConfig(
-                    HiSparseSourceManager, sparse_layers[name].manager_config.params
+                    HiSparseHostManager, sparse_layers[name].manager_config.params
                 ),
             )
-            for name in source_specs
+            for name in host_specs
         },
         host_resident=True,
         enable_kv_transfer=True,
     )
     return [
-        source_group,
+        host_group,
         indexer_group,
-        *resident_groups,
+        *device_groups,
         *hot_groups,
         *regular_groups,
     ]
@@ -340,32 +340,30 @@ def create_hisparse_layout(
     host_budget: int,
 ) -> HiSparseLayout:
     """Size the host pool for groups laid out by `get_hisparse_kv_cache_groups`."""
-    (source_group,) = [group for group in groups if group.host_resident]
-    gqa_source_specs = [
+    (host_group,) = [group for group in groups if group.host_resident]
+    gqa_host_specs = [
         spec
-        for spec in source_group.kv_cache_specs.values()
+        for spec in host_group.kv_cache_specs.values()
         if not isinstance(spec, MLAAttentionSpec)
     ]
-    shared_host_pool = not gqa_source_specs and use_shared_hisparse_host_pool(
-        vllm_config
-    )
+    shared_host_pool = not gqa_host_specs and use_shared_hisparse_host_pool(vllm_config)
     host_block_stride = get_hisparse_host_block_stride(
-        source_group.page_size_bytes,
+        host_group.page_size_bytes,
         use_shared_host_pool=shared_host_pool,
     )
     logical_block_bytes = host_block_stride
-    if gqa_source_specs:
+    if gqa_host_specs:
         total_num_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
         logical_block_bytes = sum(
             spec.num_states * total_num_kv_heads * spec.state_content_size_bytes
-            for spec in gqa_source_specs
+            for spec in gqa_host_specs
         )
     host_num_blocks = host_budget // logical_block_bytes
     if host_num_blocks <= 0:
         raise ValueError("HiSparse has no allocatable host blocks.")
     # Every computed page needs a host block, so one request at max_model_len
     # must fit alongside the pool's null block and a copy-on-write tail.
-    gpu_block_size = source_group.block_size
+    gpu_block_size = host_group.block_size
     min_host_blocks = cdiv(vllm_config.model_config.max_model_len, gpu_block_size) + 2
     if host_num_blocks < min_host_blocks:
         raise ValueError(
@@ -384,8 +382,8 @@ def create_hisparse_layout(
     )
 
     return HiSparseLayout(
-        source_group=source_group,
-        device_groups=[group for group in groups if not group.host_resident],
+        host_group=host_group,
+        device_pool_groups=[group for group in groups if not group.host_resident],
         host_num_blocks=host_num_blocks,
         host_block_stride=host_block_stride,
         shared_host_pool=shared_host_pool,
@@ -452,16 +450,16 @@ def get_hisparse_kv_cache_config(
     )
 
     hisparse_layout = create_hisparse_layout(vllm_config, kv_cache_groups, host_budget)
-    device_groups = hisparse_layout.device_groups
+    device_pool_groups = hisparse_layout.device_pool_groups
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-    validate_kv_cache_layout(layout, device_groups)
-    bytes_per_block = _get_kv_cache_bytes_per_block(device_groups, layout)
+    validate_kv_cache_layout(layout, device_pool_groups)
+    bytes_per_block = _get_kv_cache_bytes_per_block(device_pool_groups, layout)
     size = bytes_per_block * num_blocks
     kv_cache_tensors = _build_hisparse_kv_cache_tensors(
-        device_groups, num_blocks, size, layout, bytes_per_block
+        device_pool_groups, num_blocks, size, layout, bytes_per_block
     )
 
-    host_groups = [hisparse_layout.source_group]
+    host_groups = [hisparse_layout.host_group]
     host_layout = KVCacheLayout.LBNHC
     validate_kv_cache_layout(host_layout, host_groups)
     host_bytes_per_block = _get_kv_cache_bytes_per_block(host_groups, host_layout)
@@ -475,8 +473,8 @@ def get_hisparse_kv_cache_config(
         host_resident=True,
     )
     logger.info_once(
-        "HiSparse HMA: %.1f GiB host source (%d blocks), %.1f GiB shared "
-        "GPU indexer/resident/hot pool (%d blocks).",
+        "HiSparse HMA: %.1f GiB host pool (%d blocks), %.1f GiB shared "
+        "GPU indexer/device/hot pool (%d blocks).",
         host_size / 2**30,
         hisparse_layout.host_num_blocks,
         size / 2**30,
@@ -485,7 +483,7 @@ def get_hisparse_kv_cache_config(
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=kv_cache_tensors,
-        kv_cache_groups=[*host_groups, *device_groups],
+        kv_cache_groups=[*host_groups, *device_pool_groups],
         hisparse_host_num_blocks=hisparse_layout.host_num_blocks,
         hisparse_host_block_stride=hisparse_layout.host_block_stride,
         hisparse_shared_host_pool=hisparse_layout.shared_host_pool,
@@ -500,7 +498,7 @@ def get_hisparse_steady_state_concurrency(
 ) -> float:
     """Max concurrency at max_model_len once running requests read from host.
 
-    A request reading from host pins only its active tail of each resident
+    A request reading from host pins only its active tail of each device
     group, but admitting one still takes its full in-flight window, so the
     bound is all-but-one requests at steady state plus one being admitted.
     """
@@ -513,7 +511,7 @@ def get_hisparse_steady_state_concurrency(
             host_blocks += required
             continue
         admission_blocks += required
-        if issubclass(group.manager_cls, HiSparseResidentManager):
+        if issubclass(group.manager_cls, HiSparseDeviceManager):
             required = min(required, ACTIVE_TAIL_PAGES)
         steady_blocks += required
     assert kv_cache_config.hisparse_host_num_blocks is not None

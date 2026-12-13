@@ -586,20 +586,20 @@ impl ChatLlm {
         n: NonZeroU32,
     ) -> Result<Vec<ChatEventStream>> {
         // Like Python's `render_chat`, record successful renders: templating,
-        // multimodal preprocessing, and tokenization.
+        // multimodal preprocessing, tokenization, and the prompt length check.
         let render_start = Instant::now();
         let PreparedChatRequest {
             text_request,
             output_processors,
             prompt_text,
         } = self.processor.prepare(request, n, self.text.request_processor()).await?;
+        let request_id = text_request.request_id.clone();
+        let prepared = self.text.request_processor().prepare(text_request)?;
         METRICS.renderer.observe_request_render_duration(
             self.served_model_name(),
             RenderRequestType::Chat,
             render_start.elapsed(),
         );
-        let request_id = text_request.request_id.clone();
-        let prepared = self.text.request_processor().prepare(text_request)?;
         let sampling = prepared.effective_sampling();
         let decoded_streams = self.text.generate_prepared_n(prepared, n).await?;
 

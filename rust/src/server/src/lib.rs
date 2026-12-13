@@ -20,8 +20,6 @@ mod serve_tests;
 mod server_info;
 mod state;
 mod tls;
-#[cfg(test)]
-mod tls_tests;
 mod utils;
 
 use std::future::Future;
@@ -45,7 +43,6 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
-use openssl::ssl::SslContext;
 pub use render::{RenderConfig, serve_render};
 pub use routes::openai::utils::types::ReasoningEffort;
 use thiserror_ext::AsReport as _;
@@ -74,6 +71,7 @@ use crate::routes::build_router;
 use crate::routes::decisions::NextTokenReads;
 use crate::server_info::ServerInfoSnapshot;
 use crate::state::AppState;
+use crate::tls::ServerTls;
 
 /// How often the server PINGs an idle gRPC connection to reap a dead peer;
 /// tonic enables no keepalive by default. 2h matches the gRPC-core default.
@@ -118,7 +116,7 @@ fn effective_served_model_names(model: &str, served_model_name: &[String]) -> Ve
 
 /// What a server prepares before it builds its [`Llm`].
 struct Prepared {
-    tls_config: Option<SslContext>,
+    tls: Option<ServerTls>,
     backends: LoadedModelBackends,
 }
 
@@ -136,11 +134,12 @@ async fn prepare(
     }
 
     // Build the TLS server config once, up front, so a bad cert/key fails fast
-    // before the (potentially long) engine handshake.
-    let tls_config = config
+    // before the (potentially long) engine handshake. gRPC uses the same TLS
+    // material but its own context (ALPN h2).
+    let tls = config
         .tls
         .as_ref()
-        .map(tls::build_server_config)
+        .map(|tls| ServerTls::build(tls, config.grpc_listener_mode.is_some()))
         .transpose()
         .context("invalid TLS configuration")?;
 
@@ -175,10 +174,7 @@ async fn prepare(
     )
     .await
     .context("failed to create chat/text backends")?;
-    Ok(Prepared {
-        tls_config,
-        backends,
-    })
+    Ok(Prepared { tls, backends })
 }
 
 /// Build the shared application state for one configured model, its loaded
@@ -442,11 +438,11 @@ async fn serve(
 
     // Also check shutdown during the (potentially long) model loading, startup
     // handshake and static LoRA loading.
-    let (tls_config, state) = tokio::select! {
+    let (server_tls, state) = tokio::select! {
         result = async {
-            let Prepared { tls_config, backends } = prepare(&config, &registry, &llm).await?;
+            let Prepared { tls, backends } = prepare(&config, &registry, &llm).await?;
             let state = build_state(&config, llm, backends, mm_processor_cache).await?;
-            anyhow::Ok((tls_config, state))
+            anyhow::Ok((tls, state))
         } => result?,
         _ = shutdown.cancelled() => return Ok(()),
     };
@@ -477,13 +473,7 @@ async fn serve(
             .await
             .with_context(|| format!("failed to bind gRPC listener for {grpc_listener_mode:?}"))?;
         let addr = grpc_listener.local_addr_display()?;
-        // gRPC reuses the HTTP TLS config (same SslContext) plus ALPN h2.
-        let grpc_tls = config
-            .tls
-            .as_ref()
-            .map(tls::build_grpc_server_config)
-            .transpose()
-            .context("invalid gRPC TLS configuration")?;
+        let grpc_tls = server_tls.as_ref().and_then(|tls| tls.grpc.clone());
         let message_limit = state.api_server_options.request_body_limit_bytes.unwrap_or(usize::MAX);
         let (health_reporter, health_service) = health_reporter();
         // Control and KvEvents drive the engine-core client directly, so they
@@ -521,11 +511,8 @@ async fn serve(
         None
     };
 
-    let scheme = if tls_config.is_some() {
-        "https"
-    } else {
-        "http"
-    };
+    let http_tls = server_tls.as_ref().map(|tls| tls.http.clone());
+    let scheme = if http_tls.is_some() { "https" } else { "http" };
     let model = model.as_str();
 
     let force_shutdown = CancellationToken::new();
@@ -574,7 +561,7 @@ async fn serve(
         let server_shutdown = server_shutdown.clone();
         let force_shutdown = force_shutdown.clone();
         async move {
-            let listener = match tls_config {
+            let listener = match http_tls {
                 Some(context) => MaybeTlsListener::tls(listener, context),
                 None => MaybeTlsListener::plain(listener),
             };
