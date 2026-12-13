@@ -9,6 +9,7 @@
 //! before any fetch starts.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use llm_multimodal::media::MAX_LONG_SIDE_PIXEL_FACTOR;
@@ -180,7 +181,7 @@ impl AsyncMultiModalTracker {
                     uuid,
                     max_long_side_pixel,
                 } => (
-                    url_source(url),
+                    url_source(url)?,
                     uuid,
                     PartCfg::Image(image_fetch_config(
                         detail,
@@ -216,7 +217,7 @@ impl AsyncMultiModalTracker {
                     fps,
                     max_long_side_pixel,
                 } => (
-                    url_source(url),
+                    url_source(url)?,
                     uuid,
                     PartCfg::Video(video_fetch_config(
                         self.video_frame_sampling,
@@ -233,7 +234,9 @@ impl AsyncMultiModalTracker {
                         None,
                     )?),
                 ),
-                MediaContentPart::AudioUrl { url, uuid } => (url_source(url), uuid, PartCfg::Audio),
+                MediaContentPart::AudioUrl { url, uuid } => {
+                    (url_source(url)?, uuid, PartCfg::Audio)
+                }
                 MediaContentPart::AudioBase64 {
                     media_type,
                     data,
@@ -404,11 +407,31 @@ fn video_fetch_config(
     Ok(cfg)
 }
 
-fn url_source(url: Arc<String>) -> MediaSource {
-    match FetchSourceKind::of_url(&url) {
+/// The source a URL part is fetched from: a `file:` URL is a local path the
+/// connector reads only under `--allowed-local-media-path` (no path without
+/// one), and bounds the read.
+fn url_source(url: Arc<String>) -> Result<MediaSource> {
+    if let Some(path) = local_file_path(&url)? {
+        return Ok(MediaSource::File(path));
+    }
+    Ok(match FetchSourceKind::of_url(&url) {
         FetchSourceKind::DataUrl => MediaSource::DataUrl(url),
         _ => MediaSource::Url(url),
+    })
+}
+
+/// The path a `file:` URL names, or `None` for any other URL. A `file:` URL
+/// with a host other than `localhost` names no local path and is refused as
+/// one outside the allowed directory.
+fn local_file_path(url: &str) -> Result<Option<PathBuf>> {
+    if !url.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")) {
+        return Ok(None);
     }
+    let path = reqwest_0_13::Url::parse(url)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .ok_or_else(|| MediaConnectorError::DisallowedLocalPath(url.to_string()))?;
+    Ok(Some(path))
 }
 
 #[cfg(test)]
