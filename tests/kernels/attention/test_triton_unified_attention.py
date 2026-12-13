@@ -1132,7 +1132,7 @@ def test_triton_unified_attn_bf16_query_fp8_kv(
     num_blocks: int,
     seq_threshold_3D: int,
 ) -> None:
-    """Test bf16 Q with FP8 per-tensor KV cache (dequant via _cast_kv_tile)."""
+    """Test bf16 Q with FP8 per-tensor KV cache."""
     torch.set_default_device(DEVICE_TYPE)
     set_random_seed(0)
 
