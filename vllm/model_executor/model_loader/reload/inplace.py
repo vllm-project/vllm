@@ -6,7 +6,7 @@ from collections.abc import Iterable
 import torch
 import torch.nn as nn
 
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model_loader, get_model_loader_cls
@@ -46,6 +46,8 @@ def reload_weights(
     weights_iterator: Iterable[tuple[str, torch.Tensor]] | None,
     weights_path: str | None,
     is_checkpoint_format: bool,
+    *,
+    model_config: ModelConfig | None = None,
 ) -> None:
     """Reload a model's weights in place from a weights iterator, or else
     through the model loader's `reload_model`.
@@ -63,6 +65,8 @@ def reload_weights(
             provided. Use path of original model if neither is provided.
         is_checkpoint_format: set to False if weights have already been
             processed into kernel format (repacking, renaming, etc.)
+        model_config: optional override for `vllm_config.model_config` (e.g.
+            when reloading a draft model without replacing `vllm_config.model_config`).
 
     """
     for module in model.modules():
@@ -72,7 +76,11 @@ def reload_weights(
     # TODO(@kylesayrs): generalize to all runners and loaders
     if weights_iterator is not None:
         reload_weights_from_iterator(
-            vllm_config, model, weights_iterator, is_checkpoint_format
+            vllm_config,
+            model,
+            weights_iterator,
+            is_checkpoint_format,
+            model_config=model_config,
         )
         return
 
@@ -83,7 +91,7 @@ def reload_weights(
             "to avoid weight reloading errors"
         )
 
-    model_config = vllm_config.model_config
+    model_config = model_config or vllm_config.model_config
     if weights_path is not None:
         # The revision and any object-storage `model_weights` source
         # belong to the model we are reloading away from, so they must
@@ -117,9 +125,11 @@ def reload_weights_from_iterator(
     model: nn.Module,
     weights_iterator: Iterable[tuple[str, torch.Tensor]],
     is_checkpoint_format: bool,
+    *,
+    model_config: ModelConfig | None = None,
 ) -> None:
     """Reload a model's weights in place from `(name, tensor)` pairs."""
-    model_config = vllm_config.model_config
+    model_config = model_config or vllm_config.model_config
     load_config = vllm_config.load_config
     weights_to_load = {
         name.replace(".base_layer.", ".") if vllm_config.lora_config else name
