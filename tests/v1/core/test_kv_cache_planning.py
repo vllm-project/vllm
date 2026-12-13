@@ -2356,6 +2356,34 @@ def test_kv_cache_reserves_null_block_for_max_model_len(use_override):
     assert configs[0].num_blocks == 33
 
 
+@pytest.mark.parametrize(
+    ("limit_to_workload", "available_blocks", "expected_blocks"),
+    [(False, 80, 80), (True, 80, 17), (True, 12, 12)],
+)
+def test_workload_limit_sizes_shared_pool_across_workers(
+    limit_to_workload, available_blocks, expected_blocks
+):
+    config = VllmConfig(model_config=ModelConfig(max_model_len=65))
+    config.cache_config.kv_cache_layout = "LBNHC"
+    config.cache_config.limit_kv_cache_to_workload = limit_to_workload
+    config.scheduler_config.max_num_seqs = 2
+
+    # Each request holds five 16-token attention blocks and three Mamba
+    # states (one current and two speculative), even on separate PP stages.
+    # Two requests therefore need 16 blocks plus the pool's one null block.
+    attention = new_kv_cache_layer()
+    mamba = new_mamba_layer(num_speculative_blocks=2)
+    page_bytes = attention.spec.page_size_bytes
+    configs = get_kv_cache_configs(
+        config,
+        [{"attn": attention}, {"mamba": mamba}],
+        [page_bytes * available_blocks, page_bytes * 100],
+    )
+    for worker in configs:
+        assert worker.num_blocks == expected_blocks
+        assert worker.kv_cache_tensors[0].size == page_bytes * expected_blocks
+
+
 def test_auto_fit_max_model_len_reserves_null_block():
     """Auto-fit (max_model_len=-1) must size max_model_len against usable
     blocks, not the total pool. With memory for exactly 64 blocks, one is the
