@@ -11,6 +11,9 @@ torchvision==0.29.2 # Required for phi3v processor. See https://github.com/pytor
 torchcodec >= 0.16
 PyNvVideoCodec>=2.2.4
 flashinfer-python==0.7.6.post1
+# nccl-extensions 0.3.0 needs NCCL >= 2.32.3 (the nccl_m2n weight transfer
+# backend fails with "queryResult failed: invalid usage" on older NCCL)
+nccl-extensions<0.3
 apache-tvm-ffi==0.1.11
 tilelang==0.1.12
 # >=1.31.0 keeps execution plans alive for the CUDA graphs recorded from them
