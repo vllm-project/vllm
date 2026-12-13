@@ -15,6 +15,7 @@ from vllm.model_executor.model_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import (
     filter_duplicate_safetensors_files,
     filter_safetensors_files_by_weight_name,
+    get_safetensors_index_weights_by_file,
 )
 from vllm.preload.protocol import hash_checkpoint
 
@@ -144,15 +145,17 @@ def _write_ordinary_checkpoint(tmp_path) -> None:
     )
 
 
-def _prepare(tmp_path, **load_config_kwargs):
+def _indexed_weights_by_file(tmp_path, **load_config_kwargs):
     loader = DefaultModelLoader(LoadConfig(**load_config_kwargs))
-    return loader._prepare_weights(
+    hf_folder, files, use_safetensors, index_file = loader._prepare_weights(
         str(tmp_path),
         None,
         None,
         fall_back_to_pt=False,
         allow_patterns_overrides=None,
     )
+    assert use_safetensors
+    return get_safetensors_index_weights_by_file(hf_folder, index_file, files)
 
 
 @pytest.mark.skip_global_cleanup
@@ -213,7 +216,9 @@ def test_prepare_weights_skips_filtering_for_ordinary_checkpoint(tmp_path) -> No
     # is produced and the accelerated backends stay available.
     _write_ordinary_checkpoint(tmp_path)
 
-    *_, indexed_weights_by_file = _prepare(tmp_path, load_format="safetensors")
+    indexed_weights_by_file = _indexed_weights_by_file(
+        tmp_path, load_format="safetensors"
+    )
 
     assert indexed_weights_by_file is None
 
@@ -224,7 +229,9 @@ def test_prepare_weights_engages_filtering_for_reused_shard(tmp_path) -> None:
     # per-file allowlist is produced.
     _write_reused_shard_checkpoint(tmp_path)
 
-    *_, indexed_weights_by_file = _prepare(tmp_path, load_format="safetensors")
+    indexed_weights_by_file = _indexed_weights_by_file(
+        tmp_path, load_format="safetensors"
+    )
 
     assert indexed_weights_by_file == {
         os.path.normpath(str(tmp_path / "model-00001-of-00002.safetensors")): {
@@ -240,7 +247,9 @@ def test_prepare_weights_engages_filtering_for_reused_shard(tmp_path) -> None:
 def test_prepare_weights_skips_filtering_without_index(tmp_path) -> None:
     save_file({"main.weight": torch.tensor([1.0])}, tmp_path / "model.safetensors")
 
-    *_, indexed_weights_by_file = _prepare(tmp_path, load_format="safetensors")
+    indexed_weights_by_file = _indexed_weights_by_file(
+        tmp_path, load_format="safetensors"
+    )
 
     assert indexed_weights_by_file is None
 
