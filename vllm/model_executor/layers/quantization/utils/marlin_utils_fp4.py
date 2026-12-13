@@ -205,9 +205,12 @@ def prepare_fp4_layer_for_marlin(layer: torch.nn.Module) -> None:
     assert layer.weight.shape == (part_size_n, part_size_k // 2)
 
     # WEIGHT
-    # Repack weights to marlin format
-    qweight = layer.weight.view(torch.int32).T.contiguous()
-    qweight = marlin_pad_qweight(qweight, part_size_n, part_size_k, padded_n, padded_k)
+    # Repack weights to marlin format (zero-transpose when unpadded)
+    qweight = layer.weight.contiguous().view(torch.int32).T
+    if (padded_n, padded_k) != (part_size_n, part_size_k):
+        qweight = marlin_pad_qweight(
+            qweight.contiguous(), part_size_n, part_size_k, padded_n, padded_k
+        )
 
     marlin_qweight = ops.gptq_marlin_repack(
         b_q_weight=qweight,
@@ -264,26 +267,14 @@ def _repack_marlin_experts(
     size_n: int,
     size_k: int,
 ) -> torch.Tensor:
-    """Repack each expert to marlin format into a preallocated output."""
-    num_experts = weight.shape[0]
-    out: torch.Tensor | None = None
-    for i in range(num_experts):
-        qweight = weight[i].view(torch.int32).T.contiguous()
-        marlin_qweight = ops.gptq_marlin_repack(
-            b_q_weight=qweight,
-            size_k=size_k,
-            size_n=size_n,
-            num_bits=4,
-        )
-        if out is None:
-            out = torch.empty(
-                (num_experts, *marlin_qweight.shape),
-                dtype=marlin_qweight.dtype,
-                device=marlin_qweight.device,
-            )
-        out[i] = marlin_qweight
-    assert out is not None
-    return out
+    """Repack all experts from row-major [E, N, K//2] directly to Marlin format."""
+    qweight = weight.contiguous().view(torch.int32).transpose(-2, -1)
+    return ops.gptq_marlin_repack(
+        b_q_weight=qweight,
+        size_k=size_k,
+        size_n=size_n,
+        num_bits=4,
+    )
 
 
 def prepare_nvfp4_moe_layer_for_marlin(
