@@ -103,11 +103,13 @@ class PEFTHelper:
     def __post_init__(self):
         if isinstance(self.r, bool) or not isinstance(self.r, int) or self.r <= 0:
             raise ValueError(f"LoRA rank `r` must be a positive integer, got {self.r}.")
-        if isinstance(self.lora_alpha, bool) or not isinstance(
-            self.lora_alpha, (int, float)
+        if (
+            isinstance(self.lora_alpha, bool)
+            or not isinstance(self.lora_alpha, (int, float))
+            or not math.isfinite(self.lora_alpha)
         ):
             raise ValueError(
-                f"LoRA `lora_alpha` must be a number, got {self.lora_alpha!r}."
+                f"LoRA `lora_alpha` must be a finite number, got {self.lora_alpha!r}."
             )
         if self.rank_pattern is None:
             self.rank_pattern = {}
@@ -128,10 +130,14 @@ class PEFTHelper:
                     f"integer, got {rank}."
                 )
         for key, alpha in self.alpha_pattern.items():
-            if isinstance(alpha, bool) or not isinstance(alpha, (int, float)):
+            if (
+                isinstance(alpha, bool)
+                or not isinstance(alpha, (int, float))
+                or not math.isfinite(alpha)
+            ):
                 raise ValueError(
-                    f"LoRA alpha for `{key}` in `alpha_pattern` must be a number, "
-                    f"got {alpha!r}."
+                    f"LoRA alpha for `{key}` in `alpha_pattern` must be a finite "
+                    f"number, got {alpha!r}."
                 )
         # PEFT adds the classification head to modules_to_save whenever it
         # loads a SEQ_CLS or TOKEN_CLS adapter, even if the config omits it.
