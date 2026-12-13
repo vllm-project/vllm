@@ -511,12 +511,7 @@ def _resolve_gdn_prefill_backend(
         prefer_flashinfer = can_run_flashinfer
     elif current_platform.is_device_capability_family(80) and head_k_dim == 128:
         can_run_flashinfer = head_v_dim == 128
-        # Preferred on compute capability 8.0, where it was measured against
-        # the fallback. 8.6, 8.7 and 8.9 can run it but "auto" keeps the
-        # fallback there until they are measured.
-        prefer_flashinfer = (
-            can_run_flashinfer and current_platform.is_device_capability(80)
-        )
+        prefer_flashinfer = can_run_flashinfer
 
     if backend == "flashinfer":
         if not can_run_flashinfer:
