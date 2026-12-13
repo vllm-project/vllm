@@ -94,8 +94,9 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
         )
         self.decode_max_tokens = RDNA4_MXFP4_DECODE_MAX_TOKENS if decode else 0
         # The prefill kernels tile H by 256 and inter by 128 columns, address
-        # weights and the top-k slot rows with 32-bit offsets, and sum each
-        # token's top-k rows, all of which must be on this rank.
+        # weights, the top-k slot rows (bf16) and their MXFP4 SiLU-and-mul
+        # codes with 32-bit offsets, and sum each token's top-k rows, all of
+        # which must be on this rank.
         self.prefill_max_tokens = 0
         self._w13_fold_ref = self._w2_fold_ref = None
         if (
@@ -120,7 +121,9 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
                 if flydsl_moe.supports_w_scales(self.w1_scale_val, self.w2_scale_val):
                     self._w13_fold_ref = flydsl_moe.w_fold_ref(self.w1_scale_val)
                     self._w2_fold_ref = flydsl_moe.w_fold_ref(self.w2_scale_val)
-                    self.prefill_max_tokens = (2**31 - 1) // (top_k * H * 2)
+                    self.prefill_max_tokens = (2**31 - 1) // (
+                        top_k * max(2 * H, inter // 2)
+                    )
                     logger.info_once(
                         "W4A4 MXFP4 MoE batches of more than %d tokens run FlyDSL "
                         "grouped GEMMs.",

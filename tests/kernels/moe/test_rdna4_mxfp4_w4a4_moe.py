@@ -679,6 +679,25 @@ def test_rdna4_mxfp4_prefill_in_cuda_graph_with_padding_rows(monkeypatch):
     assert prefill_calls == [M, M]
 
 
+@rdna4_only
+@flydsl_only
+def test_rdna4_mxfp4_prefill_token_limit_covers_every_buffer(default_vllm_config):
+    """The prefill kernels address the top-k slot rows (2H bytes each) and
+    their MXFP4 SiLU-and-mul codes (I/2 bytes each) with 32-bit offsets: the
+    token limit keeps both below 2^31 bytes, here where I/2 > 2H."""
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4Mxfp4W4A4Experts,
+    )
+
+    E, H, inter, top_k = 8, 512, 16384, 4
+    u8 = dict(dtype=torch.uint8, device="cuda")
+    s13 = torch.full((E, 2 * inter, H // 32), 120, **u8)
+    s2 = torch.full((E, H, inter // 32), 120, **u8)
+    experts = _make_kernel(RDNA4Mxfp4W4A4Experts, True, E, s13, s2, top_k)
+    rows = experts.fused_experts.prefill_max_tokens * top_k
+    assert rows * inter // 2 < 2**31 <= (rows + top_k) * inter // 2
+
+
 def _span_scales(s, w_span):
     """Weight scales drawn from 120..123 spread over 124 - w_span .. 124, both
     ends in every fourth column."""
