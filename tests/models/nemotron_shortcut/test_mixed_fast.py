@@ -89,61 +89,70 @@ def _sync_checked(monkeypatch):
     return gsd.with_gpu_sync_check
 
 
+def _decode_wrapper(keys, values, workspace, counters, top_k, bmm1, bmm2, *call):
+    """FlashInfer's own call that SparseDecodeLauncher replaces."""
+    from flashinfer.decode import trtllm_batch_decode_with_kv_cache
+
+    query, out, tables, lengths = call
+    trtllm_batch_decode_with_kv_cache(
+        query,
+        (keys, values),
+        workspace,
+        tables,
+        lengths,
+        top_k,
+        bmm1_scale=bmm1,
+        bmm2_scale=bmm2,
+        out=out,
+        backend="trtllm-gen",
+        uses_shared_paged_kv_idx=False,
+        multi_ctas_kv_counter_buffer=counters,
+        sparse_top_k=top_k,
+    )
+
+
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(100),
     reason="needs trtllm-gen's SM10x token-sparse FMHA",
 )
 @torch.inference_mode()
-def test_sparse_decode_launcher_checks_against_the_wrapper(monkeypatch):
-    """The process's first launch runs FlashInfer's wrapper and the prebuilt
-    argument list into separate outputs, and the direct launches turn on only
-    when the two agree bit for bit. Under the sync check, as here, that waits
-    until the comparison has reached the host. Under a CUDA graph capture the
-    wrapper runs and the check waits for an eager launch; an argument the
-    wrapper would not pass fails the check, and the wrapper's output stays
-    the result."""
+def test_sparse_decode_launcher_matches_the_wrapper(monkeypatch):
+    """The prebuilt argument list gives FlashInfer's wrapper's output bit for
+    bit: one launch over all rows, launches of 4 rows, in a CUDA graph and
+    under CI's sync check (no host wait). This test is the guard for a
+    FlashInfer upgrade: a wrong argument (a doubled BMM1 scale) shows up
+    here."""
     rows, top_k, bmm1, bmm2 = 6, 2048, 0.0625 * 0.7, 1.3
     keys, values, tables, lengths, query, workspace, counters = _fmha_inputs(rows)
+    operands = (keys, values, workspace, counters, top_k, bmm1, bmm2)
 
     def launcher():
-        return mixed_fast.SparseDecodeLauncher(
-            keys, values, workspace, counters, top_k, bmm1, bmm2
-        )
+        return mixed_fast.SparseDecodeLauncher(*operands)
 
     expected = torch.zeros(rows, 32, 256, dtype=torch.bfloat16, device="cuda")
-    launcher()._wrapper(query, expected, tables, lengths)
+    _decode_wrapper(*operands, query, expected, tables, lengths)
     assert expected.abs().sum() > 0
 
-    monkeypatch.setitem(mixed_fast._FMHA_CHECK, "state", None)
-    monkeypatch.setitem(mixed_fast._FMHA_CHECK, "check", None)
-    captured, out = launcher(), torch.zeros_like(expected)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured(query, out, tables, lengths)
-    graph.replay()
-    torch.accelerator.synchronize()
-    assert mixed_fast._FMHA_CHECK["state"] is None
-    assert mixed_fast._FMHA_CHECK["check"] is None
+    out = torch.zeros_like(expected)
+    launcher()(query, out, tables, lengths)
     assert torch.equal(out, expected)
 
-    checked = _sync_checked(monkeypatch)
+    captured = launcher()
+    out.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured.launch_all(query, out, tables, lengths, 4)
+    graph.replay()
+    torch.accelerator.synchronize()
+    assert torch.equal(out, expected)
 
-    @checked
+    @_sync_checked(monkeypatch)
     def launch_all():
         launcher().launch_all(query, out, tables, lengths, 4)
 
-    @checked
-    def launch():
-        launcher()(query, out, tables, lengths)
-
-    # The checked launches, the ones that read the comparison, then the
-    # direct ones alone.
-    for _ in range(3):
-        out.zero_()
-        launch_all()
-        assert torch.equal(out, expected)
-        torch.accelerator.synchronize()  # the comparison reaches the host
-    assert mixed_fast._FMHA_CHECK["state"] is True
+    out.zero_()
+    launch_all()
+    assert torch.equal(out, expected)
 
     args = mixed_fast.SparseDecodeLauncher.args
 
@@ -153,13 +162,9 @@ def test_sparse_decode_launcher_checks_against_the_wrapper(monkeypatch):
         return listed
 
     monkeypatch.setattr(mixed_fast.SparseDecodeLauncher, "args", wrong_scale)
-    monkeypatch.setitem(mixed_fast._FMHA_CHECK, "state", None)
-    for _ in range(2):  # the checked launch, then the one that reads it
-        out.zero_()
-        launch()
-        assert torch.equal(out, expected)
-        torch.accelerator.synchronize()
-    assert mixed_fast._FMHA_CHECK["state"] is False
+    out.zero_()
+    launcher()(query, out, tables, lengths)
+    assert not torch.equal(out, expected)
 
 
 def _cake_case(width: int):
@@ -221,15 +226,13 @@ def _cake_case(width: int):
 )
 @pytest.mark.parametrize("width", [1, 4], ids=["decode_in_place", "verify"])
 @torch.inference_mode()
-def test_cake_mtp_launcher_checks_against_the_wrapper(width, monkeypatch):
-    """A call signature's first call runs the prebuilt launch with no state
-    writes into a copy of the output, then FlashInfer's wrapper, and keeps the
-    direct launch only if both outputs agree bit for bit; under the sync
-    check, as here, once that comparison has reached the host. Output and
-    state pool equal the wrapper's alone on those calls and on a direct one,
-    for a decode that writes its state back in place and for a verify window
-    that scatters a state per token; an argument the wrapper would not pass
-    keeps the wrapper."""
+def test_cake_mtp_launcher_matches_the_wrapper(width, monkeypatch):
+    """The prebuilt launch gives FlashInfer's wrapper's output and state pool
+    bit for bit, on a call signature's first call and after, under CI's sync
+    check (no host wait), for a decode that writes its state back in place and
+    for a verify window that scatters a state per token. This test is the
+    guard for a FlashInfer upgrade: a wrong argument (a doubled scale) shows
+    up here."""
     from flashinfer.cake_gdp import cake_gated_delta_product_mtp
 
     call, pool = _cake_case(width)
@@ -237,14 +240,11 @@ def test_cake_mtp_launcher_checks_against_the_wrapper(width, monkeypatch):
     expected = call(cake_gated_delta_product_mtp, expected_pool)
     checked_call = _sync_checked(monkeypatch)(call)
     launcher = mixed_fast.CakeMtpLauncher()
-    # The checked call, the one that reads the comparison, then a direct one.
-    for _ in range(3):
+    for _ in range(2):  # the call that builds the launch, then one that reuses it
         state = pool.clone()
         assert torch.equal(checked_call(launcher, state), expected)
         assert torch.equal(state, expected_pool)
-        torch.accelerator.synchronize()  # the comparison reaches the host
-    (entry,) = launcher.entries.values()
-    assert entry
+    assert len(launcher.entries) == 1
 
     values = mixed_fast.CakeMtpLauncher._values
 
@@ -256,125 +256,39 @@ def test_cake_mtp_launcher_checks_against_the_wrapper(width, monkeypatch):
     monkeypatch.setattr(
         mixed_fast.CakeMtpLauncher, "_values", staticmethod(wrong_scale)
     )
+    assert not torch.equal(call(mixed_fast.CakeMtpLauncher(), pool.clone()), expected)
+
+
+@pytest.mark.skipif(
+    not any(current_platform.is_device_capability(cap) for cap in (90, 100, 103))
+    or bool(missing_gdp_kernels()),
+    reason="needs FlashInfer's CAKE GDP kernels on SM90 or SM10x",
+)
+@torch.inference_mode()
+def test_cake_mtp_launcher_skips_the_wrapper(monkeypatch):
+    """Inside the launcher's rules the wrapper never runs: not on a call
+    signature's first eager call, and not in a CUDA graph captured after it,
+    which replays the direct launch."""
+    from flashinfer.cake_gdp import cake_gated_delta_product_mtp
+
+    call, pool = _cake_case(4)
+    expected_pool = pool.clone()
+    expected = call(cake_gated_delta_product_mtp, expected_pool)
     launcher = mixed_fast.CakeMtpLauncher()
-    for _ in range(2):  # the checked call, then the one that reads it
-        state = pool.clone()
-        assert torch.equal(checked_call(launcher, state), expected)
-        assert torch.equal(state, expected_pool)
-        torch.accelerator.synchronize()
-    assert list(launcher.entries.values()) == [False]
+    wrapper, wrapper_calls = launcher.wrapper, []
 
+    def counted(**kwargs):
+        wrapper_calls.append(1)
+        return wrapper(**kwargs)
 
-@pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100)
-    or bool(missing_gdp_kernels()),
-    reason="needs trtllm-gen's SM10x token-sparse FMHA and the CAKE GDP kernels",
-)
-@torch.inference_mode()
-def test_first_call_checks_do_not_sync(monkeypatch):
-    """CI runs the model under VLLM_GPU_SYNC_CHECK=error, which fails a
-    forward that waits for the GPU. Both launchers' first-call checks run
-    under that check, as a forward after warm-up makes them, and still turn
-    the direct launches on: the host reads each comparison only once it has
-    landed."""
-    from flashinfer.cake_gdp import cake_gated_delta_product_mtp
-
-    keys, values, tables, lengths, query, workspace, counters = _fmha_inputs(6)
-
-    def sdsa():
-        return mixed_fast.SparseDecodeLauncher(
-            keys, values, workspace, counters, 2048, 0.0625 * 0.7, 1.3
-        )
-
-    call, pool = _cake_case(4)
-    cake = mixed_fast.CakeMtpLauncher()
-    # The plain calls load the kernels' modules, as warm-up does.
-    expected = torch.zeros(6, 32, 256, dtype=torch.bfloat16, device="cuda")
-    sdsa()._wrapper(query, expected, tables, lengths)
-    expected_cake = call(cake_gated_delta_product_mtp, pool.clone())
-
-    monkeypatch.setitem(mixed_fast._FMHA_CHECK, "state", None)
-    monkeypatch.setitem(mixed_fast._FMHA_CHECK, "check", None)
-    out = torch.zeros_like(expected)
-
-    @_sync_checked(monkeypatch)
-    def forward():
-        sdsa().launch_all(query, out, tables, lengths, 4)
-        return call(cake, pool.clone())
-
-    # The checked calls, the ones that read the comparisons, then direct ones.
-    for _ in range(3):
-        got = forward()
-        assert torch.equal(out, expected)  # outside the checked forward
-        assert torch.equal(got, expected_cake)
-    assert mixed_fast._FMHA_CHECK["state"] is True
-    (entry,) = cake.entries.values()
-    assert entry
-
-
-@pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100)
-    or bool(missing_gdp_kernels()),
-    reason="needs trtllm-gen's SM10x token-sparse FMHA and the CAKE GDP kernels",
-)
-@torch.inference_mode()
-def test_first_call_checks_decide_at_once_without_the_sync_check(monkeypatch):
-    """Outside the sync check (warm-up, the eager run before each CUDA graph
-    capture, serving without VLLM_GPU_SYNC_CHECK) both launchers compare on
-    the host and decide on their first call, so a graph captured right after
-    holds the direct launches, not FlashInfer's wrappers."""
-    from flashinfer.cake_gdp import cake_gated_delta_product_mtp
-
-    keys, values, tables, lengths, query, workspace, counters = _fmha_inputs(6)
-
-    def sdsa():
-        return mixed_fast.SparseDecodeLauncher(
-            keys, values, workspace, counters, 2048, 0.0625 * 0.7, 1.3
-        )
-
-    call, pool = _cake_case(4)
-    cake = mixed_fast.CakeMtpLauncher()
-    expected = torch.zeros(6, 32, 256, dtype=torch.bfloat16, device="cuda")
-    sdsa()._wrapper(query, expected, tables, lengths)
-    expected_cake = call(cake_gated_delta_product_mtp, pool.clone())
-
-    wrapper_calls = {"sdsa": 0, "cake": 0}
-
-    def counted(name, fn):
-        def counting(*args, **kwargs):
-            wrapper_calls[name] += 1
-            return fn(*args, **kwargs)
-
-        return counting
-
-    sdsa_wrapper = mixed_fast.SparseDecodeLauncher._wrapper
-    monkeypatch.setattr(
-        mixed_fast.SparseDecodeLauncher, "_wrapper", counted("sdsa", sdsa_wrapper)
-    )
-    monkeypatch.setattr(cake, "wrapper", counted("cake", cake.wrapper))
-    monkeypatch.setitem(mixed_fast._FMHA_CHECK, "state", None)
-    monkeypatch.setitem(mixed_fast._FMHA_CHECK, "check", None)
-    out = torch.zeros_like(expected)
-
-    def forward():
-        sdsa().launch_all(query, out, tables, lengths, 4)
-        return call(cake, pool.clone())
-
-    assert torch.cuda.get_sync_debug_mode() == 0
-    assert torch.equal(forward(), expected_cake)
-    assert torch.equal(out, expected)
-    # Decided on the first call: the SDSA launches' second part went direct.
-    assert mixed_fast._FMHA_CHECK["state"] is True
-    (entry,) = cake.entries.values()
-    assert entry
-    assert wrapper_calls == {"sdsa": 1, "cake": 1}
-
+    monkeypatch.setattr(launcher, "wrapper", counted)
+    assert torch.equal(call(launcher, pool.clone()), expected)
+    state = pool.clone()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        got = forward()
-    out.zero_()
+        got = call(launcher, state)
     graph.replay()
     torch.accelerator.synchronize()
-    assert wrapper_calls == {"sdsa": 1, "cake": 1}
-    assert torch.equal(out, expected)
-    assert torch.equal(got, expected_cake)
+    assert torch.equal(got, expected)
+    assert torch.equal(state, expected_pool)
+    assert wrapper_calls == []

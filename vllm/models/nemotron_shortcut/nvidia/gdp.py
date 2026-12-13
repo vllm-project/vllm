@@ -813,8 +813,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
 
     def _gdp_decode_kernel(self):
         """FlashInfer's decode / verify kernel, launched with a prebuilt
-        argument list (mixed_fast.CakeMtpLauncher; self-checked per signature,
-        else FlashInfer's call)."""
+        argument list (mixed_fast.CakeMtpLauncher; calls outside its rules take
+        FlashInfer's call)."""
         if _CAKE_LAUNCHER[0] is None:
             _CAKE_LAUNCHER[0] = CakeMtpLauncher()
         return _CAKE_LAUNCHER[0]
