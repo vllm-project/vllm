@@ -80,7 +80,7 @@ steps:
   - tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
-  - vllm/utils/pinned_memory.py
+  - vllm/utils/host_memory.py
   working_dir: "/vllm-workspace/"
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -114,7 +114,7 @@ steps:
   - vllm/v1/worker/extensible_kv_cache.py
   - vllm/v1/worker/gpu_worker.py
   - vllm/v1/worker/weight_checker.py
-  - vllm/utils/pinned_memory.py
+  - vllm/utils/host_memory.py
   - tests/conftest.py
   - tests/utils.py
   - tests/model_executor/model_loader/test_device_loading_context.py
