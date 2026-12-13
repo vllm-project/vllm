@@ -12,18 +12,21 @@
 // Two launches, no sort, no padding, no atomics on the output:
 //   1. gate_up: one block per (routed expert, group of 32 intermediate
 //               columns). The block finds its expert and that expert's tokens
-//               from topk_ids, quantize-dequantizes their x into LDS once,
-//               reads the expert's gate and up rows once for all of them and
-//               writes the quantize-dequantized h = silu(gate) * up in fp32.
+//               from topk_ids; for each one or two of them it quantize-
+//               dequantizes their x into LDS, reads the expert's gate and up
+//               rows and writes the quantize-dequantized h = silu(gate) * up in
+//               fp32.
 //   2. down:    one block per (token, tile of output columns). Lanes cover the
 //               token's top_k * I values of h; every output element is
 //               written once.
 //
 // Weights are converted to fp16 in registers and reduced with v_dot2_f32_f16:
 // an E2M1 code placed in the fp16 exponent/mantissa bits is exactly its value
-// times 2^-14 (code 1 becomes an fp16 subnormal), and the E8M0 scale absorbs
-// the 2^14. Each lane holds 64 consecutive activations scaled by a power of
-// two so that their maximum lands in [2^14, 2^15).
+// times 2^-14 (code 1 becomes an fp16 subnormal). Each lane holds 64
+// consecutive activations, two MXFP4 groups, each scaled by a power of two
+// that makes its values exact fp16 values. A group's dot product is then
+// exact, and ldexp scales it by the sum of the exponents: the weight's E8M0
+// exponent, the 2^14 and the activation group's power of two.
 //
 // Layouts (the checkpoint layouts, no repack):
 //   x           [M, H]          bf16
@@ -85,11 +88,6 @@ __device__ __forceinline__ uint32_t fp4_pair(uint32_t q) {
   return (q & 0x80008000u) | ((q >> 3) & 0x0E000E00u);
 }
 
-// E8M0 scale times 2^14 (undoes the fp4_pair offset). Never subnormal.
-__device__ __forceinline__ float e8m0_x2p14(uint32_t e) {
-  return __uint_as_float((e + 14u) << 23);
-}
-
 __device__ __forceinline__ float wave_sum(float v) {
   #pragma unroll
   for (int o = kWave / 2; o > 0; o >>= 1) v += __shfl_xor(v, o, kWave);
@@ -132,16 +130,18 @@ __device__ __forceinline__ float qdq_mxfp4_value(float v, int s) {
   return copysignf(ldexpf(r, s), v);
 }
 
-// Loads 64 consecutive activations, scales them by a power of two so that
-// their maximum lands in [2^14, 2^15), and packs them as fp16 pairs in the
-// order the weight decoder produces: dword d of 8 values -> pairs (0,4),
-// (1,5), (2,6), (3,7). Returns the factor that undoes the scaling.
+// Loads 64 consecutive MXFP4 activations, two groups of 32, and packs them as
+// fp16 pairs in the order the weight decoder produces: dword d of 8 values ->
+// pairs (0,4), (1,5), (2,6), (3,7). Each group is multiplied by 2^-s[g], which
+// puts its maximum in [2^14, 2^15), or, below 2^-113, scales by 2^127: either
+// way its values (at most two significant bits, at least 2^-128) become exact
+// fp16 values.
 template <typename In>
-__device__ __forceinline__ float load_act(const In* __restrict__ p,
-                                          uint32_t (&a)[32]) {
+__device__ __forceinline__ void load_act(const In* __restrict__ p,
+                                         uint32_t (&a)[32], int (&s)[2]) {
   constexpr int kPerVec = 16 / sizeof(In);
   constexpr int kVecs = kSlice / kPerVec;
-  // Keep the raw loads and convert twice: once for the maximum, once for the
+  // Keep the raw loads and convert twice: once for the maxima, once for the
   // packed fp16 pairs.
   uint4 u[kVecs];
   #pragma unroll
@@ -149,19 +149,22 @@ __device__ __forceinline__ float load_act(const In* __restrict__ p,
   auto at = [&](int k) -> float {
     return to_f32(reinterpret_cast<const In*>(&u[k / kPerVec])[k % kPerVec]);
   };
-  float amax = 0.f;
   #pragma unroll
-  for (int k = 0; k < kSlice; ++k) amax = fmaxf(amax, fabsf(at(k)));
-  int s = static_cast<int>((__float_as_uint(amax) >> 23) & 0xFF) - 127 - 14;
-  s = amax > 0.f ? max(-100, min(100, s)) : 0;
-  const float inv = __uint_as_float(static_cast<uint32_t>(127 - s) << 23);
+  for (int g = 0; g < 2; ++g) {
+    float amax = 0.f;
   #pragma unroll
-  for (int d = 0; d < 8; ++d) {
+    for (int k = kGroup * g; k < kGroup * (g + 1); ++k)
+      amax = fmaxf(amax, fabsf(at(k)));
+    s[g] = min(static_cast<int>(__float_as_uint(amax) >> 23) - 127 - 14, 126);
+    s[g] = max(s[g], -127);
+    const float inv = __uint_as_float(static_cast<uint32_t>(127 - s[g]) << 23);
   #pragma unroll
-    for (int q = 0; q < 4; ++q)
-      a[4 * d + q] = pack_f16x2(at(8 * d + q) * inv, at(8 * d + q + 4) * inv);
+    for (int d = 4 * g; d < 4 * g + 4; ++d) {
+  #pragma unroll
+      for (int q = 0; q < 4; ++q)
+        a[4 * d + q] = pack_f16x2(at(8 * d + q) * inv, at(8 * d + q + 4) * inv);
+    }
   }
-  return __uint_as_float(static_cast<uint32_t>(127 + s) << 23);
 }
 
 // The weights of one row that one lane needs: a 64-value slice of K.
@@ -186,11 +189,12 @@ __device__ __forceinline__ void load_row(RowSlice& r,
   r.s = *reinterpret_cast<const uint16_t*>(srow + sl * 2);
 }
 
-// acc[c] += a_scale[c] * dot(row slice, activations of token c)
+// acc[c] += dot(row slice, activations of token c), whose groups load_act
+// scaled by 2^-a_exp[c][g]
 template <int CT>
 __device__ __forceinline__ void dot_row(const RowSlice& r,
                                         const uint32_t (&a)[CT][32],
-                                        const float (&a_scale)[CT],
+                                        const int (&a_exp)[CT][2],
                                         float (&acc)[CT]) {
   #pragma unroll
   for (int g = 0; g < 2; ++g) {
@@ -214,9 +218,10 @@ __device__ __forceinline__ void dot_row(const RowSlice& r,
         gs[c] = dot2(p3, a[c][ai + 3], gs[c]);
       }
     }
-    const float ws = e8m0_x2p14((r.s >> (8 * g)) & 0xFFu);
+    // The E8M0 exponent, and the 2^14 that undoes fp4_pair's offset.
+    const int we = static_cast<int>((r.s >> (8 * g)) & 0xFFu) - 127 + 14;
   #pragma unroll
-    for (int c = 0; c < CT; ++c) acc[c] = fmaf(gs[c], ws * a_scale[c], acc[c]);
+    for (int c = 0; c < CT; ++c) acc[c] += ldexpf(gs[c], we + a_exp[c][g]);
   }
 }
 
@@ -393,17 +398,16 @@ __device__ __forceinline__ void gate_up_block(const Args& a, int bx, int u) {
     __syncthreads();
 
     uint32_t act[NS][CT][32];
-    float a_scale[NS][CT];
+    int a_exp[NS][CT][2];
   #pragma unroll
     for (int c = 0; c < CT; ++c) {
   #pragma unroll
       for (int i = 0; i < NS; ++i) {
         if (ms[c] >= 0 && valid[i]) {
-          a_scale[i][c] = load_act(
-              reinterpret_cast<const bf16*>(s_xq) + c * H + sl[i] * kSlice,
-              act[i][c]);
+          load_act(reinterpret_cast<const bf16*>(s_xq) + c * H + sl[i] * kSlice,
+                   act[i][c], a_exp[i][c]);
         } else {
-          a_scale[i][c] = 0.f;
+          a_exp[i][c][0] = a_exp[i][c][1] = 0;
   #pragma unroll
           for (int q = 0; q < 32; ++q) act[i][c][q] = 0;
         }
@@ -426,7 +430,7 @@ __device__ __forceinline__ void gate_up_block(const Args& a, int bx, int u) {
         for (int c = 0; c < CT; ++c) acc[r][c] = 0.f;
   #pragma unroll
         for (int i = 0; i < NS; ++i)
-          dot_row<CT>(cur[r][i], act[i], a_scale[i], acc[r]);
+          dot_row<CT>(cur[r][i], act[i], a_exp[i], acc[r]);
       }
   #pragma unroll
       for (int r = 0; r < 2 * kJP; ++r) {
@@ -529,15 +533,15 @@ __device__ __forceinline__ void down_block(const Args& a, int m, int by) {
   // The routing weight of each slice's slot, zero for skipped slots.
   float slot_w[NS];
   uint32_t act[NS][1][32];
-  float a_scale[NS][1];
+  int a_exp[NS][1][2];
   #pragma unroll
   for (int i = 0; i < NS; ++i) {
     slot_w[i] = valid[i] ? a.topk_w[ms[i]] : 0.f;
     if (valid[i]) {
-      a_scale[i][0] = load_act(
-          a.h + static_cast<int64_t>(ms[i]) * I + sl[i] * kSlice, act[i][0]);
+      load_act(a.h + static_cast<int64_t>(ms[i]) * I + sl[i] * kSlice,
+               act[i][0], a_exp[i][0]);
     } else {
-      a_scale[i][0] = 0.f;
+      a_exp[i][0][0] = a_exp[i][0][1] = 0;
   #pragma unroll
       for (int q = 0; q < 32; ++q) act[i][0][q] = 0;
     }
@@ -552,7 +556,7 @@ __device__ __forceinline__ void down_block(const Args& a, int m, int by) {
   #pragma unroll
       for (int i = 0; i < NS; ++i) {
         float d[1] = {0.f};
-        dot_row<1>(cur[r][i], act[i], a_scale[i], d);
+        dot_row<1>(cur[r][i], act[i], a_exp[i], d);
         for (int o = 1; o < per_slot; o <<= 1)
           d[0] += __shfl_xor(d[0], o, kWave);
         // Every lane of the slot now holds its sum: weight and round it.

@@ -7,7 +7,8 @@ On W4A4 MXFP4 layers the kernel must return the emulation's output bit for bit.
 Both GEMMs multiply E2M1 values under power-of-two scales; with weight scales in
 [2^-7, 2^-4] and these activations their sums fit in fp32's 24-bit significand,
 so the order of summation does not change them, and what remains are the bf16
-and MXFP4 roundings the kernel reproduces.
+and MXFP4 roundings the kernel reproduces. The one-hot layers below put single
+products at extreme E8M0 scales and in MXFP4 groups whose scales are far apart.
 """
 
 import pytest
@@ -214,6 +215,31 @@ def _inputs(M, E, H, inter, top_k, routing, seed):
     return x, topk_w, topk_ids, w13, s13, w2, s2, expert_map
 
 
+def _one_hot_layer(H=256, inter=128, E=2):
+    """One token routed to expert 0 with weight 1, x and every weight code zero
+    and every E8M0 scale 127 (1.0), for a test to set single entries."""
+    u8 = dict(dtype=torch.uint8, device="cuda")
+    w13 = torch.zeros((E, 2 * inter, H // 2), **u8)
+    s13 = torch.full((E, 2 * inter, H // 32), 127, **u8)
+    w2 = torch.zeros((E, H, inter // 2), **u8)
+    s2 = torch.full((E, H, inter // 32), 127, **u8)
+    x = torch.zeros((1, H), dtype=torch.bfloat16, device="cuda")
+    topk_w = torch.ones((1, 1), device="cuda")
+    topk_ids = torch.zeros((1, 1), dtype=torch.int32, device="cuda")
+    return x, topk_w, topk_ids, w13, s13, w2, s2, None
+
+
+# E2M1 code of 1.0, in the low nibble: the weight of an even column.
+ONE = 2
+
+
+def _assert_bitwise_equal(out, ref):
+    """The same bf16 bit patterns: equal values and equally signed zeros."""
+    torch.testing.assert_close(
+        out.view(torch.int16), ref.view(torch.int16), atol=0, rtol=0
+    )
+
+
 def _spy_kernel(monkeypatch):
     calls = []
     kernel_op = torch.ops._rocm_C.moe_mxfp4_decode_rdna4
@@ -281,3 +307,76 @@ def test_rdna4_mxfp4_experts_keep_w4a16_on_emulation(M, monkeypatch):
 
     assert calls == []
     torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+@rdna4_only
+@pytest.mark.parametrize("projection", ["gate_up", "down"])
+@torch.inference_mode()
+def test_rdna4_mxfp4_decode_keeps_each_mxfp4_group_scale(projection, monkeypatch):
+    """One 64-value slice of the gate_up input (x) or of the down input (h)
+    holds two MXFP4 groups 2^40 apart, and the output is the small group's
+    product: bf16(silu(1)) quantized to MXFP4, 0.75."""
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4Mxfp4W4A4Experts,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    init_workspace_manager(torch.accelerator.current_device_index())
+    args = x, _, _, w13, s13, w2, _, _ = _one_hot_layer()
+    inter = w13.size(1) // 2
+    if projection == "gate_up":
+        # x[0] multiplies zero weights; gate and up of column 0 are x[32].
+        x[0, 0], x[0, 32] = 2.0**40, 1.0
+        w13[0, [0, inter], 16] = ONE
+        w2[0, 0, 0] = ONE
+    else:
+        # h[0] = silu(2^20) * 2^20 multiplies a zero weight; out[0] is h[32].
+        x[0, 0] = 1.0
+        w13[0, [0, inter, 32, inter + 32], 0] = ONE
+        s13[0, [0, inter], 0] = 127 + 20
+        w2[0, 0, 16] = ONE
+    calls = _spy_kernel(monkeypatch)
+    out = _run_moe(RDNA4Mxfp4W4A4Experts, True, *args)
+    ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, *args)
+
+    assert calls == [1]
+    assert ref[0, 0].item() == 0.75
+    _assert_bitwise_equal(out, ref)
+
+
+@rdna4_only
+@pytest.mark.parametrize(
+    "projection,scale",
+    [("gate_up", e) for e in (1, 2, 64, 200, 240, 241, 242, 253)]
+    + [("down", e) for e in (241, 242, 254)],
+)
+@torch.inference_mode()
+def test_rdna4_mxfp4_decode_extreme_e8m0_scales(projection, scale, monkeypatch):
+    """One product of 1.0 codes under the E8M0 scale 2^(scale - 127), on the
+    gate and up weights (with x = 2^(127 - scale), so gate = up = 1) or on the
+    down weight: the output is 0.75 times that scale for the down weight."""
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4Mxfp4W4A4Experts,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    init_workspace_manager(torch.accelerator.current_device_index())
+    args = x, _, _, w13, s13, w2, s2, _ = _one_hot_layer()
+    inter = w13.size(1) // 2
+    w13[0, [0, inter], 0] = ONE
+    w2[0, 0, 0] = ONE
+    if projection == "gate_up":
+        x[0, 0] = 2.0 ** (127 - scale)
+        s13[0, [0, inter], 0] = scale
+        expected = 0.75
+    else:
+        x[0, 0] = 1.0
+        s2[0, 0, 0] = scale
+        expected = 0.75 * 2.0 ** (scale - 127)
+    calls = _spy_kernel(monkeypatch)
+    out = _run_moe(RDNA4Mxfp4W4A4Experts, True, *args)
+    ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, *args)
+
+    assert calls == [1]
+    assert ref[0, 0].item() == expected
+    _assert_bitwise_equal(out, ref)
