@@ -1884,6 +1884,7 @@ async def test_kv_producer(monkeypatch):
             response = prefill_worker._xfer_resp_decoder.decode(sent_payload)
             assert response.err_msg == "Mooncake transfer engine returned 123"
             assert response.err_reqs == ["d-req-1"]
+            assert not response.failures_settled
 
         # Clean up
         prefill_worker.sender_loop = origin_sender_loop
@@ -1925,9 +1926,17 @@ def test_pull_completion_requires_local_blocks(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("terminal", ["error", "exception", "finish"])
-async def test_peer_failure_only_settles_its_pending_requests(terminal):
-    """Partial and duplicate replies must not release another peer's targets."""
+@pytest.mark.parametrize(
+    ("terminal", "settled"),
+    [
+        (MooncakeXferResponseStatus.ERROR, True),
+        (MooncakeXferResponseStatus.FINISH, True),
+        (MooncakeXferResponseStatus.ERROR, False),
+        (MooncakeXferResponseStatus.FINISH, False),
+        (None, False),
+    ],
+)
+async def test_peer_failure_only_settles_confirmed_requests(terminal, settled):
     with mooncake_register_worker(_make_test_kv_cache_config()) as (worker, _):
         metas = {
             f"d-req-{i}": PullReqMeta(
@@ -1946,18 +1955,16 @@ async def test_peer_failure_only_settles_its_pending_requests(terminal):
             ok_reqs=["d-req-1"],
             err_reqs=["d-req-2"],
             err_msg="one request failed",
+            failures_settled=True,
         )
         end = (
             RuntimeError("connection lost")
-            if terminal == "exception"
+            if terminal is None
             else worker._encoder.encode(
                 MooncakeXferResponse(
-                    status=(
-                        MooncakeXferResponseStatus.FINISH
-                        if terminal == "finish"
-                        else MooncakeXferResponseStatus.ERROR
-                    ),
+                    status=terminal,
                     err_msg="peer finished",
+                    failures_settled=settled,
                 )
             )
         )
@@ -1965,7 +1972,11 @@ async def test_peer_failure_only_settles_its_pending_requests(terminal):
         sock = mooncake_connector.make_zmq_socket.return_value.__enter__.return_value
         sock.recv.side_effect = [worker._encoder.encode(partial)] * 2 + [end]
         await worker.receive_kv_from_single_worker("tcp://producer:1234", metas)
-        assert [meta.pull_tasks_count for meta in requests] == [1, 1, 1]
+        assert [meta.pull_tasks_count for meta in requests] == [
+            1,
+            1,
+            1 if settled else 2,
+        ]
         assert [meta.failed for meta in requests] == [False, True, True]
         assert worker.finished_recving_reqs == set()
         assert worker.get_block_ids_with_load_errors() == {2, 3}
@@ -1973,10 +1984,11 @@ async def test_peer_failure_only_settles_its_pending_requests(terminal):
             MooncakeXferResponse(
                 status=MooncakeXferResponseStatus.FINISH, ok_reqs=list(metas)
             ),
-            metas,
+            metas.copy(),
         )
-        assert worker.finished_recving_reqs == {meta.d_req_id for meta in requests}
-        assert all(meta.pull_tasks_count == 0 for meta in requests)
+        assert worker.finished_recving_reqs == (
+            set(metas) if settled else {"d-req-1", "d-req-2"}
+        )
         worker.shutdown()
 
 
@@ -2030,6 +2042,7 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
             assert response.status == MooncakeXferResponseStatus.FINISH
             assert not response.ok_reqs
             assert not response.err_reqs
+            assert response.failures_settled
         finally:
             producer.shutdown()
             producer.is_kv_consumer = True
@@ -2049,6 +2062,7 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
                     status=MooncakeXferResponseStatus.FINISH,
                     ok_reqs=[meta.d_req_id] if first_peer_succeeds else None,
                     err_reqs=None if first_peer_succeeds else [meta.d_req_id],
+                    failures_settled=True,
                 ),
                 {meta.d_req_id: meta},
             )
@@ -2069,6 +2083,54 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
             stats = worker.get_kv_connector_stats()
             assert stats is not None
             assert stats.reduce()["Num failed recvs"] == 1
+        finally:
+            worker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_receive_timeout_defers_completion_until_peer_result():
+    with mooncake_register_worker(_make_test_kv_cache_config()) as (worker, _):
+        try:
+            metas = _single_pull()
+            metas["d"].pull_tasks_count = 1
+            drain_started = asyncio.Event()
+            reply_ready = asyncio.Event()
+            timed_out = False
+
+            async def recv():
+                nonlocal timed_out
+                if not timed_out:
+                    timed_out = True
+                    raise zmq.Again()
+                drain_started.set()
+                await reply_ready.wait()
+                return worker._encoder.encode(
+                    MooncakeXferResponse(
+                        status=MooncakeXferResponseStatus.FINISH,
+                        ok_reqs=["d"],
+                    )
+                )
+
+            assert isinstance(mooncake_connector.make_zmq_socket, MagicMock)
+            sock = (
+                mooncake_connector.make_zmq_socket.return_value.__enter__.return_value
+            )
+            sock.recv.side_effect = recv
+            pull = asyncio.create_task(
+                worker.receive_kv_from_single_worker("tcp://producer:1234", metas)
+            )
+            try:
+                await asyncio.wait_for(drain_started.wait(), timeout=1)
+                assert worker.get_block_ids_with_load_errors() == {1}
+                assert worker.get_finished()[1] is None
+                reply_ready.set()
+                await asyncio.wait_for(pull, timeout=1)
+            finally:
+                pull.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pull
+            assert not worker.get_block_ids_with_load_errors()
+            assert worker.get_finished()[1] == {"d"}
         finally:
             worker.shutdown()
 
@@ -2585,7 +2647,7 @@ router.recv_multipart()
 @pytest.mark.asyncio
 @pytest.mark.parametrize("loss", ["killed", "frozen", "not_listening"])
 async def test_pull_fails_fast_when_prefill_worker_is_lost(loss):
-    """D must not hold a pull's blocks for the full timeout once P is gone."""
+    """D reports the failure promptly and retains the unsettled blocks."""
     prefill = subprocess.Popen(
         [sys.executable, "-c", _SILENT_PREFILL_WORKER],
         stdout=subprocess.PIPE,
@@ -2635,6 +2697,7 @@ async def test_pull_fails_fast_when_prefill_worker_is_lost(loss):
             prefill.kill()
             prefill.wait()
         assert worker.get_block_ids_with_load_errors() == {1}
+        assert worker.get_finished()[1] is None
         # Later requests for P query its bootstrap server again.
         assert list(worker._remote_agents) == ["other-engine"]
         worker.shutdown()

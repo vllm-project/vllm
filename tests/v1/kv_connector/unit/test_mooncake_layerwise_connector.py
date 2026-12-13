@@ -710,8 +710,14 @@ async def test_layerwise_rejects_request_protocol_before_copy():
         destination = torch.zeros_like(source)
         remote = _copy_destination_metadata(worker, [destination], {"a": (3,)})
         remote = msgspec.structs.replace(remote, protocol_version=0)
-        with pytest.raises(ValueError, match="same transfer_mode"):
-            await worker.send_kv_to_decode(b"decode", AsyncMock(), remote)
+        sock = AsyncMock()
+        await worker.send_kv_to_decode(b"decode", sock, remote)
+        _, payload = sock.send_multipart.call_args.args[0]
+        response = msgspec.msgpack.decode(payload, type=MooncakeXferResponse)
+        assert response.status == MooncakeXferResponseStatus.ERROR
+        assert response.err_msg is not None
+        assert "same transfer_mode" in response.err_msg
+        assert response.failures_settled
         assert not torch.any(destination)
 
 

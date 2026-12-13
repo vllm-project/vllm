@@ -545,7 +545,9 @@ def test_worker_failed_recv_reports_request_level_failure_with_hma():
     assert worker._is_hma_required
 
     pull_meta = _make_pull_meta("d-req-1", [[1, 2], [3, 4]])
-    worker._handle_failed_recv({"p-req-1": pull_meta}, ["p-req-1"], "boom")
+    worker._handle_failed_recv(
+        {"p-req-1": pull_meta}, ["p-req-1"], "boom", settled=True
+    )
 
     assert worker.get_block_ids_with_load_errors() == set()
     results = worker.get_transfer_results()
@@ -559,7 +561,9 @@ def test_worker_failed_recv_reports_block_ids_without_hma():
     assert not worker._is_hma_required
 
     pull_meta = _make_pull_meta("d-req-1", [[1, 2], [3, 4]])
-    worker._handle_failed_recv({"p-req-1": pull_meta}, ["p-req-1"], "boom")
+    worker._handle_failed_recv(
+        {"p-req-1": pull_meta}, ["p-req-1"], "boom", settled=True
+    )
 
     assert worker.get_block_ids_with_load_errors() == {1, 2, 3, 4}
     results = worker.get_transfer_results()
@@ -582,6 +586,7 @@ def test_failed_receive_waits_for_every_peer(swa_enabled, outcomes):
                 ok_reqs=["d-req-1"] if successful else None,
                 err_reqs=None if successful else ["d-req-1"],
                 err_msg=None if successful else "peer failed",
+                failures_settled=True,
             )
             worker.process_pulling_result(response, {"d-req-1": meta})
             result = worker.get_transfer_results()
