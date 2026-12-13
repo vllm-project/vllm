@@ -6497,21 +6497,21 @@ rsa==4.9.1 \
     --hash=sha256:68635866661c6836b8d39430f97a996acbd61bfa49406748ea243539fe239762 \
     --hash=sha256:e7bdbfdb5497da4c07dfd35530e1a902659db6ff241e39d9953cad06ebd0ae75
     # via google-auth
-runai-model-streamer==0.17.1 \
-    --hash=sha256:2dd7b4dd5bc6b0c0dd2cfc875a32af40a5dd408db8026374e93ca34f8039321f \
-    --hash=sha256:3ffc2fb0edc4738e9bddf8c8606e70aa8bc28b3d1b8f2caf57f494c676735a63
+runai-model-streamer==0.18.1 \
+    --hash=sha256:22a761717f351051d389ccf67d414ba04a032327865a0c93c7aa1f037188b78a \
+    --hash=sha256:451086a8b72244d23f2550580ddd94f9178724c11d783ca3024512e877d29ee5
     # via -r requirements/test/cuda.in
-runai-model-streamer-azure==0.17.1 \
-    --hash=sha256:1a6a530c621aba4c967cc811b6a8d6a99b2f738e3b015d7a0e23ca0dcb850188 \
-    --hash=sha256:f436a7ab08efdf5f0127edc14b0abb4f2934ba810181cae770dbcdd5270c734f
+runai-model-streamer-azure==0.18.1 \
+    --hash=sha256:51e0ac748fe75d59c3d4aaf53e415c86cb075883169cc5cbf46c71ee1bda787f \
+    --hash=sha256:66ff4b321e6a75cdc46af063ed05490b01c9ae2c028db40f2cd4743cdf4c4316
     # via runai-model-streamer
-runai-model-streamer-gcs==0.17.1 \
-    --hash=sha256:4ce454de7ec8fab6d8f922e01810fdfe37b0a20fcbc77e0411e2c24356b87914 \
-    --hash=sha256:fbfc437d80f2b05e3c40f1f4e1467fa9ca6fafeb8e314b75338ff18ef1b1a614
+runai-model-streamer-gcs==0.18.1 \
+    --hash=sha256:662f544e3e787b60628e282fe7950f62e90a1f52c2ebf24ef8f117acd1f3681b \
+    --hash=sha256:a09c7e5ad75e05ca2aa612060ee60b2bb5daf9641e9ffff76e2bb75c80c211c7
     # via runai-model-streamer
-runai-model-streamer-s3==0.17.1 \
-    --hash=sha256:059a03fd88edb636bc5f4c04f701d7887a3bf56426f506b6c491f47844148254 \
-    --hash=sha256:3930eb16f969bc4db45c667af5d765560834081c9362bef58b5ff854c4b94bdf
+runai-model-streamer-s3==0.18.1 \
+    --hash=sha256:8d13a24fbc508ecd8fea8f0f618fc400800b4c93bfbad62127edee64d81abd50 \
+    --hash=sha256:bd1b0d4e53e20eafeb8f8bc849e6b1a8534d6ef8dcaa4cd4c9b6f8e3c8ae924f
     # via runai-model-streamer
 s3transfer==0.10.3 \
     --hash=sha256:263ed587a5803c6c708d3ce44dc4dfedaab4c1a32e8329bab818933d79ddcf5d \
