@@ -8,8 +8,6 @@ in its own process, as threads that serve the workers' pulls over NIXL.
 
 import contextlib
 import json
-import queue
-import threading
 import uuid
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -21,6 +19,7 @@ from vllm.distributed.weight_transfer.base import TrainerInitInfo
 from vllm.distributed.weight_transfer.sharded_nixl_engine import (
     ShardedNIXLWeightTransferInitInfo,
     _NIXLAgent,
+    _NIXLServing,
     blob_to_text,
     text_to_blob,
 )
@@ -42,25 +41,22 @@ class ShardedNIXLTrainerInitInfo(ShardedTrainerInitInfo, TrainerInitInfo):
     backend: ClassVar[str] = "sharded_nixl"
 
 
-class _NIXLTrainerServer(_TrainerServer):
+class _NIXLTrainerServer(_NIXLServing, _TrainerServer):
     """One trainer rank's server on NIXL, in the rank's process, with its own
     NIXL agent, which its arena is registered with."""
 
     backend_label = "Sharded NIXL"
     backend_tag = "nixl"
 
-    def __init__(self, *, name: str, pull_threads: int, **settings: Any) -> None:
+    def __init__(
+        self, *, name: str, pull_threads: int, introduce: bool = False, **settings: Any
+    ) -> None:
         super().__init__(**settings)
         self._name = name
-        self._agent: _NIXLAgent | None = None
+        self._introduce = introduce  # with re-transmit: the workers meet through it
+        self._max_pulls = pull_threads  # pulls that may wait here at once
         self._pinned: Any = None
         self._others: list[str] = []  # the other ranks' trainer servers
-        # A pull waits for its unit and arena room, so each runs on a thread
-        # of its own; daemons, so a trainer exiting without shutdown() is not held.
-        self._issues: queue.SimpleQueue = queue.SimpleQueue()
-        self._pull_threads = pull_threads
-        for _ in range(pull_threads):
-            threading.Thread(target=self._pull_loop, name="pull", daemon=True).start()
 
     def warmup_nixl(self) -> bytes:
         """Create the NIXL agent and register the arena with it, while the
@@ -72,22 +68,19 @@ class _NIXLTrainerServer(_TrainerServer):
 
     def _serve(self, arena: torch.Tensor) -> bytes:
         self._arena = arena
-        self._agent = _NIXLAgent(self._name, self._on_message)
-        self._pinned = self._agent.pin(arena)  # before the blob names it
-        return self._agent.blob
+        agent = _NIXLAgent(self._name, self._on_message)
+        self._start_serving(agent, self._max_pulls)
+        self._pinned = agent.pin(arena)  # before the blob names it
+        return agent.blob
 
     def _on_message(
         self, sender: str, kind: str, fields: list[int], body: bytes
     ) -> None:
-        if kind == "issue":
-            self._issues.put((sender, *fields))
-        elif kind == "release":
-            self.release(fields[0], fields[1])
-        elif kind == "abort":
+        if kind == "abort":
             self.set_gather_error(body.decode(), fields[0])
         elif kind == "register":
             self._take_registration(fields[0], json.loads(body))
-        else:
+        elif not self._take_pull(sender, kind, fields):
             raise ValueError(f"Sharded NIXL: unknown message {kind!r} from {sender}")
 
     def meet_servers(self, blobs: list[str]) -> None:
@@ -110,41 +103,20 @@ class _NIXLTrainerServer(_TrainerServer):
 
     def _take_registration(self, consumer_id: int, request: Any) -> None:
         """Load the worker from the blob its registration carries, record its
-        buckets, and answer it: registered, or why it is refused."""
+        buckets, and answer it: whom it should meet, or why it is refused."""
         assert self._agent is not None
         peer = self._agent.add_peer(text_to_blob(request["blob"]))
         try:
-            self.register_consumer(consumer_id, request.get("buckets"))
+            met = self.register_consumer(
+                consumer_id,
+                request.get("buckets"),
+                request["blob"] if self._introduce else None,
+            )
         except (TypeError, ValueError) as e:  # TypeError: not a bucket list
             self._agent.send(peer, "refused", consumer_id, body=str(e).encode())
             return
-        self._agent.send(peer, "registered", consumer_id)
-
-    def _pull_loop(self) -> None:
-        while (issue := self._issues.get()) is not None:
-            self._serve_pull(*issue)
-
-    def _serve_pull(self, peer: str, consumer_id: int, seq: int, sync_idx: int) -> None:
-        """Pack one bucket and tell its reader where it is, or why not."""
-        assert self._agent is not None
-        try:
-            try:
-                (flat,) = self.bucket(consumer_id, seq, sync_idx)
-            except Exception as e:
-                self._agent.send(peer, "failed", seq, sync_idx, body=repr(e).encode())
-                return
-            self._agent.send(
-                peer,
-                "ready",
-                seq,
-                sync_idx,
-                flat.data_ptr(),
-                flat.numel(),
-                flat.device.index or 0,
-                flat.storage_offset(),
-            )
-        except Exception:
-            logger.exception("Sharded NIXL: a pull's answer was not sent")
+        answer = json.dumps(met).encode()
+        self._agent.send(peer, "registered", consumer_id, body=answer)
 
     def publish_unit(self, unit: int, entries: tuple) -> None:
         """Make the rank's gathered tensors servable; never blocks."""
@@ -175,8 +147,7 @@ class _NIXLTrainerServer(_TrainerServer):
 
     def shutdown(self) -> None:
         self.set_gather_error("the trainer server shut down")  # wake waiting pulls
-        for _ in range(self._pull_threads):
-            self._issues.put(None)
+        self._stop_serving()
         if self._agent is not None:
             with contextlib.suppress(Exception):
                 self._agent.unpin(self._pinned)
@@ -203,6 +174,7 @@ class ShardedNIXLTrainerWeightTransferEngine(
             name=f"vllm_nixl_producer_{uuid.uuid4().hex[:12]}_rk{self.rank}",
             # every pull in flight may wait in the server for its unit
             pull_threads=max(1, len(self._pullers()) * self._init_info.num_buffers),
+            introduce=bool(self._init_info.retransmit),
             **self._server_settings(),
         )
         try:

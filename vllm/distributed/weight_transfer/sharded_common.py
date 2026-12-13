@@ -14,8 +14,8 @@ docs/training/weight_updates/engines/.
 import itertools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -29,6 +29,15 @@ DEFAULT_NUM_BUFFERS = 2
 # Seconds without progress before a sync fails: a peer that dies mid-sync
 # never answers or frees its buckets, which would wedge the other side.
 DEFAULT_STALL_TIMEOUT_S = 300.0
+# In a route, the entry of a deployment that pulls from the trainer.
+FROM_TRAINER = -1
+# The shapes a route can take when the run allows re-transmit.
+TWO_WAVES = "two_waves"
+TREE = "tree"
+RING = "ring"
+ROUTE_SHAPES = (TWO_WAVES, TREE, RING)
+# Deployments that pull from one deployment in a tree.
+TREE_CHILDREN = 2
 
 Box = tuple[tuple[int, int], ...]
 # One bucket on the wire: (name, box) per piece.
@@ -225,13 +234,36 @@ def arena_bytes(*, buffer_bytes: int, num_buffers: int, num_consumers: int) -> i
     return (num_buffers * max(1, num_consumers) + 1) * bucket
 
 
+def build_route(shape: str, alive: Sequence[int], num_replicas: int) -> list[int]:
+    """The route of one sync, of a shape in `ROUTE_SHAPES`: per deployment,
+    `FROM_TRAINER` or the deployment in `alive` that it pulls from."""
+    pairs: Iterable[tuple[int, int]]
+    if shape == TWO_WAVES:  # the second half pulls from the first, one to one
+        first = (len(alive) + 1) // 2
+        pairs = zip(alive[:first], alive[first:])
+    elif shape == TREE:  # each pulls from one before it, which serves two at most
+        pairs = (
+            (alive[(i - 1) // TREE_CHILDREN], alive[i]) for i in range(1, len(alive))
+        )
+    else:  # a ring: each pulls from the one before it
+        pairs = itertools.pairwise(alive)
+    route = [FROM_TRAINER] * num_replicas
+    for source, reader in pairs:
+        route[reader] = source
+    return route
+
+
 class ServerAPI(ABC):
     """What a server of buckets offers the workers that pull from it. The
     server implements it once; a transport only carries the three calls."""
 
     @abstractmethod
-    def register_consumer(self, consumer_id: int, buckets: list[WireBucket]) -> None:
-        """Record the buckets `consumer_id` pulls from here, in pull order."""
+    def register_consumer(
+        self, consumer_id: int, buckets: list[WireBucket], address: Any = None
+    ) -> list[tuple[int, Any]]:
+        """Record the buckets `consumer_id` pulls from here, in pull order, and
+        its `address` if it may serve other workers. Return the same worker of
+        the deployments registered before it, as `(consumer id, address)`."""
 
     @abstractmethod
     def bucket(self, consumer_id: int, seq: int, sync_idx: int) -> list[torch.Tensor]:

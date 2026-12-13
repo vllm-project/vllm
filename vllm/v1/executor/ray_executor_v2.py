@@ -357,13 +357,18 @@ class RayExecutorV2(MultiprocExecutor):
         # *calling* actor (the vLLM worker) to opt in via enable_tensor_transport.
         wt_cfg = self.vllm_config.weight_transfer_config
         extra_actor_options: dict[str, object] = {}
+        actor_cls: Any = ray.remote
         if wt_cfg is not None and wt_cfg.backend == "sharded_rdt":
             from vllm.distributed.weight_transfer.sharded_rdt_engine import (
                 check_ray_rdt_version,
+                serving_worker,
             )
 
             check_ray_rdt_version()
             extra_actor_options["enable_tensor_transport"] = True
+            # A worker may also serve its buckets to workers of other
+            # deployments, on threads of their own (inference re-transmit).
+            actor_cls = serving_worker
 
         for bundle_idx in range(self.world_size):
             bundle = bundle_assignments[bundle_idx]
@@ -380,7 +385,7 @@ class RayExecutorV2(MultiprocExecutor):
             )
 
             actor = (
-                ray.remote(RayWorkerProc)
+                actor_cls(RayWorkerProc)
                 .options(
                     name=actor_name,
                     num_cpus=0,

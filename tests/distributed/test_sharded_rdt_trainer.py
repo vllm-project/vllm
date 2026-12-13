@@ -193,6 +193,7 @@ def test_worker_payload_survives_json():
     assert payload["name_owner_class"] == [0, 0, 1, 2]
     assert payload["dtype_names"] == ["float32"] * 4
     assert payload["buffer_bytes"] == 64 and payload["workers_per_replica"] == 0
+    assert payload["stall_timeout_s"] == 300.0  # the trainer's, for the workers
 
 
 def test_metadata_disagreement_across_ranks_fails_at_init(monkeypatch):
@@ -233,6 +234,64 @@ def test_the_sender_drives_the_workers_around_its_gathers(cpu_ipc, monkeypatch):
     assert client.order == ["start", "update", "finish"] * 2
     assert client.last_update_info == {"sync_idx": 1} and server._live == {1}
     assert not engine._inflight
+
+
+@pytest.mark.parametrize(
+    "per,live,route,served",
+    [
+        (1, None, [-1, -1, 0, 1], {0, 1}),
+        (1, [0, 1, 3], [-1, -1, -1, 0], {0, 1}),  # deployment 2 is down
+        (1, [0], [-1, -1, -1, -1], {0}),
+        (2, None, [-1, 0], {0, 1}),
+        (2, [0, 1, 2], [-1, -1], {0, 1, 2}),  # a worker of deployment 1 is down
+    ],
+)
+def test_two_waves_send_the_route_and_serve_the_first_wave_only(
+    cpu_ipc, monkeypatch, per, live, route, served
+):
+    """Four workers, in deployments of `per`: the sender sends every worker
+    the route of the sync, and this rank's producer opens the sync only for
+    the workers that pull from the trainer."""
+    monkeypatch.setattr(shared_mod, "_EXPORT_RING_MAX_BYTES", 0)  # no export slot
+    client = RecordingClient()
+    engine = _engine(
+        _Source(_pairs(2)),
+        client=client,
+        num_consumers=4,
+        workers_per_replica=per,
+        retransmit="two_waves",
+    )
+    server = _attach_server(engine)
+    for c in range(4):
+        server.register_consumer(c, [])  # pulls nothing: units release at publish
+    engine.send_weights(live_consumer_ids=live)
+    assert client.last_update_info == {"sync_idx": 0, "route": route}
+    assert server._live == served
+
+
+@pytest.mark.parametrize("shape,told", [("", False), ("two_waves", True)])
+def test_the_workers_are_told_whether_the_run_allows_retransmit(shape, told):
+    engine = _engine(
+        _Source(_pairs(2)), num_consumers=2, workers_per_replica=1, retransmit=shape
+    )
+    engine._server_names = ["p0"]
+    assert engine.get_worker_init_payload()["retransmit"] is told
+
+
+def test_an_unknown_retransmit_shape_is_refused():
+    with pytest.raises(ValueError, match="retransmit='star'"):
+        ShardedRDTTrainerInitInfo(rank=0, num_consumers=2, retransmit="star")
+    with pytest.raises(ValueError, match="needs workers_per_replica"):
+        ShardedRDTTrainerInitInfo(rank=0, num_consumers=2, retransmit="ring")
+
+
+def test_retransmit_needs_whole_deployments():
+    """A route has one entry per deployment, so a last, partial deployment
+    is refused when the settings are made, not at the first sync."""
+    with pytest.raises(ValueError, match="num_consumers=5 a multiple of it"):
+        ShardedRDTTrainerInitInfo(
+            rank=0, num_consumers=5, workers_per_replica=2, retransmit="ring"
+        )
 
 
 @pytest.mark.parametrize("failing", ["start_weight_update", "update_weights"])

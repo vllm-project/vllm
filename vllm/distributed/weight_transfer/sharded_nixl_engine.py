@@ -10,6 +10,7 @@ agent of a process, which reads its incoming messages.
 """
 
 import json
+import queue
 import threading
 import time
 import uuid
@@ -24,6 +25,8 @@ from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed import nixl_utils
 from vllm.distributed.weight_transfer.sharded_common import (
     DEFAULT_STALL_TIMEOUT_S,
+    TREE_CHILDREN,
+    ServerAPI,
     WireBucket,
 )
 from vllm.distributed.weight_transfer.sharded_engine import (
@@ -32,6 +35,7 @@ from vllm.distributed.weight_transfer.sharded_engine import (
     ShardedWeightTransferInitInfo,
     ShardedWeightTransferUpdateInfo,
     _Bucket,
+    _WorkerServer,
 )
 from vllm.logger import init_logger
 
@@ -265,6 +269,109 @@ class ShardedNIXLWeightTransferInitInfo(ShardedWeightTransferInitInfo):
     """The trainer servers' NIXL blobs as text, ordered by trainer rank."""
 
 
+class _NIXLServing(ServerAPI):
+    """What a trainer's and a worker's server share on NIXL: a pull waits for
+    its bucket, so each runs on a thread of its own."""
+
+    def __init__(self, **settings: Any) -> None:
+        super().__init__(**settings)
+        self._agent: _NIXLAgent | None = None
+        self._issues: queue.SimpleQueue = queue.SimpleQueue()
+        self._pull_threads = 0  # those running
+
+    def _start_serving(self, agent: _NIXLAgent, pull_threads: int) -> None:
+        """Serve the pulls that reach `agent`, on `pull_threads` threads;
+        daemons, so a process exiting without a shutdown is not held."""
+        self._agent, self._pull_threads = agent, pull_threads
+        for _ in range(pull_threads):
+            threading.Thread(target=self._pull_loop, name="pull", daemon=True).start()
+
+    def _stop_serving(self) -> None:
+        for _ in range(self._pull_threads):
+            self._issues.put(None)
+        self._pull_threads = 0
+
+    def _take_pull(self, sender: str, kind: str, fields: list[int]) -> bool:
+        """Handle a reader's "issue" or "release"; whether `kind` was one."""
+        if kind == "issue":
+            self._issues.put((sender, *fields))
+        elif kind == "release":
+            self.release(fields[0], fields[1])
+        else:
+            return False
+        return True
+
+    def _pull_loop(self) -> None:
+        while (issue := self._issues.get()) is not None:
+            self._serve_pull(*issue)
+
+    def _serve_pull(self, peer: str, consumer_id: int, seq: int, sync_idx: int) -> None:
+        """Run one pull, and tell its reader where the bucket is, or why not."""
+        agent = self._agent
+        assert agent is not None
+        try:
+            try:
+                (flat,) = self.bucket(consumer_id, seq, sync_idx)
+            except Exception as e:
+                agent.send(peer, "failed", seq, sync_idx, body=repr(e).encode())
+                return
+            agent.send(
+                peer,
+                "ready",
+                seq,
+                sync_idx,
+                flat.data_ptr(),
+                flat.numel(),
+                flat.device.index or 0,
+                flat.storage_offset(),
+            )
+        except Exception:
+            logger.exception("Sharded NIXL: a pull's answer was not sent")
+
+
+class _NIXLWorkerServer(_NIXLServing, _WorkerServer):
+    """A worker's server on NIXL: its readers reach it through the worker's
+    own agent and read from its receive arena. No thread reads that agent's
+    messages, so the worker polls wherever it waits for a reader."""
+
+    backend_label = "Sharded NIXL"
+
+    def _wait(self, done: Callable[[], bool]) -> bool:
+        agent = self._agent
+        assert agent is not None
+        deadline = time.monotonic() + self.stall_timeout_s
+        while True:
+            agent.poll()  # a reader's release changes what `done` reads
+            with self._lock:
+                if done():
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(_POLL_SYNC_S)
+
+    def serve_out(self) -> None:
+        """Serve this sync's readers until they let go of every place: they
+        still pull after the worker's own last bucket landed. A sync that
+        failed on a worker this one met is served no further."""
+        while True:
+            with self._lock:
+                held = 0 if self._error is not None else len(self._holds)
+            if not held:
+                return
+            if not self._wait(
+                lambda held=held: len(self._holds) < held or self._error is not None
+            ):
+                logger.warning(
+                    "Sharded NIXL: sync %d ends with %d bucket(s) that no reader "
+                    "let go of for %.0fs; a worker that pulls from this one most "
+                    "likely died mid-sync",
+                    self._sync_idx,
+                    held,
+                    self.stall_timeout_s,
+                )
+                return
+
+
 class _Pull:
     """One pull in flight: whom it asks, and what came back."""
 
@@ -280,12 +387,18 @@ class _Pull:
 
 class NIXLConsumerAPI(ConsumerAPI):
     """The NIXL transport of a worker: its own NIXL agent, which its receive
-    arena is registered with, and messages to the trainer servers. It polls
-    for answers only while it waits for them, in `register` and `wait`."""
+    arena is registered with, and messages to its sources. It polls for
+    messages only while it waits: for an answer, for its reads, for a worker
+    it has not met yet. The messages of the workers that pull from this one
+    are read by the same polls."""
 
-    def __init__(self) -> None:
+    def __init__(self, server: _NIXLWorkerServer) -> None:
+        self._server = server  # serves this worker's buckets to its readers
         self._agent: _NIXLAgent | None = None
         self._producers: list[str] = []
+        self._peers: dict[int, str] = {}  # the workers it met, by consumer id
+        # per worker that said its sync failed: that sync, and why
+        self._left: dict[str, tuple[int, str]] = {}
         self._consumer_id = -1
         self._pinned: Any = None
         self._answers: list[tuple[str, str, bytes]] = []
@@ -311,8 +424,27 @@ class NIXLConsumerAPI(ConsumerAPI):
                 pull.place = place
             else:
                 pull.error = body.decode()
-        else:
+        elif kind == "register":
+            self._take_reader(fields[0], json.loads(body))
+        elif kind == "abort":
+            # that worker left the sync: it reads no pull of it any more, and
+            # lets go of nothing this worker holds for it
+            self._left[sender] = left = (fields[0], body.decode())
+            for (peer, _, sync_idx), pull in self._pulls.items():
+                if (peer, sync_idx) == (sender, left[0]):
+                    pull.error = left[1]
+            self._server.fail(RuntimeError(left[1]), left[0])
+        elif not self._server._take_pull(sender, kind, fields):
             raise ValueError(f"Sharded NIXL: unknown message {kind!r} from {sender}")
+
+    def _take_reader(self, consumer_id: int, request: Any) -> None:
+        """The same worker of another deployment registers with this one: it
+        may pull from here, and this worker from it. It waits for no answer;
+        if this raises, its pulls from here fail."""
+        agent = self._agent
+        assert agent is not None
+        self._server.register_consumer(consumer_id, request.get("buckets"))
+        self._peers[consumer_id] = agent.add_peer(text_to_blob(request["blob"]))
 
     def connect(self, init_info: Any, consumer_id: int) -> None:
         if not init_info.trainer_blobs:
@@ -325,15 +457,34 @@ class NIXLConsumerAPI(ConsumerAPI):
         ]
         self._consumer_id = consumer_id
         self._stall_s = float(init_info.stall_timeout_s)
+        if init_info.retransmit:
+            # other workers pull from this one: at most `TREE_CHILDREN`
+            # readers, each with `num_buffers` pulls out
+            pulls = TREE_CHILDREN * init_info.num_buffers
+            self._server._start_serving(self._agent, pulls)
 
     def num_producers(self, init_info: Any) -> int:
         return len(init_info.trainer_blobs)
 
     def close(self) -> None:
+        self._server._stop_serving()
         if self._agent is not None:
             self._agent.close()
             self._agent = None
-        self._producers, self._pinned = [], None
+        self._producers, self._peers, self._pinned = [], {}, None
+        self._left = {}
+
+    def abort(self, sync_idx: int, error: BaseException) -> None:
+        """This worker's sync `sync_idx` failed: tell every worker it met,
+        since it reads no pull of that sync once it left it."""
+        for peer in self._peers.values():
+            try:
+                assert self._agent is not None
+                self._agent.send(peer, "abort", sync_idx, body=repr(error).encode())
+            except Exception:
+                logger.exception(
+                    "Sharded NIXL: %s was not told that sync %s failed", peer, sync_idx
+                )
 
     def pin(self, arena: torch.Tensor) -> None:
         assert self._agent is not None
@@ -344,16 +495,21 @@ class NIXLConsumerAPI(ConsumerAPI):
             self._agent.unpin(self._pinned)
         self._pinned = None
 
-    def register(self, per_producer: list[list[WireBucket]]) -> None:
+    def register(
+        self, per_producer: list[list[WireBucket]], wire: list[WireBucket] | None
+    ) -> None:
         agent = self._agent
         assert agent is not None
         self._answers.clear()  # left by a registration that failed
-        # made after `pin`, so it names the receive arena
+        # made after `pin`, so it names the receive arena: a worker that
+        # this one serves reads from there
         blob = blob_to_text(agent.blob)
         for peer, buckets in zip(self._producers, per_producer):
             body = json.dumps({"buckets": buckets, "blob": blob})
             agent.send(peer, "register", self._consumer_id, body=body.encode())
         waiting = set(self._producers)
+        # every trainer server introduces the same workers: meet each once
+        met: dict[int, str] = {}
         deadline = time.monotonic() + self._stall_s
         while waiting:
             agent.poll()
@@ -361,6 +517,7 @@ class NIXLConsumerAPI(ConsumerAPI):
                 if kind == "refused":
                     raise ValueError(body.decode())
                 waiting.discard(sender)
+                met.update(json.loads(body))
             self._answers.clear()
             if waiting and time.monotonic() >= deadline:
                 raise RuntimeError(
@@ -368,15 +525,68 @@ class NIXLConsumerAPI(ConsumerAPI):
                     "answer the registration"
                 )
             time.sleep(_POLL_SYNC_S)
+        if wire is None:
+            return
+        body = json.dumps({"buckets": wire, "blob": blob})
+        for consumer, where in met.items():
+            try:
+                peer = agent.add_peer(text_to_blob(where))
+                # no answer to wait for: an idle worker reads this at its next sync
+                agent.send(peer, "register", self._consumer_id, body=body.encode())
+            except Exception:
+                # gone since it registered; a route leaves a dead deployment out
+                logger.warning(
+                    "Sharded NIXL: consumer %d cannot reach consumer %d and "
+                    "does not meet it",
+                    self._consumer_id,
+                    consumer,
+                    exc_info=True,
+                )
+                continue
+            self._peers[consumer] = peer
+            # it cut the same buckets, or a trainer server refused this one
+            self._server.register_consumer(consumer, wire)
 
-    def issue(self, bucket: _Bucket, sync_idx: int, target: torch.Tensor) -> Any:
+    def _peer(self, consumer: int) -> str:
+        """The worker `consumer`, once it is met: the later of two workers
+        to register writes to the earlier, which reads it when it polls.
+
+        Raises:
+            RuntimeError: it did not write for the stall time.
+
+        """
         agent = self._agent
         assert agent is not None
-        pull = _Pull(self._producers[bucket.producer], bucket.seq, sync_idx)
+        deadline = time.monotonic() + self._stall_s
+        while consumer not in self._peers:
+            agent.poll()
+            if consumer not in self._peers:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"Sharded NIXL: consumer {self._consumer_id} is sent to "
+                        f"pull from consumer {consumer}, which it never met"
+                    )
+                time.sleep(_POLL_SYNC_S)
+        return self._peers[consumer]
+
+    def issue(
+        self, bucket: _Bucket, sync_idx: int, target: torch.Tensor, source: int | None
+    ) -> Any:
+        agent = self._agent
+        assert agent is not None
+        if source is None:
+            peer, seq = self._producers[bucket.producer], bucket.seq
+        else:
+            peer, seq = self._peer(source), bucket.index
+        pull = _Pull(peer, seq, sync_idx)
         for key in [k for k in self._pulls if k[2] != sync_idx]:
             del self._pulls[key]  # left by a sync that failed
-        self._pulls[(pull.peer, pull.seq, sync_idx)] = pull
-        agent.send(pull.peer, "issue", self._consumer_id, pull.seq, sync_idx)
+        self._pulls[(peer, seq, sync_idx)] = pull
+        left = self._left.get(peer)
+        if left is not None and left[0] == sync_idx:
+            pull.error = left[1]  # nothing there reads this pull
+        else:
+            agent.send(peer, "issue", self._consumer_id, seq, sync_idx)
         return pull
 
     def wait(self, handles: list[Any]) -> list[Any]:
@@ -420,6 +630,7 @@ class NIXLConsumerAPI(ConsumerAPI):
             reads.append(agent.read(pull.peer, target, address, device_index, release))
         deadline = time.monotonic() + self._stall_s
         while reads:
+            agent.poll()  # its readers' messages, while its own reads run
             reads = [read for read in reads if not agent.read_done(read)]
             if reads and time.monotonic() >= deadline:
                 raise RuntimeError(
@@ -447,6 +658,8 @@ class ShardedNIXLWeightTransferEngine(
     init_info_cls = ShardedNIXLWeightTransferInitInfo
     update_info_cls = ShardedWeightTransferUpdateInfo
     backend_label = "Sharded NIXL"
+    _api: NIXLConsumerAPI
+    _server: _NIXLWorkerServer
 
     def __init__(
         self,
@@ -455,4 +668,21 @@ class ShardedNIXLWeightTransferEngine(
         device: torch.device,
         model: torch.nn.Module,
     ) -> None:
-        super().__init__(config, vllm_config, device, model, api=NIXLConsumerAPI())
+        server = _NIXLWorkerServer()
+        super().__init__(
+            config,
+            vllm_config,
+            device,
+            model,
+            api=NIXLConsumerAPI(server),
+            server=server,
+        )
+
+    def receive_weights(self, update_info: Any) -> None:
+        try:
+            super().receive_weights(update_info)
+        except BaseException as e:
+            self._api.abort(update_info.sync_idx, e)
+            raise
+        if self._retransmit:
+            self._server.serve_out()
