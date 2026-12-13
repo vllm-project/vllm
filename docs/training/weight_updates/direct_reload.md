@@ -62,8 +62,8 @@ arrives, and an update that delivers only one of them fails at finish.
   above reload directly, except `mxfp4` and `mxfp4_hadamard32` linear layers,
   `int8_per_channel_weight_only`, `lut_b_moe`, a quantized lm_head, activation
   overrides, `hadamard_size`, re-quantization of checkpoint-quantized layers,
-  gpt-oss models, and `fp8_per_block` linear layers whose tensor-parallel
-  shards are not multiples of 128.
+  gpt-oss and Nemotron Shortcut models, and `fp8_per_block` linear layers whose
+  tensor-parallel shards are not multiples of 128.
 - Layers using Humming kernels.
 - Pre-processed weights (weight cache), with a log even under
   `VLLM_RELOAD_MODE=direct`.

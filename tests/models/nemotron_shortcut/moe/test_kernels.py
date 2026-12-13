@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The CuTe-DSL MXFP8 experts against a reference (the Triton experts are covered
-by `test_moe.py`)."""
+"""The CuTe-DSL MXFP8 experts and the online FP8 experts' activation against a
+reference (the Triton experts are covered by `test_moe.py`)."""
 
 import pytest
 import torch
@@ -10,6 +10,27 @@ import torch.nn.functional as F
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+
+
+@pytest.mark.parametrize("clamp", [0.25, None])
+@torch.inference_mode()
+def test_clamped_relu2_weight_rounds_as_the_reference(clamp):
+    """The online FP8 experts' activation: the clamp, the ReLU² and a nonuniform
+    routing weight, each rounded to the activation dtype."""
+    from vllm.models.nemotron_shortcut.nvidia.moe.kernels import clamped_relu2_weight
+
+    torch.manual_seed(7)
+    # Wider than one kernel tile, with a masked tail.
+    x = torch.randn(13, 1500, device="cuda", dtype=torch.bfloat16)
+    routing = torch.rand(13, device="cuda")
+    out = torch.empty_like(x)
+    clamped_relu2_weight(x, routing, out, clamp)
+
+    value = x.float()
+    if clamp is not None:
+        value = (clamp * torch.tanh(value / clamp)).to(x.dtype).float()
+    value = F.relu(value).square().to(x.dtype).float()
+    torch.testing.assert_close(out, (value * routing[:, None]).to(x.dtype))
 
 
 @pytest.mark.skipif(
