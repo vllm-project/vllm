@@ -50,6 +50,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             # Draft prefill shares the target's padded attention metadata.
             varlen_decode=self.enable_adaptive_verification,
         )
+        self.prefill_cudagraph_manager.add_kv_only_graphs()
         super().init_cudagraph_manager(cudagraph_mode)
 
     def load_model(self, target_model: nn.Module) -> None:
@@ -229,7 +230,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Replay the full graph for draft prefill.
             assert self.prefill_cudagraph_manager is not None
-            self.prefill_cudagraph_manager.run_fullgraph(prefill_batch_desc)
+            self.prefill_cudagraph_manager.run_prefill_graph(
+                prefill_batch_desc, num_speculative_tokens
+            )
         else:
             # The target model's attention metadata and slot mappings
             # can directly be used for draft prefill, because of the
@@ -347,14 +350,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         skip_sample: bool = False,
     ) -> None:
-        last_token_indices = self.last_token_indices[:num_reqs]
-        positions = self.input_buffers.positions[last_token_indices]
-        # The output hidden state at position P (= positions) and the token id
-        # at P+1 are used to draft the token at P+2. Sampling keys a draw by the
-        # position before the sampled token, so the net adjustment is +1.
-        sample_src_positions = positions + 1
-        idx_mapping = self.idx_mapping[:num_reqs]
-
         last_hidden_states, hidden_states = self._run_model(
             num_tokens,
             attn_metadata,
@@ -371,6 +366,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             # No drafts are needed; this pass only keeps the drafter KV in sync.
             return
 
+        last_token_indices = self.last_token_indices[:num_reqs]
+        positions = self.input_buffers.positions[last_token_indices]
+        # The output hidden state at position P (= positions) and the token id
+        # at P+1 are used to draft the token at P+2. Sampling keys a draw by the
+        # position before the sampled token, so the net adjustment is +1.
+        sample_src_positions = positions + 1
+        idx_mapping = self.idx_mapping[:num_reqs]
         sample_hidden_states = last_hidden_states[last_token_indices]
         self.draft_tokens[:num_reqs, 0] = self.sample_draft(
             sample_hidden_states,
