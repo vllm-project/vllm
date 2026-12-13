@@ -30,7 +30,9 @@ def test_dsa_supports_compute_capability(capability, expected):
         "vllm.models.step5.nvidia.sparse_attention.get_current_vllm_config_or_none",
         return_value=None,
     ):
-        assert Step5DSAAttentionBackend.supports_compute_capability(capability) is expected
+        assert (
+            Step5DSAAttentionBackend.supports_compute_capability(capability) is expected
+        )
 
 
 def test_prims_ts_still_rejects_sm120():
@@ -127,7 +129,9 @@ def test_paged_mqa_logits_sm90_numerical_accuracy(heads, next_n):
         torch.float8_e4m3fn
     )
     scales = torch.rand(num_pages, page_size, device=device, dtype=torch.float32) + 0.1
-    kv_bytes = torch.empty((num_pages, page_size * 260), dtype=torch.uint8, device=device)
+    kv_bytes = torch.empty(
+        (num_pages, page_size * 260), dtype=torch.uint8, device=device
+    )
     kv_bytes[:, : page_size * 256] = keys_fp8.view(torch.uint8).reshape(
         num_pages, page_size * 256
     )
@@ -168,3 +172,69 @@ def test_paged_mqa_logits_sm90_numerical_accuracy(heads, next_n):
     valid = ref != float("-inf")
     assert torch.equal(out == float("-inf"), ~valid)
     torch.testing.assert_close(out[valid], ref[valid], rtol=1e-4, atol=1e-4)
+
+
+@pytest.fixture(scope="module")
+def real_step5_sparse_adapter():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    capability = torch.cuda.get_device_capability()
+    if capability != (9, 0) and capability[0] not in (10, 12):
+        pytest.skip("Step5FlashInferSparse requires SM90, SM10x, or SM12x")
+    pytest.importorskip("flashinfer")
+    return Step5FlashInferSparse(torch.device("cuda"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("heads", [4, 16])
+@pytest.mark.parametrize("paired", [False, True])
+def test_real_step5_logits_empty_and_permuted_pages(
+    real_step5_sparse_adapter, heads, paired
+):
+    generator = torch.Generator().manual_seed(37)
+    batch, page_size, num_pages, maximum = 3, 32, 12, 75
+    next_n = 2 if paired else 1
+    query = (torch.randn(batch, next_n, heads, 256, generator=generator) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    keys = (torch.randn(num_pages, page_size, 256, generator=generator) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    scales = torch.rand(num_pages, page_size, generator=generator) + 0.1
+    weights = torch.randn(batch * next_n, heads, generator=generator)
+    table = torch.randperm(num_pages, generator=generator).int().reshape(batch, -1)
+    lengths = torch.tensor([0, 32, 75], dtype=torch.int32)
+    packed = torch.empty(num_pages, page_size * 260, dtype=torch.uint8)
+    packed[:, : page_size * 256] = keys.view(torch.uint8).flatten(1)
+    packed[:, page_size * 256 :] = scales.view(torch.uint8).flatten(1)
+    packed = packed.view(num_pages, page_size, 1, 260)
+
+    expected = torch.full((batch * next_n, maximum), float("-inf"))
+    for b in range(batch):
+        for token in range(int(lengths[b])):
+            physical = int(table[b, token // page_size])
+            key = keys[physical, token % page_size].float()
+            for n in range(next_n):
+                row = b * next_n + n
+                dots = (query[b, n].float() * key).sum(-1).relu()
+                expected[row, token] = (dots * weights[row]).sum() * scales[
+                    physical, token % page_size
+                ]
+
+    gpu_table, gpu_lengths = table.cuda(), lengths.cuda()
+    actual = real_step5_sparse_adapter.logits(
+        query=query.flatten(0, 1).unsqueeze(1).cuda(),
+        weights=weights.unsqueeze(1).cuda(),
+        packed=packed.cuda(),
+        pages=num_pages // batch,
+        requests=torch.arange(batch, device="cuda").repeat_interleave(next_n),
+        lengths=gpu_lengths.repeat_interleave(next_n),
+        regions=maximum,
+        block_table=gpu_table,
+        pairs=(gpu_lengths, gpu_table, None) if paired else None,
+        paired_heads=heads if paired else 0,
+    ).cpu()
+
+    valid = expected != float("-inf")
+    assert torch.equal(actual == float("-inf"), ~valid)
+    torch.testing.assert_close(actual[valid], expected[valid], rtol=1e-4, atol=1e-4)
