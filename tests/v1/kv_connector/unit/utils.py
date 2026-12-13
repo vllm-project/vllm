@@ -5,11 +5,13 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from itertools import count
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import torch
+from transformers import PreTrainedConfig
 
 from vllm import SamplingParams
 from vllm.config import (
@@ -21,8 +23,10 @@ from vllm.config import (
     SchedulerConfig,
     SpeculativeConfig,
     VllmConfig,
+    set_current_vllm_config,
 )
 from vllm.config.kv_transfer import KVCacheAccess
+from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     contiguous_byte_ranges,
@@ -34,6 +38,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorWorkerMetadata,
+    SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (  # noqa
     ExampleConnector,
@@ -41,8 +46,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (  # 
 from vllm.model_executor.layers.mamba import mamba_utils
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+from vllm.model_executor.layers.mamba.linear.base import LinearAttention
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+from vllm.model_executor.layers.mamba.short_conv import ShortConv
 from vllm.platforms import current_platform
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -64,6 +72,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     ManagerConfig,
     MultiComponentSpec,
+    group_kernel_blocks,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -434,6 +443,99 @@ class ExportsKVCacheTestConnector(ExampleConnector):
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
         return KVCacheAccess.EXPORTS_FD
+
+
+@dataclass
+class DeferredReadMetadata(KVConnectorMetadata):
+    snapshot_blocks: list[int]
+    reads_to_finish: list[int]
+    checks_page_zeroing: bool
+
+
+class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
+    """Test storage that reads released KV only when its blocks are reused."""
+
+    def __init__(self, vllm_config, role, kv_cache_config):
+        super().__init__(vllm_config, role, kv_cache_config)
+        assert kv_cache_config.needs_kv_cache_zeroing
+        self.group_id, group = next(
+            (i, group)
+            for i, group in enumerate(kv_cache_config.kv_cache_groups)
+            if group.manager_cls is FullAttentionManager
+        )
+        self.layer_name = group.layer_names[0]
+        self.result_path = Path(
+            self._kv_transfer_config.kv_connector_extra_config["result_path"]
+        )
+        self.snapshots: dict[int, torch.Tensor] = {}
+        self.pending_reads: set[int] = set()
+
+    def register_kv_caches(self, kv_caches):
+        self.cache = group_kernel_blocks(
+            kv_caches[self.layer_name], self._kv_cache_config.num_blocks
+        )
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        return 0, False
+
+    def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        pass
+
+    def request_finished_all_groups(self, request, block_ids):
+        self.pending_reads.update(block_ids[self.group_id])
+        return False, None
+
+    def build_connector_meta(self, scheduler_output):
+        new_requests = scheduler_output.scheduled_new_reqs
+        # Any cache group can be the next owner of a released physical block.
+        reused = self.pending_reads.intersection(
+            block_id
+            for request in new_requests
+            for group_blocks in request.block_ids
+            for block_id in group_blocks
+        )
+        self.pending_reads.difference_update(reused)
+        return DeferredReadMetadata(
+            snapshot_blocks=[
+                block_id
+                for request in new_requests
+                for block_id in request.block_ids[self.group_id]
+            ],
+            reads_to_finish=sorted(reused),
+            checks_page_zeroing=not reused.isdisjoint(
+                scheduler_output.new_block_ids_to_zero or ()
+            ),
+        )
+
+    def start_load_kv(self, forward_context, **kwargs):
+        pass
+
+    def wait_for_layer_load(self, layer_name):
+        pass
+
+    def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
+        pass
+
+    def wait_for_save(self):
+        metadata = self._get_connector_metadata()
+        assert isinstance(metadata, DeferredReadMetadata)
+        with gpu_sync_allowed():
+            for block_id in metadata.snapshot_blocks:
+                # The reference is an oracle, not the deferred read's source.
+                self.snapshots[block_id] = (
+                    self.cache[block_id].contiguous().view(torch.uint8).cpu().clone()
+                )
+
+    def handle_preemptions(self, kv_connector_metadata):
+        assert isinstance(kv_connector_metadata, DeferredReadMetadata)
+        with gpu_sync_allowed():
+            for block_id in kv_connector_metadata.reads_to_finish:
+                expected = self.snapshots.pop(block_id)
+                actual = self.cache[block_id].contiguous().view(torch.uint8).cpu()
+                assert expected.any(), "the reference must contain computed KV"
+                assert torch.equal(actual, expected), "pending KV read corrupted"
+        if kv_connector_metadata.checks_page_zeroing:
+            self.result_path.touch()
 
 
 class TestExampleConnector(ExampleConnector):
@@ -926,11 +1028,12 @@ def rank_kv_heads(tp_rank: int, tp_size: int, total_num_kv_heads: int) -> range:
 def _mamba_layer_spec(layer_cls: Any):
     def build(*, conv_dim: int = 0, **kwargs) -> MambaSpec:
         spec, layout = MambaSpec(**kwargs), "SD" if conv_dim else "DS"
+        layer = MagicMock(spec=layer_cls, model_n_groups=1)
         with (
             patch.object(MambaBase, "get_kv_cache_spec", return_value=spec),
             patch.object(mamba_utils, "get_conv_state_layout", return_value=layout),
         ):
-            return layer_cls.get_kv_cache_spec(MagicMock(spec=layer_cls), None)
+            return layer_cls.get_kv_cache_spec(layer, None)
 
     return build
 
@@ -940,6 +1043,93 @@ def _mamba_layer_spec(layer_cls: Any):
 # (dim, state_len), 1 for (state_len, dim).
 mamba2_spec = _mamba_layer_spec(MambaMixer2)
 gdn_spec = _mamba_layer_spec(GatedDeltaNetAttention)
+
+
+# Small Mamba layers by name: their conv state's `(global channels, replicated
+# across TP)` parts and their temporal state's global shape, sharded by heads.
+MAMBA_LAYERS: dict[str, tuple[list[tuple[int, bool]], tuple[int, ...] | None]] = {
+    "mamba2-1-group": ([(8, False), (4, True), (4, True)], (4, 2, 4)),
+    "mamba2-4-groups": ([(8, False), (16, False), (16, False)], (4, 2, 4)),
+    "linear-attention": ([], (4, 2, 2)),
+    "short-conv": ([(8, False)], None),
+}
+_MAMBA_CONV_STATES = 3
+
+
+def mamba_layer_spec(name: str, tp_size: int, conv_layout: str) -> MambaSpec:
+    """The spec that the real layer of `MAMBA_LAYERS[name]` declares for its
+    state on a rank of `tp_size`."""
+    vllm_config = create_vllm_config()
+    cache_config = vllm_config.cache_config
+    cache_config.mamba_block_size = cache_config.block_size
+    cache_config.mamba_ssm_cache_dtype = "float32"
+    prefix = "model.layers.0.mixer"
+    configs = {
+        "model_config": vllm_config.model_config,
+        "cache_config": cache_config,
+        "prefix": prefix,
+    }
+    tp_group = MagicMock(world_size=tp_size, rank_in_group=0)
+    with (
+        set_current_vllm_config(vllm_config),
+        patch.object(parallel_state, "_TP", tp_group),
+        patch.object(mamba_utils, "get_conv_state_layout", return_value=conv_layout),
+    ):
+        layer: MambaBase
+        if name == "linear-attention":
+            hf_config = PreTrainedConfig(
+                hidden_size=8, num_attention_heads=4, num_hidden_layers=1
+            )
+            layer = LinearAttention(hf_config, vllm_config, prefix)
+        elif name == "short-conv":
+            hf_config = PreTrainedConfig(
+                conv_L_cache=_MAMBA_CONV_STATES + 1, conv_bias=False
+            )
+            layer = ShortConv(hf_config, dim=8, layer_idx=0, **configs)
+        else:
+            layer = MambaMixer2(
+                hidden_size=8,
+                ssm_state_size=4,
+                conv_kernel_size=_MAMBA_CONV_STATES + 1,
+                intermediate_size=8,
+                use_conv_bias=True,
+                use_bias=False,
+                n_groups=int(name.split("-")[1]),
+                num_heads=4,
+                head_dim=2,
+                **configs,
+            )
+        return layer.get_kv_cache_spec(vllm_config)
+
+
+def mamba_rank_pages(
+    name: str,
+    tp_size: int,
+    tp_rank: int,
+    num_blocks: int,
+    conv_layout: str = "DS",
+    seed: int = 0,
+) -> tuple[MambaSpec, torch.Tensor]:
+    """A rank's spec of the `MAMBA_LAYERS[name]` layer, and its
+    `[num_blocks, page]` bytes of the random global state `seed` gives."""
+    spec = mamba_layer_spec(name, tp_size, conv_layout)
+    generator = torch.Generator().manual_seed(seed)
+
+    def shard(shape: tuple[int, ...], replicated: bool = False) -> torch.Tensor:
+        state = torch.randint(
+            0, 256, (num_blocks, *shape), dtype=torch.uint8, generator=generator
+        )
+        return state if replicated else state.chunk(tp_size, dim=1)[tp_rank]
+
+    conv_parts, temporal_shape = MAMBA_LAYERS[name]
+    states = []
+    if conv_parts:
+        content = (_MAMBA_CONV_STATES, spec.dtypes[0].itemsize)
+        conv = torch.cat([shard((dim, *content), rep) for dim, rep in conv_parts], 1)
+        states.append(conv if conv_layout == "DS" else conv.transpose(1, 2))
+    if temporal_shape is not None:
+        states.append(shard((*temporal_shape, spec.dtypes[-1].itemsize)))
+    return spec, torch.cat([state.flatten(1) for state in states], dim=1)
 
 
 def remote_layer_spec(

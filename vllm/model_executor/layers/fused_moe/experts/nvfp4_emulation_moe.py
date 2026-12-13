@@ -5,9 +5,8 @@
 This file implements NVFP4 emulation for NVFP4 MOE in case the hardware used does not
 natively support NVFP4 MOE.
 
-Weights are dequantized on the fly during each forward, we fall back to calling
-`TritonExperts` using BF16, and fake NVFP4 quantize-dequantize
-is applied on `a13`, `a2`.
+The Triton GEMMs dequantize packed weights on the fly. Fake NVFP4
+quantize-dequantize is applied to the inputs of both GEMMs.
 """
 
 from typing import Any
@@ -23,6 +22,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
 from vllm.model_executor.layers.fused_moe.fused_moe import (
+    get_moe_configs,
     try_get_optimal_moe_config,
     write_zeros_to_output,
 )
@@ -39,8 +39,10 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kNvfp4Dynamic,
+    kNvfp4DynamicToken,
     kNvfp4Static,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
@@ -84,6 +86,8 @@ def fused_moe_nvfp4_emulation_kernel(
     top_k: tl.constexpr,
     compute_type: tl.constexpr,
     group_size: tl.constexpr,
+    USE_GFX950_FP4_CVT: tl.constexpr = False,
+    COMPACT_SCALE_LOAD: tl.constexpr = False,
 ):
     """Fused MoE kernel for emulated NVFP4 weight-only dequantization + GEMM.
 
@@ -198,30 +202,67 @@ def fused_moe_nvfp4_emulation_kernel(
             kp_mask = offs_k_packed[None, :] < (K // 2) - k * BLOCK_SIZE_K_PACKED
             raw_bytes = tl.load(b_ptrs, mask=kp_mask, other=0)
 
-        # Extract both nibbles from each byte (each [N, K_packed]).
-        low_nibble = raw_bytes & 0x0F
-        high_nibble = (raw_bytes >> 4) & 0x0F
-
-        low_decoded = _e2m1_inline(low_nibble)
-        high_decoded = _e2m1_inline(high_nibble)
-
-        # Load and apply per-block FP8 scales.
-        # Scale shape: [BLOCK_SIZE_N, BLOCK_SIZE_K_PACKED], one scale per
-        # group_size_packed packed elements.
-        b_scale_ptrs = (
-            b_scale_ptr
-            + off_experts * stride_bse
-            + offs_bn[:, None] * stride_bsn
-            + ((offs_k_packed[None, :] + BLOCK_SIZE_K_PACKED * k) // group_size_packed)
-            * stride_bsk
-        )
-        if block_k_diviable:
-            b_scale_raw = tl.load(b_scale_ptrs)
+        if USE_GFX950_FP4_CVT:
+            # Decode at unity scale. Apply the real scales in FP32 below,
+            # before the single rounding to the GEMM input dtype.
+            decoded = tl.inline_asm_elementwise(
+                "v_cvt_scalef32_pk_bf16_fp4 $0, $1, 1.0 op_sel:[0,0,0]",
+                constraints="=v,v",
+                args=[raw_bytes.to(tl.uint32)],
+                dtype=tl.uint32,
+                is_pure=True,
+                pack=1,
+            )
+            lo = decoded.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+            hi = (decoded >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+            low_decoded = lo.to(tl.float32)
+            high_decoded = hi.to(tl.float32)
         else:
-            b_scale_raw = tl.load(b_scale_ptrs, mask=kp_mask, other=0.0)
+            low_decoded = _e2m1_inline(raw_bytes & 0x0F)
+            high_decoded = _e2m1_inline((raw_bytes >> 4) & 0x0F)
 
-        b_scale = tl.cast(b_scale_raw, tl.float8e4nv, bitcast=True).to(tl.float32)
-        b_scale = b_scale * w_global_scale
+        # Load per-block FP8 scales and combine with the global scale in FP32.
+        if COMPACT_SCALE_LOAD:
+            # Decode one scale per group, then broadcast across its bytes.
+            groups_per_tile: tl.constexpr = BLOCK_SIZE_K // group_size
+            groups = k * groups_per_tile + tl.arange(0, groups_per_tile)
+            scale_ptrs = (
+                b_scale_ptr
+                + off_experts * stride_bse
+                + offs_bn[:, None] * stride_bsn
+                + groups[None, :] * stride_bsk
+            )
+            if block_k_diviable:
+                scale_raw = tl.load(scale_ptrs)
+            else:
+                scale_raw = tl.load(
+                    scale_ptrs, mask=groups[None, :] < K // group_size, other=0.0
+                )
+            scale = tl.cast(scale_raw, tl.float8e4nv, bitcast=True).to(tl.float32)
+            scale = scale * w_global_scale
+            scale = tl.broadcast_to(
+                scale[:, :, None],
+                (BLOCK_SIZE_N, groups_per_tile, group_size_packed),
+            )
+            b_scale = tl.reshape(scale, (BLOCK_SIZE_N, BLOCK_SIZE_K_PACKED))
+        else:
+            b_scale_ptrs = (
+                b_scale_ptr
+                + off_experts * stride_bse
+                + offs_bn[:, None] * stride_bsn
+                + (
+                    (offs_k_packed[None, :] + BLOCK_SIZE_K_PACKED * k)
+                    // group_size_packed
+                )
+                * stride_bsk
+            )
+            if block_k_diviable:
+                b_scale_raw = tl.load(b_scale_ptrs)
+            else:
+                b_scale_raw = tl.load(b_scale_ptrs, mask=kp_mask, other=0.0)
+
+            b_scale = tl.cast(b_scale_raw, tl.float8e4nv, bitcast=True).to(tl.float32)
+            b_scale = b_scale * w_global_scale
 
         # Scale both halves with the same per-block scale (the two
         # elements packed in one byte always belong to the same group).
@@ -328,6 +369,19 @@ def invoke_fused_moe_nvfp4_emulation_kernel(
         BLOCK_SIZE_N=config["BLOCK_SIZE_N"],
         BLOCK_SIZE_K=config["BLOCK_SIZE_K"],
         GROUP_SIZE_M=config["GROUP_SIZE_M"],
+        USE_GFX950_FP4_CVT=config.get("USE_GFX950_FP4_CVT", False),
+        COMPACT_SCALE_LOAD=config.get("COMPACT_SCALE_LOAD", False),
+        **{
+            key: config[key]
+            for key in (
+                "num_warps",
+                "num_stages",
+                "waves_per_eu",
+                "matrix_instr_nonkdim",
+                "kpack",
+            )
+            if key in config
+        },
     )
 
 
@@ -342,8 +396,15 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
         self,
         moe_config: FusedMoEConfig,
         quant_config: FusedMoEQuantConfig,
+        per_token_activation: bool = False,
     ):
         super().__init__(moe_config, quant_config)
+        self.per_token_activation = per_token_activation
+        self.use_gfx950_fp4_cvt = False
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx950
+
+            self.use_gfx950_fp4_cvt = on_gfx950()
         logger.warning_once(
             "Using Nvfp4QuantizationEmulationTritonExperts MOE backend. This will"
             " dequantize weights on the fly and may be slower than native"
@@ -404,7 +465,51 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        return (weight_key, activation_key) == (kNvfp4Static, kNvfp4Dynamic)
+        return weight_key == kNvfp4Static and activation_key in (
+            kNvfp4Dynamic,
+            kNvfp4DynamicToken,
+        )
+
+    def _get_gemm_configs(
+        self,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        dtype: torch.dtype,
+        num_tokens: int,
+        top_k: int,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        from vllm.model_executor.layers.fused_moe import get_config
+
+        use_hw_decode = self.use_gfx950_fp4_cvt and dtype == torch.bfloat16
+        if use_hw_decode and not get_config():
+            # Match the usual MoE config naming convention: N is the
+            # uncompressed, TP-sharded intermediate width.
+            configs = get_moe_configs(w2.size(0), w2.size(2) * 2, "nvfp4_emulation")
+            if configs:
+                config = configs[min(configs, key=lambda m: abs(m - num_tokens))]
+                config1 = {**config["fc1"], "USE_GFX950_FP4_CVT": True}
+                config2 = {**config["fc2"], "USE_GFX950_FP4_CVT": True}
+                assert config1["BLOCK_SIZE_M"] == config2["BLOCK_SIZE_M"], (
+                    "NVFP4 emulation GEMMs share one routing alignment"
+                )
+                return config1, config2
+
+        config = try_get_optimal_moe_config(
+            w1.size(),
+            w2.size(),
+            top_k,
+            self.quant_config.config_name(dtype),
+            num_tokens,
+            block_shape=None,
+        )
+        # Non-NVFP4 configs only supply tiles. Keep this launcher's original
+        # Triton defaults for compiler options when no dedicated config exists.
+        fallback = {
+            key: config[key]
+            for key in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "GROUP_SIZE_M")
+        }
+        fallback["USE_GFX950_FP4_CVT"] = use_hw_decode
+        return fallback, fallback
 
     def apply(
         self,
@@ -424,13 +529,8 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
-        """Apply emulated quantized MoE computation.
-
-        This dequantizes the weights on the fly and calls fused_experts_impl
-        with activation quantization support.
-        """
-        # Dequantize weights if they are quantized
-        # For NVFP4, weights are packed in uint8 format
+        """Apply QDQ to activations and dequantize weights inside each GEMM."""
+        # NVFP4 weights are packed in uint8 format.
         # w1 shape: [num_experts, 2*intermediate_size, hidden_size//2]
         # w2 shape: [num_experts, hidden_size, intermediate_size//2]
         assert w1.dtype == torch.uint8
@@ -448,15 +548,8 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
         if global_num_experts == -1:
             global_num_experts = E
 
-        # TODO: There is actually no support for tuning of the underlying triton
-        # hyperparameters in benchmarks/kernels/benchmark_moe.py, to be added.
-        config = try_get_optimal_moe_config(
-            w1.size(),
-            w2.size(),
-            top_k_num,
-            self.quant_config.config_name(hidden_states.dtype),
-            num_tokens,
-            block_shape=None,
+        config1, config2 = self._get_gemm_configs(
+            w1, w2, hidden_states.dtype, num_tokens, top_k_num
         )
 
         if hidden_states.dtype == torch.bfloat16:
@@ -477,18 +570,17 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
 
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids,
-            config["BLOCK_SIZE_M"],
+            config1["BLOCK_SIZE_M"],
             global_num_experts,
             expert_map,
         )
 
-        # Activation NVFP4 QDQ.
         hidden_states_qdq, _ = moe_kernel_quantize_input(
             A=hidden_states,
             A_scale=self.quant_config.a1_gscale,
-            quant_dtype="nvfp4",
-            per_act_token_quant=False,
-            quantization_emulation=True,
+            quant_dtype=self.quant_dtype,
+            per_act_token_quant=self.per_token_activation,
+            quantization_emulation=self.quantization_emulation,
         )
 
         # w13: fused weight dequant + GEMM.
@@ -505,7 +597,7 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
             num_tokens_post_padded,
             False,  # mul_routed_weight
             top_k_num,
-            config,
+            config1,
             compute_type=compute_type,
         )
 
@@ -513,13 +605,13 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
             activation, intermediate_cache2, intermediate_cache1.view(-1, N)
         )
 
-        # Activation NVFP4 QDQ.
+        # FC2 gets a fresh scale per (token, expert) row in per-token mode.
         intermediate_cache2_qdq, _ = moe_kernel_quantize_input(
             A=intermediate_cache2,
             A_scale=self.quant_config.a2_gscale,
-            quant_dtype="nvfp4",
-            per_act_token_quant=False,
-            quantization_emulation=True,
+            quant_dtype=self.quant_dtype,
+            per_act_token_quant=self.per_token_activation,
+            quantization_emulation=self.quantization_emulation,
         )
 
         # w2: fused weight dequant + GEMM.
@@ -536,7 +628,7 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
             num_tokens_post_padded,
             not apply_router_weight_on_input,
             1,
-            config,
+            config2,
             compute_type=compute_type,
         )
 
