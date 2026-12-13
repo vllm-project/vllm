@@ -2523,13 +2523,20 @@ def test_mamba_group_requires_block_zeroing():
 
 def test_null_head_len():
     null = KVCacheBlock(0, is_null=True)
+    other_null = KVCacheBlock(99, is_null=True)
     real = [KVCacheBlock(i) for i in range(1, 4)]
     tables = [
         [],
         real,
+        [null],
+        [null, real[0]],
         [null] * 5,
+        [null] * 5 + real[:1],  # Mamba-style single state tail
         [null] * 5 + real,
+        [null] * 2 + real[:1] + [null] * 2,  # trailing nulls
+        [null] * 2 + real[:1] + [null] + real[1:2],  # non-monotonic with real tail
         [null] * 2 + real[:1] + [null] * 3 + real[1:],  # not one contiguous head
+        [null, other_null],  # distinct null instances
     ]
     for table in tables:
         expected = next((i for i, b in enumerate(table) if not b.is_null), len(table))

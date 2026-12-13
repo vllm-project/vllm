@@ -265,8 +265,10 @@ class SingleTypeKVCacheManager(ABC):
         ] = []
 
     @classmethod
-    def _get_num_evictable_blocks(cls, blocks: Sequence[KVCacheBlock]):
-        return sum(blk.ref_cnt == 0 and not blk.is_null for blk in blocks)
+    def _get_num_evictable_blocks(cls, blocks: Sequence[KVCacheBlock]) -> int:
+        return sum(
+            blk.ref_cnt == 0 and not blk.is_null for blk in trim_null_head(blocks)
+        )
 
     def _has_partial_local_hit(
         self,

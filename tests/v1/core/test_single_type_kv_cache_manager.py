@@ -1321,3 +1321,72 @@ def test_pop_blocks_for_free_trims_null_head():
     block_pool.free_blocks([null])
     assert null.ref_cnt == null_ref_cnt
     assert block_pool.get_num_free_blocks() == num_free_blocks
+
+
+def test_get_num_evictable_blocks_matches_full_scan():
+    null = KVCacheBlock(0, is_null=True)
+    evictable_1 = KVCacheBlock(1, ref_cnt=0)
+    evictable_2 = KVCacheBlock(2, ref_cnt=0)
+    held = KVCacheBlock(3, ref_cnt=1)
+    cases = [
+        [],
+        [null],
+        [null] * 64,
+        [evictable_1, held, evictable_2],
+        [null] * 64 + [evictable_1],
+        [null] * 64 + [held],
+        [null] * 32 + [evictable_1, held, evictable_2],
+        [null] * 32 + [evictable_1, null, null],
+        [null, evictable_1, null, held, null, evictable_2],
+    ]
+    for blocks in cases:
+        expected = sum(b.ref_cnt == 0 and not b.is_null for b in blocks)
+        assert MambaManager._get_num_evictable_blocks(blocks) == expected
+        assert SlidingWindowManager._get_num_evictable_blocks(blocks) == expected
+
+    # Verify MambaManager admission accounting on evictable vs held hits.
+    block_size = 4
+    block_pool = BlockPool(
+        num_gpu_blocks=16, enable_caching=True, hash_block_size=block_size
+    )
+    spec = MambaManager.layer_config(
+        MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+        enable_prefix_caching=True,
+    )
+    manager = MambaManager(
+        new_kv_cache_group(["mamba"], spec),
+        block_pool=block_pool,
+        enable_caching=True,
+        kv_cache_group_id=0,
+        scheduler_block_size=block_size,
+    )
+    held_state = block_pool.get_new_blocks(1)[0]  # ref_cnt == 1 (block 1)
+    evictable_state = block_pool.blocks[2]  # ref_cnt == 0
+    assert held_state.ref_cnt == 1 and evictable_state.ref_cnt == 0
+    hit_tokens = 16 * block_size
+    evictable_hit = [block_pool.null_block] * 15 + [evictable_state]
+    held_hit = [block_pool.null_block] * 15 + [held_state]
+
+    # 1 new block for the next chunk + 1 evictable state block vs 0 for held.
+    assert (
+        manager.get_num_blocks_to_allocate(
+            request_id="req_evictable",
+            num_tokens=hit_tokens + block_size,
+            new_computed_blocks=evictable_hit,
+            total_computed_tokens=hit_tokens,
+            num_local_computed_tokens=hit_tokens,
+            num_tokens_main_model=hit_tokens + block_size,
+        )
+        == 2
+    )
+    assert (
+        manager.get_num_blocks_to_allocate(
+            request_id="req_held",
+            num_tokens=hit_tokens + block_size,
+            new_computed_blocks=held_hit,
+            total_computed_tokens=hit_tokens,
+            num_local_computed_tokens=hit_tokens,
+            num_tokens_main_model=hit_tokens + block_size,
+        )
+        == 1
+    )
