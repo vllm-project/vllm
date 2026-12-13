@@ -547,6 +547,34 @@ def test_routing_is_deterministic(dist_init, monkeypatch, tokens: int):
             torch.testing.assert_close(a, b, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not _is_rocm, reason="the fused routing kernel is ROCm's")
+def test_fused_routing_replays_in_a_graph(dist_init):
+    """The fused routing kernel is launched without a cooperative grid (no
+    cross-queue waits in a captured decode graph): its token programs rely on
+    in-order dispatch to find the router programs' partials. Replayed many
+    times from a captured graph, it selects the eager run's experts and
+    weights every time."""
+    moe = _build_moe(FORMATS[0], _random_moe_weights(FORMATS[0]))
+    tokens = route_module.FUSED_ROUTING_MAX_TOKENS
+    x = torch.randn(tokens, 512, device="cuda").bfloat16()
+    plan = moe.experts.plan(tokens)
+
+    def run():
+        (src2dst, gammas, _, tiles), _ = _route(moe, x, plan)
+        return tiles[src2dst.long() // plan.tile], gammas[src2dst.long()]
+
+    expected = run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    for _ in range(20):
+        for _ in range(50):
+            graph.replay()
+        torch.accelerator.synchronize()
+        for a, b in zip(captured, expected):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("tokens", [5, 200, 2100])
 def test_routing_quantizes_tokens_into_their_rows(dist_init, fmt: str, tokens: int):
