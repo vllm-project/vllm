@@ -758,7 +758,8 @@ def _returns_fresh(node: ast.expr, module: nn.Module) -> bool:
             # Anything else can only return storage it was handed, so it is
             # fresh exactly when its inputs are (`q_norm(q_proj(x))`).
             return bool(node.args) and all(
-                _returns_fresh(arg, module) for arg in node.args
+                _returns_fresh(arg, module)
+                for arg in [*node.args, *(kw.value for kw in node.keywords)]
             )
         node = func.value
     return False
