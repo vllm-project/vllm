@@ -88,10 +88,18 @@ impl InFlightMedia {
 }
 
 impl InFlightClaim {
-    fn complete(mut self, item: Arc<MmCacheItem>) {
+    fn has_followers(&self) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.receiver_count() > 0)
+    }
+
+    fn complete(mut self, make_item: impl FnOnce() -> Option<Arc<MmCacheItem>>) {
         if let Some(tx) = self.tx.take() {
             self.in_flight.remove(&self.key);
-            let _ = tx.send(Some(item));
+            if tx.receiver_count() > 0
+                && let Some(item) = make_item()
+            {
+                let _ = tx.send(Some(item));
+            }
         }
     }
 }
@@ -261,15 +269,26 @@ impl MultimodalModelInfo {
                         data: item.data,
                         replacement: Arc::new(replacement),
                     };
-                    let published = claim.as_ref().map(|_| {
+                    let clone_entry = |entry: &MmCacheItem| {
                         Arc::new(MmCacheItem {
                             data: entry.data.clone(),
                             replacement: Arc::clone(&entry.replacement),
                         })
-                    });
-                    store_and_fill_slots(cache, item.mm_hash, entry, indices, &mut slots);
-                    if let (Some(claim), Some(published)) = (claim, published) {
-                        claim.complete(published);
+                    };
+                    if cache.is_some() {
+                        let published = claim
+                            .as_ref()
+                            .filter(|c| c.has_followers())
+                            .map(|_| clone_entry(&entry));
+                        store_and_fill_slots(cache, item.mm_hash, entry, indices, &mut slots);
+                        if let Some(claim) = claim {
+                            claim.complete(|| published);
+                        }
+                    } else {
+                        if let Some(claim) = claim {
+                            claim.complete(|| Some(clone_entry(&entry)));
+                        }
+                        store_and_fill_slots(None, item.mm_hash, entry, indices, &mut slots);
                     }
                 }
             }
