@@ -1085,10 +1085,11 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
         queries = self.ensure_str(scoring_data.data_1)
         docs = self.ensure_str(scoring_data.data_2)
 
-        chat_template_kwargs = request.chat_template_kwargs
-        instruction = (
-            chat_template_kwargs.get("instruction") if chat_template_kwargs else None
-        )
+        instruction = self.renderer.resolve_chat_params(
+            ChatParams(),
+            template_config=self.chat_template_config,
+            template_kwargs=request.chat_template_kwargs,
+        ).chat_template_kwargs.get("instruction")
 
         if len(queries) == 1:
             prompts = [
