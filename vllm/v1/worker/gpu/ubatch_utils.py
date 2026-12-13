@@ -420,18 +420,20 @@ class UBatchRunner:
             ubatch_block_tables = tuple(
                 block_table[ubatch_slice.request_slice] for block_table in block_tables
             )
-            attn_metadata.append(
-                self.model_state.prepare_attn(
-                    ubatch,
-                    cg_mode,
-                    ubatch_block_tables,
-                    ubatch_slot_mappings,
-                    self.attn_groups,
-                    self.kv_cache_config,
-                    ubatch_idx=i,
-                    for_capture=for_capture,
+            # Builders that plan DeepGEMM work must see the microbatch's SM count.
+            with self.sm_control:
+                attn_metadata.append(
+                    self.model_state.prepare_attn(
+                        ubatch,
+                        cg_mode,
+                        ubatch_block_tables,
+                        ubatch_slot_mappings,
+                        self.attn_groups,
+                        self.kv_cache_config,
+                        ubatch_idx=i,
+                        for_capture=for_capture,
+                    )
                 )
-            )
             slot_mappings_by_layer.append(
                 build_slot_mappings_by_layer(ubatch_slot_mappings, self.kv_cache_config)
             )
