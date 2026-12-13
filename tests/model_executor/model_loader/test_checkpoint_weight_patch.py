@@ -265,7 +265,7 @@ class _TransformedLoaderModel(torch.nn.Module):
 
     ROWS = 8
 
-    def __init__(self, fn, tp_size: int, tp_rank: int):
+    def __init__(self, fn, tp_rank: int):
         from vllm.model_executor.model_loader.weight_utils import (
             transformed_weight_loader,
         )
@@ -303,8 +303,8 @@ def test_sparse_patch_through_transformed_loader(tp_size):
         return CheckpointWeightPatch("w", shape, torch.float32, values.flatten())
 
     for tp_rank in range(tp_size):
-        sparse_model = _TransformedLoaderModel(_mamba2_a, tp_size, tp_rank)
-        dense_model = _TransformedLoaderModel(_mamba2_a, tp_size, tp_rank)
+        sparse_model = _TransformedLoaderModel(_mamba2_a, tp_rank)
+        dense_model = _TransformedLoaderModel(_mamba2_a, tp_rank)
         load_checkpoint_weight_patches(sparse_model, [dense(v1)])
         load_checkpoint_weight_patches(dense_model, [dense(v2)])
 
@@ -326,8 +326,18 @@ def test_sparse_patch_through_transformed_loader(tp_size):
 def test_transformed_loader_runs_in_param_dtype():
     """A bf16 checkpoint into an f32 param matches load-then-transform bytes."""
     values = torch.linspace(-3, 3, 16, dtype=torch.bfloat16).view(8, 2) / 7
-    model = _TransformedLoaderModel(lambda x: x + 1.0, tp_size=1, tp_rank=0)
+    model = _TransformedLoaderModel(lambda x: x + 1.0, tp_rank=0)
     load_checkpoint_weight_patches(
         model, [CheckpointWeightPatch("w", (8, 2), torch.bfloat16, values.flatten())]
     )
     assert torch.equal(model.w, values.float() + 1.0)
+
+
+def test_transformed_loader_rejects_fn_that_drops_nan():
+    from vllm.model_executor.model_loader.weight_utils import (
+        default_weight_loader,
+        transformed_weight_loader,
+    )
+
+    with pytest.raises(ValueError, match="keep NaN"):
+        transformed_weight_loader(default_weight_loader, torch.nan_to_num)

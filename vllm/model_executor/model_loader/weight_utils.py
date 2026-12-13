@@ -1688,9 +1688,12 @@ def transformed_weight_loader(
     `fn` must commute with `loader`'s sharding and keep NaN as NaN, so sparse
     checkpoint patches keep their markers. It runs in the param's dtype and device.
     """
+    # Sparse patches mark unchanged elements with NaN.
+    if not torch.isnan(fn(torch.full((1,), float("nan"), device="cpu"))).all():
+        raise ValueError("transformed_weight_loader: fn must keep NaN as NaN")
 
     def transformed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-        loaded_weight = loaded_weight.to(device=param.device, dtype=param.dtype)
+        loaded_weight = loaded_weight.to(param.device).to(param.dtype)
         return loader(param, fn(loaded_weight))
 
     return transformed_loader
