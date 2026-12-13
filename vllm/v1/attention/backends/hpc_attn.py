@@ -184,12 +184,14 @@ class HpcAttnMetadataBuilder(AttentionMetadataBuilder[HpcAttnMetadata]):
         """Build HpcAttnMetadata from CommonAttentionMetadata."""
         num_actual_tokens = common_attn_metadata.num_actual_tokens
 
+        decode_threshold = self.reorder_batch_threshold
+        assert decode_threshold is not None
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
             split_decodes_and_prefills(
                 common_attn_metadata,
-                decode_threshold=self.reorder_batch_threshold,
+                decode_threshold=decode_threshold,
                 # MTP requires uniform query lengths across decode requests
-                require_uniform=(self.reorder_batch_threshold > 1),
+                require_uniform=(decode_threshold > 1),
             )
         )
 
