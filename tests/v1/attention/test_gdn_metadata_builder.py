@@ -252,6 +252,11 @@ def test_gdn_build_classification(test_case: GDNBuildTestCase):
     assert (
         meta.is_spec_prefix_contiguous is test_case.expected_is_spec_prefix_contiguous
     )
+    if meta.num_prefills:
+        assert meta.non_spec_query_start_loc_cpu is not None
+        torch.testing.assert_close(
+            meta.non_spec_query_start_loc_cpu, meta.non_spec_query_start_loc
+        )
     if meta.spec_state_indices_tensor is not None:
         assert len(meta.spec_state_indices_tensor) == meta.num_spec_decodes
 
