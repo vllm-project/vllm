@@ -116,12 +116,13 @@ class AttentionConfig:
     qsa_prefill_token_sharding: bool = False
     """Shard long Qwen4 QSA prefill query rows within replicated KV-head groups.
 
-    Applies to single-node SM89 TP4 with two KV heads and BF16 Triton attention.
+    Supports BF16 Triton attention with two KV heads on single-node SM89 TP4
+    and SM90 TP4/TP8.
     Fused QSA prepare allows the first exchange to overlap Top-K selection.
     """
 
     qsa_prefill_indexer_sharding: bool = False
-    """Opt into Qwen4Exp BF16 indexer row sharding on single-node SM89 TP4."""
+    """Shard BF16 indexer rows on single-node SM89 TP4 and SM90 TP4/TP8."""
 
     indexer_kv_dtype: IndexerKVDType | str = "auto"
     """Data type for the sparse-attention indexer K cache. "auto" picks the

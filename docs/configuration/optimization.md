@@ -573,12 +573,13 @@ For detailed information on available backends, their feature support, and how t
 
 ### Qwen4Exp QSA prefill
 
-On single-node SM89 TP4, enable
+On a single node with SM89 TP4 or SM90 TP4/TP8, enable
 `--attention-config.qsa-prefill-token-sharding true` to shard BF16 Triton
 attention rows within the ranks that share each KV head. This path requires two
 KV heads, at least 4,096 prefill rows, and a longest sequence of at least 65,536
-tokens. Mixed batches shard their prefill rows, and decode rows follow the
-standard decode path. HiSparse uses its own attention path.
+tokens. Each KV head is shared by two ranks at TP4 or four ranks at TP8.
+Mixed batches shard their prefill rows, and decode rows follow the standard
+decode path. HiSparse uses its own attention path.
 
 Enable `--attention-config.qsa-prefill-indexer-sharding true` to also shard BF16
 indexer scoring across the entire TP group. Both KV-head groups consume the

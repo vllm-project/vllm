@@ -115,6 +115,7 @@ class QSAKVGroupPrefill:
             output_gate=grouped[1],
             positions=positions[local_rows],
             compress_ratio=compress_ratio,
+            unsharded_rows=query.shape[0],
         )
         per_head_owner = (
             grouped_output.view(rows_per_rank, self.replicas, heads, head_dim)

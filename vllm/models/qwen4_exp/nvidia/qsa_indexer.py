@@ -92,14 +92,19 @@ def _supports_fused_pre_indexer(
     )
 
 
+def supports_qsa_prefill_tp(tp_size: int) -> bool:
+    return current_platform.is_cuda() and (
+        (tp_size == 4 and current_platform.is_device_capability(89))
+        or (tp_size in (4, 8) and current_platform.is_device_capability(90))
+    )
+
+
 def _tp_prefill_sharding_supported(vllm_config: VllmConfig) -> bool:
     parallel = vllm_config.parallel_config
     graph = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
     return (
         vllm_config.attention_config.qsa_prefill_indexer_sharding
-        and current_platform.is_cuda()
-        and current_platform.is_device_capability(89)
-        and parallel.tensor_parallel_size == 4
+        and supports_qsa_prefill_tp(parallel.tensor_parallel_size)
         and parallel.nnodes == 1
         and parallel.distributed_executor_backend == "mp"
         and parallel.decode_context_parallel_size == 1
