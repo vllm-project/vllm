@@ -416,9 +416,10 @@ class MambaHybridModelState(DefaultModelState):
                     max(num_sampled, 1),
                 )
 
-        if num_reqs and not isinstance(num_sampled, int):
+        state_hooks = getattr(self, "_state_hooks", ())
+        if state_hooks and num_reqs and not isinstance(num_sampled, int):
             publish = self._prefix_cache_publish(idx_mapping, num_computed_tokens)
-            for hook in getattr(self, "_state_hooks", ()):
+            for hook in state_hooks:
                 hook.commit_sampled(num_sampled, num_reqs, publish=publish)
 
         if self.recoverssm is not None:
