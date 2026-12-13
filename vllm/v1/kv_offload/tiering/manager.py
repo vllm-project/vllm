@@ -1701,6 +1701,7 @@ class TieringOffloadingManager(OffloadingManager):
     def on_step_end(self, context: StepEndContext) -> StepResult:
         for transfer in context.transfers:
             if transfer.trigger is None:
+                assert transfer.req_context is not None
                 self.complete_load(transfer.keys, transfer.req_context)
             else:
                 self.complete_store(

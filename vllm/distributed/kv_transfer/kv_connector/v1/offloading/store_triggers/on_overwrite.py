@@ -274,7 +274,7 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
 
     @override
     def first_live_chunk_idx(
-        self, req_status: RequestOffloadState, config_idx: int
+        self, req_status: RequestOffloadState, config_group_idx: int
     ) -> int | None:
         """The first chunk of the group that is not in the map yet."""
         start_chunk_idxs = self._first_unrecorded_chunk_idxs.get(
@@ -282,7 +282,7 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         )
         if start_chunk_idxs is None:
             return 0
-        return start_chunk_idxs[config_idx]
+        return start_chunk_idxs[config_group_idx]
 
     @override
     def on_load_complete(self, job_status: TransferJobStatus) -> None:

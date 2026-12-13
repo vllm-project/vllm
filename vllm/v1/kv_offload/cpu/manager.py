@@ -507,7 +507,7 @@ class CPUOffloadingManager(OffloadingManager):
         # Chunks from the original input are excluded from eviction candidates:
         # a chunk that was already stored must remain in the cache after this call.
         protected = set(keys)
-        if drain:
+        if drain and state is not None:
             # A drain extends the request's stored prefix; evicting that
             # prefix would make the stored suffix unreachable.
             protected |= state.inserted_keys
@@ -669,7 +669,8 @@ class CPUOffloadingManager(OffloadingManager):
                 )
             )
 
-        if stored_keys and self.events is not None:
+        # A request-free store has no request to name in the event.
+        if stored_keys and self.events is not None and req_context is not None:
             self.events.append(
                 OffloadingEvent(
                     keys=stored_keys,
@@ -757,6 +758,7 @@ class CPUOffloadingManager(OffloadingManager):
     def on_step_end(self, context: StepEndContext) -> StepResult:
         for transfer in context.transfers:
             if transfer.trigger is None:
+                assert transfer.req_context is not None
                 self.complete_load(transfer.keys, transfer.req_context)
             else:
                 self.complete_store(
