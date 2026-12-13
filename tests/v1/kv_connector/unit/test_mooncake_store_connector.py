@@ -1148,10 +1148,9 @@ def test_get_num_new_matched_tokens_async_defers_then_reports():
     mock_client = mock_client_cls.return_value
 
     block_size = sched._block_size
-    request = MagicMock()
-    request.request_id = "r1"
-    request.num_tokens = 4 * block_size
-    request.block_hashes = []
+    request = Request(
+        "r1", list(range(4 * block_size)), SamplingParams(max_tokens=1), None
+    )
 
     # Lookup not ready -> defer.
     mock_client.lookup.return_value = None

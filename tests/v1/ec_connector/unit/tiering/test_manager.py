@@ -704,6 +704,23 @@ def test_admission_retry_holds_one_image_and_recomputes_the_other(indexed_schedu
     assert primary.alloc("pressure", primary._region.num_blocks) is not None
 
 
+def test_cache_reset_during_filesystem_read_keeps_admission_working(
+    indexed_scheduler,
+):
+    scheduler = indexed_scheduler
+    primary = scheduler._primary
+    request = image_request("A")
+    scheduler.on_new_request(request)
+    assert scheduler._tiering_manager._pending_reads
+    scheduler.reset()
+    scheduler._filesystem.drain()
+    scheduler.ensure_cache_available(request, 0, set())
+    scheduler._filesystem.drain()
+    assert scheduler.ensure_cache_available(request, 0, set())
+    scheduler.request_finished(request)
+    assert primary.alloc("pressure", primary._region.num_blocks) is not None
+
+
 def test_cpu_full_is_feature_miss_but_submitted_read_stays_pending(
     indexed_scheduler, monkeypatch
 ):
