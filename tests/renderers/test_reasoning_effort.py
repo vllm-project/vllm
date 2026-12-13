@@ -9,7 +9,7 @@ import pytest
 from openai.types.shared import Reasoning
 from transformers import GPT2Config
 
-from tests.entrypoints.openai import test_render_parity as render_parity
+from tests.entrypoints.unit_tests.openai import test_render_parity as render_parity
 from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest

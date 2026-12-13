@@ -43,6 +43,7 @@ impl TestLlm {
                 supports_lora: false,
                 allow_missing_mm_embeddings: false,
                 is_kv_consumer: false,
+                writes_aux_objects: false,
                 vllm_version: "test".to_string(),
                 fingerprint: Some(LlmFingerprint {
                     vllm_version: "test".to_string(),
@@ -135,6 +136,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         exclude_tools_when_tool_choice_none: false,
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
+        media_access: Default::default(),
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
         max_logprobs: None,
         api_server_options: ApiServerOptions {
