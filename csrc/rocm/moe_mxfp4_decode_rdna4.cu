@@ -44,8 +44,8 @@
 
 #include <hip/hip_runtime.h>
 
+#include <cstring>
 #include <optional>
-#include <string>
 
 #if defined(__gfx1200__) || defined(__gfx1201__)
   #define __HIP__MOE_MXFP4_RDNA4__
@@ -615,13 +615,12 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a) {
 #endif
 }
 
+// Whether the current device is one this file compiles device code for (the
+// kernels are empty on other targets).
 bool on_rdna4() {
-  static const bool result = [] {
-    const std::string arch =
-        at::cuda::getCurrentDeviceProperties()->gcnArchName;
-    return arch.rfind("gfx1200", 0) == 0 || arch.rfind("gfx1201", 0) == 0;
-  }();
-  return result;
+  const char* arch = at::cuda::getCurrentDeviceProperties()->gcnArchName;
+  return std::strncmp(arch, "gfx1200", 7) == 0 ||
+         std::strncmp(arch, "gfx1201", 7) == 0;
 }
 
 }  // namespace rdna4_mxfp4_moe
@@ -634,14 +633,16 @@ void moe_mxfp4_decode_rdna4(at::Tensor& out, const at::Tensor& x,
                             const at::Tensor& w13_scale, const at::Tensor& w2,
                             const at::Tensor& w2_scale) {
   using namespace rdna4_mxfp4_moe;
+  TORCH_CHECK(x.is_cuda(), "moe_mxfp4_decode_rdna4: x must be a GPU tensor");
+  const at::cuda::OptionalCUDAGuard guard(device_of(x));
   TORCH_CHECK(on_rdna4(),
               "moe_mxfp4_decode_rdna4 requires an RDNA4 (gfx1200/gfx1201) GPU");
   for (const at::Tensor* t : std::initializer_list<const at::Tensor*>{
            &out, &x, &topk_ids, &topk_weights, &workspace, &w13, &w13_scale,
            &w2, &w2_scale}) {
-    TORCH_CHECK(t->is_cuda() && t->is_contiguous(),
-                "moe_mxfp4_decode_rdna4: all tensors must be contiguous GPU "
-                "tensors");
+    TORCH_CHECK(t->device() == x.device() && t->is_contiguous(),
+                "moe_mxfp4_decode_rdna4: all tensors must be contiguous and on "
+                "x's device");
   }
   TORCH_CHECK(
       x.scalar_type() == at::kBFloat16 && out.scalar_type() == at::kBFloat16,
@@ -665,6 +666,9 @@ void moe_mxfp4_decode_rdna4(at::Tensor& out, const at::Tensor& x,
   const int E = w13.size(0);
   const int I = w13.size(1) / 2;
   const int per_slot = I / kSlice;
+  TORCH_CHECK(E > 0 && H > 0 && I > 0 && top_k > 0 && w13.size(1) == 2 * I,
+              "moe_mxfp4_decode_rdna4: E, H, I and top_k must be positive and "
+              "w13 must have 2I rows");
   TORCH_CHECK(E <= kMaxLocalExperts, "moe_mxfp4_decode_rdna4: at most ",
               kMaxLocalExperts, " local experts");
   TORCH_CHECK(M * top_k <= kMaxSlots,
@@ -696,19 +700,20 @@ void moe_mxfp4_decode_rdna4(at::Tensor& out, const at::Tensor& x,
   TORCH_CHECK(reinterpret_cast<uintptr_t>(workspace.data_ptr()) % 16 == 0 &&
                   reinterpret_cast<uintptr_t>(w13.data_ptr()) % 16 == 0 &&
                   reinterpret_cast<uintptr_t>(w2.data_ptr()) % 16 == 0 &&
-                  reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0,
+                  reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(w13_scale.data_ptr()) % 2 == 0 &&
+                  reinterpret_cast<uintptr_t>(w2_scale.data_ptr()) % 2 == 0,
               "moe_mxfp4_decode_rdna4: x, w13, w2 and workspace must be "
-              "16-byte aligned");
+              "16-byte aligned, the scales 2-byte aligned");
   if (expert_map.has_value()) {
-    TORCH_CHECK(expert_map->is_cuda() && expert_map->is_contiguous() &&
-                    expert_map->scalar_type() == at::kInt &&
-                    expert_map->dim() == 1,
-                "moe_mxfp4_decode_rdna4: expert_map must be a contiguous 1-D "
-                "int32 GPU tensor");
+    TORCH_CHECK(
+        expert_map->device() == x.device() && expert_map->is_contiguous() &&
+            expert_map->scalar_type() == at::kInt && expert_map->dim() == 1,
+        "moe_mxfp4_decode_rdna4: expert_map must be a contiguous 1-D "
+        "int32 tensor on x's device");
   }
   if (M == 0) return;
 
-  const at::cuda::OptionalCUDAGuard guard(device_of(x));
   const hipStream_t stream = at::cuda::getCurrentCUDAStream();
   Args a;
   a.x = reinterpret_cast<const bf16*>(x.data_ptr());

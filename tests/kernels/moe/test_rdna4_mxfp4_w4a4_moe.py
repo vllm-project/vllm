@@ -380,3 +380,47 @@ def test_rdna4_mxfp4_decode_extreme_e8m0_scales(projection, scale, monkeypatch):
     assert calls == [1]
     assert ref[0, 0].item() == expected
     _assert_bitwise_equal(out, ref)
+
+
+@rdna4_only
+@pytest.mark.parametrize("inter,w13_rows", [(128, 257), (0, 0)], ids=["odd", "I=0"])
+def test_moe_mxfp4_decode_rdna4_rejects_malformed_shapes(inter, w13_rows):
+    """w13 must hold exactly 2I rows of a positive I."""
+    H, E = 256, 2
+    u8 = dict(dtype=torch.uint8, device="cuda")
+    x = torch.zeros((1, H), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="must have 2I rows"):
+        torch.ops._rocm_C.moe_mxfp4_decode_rdna4(
+            torch.empty_like(x),
+            x,
+            torch.zeros((1, 1), dtype=torch.int32, device="cuda"),
+            torch.ones((1, 1), device="cuda"),
+            None,
+            torch.empty(1 << 20, **u8),
+            torch.zeros((E, w13_rows, H // 2), **u8),
+            torch.zeros((E, 2 * inter, H // 32), **u8),
+            torch.zeros((E, H, inter // 2), **u8),
+            torch.zeros((E, H, inter // 32), **u8),
+        )
+
+
+@rdna4_only
+@pytest.mark.skipif(torch.accelerator.device_count() < 2, reason="Requires two GPUs")
+def test_moe_mxfp4_decode_rdna4_rejects_tensors_on_other_devices():
+    """The kernel runs on x's device; a tensor on another one is an error."""
+    x, topk_w, topk_ids, w13, s13, w2, s2 = (
+        t.to("cuda:1") for t in _one_hot_layer()[:7]
+    )
+    with pytest.raises(RuntimeError, match="on x's device"):
+        torch.ops._rocm_C.moe_mxfp4_decode_rdna4(
+            torch.empty_like(x, device="cuda:0"),
+            x,
+            topk_ids,
+            topk_w,
+            None,
+            torch.empty(1 << 20, dtype=torch.uint8, device="cuda:1"),
+            w13,
+            s13,
+            w2,
+            s2,
+        )
