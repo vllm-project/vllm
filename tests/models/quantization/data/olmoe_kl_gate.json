@@ -45,6 +45,7 @@
       "engine_args": {
         "attention_backend": "TRITON_ATTN"
       },
+      "requires_deep_gemm_e8m0": true,
       "known_good_pairs": 7,
       "expected": {
         "kl": 0.021659,

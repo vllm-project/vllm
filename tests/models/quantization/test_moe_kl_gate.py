@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from tests.quantization.utils import is_quant_method_supported
+from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
 
 from .kl_gate_utils import (
     SIGNALS,
@@ -37,8 +38,12 @@ GATE = json.loads((DATA / "olmoe_kl_gate.json").read_text())
 def test_moe_quant_kl_gate(vllm_runner, quantization: str) -> None:
     if quantization != "bf16" and not is_quant_method_supported(quantization):
         pytest.skip(f"{quantization} is not supported on this GPU type.")
-    ref = load_reference(DATA / GATE["reference"])
     band = GATE["candidates"][quantization]
+    if band.get("requires_deep_gemm_e8m0") and not is_deep_gemm_e8m0_used():
+        # Other block-FP8 paths (Marlin W8A16, Triton W8A8) have a different
+        # quantization error, so these expected values don't apply to them.
+        pytest.skip(f"{quantization} expected values are for the DeepGEMM E8M0 path.")
+    ref = load_reference(DATA / GATE["reference"])
     with vllm_runner(
         GATE["model"],
         quantization=None if quantization == "bf16" else quantization,
