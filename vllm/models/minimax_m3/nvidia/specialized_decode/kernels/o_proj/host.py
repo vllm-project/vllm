@@ -74,7 +74,7 @@ class CuteDslUnavailable(RuntimeError):
 def check_cute_dsl() -> None:
     """The kernel uses `cutlass.experimental.primitives` (tcgen05 block-scaled MMA,
     TMEM copies, griddepcontrol)
-    and `cutlass.experimental.cuda` tensor maps. vLLM pins nvidia-cutlass-dsl 4.8.0
+    and `cutlass.experimental.cuda` tensor maps. vLLM pins nvidia-cutlass-dsl 4.8.1
     (requirements/cuda.txt);
     raise a clear error if this install does not expose them."""
     try:
@@ -84,7 +84,7 @@ def check_cute_dsl() -> None:
         raise CuteDslUnavailable(
             "o_proj stage needs cutlass.experimental.primitives / "
             "cutlass.experimental.cuda from "
-            f"nvidia-cutlass-dsl (vLLM pins 4.8.0): {e}"
+            f"nvidia-cutlass-dsl (vLLM pins 4.8.1): {e}"
         ) from e
     missing = [n for n in _PRIMS if not hasattr(prims, n)]
     missing += [
