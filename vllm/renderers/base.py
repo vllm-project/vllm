@@ -53,6 +53,7 @@ from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.hf import HfTokenizer, maybe_make_thread_pool
 from vllm.utils.async_utils import make_async
 from vllm.utils.counter import AtomicCounter
+from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.metrics.stats import MultiModalCacheStats
 
@@ -66,7 +67,8 @@ from .inputs import (
     TokPrompt,
 )
 from .inputs.preprocess import extract_target_prompt
-from .params import ChatParams, TokenizeParams
+from .params import ChatParams, TokenizeParams, merge_kwargs
+from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -117,22 +119,6 @@ class _SwappableExecutor(Executor):
 class BaseRenderer(ABC, Generic[_T]):
     _server_owned_chat_template_kwargs: ClassVar[frozenset[str]] = frozenset()
 
-    def validate_request_chat_template(self) -> None:
-        """Check whether this renderer accepts template source from a request."""
-
-    @classmethod
-    def validate_request_chat_template_kwargs(
-        cls, kwargs: Mapping[str, Any] | None
-    ) -> None:
-        if kwargs is None:
-            return
-        if reserved := cls._server_owned_chat_template_kwargs & kwargs.keys():
-            raise VLLMValidationError(
-                "chat_template_kwargs contains server-owned tokenizer options: "
-                f"{', '.join(sorted(reserved))}.",
-                parameter="chat_template_kwargs",
-            )
-
     def __init__(self, config: "VllmConfig", tokenizer: _T | None) -> None:
         super().__init__()
 
@@ -149,6 +135,8 @@ class BaseRenderer(ABC, Generic[_T]):
             tokenizer = copy.copy(tokenizer)
             self._prepare_tokenizer(tokenizer)
         self.tokenizer = tokenizer
+        self.chat_template_config = ChatTemplateConfig()
+        self.mm_request_policy = MultiModalRequestPolicy()
 
         # Background multimodal warmup task (a future returned by
         # _mm_executor) so it overlaps engine-core initialization while
@@ -256,6 +244,13 @@ class BaseRenderer(ABC, Generic[_T]):
         if isinstance(self.tokenizer, HfTokenizer):
             maybe_make_thread_pool(self.tokenizer, pool_workers + 1)
 
+    def set_chat_template_config(self, config: ChatTemplateConfig | None) -> None:
+        """Replace startup template defaults, or reset them with None."""
+        self.chat_template_config = config or ChatTemplateConfig()
+
+    def set_mm_request_policy(self, policy: MultiModalRequestPolicy) -> None:
+        self.mm_request_policy = policy
+
     def _prepare_tokenizer(self, tokenizer: HfTokenizer) -> None:
         """Modify the renderer's copy of an HF tokenizer before it is pooled.
 
@@ -263,6 +258,10 @@ class BaseRenderer(ABC, Generic[_T]):
         copies.
         """
         return
+
+    @cached_property
+    def is_mistral_tokenizer(self) -> bool:
+        return is_mistral_tokenizer(self.tokenizer)
 
     def get_tokenizer(self) -> _T:
         tokenizer = self.tokenizer
@@ -403,7 +402,7 @@ class BaseRenderer(ABC, Generic[_T]):
             future.result()
             self._mm_warmup_future = None
 
-    def warmup(self, chat_params: ChatParams) -> None:
+    def warmup(self, chat_params: ChatParams | None = None) -> None:
         """Warm up this renderer to avoid first-request latency.
 
         For chat requests:
@@ -416,6 +415,12 @@ class BaseRenderer(ABC, Generic[_T]):
         it — already ran it.
         """
         from vllm.exceptions import ChatTemplateResolutionError
+
+        if chat_params is None:
+            config = self.chat_template_config
+            chat_params = (
+                config.to_chat_params() if config is not None else ChatParams()
+            )
 
         # prevent MM processor hangs
         with set_default_torch_num_threads(1):
@@ -589,6 +594,121 @@ class BaseRenderer(ABC, Generic[_T]):
             do_lower_case=encoder_config.get("do_lower_case", False),
             add_special_tokens=False,
         )
+
+    def resolve_chat_params(
+        self,
+        chat_params: ChatParams,
+        *,
+        template_config: "ChatTemplateConfig | None" = None,
+        template_kwargs: dict[str, Any] | None = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
+    ) -> ChatParams:
+        """Resolve request reasoning effort and apply startup defaults."""
+        config = template_config or self.chat_template_config
+        effort = chat_params.reasoning_effort
+        if config is not None:
+            effort = config.resolve_reasoning_effort(effort)
+        if effort is not None:
+            kwargs = merge_kwargs(
+                chat_params.chat_template_kwargs, {"reasoning_effort": effort}
+            )
+            kwargs.setdefault("enable_thinking", effort != "none")
+            chat_params = replace(
+                chat_params, chat_template_kwargs=kwargs, reasoning_effort=None
+            )
+        defaults = None
+        if config is not None:
+            defaults = config.default_chat_template_kwargs
+            chat_params = replace(
+                chat_params,
+                chat_template=chat_params.chat_template or config.chat_template,
+                chat_template_content_format=(
+                    config.chat_template_content_format
+                    if chat_params.chat_template_content_format == "auto"
+                    else chat_params.chat_template_content_format
+                ),
+            )
+        if template_kwargs:
+            defaults = merge_kwargs(defaults, template_kwargs)
+        return chat_params.with_defaults(
+            defaults, default_mm_processor_kwargs=mm_processor_kwargs
+        )
+
+    def resolve_responses_chat_params(
+        self,
+        chat_params: ChatParams,
+        *,
+        template_kwargs: dict[str, Any] | None = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
+    ) -> ChatParams:
+        """Preserve explicit Responses template values without startup defaults."""
+        params = self.resolve_chat_params(
+            chat_params,
+            template_kwargs=template_kwargs,
+            mm_processor_kwargs=mm_processor_kwargs,
+        )
+        config = self.chat_template_config
+        if not chat_params.chat_template_kwargs or (
+            config is not None and config.default_chat_template_kwargs
+        ):
+            return params
+
+        passthrough = {
+            key: value
+            for key, value in chat_params.chat_template_kwargs.items()
+            if value in (None, "auto")
+        }
+        return replace(
+            params, chat_template_kwargs=passthrough | params.chat_template_kwargs
+        )
+
+    def validate_chat_template(
+        self,
+        request_chat_template: str | None,
+        chat_template_kwargs: dict[str, Any] | None,
+        *,
+        template_config: "ChatTemplateConfig | None" = None,
+    ) -> None:
+        """Enforce the configured trust policy for request-supplied templates."""
+        from .chat_utils.chat_template import has_request_chat_template
+
+        if not has_request_chat_template(request_chat_template, chat_template_kwargs):
+            return
+        config = template_config or self.chat_template_config
+        if config is None or not config.trust_request_chat_template:
+            raise VLLMValidationError(
+                "Chat template is passed with request, but "
+                "--trust-request-chat-template is not set. "
+                "Refused request with untrusted chat template."
+            )
+        self.validate_request_chat_template()
+
+    def validate_request_mm_kwargs(
+        self,
+        *,
+        mm_processor_kwargs: dict[str, Any] | None,
+        media_io_kwargs: dict[str, dict[str, Any]] | None,
+    ) -> None:
+        """Reject untrusted per-request multimodal kwarg overrides."""
+        self.mm_request_policy.validate(
+            mm_processor_kwargs=mm_processor_kwargs, media_io_kwargs=media_io_kwargs
+        )
+
+    def validate_request_chat_template(self) -> None:
+        """Check whether this renderer accepts template source from a request."""
+
+    @classmethod
+    def validate_request_chat_template_kwargs(
+        cls, kwargs: Mapping[str, Any] | None
+    ) -> None:
+        if kwargs is None:
+            return
+        if reserved := cls._server_owned_chat_template_kwargs & kwargs.keys():
+            raise VLLMValidationError(
+                "chat_template_kwargs contains server-owned tokenizer options: "
+                f"{', '.join(sorted(reserved))}.",
+                parameter="chat_template_kwargs",
+            )
 
     # Step 1: Convert raw inputs to prompts
     def render_prompt(
@@ -777,6 +897,8 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt: SingletonDictPrompt,
         params: TokenizeParams,
     ) -> SingletonTokPrompt:
+        # Tokenization and truncation must not replace caller-owned fields.
+        prompt = copy.copy(prompt)
         tokenizer_truncated = False
         if "prompt_token_ids" not in prompt and "prompt_embeds" not in prompt:
             if not isinstance(prompt.get("prompt"), str):
@@ -829,6 +951,8 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt: SingletonDictPrompt,
         params: TokenizeParams,
     ) -> SingletonTokPrompt:
+        # Tokenization and truncation must not replace caller-owned fields.
+        prompt = copy.copy(prompt)
         tokenizer_truncated = False
         if "prompt_token_ids" not in prompt and "prompt_embeds" not in prompt:
             if not isinstance(prompt.get("prompt"), str):
@@ -1061,6 +1185,9 @@ class BaseRenderer(ABC, Generic[_T]):
 
         with set_default_torch_num_threads():
             mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
+
+        if skip_mm_cache:
+            mm_inputs["skip_mm_cache"] = True
 
         self.update_mm_cache_stats()
 

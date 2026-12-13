@@ -21,9 +21,9 @@ in NCCL's zero-SM copy-engine path, this relies on NVLink delivering the peer
 copy before the flag write that follows it, so all PP GPUs must be NVLink peers.
 
 With TP or PCP > 1, each (PCP, TP) position's PP chain is its own transport,
-sending to the same position in the next stage: a stage's TP ranks hold the
-same outputs and each sends all of them, and each PCP rank sends its own
-tokens.
+sending to the same position in the next stage: each TP rank sends its own rows
+of sequence-parallel tensors and all rows of the others, and each PCP rank
+sends its own tokens.
 
 The platform's flag ops and peer copy come from `_CudaCopyEngines`, or on ROCm
 (gfx950) from `rocm_sdma.SdmaCopyEngines`, which uses HIP's stream memory ops
@@ -51,7 +51,9 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import torch
 
 from vllm.distributed.pp_transport import (
+    AsyncIntermediateTensors,
     BroadcastSpec,
+    IntermediateTensorSpec,
     PPBroadcast,
     PPTransport,
     check_intermediate_tensors,
@@ -402,7 +404,8 @@ class CopyEngineTransport(PPTransport):
         self,
         vllm_config: "VllmConfig",
         pp_group: "GroupCoordinator",
-        persistent: dict[str, torch.Tensor] | None,
+        persistent: IntermediateTensors | None,
+        recv_specs: dict[str, IntermediateTensorSpec],
         broadcast_specs: dict[str, dict[str, BroadcastSpec]],
     ) -> None:
         """Collective over the PP, TP and PCP groups. Raises `CopyEngineUnavailable`
@@ -426,7 +429,7 @@ class CopyEngineTransport(PPTransport):
         def allocate_recv() -> tuple[Any, ...]:
             if not setup.one_node and engines is not _CudaCopyEngines:
                 raise RuntimeError("PP SDMA copies need one node")
-            layout = _layout(persistent) if persistent is not None else {}
+            layout = _layout(persistent.tensors) if persistent is not None else {}
             device = torch.accelerator.current_device_index()
             engines.check_device(device)
             # Zeroed before the handle is shared.
@@ -434,10 +437,10 @@ class CopyEngineTransport(PPTransport):
             phys = current_platform.visible_device_id_to_physical_device_id(device)
             props = torch.cuda.get_device_properties(device)
             pci = (props.pci_domain_id, props.pci_bus_id, props.pci_device_id)
-            return ptr, handle, layout, phys, pci
+            return ptr, handle, layout, phys, pci, recv_specs
 
         ranks = setup.step(allocate_recv)
-        ptr, _, layout, _, _ = ranks[rank]
+        ptr, _, layout, _, _, _ = ranks[rank]
 
         def open_rank(r: int) -> int:
             return setup.open(ranks[r][1], _DATA_OFFSET + _nbytes(ranks[r][2]))
@@ -489,9 +492,7 @@ class CopyEngineTransport(PPTransport):
             assert send_ptr is not None and self.copier is not None
             self.dst = rank + 1
             self.send_layout = ranks[rank + 1][2]
-            self.send_specs = {
-                k: (r.dtype, r.row_shape) for k, r in self.send_layout.items()
-            }
+            self.send_specs = ranks[rank + 1][5]
             self.send_buf = _device_bytes(send_ptr, _nbytes(self.send_layout))
             self.empty = ptr + 8
             self.stream = torch.cuda.Stream()
@@ -506,8 +507,6 @@ class CopyEngineTransport(PPTransport):
         for the previous stage and the copy are queued on the current stream
         when `.tensors` is first read, so GPU work queued before then (input
         preparation) overlaps the transfer, as with NCCL."""
-        from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
-
         meta = pp_group.recv_object(src=self.src)
         src = _views(self.recv_buf, self.recv_layout, meta["rows"])
         out = {k: self.persistent[k][: v.shape[0]] for k, v in src.items()}
