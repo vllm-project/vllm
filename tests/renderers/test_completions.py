@@ -20,7 +20,7 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import SingletonPrompt, TokensPrompt
 from vllm.multimodal.processing import BaseProcessingInfo, InputProcessingContext
-from vllm.renderers import TokenizeParams
+from vllm.renderers import ChatParams, TokenizeParams
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
     use_media_request_budgets,
@@ -1044,6 +1044,24 @@ class TestRenderEmbedPrompt:
             _preprocess_prompt(renderer.model_config, payload)
         )
         assert len(results) == 1
+
+    def test_render_chat_shares_budget_across_conversations(self, monkeypatch):
+        from vllm.renderers.chat_utils.item_tracker import get_prompt_embeds_budget
+
+        renderer = _build_renderer(MockModelConfig())
+        monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", "1")
+
+        def reserve_prompt_embed_budget(messages, params, tok_params):
+            budget = get_prompt_embeds_budget()
+            assert budget is not None
+            budget.reserve(1, parameter="prompt_embeds")
+            return [], {}
+
+        monkeypatch.setattr(
+            renderer, "_render_messages_with_budget", reserve_prompt_embed_budget
+        )
+        with pytest.raises(VLLMValidationError, match="request limit"):
+            renderer.render_chat([[], []], ChatParams(), TokenizeParams())
 
     def test_prompt_embed_budget_is_shared_across_render_calls(self, monkeypatch):
         renderer = _build_renderer(MockModelConfig())

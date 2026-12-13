@@ -58,7 +58,10 @@ from vllm.utils.sparse_utils import TensorDecodeBudget
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.metrics.stats import MultiModalCacheStats
 
-from .chat_utils.item_tracker import get_prompt_embeds_budget
+from .chat_utils.item_tracker import (
+    get_prompt_embeds_budget,
+    use_media_request_budgets_if_needed,
+)
 from .embed_utils import safe_load_prompt_embeds
 from .inputs import (
     DictPrompt,
@@ -755,7 +758,9 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> DictPrompt:
         if isinstance(prompt, bytes):
             embeds = safe_load_prompt_embeds(
-                self.model_config, prompt, budget=prompt_embeds_budget
+                self.model_config,
+                prompt,
+                budget=prompt_embeds_budget or get_prompt_embeds_budget(),
             )
             prompt = EmbedsPrompt(prompt_embeds=embeds)
 
@@ -770,11 +775,8 @@ class BaseRenderer(ABC, Generic[_T]):
                 "You must pass at least one prompt", parameter="prompt"
             )
 
-        budget = get_prompt_embeds_budget() or TensorDecodeBudget()
-        return [
-            self.render_prompt(prompt, prompt_embeds_budget=budget)
-            for prompt in prompts
-        ]
+        with use_media_request_budgets_if_needed():
+            return [self.render_prompt(prompt) for prompt in prompts]
 
     async def _render_prompt_async(
         self,
@@ -784,7 +786,9 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> DictPrompt:
         if isinstance(prompt, bytes):
             embeds = await self._safe_load_prompt_embeds_async(
-                self.model_config, prompt, budget=prompt_embeds_budget
+                self.model_config,
+                prompt,
+                budget=prompt_embeds_budget or get_prompt_embeds_budget(),
             )
             return EmbedsPrompt(prompt_embeds=embeds)
 
@@ -799,13 +803,11 @@ class BaseRenderer(ABC, Generic[_T]):
                 "You must pass at least one prompt", parameter="prompt"
             )
 
-        budget = get_prompt_embeds_budget() or TensorDecodeBudget()
-        rendered_prompts = []
-        for prompt in prompts:
-            rendered_prompts.append(
-                await self._render_prompt_async(prompt, prompt_embeds_budget=budget)
-            )
-        return rendered_prompts
+        with use_media_request_budgets_if_needed():
+            rendered_prompts = []
+            for prompt in prompts:
+                rendered_prompts.append(await self._render_prompt_async(prompt))
+            return rendered_prompts
 
     @abstractmethod
     def render_messages(
@@ -826,7 +828,6 @@ class BaseRenderer(ABC, Generic[_T]):
         self,
         messages: list["ChatCompletionMessageParam"],
         params: ChatParams,
-        prompt_embeds_budget: TensorDecodeBudget,
         tok_params: TokenizeParams,
     ) -> tuple[list["ConversationMessage"], DictPrompt]:
         return self.render_messages(messages, params)
@@ -835,7 +836,6 @@ class BaseRenderer(ABC, Generic[_T]):
         self,
         messages: list["ChatCompletionMessageParam"],
         params: ChatParams,
-        prompt_embeds_budget: TensorDecodeBudget,
         tok_params: TokenizeParams,
     ) -> tuple[list["ConversationMessage"], DictPrompt]:
         return await self.render_messages_async(messages, params)
@@ -1745,13 +1745,11 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt_extras = dict(prompt_extras or {})
         chat_params = self._prepare_chat_params(chat_params, prompt_extras)
 
-        prompt_embeds_budget = get_prompt_embeds_budget() or TensorDecodeBudget()
-        rendered = [
-            self._render_messages_with_budget(
-                conversation, chat_params, prompt_embeds_budget, tok_params
-            )
-            for conversation in conversations
-        ]
+        with use_media_request_budgets_if_needed():
+            rendered = [
+                self._render_messages_with_budget(conversation, chat_params, tok_params)
+                for conversation in conversations
+            ]
 
         out_conversations = list[list["ConversationMessage"]]()
         dict_prompts = list[DictPrompt]()
@@ -1790,15 +1788,15 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt_extras = dict(prompt_extras or {})
         chat_params = self._prepare_chat_params(chat_params, prompt_extras)
 
-        prompt_embeds_budget = get_prompt_embeds_budget() or TensorDecodeBudget()
         out_conversations = list[list["ConversationMessage"]]()
         dict_prompts = list[DictPrompt]()
-        for conversation in conversations:
-            conv, prompt = await self._render_messages_async_with_budget(
-                conversation, chat_params, prompt_embeds_budget, tok_params
-            )
-            out_conversations.append(conv)
-            dict_prompts.append(prompt)
+        with use_media_request_budgets_if_needed():
+            for conversation in conversations:
+                conv, prompt = await self._render_messages_async_with_budget(
+                    conversation, chat_params, tok_params
+                )
+                out_conversations.append(conv)
+                dict_prompts.append(prompt)
 
         self._apply_chat_media_io_kwargs(dict_prompts, chat_params.media_io_kwargs)
 

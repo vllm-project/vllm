@@ -59,7 +59,7 @@ class TensorDecodeBudget:
             self._reserved_bytes = total_bytes
 
     def release(self, bytes_to_release: int) -> None:
-        if bytes_to_release <= 0:
+        if bytes_to_release <= 0 or envs.VLLM_MAX_EMBED_DECODE_BYTES <= 0:
             return
         with self._lock:
             self._reserved_bytes -= bytes_to_release

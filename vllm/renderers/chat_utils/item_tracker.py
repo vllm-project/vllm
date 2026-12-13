@@ -77,6 +77,19 @@ def use_media_request_budgets(budgets: MediaRequestBudgets) -> Generator[None]:
         _media_request_budgets.reset(token)
 
 
+@contextmanager
+def use_media_request_budgets_if_needed() -> Iterator[MediaRequestBudgets]:
+    """Install request budgets only when the caller has not supplied them."""
+    budgets = _media_request_budgets.get()
+    if budgets is not None:
+        yield budgets
+        return
+
+    budgets = MediaRequestBudgets()
+    with use_media_request_budgets(budgets):
+        yield budgets
+
+
 def get_prompt_embeds_budget() -> TensorDecodeBudget | None:
     """Return the prompt-embedding budget for the active request, if any."""
     budgets = _media_request_budgets.get()
@@ -259,7 +272,6 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
         self,
         model_config: ModelConfig,
         media_io_kwargs: dict[str, dict[str, Any]] | None = None,
-        prompt_embeds_budget: TensorDecodeBudget | None = None,
     ):
         super().__init__()
 
@@ -272,7 +284,7 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
         budgets = _media_request_budgets.get() or MediaRequestBudgets()
         self.decoded_budget = budgets.decoded
         self.download_budget = budgets.download
-        self.prompt_embeds_budget = prompt_embeds_budget or budgets.prompt_embeds
+        self.prompt_embeds_budget = budgets.prompt_embeds
 
     @cached_property
     def use_unified_vision_chunk_modality(self) -> bool:

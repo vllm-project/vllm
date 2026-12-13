@@ -49,6 +49,10 @@ from vllm.renderers.chat_utils import (
 from vllm.renderers.chat_utils.content_parser import (
     PROMPT_EMBEDS_PLACEHOLDER_ID_PREFIX,
 )
+from vllm.renderers.chat_utils.item_tracker import (
+    get_prompt_embeds_budget,
+    use_media_request_budgets_if_needed,
+)
 from vllm.tokenizers.hf import (
     HfTokenizer,
     encode_with_special_tokens_mask,
@@ -262,9 +266,7 @@ def _build_mixed_prompt_embeds(
         tensor_bytes = sum(
             tensor.untyped_storage().nbytes() for tensor in prompt_embeds_tensors
         )
-        combined_bytes = (
-            total_len * hidden_size * torch.empty((), dtype=dtype).element_size()
-        )
+        combined_bytes = total_len * hidden_size * dtype.itemsize
         total_bytes = tensor_bytes + combined_bytes
         if budget is not None:
             budget.reserve(combined_bytes, parameter="prompt_embeds")
@@ -1244,13 +1246,11 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
-        prompt_embeds_budget: TensorDecodeBudget,
         tok_params: TokenizeParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         return self.render_messages(
             messages,
             params,
-            prompt_embeds_budget=prompt_embeds_budget,
             tokenize_params=tok_params,
         )
 
@@ -1259,13 +1259,11 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
-        prompt_embeds_budget: TensorDecodeBudget,
         tok_params: TokenizeParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         return await self.render_messages_async(
             messages,
             params,
-            prompt_embeds_budget=prompt_embeds_budget,
             tokenize_params=tok_params,
         )
 
@@ -1325,12 +1323,9 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
         *,
-        prompt_embeds_budget: TensorDecodeBudget | None = None,
         tokenize_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         model_config = self.model_config
-        if prompt_embeds_budget is None:
-            prompt_embeds_budget = TensorDecodeBudget()
         tokenizer = self.get_tokenizer()
 
         prompt_embeds_placeholder_token_id: int | None = None
@@ -1339,14 +1334,16 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 _ensure_prompt_embeds_placeholder_token(tokenizer)
             )
 
-        conversation, mm_data, mm_uuids = parse_chat_messages(
-            messages,
-            model_config,
-            content_format=self._resolve_content_format(params),
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
-            prompt_embeds_budget=prompt_embeds_budget,
-        )
+        with use_media_request_budgets_if_needed():
+            conversation, mm_data, mm_uuids = parse_chat_messages(
+                messages,
+                model_config,
+                content_format=self._resolve_content_format(params),
+                media_io_kwargs=params.media_io_kwargs,
+                mm_processor_kwargs=params.mm_processor_kwargs,
+            )
+            prompt_embeds_budget = get_prompt_embeds_budget()
+            assert prompt_embeds_budget is not None
 
         # prompt_embeds tensors are carried by the tracker through mm_data,
         # but they must NOT be fed to the MM processor (which would reject
@@ -1455,12 +1452,9 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
         *,
-        prompt_embeds_budget: TensorDecodeBudget | None = None,
         tokenize_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         model_config = self.model_config
-        if prompt_embeds_budget is None:
-            prompt_embeds_budget = TensorDecodeBudget()
         tokenizer = self.get_tokenizer()
 
         prompt_embeds_placeholder_token_id: int | None = None
@@ -1469,14 +1463,16 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 _ensure_prompt_embeds_placeholder_token(tokenizer)
             )
 
-        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
-            messages,
-            model_config,
-            content_format=self._resolve_content_format(params),
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
-            prompt_embeds_budget=prompt_embeds_budget,
-        )
+        with use_media_request_budgets_if_needed():
+            conversation, mm_data, mm_uuids = await parse_chat_messages_async(
+                messages,
+                model_config,
+                content_format=self._resolve_content_format(params),
+                media_io_kwargs=params.media_io_kwargs,
+                mm_processor_kwargs=params.mm_processor_kwargs,
+            )
+            prompt_embeds_budget = get_prompt_embeds_budget()
+            assert prompt_embeds_budget is not None
 
         prompt_embeds_tensors: list[torch.Tensor] | None = None
         if mm_data is not None and "prompt_embeds" in mm_data:
@@ -1642,6 +1638,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
 
         return engine_input
 
+    @override
     def _process_singleton(
         self,
         prompt: SingletonTokPrompt,
@@ -1654,6 +1651,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             prompt, skip_mm_cache=skip_mm_cache, tok_params=tok_params
         )
 
+    @override
     async def _process_singleton_async(
         self,
         prompt: SingletonTokPrompt,
