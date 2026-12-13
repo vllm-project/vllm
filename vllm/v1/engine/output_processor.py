@@ -1011,6 +1011,7 @@ class OutputProcessor:
             SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_PREFILL: prefill_time,
             SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_DECODE: decode_time,
             SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_INFERENCE: inference_time,
+            SpanAttributes.GEN_AI_REQUEST_NUM_PREEMPTIONS: metrics.num_preemptions,
             SpanAttributes.GEN_AI_REQUEST_ID: req_state.external_req_id,
         }
 
