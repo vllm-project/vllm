@@ -182,7 +182,7 @@ def _check_sinks(rank, world, num_heads, offload, port, model_path):
         impl = layer.mla_attn.impl
         # ROCm turns attention PCP off when local heads fill AITER's 16-head tile.
         gated = current_platform.is_rocm() and world > 1 and heads >= 16
-        assert layer.mla_attn.use_attention_pcp == (world > 1 and not gated)
+        assert (layer.mla_attn.parallel_group is not None) == (world > 1 and not gated)
         rocm_check = None
         if current_platform.is_rocm() and not gated:
             with torch.device(device):

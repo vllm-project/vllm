@@ -2270,6 +2270,17 @@ class VllmConfig:
         parallel_config = self.parallel_config
         tp = parallel_config.tensor_parallel_size
         dcp = parallel_config.decode_context_parallel_size
+        pcp_sizes = parallel_config.prefill_context_parallel_group_sizes
+        if pcp_sizes.get(ParallelGroup.Q_PROJ, 1) > 1 and (
+            not current_platform.is_cuda()
+            or parallel_config.pipeline_parallel_size > 1
+            or self.attention_config.hisparse_config is not None
+            or self.lora_config is not None
+        ):
+            logger.warning_once(
+                "Ignoring -pcp.q_proj. It requires CUDA, PP=1 and no HiSparse or LoRA."
+            )
+            del pcp_sizes[ParallelGroup.Q_PROJ]
         indexer = parallel_config.for_group(ParallelGroup.INDEXER)
         if (
             self.model_config is not None
@@ -2282,9 +2293,7 @@ class VllmConfig:
         ):
             # Sparse-MLA (DSA) attention splits prefill queries by token across
             # the TP ranks.
-            parallel_config.prefill_context_parallel_group_sizes.setdefault(
-                ParallelGroup.ATTENTION, tp
-            )
+            pcp_sizes.setdefault(ParallelGroup.ATTENTION, tp)
 
         self._normalize_piecewise_cudagraph_mode(
             breakable_cudagraph_enabled=breakable_cudagraph_enabled

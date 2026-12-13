@@ -117,7 +117,7 @@ def _layout(worker):
     )
 
 
-def _check_local_execution(worker, *, sequence_parallel=True, min_tokens=1024):
+def _check_local_execution(worker, *, local_projections, min_tokens=1024):
     from vllm.forward_context import get_forward_context
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
         SparseMLACommonMetadata,
@@ -132,12 +132,11 @@ def _check_local_execution(worker, *, sequence_parallel=True, min_tokens=1024):
         layer_metadata = metadata[model.layers[0].self_attn.layer_name]
         assert isinstance(layer_metadata, SparseMLACommonMetadata)
         full_rows = layer_metadata.num_actual_tokens
-        local_rows = (
+        expected = (
             (full_rows + 1) // 2
-            if sequence_parallel and full_rows >= min_tokens
+            if projection in local_projections and full_rows >= min_tokens
             else full_rows
         )
-        expected = local_rows if projection == "A" else full_rows
         assert args[0].shape[0] == expected, (projection, full_rows, expected)
         worker.observed_rows.append((projection, full_rows, args[0].shape[0]))
 
@@ -234,6 +233,10 @@ def test_attention_pcp_keeps_tp_weights_and_projects_local_rows(
     outputs: list[list[CompletionOutput]] = []
     layouts = []
     sequence_parallel = not use_lora and residual_sp_min_tokens > 0
+    pcp_sizes = {} if use_attention_pcp else {"attention": 1}
+    if use_lora:
+        # LoRA needs global row indices, so Q must stay head-sharded.
+        pcp_sizes["q_proj"] = 2
     threshold = residual_sp_min_tokens or 1024
     for max_num_batched_tokens in (threshold - 1, threshold + 1):
         with vllm_runner(
@@ -277,9 +280,7 @@ def test_attention_pcp_keeps_tp_weights_and_projects_local_rows(
                 if use_attention_pcp
                 else 2048,
             },
-            prefill_context_parallel_group_sizes={}
-            if use_attention_pcp
-            else {"attention": 1},
+            prefill_context_parallel_group_sizes=pcp_sizes,
             gpu_memory_utilization=0.1,
             # A fixed KV cache keeps the test's memory the same on any GPU size.
             kv_cache_memory_bytes=1 << 30,
@@ -290,9 +291,8 @@ def test_attention_pcp_keeps_tp_weights_and_projects_local_rows(
             enabled = runner.llm.collective_rpc(
                 lambda worker: (
                     worker.model_runner.model.model.use_residual_sequence_parallel,
-                    worker.model_runner.model.model.layers[
-                        0
-                    ].self_attn.use_attention_pcp,
+                    worker.model_runner.model.model.layers[0].self_attn.parallel_group
+                    is not None,
                 )
             )
             assert enabled == [(sequence_parallel, use_attention_pcp)] * 2
@@ -309,7 +309,7 @@ def test_attention_pcp_keeps_tp_weights_and_projects_local_rows(
                 runner.llm.collective_rpc(
                     partial(
                         _check_local_execution,
-                        sequence_parallel=sequence_parallel,
+                        local_projections=("A",) if sequence_parallel else (),
                         min_tokens=residual_sp_min_tokens,
                     )
                 )
@@ -350,6 +350,63 @@ def test_attention_pcp_keeps_tp_weights_and_projects_local_rows(
         outputs_1_lst=[(list(r.token_ids), "", r.logprobs) for r in outputs[1]],
         name_0="Below SP threshold",
         name_1="Above SP threshold",
+    )
+
+
+def test_q_proj_pcp_matches_head_sharded_queries(
+    vllm_runner, attention_pcp_checkpoint, monkeypatch
+):
+    """Keep local Q rows through attention on uneven and mixed prefill steps."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "0")
+    outputs = []
+    for size in (1, 2):
+        with vllm_runner(
+            attention_pcp_checkpoint,
+            tensor_parallel_size=2,
+            prefill_context_parallel_group_sizes={"q_proj": size},
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            enforce_eager=True,
+            max_model_len=2048,
+            max_num_batched_tokens=1537,
+            max_num_seqs=4,
+            block_size=64,
+            kv_cache_dtype="fp8_ds_mla",
+            attention_config={"backend": "FLASHMLA_SPARSE"},
+            gpu_memory_utilization=0.1,
+        ) as runner:
+            llm = runner.llm
+            assert all(layout[2] == 2 // size for layout in llm.collective_rpc(_layout))
+            local = ("A", "B") if size == 2 else ()
+            llm.collective_rpc(partial(_check_local_execution, local_projections=local))
+            # The second prompt shares a step with the first prompt's decode.
+            results = llm.generate(
+                [
+                    {"prompt_token_ids": [2 + i % 997 for i in range(n)]}
+                    for n in (1537, 1536)
+                ],
+                SamplingParams(
+                    temperature=0, max_tokens=4, ignore_eos=True, logprobs=16
+                ),
+                use_tqdm=False,
+            )
+            for rows in llm.collective_rpc(_observed_rows):
+                assert ("B", 1537, 1537 if size == 1 else 769) in rows
+                assert ("B", 1, 1) in rows
+            outputs.append(
+                [
+                    (list(r.outputs[0].token_ids), "", r.outputs[0].logprobs)
+                    for r in results
+                ]
+            )
+    check_logprobs_close(
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
+        name_0="Head-sharded Q",
+        name_1="Token-sharded Q",
     )
 
 

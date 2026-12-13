@@ -307,8 +307,8 @@ class ParallelConfig:
         default_factory=dict
     )
     """PCP size of a parallelism group's layers (`-pcp.<group>`). Unlike the
-    model-wide size, it splits the prefill tokens across TP ranks. Only
-    `attention` takes one."""
+    model-wide size, it splits the prefill tokens across TP ranks, starting
+    at `attention` or its query projection (`q_proj`)."""
     data_parallel_size: int = Field(default=1, ge=1)
     """Number of data parallel groups. MoE layers will be sharded according to
     the product of the tensor, prefill-context, and data parallel sizes."""
@@ -866,10 +866,16 @@ class ParallelConfig:
             allowed = allowed_tp_sizes.get(group, {tp})
             if size not in allowed:
                 raise ValueError(f"tp.{group}={size} must be one of {sorted(allowed)}.")
-        for group, qp in self.prefill_context_parallel_group_sizes.items():
+        pcp_sizes = self.prefill_context_parallel_group_sizes
+        for group, qp in pcp_sizes.items():
             if qp == 1:
                 continue
-            if group is not ParallelGroup.ATTENTION:
+            if group is ParallelGroup.Q_PROJ:
+                if qp != tp or pcp_sizes.get(ParallelGroup.ATTENTION, tp) != tp:
+                    raise ValueError("pcp.q_proj and pcp.attention must both equal tp.")
+                if self.max_dcp_size > 1:
+                    raise ValueError("pcp.q_proj cannot be combined with DCP.")
+            elif group is not ParallelGroup.ATTENTION:
                 raise ValueError(f"pcp.{group} is not supported.")
             if pcp > 1:
                 raise ValueError(f"pcp.{group} cannot be combined with pcp_size.")
