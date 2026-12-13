@@ -79,7 +79,17 @@ class UVAOffloader(BaseOffloader):
             f".{param}." in f".{param_name}." for param in self.cpu_offload_params
         )
 
-    def _maybe_offload_to_cpu(self, module: nn.Module, prefix: str = "") -> nn.Module:
+    def offload_embedding(
+        self, module: nn.Module, name: str, *, is_head: bool = False
+    ) -> None:
+        """Select directly constructed embeddings only for explicit UVA filters."""
+        if not self.uva_offloading or not self.cpu_offload_params:
+            return
+        self._maybe_offload_to_cpu(module, f"{name}." if name else "", is_head=is_head)
+
+    def _maybe_offload_to_cpu(
+        self, module: nn.Module, prefix: str = "", *, is_head: bool = False
+    ) -> nn.Module:
         """Offload module parameters to CPU using UVA if budget allows."""
         if (params := next(module.parameters(), None)) is None:
             return module
@@ -106,7 +116,16 @@ class UVAOffloader(BaseOffloader):
             # memory), so the marker is the only way to recognize those.
             if p.device.type == "cpu" or getattr(p, "_vllm_is_uva_offloaded", False):
                 continue
-            if not self.targets(f"{prefix}{name}"):
+            if is_head:
+                # A selector for lm_head.bias must not let a broad weight
+                # selector offload the entire output projection.
+                if not any(
+                    "lm_head" in selector.split(".")
+                    and f".{selector}." in f".{prefix}{name}."
+                    for selector in self.cpu_offload_params
+                ):
+                    continue
+            elif not self.targets(f"{prefix}{name}"):
                 continue
             # Online quantization creates meta weights and replaces them after
             # loading; they have no data to offload.

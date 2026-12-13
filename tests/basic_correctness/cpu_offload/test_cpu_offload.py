@@ -2,21 +2,118 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from operator import attrgetter
+from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn as nn
 
 import vllm.envs as envs
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
+from vllm.model_executor.model_loader.utils import maybe_offload_embeddings
 from vllm.model_executor.offloader import (
     PrefetchOffloader,
     UVAOffloader,
     get_offloader,
     set_offloader,
 )
+from vllm.utils.platform_utils import is_uva_available
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from ...utils import compare_two_settings
+
+
+def _model_with_direct_embedding() -> tuple[nn.Module, VocabParallelEmbedding]:
+    model = nn.Module()
+    model.language_model = nn.Module()
+    model.language_model.model = nn.Module()
+    embedding = VocabParallelEmbedding(16, 8, disable_tp=True)
+    model.language_model.model.embed_tokens = embedding
+    return model, embedding
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_uva_available(),
+    reason="UVA is not available.",
+)
+@pytest.mark.parametrize(
+    "tie,selectors,expected",
+    [
+        ("none", set(), (False, False)),
+        ("none", {"outer.language_model.model.embed_tokens"}, (True, False)),
+        ("none", {"weight", "other.lm_head"}, (True, False)),
+        ("none", {"lm_head"}, (False, True)),
+        ("none", {"embed_tokens", "lm_head"}, (True, True)),
+        ("weight", set(), (False, False)),
+        ("weight", {"embed_tokens"}, (False, False)),
+        pytest.param(
+            "weight", {"weight", "lm_head.bias"}, (False, False), id="bias-only"
+        ),
+        ("weight", {"embed_tokens", "lm_head"}, (True, True)),
+        ("module", {"embed_tokens"}, (False, False)),
+        ("module", {"outer.lm_head.weight"}, (True, True)),
+    ],
+)
+def test_direct_embedding_offload(
+    monkeypatch, default_vllm_config, tie, selectors, expected
+):
+    model, embedding = _model_with_direct_embedding()
+    with_bias = "lm_head.bias" in selectors
+    model.lm_head = ParallelLMHead(16, 8, bias=with_bias, disable_tp=True)
+    model.cuda()
+    if tie == "weight":
+        model.lm_head.tie_weights(embedding)
+    elif tie == "module":
+        model.lm_head = embedding
+    monkeypatch.setattr(
+        "vllm.model_executor.offloader.uva.should_pin_memory", lambda: False
+    )
+    offloader = UVAOffloader(
+        cpu_offload_max_bytes=2 * embedding.weight.nbytes,
+        cpu_offload_params=selectors,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.offloader.get_offloader", lambda: offloader
+    )
+
+    maybe_offload_embeddings(model, prefix="outer")
+
+    weights = (embedding.weight, model.lm_head.weight)
+    assert (
+        tuple(getattr(w, "_vllm_is_uva_offloaded", False) for w in weights) == expected
+    )
+    count = sum(expected) if tie == "none" else int(any(expected))
+    expected_bytes = embedding.weight.nbytes * count
+    if with_bias:
+        assert getattr(model.lm_head.bias, "_vllm_is_uva_offloaded", False)
+        expected_bytes += model.lm_head.bias.nbytes
+    assert offloader.cpu_offload_bytes == expected_bytes
+    assert all(w.is_cuda for w in weights)
+
+
+@pytest.mark.parametrize(
+    "uva,selectors", [(True, None), (True, set()), (False, {"embed_tokens"})]
+)
+def test_direct_embedding_offload_skips_traversal(monkeypatch, uva, selectors):
+    model = Mock(spec=nn.Module)
+    monkeypatch.setattr(
+        "vllm.model_executor.offloader.uva.is_uva_available", lambda: uva
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.offloader.uva.should_pin_memory", lambda: False
+    )
+    monkeypatch.setattr(envs, "VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", False)
+    offloader = UVAOffloader(cpu_offload_max_bytes=1024, cpu_offload_params=selectors)
+    monkeypatch.setattr(
+        "vllm.model_executor.offloader.get_offloader", lambda: offloader
+    )
+
+    maybe_offload_embeddings(model)
+
+    model.named_modules.assert_not_called()
 
 
 @pytest.mark.parametrize("disable_pin_memory", [False, True])

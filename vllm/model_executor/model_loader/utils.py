@@ -103,6 +103,7 @@ def initialize_model(
         with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
             model = model_class(vllm_config=vllm_config, prefix=prefix)
             build_target_embed_for_drafter(model, vllm_config, prefix)
+            maybe_offload_embeddings(model, prefix=prefix)
             record_metadata_for_reloading(model)
             return model
 
@@ -135,9 +136,64 @@ def initialize_model(
         kwargs["scheduler_config"] = vllm_config.scheduler_config
     with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
         model = model_class(**kwargs)
+        maybe_offload_embeddings(model, prefix=prefix)
         record_metadata_for_reloading(model)
 
     return model
+
+
+def maybe_offload_embeddings(model: nn.Module, prefix: str = "") -> None:
+    """Offload selectively targeted embeddings through UVA.
+
+    `make_layers` is the normal offloader entry point, but embeddings are
+    commonly created directly by model constructors. Offload them before
+    checkpoint loading so weights load into the offloaded storage.
+    """
+    from vllm.model_executor.offloader import UVAOffloader, get_offloader
+
+    offloader = get_offloader()
+    if (
+        not isinstance(offloader, UVAOffloader)
+        or not offloader.uva_offloading
+        or not offloader.cpu_offload_params
+    ):
+        return
+
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
+
+    # A tied output projection reads the whole table on every decode step.
+    # Collect heads first: the input embedding may be registered before its head.
+    head_params: set[nn.Parameter] = set()
+    inputs = []
+    for name, module in model.named_modules(prefix=prefix, remove_duplicate=False):
+        if not isinstance(module, VocabParallelEmbedding):
+            continue
+        if (
+            not isinstance(module, ParallelLMHead)
+            and name.rpartition(".")[2] != "lm_head"
+        ):
+            inputs.append((name, module))
+            continue
+        head_params.update(module.parameters())
+        offloader.offload_embedding(module, name, is_head=True)
+
+    for name, module in inputs:
+        if not head_params.isdisjoint(module.parameters()):
+            if any(
+                offloader.targets(f"{name}.{key}")
+                and not getattr(p, "_vllm_is_uva_offloaded", False)
+                for key, p in module.named_parameters()
+            ):
+                logger.warning_once(
+                    "Skipping %s because it shares weights with the output head. "
+                    "Select lm_head explicitly to offload the shared weights.",
+                    name,
+                )
+            continue
+        offloader.offload_embedding(module, name)
 
 
 def process_weights_after_loading(
