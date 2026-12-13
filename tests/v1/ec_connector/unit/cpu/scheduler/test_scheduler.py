@@ -3,6 +3,8 @@
 import uuid
 from unittest.mock import MagicMock
 
+import pytest
+
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.config.ec_events import ECEventsConfig
@@ -385,6 +387,23 @@ def test_region_full_skips_save_and_never_blocks(monkeypatch):
     assert s.has_cache_item("new") is False
 
     s._cache.unpin("pinned")
+    s.shutdown()
+
+
+def test_oversized_remote_encoding_is_rejected_before_alloc(monkeypatch):
+    """A remote encoding larger than the region is refused before alloc.
+
+    Admission treats `_RemoteUnavailable` as a fallback, so the error must be
+    raised here instead of tripping the cache's internal assertion or waiting
+    for a transfer that can never fit.
+    """
+    s = _make_scheduler(monkeypatch, num_blocks=2, ec_role="ec_consumer")
+    width = s._vllm_config.model_config.get_inputs_embeds_size()
+    size_bytes = 5 * width * s._dtype.itemsize
+
+    with pytest.raises(sched_mod._RemoteUnavailable, match="shared region"):
+        s._start_xfer("big", {}, size_bytes, (5, width))
+    assert s._cache.get("big") is None
     s.shutdown()
 
 
