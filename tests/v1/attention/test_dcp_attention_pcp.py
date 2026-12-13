@@ -97,13 +97,15 @@ class Replicated:
         self.index = cache(INDEX_ENTRY)
 
 
-def _shard(rep: Replicated, world: int, rank: int, seed: int):
+def _shard(rep: Replicated, world: int, rank: int, seed: int, interleave: int = 1):
     """`rank`'s DCP-local (MLA cache, its block table, indexer cache, its
     block table) of `rep`: MLA blocks of MLA_BLOCK tokens and indexer pages,
     padded apart (as other layers' pages in a packed cache) and permuted."""
     lens = rep.lens
     gen = torch.Generator().manual_seed(seed)
-    local_lens = [max(c + n - rank + world - 1, 0) // world for c, n in lens]
+    positions = [torch.arange(c + n) for c, n in lens]
+    owned = [p[p // interleave % world == rank] for p in positions]
+    local_lens = [len(p) for p in owned]
 
     def paged(block_tokens, token_bytes, pad):
         blocks = [-(-n // block_tokens) for n in local_lens]
@@ -130,9 +132,8 @@ def _shard(rep: Replicated, world: int, rank: int, seed: int):
     rep_mla = rep.mla.view(-1, mla_bytes)
     rep_index = _index_tokens(rep.index).view(-1, INDEX_ENTRY)
     for q, n_local in enumerate(local_lens):
-        # Local token i is the request's token world * i + rank.
         start = int(_page_start(lens)[q]) * PAGE
-        tokens = start + torch.arange(n_local, device="cuda") * world + rank
+        tokens = start + owned[q].cuda()
         blocks = mla_table[q, : -(-n_local // MLA_BLOCK)]
         local = mla[blocks].view(-1, mla_bytes)
         local[:n_local] = rep_mla[tokens]
@@ -178,18 +179,18 @@ def _common_metadata(lens, block_table=None, dcp=None):
 
 @pytest.fixture
 def workspace(monkeypatch):
-    """Size the gathered-context workspace: `pages` pages per cache, the MLA
-    cache's of `mla_bytes` bytes a token, then the indexer's."""
+    """Reserve 128 pages each for the MLA and indexer caches."""
     from vllm.v1.attention.ops.gathered_context import context
 
-    def size(mla_bytes: int, pages: int = 128) -> None:
-        monkeypatch.setattr(context, "workspace_pages", lambda _: pages)
+    monkeypatch.setattr(context, "workspace_pages", lambda _: 128)
+
+    def size(mla_bytes: int) -> None:
         monkeypatch.setattr(context, "_region_token_bytes", (mla_bytes, INDEX_ENTRY))
 
     return size
 
 
-def _plan(cam, token_bytes, world, rank, num_decodes=0, batch=()):
+def _plan(cam, token_bytes, world, rank, num_decodes=0, batch=(), interleave=1):
     """`rank`'s plan to gather the cache (MLA, or indexer with INDEX_ENTRY
     bytes a token) of the rows of `cam` after `num_decodes`; under attention
     PCP `batch` holds the step's metadata and the rows' requests."""
@@ -204,6 +205,7 @@ def _plan(cam, token_bytes, world, rank, num_decodes=0, batch=()):
         index=token_bytes == INDEX_ENTRY,
         world=world,
         rank=rank,
+        interleave=interleave,
         device=torch.device("cuda"),
     )
 
@@ -218,13 +220,14 @@ def _push(plan, cache, dst_addrs):
     DCP_CONTEXT_PUSH_KERNEL(
         cache=cache,
         sections=plan.sections,
-        block_table=plan.push_block_table,
-        seq_lens=plan.push_seq_lens,
-        dst_block_table=plan.push_pages,
+        block_table=plan.pushes[0].block_table,
+        seq_lens=plan.pushes[0].seq_lens,
+        page_starts=plan.pushes[0].page_starts,
         max_local_pages=plan.max_local_pages,
         dst_addrs=dst_addrs,
         dst_offset=plan.offset,
         rank=plan.rank,
+        interleave=plan.interleave,
     )
 
 
@@ -242,14 +245,17 @@ def _local_workspace(mla_plan):
     return raw, mla, index
 
 
-def _push_all(rep: Replicated, world: int, num_dst: int = 2):
+def _push_all(rep: Replicated, world: int, num_dst: int = 2, interleave: int = 1):
     """Push every simulated rank's KV shards into `num_dst` local workspaces;
     returns them and each rank's (MLA, indexer) plans."""
-    shards = [_shard(rep, world, r, seed=r) for r in range(world)]
+    shards = [
+        _shard(rep, world, r, seed=r, interleave=interleave) for r in range(world)
+    ]
+    plan = partial(_plan, world=world, interleave=interleave)
     plans = [
         (
-            _plan(_common_metadata(rep.lens, mla_table), rep.mla_bytes, world, r),
-            _plan(_common_metadata(rep.lens, index_table), INDEX_ENTRY, world, r),
+            plan(_common_metadata(rep.lens, mla_table), rep.mla_bytes, rank=r),
+            plan(_common_metadata(rep.lens, index_table), INDEX_ENTRY, rank=r),
         )
         for r, (_, mla_table, _, index_table) in enumerate(shards)
     ]
@@ -290,7 +296,10 @@ def _check_workspace(ws_mla, ws_index, rep: Replicated, fill, num_decodes=0):
 
 @pytest.mark.parametrize("cache_dtype", list(MLA_TOKEN_BYTES))
 @pytest.mark.parametrize("scenario", list(SCENARIOS))
-def test_push_rebuilds_the_replicated_cache(workspace, cache_dtype, scenario):
+@pytest.mark.parametrize("interleave", [1, 4, 64])
+def test_push_rebuilds_the_replicated_cache(
+    workspace, cache_dtype, scenario, interleave
+):
     """The pushes rebuild the replicated caches in token order and write
     nothing else; the indexer's prefill key gather then reads the workspace
     exactly as the replicated cache."""
@@ -299,7 +308,7 @@ def test_push_rebuilds_the_replicated_cache(workspace, cache_dtype, scenario):
     lens = SCENARIOS[scenario]
     workspace(MLA_TOKEN_BYTES[cache_dtype])
     rep = Replicated(lens, MLA_TOKEN_BYTES[cache_dtype])
-    workspaces, plans = _push_all(rep, 8)
+    workspaces, plans = _push_all(rep, 8, interleave=interleave)
     for _, ws_mla, ws_index in workspaces:
         # Every token's entries; page tails stay untouched.
         _check_workspace(ws_mla, ws_index, rep, fill=True)
@@ -320,10 +329,9 @@ def test_push_rebuilds_the_replicated_cache(workspace, cache_dtype, scenario):
     assert torch.equal(gather_keys(workspaces[0][2]), gather_keys(rep.index))
 
 
-def test_plan_bounds_and_capacity(workspace):
+def test_plan_bounds(workspace):
     """Each pushed request's pages map to its workspace region, after the
-    leading decodes, which keep the DCP path; a step beyond the workspace has
-    no plan."""
+    leading decodes."""
     lens = [(500, 1), (70, 1), *SCENARIOS["page_tails"]]
     mla_bytes = MLA_TOKEN_BYTES["fp8"]
     workspace(mla_bytes)
@@ -339,13 +347,10 @@ def test_plan_bounds_and_capacity(workspace):
         np.testing.assert_array_equal(
             table[2 + q, :pages], page_start[q] + np.arange(pages)
         )
-    np.testing.assert_array_equal(plan.push_seq_lens.cpu(), seq_lens)
-    assert torch.equal(plan.push_block_table, cam.block_table_tensor[2:])
+    np.testing.assert_array_equal(plan.pushes[0].seq_lens.cpu(), seq_lens)
+    assert torch.equal(plan.pushes[0].block_table, cam.block_table_tensor[2:])
     # Rank 0 holds ceil(6145 / 8) tokens of the longest request.
     assert plan.max_local_pages == 13
-    # A step one page larger than the workspace keeps the DCP path.
-    workspace(mla_bytes, pages=_num_pages(lens[2:]) - 1)
-    assert _plan(cam, mla_bytes, 8, 3, num_decodes=2) is None
 
 
 def test_plan_maps_rank_local_rows_to_their_requests(workspace, monkeypatch):
@@ -364,9 +369,9 @@ def test_plan_maps_rank_local_rows_to_their_requests(workspace, monkeypatch):
     plan = _plan(pcp, mla_bytes, 2, 0, num_decodes=1)
     # Pages 0-2, 3-19 and 20-21.
     np.testing.assert_array_equal(plan.block_table.cpu()[1:, 0], [0, 3, 3, 20])
-    np.testing.assert_array_equal(plan.push_seq_lens.cpu(), [130, 1050, 70])
-    np.testing.assert_array_equal(plan.push_pages.cpu()[:, 0], [0, 3, 20])
-    assert torch.equal(plan.push_block_table, pcp.block_table_tensor[[1, 2, 4]])
+    np.testing.assert_array_equal(plan.pushes[0].seq_lens.cpu(), [130, 1050, 70])
+    np.testing.assert_array_equal(plan.pushes[0].page_starts.cpu(), [0, 3, 20])
+    assert torch.equal(plan.pushes[0].block_table, pcp.block_table_tensor[[1, 2, 4]])
 
     # Attention PCP: rank 0 of 2 owns two runs of each of the 8-token
     # requests and one of the 4-token request.
@@ -391,8 +396,8 @@ def test_plan_maps_rank_local_rows_to_their_requests(workspace, monkeypatch):
     local = batch.common_attn_metadata
     plan = _plan(local, mla_bytes, 2, 0, 1, (step, batch.row_requests))
     np.testing.assert_array_equal(plan.block_table.cpu()[1:, 0], [0, 0, 2, 2, 18])
-    np.testing.assert_array_equal(plan.push_seq_lens.cpu(), [108, 1008, 2])
-    assert torch.equal(plan.push_block_table, step.block_table_tensor[1:])
+    np.testing.assert_array_equal(plan.pushes[0].seq_lens.cpu(), [108, 1008, 2])
+    assert torch.equal(plan.pushes[0].block_table, step.block_table_tensor[1:])
 
 
 def _flashinfer_impl(cache_dtype: str, kernel: str):
@@ -591,10 +596,11 @@ def _dsa_layer(config, topk_buffer, layer_index=0):
     return attn
 
 
-def _layer_forward(layer, q, kv_c, k_pe, kv_cache, metadata, q_rep=None):
-    out = torch.empty(q.shape[0], q.shape[1] * 128, device="cuda", dtype=torch.bfloat16)
-    args = (q, kv_c, k_pe.unsqueeze(1), kv_cache, metadata, out)
-    return layer.forward_impl(*args, q_dcp_replicated=q_rep)
+def _layer_forward(layer, q, kv_c, k_pe, kv_cache, metadata):
+    out = torch.empty(
+        q.shape[0], layer.num_heads * 128, device="cuda", dtype=torch.bfloat16
+    )
+    return layer.forward_impl(q, kv_c, k_pe.unsqueeze(1), kv_cache, metadata, out)
 
 
 def _min_topk_recall(topk: torch.Tensor, ref: torch.Tensor) -> float:
@@ -705,7 +711,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             # values then their 4-byte scales.
             index_values = INDEX_ENTRY - 4
             push_keys = [
-                ((), dict(world=world, sections=sections))
+                ((), dict(world=world, sections=sections, interleave=1))
                 for sections in (
                     ((0, mla_bytes),),
                     ((0, index_values), (PAGE * index_values, 4)),
@@ -867,7 +873,12 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 check_workspace(ws_mla, ws_index, rep, num_decodes=num_decodes)
                 # A replicated query (DCP query replication) is left aside.
                 q_rep = get_tp_group().all_gather(q, dim=1)
-                assert torch.equal(forward(metadata, q_rep), out)
+                layer.dcp_q_replicate = True
+                replicated = _layer_forward(
+                    layer, q_rep, kv_c, k_pe, mla_cache, metadata
+                )
+                layer.dcp_q_replicate = False
+                assert torch.equal(replicated, out)
 
                 # The DCP path over the same keys: every rank's top-k.
                 topk = torch.zeros_like(dcp_topk)
@@ -893,6 +904,18 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             index_context.gather(next_index)
             check_workspace(ws_mla, ws_index, rep, num_decodes=num_decodes)
 
+            # Model-wide PCP must gather even when cached prefixes exceed the
+            # workspace. Reusing its pages must preserve both caches.
+            lens = [(6000, 65)] * 4
+            assert _num_pages(lens) > max_pages
+            rep = Replicated(lens, mla_bytes)
+            mla, table, index, index_table = _shard(rep, world, rank, seed=rank)
+            context = builder.plan_context(_common_metadata(lens, table), 0)
+            index_context = index_builder.plan_context(
+                _common_metadata(lens, index_table), 0
+            )
+            check_workspace(context.gather(mla), index_context.gather(index), rep)
+
             # Steps that keep the DCP path (each fits the workspace): fewer
             # than sparse_mla_attention_pcp_min_tokens prefill tokens (after a
             # decode token), which attention PCP does not split, and decodes
@@ -901,7 +924,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 step = _common_metadata(lens, dcp=(world, rank))
                 assert builder.build(0, step).prefill_rows is None
 
-            # The gathered context holds DCP interleave-1 shards only.
+            # Attention PCP with DCP requires interleave 1.
             config.parallel_config.cp_kv_cache_interleave_size = 64
             next_attn = _dsa_layer(config, topk_buffer, layer_index=1)
             assert next_attn.mla_attn.mla_attn.parallel_group is None

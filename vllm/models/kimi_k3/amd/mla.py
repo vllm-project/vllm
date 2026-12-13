@@ -389,10 +389,7 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             q = q_proj_input
         else:
             q = q_proj_layer(q_proj_input)[0]
-            heads = self.num_heads
-            if self.dcp_q_replicate:
-                heads *= q_proj_layer.group_size
-            q = q.view(-1, heads, self.qk_head_dim)
+            q = q.unflatten(-1, (-1, self.qk_head_dim))
 
             if self.rotary_emb is not None:
                 q[..., self.qk_nope_head_dim :], k_pe = self.rotary_emb(
@@ -404,10 +401,6 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
             if llama_4_scaling is not None:
                 q *= llama_4_scaling
-
-        q_dcp_replicated = None
-        if self.dcp_q_replicate:
-            q_dcp_replicated, q = q, q_proj_layer._local_view(q)
 
         if fuse:
             attn_out = self._fused_decode(
@@ -426,7 +419,6 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 kv_c_normed,
                 k_pe,
                 output_shape=output_shape,
-                q_dcp_replicated=q_dcp_replicated,
             )
 
         if self.g_proj is not None:

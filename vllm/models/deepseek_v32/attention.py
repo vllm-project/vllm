@@ -21,6 +21,7 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
@@ -127,6 +128,22 @@ def _local_query_tokens(metadata: "MLACommonMetadata | None") -> int | None:
     if exchange is not None and ParallelGroup.Q_PROJ in exchange.token_sharded_groups:
         return exchange.common_attn_metadata.num_actual_tokens
     return None
+
+
+class _ReplicatedQProjection(ColumnParallelLinear):
+    """Project all heads for local tokens, only the TP shard otherwise."""
+
+    def forward(self, input_, *, all_heads: bool = False):
+        if all_heads:
+            return super().forward(input_)
+        tp = get_tp_group()
+        width = self.output_size // tp.world_size
+        start = tp.rank_in_group * width
+        if type(self.quant_method) is UnquantizedLinearMethod:
+            weight = self.weight.narrow(0, start, width)
+            return self.quant_method.apply_weights(self, input_, weight), None
+        q, _ = super().forward(input_)
+        return q.narrow(-1, start, width), None
 
 
 class DeepseekV32Attention(MLAAttention):
@@ -258,16 +275,18 @@ class DeepseekV32Attention(MLAAttention):
             prefix=f"{prefix}.fused_qkv_a_proj",
         )
         self.q_a_layernorm = RMSNorm(q_lora_rank, eps=config.rms_norm_eps)
-        self.q_b_proj = ColumnParallelLinear(
+        replicate_q = (
+            not is_mtp_layer and ParallelGroup.Q_PROJ in self.token_sharded_groups
+        )
+        q_proj = _ReplicatedQProjection if replicate_q else ColumnParallelLinear
+        self.q_b_proj = q_proj(
             q_lora_rank,
             num_heads * qk_head_dim,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.q_b_proj",
-            disable_tp=not is_mtp_layer
-            and ParallelGroup.Q_PROJ in self.token_sharded_groups,
+            disable_tp=replicate_q,
         )
-        self.num_query_heads = num_heads // self.q_b_proj.tp_size
         self.kv_a_layernorm = RMSNorm(kv_lora_rank, eps=config.rms_norm_eps)
 
         self.o_proj = RowParallelLinear(
@@ -307,7 +326,7 @@ class DeepseekV32Attention(MLAAttention):
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
-        if self.num_query_heads != self.num_local_heads:
+        if isinstance(self.q_b_proj, _ReplicatedQProjection):
             replace_parameter(
                 self,
                 "W_UK_T_sp",
@@ -473,14 +492,16 @@ class DeepseekV32Attention(MLAAttention):
                 self._k_scale,
             )
 
-        q = self.q_b_proj(q_c)[0].view(-1, self.num_query_heads, self.qk_head_dim)
-        if self.num_query_heads != self.num_local_heads and not sequence_parallel:
-            start = get_tp_group().rank_in_group * self.num_local_heads
-            q = q[:, start : start + self.num_local_heads]
+        if sequence_parallel:
+            q = self.q_b_proj(q_c, all_heads=True)[0]
+        else:
+            q = self.q_b_proj(q_c)[0]
+        q = q.unflatten(-1, (-1, self.qk_head_dim))
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         if prepare_mqa_query:
             weight = self.W_UK_T_sp if sequence_parallel else self.W_UK_T
-            ql_nope = torch.bmm(q_nope.transpose(0, 1), weight).transpose(0, 1)
+            ql_nope = q_nope.new_empty((*q_nope.shape[:2], weight.shape[-1]))
+            torch.bmm(q_nope.transpose(0, 1), weight, out=ql_nope.transpose(0, 1))
         else:
             ql_nope = q_nope
 

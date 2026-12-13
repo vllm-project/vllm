@@ -23,6 +23,7 @@ from vllm.config import (
 )
 from vllm.distributed import (
     get_dcp_group,
+    get_dcp_world_size_and_rank,
     get_pcp_group,
 )
 from vllm.forward_context import get_forward_context
@@ -1463,18 +1464,15 @@ class SparseAttnIndexer(CustomOp):
         # during model construction) and pass them into the custom op, rather
         # than threading them through per-step metadata.
         vllm_config = get_current_vllm_config()
-        parallel_config = vllm_config.parallel_config.for_group(ParallelGroup.INDEXER)
+        parallel_config = vllm_config.parallel_config
         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
         get_indexer_topk(self.topk_backend)
         self.logits_dtype = STR_DTYPE_TO_TORCH_DTYPE[
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
         ]
         self._parallel_config = parallel_config
-        self.dcp_world_size = parallel_config.decode_context_parallel_size
-        self.dcp_rank = (
-            get_dcp_group(ParallelGroup.INDEXER).rank_in_group
-            if self.dcp_world_size > 1
-            else 0
+        self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
+            parallel_config.max_dcp_size > 1, ParallelGroup.INDEXER
         )
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests

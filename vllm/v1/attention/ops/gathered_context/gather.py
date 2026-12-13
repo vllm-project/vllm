@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Push a DCP rank's KV shard into every rank's gathered context workspace.
 
-Under DCP (interleave 1) rank `r` of `W` stores global token `t` iff
-`t % W == r`, at local position `t // W` of its MLA and indexer caches. This
+Under DCP, ranks store consecutive groups of `interleave` tokens in turn. This
 kernel copies the rank's tokens byte for byte to their global positions in
 every rank's workspace, which holds each request's tokens in order in dense
 64-token pages of the same formats. CTA (x, y) moves eight local tokens of
@@ -112,6 +111,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         # A page's sections: (byte offset, bytes per token). An MLA page holds
         # its tokens' entries, an indexer page their values, then their scales.
         sections: tuple[tuple[int, int], ...]
+        interleave: int
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
@@ -119,6 +119,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         tokens_per_cta = DcpContextPushKernel.tokens_per_cta
         ctas_per_page = PAGE_TOKENS // tokens_per_cta
         world = compile_key.world
+        interleave = compile_key.interleave
         sections = compile_key.sections
         for _, token_bytes in sections:
             assert token_bytes == 4 or token_bytes % 16 == 0
@@ -136,15 +137,16 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
             token_bytes: int,
         ):
             # Vector v: local token local0 + v // vecs, chunk v % vecs of 16 B
-            # (4 B for the scales). Local token i is global token world * i + rank.
+            # (4 B for the scales).
             width = 4 if token_bytes == 4 else 16
             vecs = token_bytes // width
             v = Int32(cute.arch.thread_idx()[0])
             while v < num_tokens * vecs:
                 i = local0 + v // vecs
                 col = Int64((v % vecs) * width)
-                token = i * world + rank
-                src_addr = src + section + Int64(i) * token_bytes + col
+                group = i // interleave * world + rank
+                token = group * interleave + i % interleave
+                src_addr = src + section + Int64(i % PAGE_TOKENS) * token_bytes + col
                 dst_offset = (
                     (dst_page + Int64(token // PAGE_TOKENS)) * page_bytes
                     + section
@@ -168,25 +170,24 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
             src_pages_per_block: Int32,
             src_block_table: cute.Tensor,
             seq_lens: cute.Tensor,
-            dst_block_table: cute.Tensor,
+            page_starts: cute.Tensor,
             dst_addrs: cute.Tensor,
             dst_offset: Int64,
             rank: Int32,
         ):
             bidx, req, _ = cute.arch.block_idx()
             page = bidx // ctas_per_page
-            local0 = (bidx % ctas_per_page) * tokens_per_cta
-            # The request's local tokens: t < seq_len with t % world == rank.
-            local_seq_len = cutlass.max(seq_lens[req] - rank + world - 1, 0) // world
+            local0 = bidx * tokens_per_cta
+            rounds = seq_lens[req] // (world * interleave)
+            tail = seq_lens[req] - (rounds * world + rank) * interleave
+            local_seq_len = rounds * interleave + cutlass.min(
+                cutlass.max(tail, 0), interleave
+            )
             num_tokens = cutlass.max(
-                cutlass.min(
-                    local_seq_len - page * PAGE_TOKENS - local0, tokens_per_cta
-                ),
-                0,
+                cutlass.min(local_seq_len - local0, tokens_per_cta), 0
             )
             if num_tokens > 0:
-                # Local page j holds global tokens [W * 64 * j, W * 64 * (j + 1)).
-                dst_page = Int64(dst_block_table[req, 0]) + Int64(world * page)
+                dst_page = Int64(page_starts[req])
                 dst = [Int64(dst_addrs[d]) + dst_offset for d in range(world)]
                 # Blocks may span several pages.
                 src = (
@@ -215,7 +216,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
             src_pages_per_block: Int32,
             src_block_table: cute.Tensor,
             seq_lens: cute.Tensor,
-            dst_block_table: cute.Tensor,
+            page_starts: cute.Tensor,
             dst_addrs: cute.Tensor,
             dst_offset: Int64,
             rank: Int32,
@@ -228,7 +229,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
                 src_pages_per_block,
                 src_block_table,
                 seq_lens,
-                dst_block_table,
+                page_starts,
                 dst_addrs,
                 dst_offset,
                 rank,
@@ -244,21 +245,18 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         return [self.CompileKey(**key)]
 
     def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
-        def table():
-            return cute.runtime.make_fake_tensor(
-                Int32,
-                (cute.sym_int(), cute.sym_int()),
-                stride=(cute.sym_int(), 1),
-                assumed_align=4,
-            )
-
         return (
             Int64(0),
             Int64(0),
             Int32(1),
-            table(),
+            cute.runtime.make_fake_tensor(
+                Int32,
+                (cute.sym_int(), cute.sym_int()),
+                stride=(cute.sym_int(), 1),
+                assumed_align=4,
+            ),
             make_fake_tensor(Int32, (cute.sym_int(),)),
-            table(),
+            make_fake_tensor(Int32, (cute.sym_int(),)),
             make_fake_tensor(Int64, (compile_key.world,)),
             Int64(0),
             Int32(0),
@@ -273,26 +271,27 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         sections: tuple[tuple[int, int], ...],
         block_table: torch.Tensor,
         seq_lens: torch.Tensor,
-        dst_block_table: torch.Tensor,
+        page_starts: torch.Tensor,
         max_local_pages: int,
         dst_addrs: torch.Tensor,
         dst_offset: int,
         rank: int,
+        interleave: int,
     ) -> CuTeDSLLaunchSpec[CompileKey]:
         """Push this rank's shard of each request's `seq_lens` tokens of a
         DCP-local `cache` ([blocks, block_size, page bytes / 64] bytes, blocks
         of whole 64-token pages) to the workspace pages from
-        `dst_block_table[:, 0]` on, at `dst_offset` in every workspace of
+        `page_starts` on, at `dst_offset` in every workspace of
         `dst_addrs`."""
         assert cache.element_size() == 1 and cache.shape[1] % PAGE_TOKENS == 0
-        compile_key = self.CompileKey(world=dst_addrs.shape[0], sections=sections)
+        compile_key = self.CompileKey(dst_addrs.shape[0], sections, interleave)
         return compile_key, (
             cache.data_ptr(),
             cache.stride(0),
             cache.shape[1] // PAGE_TOKENS,
             block_table,
             seq_lens,
-            dst_block_table,
+            page_starts,
             dst_addrs,
             dst_offset,
             rank,

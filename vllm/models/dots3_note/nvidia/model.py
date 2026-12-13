@@ -14,6 +14,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
@@ -23,7 +24,6 @@ from vllm.model_executor.layers.fused_moe import RoutedScaleMode
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
-    DCPGroupColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
 )
@@ -183,10 +183,7 @@ def _forward_note_mla(
     k_pe = k_rope_only_layernorm(k_pe).unsqueeze(1)
 
     q = attention.q_b_proj(q_c)[0]
-    heads = attention.num_heads
-    if attention.dcp_q_replicate:
-        heads *= attention.q_b_proj.group_size
-    q = q.view(-1, heads, attention.qk_head_dim)
+    q = q.unflatten(-1, (-1, attention.qk_head_dim))
     q[..., attention.qk_nope_head_dim :], k_pe = attention.rotary_emb(
         positions, q[..., attention.qk_nope_head_dim :], k_pe
     )
@@ -196,9 +193,6 @@ def _forward_note_mla(
     if llama_4_scaling is not None:
         q *= llama_4_scaling
 
-    q_dcp_replicated = None
-    if attention.dcp_q_replicate:
-        q_dcp_replicated, q = q, attention.q_b_proj._local_view(q)
     attn_out = attention.mla_attn(
         q,
         kv_c_normed,
@@ -207,7 +201,6 @@ def _forward_note_mla(
             hidden_states.shape[0],
             attention.num_heads * attention.v_head_dim,
         ),
-        q_dcp_replicated=q_dcp_replicated,
     )
 
     gate = g_proj(hidden_states)[0]
@@ -392,22 +385,16 @@ class Dots3NoteSlidingAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.fused_qkv_a_proj",
         )
-        parallel_config = vllm_config.parallel_config
-        qrep_enabled = (
-            parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
-            < parallel_config.tensor_parallel_size
-            and parallel_config.prefill_context_parallel_size <= 1
-        )
-        q_proj_cls = (
-            DCPGroupColumnParallelLinear if qrep_enabled else ColumnParallelLinear
-        )
         q_a_layernorm = RMSNorm(q_lora_rank, eps=config.rms_norm_eps)
-        q_b_proj = q_proj_cls(
+        q_group = get_tp_group(ParallelGroup.Q_PROJ)
+        q_b_proj = ColumnParallelLinear(
             q_lora_rank,
             num_heads * qk_head_dim,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.q_b_proj",
+            tp_rank=q_group.rank_in_group,
+            tp_size=q_group.world_size,
         )
         kv_a_layernorm = RMSNorm(kv_lora_rank, eps=config.rms_norm_eps)
         kv_b_proj = ColumnParallelLinear(
@@ -471,7 +458,6 @@ class Dots3NoteSlidingAttention(nn.Module):
         self.indexer_rope_emb = None
         self.is_sparse = False
         self.skip_topk = False
-        self.dcp_q_replicate = getattr(q_b_proj, "qrep_active", False)
         self.attention_gate_type = gate_type
         self.q_lora_scale = (
             (config.hidden_size / q_lora_rank) ** 0.5 if apply_rescale else 1.0
@@ -488,7 +474,7 @@ class Dots3NoteSlidingAttention(nn.Module):
             q_lora_rank=q_lora_rank,
             kv_lora_rank=kv_lora_rank,
             kv_b_proj=kv_b_proj,
-            dcp_q_replicate=self.dcp_q_replicate,
+            dcp_q_replicate=q_b_proj.tp_size < tp_size,
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",

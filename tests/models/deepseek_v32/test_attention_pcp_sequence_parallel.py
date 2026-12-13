@@ -353,18 +353,21 @@ def test_attention_pcp_keeps_tp_weights_and_projects_local_rows(
     )
 
 
-def test_q_proj_pcp_matches_head_sharded_queries(
-    vllm_runner, attention_pcp_checkpoint, monkeypatch
-):
-    """Keep local Q rows through attention on uneven and mixed prefill steps."""
+def test_parallel_groups_match_tp(vllm_runner, attention_pcp_checkpoint, monkeypatch):
+    """Compare uneven and mixed steps with different query and KV owners."""
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "0")
-    outputs = []
-    for size in (1, 2):
+
+    def run(*, pcp=1, q_pcp=1, dcp=1, indexer_dcp=1):
         with vllm_runner(
             attention_pcp_checkpoint,
-            tensor_parallel_size=2,
-            prefill_context_parallel_group_sizes={"q_proj": size},
+            tensor_parallel_size=2 // pcp,
+            prefill_context_parallel_size=pcp,
+            prefill_context_parallel_group_sizes={"q_proj": q_pcp},
+            decode_context_parallel_size=dcp,
+            decode_context_parallel_group_sizes={"indexer": indexer_dcp},
+            dcp_comm_backend="ag_rs",
+            cp_kv_cache_interleave_size=4 if pcp > 1 else 1,
             enable_chunked_prefill=True,
             enable_prefix_caching=False,
             skip_tokenizer_init=True,
@@ -379,9 +382,13 @@ def test_q_proj_pcp_matches_head_sharded_queries(
             gpu_memory_utilization=0.1,
         ) as runner:
             llm = runner.llm
-            assert all(layout[2] == 2 // size for layout in llm.collective_rpc(_layout))
-            local = ("A", "B") if size == 2 else ()
-            llm.collective_rpc(partial(_check_local_execution, local_projections=local))
+            if pcp == 1:
+                for layout in llm.collective_rpc(_layout):
+                    assert layout[2] == 2 // q_pcp
+                local = ("A", "B") if q_pcp == 2 else ()
+                llm.collective_rpc(
+                    partial(_check_local_execution, local_projections=local)
+                )
             # The second prompt shares a step with the first prompt's decode.
             results = llm.generate(
                 [
@@ -393,21 +400,29 @@ def test_q_proj_pcp_matches_head_sharded_queries(
                 ),
                 use_tqdm=False,
             )
-            for rows in llm.collective_rpc(_observed_rows):
-                assert ("B", 1537, 1537 if size == 1 else 769) in rows
-                assert ("B", 1, 1) in rows
-            outputs.append(
-                [
-                    (list(r.outputs[0].token_ids), "", r.outputs[0].logprobs)
-                    for r in results
-                ]
-            )
-    check_logprobs_close(
-        outputs_0_lst=outputs[0],
-        outputs_1_lst=outputs[1],
-        name_0="Head-sharded Q",
-        name_1="Token-sharded Q",
-    )
+            if pcp == 1:
+                for rows in llm.collective_rpc(_observed_rows):
+                    assert ("B", 1537, 1537 if q_pcp == 1 else 769) in rows
+                    assert ("B", 1, 1) in rows
+            return [
+                (list(r.outputs[0].token_ids), "", r.outputs[0].logprobs)
+                for r in results
+            ]
+
+    reference = run()
+    for name, sizes in (
+        ("Attention DCP", {"dcp": 2}),
+        ("Indexer DCP", {"indexer_dcp": 2}),
+        ("Token-sharded Q", {"q_pcp": 2}),
+        ("PCP with DCP", {"pcp": 2, "dcp": 2, "indexer_dcp": 2}),
+        ("PCP with indexer DCP", {"pcp": 2, "indexer_dcp": 2}),
+    ):
+        check_logprobs_close(
+            outputs_0_lst=reference,
+            outputs_1_lst=run(**sizes),
+            name_0="TP",
+            name_1=name,
+        )
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA path")

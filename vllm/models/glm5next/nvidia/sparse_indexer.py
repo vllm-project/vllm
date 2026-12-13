@@ -9,7 +9,7 @@ import torch
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import ParallelGroup, get_current_vllm_config_or_none
-from vllm.distributed import get_dcp_group
+from vllm.distributed import get_dcp_world_size_and_rank
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
@@ -833,21 +833,17 @@ class SparseAttnIndexerKpool(CustomOp):
             if _cfg is not None
             else torch.float32
         )
-        _parallel = (
-            _cfg.parallel_config.for_group(ParallelGroup.INDEXER)
-            if _cfg is not None
-            else None
-        )
+        _parallel = _cfg.parallel_config if _cfg is not None else None
         self._parallel_config = _parallel
-        self.dcp_world_size = 1
-        self.dcp_rank = 0
-        if _parallel is not None and _parallel.decode_context_parallel_size > 1:
+        self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
+            _parallel is not None and _parallel.max_dcp_size > 1, ParallelGroup.INDEXER
+        )
+        if self.dcp_world_size > 1:
+            assert _parallel is not None
             if _parallel.prefill_context_parallel_size > 1:
                 raise NotImplementedError(
                     "SparseAttnIndexerKpool does not support PCP+DCP."
                 )
-            self.dcp_world_size = _parallel.decode_context_parallel_size
-            self.dcp_rank = get_dcp_group(ParallelGroup.INDEXER).rank_in_group
             if current_platform.is_cuda() and has_cutedsl():
                 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (  # noqa: E501
                     _PACK_DCP_TOPK_CANDIDATES_KERNEL,
