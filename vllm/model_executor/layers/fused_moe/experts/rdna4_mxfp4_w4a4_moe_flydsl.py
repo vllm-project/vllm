@@ -17,18 +17,21 @@ checkpoint layout, with no bf16 weight copy:
            per slot; the workgroup that writes a token's last slot sums its
            slots as moe_sum does.
 
-Both GEMM operands are E2M1 codes. A code's bits placed in the low exponent
-bits and the top mantissa bit of an E4M3 byte give exactly its value times
-2^-6 (code 1, 0.5, lands on the E4M3 subnormal 0.5 * 2^-6), so a 32-element
-block is two 16x16x16 FP8 WMMAs whose fp32 result is the exact block dot
-product times 2^-12: products of two E2M1 values are multiples of 0.25 up to
-36 and a block sum stays below 2^11. The block result is scaled by both E8M0
-exponents (exact) and added to an fp32 accumulator in K order (gate_up starts
-at an expert-dependent 128-element chunk and wraps around), so the only
+Both GEMM operands are E2M1 codes in E4M3 bytes. A W code's bits placed in
+the low exponent bits and the top mantissa bit give exactly its value times
+2^-6 (code 1, 0.5, lands on the E4M3 subnormal 0.5 * 2^-6); an A code goes
+through a v_perm_b32 table to its value times 2^6 (2^-5 in blocks below
+2^-120), which keeps the A factor, and its product with the W factor, within
+fp32 where the block's result is. A 32-element block is two 16x16x16 FP8
+WMMAs whose fp32 result is the exact block dot product (products of two E2M1
+values are multiples of 0.25 up to 36). The block result is scaled by both
+E8M0 exponents (exact) and added to an fp32 accumulator in K order (gate_up
+starts at an expert-dependent 128-element chunk and wraps around), so the only
 difference from the emulation is the order of the fp32 additions. This holds
-for weight scales up to MAX_W_SCALE (larger ones keep the emulation) and for
-activation block scales up to 2^100: beyond that, the fp32 accumulators can
-overflow where the result does not.
+for weight scales up to MAX_W_SCALE (larger ones keep the emulation) while the
+accumulators stay finite: unfolded ones hold the results themselves, folded
+ones (below) hold them in units of the column's weight scale, which stays
+finite while every activation block scale times K is below 2^116.
 
 Given a weight's per-column reference exponents R (`w_fold_ref`, computed
 once per weight), the W scale goes into the W operand instead: code *
@@ -159,6 +162,16 @@ def _frag_wf(word, t_lo, t_hi):
     even = even | ((w << 4) & 0x80808080)
     odd = odd | (w & 0x80808080)
     return _vec([even, odd], fx.Uint32).bitcast(fx.Float8E4M3FN)
+
+
+def _a_block(eb):
+    """An A block with E8M0 exponent eb: the shift d of its codes in E4M3
+    (code * 2^(d - 5), through the _frag_wf tables) and its fp32 factor
+    2^(eb + 5 - d - 127). d = 11 keeps the factor normal up to eb 252, and its
+    product with a W factor finite where the block's result is; d = 0 below
+    eb 7."""
+    d = (eb >= 7).select(fx.Int32(11), fx.Int32(0))
+    return d, _pow2(eb + 5 - d)
 
 
 def _wmma(a, b, c):
@@ -468,14 +481,9 @@ def compile_gemm(*, N: int, K: int, top_k: int, GATE_UP: bool, WF: bool):
                     eb = (sa4 >> (p4 * 8)) & 0xFF
                     span = (mx >= 7).select(mx - mn, fx.Int32(99))
                     ok = span <= 9
-                    d8 = ok.select(11 - mx + eb, fx.Int32(0)) * 0x08080808
-                    t_lo = (d8 + _TM5_LO) & -256
-                    t_hi = d8 + _TM5_HI
-                    for j in range_constexpr(4):
-                        f = _frag_wf(words[NI * 4 + j], t_lo, t_hi).bitcast(fx.Int32)
-                        v = _frag(words[NI * 4 + j]).bitcast(fx.Int32)
-                        enc.extend([ok.select(f[0], v[0]), ok.select(f[1], v[1])])
-                    fa_ = ok.select(_pow2(mx - 6), _pow2(eb + 6))
+                    d, fa_ = _a_block(eb)
+                    d = ok.select(11 - mx + eb, d)
+                    fa_ = ok.select(_pow2(mx - 6), fa_)
                     # The largest row span this wave staged (rows 8w..8w+7).
                     for off in (4, 8, 16):
                         span = fx.max(span, span.shuffle_xor(off, 32))
@@ -484,15 +492,16 @@ def compile_gemm(*, N: int, K: int, top_k: int, GATE_UP: bool, WF: bool):
                             storage.aspan.ptr, wave, _vec([span], fx.Int32), 1, fx.Int32
                         )
                 else:
-                    for j in range_constexpr(4):
-                        v = _frag(words[NI * 4 + j]).bitcast(fx.Int32)
-                        enc.extend([v[0], v[1]])
-                    fa_ = _pow2(fx.Int32(words[NI * 4 + 4]) + 6)
+                    d, fa_ = _a_block(fx.Int32(words[NI * 4 + 4]))
+                t_lo = (d * 0x08080808 + _TM5_LO) & -256
+                t_hi = d * 0x08080808 + _TM5_HI
+                for j in range_constexpr(4):
+                    f = _frag_wf(words[NI * 4 + j], t_lo, t_hi).bitcast(fx.Int32)
+                    enc.extend([f[0], f[1]])
                 for q in range_constexpr(2):
                     quad = _vec(enc[4 * q : 4 * q + 4], fx.Int32)
                     _lds_st(pa, ra * RA + p4 * 8 + 4 * q, quad, 4, fx.Int32)
-                # Block p4's A scale of row ra as fp32 2^(sa - 121) (with the
-                # E4M3 codes' 2^6), laid out [block][row].
+                # Block p4's A factor of row ra, laid out [block][row].
                 _lds_st(pfa, p4 * BM + ra, _vec([fa_]), 1, fx.Float32)
 
             def ntile(nwg, sw0):
@@ -565,10 +574,8 @@ def compile_gemm(*, N: int, K: int, top_k: int, GATE_UP: bool, WF: bool):
                                     for i in range(8)
                                 )
                             else:
-                                # blk * fa first: fa * fw can overflow where
-                                # the product with blk does not.
                                 tiles.extend(
-                                    fx.fma(blk[i] * fa[i], fw[nt], accv[t8 + i])
+                                    fx.fma(blk[i], fa[i] * fw[nt], accv[t8 + i])
                                     for i in range(8)
                                 )
                     return _vec(tiles)

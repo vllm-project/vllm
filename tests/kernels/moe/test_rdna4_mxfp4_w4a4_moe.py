@@ -470,29 +470,29 @@ def test_rdna4_mxfp4_decode_keeps_each_mxfp4_group_scale(projection, monkeypatch
 
 
 EXTREME_SCALES = (
-    [("gate_up", e, 1) for e in (64, 200, 240, 241, 242, 248, 250, 253)]
+    [("gate_up", e, 1) for e in (1, 2, 64, 200, 240, 241, 242, 248, 250, 253)]
     + [("down", e, 1) for e in (241, 242, 252, 254)]
     + [("down", e, 2) for e in (252, 253, 254)]
-    + [("down_h", 210, 1)]
+    + [("down_h40", e, 1) for e in (0, 210)]
+    + [("down_h124", 3, 1)]
 )
 
 
 @rdna4_only
 @pytest.mark.parametrize(
     "M,projection,scale,code",
-    [(1, "gate_up", 1, 1), (1, "gate_up", 2, 1), (1, "down", 0, 1)]
-    + [(M, *case) for M in (1, 65) for case in EXTREME_SCALES],
+    [(1, "down", 0, 1)] + [(M, *case) for M in (1, 65) for case in EXTREME_SCALES],
 )
 @torch.inference_mode()
 def test_rdna4_mxfp4_experts_extreme_e8m0_scales(
     M, projection, scale, code, monkeypatch
 ):
     """One product under the E8M0 scale 2^(scale - 127), on the gate and up
-    weights (codes 1.0, x = 2^(127 - scale), so gate = up = 1) or on the down
-    weight (code 1.0 or 2.0), whose input is 0.75 (or 2^40 for down_h). From
-    scale 253 the emulation's bf16 down weight 2.0 x 2^126 overflows to
-    infinity: those layers keep the emulation. x = 2^126 and 2^125 are past
-    the prefill kernels' activation range: one token only there."""
+    weights (codes 1.0, x = 2^(127 - scale), up to 2^126, so gate = up = 1) or
+    on the down weight (code 1.0 or 2.0), whose input is 0.75, 2^40 or 2^124.
+    From scale 253 the emulation's bf16 down weight 2.0 x 2^126 overflows to
+    infinity: those layers keep the emulation. The one subnormal output,
+    0.75 x 2^-127, is checked on one token."""
     from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
         RDNA4Mxfp4W4A4Experts,
     )
@@ -514,10 +514,11 @@ def test_rdna4_mxfp4_experts_extreme_e8m0_scales(
         weight = code * 2.0 ** (scale - 127)
         expected = 0.75 * weight if weight < 2.0**128 else float("inf")
     else:
-        # gate = up = 2^20, h = silu(2^20) * 2^20 = 2^40.
-        s13[0, [0, inter], 0] = 127 + 20
+        # gate = up = 2^(h/2), h = silu(2^(h/2)) * 2^(h/2) = 2^h.
+        h = int(projection.removeprefix("down_h"))
+        s13[0, [0, inter], 0] = 127 + h // 2
         s2[0, 0, 0] = scale
-        expected = 2.0 ** (40 + scale - 127)
+        expected = 2.0 ** (h + scale - 127)
     calls = _spy_kernel(monkeypatch)
     prefill_calls = _spy_prefill(monkeypatch)
     out = _run_moe(RDNA4Mxfp4W4A4Experts, True, *args)
