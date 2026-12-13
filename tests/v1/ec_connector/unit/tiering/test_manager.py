@@ -711,7 +711,7 @@ def test_cache_reset_during_filesystem_read_keeps_admission_working(
     primary = scheduler._primary
     request = image_request("A")
     scheduler.on_new_request(request)
-    assert scheduler._tiering_manager.has_pending()
+    assert scheduler._tiering_manager._pending_reads
     scheduler.reset()
     scheduler._filesystem.drain()
     scheduler.ensure_cache_available(request, 0, set())

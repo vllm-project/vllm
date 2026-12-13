@@ -233,14 +233,14 @@ def test_cache_reset_during_filesystem_read_keeps_request_running(
     _wait_for_entries(cache_root)
     llm.reset_encoder_cache()
 
-    # Adding the request submits the filesystem read; reset before it lands.
+    # Adding the request submits the filesystem read; reset before its completion
+    # is handled. has_pending() would poll and could consume a fast read.
     engine = llm.llm_engine
     engine.add_request("reset-during-read", prompt, params)
     client: Any = engine.engine_core
     core = client.engine_core
-    assert (
-        core.scheduler.ec_connector.connector_scheduler._tiering_manager.has_pending()
-    )
+    manager = core.scheduler.ec_connector.connector_scheduler._tiering_manager
+    assert manager._pending_reads
     core.pause_scheduler(mode="keep", clear_cache=True)
     core.resume_scheduler()
 
