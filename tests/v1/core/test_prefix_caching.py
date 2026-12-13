@@ -7879,6 +7879,68 @@ def test_evict_old_checkpoint_reclaims_only_its_exclusive_blocks(offloaded):
     assert pool.get_cached_block(hashes[4], [0, 1, 2]) == leaf
 
 
+def test_extending_prefix_does_not_refresh_expired_windows():
+    manager = _make_hybrid_manager(["full", "sliding_window"])
+    first = make_request("first", list(range(48)), 16, sha256)
+    other = make_request("other", [99] * 16, 16, sha256)
+    _run_finished_request(manager, first, [48])
+    _run_finished_request(manager, other, [16])
+
+    extension = make_request("extension", list(range(64)), 16, sha256)
+    assert _run_finished_request(manager, extension, [64]) == 48
+    _evict_one_prefix(manager.block_pool)
+
+    # Retire an old window of the extended prefix before the other request's tail.
+    for token_ids in ([99] * 17, list(range(65))):
+        probe = make_request("probe", token_ids, 16, sha256)
+        assert manager.get_computed_blocks(probe)[1] == len(token_ids) - 1
+
+
+def test_completed_turns_keep_prefill_in_lru_order():
+    manager = _make_hybrid_manager(["full", "sliding_window"], retention_interval=0)
+    older = make_request("older", [99] * 16, 16, sha256)
+    _run_finished_request(manager, older, [16])
+    for end in (40, 80, 120):
+        request = make_request(str(end), list(range(end)), 16, sha256)
+        _run_finished_request(manager, request, [end])
+
+    _evict_one_prefix(manager.block_pool)
+    assert manager.block_pool.get_cached_block(older.block_hashes[0], [0]) is None
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_evict_only_unused_intermediate_decode_first(reuse):
+    manager = _make_hybrid_manager(["full", "sliding_window"])
+    older = make_request("older", [99] * 16, 16, sha256)
+    _run_finished_request(manager, older, [16])
+    request = make_request(
+        "decode",
+        list(range(48)),
+        16,
+        sha256,
+        sampling_params=SamplingParams(max_tokens=32),
+    )
+    for end in (48, 64, 80):
+        if end > 48:
+            request.append_output_token_ids(list(range(end - 16, end)))
+        manager.new_step_starts()
+        assert manager.allocate_slots(request, end - request.num_computed_tokens)
+        request.num_computed_tokens = end
+        manager.coordinator.cache_checkpoints(request)
+        if reuse and end == 64:
+            hit = make_request("reuse", list(range(64)) + [99], 16, sha256)
+            assert _run_finished_request(manager, hit, [65]) == 64
+    request.status = RequestStatus.FINISHED_STOPPED
+    manager.free(request)
+
+    _evict_one_prefix(manager.block_pool)
+    # Overlapping windows can still satisfy a block lookup after eviction.
+    expected = set(request.block_hashes)
+    if not reuse:
+        expected.remove(request.block_hashes[3])  # 64-token decode checkpoint
+    assert set(manager.block_pool.checkpoint_cache.nodes) == expected
+
+
 def test_checkpoint_recency_on_reuse():
     """Only an admitted hit should refresh the checkpoint's eviction order."""
     manager = _make_hybrid_manager(["full", "mamba"])

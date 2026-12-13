@@ -185,15 +185,11 @@ class KVCacheCoordinator:
         )
         # Indexing every overlapping window costs more than looking up
         # the blocks directly when dense retention spans several steps.
-        if (
-            self.full_attention_groups
-            and self.retention_interval is None
-            and any(
-                g.manager_cls is SlidingWindowManager
-                and SlidingWindowManager.sliding_window_reach(g.manager_config)
-                >= 2 * self.scheduler_block_size
-                for g in self.state_groups
-            )
+        if self.retention_interval is None and any(
+            g.manager_cls is SlidingWindowManager
+            and SlidingWindowManager.sliding_window_reach(g.manager_config)
+            >= 2 * self.scheduler_block_size
+            for g in self.state_groups
         ):
             return
         # A node must describe a fixed set of blocks in one pool.
@@ -204,6 +200,9 @@ class KVCacheCoordinator:
             return
         cache = self.block_pool.checkpoint_cache
         cache.full_attention_only = not self.state_groups
+        cache.has_sliding_window = any(
+            g.manager_cls is SlidingWindowManager for g in self.state_groups
+        )
         cache.block_sizes = {
             i: group.block_size
             for group in (*self.state_groups, *self.full_attention_groups)
@@ -215,8 +214,7 @@ class KVCacheCoordinator:
             if isinstance(m, MambaManager) and m.has_prefill_checkpoint_blocks
         }
         if self.retention_interval == 0 and (
-            cache.detached_groups
-            or any(g.manager_cls is SlidingWindowManager for g in self.state_groups)
+            cache.detached_groups or cache.has_sliding_window
         ):
             cache.live_groups = tuple(
                 i for i in cache.block_sizes if i not in cache.detached_groups
@@ -487,7 +485,10 @@ class KVCacheCoordinator:
                 rows[gid] = blocks
             else:
                 if any(rows):
-                    cache.insert(key, CheckpointNode(parent, pos, first_block, rows))
+                    node = CheckpointNode(parent, pos, first_block, rows)
+                    if pos > request.num_prompt_tokens:
+                        node.decode_request_id = request.request_id
+                    cache.insert(key, node)
                     parent = key
         return parent
 

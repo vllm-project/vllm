@@ -127,7 +127,7 @@ class CheckpointNode:
     blocks: list[list[KVCacheBlock]]
     children: set[BlockHash] = field(default_factory=set)
     is_branch: bool = False
-    completed: bool = False
+    decode_request_id: str | None = None
 
     def add_children(self, children: Iterable[BlockHash]) -> None:
         self.children.update(children)
@@ -142,6 +142,7 @@ class CheckpointCache:
         self.blocks = pool.blocks
         self.block_sizes: dict[int, int] = {}
         self.full_attention_only = False
+        self.has_sliding_window = False
         self.live_groups: tuple[int, ...] = ()
         self.detached_groups: set[int] = set()
         self.hash_block_size = pool.hash_block_size
@@ -181,13 +182,22 @@ class CheckpointCache:
             # With full attention alone, only a leaf can free blocks.
             if self.full_attention_only or len(parent.children) > 1:
                 self.eviction_order.pop(node.parent, None)
+            elif (
+                parent.decode_request_id is not None
+                and parent.decode_request_id == node.decode_request_id
+            ):
+                # A newer decode checkpoint supersedes this request's old tail.
+                self.eviction_order.move_to_end(node.parent, last=False)
+            parent.decode_request_id = None
 
     def touch(self, prefix_hash: BlockHash) -> None:
         node = self.nodes.get(prefix_hash)
         if node is None:
             return
-        # With sparse retention, using a state does not use its predecessors.
-        if not self.live_groups and node.parent is not None:
+        # Leave expired windows and superseded decode checkpoints in place.
+        if node.decode_request_id is not None:
+            node.decode_request_id = None
+        elif not self.live_groups and (node.children or not self.has_sliding_window):
             path = []
             while node.parent is not None:
                 path.append(node.parent)
@@ -202,30 +212,7 @@ class CheckpointCache:
         if branch_hash is not None and branch_hash in self.nodes:
             branch = self.nodes[branch_hash]
             branch.is_branch = True
-        if not self.live_groups:
-            self.touch(prefix_hash)
-            return
-        node = self.nodes[prefix_hash]
-        if not node.children:
-            self.eviction_order.move_to_end(prefix_hash)
-        if node.completed:
-            return
-        node.completed = True
-        turns = 0
-        superseded = []
-        key = node.parent
-        while key is not None:
-            parent = self.nodes[key]
-            if parent.is_branch:
-                break
-            if turns:
-                superseded.append(key)
-            if parent.completed:
-                turns += 1
-            key = parent.parent
-        if turns >= 2:
-            for key in superseded:
-                self.eviction_order.move_to_end(key, last=False)
+        self.touch(prefix_hash)
 
     def _inherited_block_range(
         self, node: CheckpointNode, gid: int, first_block: int
@@ -312,12 +299,9 @@ class CheckpointCache:
                 yield block
 
     def _is_live_leaf(self, node: CheckpointNode) -> bool:
-        return (
-            bool(self.live_groups)
-            and not node.children
-            and all(
-                node.blocks[i] and node.blocks[i][-1].ref_cnt for i in self.live_groups
-            )
+        return not node.children and all(
+            node.blocks[i] and node.blocks[i][-1].ref_cnt
+            for i in self.live_groups or self.block_sizes
         )
 
     def _has_idle_released_block(self, node: CheckpointNode) -> bool:
@@ -343,7 +327,7 @@ class CheckpointCache:
                 else:
                     released.extend(self._evict(key))
 
-        drain(defer_live=bool(self.live_groups))
+        drain(defer_live=True)
         # Only live leaves and their branch ancestors remain. Running requests
         # hold most of a live leaf, so reclaim its idle state first.
         for key in live:
