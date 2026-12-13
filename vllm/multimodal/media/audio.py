@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
+import struct
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
@@ -455,6 +456,43 @@ _AUDIO_LOADERS: dict[str, Callable[..., tuple[npt.NDArray, float]]] = {
 }
 
 
+# The 44-byte RIFF/WAVE header emitted for mono PCM16 with no extra chunks.
+_PCM_WAV_HEADER = struct.Struct("<4sI4s4sIHHIIHH4sI")
+
+
+def _is_simple_pcm_wav(path: BytesIO, sr: float | None) -> bool:
+    # Limit the fast path to complete, nonempty, native-rate mono PCM16.
+    with path.getbuffer() as buf:
+        if len(buf) < _PCM_WAV_HEADER.size:
+            return False
+        (
+            riff,
+            riff_size,
+            wave,
+            fmt,
+            fmt_size,
+            codec,
+            channels,
+            rate,
+            byte_rate,
+            block_align,
+            bits,
+            data,
+            data_size,
+        ) = _PCM_WAV_HEADER.unpack_from(buf)
+        return (
+            (riff, wave, fmt, data) == (b"RIFF", b"WAVE", b"fmt ", b"data")
+            and riff_size == len(buf) - 8
+            and data_size == len(buf) - _PCM_WAV_HEADER.size
+            and data_size > 0
+            and data_size % 2 == 0
+            and (fmt_size, codec, channels, block_align, bits) == (16, 1, 1, 2, 16)
+            and rate > 0
+            and byte_rate == rate * 2
+            and (sr is None or sr == rate)
+        )
+
+
 def load_audio(
     path: BytesIO | Path | str,
     *,
@@ -463,6 +501,7 @@ def load_audio(
     max_duration_s: float | None = None,
     max_decode_bytes: int | None = None,
     backend: str | None = None,
+    prefer_pcm_wav: bool = False,
 ):
     """Load audio using the selected decoding backend.
 
@@ -478,6 +517,8 @@ def load_audio(
             soundfile → PyAV chain (only to soundfile if torchcodec fails
             to decode the input); the other values select a single
             backend with no fallback.
+        prefer_pcm_wav: In auto mode, try soundfile first for in-memory mono
+            PCM16 WAV at the requested rate, as used by speech uploads.
 
     """
     backend = backend or "auto"
@@ -495,6 +536,28 @@ def load_audio(
             max_duration_s=max_duration_s,
             max_decode_bytes=max_decode_bytes,
         )
+
+    if (
+        prefer_pcm_wav
+        and mono
+        and isinstance(path, BytesIO)
+        and _is_simple_pcm_wav(path, sr)
+    ):
+        path.seek(0)
+        try:
+            return load_audio_soundfile(
+                path,
+                sr=sr,
+                mono=mono,
+                max_duration_s=max_duration_s,
+                max_decode_bytes=max_decode_bytes,
+            )
+        except ImportError:
+            # PlaceholderModule has no LibsndfileError when not installed.
+            pass
+        except soundfile.LibsndfileError:
+            # Preserve the normal auto chain when soundfile cannot decode it.
+            pass
 
     # "auto": torchcodec → soundfile → PyAV, each called by its bare name so
     # monkeypatched tests take effect. ImportError (or, for soundfile, an

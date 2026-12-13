@@ -80,7 +80,14 @@ async def whisper_client(server):
 
 
 @pytest.mark.asyncio
-async def test_basic_audio(whisper_client, mary_had_lamb):
+@pytest.mark.parametrize("pcm_wav", [False, True])
+async def test_basic_audio(whisper_client, mary_had_lamb, pcm_wav):
+    if pcm_wav:
+        audio, sr = load_audio(io.BytesIO(mary_had_lamb.read()), sr=16000)
+        mary_had_lamb = io.BytesIO()
+        sf.write(mary_had_lamb, audio, sr, format="WAV", subtype="PCM_16")
+        mary_had_lamb.seek(0)
+
     # Based on https://github.com/openai/openai-cookbook/blob/main/examples/Whisper_prompting_guide.ipynb.
     transcription = await whisper_client.audio.transcriptions.create(
         model=MODEL_NAME,
