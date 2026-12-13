@@ -330,6 +330,11 @@ class AmdKernelsConfig:
     """Use `amd_kernels` where the package is installed, the platform is
     gfx950 and the model has routes for the call's shapes."""
 
+    serving_transient_gib: float | None = Field(default=None, ge=0)
+    """Torch memory growth (GiB) the profile-based KV cache sizing (without the
+    extensible KV cache) keeps free for serving transients while routes are
+    on. None: the largest the models with routes on declare."""
+
     disabled_routes: list[str] = Field(default_factory=list)
     """Routes that keep the stock kernels, by name. A route whose prerequisite
     is disabled is off too. Names of routes no loaded model declares are
@@ -358,7 +363,9 @@ class AmdKernelsConfig:
     def compile_factors(self) -> CompileFactors:
         """The routes decide which kernels the compiled graphs call, and so does
         the installed `amd_kernels` revision."""
-        factors = get_compile_factors(self, {"disabled_routes", "prefill_warmup"})
+        factors = get_compile_factors(
+            self, {"disabled_routes", "prefill_warmup", "serving_transient_gib"}
+        )
         factors["disabled_routes"] = sorted(set(self.disabled_routes))
         factors["amd_kernels"] = _amd_kernels_version() if self.enabled else None
         return factors

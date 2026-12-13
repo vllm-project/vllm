@@ -396,6 +396,7 @@ class FlexAttentionMetadata:
     transformed_score_mod: _score_mod_signature | None = None
     sliding_window: int | None = None
     mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
+    use_mm_prefix: bool = True
     block_sparsity_hint: BlockSparsityHint | None = None
     # Shared only by encoder layers in this batch that alternate window sizes.
     encoder_masks_by_window: dict[int | None, BlockMask] | None = None
@@ -626,7 +627,7 @@ class FlexAttentionMetadata:
             # Add sliding window mask for sliding window attention
             sliding_window_mask_mod = self.get_sliding_window_mask_mod()
             mask_mod = and_masks(mask_mod, sliding_window_mask_mod)
-        if self.mm_prefix_range:
+        if self.use_mm_prefix and self.mm_prefix_range:
             # Add prefix LM mask for vision-language prefix LM attention
             prefix_lm_mask_mod = self.get_prefix_lm_mask_mod()
             mask_mod = or_masks(mask_mod, prefix_lm_mask_mod)
@@ -1328,6 +1329,14 @@ class FlexAttentionImpl(AttentionImpl):
             if attn_metadata.direct_build:
                 # update mask mod in attention metadata
                 attn_metadata.mask_mod = attn_metadata.get_mask_mod()
+            needs_rebuild_block_mask = True
+
+        if (
+            attn_metadata.mm_prefix_range
+            and attn_metadata.use_mm_prefix != layer.use_mm_prefix
+        ):
+            attn_metadata.use_mm_prefix = layer.use_mm_prefix
+            attn_metadata.mask_mod = attn_metadata.get_mask_mod()
             needs_rebuild_block_mask = True
 
         if self.mm_prefix_range != getattr(attn_metadata, "mm_prefix_range", None):

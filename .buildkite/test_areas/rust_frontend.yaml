@@ -157,8 +157,7 @@ steps:
   - pytest -v -s tests/entrypoints/serve/tokenize/test_tokenize_matches_chat.py
   # The Rust frontend loads runtime LoRA paths only under VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES.
   - VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES=/ pytest -v -s tests/entrypoints/serve/lora/test_lora_adapters.py
-  # test_v2_endpoint_accepts_valid_api_token calls /v2/embed; the Rust frontend serves no pooling routes.
-  - pytest -v -s tests/entrypoints/serve/middleware/test_optional_middleware.py -k "not test_v2_endpoint_accepts_valid_api_token"
+  - pytest -v -s tests/entrypoints/serve/middleware/test_optional_middleware.py
   # The Rust frontend ignores --api-server-count and runs one server, so this only checks the flag is accepted.
   - pytest -v -s tests/entrypoints/launchers/api_server/test_multi_api_servers.py
   - pytest -v -s tests/entrypoints/rl/return_routed_experts/test_openai_api.py

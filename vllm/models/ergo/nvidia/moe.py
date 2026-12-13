@@ -8,6 +8,7 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.communication_op import (
     tensor_model_parallel_all_gather,
@@ -44,6 +45,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
+from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
+from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
@@ -61,6 +65,42 @@ def non_expert_linear_quant_config(
     return quant_config
 
 
+class ErgoSharedExpert(nn.Module):
+    """The TP-sharded ReLU² shared expert of a MoE layer, before its output
+    norm."""
+
+    def __init__(
+        self,
+        config: ErgoConfig,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+        reduce_results: bool = True,
+    ) -> None:
+        super().__init__()
+        assert config.shared_intermediate_size is not None
+        self.up_proj = ColumnParallelLinear(
+            config.hidden_size,
+            config.shared_intermediate_size,
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.up_proj",
+        )
+        self.down_proj = RowParallelLinear(
+            config.shared_intermediate_size,
+            config.hidden_size,
+            bias=False,
+            reduce_results=reduce_results,
+            quant_config=quant_config,
+            prefix=f"{prefix}.down_proj",
+        )
+        self.act_fn = ReLUSquaredActivation()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        up, _ = self.up_proj(x)
+        output, _ = self.down_proj(self.act_fn(up))
+        return output
+
+
 class ErgoMLP(nn.Module):
     """Dense ReLU² FFN of the leading layers of MoE models."""
 
@@ -69,9 +109,11 @@ class ErgoMLP(nn.Module):
         config: ErgoConfig,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
         assert config.first_dense_intermediate_size is not None
+        self.sequence_parallel = sequence_parallel
         self.up = ColumnParallelLinear(
             config.hidden_size,
             config.first_dense_intermediate_size,
@@ -83,15 +125,26 @@ class ErgoMLP(nn.Module):
             config.first_dense_intermediate_size,
             config.hidden_size,
             bias=False,
+            reduce_results=not sequence_parallel,
             quant_config=quant_config,
             prefix=f"{prefix}.down",
         )
         self.act_fn = ReLUSquaredActivation()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, sequence_parallel: bool) -> torch.Tensor:
+        """Under sequence parallelism `x` and the output are token shards."""
+        if sequence_parallel:
+            x = sp_all_gather(x)
         up, _ = self.up(x)
         output, _ = self.down(self.act_fn(up))
-        return output
+        if sequence_parallel:
+            return sp_reduce_scatter(output)
+        # `down` leaves the reduction to us when sequence parallelism may run.
+        return (
+            tensor_model_parallel_all_reduce(output)
+            if self.sequence_parallel
+            else output
+        )
 
 
 class ErgoMoE(nn.Module):
@@ -211,23 +264,18 @@ class ErgoMoE(nn.Module):
         )
         # TP-sharded: its output is reduced before the norm, which needs
         # whole rows, together with the routes' when the experts are too.
-        linear_quant_config = non_expert_linear_quant_config(vllm_config.quant_config)
-        self.shared_up_proj = ColumnParallelLinear(
-            hidden_size,
-            config.shared_intermediate_size,
-            bias=False,
-            quant_config=linear_quant_config,
-            prefix=f"{prefix}.shared_up_proj",
+        # Otherwise it overlaps the routed experts on the aux stream and is
+        # reduced after them.
+        self.shared_expert = ErgoSharedExpert(
+            config,
+            non_expert_linear_quant_config(vllm_config.quant_config),
+            prefix=f"{prefix}.shared_expert",
+            reduce_results=False,
         )
-        self.shared_down_proj = RowParallelLinear(
-            config.shared_intermediate_size,
-            hidden_size,
-            bias=False,
-            reduce_results=not self.tp_experts,
-            quant_config=linear_quant_config,
-            prefix=f"{prefix}.shared_down_proj",
+        self._aux_stream = (
+            None if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM else aux_stream()
         )
-        self.shared_act_fn = ReLUSquaredActivation()
+        self._events = (torch.cuda.Event(), torch.cuda.Event())
         self.shared_expert_output_norm = ErgoNormScale(hidden_size)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -289,24 +337,29 @@ class ErgoMoE(nn.Module):
             round_routes=True,
         )
 
-    def _shared_expert(self, x: torch.Tensor) -> torch.Tensor:
-        """The TP-sharded shared expert before its norm, on the rows of `x`."""
-        up, _ = self.shared_up_proj(x)
-        shared, _ = self.shared_down_proj(self.shared_act_fn(up))
-        return shared
-
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The routed output and the shared expert's output before its norm,
         which the block boundary applies."""
-        shared = self._shared_expert(x)
-        # The hook swaps the partial shared row for the reduced one.
-        self._tp_shared = shared if self.tp_experts else None
+        if self.tp_experts:
+            # The hook swaps the partial shared row for the reduced one.
+            self._tp_shared = self.shared_expert(x)
+            routed = self._routed(x)
+            shared, self._tp_shared = self._tp_shared, None
+            return routed, shared
+        overlap = x.shape[0] <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+        routed, shared = maybe_execute_in_parallel(
+            lambda: self._routed(x),
+            lambda: self.shared_expert(x),
+            *self._events,
+            self._aux_stream if overlap else None,
+        )
+        return routed, tensor_model_parallel_all_reduce(shared)
+
+    def _routed(self, x: torch.Tensor) -> torch.Tensor:
         num_tokens = x.shape[0]
         routed_input = sequence_parallel_chunk(x) if self.is_sequence_parallel else x
         router_logits, _ = self.gate(routed_input)
         routed = self.experts(hidden_states=routed_input, router_logits=router_logits)
         if self.is_sequence_parallel:
             routed = tensor_model_parallel_all_gather(routed, 0)[:num_tokens]
-        if self.tp_experts:
-            shared, self._tp_shared = self._tp_shared, None
-        return routed, shared
+        return routed

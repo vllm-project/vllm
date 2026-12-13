@@ -201,7 +201,6 @@ presets:
     json_args:
       --attention-config: { disable_flashinfer_q_quantization: true, use_trtllm_attention: true, flashinfer_balanced_decode: true, flash_attn_balanced_decode: true }
     env: &blackwell_env
-      VLLM_USE_RUST_FRONTEND: "1"
       VLLM_ENGINE_READY_TIMEOUT_S: "1800"
       VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS: "2048"
       VLLM_ENABLE_GEMM_RS: "1"
@@ -400,7 +399,6 @@ presets:
       - "--max-num-seqs"
       - "32"
     env:
-      VLLM_USE_RUST_FRONTEND: "1"
       VLLM_ENGINE_READY_TIMEOUT_S: "1800"
       NCCL_CUMEM_ENABLE: "1"
       # PyTorch symm-mem multimem all-reduce can deadlock from two streams (shared signal pad).

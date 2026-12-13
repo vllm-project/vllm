@@ -634,7 +634,10 @@ def test_checkpoint_rejects_wrong_heads_and_allows_partial_buckets(
             projection.register_parameter(
                 name, nn.Parameter(value, requires_grad=False)
             )
-    weights = dict(wrapper.model.state_dict())
+    weights = {
+        name: torch.ones_like(value)
+        for name, value in wrapper.model.state_dict().items()
+    }
     if quantized:
         del weights["lilicorr.pass_hidden_proj.input_scale"]
     if mismatch == "missing_head":

@@ -551,7 +551,14 @@ def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.nd
     max_tokens = 4
     prompt_tokens = 1000
     model_info = HF_EXAMPLE_MODELS.find_hf_info(ROUTED_EXPERTS_MODEL)
-    params = SamplingParams(temperature=0, max_tokens=max_tokens, ignore_eos=True)
+    decode_token = 1000
+    params = SamplingParams(
+        temperature=0,
+        max_tokens=max_tokens,
+        ignore_eos=True,
+        # Compare routing for identical decode inputs across TP and DCP.
+        allowed_token_ids=[decode_token],
+    )
     rng = np.random.default_rng(0)
     prompt = _random_prompt(rng, prompt_tokens)
     with vllm_runner(
@@ -580,6 +587,7 @@ def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.nd
             outputs = llm.generate(prompts, params, use_tqdm=False)
             routed = []
             for output in outputs:
+                assert list(output.outputs[0].token_ids) == [decode_token] * max_tokens
                 rows = output.outputs[0].routed_experts
                 assert rows is not None
                 assert rows.dtype == np.uint8

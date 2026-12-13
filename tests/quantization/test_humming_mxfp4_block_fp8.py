@@ -134,8 +134,9 @@ def test_default_activation_quant_config_defers_to_humming():
     "capability,activation_key,override_is_set,expected_key,expected_group_size",
     [
         (90, kMxfp8Dynamic, False, kFp8Dynamic128Sym, 128),
-        (90, kMxfp8Dynamic, True, kMxfp8Dynamic, 32),
+        (90, kMxfp8Dynamic, True, ValueError, None),
         (100, kMxfp8Dynamic, False, kMxfp8Dynamic, 32),
+        (100, kMxfp8Dynamic, True, kMxfp8Dynamic, 32),
         (90, None, True, None, None),
     ],
 )
@@ -147,8 +148,12 @@ def test_humming_activation_key_preserves_explicit_overrides(
     expected_key,
     expected_group_size,
 ):
-    """Resolve checkpoint defaults before conversion and retain explicit formats."""
+    """Resolve checkpoint defaults before conversion, retain explicit formats,
+    and reject explicit MXFP8 that Hopper's FP32-scale kernels cannot run."""
     from vllm.model_executor.layers.fused_moe.oracle import mxfp4
+    from vllm.model_executor.layers.quantization.utils.humming import (
+        humming_moe_input_schema,
+    )
     from vllm.platforms import current_platform
 
     # Patch the class, not the instance: before pytest 9.2, undoing an instance
@@ -160,11 +165,17 @@ def test_humming_activation_key_preserves_explicit_overrides(
     )
     monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
 
+    if expected_key is ValueError:
+        with pytest.raises(ValueError, match="does not support activation="):
+            mxfp4._resolve_humming_activation_key(
+                activation_key, activation_override_is_set=override_is_set
+            )
+        return
     resolved_key = mxfp4._resolve_humming_activation_key(
         activation_key, activation_override_is_set=override_is_set
     )
     assert resolved_key == expected_key
-    schema = mxfp4._humming_input_schema(resolved_key)
+    schema = humming_moe_input_schema(resolved_key)
     if expected_key is None:
         assert schema is None
         return
