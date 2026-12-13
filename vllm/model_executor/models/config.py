@@ -2179,7 +2179,7 @@ class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
         if (
             single_forward
             and current_platform.is_rocm()
-            and compilation.cudagraph_mode is None
+            and config_utils.is_runtime_default(compilation.cudagraph_mode)
         ):
             # The ROCm canvas and joint kernels run inside the decode graphs.
             compilation.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
