@@ -150,7 +150,7 @@ def test_mixed_host_without_visible_device(rocm, host):
 
 def test_daemonic_process_queries_cuda_directly(rocm, host, monkeypatch):
     """A daemonic process cannot start the subprocess of the query."""
-    monkeypatch.setitem(multiprocessing.current_process()._config, "daemon", True)
+    monkeypatch.setattr(multiprocessing.current_process(), "daemon", True)
     host.amdsmi = [RX_9070, RADEON_8060S]
     host.visible = [RADEON_8060S, RX_9070]
     assert rocm._get_gcn_arch() == "gfx1151"
