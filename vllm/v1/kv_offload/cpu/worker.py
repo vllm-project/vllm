@@ -653,9 +653,6 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             try:
                 if not transfer.stream.done():
                     break
-                transfer_time = (
-                    None if transfer.failed else transfer.stream.elapsed_seconds()
-                )
             except RuntimeError:
                 logger.exception(
                     "KV offload %s transfer failed for job %d while polling "
@@ -673,6 +670,13 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             if transfer.failed:
                 results.append(TransferResult(job_id=transfer.job_id, success=False))
                 continue
+
+            # The transfer time only feeds metrics; never fail a transfer on it.
+            transfer_time = None
+            try:
+                transfer_time = transfer.stream.elapsed_seconds()
+            except RuntimeError:
+                logger.debug("KV offload transfer timing unavailable", exc_info=True)
 
             results.append(
                 TransferResult(
@@ -703,6 +707,19 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 # `done`, so the next poll must not report success.
                 transfer.failed = True
                 transfer.num_bytes = 0
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        """Make the compute stream wait for this handler's newest job.
+
+        Every transfer waits for the previous one on the same stream (see
+        `transfer_async`), so the newest job in job_ids implies the end of
+        the rest. A backend that runs transfers out of submission order
+        cannot rely on this.
+        """
+        for transfer in reversed(self._transfers):
+            if transfer.job_id in job_ids:
+                transfer.stream.make_compute_wait()
+                return
 
     def shutdown(self) -> None:
         """Drain this direction and release its transfer-side resources."""
@@ -926,6 +943,11 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._store_handler.wait(job_ids)
         self._load_handler.wait(job_ids)
         self._expedited_load_handler.wait(job_ids)
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        self._store_handler.make_compute_wait(job_ids)
+        self._load_handler.make_compute_wait(job_ids)
+        self._expedited_load_handler.make_compute_wait(job_ids)
 
     def shutdown(self) -> None:
         # The region must outlive the setup thread that touches it.
