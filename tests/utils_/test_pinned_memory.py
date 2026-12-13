@@ -53,6 +53,13 @@ def test_round_trips_through_the_device(size, stride):
 
 
 @requires_cuda_alike
+@pytest.mark.parametrize("stride", [(-1,), (1 << 62,)], ids=["negative", "past-size_t"])
+def test_refuses_a_span_it_cannot_allocate(stride):
+    with pytest.raises(ValueError, match="cannot pin"):
+        empty_pinned(4, torch.float32, stride=stride)
+
+
+@requires_cuda_alike
 def test_the_device_sees_the_same_memory_through_uva():
     host = empty_pinned(1024, torch.int32)
     host.copy_(torch.arange(1024, dtype=torch.int32))
