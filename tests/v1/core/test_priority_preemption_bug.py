@@ -3,7 +3,7 @@
 
 import torch
 
-from tests.v1.core.utils import new_kv_cache_group
+from tests.v1.core.utils import create_scheduler, new_kv_cache_group
 from vllm.config import (
     CacheConfig,
     ModelConfig,
@@ -84,7 +84,7 @@ def build_scheduler():
 _hash_init = False
 
 
-def make_request(req_id, num_tokens, priority, arrival_time):
+def make_request(req_id, num_tokens, priority, arrival_time, prompt_token_ids=None):
     global _hash_init
     if not _hash_init:
         init_none_hash(sha256)
@@ -94,7 +94,9 @@ def make_request(req_id, num_tokens, priority, arrival_time):
     sp.update_from_generation_config({}, EOS_TOKEN_ID)
     return Request(
         request_id=req_id,
-        prompt_token_ids=[7] * num_tokens,
+        prompt_token_ids=(
+            prompt_token_ids if prompt_token_ids is not None else [7] * num_tokens
+        ),
         sampling_params=sp,
         pooling_params=None,
         priority=priority,
@@ -308,84 +310,25 @@ def test_priority_preemption_evicts_uncomputed_cached_blocks():
     """Same-step PRIORITY preemption of an already-scheduled FullAttention
     request must evict newly-hashed uncomputed blocks (including partial-block
     completions) from BlockPool so later requests cannot hit stale GPU KV."""
-    block_size = 16
     num_blocks = 12  # 11 usable + 1 null block
-
-    model_config = ModelConfig(
+    scheduler = create_scheduler(
         model="facebook/opt-350m",
-        dtype="float16",
-        seed=42,
-        skip_tokenizer_init=True,
-        max_model_len=MAX_MODEL_LEN,
-    )
-    scheduler_config = SchedulerConfig(
         max_num_seqs=5,
         max_num_batched_tokens=64,
         max_model_len=MAX_MODEL_LEN,
         long_prefill_token_threshold=32,
         enable_chunked_prefill=True,
-        is_encoder_decoder=model_config.is_encoder_decoder,
-        policy="priority",
-        watermark=0.0,
-        scheduler_reserve_full_isl=False,
-    )
-    cache_config = CacheConfig(
-        block_size=block_size,
-        gpu_memory_utilization=0.9,
-        cache_dtype="auto",
         enable_prefix_caching=True,
-        prefix_match_unit=block_size,
-    )
-    cache_config.num_gpu_blocks = num_blocks
-    vllm_config = VllmConfig(
-        scheduler_config=scheduler_config,
-        model_config=model_config,
-        cache_config=cache_config,
-        parallel_config=ParallelConfig(),
-    )
-    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            )
-        ],
+        block_size=BLOCK_SIZE,
+        skip_tokenizer_init=True,
+        scheduling_policy="priority",
     )
-    scheduler = Scheduler(
-        vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
-        block_size=block_size,
-        collect_stats=True,
-        structured_output_manager=StructuredOutputManager(vllm_config),
-    )
-
-    init_none_hash(sha256)
-    block_hasher = get_request_block_hasher(block_size, sha256)
-
-    def _req(req_id: str, token_ids: list[int], priority: int, arrival: float):
-        sp = SamplingParams(ignore_eos=True, max_tokens=50)
-        sp.update_from_generation_config({}, EOS_TOKEN_ID)
-        return Request(
-            request_id=req_id,
-            prompt_token_ids=token_ids,
-            sampling_params=sp,
-            pooling_params=None,
-            priority=priority,
-            arrival_time=arrival,
-            block_hasher=block_hasher,
-        )
 
     tokens_a = [100 + i for i in range(120)]
-    tokens_b = [5000 + i for i in range(128)]
-    req_a = _req("A", tokens_a, priority=9, arrival=1.0)
-    req_b = _req("B", tokens_b, priority=0, arrival=2.0)
+    tokens_b = [5000 + i for i in range(80)]
+    req_a = make_request("A", len(tokens_a), 9, 1.0, prompt_token_ids=tokens_a)
+    req_b = make_request("B", len(tokens_b), 0, 2.0, prompt_token_ids=tokens_b)
 
     # Step 1: A computes [0, 64) -> 4 blocks.
     scheduler.add_request(req_a)
@@ -406,11 +349,11 @@ def test_priority_preemption_evicts_uncomputed_cached_blocks():
     assert "B" in out3.num_scheduled_tokens
 
     # Block [96, 112) was never computed on GPU and must not remain cached.
-    hash_at_112 = req_a.block_hashes[112 // block_size - 1]
+    hash_at_112 = req_a.block_hashes[112 // BLOCK_SIZE - 1]
     assert (
         scheduler.kv_cache_manager.block_pool.get_cached_block(hash_at_112, [0]) is None
     )
-    probe = _req("C", tokens_a, priority=0, arrival=3.0)
+    probe = make_request("C", len(tokens_a), 0, 3.0, prompt_token_ids=tokens_a)
     _, hit_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
     assert hit_tokens <= 96
 
@@ -423,84 +366,25 @@ def test_priority_preemption_evicts_partial_block_completed_in_same_step():
     """When a running request has a partial unhashed block and its preempted
     step schedules tokens that complete and hash that previously allocated
     block, that block must also be evicted on same-step preemption."""
-    block_size = 16
     num_blocks = 10  # 9 usable + 1 null block
-
-    model_config = ModelConfig(
+    scheduler = create_scheduler(
         model="facebook/opt-350m",
-        dtype="float16",
-        seed=42,
-        skip_tokenizer_init=True,
-        max_model_len=MAX_MODEL_LEN,
-    )
-    scheduler_config = SchedulerConfig(
         max_num_seqs=5,
         max_num_batched_tokens=64,
         max_model_len=MAX_MODEL_LEN,
         long_prefill_token_threshold=26,
         enable_chunked_prefill=True,
-        is_encoder_decoder=model_config.is_encoder_decoder,
-        policy="priority",
-        watermark=0.0,
-        scheduler_reserve_full_isl=False,
-    )
-    cache_config = CacheConfig(
-        block_size=block_size,
-        gpu_memory_utilization=0.9,
-        cache_dtype="auto",
         enable_prefix_caching=True,
-        prefix_match_unit=block_size,
-    )
-    cache_config.num_gpu_blocks = num_blocks
-    vllm_config = VllmConfig(
-        scheduler_config=scheduler_config,
-        model_config=model_config,
-        cache_config=cache_config,
-        parallel_config=ParallelConfig(),
-    )
-    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            )
-        ],
+        block_size=BLOCK_SIZE,
+        skip_tokenizer_init=True,
+        scheduling_policy="priority",
     )
-    scheduler = Scheduler(
-        vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
-        block_size=block_size,
-        collect_stats=True,
-        structured_output_manager=StructuredOutputManager(vllm_config),
-    )
-
-    init_none_hash(sha256)
-    block_hasher = get_request_block_hasher(block_size, sha256)
-
-    def _req(req_id: str, token_ids: list[int], priority: int, arrival: float):
-        sp = SamplingParams(ignore_eos=True, max_tokens=50)
-        sp.update_from_generation_config({}, EOS_TOKEN_ID)
-        return Request(
-            request_id=req_id,
-            prompt_token_ids=token_ids,
-            sampling_params=sp,
-            pooling_params=None,
-            priority=priority,
-            arrival_time=arrival,
-            block_hasher=block_hasher,
-        )
 
     tokens_a = [200 + i for i in range(100)]
     tokens_b = [6000 + i for i in range(40)]
-    req_a = _req("A", tokens_a, priority=9, arrival=1.0)
-    req_b = _req("B", tokens_b, priority=0, arrival=2.0)
+    req_a = make_request("A", len(tokens_a), 9, 1.0, prompt_token_ids=tokens_a)
+    req_b = make_request("B", len(tokens_b), 0, 2.0, prompt_token_ids=tokens_b)
 
     # Step 1: A runs alone, so it uses max_num_batched_tokens=64 -> [0, 64) (4 blocks).
     scheduler.add_request(req_a)
@@ -524,11 +408,11 @@ def test_priority_preemption_evicts_partial_block_completed_in_same_step():
     assert "A" not in out3.num_scheduled_tokens
     assert "B" in out3.num_scheduled_tokens
 
-    hash_at_96 = req_a.block_hashes[96 // block_size - 1]
+    hash_at_96 = req_a.block_hashes[96 // BLOCK_SIZE - 1]
     assert (
         scheduler.kv_cache_manager.block_pool.get_cached_block(hash_at_96, [0]) is None
     )
-    probe = _req("C", tokens_a, priority=0, arrival=3.0)
+    probe = make_request("C", len(tokens_a), 0, 3.0, prompt_token_ids=tokens_a)
     _, hit_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
     assert hit_tokens <= 80
 
