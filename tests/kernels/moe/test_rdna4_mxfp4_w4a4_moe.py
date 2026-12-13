@@ -127,6 +127,35 @@ def test_quark_ocp_mx_moe_uses_rdna4_experts_for_w4a4_only(
         assert method.experts_cls is OCP_MXQuantizationEmulationTritonExperts
 
 
+def _make_experts(s13, s2, top_k=2):
+    """RDNA4Mxfp4W4A4Experts of W4A4 MXFP4 weights with these scales."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.config import ocp_mx_moe_quant_config
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4Mxfp4W4A4Experts,
+    )
+
+    E, inter2, _ = s13.shape
+    moe_config = make_dummy_moe_config(
+        num_experts=E,
+        experts_per_token=top_k,
+        hidden_dim=s2.size(1),
+        intermediate_size=inter2 // 2,
+    )
+    quant_config = ocp_mx_moe_quant_config(
+        "mxfp4", w1_scale=s13, w2_scale=s2, weight_dtype="mxfp4"
+    )
+    return RDNA4Mxfp4W4A4Experts(moe_config, quant_config)
+
+
+def _unit_scales(E=8, H=256, inter=128):
+    u8 = dict(dtype=torch.uint8, device="cuda")
+    return (
+        torch.full((E, 2 * inter, H // 32), 127, **u8),
+        torch.full((E, H, inter // 32), 127, **u8),
+    )
+
+
 @rdna4_only
 @pytest.mark.parametrize("arch", ["gfx1201", "gfx942:sramecc+:xnack-"])
 def test_rdna4_experts_check_the_worker_gpu(arch, monkeypatch, default_vllm_config):
@@ -134,28 +163,33 @@ def test_rdna4_experts_check_the_worker_gpu(arch, monkeypatch, default_vllm_conf
     a CDNA GPU, a worker on it must keep the emulation."""
     from types import SimpleNamespace
 
-    from tests.kernels.moe.utils import make_dummy_moe_config
-    from vllm.model_executor.layers.fused_moe.config import ocp_mx_moe_quant_config
-    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
-        RDNA4Mxfp4W4A4Experts,
-    )
-
-    E, H, inter = 8, 256, 128
-    u8 = dict(dtype=torch.uint8, device="cuda")
-    quant_config = ocp_mx_moe_quant_config(
-        "mxfp4",
-        w1_scale=torch.full((E, 2 * inter, H // 32), 127, **u8),
-        w2_scale=torch.full((E, H, inter // 32), 127, **u8),
-        weight_dtype="mxfp4",
-    )
-    moe_config = make_dummy_moe_config(
-        num_experts=E, experts_per_token=2, hidden_dim=H, intermediate_size=inter
-    )
     monkeypatch.setattr(
         torch.cuda, "get_device_properties", lambda _: SimpleNamespace(gcnArchName=arch)
     )
-    experts = RDNA4Mxfp4W4A4Experts(moe_config, quant_config)
+    experts = _make_experts(*_unit_scales())
     assert experts.decode_max_tokens == (64 if arch == "gfx1201" else 0)
+
+
+@rdna4_only
+@pytest.mark.parametrize("first,new", [(127, 253), (253, 127)])
+def test_rdna4_experts_keep_their_first_kernel_through_reloads(
+    first, new, default_vllm_config
+):
+    """A weight reload rebuilds the experts while captured CUDA graphs replay
+    the first build's kernel: the rebuild keeps the first build's choice and
+    refuses weights that kernel cannot take (a scale above 252 here)."""
+    s13, s2 = _unit_scales()
+    s2[0, 0, 0] = first
+    layer = torch.nn.Module()
+    _make_experts(s13, s2).keep_constants(layer)
+    s2[0, 0, 0] = new
+    reloaded = _make_experts(s13, s2)
+    if new > 252:
+        with pytest.raises(ValueError, match="restart vLLM"):
+            reloaded.keep_constants(layer)
+    else:
+        reloaded.keep_constants(layer)
+        assert reloaded.decode_max_tokens == 0
 
 
 def _mxfp4_weights(E, rows, cols, gen):
@@ -377,15 +411,18 @@ def test_rdna4_mxfp4_decode_keeps_each_mxfp4_group_scale(projection, monkeypatch
 
 @rdna4_only
 @pytest.mark.parametrize(
-    "projection,scale",
-    [("gate_up", e) for e in (1, 2, 64, 200, 240, 241, 242, 253)]
-    + [("down", e) for e in (241, 242, 254)],
+    "projection,scale,code",
+    [("gate_up", e, 1) for e in (1, 2, 64, 200, 240, 241, 242, 253)]
+    + [("down", e, 1) for e in (0, 241, 242, 252, 254)]
+    + [("down", e, 2) for e in (252, 253, 254)],
 )
 @torch.inference_mode()
-def test_rdna4_mxfp4_decode_extreme_e8m0_scales(projection, scale, monkeypatch):
-    """One product of 1.0 codes under the E8M0 scale 2^(scale - 127), on the
-    gate and up weights (with x = 2^(127 - scale), so gate = up = 1) or on the
-    down weight: the output is 0.75 times that scale for the down weight."""
+def test_rdna4_mxfp4_decode_extreme_e8m0_scales(projection, scale, code, monkeypatch):
+    """One product under the E8M0 scale 2^(scale - 127), on the gate and up
+    weights (codes 1.0, x = 2^(127 - scale), so gate = up = 1) or on the down
+    weight (code 1.0 or 2.0, input 0.75). From scale 253 the emulation's bf16
+    down weight 2.0 x 2^126 overflows to infinity: those layers keep the
+    emulation."""
     from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
         RDNA4Mxfp4W4A4Experts,
     )
@@ -395,7 +432,8 @@ def test_rdna4_mxfp4_decode_extreme_e8m0_scales(projection, scale, monkeypatch):
     args = x, _, _, w13, s13, w2, s2, _ = _one_hot_layer()
     inter = w13.size(1) // 2
     w13[0, [0, inter], 0] = ONE
-    w2[0, 0, 0] = ONE
+    # E2M1 code 1.0 or 2.0 for the down weight.
+    w2[0, 0, 0] = ONE if code == 1 else 4
     if projection == "gate_up":
         x[0, 0] = 2.0 ** (127 - scale)
         s13[0, [0, inter], 0] = scale
@@ -403,12 +441,14 @@ def test_rdna4_mxfp4_decode_extreme_e8m0_scales(projection, scale, monkeypatch):
     else:
         x[0, 0] = 1.0
         s2[0, 0, 0] = scale
-        expected = 0.75 * 2.0 ** (scale - 127)
+        weight = code * 2.0 ** (scale - 127)
+        expected = 0.75 * weight if weight < 2.0**128 else float("inf")
     calls = _spy_kernel(monkeypatch)
     out = _run_moe(RDNA4Mxfp4W4A4Experts, True, *args)
     ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, *args)
 
-    assert calls == [1]
+    # The kernel takes E8M0 weight scales up to 252.
+    assert calls == ([1] if scale <= 252 else [])
     assert ref[0, 0].item() == expected
     _assert_bitwise_equal(out, ref)
 

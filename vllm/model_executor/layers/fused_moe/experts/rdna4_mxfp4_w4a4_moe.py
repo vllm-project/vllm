@@ -31,6 +31,10 @@ from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
 from vllm.platforms import current_platform
 
 RDNA4_MXFP4_DECODE_MAX_TOKENS = 64
+# Largest E8M0 weight scale the kernel takes. From 253 on, the emulation's
+# bf16 weights (up to 6 x scale) overflow to infinity, which the kernel, as it
+# scales exact dot products, does not reproduce.
+RDNA4_MXFP4_MAX_W_SCALE = 252
 
 
 def _worker_on_rdna4() -> bool:
@@ -71,8 +75,26 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
             and moe_config.experts_per_token * inter <= 4096
             and 32 % (inter // 64) == 0
             and moe_config.num_local_experts <= 1024
+            # Syncs with the host, once, when the layer's weights are loaded.
+            and max(int(s.max()) for s in (self.w1_scale_val, self.w2_scale_val))
+            <= RDNA4_MXFP4_MAX_W_SCALE
         )
         self.decode_max_tokens = RDNA4_MXFP4_DECODE_MAX_TOKENS if supported else 0
+
+    def keep_constants(self, layer: torch.nn.Module, prefix: str = "_experts_") -> None:
+        # CUDA graphs captured after the first build replay its kernel through
+        # weight reloads, which rebuild the experts: keep the first build's
+        # choice, and refuse weights the kernel cannot take.
+        name = prefix + "decode_max_tokens"
+        first = getattr(layer, name, self.decode_max_tokens)
+        if first and not self.decode_max_tokens:
+            raise ValueError(
+                "These W4A4 MXFP4 MoE weights need other kernels than the "
+                "captured ones; restart vLLM to load them."
+            )
+        self.decode_max_tokens = first
+        setattr(layer, name, first)
+        super().keep_constants(layer, prefix)
 
     @staticmethod
     def _supports_current_device() -> bool:
