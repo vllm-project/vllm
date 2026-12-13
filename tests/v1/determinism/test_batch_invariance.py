@@ -9,6 +9,7 @@ import torch
 from transformers import AutoTokenizer
 from utils import (
     BACKENDS,
+    IS_GDN_MODEL,
     TEST_MODEL,
     _extract_step_logprobs,
     _prompt_with_tokens,
@@ -453,6 +454,49 @@ def test_logprobs_bitwise_batch_invariance_ragged_chunked_prefill(backend):
 
 
 @skip_unsupported
+@pytest.mark.skipif(not IS_GDN_MODEL, reason="GDN prefill chunks and state hits")
+@pytest.mark.parametrize("enable_prefix_caching", [False, True], ids=["split", "hit"])
+def test_gdn_prefill_split_or_resumed_from_a_hit(enable_prefix_caching):
+    """A prompt split one token before its end, or resumed from a cache hit."""
+    budget = 512
+    llm = LLM_with_max_seqs(
+        model=TEST_MODEL,
+        max_num_seqs=2,
+        gpu_memory_utilization=float(os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5")),
+        max_model_len=8192,
+        max_num_batched_tokens=budget,
+        enable_prefix_caching=enable_prefix_caching,
+    )
+    sp = SamplingParams(temperature=0.0, max_tokens=8, ignore_eos=True, logprobs=5)
+    rng = random.Random(0)
+
+    def prompt(num_tokens: int) -> TokensPrompt:
+        ids = [rng.randrange(1000, 20000) for _ in range(num_tokens)]
+        return TokensPrompt(prompt_token_ids=ids)
+
+    mismatches = []
+    try:
+        for num_tokens in (4096, 4130) if enable_prefix_caching else (65, 129, 193):
+            p = prompt(num_tokens)
+            (alone,) = llm.generate([p], sp, use_tqdm=False)
+            if enable_prefix_caching:
+                (other,) = llm.generate([p], sp, use_tqdm=False)
+                assert other.num_cached_tokens
+            else:
+                # The filler's second chunk leaves `num_tokens - 1` of the budget.
+                filler = prompt(2 * budget - (num_tokens - 1))
+                _, other = llm.generate([filler, p], sp, use_tqdm=False)
+            logprobs, tokens = _extract_step_logprobs(alone)
+            other_logprobs, other_tokens = _extract_step_logprobs(other)
+            if tokens != other_tokens or not torch.equal(logprobs, other_logprobs):
+                mismatches.append(num_tokens)
+        assert not mismatches, f"prompts of {mismatches} tokens differ"
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
+
+
+@skip_unsupported
 @pytest.mark.parametrize(
     "backend",
     BACKENDS,
@@ -716,6 +760,11 @@ def test_logprobs_without_batch_invariance_should_fail(
 
 
 @skip_unsupported
+@pytest.mark.skipif(
+    IS_GDN_MODEL,
+    reason="GDN decodes with a recurrent kernel and prefills with a chunked "
+    "one; batch invariance does not make the two bitwise equal.",
+)
 @pytest.mark.parametrize(
     "backend",
     ["TRITON_ATTN"]
@@ -1150,6 +1199,7 @@ def LLM_with_max_seqs(
     attention_config: dict | None = None,
     kernel_config: dict | None = None,
     max_num_batched_tokens: int | None = None,
+    enable_prefix_caching: bool = False,
 ) -> LLM:
     """Helper to construct an LLM with a specific max_num_seqs (batch-size limit)
     using the high-level v1 LLM API, while constraining memory usage.
@@ -1166,7 +1216,7 @@ def LLM_with_max_seqs(
         max_model_len=max_model_len,
         dtype="auto",
         tensor_parallel_size=int(os.getenv("VLLM_TP_SIZE", "1")),
-        enable_prefix_caching=False,
+        enable_prefix_caching=enable_prefix_caching,
         attention_config=attention_config,
         # Enable for MOE models
         # enable_expert_parallel=True,
