@@ -680,6 +680,8 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         while self._transfers:
             transfer = self._transfers[0]
             if self._fatal is not None:
+                if not self.device_to_cpu:
+                    raise self._fatal
                 # Report the job so the scheduler drains it, but hold its memory:
                 # the copy may still land after the mechanism gave up.
                 self._transfers.popleft()
