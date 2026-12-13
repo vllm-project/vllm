@@ -2287,6 +2287,8 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     )
     assert config.decode_context_parallel_size == 4
     assert config.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == 1
+    draft = replace(config, decode_context_parallel_size=1)
+    assert draft.max_dcp_size == 1
 
     config = _parallel_config(
         tensor_parallel_size=4, prefill_context_parallel_group_sizes={"attention": 4}
@@ -2314,6 +2316,15 @@ def test_parallel_group_paths():
     [
         ({"tensor_parallel_group_sizes": {"q_proj": 3}}, "tp.q_proj=3"),
         ({"tensor_parallel_group_sizes": {"attention": 1}}, "tp.attention=1"),
+        ({"decode_context_parallel_group_sizes": {"q_proj": 2}}, "dcp.q_proj"),
+        (
+            {
+                "tensor_parallel_group_sizes": {"q_proj": 2},
+                "prefill_context_parallel_size": 2,
+                "decode_context_parallel_size": 2,
+            },
+            "tp.q_proj=2",
+        ),
         (
             {
                 "decode_context_parallel_size": 2,

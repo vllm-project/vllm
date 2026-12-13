@@ -296,19 +296,19 @@ class ParallelConfig:
     pipeline_parallel_size: int = Field(default=1, ge=1)
     """Number of pipeline stages per model replica. Set to 1 to disable PP."""
     tensor_parallel_size: int = Field(default=1, ge=1)
-    """Number of tensor parallel groups."""
+    """Number of ranks per tensor parallel group. Use `-tp.q_proj` to set
+    a smaller TP size for the query projection with DCP."""
     tensor_parallel_group_sizes: ParallelGroupSizes = Field(default_factory=dict)
-    """TP size of a parallelism group's layers (`-tp.<group>`). Only `q_proj`
-    takes one."""
+    """TP size overrides by parallelism group. Only `q_proj` supports one."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
-    the process world size but does not increase the KV-cache shard count."""
+    the process world size but does not increase the KV-cache shard count.
+    Use `-pcp.attention` or `-pcp.q_proj` to split sparse MLA prefill across
+    existing TP ranks."""
     prefill_context_parallel_group_sizes: ParallelGroupSizes = Field(
         default_factory=dict
     )
-    """PCP size of a parallelism group's layers (`-pcp.<group>`). Unlike the
-    model-wide size, it splits the prefill tokens across TP ranks, starting
-    at `attention` or its query projection (`q_proj`)."""
+    """PCP sizes for sparse MLA attention and its query projection."""
     data_parallel_size: int = Field(default=1, ge=1)
     """Number of data parallel groups. MoE layers will be sharded according to
     the product of the tensor, prefill-context, and data parallel sizes."""
@@ -633,7 +633,8 @@ class ParallelConfig:
     decode_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that shard the decode KV cache. DCP does not expand
     the process world size. Without PCP, DCP reuses TP ranks. With PCP, DCP
-    either spans the PCP axis or the full TP x PCP block. GQA models whose
+    either spans the PCP axis or the full TP x PCP block. Use `-dcp.indexer`
+    to shard the sparse indexer's cache independently. GQA models whose
     attention kernels and KV cache layout support groups spanning whole KV
     heads can declare `supports_multi_kv_head_dcp = True` on the model class."""
     decode_context_parallel_group_sizes: ParallelGroupSizes = Field(
@@ -851,19 +852,20 @@ class ParallelConfig:
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
 
-        # Only attention layers use DCP, so their size is the model's.
+        # Resolve -dcp.attention once so a draft can override the model's DCP.
         dcp_sizes = self.decode_context_parallel_group_sizes
-        self.decode_context_parallel_size = dcp_sizes.get(
+        if ParallelGroup.Q_PROJ in dcp_sizes:
+            raise ValueError("dcp.q_proj is unsupported. Use tp.q_proj to shard Q.")
+        self.decode_context_parallel_size = dcp_sizes.pop(
             ParallelGroup.ATTENTION, self.decode_context_parallel_size
         )
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
         dcp = self.decode_context_parallel_size
-        allowed_tp_sizes = {
-            ParallelGroup.Q_PROJ: {tp, tp // dcp},
-        }
         for group, size in self.tensor_parallel_group_sizes.items():
-            allowed = allowed_tp_sizes.get(group, {tp})
+            allowed = {tp}
+            if group is ParallelGroup.Q_PROJ and pcp == 1:
+                allowed.add(tp // dcp)
             if size not in allowed:
                 raise ValueError(f"tp.{group}={size} must be one of {sorted(allowed)}.")
         pcp_sizes = self.prefill_context_parallel_group_sizes
@@ -920,20 +922,22 @@ class ParallelConfig:
             return self
         config = copy.copy(self.for_group(group.parent))
         pcp = self.prefill_context_parallel_size
-        group_pcp = self.prefill_context_parallel_group_sizes.get(group)
-        config.prefill_context_parallel_size = group_pcp or pcp
-        config.decode_context_parallel_size = (
-            self.decode_context_parallel_group_sizes.get(
-                group, config.decode_context_parallel_size
-            )
-        )
+        group_pcp = self.prefill_context_parallel_group_sizes.get(group, 1)
+        config.prefill_context_parallel_size = max(pcp, group_pcp)
+        dcp_sizes = self.decode_context_parallel_group_sizes
+        if group in dcp_sizes:
+            # Decode ownership depends on all caches, even for a replicated one.
+            config.decode_context_parallel_group_sizes = dcp_sizes | {
+                ParallelGroup.ATTENTION: self.decode_context_parallel_size
+            }
+            config.decode_context_parallel_size = dcp_sizes[group]
         config.tensor_parallel_size = self.tensor_parallel_group_sizes.get(
             group, config.tensor_parallel_size
         )
         if group is ParallelGroup.ATTENTION:
             # Under model-wide PCP, DCP spans the PCP ranks before the TP ranks.
             dcp_tp_ranks = config.decode_context_parallel_size // pcp
-            config.tensor_parallel_size //= max(dcp_tp_ranks, group_pcp or 1)
+            config.tensor_parallel_size //= max(dcp_tp_ranks, group_pcp)
         return config
 
     @property
@@ -1021,10 +1025,7 @@ class ParallelConfig:
         have a single PCP owner. DCP shards the KV cache and therefore requires
         every decode request to run on every participating DCP rank.
         """
-        return (
-            self.prefill_context_parallel_size > 1
-            and self.decode_context_parallel_size == 1
-        )
+        return self.prefill_context_parallel_size > 1 and self.max_dcp_size == 1
 
     @property
     def use_ubatching(self) -> bool:

@@ -179,6 +179,10 @@ class _SizeOrGroupSizes(argparse.Action):
     """Stores `--x-size N` as usual, and adds `--x-size.<group> N`, which reaches
     argparse as `--x-size '{"<group>": N}'`, to the dict `x_group_sizes`."""
 
+    @staticmethod
+    def parse(value: str) -> int | dict[str, int]:
+        return json.loads(value) if value.lstrip().startswith("{") else int(value)
+
     def __call__(self, parser, namespace, values, option_string=None):
         if not isinstance(values, dict):
             return setattr(namespace, self.dest, values)
@@ -1272,7 +1276,9 @@ class EngineArgs:
             "Note: has no effect with Ray executors; use Ray "
             "placement groups for GPU selection instead.",
         )
-        group_sizes_kwargs = dict(action=_SizeOrGroupSizes, type=parse_type(json.loads))
+        group_sizes_kwargs = dict(
+            action=_SizeOrGroupSizes, type=_SizeOrGroupSizes.parse
+        )
         for name, *aliases in (
             ("tensor_parallel", "-tp"),
             ("decode_context_parallel", "-dcp", "-kvp"),
