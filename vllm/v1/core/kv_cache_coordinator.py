@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, CachedPrefix
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -568,6 +568,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
         self.group_block_size = self.kv_cache_config.kv_cache_groups[0].block_size
+        self._previous_hit_tail: KVCacheBlock | None = None
         self.manager_config = self.kv_cache_config.kv_cache_groups[0].manager_config
         self.dcp_world_size = self.single_type_managers[0].dcp_world_size
         self.block_size = self.single_type_managers[0].block_size
@@ -586,6 +587,24 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        # Consecutive requests can share a long prefix but differ in their
+        # suffix. Reuse only positive hits; the next block may now be cached.
+        cache = self.block_pool.cached_block_hash_to_block
+        prefix = cache.last_prefix
+        if prefix is not None:
+            n = len(prefix.hashes)
+            limit = min(len(block_hashes), max_cache_hit_length // self.block_size)
+            if (
+                n <= limit
+                and block_hashes[n - 1] == prefix.hashes[-1]
+                and block_hashes[:n] == prefix.hashes
+                and (
+                    n == limit
+                    or not self.block_pool.get_cached_block(block_hashes[n], [0])
+                )
+            ):
+                return (prefix.blocks.copy(),), n * self.block_size, 0
+
         hit_blocks, hit_length = self.single_type_managers[0].find_longest_cache_hit(
             block_hashes=block_hashes,
             max_length=max_cache_hit_length,
@@ -597,6 +616,18 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             dcp_world_size=self.dcp_world_size,
             num_request_tokens=num_request_tokens,
         )
+        # Connector pools can override get_cached_block with a request-local view.
+        if (
+            hit_length
+            and self.manager_config.manager_cls is FullAttentionManager
+            and type(self.block_pool) is BlockPool
+        ):
+            # Avoid building snapshots for one-off hits. The tail is only
+            # an admission heuristic; reuse checks every hash above.
+            tail = hit_blocks[0][-1]
+            if tail is self._previous_hit_tail:
+                cache.last_prefix = CachedPrefix(block_hashes, hit_blocks[0])
+            self._previous_hit_tail = tail
         # Single group: nothing "uncached common" -- no other group to lag it.
         return hit_blocks, hit_length, 0
 
