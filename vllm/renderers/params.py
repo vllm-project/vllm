@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass, field, replace
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, get_args, overload
 
 import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
@@ -45,13 +45,24 @@ def merge_kwargs(
     /,
     *,
     unset_values: tuple[object, ...] = (None, "auto"),
+    keep_unset_without_default: bool = False,
 ) -> dict[str, Any]:
+    """Merge overrides, optionally keeping unset values for keys without defaults."""
     if defaults is None:
         defaults = {}
     if overrides is None:
         overrides = {}
 
-    return defaults | {k: v for k, v in overrides.items() if v not in unset_values}
+    return defaults | {
+        key: value
+        for key, value in overrides.items()
+        if (keep_unset_without_default and key not in defaults)
+        or not any(
+            value is unset
+            or (isinstance(value, str) and isinstance(unset, str) and value == unset)
+            for unset in unset_values
+        )
+    }
 
 
 def map_reasoning_effort(
@@ -63,6 +74,26 @@ def map_reasoning_effort(
         return effort
 
     return effort_map.get(effort, effort)
+
+
+def validate_reasoning_effort_map(effort_map: Any) -> None:
+    if effort_map is None:
+        return
+
+    efforts = get_args(ReasoningEffort)
+    if not isinstance(effort_map, dict) or not all(
+        isinstance(key, str) and isinstance(value, str)
+        for key, value in effort_map.items()
+    ):
+        raise ValueError(
+            "Error: --reasoning-effort-map must be a JSON object mapping "
+            "reasoning efforts to strings."
+        )
+    if unknown := sorted(set(effort_map) - set(efforts)):
+        raise ValueError(
+            f"Error: --reasoning-effort-map has unknown efforts {unknown}; "
+            f"keys must be one of {list(efforts)}."
+        )
 
 
 def recursively_merge_kwargs(
@@ -154,10 +185,13 @@ class ChatParams:
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
         """The arguments to pass to `tokenizer.apply_chat_template`."""
-        return merge_kwargs(
+        kwargs = merge_kwargs(
             self.chat_template_kwargs,
-            dict(chat_template=self.chat_template, return_dict=False),
+            {"chat_template": self.chat_template},
+            unset_values=(None,),
         )
+        kwargs["return_dict"] = False
+        return kwargs
 
 
 @dataclass(frozen=True, slots=True)
