@@ -269,9 +269,6 @@ does not change these MLA keys when DCP is enabled.
 
 Hybrid PCP is supported for full MLA and replicated sliding-window MLA.
 Other hybrid cache kinds remain unsupported with PCP greater than one.
-The new MLA namespace does not reuse older rank-specific entries, so upgrading
-sharing endpoints can initially produce a cold cache. Verify successful cache
-loads and reused tokens; completed writes alone do not establish reuse.
 
 #### Sharing one Store across PP sizes
 

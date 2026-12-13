@@ -10,6 +10,7 @@ import queue
 import sys
 import threading
 import types
+from collections import Counter
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -28,6 +29,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     mamba_layer,
     sliding_window_layer,
 )
+from tests.v1.kv_connector.unit.test_mooncake_store_connector import _make_block_stored
 from tests.v1.kv_connector.unit.utils import create_model_runner_output, gdn_spec
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
@@ -7061,15 +7063,6 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
 def test_hybrid_mla_disagg_keys_and_put_ownership(
     mla_store_worker_factory, dcp, store_options
 ):
-    from collections import Counter
-
-    from tests.v1.kv_connector.unit.test_mooncake_store_connector import (
-        _make_block_stored,
-    )
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import (
-        MooncakeStoreKVEvents,
-    )
-
     reference = None
     for tp, pcp in [(1, 8), (2, 4), (8, 1)]:
         ranks = [
@@ -7131,7 +7124,9 @@ def test_hybrid_mla_disagg_keys_and_put_ownership(
         assert all(
             count == 1 for group in [*normal, *boundary] for count in group.values()
         )
-        events = MooncakeStoreKVEvents(8, ranks[0].group_tp_replication_factors)
+        events = store_connector.MooncakeStoreKVEvents(
+            8, ranks[0].group_tp_replication_factors
+        )
         full_event, window_event = [_make_block_stored(group_idx=g) for g in range(2)]
         events.add_events([window_event, *([full_event] * (dcp - 1))])
         assert events.pop_common_events() == [window_event]

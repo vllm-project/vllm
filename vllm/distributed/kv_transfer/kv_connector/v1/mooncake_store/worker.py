@@ -146,8 +146,10 @@ def _store_spec_family(spec: KVCacheSpec) -> Literal["attention", "mamba"] | Non
     return None
 
 
-def _tp_pcp_rank_index(tp_rank: int, pcp_rank: int, pcp_size: int) -> int:
-    return tp_rank * pcp_size + pcp_rank
+def _is_mla_group(group: KVCacheGroup) -> bool:
+    return bool(group.distinct_specs) and all(
+        isinstance(spec, MLAAttentionSpec) for spec in group.distinct_specs
+    )
 
 
 def _group_layer_specs(group: KVCacheGroup) -> tuple[KVCacheSpec, ...]:
@@ -1723,9 +1725,7 @@ class MooncakeStoreWorker:
         ) % self.pp_size
         self.dcp_size = get_dcp_group().world_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
-        self._tp_pcp_rank = _tp_pcp_rank_index(
-            self.tp_rank, self.pcp_rank, self.pcp_size
-        )
+        self._tp_pcp_rank = self.tp_rank * self.pcp_size + self.pcp_rank
         expected_dcp_rank = self._tp_pcp_rank % self.dcp_size
         assert expected_dcp_rank == self.dcp_rank, (
             f"Store DCP rank order mismatch: tp_rank={self.tp_rank}, "
@@ -2139,9 +2139,15 @@ class MooncakeStoreWorker:
             if start <= layer_range[0] < end
         )
 
-    def _make_shared_mla_metadata(
+    def _group_metadata(
         self, metadata: KeyMetadata, group_id: int, group: KVCacheGroup
     ) -> KeyMetadata:
+        if not self._shares_mla_keys(group):
+            return dataclasses.replace(
+                metadata,
+                group_id=group_id,
+                tp_rank=self.tp_rank // self._group_tp_replication_factors[group_id],
+            )
         layer_specs = cast(tuple[AttentionSpec, ...], _group_layer_specs(group))
         schema = hash_factors(
             {
@@ -2187,17 +2193,7 @@ class MooncakeStoreWorker:
             )
             plan = plans[group_idx] if plans is not None else None
             if plan is None:
-                if self.dcp_size > 1 and self._is_mla_group(group):
-                    group_metadata = self._make_shared_mla_metadata(
-                        metadata, group_idx, group
-                    )
-                else:
-                    group_metadata = dataclasses.replace(
-                        metadata,
-                        group_id=group_idx,
-                        tp_rank=self.tp_rank
-                        // self._group_tp_replication_factors[group_idx],
-                    )
+                group_metadata = self._group_metadata(metadata, group_idx, group)
                 range_objects = _group_range_objects(
                     group_metadata, group, layer_ranges, draft_layers
                 )
@@ -2347,21 +2343,18 @@ class MooncakeStoreWorker:
             return None
         return torch.cuda.use_mem_pool(self._mem_pool)
 
-    @staticmethod
-    def _is_mla_group(group: KVCacheGroup) -> bool:
-        return bool(group.distinct_specs) and all(
-            isinstance(spec, MLAAttentionSpec) for spec in group.distinct_specs
-        )
+    def _shares_mla_keys(self, group: KVCacheGroup) -> bool:
+        return self.dcp_size > 1 and _is_mla_group(group)
 
     def _group_tp_replication_factor(self, group: KVCacheGroup) -> int:
-        if self.dcp_size > 1:
-            if not self._is_mla_group(group):
-                return 1
+        if self._shares_mla_keys(group):
             tp_pcp_size = self.tp_size * self.pcp_size
             assert tp_pcp_size % self.dcp_size == 0, (
                 f"TP*PCP={tp_pcp_size} must be divisible by DCP={self.dcp_size}"
             )
             return tp_pcp_size // self.dcp_size if group.dcp_sharded else tp_pcp_size
+        if self.dcp_size > 1:
+            return 1
         inner_specs = group.distinct_specs
         if any(isinstance(inner, MambaSpec) for inner in inner_specs):
             return 1
@@ -2384,7 +2377,7 @@ class MooncakeStoreWorker:
         indices = []
         for group in self._kv_cache_groups:
             writer_index = self.tp_rank
-            if self.dcp_size > 1 and self._is_mla_group(group):
+            if self._shares_mla_keys(group):
                 writer_index = self._tp_pcp_rank
                 if group.dcp_sharded:
                     writer_index //= self.dcp_size
@@ -2395,19 +2388,18 @@ class MooncakeStoreWorker:
         def rank_namespaces(
             group: KVCacheGroup, factor: int
         ) -> tuple[tuple[int, int, int], ...]:
+            if self._shares_mla_keys(group):
+                return (
+                    tuple((0, 0, rank) for rank in range(self.dcp_size))
+                    if group.dcp_sharded
+                    else ((0, 0, 0),)
+                )
             if self.dcp_size > 1:
-                if self._is_mla_group(group):
-                    return (
-                        tuple((0, 0, rank) for rank in range(self.dcp_size))
-                        if group.dcp_sharded
-                        else ((0, 0, 0),)
-                    )
                 return tuple(
                     (
                         tp_rank,
                         pcp_rank,
-                        _tp_pcp_rank_index(tp_rank, pcp_rank, self.pcp_size)
-                        % self.dcp_size,
+                        (tp_rank * self.pcp_size + pcp_rank) % self.dcp_size,
                     )
                     for pcp_rank in range(self.pcp_size)
                     for tp_rank in range(self.tp_size)
