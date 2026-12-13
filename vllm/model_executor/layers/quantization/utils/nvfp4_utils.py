@@ -10,7 +10,9 @@ import torch
 from vllm._custom_ops import (
     cutlass_scaled_mm_supports_fp4,
 )
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
+from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
@@ -320,55 +322,62 @@ def csf_weights_transform(
     return transform
 
 
-def fused_global_scale_ratio(
-    global_scales: torch.Tensor, logical_widths: list[int], *, divisor: bool
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """The weight global scale an NVFP4 linear GEMM runs with, and the
-    per-column factor that gives each fused shard back its own.
+def process_nvfp4_global_scale(
+    layer: torch.nn.Module, scales: torch.Tensor, *, divisor: bool
+) -> None:
+    """Keep one GEMM multiplier and restore each fused shard's scale on output.
 
-    The NVFP4 GEMMs take one weight global scale per layer, but a fused layer
-    (q/k/v, gate/up) stores one per shard. A global scale is a factor on its
-    shard's output columns, so running the GEMM with the largest one and
-    multiplying each shard's columns by its own scale over that one is exact.
-    ``divisor`` marks compressed-tensors' convention (1 / scale).
-
-    Returns the kept scale as a multiplier (fp32 scalar) and the ratio over
-    this rank's output columns (fp32), or None when every shard stores the
-    same scale.
-
-    The ratio is applied by the quant method's forward. Code that reads
-    ``weight_global_scale`` directly instead (fused decode paths, gathered
-    weights) must apply it too, or serve only layers whose shards share a
-    scale.
+    Using the largest multiplier keeps ratios at most one without rounding
+    the checkpoint's E4M3 block scales again. Compressed-tensors stores
+    divisors, ModelOpt stores multipliers.
     """
-    stored = global_scales.to(torch.float32).reshape(-1)
-    multiplier = 1.0 / stored if divisor else stored
-    kept = multiplier.max()
-    if bool((multiplier == kept).all()):
-        return kept, None
-    if len(logical_widths) != stored.numel():
-        logger.warning_once(
-            "In NVFP4 linear, the global weight scale differs across fused "
-            "shards (e.g. q_proj, k_proj, v_proj), but %d scales do not match "
-            "%d shard widths, so the largest is used for every shard. This "
-            "will likely reduce accuracy.",
-            stored.numel(),
-            len(logical_widths),
+    scales = scales.float().reshape(-1)
+    if divisor:
+        scales = scales.reciprocal()
+    kept = scales.max()
+    replace_parameter(layer, "weight_global_scale", kept)
+    if scales.numel() == 1:
+        return
+
+    widths = layer.logical_widths
+    different = not torch.all(scales == kept).item()
+    if len(widths) != scales.numel():
+        if different:
+            logger.warning_once(
+                "NVFP4 linear has %d global scales for %d shards. Using the largest "
+                "scale for all shards may reduce accuracy.",
+                scales.numel(),
+                len(widths),
+            )
+        return
+
+    # Graphs capture both the multiply and its operand's address. With weight
+    # transfer enabled, reserve it even if the initial scales happen to match.
+    # A layerwise reload temporarily removes all processed parameters.
+    if not hasattr(layer, "_nvfp4_rescale_output"):
+        config = get_current_vllm_config_or_none()
+        layer._nvfp4_rescale_output = different or (
+            config is not None and config.weight_transfer_config is not None
         )
-        return kept, None
-    widths = torch.tensor(logical_widths, device=stored.device)
-    return kept, torch.repeat_interleave(multiplier / kept, widths).contiguous()
+    if not layer._nvfp4_rescale_output:
+        if different:
+            raise ValueError(
+                "Reload changed shared NVFP4 scales to distinct scales. Reload the "
+                "model from scratch or enable weight transfer before graph capture."
+            )
+        return
+
+    if different:
+        repeats = torch.tensor(widths, device=scales.device)
+        ratio = torch.repeat_interleave(scales / kept, repeats, output_size=sum(widths))
+    else:
+        ratio = scales.new_ones(sum(widths))
+    replace_parameter(layer, "fused_global_scale_ratio", ratio)
 
 
 def apply_fused_global_scale_ratio(
-    out: torch.Tensor, ratio: torch.Tensor | None
+    out: torch.Tensor, ratio: torch.Tensor, bias: torch.Tensor | None
 ) -> torch.Tensor:
-    """Multiply each output column by its shard's global-scale ratio (see
-    fused_global_scale_ratio); a no-op when the shards share one.
-
-    In place on the GEMM output: the product is computed in fp32 (the ratio's
-    dtype) and rounded once to the output dtype, without an fp32 copy of the
-    output."""
-    if ratio is None:
-        return out
-    return out.mul_(ratio)
+    """Multiply in fp32 with one rounding to the output dtype, then add bias."""
+    out.mul_(ratio)
+    return out if bias is None else out + bias

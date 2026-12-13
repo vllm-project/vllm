@@ -14,7 +14,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     apply_fused_global_scale_ratio,
-    fused_global_scale_ratio,
+    process_nvfp4_global_scale,
 )
 from vllm.model_executor.parameter import (
     GroupQuantScaleParameter,
@@ -100,14 +100,7 @@ class CompressedTensorsW4A4Fp4(CompressedTensorsScheme):
         # Rename CT checkpoint names to standardized names
         move_parameter(layer, "weight_packed", "weight")
 
-        # The kernels take one weight global scale per layer: the largest of the
-        # fused shards' (q/k/v, gate/up; CT stores divisors, i.e. 1/scale).
-        # Shards whose scale differs get theirs back on the output.
-        weight_global_scale, ratio = fused_global_scale_ratio(
-            layer.weight_global_scale, layer.logical_widths, divisor=True
-        )
-        replace_parameter(layer, "weight_global_scale", weight_global_scale)
-        replace_parameter(layer, "fused_global_scale_ratio", ratio)
+        process_nvfp4_global_scale(layer, layer.weight_global_scale, divisor=True)
 
         if not self.use_a16:
             if torch.unique(layer.input_global_scale).numel() != 1:
@@ -145,5 +138,4 @@ class CompressedTensorsW4A4Fp4(CompressedTensorsScheme):
         if ratio is None:
             return self.kernel.apply_weights(layer=layer, x=x, bias=bias)
         out = self.kernel.apply_weights(layer=layer, x=x, bias=None)
-        out = apply_fused_global_scale_ratio(out, ratio)
-        return out if bias is None else out + bias
+        return apply_fused_global_scale_ratio(out, ratio, bias)

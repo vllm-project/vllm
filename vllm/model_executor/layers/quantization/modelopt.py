@@ -109,7 +109,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     CSF_SCALE_ENCODINGS,
     apply_fused_global_scale_ratio,
     csf_weights_transform,
-    fused_global_scale_ratio,
+    process_nvfp4_global_scale,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     FP4_DTYPE,
@@ -2689,15 +2689,7 @@ class KNvfp4Static(QuantKeyScheme):
                 "constructing this layer, or add it to the quantization "
                 "ignore list."
             )
-        # The kernels take one global weight scale per layer (ModelOpt's
-        # amax/2688, no reciprocation): the largest of the fused shards'
-        # (q/k/v, gate/up). Shards whose scale differs get theirs back on the
-        # output (see ModelOptLinearMethod.apply).
-        weight_global_scale, ratio = fused_global_scale_ratio(
-            layer.weight_scale_2, layer.logical_widths, divisor=False
-        )
-        replace_parameter(layer, "weight_global_scale", weight_global_scale)
-        replace_parameter(layer, "fused_global_scale_ratio", ratio)
+        process_nvfp4_global_scale(layer, layer.weight_scale_2, divisor=False)
         # Kernels read weight_global_scale; the loaded param keeps its data.
         retire_parameter(layer, "weight_scale_2")
 
@@ -3446,22 +3438,15 @@ class ModelOptLinearMethod(LinearMethodBase):
 
     def apply(self, layer, x, bias=None):
         ratio = getattr(layer, "fused_global_scale_ratio", None)
+        out = self.fmt.apply(
+            layer,
+            x,
+            bias if ratio is None else None,
+            lambda lyr, inp, b: self.kernel.apply_weights(layer=lyr, x=inp, bias=b),
+        )
         if ratio is None:
-            return self.fmt.apply(
-                layer,
-                x,
-                bias,
-                lambda lyr, inp, b: self.kernel.apply_weights(layer=lyr, x=inp, bias=b),
-            )
-
-        # Fused NVFP4 shards with different global scales: rescale each
-        # shard's columns before the bias.
-        def kernel_apply(lyr, inp, b):
-            out = self.kernel.apply_weights(layer=lyr, x=inp, bias=None)
-            out = apply_fused_global_scale_ratio(out, ratio)
-            return out if b is None else out + b
-
-        return self.fmt.apply(layer, x, bias, kernel_apply)
+            return out
+        return apply_fused_global_scale_ratio(out, ratio, bias)
 
 
 def resolve(algo: str, subcfg, prefix: str):

@@ -160,6 +160,12 @@ def prepare_humming_linear_layer_config(
 
     # Step 1: convert weight and input schemas to humming standard format
     source_tensors = kernel_parameters(layer)
+    # The NVFP4 output correction and its unfused bias stay in logical order.
+    output_params = set()
+    if "fused_global_scale_ratio" in source_tensors:
+        output_params = {"fused_global_scale_ratio", "bias"}
+        for name in output_params:
+            source_tensors.pop(name, None)
     weight_schema, tensors = weight_schema.convert_humming(
         tensors=source_tensors,
         shape_n_stacks=shape_n_stacks,
@@ -208,7 +214,7 @@ def prepare_humming_linear_layer_config(
         input_schema=input_schema,
         pad_n_to_multiple=256,
         pad_k_to_multiple=128,
-        has_bias=layer.has_bias,
+        has_bias=layer.has_bias and "bias" not in output_params,
         torch_dtype=layer.params_dtype,
         device=tensors["weight"].device,
     )
@@ -216,7 +222,9 @@ def prepare_humming_linear_layer_config(
     if "bias" in tensors:
         zero_bias = torch.zeros_like(tensors["bias"])
         layer.register_buffer("zero_bias", zero_bias)
-    replace_layer_parameters(layer, tensors, list(layer._parameters))
+    replace_layer_parameters(
+        layer, tensors, [n for n in layer._parameters if n not in output_params]
+    )
 
     return config
 
