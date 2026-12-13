@@ -47,12 +47,24 @@ def _mamba_block_size(worker) -> int:
     return sizes.pop()
 
 
+def _launches(worker) -> tuple[list[str], bool]:
+    """The GDP trackers' compiled after-sampling launches, by name, and
+    whether capturing the publish's materialize launch failed."""
+    context = worker.model_runner.compilation_config.static_forward_context
+    hooks = {id(layer.state_hook): layer.state_hook for layer in context.values()
+             if getattr(layer, "state_hook", None) is not None}  # fmt: skip
+    (trackers,) = hooks.values()
+    names = sorted(key[0] for key, compiled in trackers._compiled.items() if compiled)
+    return names, trackers._materialize_graph is False
+
+
 def _turns(path, prefix_caching: bool, prompts: list[list[int]] | None = None):
     """Both turns, greedy and one after the other (so the second finds the
     first's blocks cached), with their outputs, prompts and cached token
-    counts, and the Mamba block size. Without `prompts`, the first turn's
-    prompt ends MARGIN tokens before a block boundary of the engine's Mamba
-    block size, and the second extends the first's conversation by 16."""
+    counts, the Mamba block size, and the trackers' launches after start-up
+    and after both turns. Without `prompts`, the first turn's prompt ends
+    MARGIN tokens before a block boundary of the engine's Mamba block size,
+    and the second extends the first's conversation by 16."""
     with VllmRunner(
         str(path),
         trust_remote_code=True,  # the checkpoint's config is remote code
@@ -69,6 +81,7 @@ def _turns(path, prefix_caching: bool, prompts: list[list[int]] | None = None):
     ) as vllm:
         vllm.llm.apply_model(realistic_weights)
         (block_size,) = set(vllm.llm.collective_rpc(_mamba_block_size))
+        (warm,) = vllm.llm.collective_rpc(_launches)
         rng = random.Random(0)
 
         def tokens(n: int) -> list[int]:
@@ -90,7 +103,8 @@ def _turns(path, prefix_caching: bool, prompts: list[list[int]] | None = None):
             completion = out.outputs[0]
             outputs.append((completion.token_ids, "", completion.logprobs))
             cached.append(out.num_cached_tokens or 0)
-        return outputs, prompts, cached, block_size
+        (served,) = vllm.llm.collective_rpc(_launches)
+        return outputs, prompts, cached, block_size, (warm, served)
 
 
 def test_a_second_turn_hits_the_block_the_first_saved_while_decoding(
@@ -129,12 +143,21 @@ def test_a_second_turn_hits_the_block_the_first_saved_while_decoding(
     )
     save_checkpoint_config(tmp_path, text, image_token_id=VOCAB - 1)
 
-    cached_turns, prompts, cached, block_size = _turns(tmp_path, True)
+    cached_turns, prompts, cached, block_size, launches = _turns(tmp_path, True)
+    # Start-up's warmup steps compiled the migration and the publish and
+    # captured the materialize launch; serving compiled nothing more.
+    (names, capture_failed), served = launches
+    assert {"copy", "migrate", "publish"} <= set(names), names
+    assert not capture_failed
+    assert served == launches[0], launches
     # The hit reaches past the first prompt: into the block its decode saved.
     assert cached[1] >= 2 * block_size > len(prompts[0]), (cached, block_size)
     # The same two prompts: a greedy flip in the first turn must not change
     # what the second turn is compared on.
-    baseline, _, uncached, _ = _turns(tmp_path, False, prompts)
+    baseline, _, uncached, _, launches = _turns(tmp_path, False, prompts)
+    # Without prefix caching the commit stays in the forward.
+    (names, capture_failed), _ = launches
+    assert not names and not capture_failed, launches
     assert uncached == [0, 0]
 
     check_logprobs_close(
