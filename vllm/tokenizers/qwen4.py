@@ -286,6 +286,17 @@ class Qwen4Tokenizer(PythonBackend):
             raise ValueError(f"Unexpected XGrammar special token IDs: {unexpected}")
         return tokenizer_info, override_stop_tokens
 
+    def xgrammar_tokenizer_info(self, vocab_size: int) -> Any:
+        """VLLM's XgrammarBackend prefers this hook over
+        TokenizerInfo.from_huggingface, which rejects this class."""
+        tokenizer_info, _ = self.init_xgrammar()
+        if tokenizer_info.vocab_size != vocab_size:
+            raise ValueError(
+                f"XGrammar vocabulary size mismatch: {tokenizer_info.vocab_size} "
+                f"!= {vocab_size}"
+            )
+        return tokenizer_info
+
     def _encode_text_piece(self, text: str, *, allow_special: bool) -> list[int]:
         if allow_special:
             return self.model.encode(text, allowed_special="all")
@@ -298,7 +309,7 @@ class Qwen4Tokenizer(PythonBackend):
         return self._encode_text_piece(text, allow_special=allow_special)
 
     def encode(
-        self, text: str, allow_special_tokens: bool = True, **kwargs
+        self, text: str, *, allow_special_tokens: bool = True, **kwargs
     ) -> list[int]:
         if not kwargs:
             return self._encode_text_piece(text, allow_special=allow_special_tokens)
