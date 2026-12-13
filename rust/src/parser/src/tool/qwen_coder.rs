@@ -187,6 +187,28 @@ impl Qwen3CoderToolParser {
         }
     }
 
+    /// Reuse this grammar with checkpoint-defined dedicated wrapper tokens.
+    pub(crate) fn with_control_tokens(
+        tools: &[Tool],
+        config: QwenCoderConfig,
+        tokenizer: &dyn Tokenizer,
+        start: MarkerToken,
+        end: MarkerToken,
+    ) -> Self {
+        let mut parser = Self::with_config(tools, config, tokenizer);
+        let marker = Marker::token(&start);
+        parser.markers = QwenCoderMarkers {
+            first_start: Marker::text(config.first_tool_call_framing).then_token(&start),
+            next_start: Marker::text(config.next_tool_call_framing).then_token(&start),
+            start: marker,
+            end: Marker::token(&end),
+        };
+        parser.preserve_special_tokens =
+            tokenizer.is_special_id(start.id) || tokenizer.is_special_id(end.id);
+        parser.token_marker_grammar = true;
+        parser
+    }
+
     /// Apply one parsed Qwen Coder event to parser state and output.
     fn apply_event(&mut self, event: QwenCoderEvent, output: &mut ToolParserOutput) -> Result<()> {
         match event {
@@ -275,7 +297,7 @@ impl ToolParser for Qwen3CoderToolParser {
         let mut output = ToolParserOutput::default();
         if !self.buffer.text.is_empty() {
             if matches!(self.mode, QwenCoderMode::ToolCall { .. })
-                || self.buffer.text.starts_with(self.config.tool_call_start)
+                || self.buffer.text.starts_with(self.markers.start.as_str())
             {
                 return Err(ToolParserError::IncompleteToolCall {
                     parser: self.config.parser_name,
