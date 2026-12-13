@@ -652,6 +652,21 @@ def test_linear_k_groups_fp32(tokens: int, hidden: int):
     torch.testing.assert_close(out, x.double() @ w.double().T, check_dtype=False)
 
 
+@pytest.mark.skipif(_is_rocm, reason="the ROCm linear_k_groups takes no bias")
+@pytest.mark.parametrize("tokens", [1, 33, 4000])
+@pytest.mark.parametrize("hidden", [64, 1152, 4608])
+def test_linear_k_groups_bias(tokens: int, hidden: int):
+    """The bias is added in fp32, before the output is rounded to bf16."""
+    from vllm.models.inkling2.nvidia.ops.linear import linear_k_groups
+
+    torch.manual_seed(0)
+    x = torch.randn(tokens, hidden, device="cuda").bfloat16()
+    w = (torch.randn(384, hidden, device="cuda") * 0.02).bfloat16()
+    bias = torch.randn(384, device="cuda").bfloat16()
+    out = linear_k_groups(x, w, torch.bfloat16, bias)
+    assert torch.equal(out, (linear_k_groups(x, w) + bias.float()).bfloat16())
+
+
 def _moe_reference(
     moe: "Inkling2MoE", weights: dict[str, torch.Tensor], x: torch.Tensor, cfg
 ) -> torch.Tensor:
