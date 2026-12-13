@@ -167,6 +167,7 @@ def maybe_offload_embeddings(model: nn.Module, prefix: str = "") -> None:
     # A tied output projection reads the whole table on every decode step.
     # Collect heads first: the input embedding may be registered before its head.
     head_params: set[nn.Parameter] = set()
+    selected_head_params: set[nn.Parameter] = set()
     inputs = []
     for name, module in model.named_modules(prefix=prefix, remove_duplicate=False):
         if not isinstance(module, VocabParallelEmbedding):
@@ -177,13 +178,18 @@ def maybe_offload_embeddings(model: nn.Module, prefix: str = "") -> None:
         ):
             inputs.append((name, module))
             continue
-        head_params.update(module.parameters())
+        for key, param in module.named_parameters():
+            head_params.add(param)
+            if offloader.targets_head(f"{name}.{key}"):
+                selected_head_params.add(param)
         offloader.offload_embedding(module, name, is_head=True)
 
     for name, module in inputs:
         if not head_params.isdisjoint(module.parameters()):
             if any(
-                offloader.targets(f"{name}.{key}")
+                p in head_params
+                and p not in selected_head_params
+                and offloader.targets(f"{name}.{key}")
                 and not getattr(p, "_vllm_is_uva_offloaded", False)
                 for key, p in module.named_parameters()
             ):

@@ -94,6 +94,48 @@ def test_direct_embedding_offload(
     assert all(w.is_cuda for w in weights)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_uva_available(),
+    reason="UVA is not available.",
+)
+def test_direct_embedding_budget(monkeypatch, default_vllm_config):
+    head = ParallelLMHead(16, 8, bias=True, disable_tp=True).cuda()
+    budget = head.bias.nbytes
+    offloader = UVAOffloader(
+        cpu_offload_max_bytes=budget, cpu_offload_params={"lm_head"}
+    )
+    warn = Mock()
+    monkeypatch.setattr("vllm.model_executor.offloader.uva.logger.warning_once", warn)
+
+    offloader.offload_embedding(head, "lm_head", is_head=True)
+
+    assert not getattr(head.weight, "_vllm_is_uva_offloaded", False)
+    assert getattr(head.bias, "_vllm_is_uva_offloaded", False)
+    assert offloader.cpu_offload_bytes == budget
+    warn.assert_called_once()
+    assert warn.call_args.args[1:] == ("lm_head.weight", head.weight.nbytes, budget)
+
+
+@pytest.mark.parametrize("selector", ["outer.lm_head.weight", "lm_head.bias"])
+def test_direct_embedding_tied_warning(monkeypatch, default_vllm_config, selector):
+    model, embedding = _model_with_direct_embedding()
+    model.lm_head = ParallelLMHead(16, 8, bias=True, disable_tp=True)
+    model.lm_head.tie_weights(embedding)
+    offloader = UVAOffloader(
+        cpu_offload_max_bytes=1, cpu_offload_params={"embed_tokens", selector}
+    )
+    monkeypatch.setattr(offloader, "uva_offloading", True)
+    monkeypatch.setattr(
+        "vllm.model_executor.offloader.get_offloader", lambda: offloader
+    )
+    warn = Mock()
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.utils.logger.warning_once", warn
+    )
+    maybe_offload_embeddings(model, prefix="outer")
+    assert warn.call_count == int(selector == "lm_head.bias")
+
+
 @pytest.mark.parametrize(
     "uva,selectors", [(True, None), (True, set()), (False, {"embed_tokens"})]
 )
