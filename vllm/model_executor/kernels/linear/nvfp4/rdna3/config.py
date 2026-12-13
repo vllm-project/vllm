@@ -66,9 +66,9 @@ def select_schedule(
 ) -> Schedule:
     """Use measured RX 7900 XTX schedules only for matching BF16 inputs."""
     if gfx1100 and num_cu == 48 and aligned and bf16:
-        from .gfx1100 import SCHEDULES
+        from .gfx1100 import select_gfx1100
 
-        measured = SCHEDULES.get((m, n, k))
+        measured = select_gfx1100(m, n, k)
         if measured is not None:
             return measured
     config = select_config(m, n, k, num_cu, bf16_aligned=aligned and bf16)
