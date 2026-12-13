@@ -3,8 +3,7 @@
 
 from collections.abc import Callable
 from dataclasses import field
-from functools import cache, lru_cache
-from types import MappingProxyType
+from functools import cache
 from typing import Any, ClassVar, Literal, Protocol, get_args, runtime_checkable
 
 import torch
@@ -184,27 +183,6 @@ PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"
 KVOffloadingBackend = Literal["native", "lmcache"]
 
 
-@lru_cache
-def _expand_kv_cache_dtypes(
-    ranges: tuple[tuple[CacheDType, str], ...],
-) -> MappingProxyType[int, CacheDType]:
-    layers: dict[int, CacheDType] = {}
-    for dtype, indices in ranges:
-        if dtype not in DS_MLA_STATE_CONTENT_BYTES:
-            raise ValueError(
-                "kv_cache_dtype_per_layer only supports "
-                f"{sorted(DS_MLA_STATE_CONTENT_BYTES)}, got {dtype!r}."
-            )
-        for layer in parse_id_list(indices):
-            if layer in layers:
-                raise ValueError(
-                    f"kv_cache_dtype_per_layer assigns layer {layer} "
-                    "to more than one dtype."
-                )
-            layers[layer] = dtype
-    return MappingProxyType(layers)
-
-
 @config
 class CacheConfig:
     """Configuration for the KV cache."""
@@ -328,6 +306,10 @@ class CacheConfig:
     """Per-layer KV cache dtype overrides for MLA models, mapping a dtype to the
     layer indices or ranges that use it (e.g., '{"fp8_ds_mla": "0-2,59"}'). Only
     packed DS-MLA formats are supported; layers not listed use `cache_dtype`."""
+    resolved_kv_cache_dtype_per_layer: dict[int, CacheDType] = field(
+        default_factory=dict, init=False
+    )
+    """Expanded KV cache dtype overrides keyed by layer index."""
     mamba_page_size_padded: int | None = None
     """ Optional override for mamba page size; used by hybrid mamba/attention
     models to ensure exact alignment with attention page size."""
@@ -475,6 +457,7 @@ class CacheConfig:
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",
+            "resolved_kv_cache_dtype_per_layer",
             "_block_size_resolved",
             "_extensible_kv_cache_resolved",
             # Post-init/derived counters
@@ -559,18 +542,25 @@ class CacheConfig:
             )
         return cache_dtype
 
-    def get_kv_cache_dtype_per_layer(self) -> MappingProxyType[int, CacheDType]:
-        return _expand_kv_cache_dtypes(tuple(self.kv_cache_dtype_per_layer.items()))
-
-    @model_validator(mode="after")
-    def _validate_kv_cache_dtype_per_layer(self) -> "CacheConfig":
-        layers = self.get_kv_cache_dtype_per_layer()
-        if both := [i for i in layers if str(i) in self.kv_cache_dtype_skip_layers]:
-            raise ValueError(
-                f"Layers {both} are in both kv_cache_dtype_per_layer and "
-                "kv_cache_dtype_skip_layers."
-            )
-        return self
+    def __post_init__(self) -> None:
+        for dtype, indices in self.kv_cache_dtype_per_layer.items():
+            if dtype not in DS_MLA_STATE_CONTENT_BYTES:
+                raise ValueError(
+                    "kv_cache_dtype_per_layer only supports "
+                    f"{sorted(DS_MLA_STATE_CONTENT_BYTES)}, got {dtype!r}."
+                )
+            for layer in parse_id_list(indices):
+                if layer in self.resolved_kv_cache_dtype_per_layer:
+                    raise ValueError(
+                        f"kv_cache_dtype_per_layer assigns layer {layer} "
+                        "to more than one dtype."
+                    )
+                if str(layer) in self.kv_cache_dtype_skip_layers:
+                    raise ValueError(
+                        f"Layer {layer} is in both kv_cache_dtype_per_layer and "
+                        "kv_cache_dtype_skip_layers."
+                    )
+                self.resolved_kv_cache_dtype_per_layer[layer] = dtype
 
     def get_resolved_kv_cache_layout(self) -> KVCacheLayout:
         if self.kv_cache_layout is None:

@@ -524,7 +524,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
         if cache_config is not None and (
             cache_config.kv_cache_dtype_skip_layers
-            or cache_config.kv_cache_dtype_per_layer
+            or cache_config.resolved_kv_cache_dtype_per_layer
         ):
             from vllm.model_executor.models.utils import extract_layer_index
 
@@ -532,7 +532,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             layer_idx = extract_layer_index(kv_sharing_target_layer_name or prefix)
             if str(layer_idx) in cache_config.kv_cache_dtype_skip_layers:
                 kv_cache_dtype = "auto"
-            elif override := cache_config.get_kv_cache_dtype_per_layer().get(layer_idx):
+            elif override := cache_config.resolved_kv_cache_dtype_per_layer.get(
+                layer_idx
+            ):
                 if attn_backend and not attn_backend.supports_kv_cache_dtype(override):
                     raise ValueError(
                         f"Layer {prefix}: {attn_backend.get_name()} does not support "

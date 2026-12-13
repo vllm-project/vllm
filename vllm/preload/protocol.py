@@ -444,7 +444,7 @@ class WeightCacheKey:
             engram_embedding_across_dp=engram_embedding_across_dp,
             indexer_kv_dtype=indexer_kv_dtype,
             kv_cache_dtype_per_layer=tuple(
-                sorted(cache_config.get_kv_cache_dtype_per_layer().items())
+                sorted(cache_config.resolved_kv_cache_dtype_per_layer.items())
             ),
         )
 
