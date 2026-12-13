@@ -2376,3 +2376,113 @@ class TestThinkMarkupWithoutReasoningParser:
         assert tool_calls is not None and len(tool_calls) == 1
         assert tool_calls[0].name == "get_weather"
         assert content == think
+
+
+class TestDeferredReasoningWhitespace:
+    """Deferred trailing whitespace in ParserEngine._strip_trailing_reasoning
+    must survive partial-marker holdbacks in reopened reasoning blocks and
+    be flushed/stripped consistently by finish_streaming."""
+
+    @staticmethod
+    def _make_engine() -> ParserEngine:
+        cfg = dataclasses.replace(
+            _combined_config(),
+            initial_state=ParserState.CONTENT,
+            strip_trailing_reasoning_whitespace=True,
+        )
+        return ParserEngine(make_mock_tokenizer(_VOCAB), parser_engine_config=cfg)
+
+    def test_reopened_think_block_preserves_space_before_partial_marker(
+        self, mock_request
+    ):
+        text = "<think>plan</think><think>if x < y</think>ok"
+        expected_reasoning, expected_content, _ = self._make_engine().parse(
+            text, mock_request, enable_auto_tools=True
+        )
+
+        engine = self._make_engine()
+        reasoning_parts: list[str] = []
+        content_parts: list[str] = []
+        for idx, ch in enumerate(text):
+            delta = engine.parse_delta(
+                ch, [], mock_request, finished=(idx == len(text) - 1)
+            )
+            if delta is not None:
+                if delta.reasoning:
+                    reasoning_parts.append(delta.reasoning)
+                if delta.content:
+                    content_parts.append(delta.content)
+
+        assert "".join(reasoning_parts) == expected_reasoning == "planif x < y"
+        assert "".join(content_parts) == expected_content == "ok"
+
+    def test_consecutive_think_blocks_match_non_streaming_whitespace(
+        self, mock_request
+    ):
+        text = "<think>first </think><think>second  </think>ok"
+        expected_reasoning, expected_content, _ = self._make_engine().parse(
+            text, mock_request, enable_auto_tools=True
+        )
+
+        engine = self._make_engine()
+        reasoning_parts: list[str] = []
+        content_parts: list[str] = []
+        for idx, ch in enumerate(text):
+            delta = engine.parse_delta(
+                ch, [], mock_request, finished=(idx == len(text) - 1)
+            )
+            if delta is not None:
+                if delta.reasoning:
+                    reasoning_parts.append(delta.reasoning)
+                if delta.content:
+                    content_parts.append(delta.content)
+
+        assert "".join(reasoning_parts) == expected_reasoning == "first second"
+        assert "".join(content_parts) == expected_content == "ok"
+
+    def test_finish_streaming_flushes_and_strips_deferred_reasoning_ws(self):
+        # Held-back '<' at EOF must keep the deferred space that preceded it.
+        engine = self._make_engine()
+        parts: list[str] = []
+        prev = ""
+        for chunk in ("<think>", "check ", "<"):
+            curr = prev + chunk
+            delta = engine.extract_reasoning_streaming(prev, curr, chunk, [], [], [])
+            if delta is not None and delta.reasoning:
+                parts.append(delta.reasoning)
+            prev = curr
+        tail = engine.finish_streaming()
+        if tail is not None and tail.reasoning:
+            parts.append(tail.reasoning)
+        assert "".join(parts) == "check <"
+
+        # Trailing whitespace emitted during finish_streaming must be stripped.
+        engine2 = self._make_engine()
+        parts2: list[str] = []
+        prev2 = ""
+        for chunk in ("<think>", "check ", "</"):
+            curr2 = prev2 + chunk
+            delta = engine2.extract_reasoning_streaming(prev2, curr2, chunk, [], [], [])
+            if delta is not None and delta.reasoning:
+                parts2.append(delta.reasoning)
+            prev2 = curr2
+        tail2 = engine2.finish_streaming()
+        if tail2 is not None and tail2.reasoning:
+            parts2.append(tail2.reasoning)
+        assert "".join(parts2) == "check </"
+
+        # Pure whitespace held back before EOF must be stripped on finish.
+        engine3 = self._make_engine()
+        parts3: list[str] = []
+        prev3 = ""
+        for chunk in ("<think>", "check", "   "):
+            curr3 = prev3 + chunk
+            delta = engine3.extract_reasoning_streaming(prev3, curr3, chunk, [], [], [])
+            if delta is not None and delta.reasoning:
+                parts3.append(delta.reasoning)
+            prev3 = curr3
+        tail3 = engine3.finish_streaming()
+        if tail3 is not None and tail3.reasoning:
+            parts3.append(tail3.reasoning)
+        assert "".join(parts3) == "check"
+        assert engine3._deferred_reasoning == ""
