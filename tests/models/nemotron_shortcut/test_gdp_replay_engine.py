@@ -4,11 +4,11 @@
 random-weight Nemotron Shortcut with an MTP head. The first turn decodes
 across a Mamba block boundary, which saves its state there after sampling;
 the second turn extends that conversation, so it hits the saved block and
-prefills from it. A third request shares only part of the first prompt: it
-hits the first block, or with `--prefix-match-unit` the first prompt's
-checkpoint inside the second block. All three must decode as they do without
-prefix caching. Needs FlashInfer with `gdp_conv_replay_decode` on B200 /
-B300."""
+prefills from it. Then a new prompt generates one token, and a fourth request
+shares that prompt but its last tokens: it hits the first block, or with
+`--prefix-match-unit` the third prompt's checkpoint inside the second block.
+All four must decode as they do without prefix caching. Needs FlashInfer with
+`gdp_conv_replay_decode` on B200 / B300."""
 
 import random
 
@@ -36,8 +36,8 @@ DECODE_TOKENS = 48
 # The first turn's prompt ends this many tokens before a block boundary, so
 # its decode crosses it.
 MARGIN = 8
-# A prefix-cache hit unit finer than the Mamba block: the first prompt's
-# checkpoint lands MARGIN tokens before its end.
+# A prefix-cache hit unit finer than the Mamba block: a prompt's checkpoint
+# lands MARGIN tokens before its end.
 MATCH_UNIT = 2 * MARGIN
 
 
@@ -70,14 +70,16 @@ def _turns(
     prompts: list[list[int]] | None = None,
     prefix_match_unit: int | None = None,
 ):
-    """The three requests, greedy and one after the other (so each finds the
+    """The four requests, greedy and one after the other (so each finds the
     earlier ones' blocks cached), with their outputs, prompts and cached
     token counts, the Mamba block size, and the trackers' launches after
-    start-up and after the requests. Without `prompts`, the first turn's
-    prompt ends MARGIN tokens before a block boundary of the engine's Mamba
+    start-up and after the requests. Without `prompts`, the first and third
+    prompts end MARGIN tokens before a block boundary of the engine's Mamba
     block size, the second extends the first's conversation by 16, and the
-    third keeps the first prompt but its last MARGIN tokens, then adds
-    32."""
+    fourth keeps the third prompt but its last MARGIN tokens, then adds 32.
+    The third generates one token: a request that fills an attention block
+    drops the finer hits inside it, and here the attention block is the
+    Mamba block."""
     with VllmRunner(
         str(path),
         trust_remote_code=True,  # the checkpoint's config is remote code
@@ -104,18 +106,28 @@ def _turns(
 
         # A random end-of-sequence token must not cut the first turn short of
         # the boundary.
-        params = SamplingParams(
-            temperature=0, max_tokens=DECODE_TOKENS, logprobs=5, ignore_eos=True
-        )
+        def params(max_tokens: int) -> SamplingParams:
+            return SamplingParams(
+                temperature=0, max_tokens=max_tokens, logprobs=5, ignore_eos=True
+            )
+
+        def next_prompt(turn: int, earlier: list[list[int]]) -> list[int]:
+            if turn == 1:
+                return earlier[0] + list(outputs[0][0]) + tokens(16)
+            if turn == 2:
+                return tokens(2 * block_size - MARGIN)
+            return earlier[2][:-MARGIN] + tokens(32)
+
         if prompts is None:
             prompts = [tokens(2 * block_size - MARGIN)]
         outputs, cached = [], []
-        for turn in range(3):
-            if turn == len(prompts) == 1:
-                prompts.append(prompts[0] + list(outputs[0][0]) + tokens(16))
-            if turn == len(prompts) == 2:
-                prompts.append(prompts[0][:-MARGIN] + tokens(32))
-            (out,) = vllm.llm.generate([{"prompt_token_ids": prompts[turn]}], params)
+        for turn in range(4):
+            if turn == len(prompts):
+                prompts.append(next_prompt(turn, prompts))
+            max_tokens = 1 if turn == 2 else DECODE_TOKENS
+            (out,) = vllm.llm.generate(
+                [{"prompt_token_ids": prompts[turn]}], params(max_tokens)
+            )
             completion = out.outputs[0]
             outputs.append((completion.token_ids, "", completion.logprobs))
             cached.append(out.num_cached_tokens or 0)
@@ -173,17 +185,17 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
     assert served == launches[0], launches
     # The hit reaches past the first prompt: into the block its decode saved.
     assert cached[1] >= 2 * block_size > len(prompts[0]), (cached, block_size)
-    # The third request hits the first block, or, hashed finer, the first
+    # The fourth request hits the first block, or, hashed finer, the third
     # prompt's checkpoint inside the second.
-    shared = len(prompts[0]) - MARGIN if prefix_match_unit else block_size
-    assert cached[2] == shared, (cached, block_size)
+    shared = len(prompts[2]) - MARGIN if prefix_match_unit else block_size
+    assert cached[2:] == [0, shared], (cached, block_size)
     # The same prompts: a greedy flip in the first turn must not change what
     # the later requests are compared on.
     baseline, _, uncached, _, launches = _turns(tmp_path, False, prompts)
     # Without prefix caching the commit stays in the forward.
     (names, capture_failed), _ = launches
     assert not names and not capture_failed, launches
-    assert uncached == [0, 0, 0]
+    assert uncached == [0, 0, 0, 0]
 
     check_logprobs_close(
         outputs_0_lst=baseline,
