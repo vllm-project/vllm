@@ -488,12 +488,17 @@ class OpenAIServingCompletion(GenerateBaseServing):
                         assert prompt_token_ids is not None
                         echo_token_ids = prompt_token_ids
                         echo_logprobs = None
-                        if request.logprobs is not None:
+                        if request.return_token_ids:
+                            # The prompt goes back as `prompt_token_ids`, not
+                            # `text`, so the logprobs cover the generated
+                            # tokens only.
+                            echo_token_ids = []
+                            echo_logprobs = []
+                        elif request.logprobs is not None:
                             engine_input = engine_inputs[prompt_idx]
                             echo_mask = (
                                 engine_input.get("prompt_echo_mask")
-                                if not request.return_token_ids
-                                and engine_input["type"] == "token"
+                                if engine_input["type"] == "token"
                                 else None
                             )
                             echo_token_ids, echo_logprobs = _get_echoed_prompt_logprobs(
@@ -755,11 +760,16 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 if request.echo:
                     echo_token_ids = prompt_token_ids
                     echo_logprobs = None
-                    if request.logprobs is not None:
+                    if request.return_token_ids:
+                        # The prompt goes back as `prompt_token_ids`, not
+                        # `text`, so the logprobs cover the generated tokens
+                        # only.
+                        echo_token_ids = []
+                        echo_logprobs = []
+                    elif request.logprobs is not None:
                         echo_mask = (
                             prompt_echo_masks[prompt_idx]
-                            if not request.return_token_ids
-                            and prompt_echo_masks is not None
+                            if prompt_echo_masks is not None
                             else None
                         )
                         echo_token_ids, echo_logprobs = _get_echoed_prompt_logprobs(
