@@ -31,13 +31,14 @@ from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     num_valid_tokens,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import (
+    clip_ssm_state_blocks,
     sliding_window_transfer_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import FinishReason
-from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
@@ -389,11 +390,22 @@ class KVChecksumScheduler:
         Leading null blocks (out of a sliding window) are left out, as is a
         group with a null block after a non-null one. Sliding-window groups
         keep only the blocks P/D connectors transfer
-        (`sliding_window_transfer_blocks`). Mamba groups are not checksummed.
+        (`sliding_window_transfer_blocks`).
+
+        A Mamba group's state is not per token: its block is the request's
+        running-state slot, the one connectors transfer, at position 0.
         """
         groups: dict[int, tuple[int, list[int]]] = {}
         for group_id, group in self._groups.items():
-            if any(isinstance(spec, MambaSpec) for spec in group.distinct_specs):
+            params = group.manager_config.params
+            if isinstance(params, MambaManager.Params):
+                block_ids = [
+                    b.block_id for b in blocks.blocks[group_id] if not b.is_null
+                ]
+                if state := clip_ssm_state_blocks(
+                    block_ids, params.num_speculative_blocks
+                ):
+                    groups[group_id] = (0, state)
                 continue
             block_size = group.block_size
             first = start_token // block_size
@@ -525,11 +537,16 @@ class KVChecksumScheduler:
         fingerprint, sent_block_size, sent_start, sent_values = sent
         if fingerprint != pending.fingerprint(group_id):
             raise _Unverified(
-                "a group holds other layers or dtype on the producer",
+                "a group holds other layers, dtypes or states on the producer",
                 f"group {group_id}",
             )
         start, block_ids = pending.blocks.groups[group_id]
-        block_size = self._groups[group_id].block_size
+        group = self._groups[group_id]
+        block_size = group.block_size
+        is_mamba = isinstance(group.manager_config.params, MambaManager.Params)
+        if is_mamba:
+            # One state per block, not per token.
+            block_size = sent_block_size = 1
         chunk_size = max(block_size, sent_block_size)
         if chunk_size % min(block_size, sent_block_size):
             raise _Unverified(
@@ -566,7 +583,8 @@ class KVChecksumScheduler:
             chunk
             for chunk in range(first, first + num_chunks)
             # Only the last chunk can hold fewer tokens on one side.
-            if num_valid_tokens(chunk, chunk_size, num_tokens)
+            if is_mamba
+            or num_valid_tokens(chunk, chunk_size, num_tokens)
             == num_valid_tokens(chunk, chunk_size, expected.num_tokens)
         ]
         if not chunks:
