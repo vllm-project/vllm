@@ -17,6 +17,7 @@ from vllm.config import (
     ModelConfig,
     config,
 )
+from vllm.config.utils import is_runtime_default
 from vllm.engine.arg_utils import (
     EngineArgs,
     _expand_json_human_readable_numbers,
@@ -474,7 +475,7 @@ def test_optimization_level(args, expected):
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     parsed_args = parser.parse_args(args)
     assert parsed_args.optimization_level == expected
-    assert parsed_args.compilation_config.mode is None
+    assert is_runtime_default(parsed_args.compilation_config.mode)
 
 
 @pytest.mark.parametrize(
@@ -718,6 +719,24 @@ def test_multi_node_world_size_includes_pcp():
     )
     vllm_config = engine_args.create_engine_config()
     assert vllm_config.parallel_config.world_size == 2
+
+
+def test_data_parallel_coordinator_startup_timeout_flows_into_parallel_config():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        [
+            "--model",
+            "facebook/opt-125m",
+            "--data-parallel-coordinator-startup-timeout-seconds",
+            "300",
+        ]
+    )
+
+    config = EngineArgs.from_cli_args(args).create_engine_config()
+
+    assert (
+        config.parallel_config.data_parallel_coordinator_startup_timeout_seconds == 300
+    )
 
 
 def test_prefix_cache_default():

@@ -9,7 +9,7 @@ use winnow::token::{rest, take_until};
 
 use super::parameters::ToolSchemas;
 use super::utils::{
-    Attributed, AttributedExt, Marker, MarkerScanState, SpecialToken,
+    Attributed, AttributedExt, Marker, MarkerScanState, MarkerToken,
     parse_buffered_event_attributed, safe_text_len, safe_text_len_mul, take_until_marker,
 };
 use super::{JsonStyle, OpenToolCall, Result, ToolParserError, ToolParserOutput};
@@ -88,18 +88,8 @@ struct DsmlMarkers {
 impl DsmlMarkers {
     /// Resolve `tokens` against the `｜DSML｜` token of `tokenizer`.
     fn new(tokens: DsmlTokens, tokenizer: &dyn Tokenizer) -> Self {
-        let dsml = tokenizer.token_to_id(DSML).map(|id| SpecialToken {
-            text: DSML.to_string(),
-            id,
-        });
-        let marker = |spelling: &str| {
-            let Some(dsml) = &dsml else {
-                return Marker::text(spelling);
-            };
-            let (before, after) =
-                spelling.split_once(DSML).expect("every DSML marker contains `｜DSML｜`");
-            Marker::text(before).then_special(dsml).then_text(after)
-        };
+        let dsml = dsml_token(tokenizer);
+        let marker = |spelling: &str| dsml_marker(dsml.as_ref(), spelling);
         Self {
             tool_calls_start: marker(tokens.tool_calls_start),
             framed_tool_calls_start: marker(tokens.framed_tool_calls_start),
@@ -110,6 +100,24 @@ impl DsmlMarkers {
             parameter_end: marker(tokens.parameter_end),
         }
     }
+}
+
+/// The `｜DSML｜` token of `tokenizer`, if it has one.
+fn dsml_token(tokenizer: &dyn Tokenizer) -> Option<MarkerToken> {
+    tokenizer.token_to_id(DSML).map(|id| MarkerToken {
+        text: DSML.to_string(),
+        id,
+    })
+}
+
+/// Guard the `｜DSML｜` inside `spelling` by `dsml`, or match by spelling
+/// without the token.
+fn dsml_marker(dsml: Option<&MarkerToken>, spelling: &str) -> Marker {
+    let Some(dsml) = dsml else {
+        return Marker::text(spelling);
+    };
+    let (before, after) = spelling.split_once(DSML).expect("every DSML marker contains `｜DSML｜`");
+    Marker::text(before).then_token(dsml).then_text(after)
 }
 
 #[derive(Debug)]

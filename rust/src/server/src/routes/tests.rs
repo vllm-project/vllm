@@ -17,6 +17,8 @@ use std::{fmt, fs};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use rmpv::Value;
 use serde_json::json;
@@ -36,10 +38,12 @@ use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
 };
 use vllm_engine_core_client::protocol::lora::LoraRequest;
-use vllm_engine_core_client::protocol::multimodal::{MmField, MmKwargValue, MmModality};
+use vllm_engine_core_client::protocol::multimodal::{
+    MmBatchedField, MmField, MmFieldElem, MmKwargValue, MmKwargsItem, MmModality,
+};
 use vllm_engine_core_client::protocol::output::{
-    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, RequestError,
-    StopReason, UtilityCallOutput,
+    AuxObject, EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+    RequestError, StopReason, UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::stats::PrefillStats;
@@ -56,6 +60,7 @@ use vllm_llm::{
     BoxGenerateOutputStream, EngineCoreLlm, GenerateRequest, Llm, LlmFingerprint, LlmInfo,
 };
 use vllm_metrics::METRICS;
+use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, TextBackend, TextLlm, TextRequestProcessor};
 use vllm_tokenizer::test_utils::TestTokenizer;
@@ -75,6 +80,7 @@ use crate::model_names::ServedModelNames;
 use crate::render::RenderState;
 use crate::state::AppState;
 
+mod anthropic;
 mod decisions;
 mod responses;
 
@@ -186,7 +192,7 @@ fn sse_data_payloads(text: &str) -> Vec<&str> {
     text.lines().filter_map(|line| line.strip_prefix("data: ")).collect()
 }
 
-fn sse_json_payloads(text: &str) -> Vec<serde_json::Value> {
+pub(crate) fn sse_json_payloads(text: &str) -> Vec<serde_json::Value> {
     sse_data_payloads(text)
         .into_iter()
         .filter(|payload| *payload != "[DONE]")
@@ -488,6 +494,45 @@ fn fake_chat_tokenizer() -> TestTokenizer {
         .with_regular_token("<｜fim▁end｜>", 128802)
 }
 
+async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
+    fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({
+            "chat_template": chat_template
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
+        .await
+        .unwrap();
+    Arc::new(
+        vllm_chat::HfChatBackend::from_resolved_model_files(
+            files,
+            "test-model".into(),
+            vllm_chat::LoadModelBackendsOptions {
+                language_model_only: true,
+                ..Default::default()
+            },
+            Arc::new(fake_chat_tokenizer()),
+            &crate::builtin_registry(),
+        )
+        .unwrap(),
+    )
+}
+
+const REASONING_TEMPLATE: &str = concat!(
+    "{{ prompt_prefix | default('') }}",
+    "{{ reasoning_effort | default('unset') }}|",
+    "{% if enable_thinking is defined %}{{ enable_thinking | tojson }}{% else %}unset{% endif %}|",
+    "{% for message in messages %}{{ message.role }}:{{ message.reasoning or '' }}:{{ message.content }};",
+    "{% for call in message.tool_calls %}{{ call.function.name }}({{ call.id }});{% endfor %}",
+    "{% if message.tool_call_id %}{{ message.tool_call_id }};{% endif %}{% endfor %}",
+);
+
 impl FakeChatBackend {
     fn new() -> Self {
         Self::with_model_id("test-model")
@@ -514,6 +559,7 @@ impl FakeChatBackend {
             Arc::new(fake_chat_tokenizer()),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
+            &crate::builtin_registry(),
         )
         .unwrap();
         Self {
@@ -537,6 +583,7 @@ impl FakeChatBackend {
             Arc::new(fake_chat_tokenizer()),
             &tool_call_parser,
             &reasoning_parser,
+            &crate::builtin_registry(),
         )
         .unwrap();
         self
@@ -674,18 +721,27 @@ fn render_fake_content(content: &ChatContent, placeholder: &str) -> vllm_chat::R
 }
 
 fn qwen_multimodal_model_info() -> vllm_chat::multimodal::MultimodalModelInfo {
-    qwen_multimodal_model_info_with_options(Default::default(), Default::default())
+    qwen_multimodal_model_info_with_options(
+        Default::default(),
+        Default::default(),
+        &Default::default(),
+    )
 }
 
 fn qwen_multimodal_model_info_with_limits(
     limit_mm_per_prompt: vllm_chat::multimodal::MmLimitPerPrompt,
 ) -> vllm_chat::multimodal::MultimodalModelInfo {
-    qwen_multimodal_model_info_with_options(limit_mm_per_prompt, Default::default())
+    qwen_multimodal_model_info_with_options(
+        limit_mm_per_prompt,
+        Default::default(),
+        &Default::default(),
+    )
 }
 
 fn qwen_multimodal_model_info_with_options(
     limit_mm_per_prompt: vllm_chat::multimodal::MmLimitPerPrompt,
     mm_processor_kwargs: std::collections::HashMap<String, serde_json::Value>,
+    media_access: &vllm_chat::multimodal::MediaAccess,
 ) -> vllm_chat::multimodal::MultimodalModelInfo {
     let config_path = std::env::temp_dir().join(format!(
         "vllm-server-qwen-config-{}.json",
@@ -706,6 +762,8 @@ fn qwen_multimodal_model_info_with_options(
         Arc::new(fake_chat_tokenizer()),
         limit_mm_per_prompt,
         &mm_processor_kwargs,
+        media_access,
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("qwen multimodal info is registered");
@@ -763,6 +821,8 @@ fn step5_vl_multimodal_model_info_with_limits(
         Arc::new(step5_vl_chat_tokenizer()),
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
+        &Default::default(),
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("step5_vl multimodal info is registered");
@@ -777,13 +837,31 @@ async fn test_models_with_engine_outputs_and_backend_inner(
     check_request: impl FnOnce(&EngineCoreRequest) + Send + 'static,
     backend: Arc<dyn ChatTextBackend>,
 ) -> (ChatLlm, MockEngineTask) {
+    test_models_with_ready_engine_outputs_and_backend(
+        engine_id,
+        default_ready_response(),
+        outputs,
+        check_request,
+        backend,
+    )
+    .await
+}
+
+async fn test_models_with_ready_engine_outputs_and_backend(
+    engine_id: impl Into<EngineId>,
+    ready_response: EngineCoreReadyResponse,
+    outputs: impl FnOnce(&str) -> EngineCoreOutputs + Send + 'static,
+    check_request: impl FnOnce(&EngineCoreRequest) + Send + 'static,
+    backend: Arc<dyn ChatTextBackend>,
+) -> (ChatLlm, MockEngineTask) {
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
     let engine_id = engine_id.into();
 
-    let engine_task = MockEngineTask::new(spawn_mock_engine_task(
+    let engine_task = MockEngineTask::new(spawn_mock_engine_task_with_ready(
         handshake_address.clone(),
         engine_id.clone(),
+        ready_response,
         move |dealer, push| {
             boxed_test_future(async move {
                 let add = recv_engine_message(dealer).await;
@@ -942,6 +1020,210 @@ async fn chat_completions_with_tools_returns_400_without_tool_parser() {
     }
 }
 
+/// A malformed field is located in FastAPI's `loc` form (`body.<path>`) on
+/// every route, including fields Serde reads through a `#[serde(flatten)]`
+/// member. The location names the field Rust's reader rejected: where Rust
+/// accepts a value Python rejects (an integer `role`, a `mode` object), it
+/// names the next malformed field rather than Python's. `/v1/messages` answers
+/// in the Anthropic error shape, which has no `param`, so its path shows in the
+/// message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn malformed_fields_are_located_through_flattened_members() {
+    let (mut app, _engine_task) = test_app().await;
+    let messages = json!({
+        "model": "Qwen/Qwen1.5-0.5B-Chat",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let responses = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "input": "hi"});
+    let with = |base: &serde_json::Value, pointer: &str, value: serde_json::Value| {
+        let (parent, key) = pointer.rsplit_once('/').expect("pointer");
+        let mut body = base.clone();
+        body.pointer_mut(parent).expect("field parent")[key] = value;
+        body
+    };
+    let cases = [
+        ("/v1/messages", with(&messages, "/system", json!(1))),
+        ("/v1/messages", with(&messages, "/max_tokens", json!("bad"))),
+        (
+            "/v1/messages",
+            with(&messages, "/tool_choice", json!({"type": "oops"})),
+        ),
+        (
+            "/v1/messages/count_tokens",
+            with(&messages, "/tool_choice", json!({"type": "oops"})),
+        ),
+        (
+            "/v1/messages/render",
+            with(&messages, "/messages", json!("bad")),
+        ),
+        (
+            "/v1/messages/render",
+            with(&messages, "/tool_choice", json!({"type": "oops"})),
+        ),
+        (
+            "/v1/messages/render",
+            with(&messages, "/max_tokens", json!("bad")),
+        ),
+        (
+            "/v1/messages/render",
+            with(&messages, "/mm_payload", json!("all")),
+        ),
+        ("/v1/responses", with(&responses, "/user", json!(1))),
+        (
+            "/v1/responses",
+            with(&responses, "/max_output_tokens", json!("bad")),
+        ),
+        (
+            "/v1/responses/render",
+            with(&responses, "/metadata", json!([])),
+        ),
+        ("/v1/responses/render", with(&responses, "/input", json!(1))),
+        (
+            "/v1/responses/render",
+            with(&responses, "/return_mm_kwargs", json!({})),
+        ),
+        // An error Serde already located is kept, and a non-object where a
+        // member is flattened is not read as the member's fields.
+        (
+            "/v1/responses",
+            with(
+                &with(&responses, "/max_output_tokens", json!("bad")),
+                "/user",
+                json!(1),
+            ),
+        ),
+        ("/v1/responses", json!([responses])),
+        // Options are read before the request, so their error comes first.
+        ("/v1/responses/render", json!({"return_mm_kwargs": {}})),
+        // Errors Serde's buffer words differently from a direct read.
+        (
+            "/v1/messages/render",
+            with(&messages, "/tool_choice", json!({"type": 4})),
+        ),
+        (
+            "/v1/responses",
+            with(&responses, "/prompt_cache_retention", json!(1)),
+        ),
+        (
+            "/v1/responses/render",
+            with(&responses, "/prompt_cache_retention", json!(1)),
+        ),
+        (
+            "/v1/responses",
+            with(&responses, "/prompt_cache_options", json!({"mode": []})),
+        ),
+        // A body that is not an object is not read as the render options.
+        ("/v1/responses/render", json!(["bogus"])),
+        ("/v1/messages/render", json!([null, {}])),
+    ]
+    .map(|(route, body)| (route, body.to_string()));
+    let mut cases = cases.to_vec();
+    cases.extend([
+        // Root-level errors no flattened member causes stay as Serde reports
+        // them.
+        ("/v1/responses", json!({"user": 1}).to_string()),
+        (
+            "/v1/responses",
+            r#"{"input": "hi", "user": "ok", "user": 1}"#.to_string(),
+        ),
+        // The member's buffered read fails at the first duplicate.
+        (
+            "/v1/responses",
+            r#"{"input": "hi", "user": 1, "user": "ok", "safety_identifier": 1}"#.to_string(),
+        ),
+        (
+            "/v1/messages/count_tokens",
+            r#"{"model": "m", "messages": [], "tool_choice": {"type": "oops"}, "tool_choice": {"type": "none"}}"#
+                .to_string(),
+        ),
+        // The path comes from Serde's buffered read itself, which accepts
+        // some values a direct read rejects (an integer `role`, `{}` for a
+        // unit variant) and stops at the first of two malformed fields.
+        (
+            "/v1/messages/render",
+            with(
+                &with(&messages, "/messages", json!([{"role": 1, "content": "hi"}])),
+                "/system",
+                json!(1),
+            )
+            .to_string(),
+        ),
+        (
+            "/v1/responses/render",
+            with(&responses, "/prompt_cache_options", json!({"mode": [], "ttl": []})).to_string(),
+        ),
+        (
+            "/v1/responses/render",
+            r#"{"input": "hi", "prompt_cache_options": {"mode": {"implicit": {}}}, "user": 1}"#.to_string(),
+        ),
+        (
+            "/v1/responses",
+            r#"{"input": "hi", "prompt_cache_options": {"mode": {"implicit": {}}, "comparison_response_id": 1}}"#.to_string(),
+        ),
+    ]);
+    let mut located = Vec::new();
+    for (route, body) in cases {
+        let (status, json) = post_json_text(&mut app, route, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{route} {body}: {json}");
+        let error = &json["error"];
+        let location = match error.get("param") {
+            Some(param) => param.to_string(),
+            None => {
+                let message = error["message"].as_str().expect("message");
+                let detail = message.split_once("target type: ").expect("JSON body error").1;
+                format!(
+                    "message {:?}",
+                    detail.split_once(':').map_or(".", |(path, _)| path)
+                )
+            }
+        };
+        located.push(format!("{route}: {location}"));
+    }
+    expect_test::expect![[r#"
+        /v1/messages: message "system"
+        /v1/messages: message "max_tokens"
+        /v1/messages: message "tool_choice.type"
+        /v1/messages/count_tokens: message "tool_choice.type"
+        /v1/messages/render: "body.messages"
+        /v1/messages/render: "body.tool_choice.type"
+        /v1/messages/render: "body.max_tokens"
+        /v1/messages/render: "body.mm_payload"
+        /v1/responses: "body.user"
+        /v1/responses: "body.max_output_tokens"
+        /v1/responses/render: "body.metadata"
+        /v1/responses/render: "body.input"
+        /v1/responses/render: "body.return_mm_kwargs"
+        /v1/responses: "body.max_output_tokens"
+        /v1/responses: null
+        /v1/responses/render: "body.return_mm_kwargs"
+        /v1/messages/render: "body.tool_choice.type"
+        /v1/responses: "body.prompt_cache_retention"
+        /v1/responses/render: "body.prompt_cache_retention"
+        /v1/responses: "body.prompt_cache_options.mode"
+        /v1/responses/render: null
+        /v1/messages/render: null
+        /v1/responses: null
+        /v1/responses: null
+        /v1/responses: "body.user"
+        /v1/messages/count_tokens: message "tool_choice.type"
+        /v1/messages/render: "body.system"
+        /v1/responses/render: "body.prompt_cache_options.mode"
+        /v1/responses/render: "body.user"
+        /v1/responses: "body.prompt_cache_options.comparison_response_id""#]]
+    .assert_eq(&located.join("\n"));
+
+    for body in [
+        r#"{"input": "hi", "prompt_cache_options": {"mode": "implicit"}, "user": "ok"}"#,
+        r#"{"input": "hi", "prompt_cache_options": {"mode": "implicit", "comparison_response_id": "ok"}}"#,
+    ] {
+        let (status, json) =
+            post_json_text(&mut app, "/v1/responses/render", body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{body}: {json}");
+    }
+}
+
 /// Like Python and OpenAI, a function tool's `parameters` must be a JSON
 /// object (or `null`) on chat and Responses, for every model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -999,6 +1281,58 @@ async fn chat_and_responses_reject_non_object_tool_parameters() {
         /v1/chat/completions true: "body.tools.0.function.parameters"
         /v1/responses true: "body.tools.0""#]]
     .assert_eq(&errors.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn openai_routes_strip_billing_headers_only_from_system_messages() {
+    let header = "x-anthropic-billing-header: cch=123";
+    let system_text = format!("{header}\nInstructions");
+    let system_parts = json!([
+        {"type": "text", "text": system_text},
+        {"type": "text", "text": header},
+    ]);
+    let model = "Qwen/Qwen1.5-0.5B-Chat";
+    for (route, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"model": model, "messages": [
+                {"role": "system", "content": system_text},
+                {"role": "user", "content": header},
+            ]}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model": model, "messages": [
+                {"role": "system", "content": system_parts},
+                {"role": "user", "content": header},
+            ]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": model, "instructions": system_text, "input": header}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": model, "input": [
+                {"type": "message", "role": "system", "content": system_text},
+                {"type": "message", "role": "user", "content": header},
+            ]}),
+        ),
+    ] {
+        let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend::new()),
+            move |request| {
+                let prompt =
+                    token_ids(&format!("system: Instructions\nuser: {header}\nassistant:"));
+                assert_eq!(decode_prompt_token_ids(request).unwrap(), prompt, "{route}");
+            },
+        )
+        .await;
+        let (status, response) = post_json(&mut app, route, body).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {response}");
+        engine_task.finish().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1144,8 +1478,6 @@ async fn unimplemented_python_routes_return_not_implemented() {
     let (app, _engine_task) = test_app().await;
 
     for (method, uri) in [
-        ("POST", "/v1/messages"),
-        ("POST", "/v1/messages/count_tokens"),
         ("POST", "/v1/chat/completions/batch"),
         ("POST", "/scale_elastic_ep"),
         ("POST", "/is_scaling_elastic_ep"),
@@ -1169,6 +1501,9 @@ fn generative_scoring_script(
                 received.push(decode_add_request(&recv_engine_message(dealer).await));
             }
             received.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+            // Like the engine, every row in the step has the step's widest
+            // width, padded with token 0 at -inf.
+            let width = label_logprobs.iter().map(Vec::len).max().unwrap_or(0);
             let outputs = received
                 .iter()
                 .zip(&label_logprobs)
@@ -1181,6 +1516,10 @@ fn generative_scoring_script(
                     // The sampled token first, then the requested ones.
                     let entries = std::iter::once((labels[0], logprobs[0]))
                         .chain(labels.iter().copied().zip(logprobs.iter().copied()))
+                        .chain(std::iter::repeat_n(
+                            (0, f32::NEG_INFINITY),
+                            width - logprobs.len(),
+                        ))
                         .map(|(token_id, logprob)| TokenLogprob {
                             token_id,
                             logprob,
@@ -1684,12 +2023,7 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
-    const ROUTES: [&str; 4] = [
-        "/v1/messages/render",
-        "/v1/responses/render",
-        "/v1/chat/completions/derender",
-        "/v1/completions/derender",
-    ];
+    const ROUTES: [&str; 2] = ["/v1/chat/completions/derender", "/v1/completions/derender"];
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-scale-out-unimplemented",
         default_stream_output_specs(),
@@ -1933,9 +2267,31 @@ async fn test_admin_state_with_backend_and_engine_script<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
+    test_admin_state_on_engine(
+        b"engine-openai-admin".to_vec(),
+        ready,
+        backend,
+        configure,
+        script,
+    )
+    .await
+}
+
+/// [`test_admin_state_with_backend_and_engine_script`] with the engine's
+/// identity, such as a data parallel rank.
+async fn test_admin_state_on_engine<F>(
+    engine_id: impl Into<EngineId>,
+    ready: EngineCoreReadyResponse,
+    backend: Arc<FakeChatBackend>,
+    configure: impl FnOnce(AppState) -> AppState,
+    script: F,
+) -> (Arc<AppState>, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
-    let engine_id = b"engine-openai-admin".to_vec();
+    let engine_id = engine_id.into();
 
     let engine_task = MockEngineTask::new(spawn_mock_engine_task_with_ready(
         handshake_address.clone(),
@@ -1987,9 +2343,9 @@ fn add_lora_script(
     }
 }
 
-/// With scale-out enabled, the engine-backed server renders chat and
-/// completions with its own processors, so the engine's context window bounds
-/// the output budget; with scale-out disabled both routes answer 403.
+/// With scale-out enabled, the engine-backed server renders chat, completions,
+/// Messages and Responses with its own processors, so the engine's context window
+/// bounds the output budget; with scale-out disabled the routes answer 403.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn scale_out_render_routes_follow_scale_out_gate() {
@@ -2044,8 +2400,51 @@ async fn scale_out_render_routes_follow_scale_out_gate() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     assert_eq!(json["error"]["param"], "max_tokens");
 
+    let messages = json!({"model": "model", "messages": [{"role": "user", "content": "hello"}]});
+    let mut body = messages.clone();
+    body["max_tokens"] = json!(8);
+    let (status, json) = post_json(&mut enabled, "/v1/messages/render", body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(
+        json["request_id"].as_str().unwrap().starts_with("chatcmpl-"),
+        "{json}"
+    );
+    assert_eq!(json["model"], "model");
+    assert!(!json["token_ids"].as_array().expect("token IDs").is_empty());
+
+    let mut body = messages;
+    body["max_tokens"] = json!(DEFAULT_MOCK_MAX_MODEL_LEN + 1);
+    let (status, json) = post_json(&mut enabled, "/v1/messages/render", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "max_tokens");
+
+    let (status, json) = post_json(
+        &mut enabled,
+        "/v1/responses/render",
+        json!({"request_id": "responses", "input": "hello", "max_output_tokens": 8}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["request_id"], "resp_responses");
+    assert_eq!(json["model"], "model");
+    assert!(!json["token_ids"].as_array().expect("token IDs").is_empty());
+
+    let (status, json) = post_json(
+        &mut enabled,
+        "/v1/responses/render",
+        json!({"input": "hello", "max_output_tokens": DEFAULT_MOCK_MAX_MODEL_LEN + 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "max_output_tokens");
+
     let disabled = build_router_with_gates(state, RouteGates::default());
-    for uri in ["/v1/chat/completions/render", "/v1/completions/render"] {
+    for uri in [
+        "/v1/chat/completions/render",
+        "/v1/completions/render",
+        "/v1/messages/render",
+        "/v1/responses/render",
+    ] {
         let response = disabled
             .clone()
             .call(
@@ -2150,33 +2549,32 @@ async fn static_lora_module_loads_and_lists_with_parent() {
     assert_eq!(json["data"][1]["parent"], "base-model");
 }
 
-/// Like Python, a chat request that names no adapter takes the
-/// `--default-mm-loras` adapter of the modality it carries and reports it as
-/// the response `model`; a text-only request stays on the base model.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn chat_with_media_uses_default_mm_lora() {
+async fn test_app_with_default_image_lora<const N: usize>(
+    expected_loras: [Option<&'static str>; N],
+    check_request: impl Fn(&EngineCoreRequest) + Send + 'static,
+) -> (axum::Router, MockEngineTask) {
     let mut ready = default_ready_response();
     ready.supports_lora = true;
     ready.max_loras = 4;
-    let (state, _engine_task) = test_admin_state_with_backend_and_engine_script(
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
         ready,
         Arc::new(FakeChatBackend::with_multimodal_model_info(
             qwen_multimodal_model_info(),
         )),
         |state| state.with_default_mm_lora_modalities(vec![MmModality::Image]),
-        |dealer, push| {
+        move |dealer, push| {
             boxed_test_future(async move {
                 add_lora_script(true, |lora| assert_eq!(lora[0], Value::from("image")))(
                     dealer, push,
                 )
                 .await;
-                for expected_lora in [Some("image"), None] {
+                for expected_lora in expected_loras {
                     let add = recv_engine_message(dealer).await;
                     assert_eq!(add[0].as_ref(), &[0x00]);
                     let request = decode_add_request(&add);
                     let lora = request.lora_request.as_ref().map(|lora| lora.lora_name.as_str());
                     assert_eq!(lora, expected_lora);
+                    check_request(&request);
                     send_outputs(
                         push,
                         engine_outputs_for_request(
@@ -2197,7 +2595,20 @@ async fn chat_with_media_uses_default_mm_lora() {
         is_3d_lora_weight: false,
     };
     state.load_static_lora(&module).await.expect("load default mm lora");
-    let mut app = build_router_with_gates(state, RouteGates::default());
+    (
+        build_router_with_gates(state, RouteGates::default()),
+        engine_task,
+    )
+}
+
+/// Like Python, a chat request that names no adapter takes the
+/// `--default-mm-loras` adapter of the modality it carries and reports it as
+/// the response `model`; a text-only request stays on the base model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_with_media_uses_default_mm_lora() {
+    let (mut app, engine_task) =
+        test_app_with_default_image_lora([Some("image"), None], |_| {}).await;
 
     let image_content = json!([
         {"type": "text", "text": "describe "},
@@ -2230,6 +2641,7 @@ async fn chat_with_media_uses_default_mm_lora() {
         let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
         assert_eq!(json["model"], expected_model);
     }
+    engine_task.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2767,6 +3179,50 @@ async fn completions_reject_missing_prompt() {
     engine_task.abort_and_join().await;
 }
 
+/// A non-`text` `response_format` together with `structured_outputs` names two
+/// constraints and is a 400 on chat and completions, also when both are of the
+/// same kind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_and_completions_reject_response_format_with_structured_outputs() {
+    let response_format = json!({
+        "type": "json_schema",
+        "json_schema": {"name": "answer", "schema": {"type": "integer"}},
+    });
+    let structured_outputs = json!({"json": {"type": "string"}});
+    let mut results = Vec::new();
+    for (route, body) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": response_format,
+                "structured_outputs": structured_outputs,
+            }),
+        ),
+        (
+            "/v1/completions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "prompt": "hi",
+                "response_format": response_format,
+                "structured_outputs": structured_outputs,
+            }),
+        ),
+    ] {
+        // A fresh app per route: the mock engine answers one request, so an
+        // accepted pair would leave a second request on the same app hanging.
+        let (mut app, engine_task) = test_app().await;
+        let (status, json) = post_json(&mut app, route, body).await;
+        results.push(format!("{route} -> {status} {json}"));
+        engine_task.abort_and_join().await;
+    }
+    expect_test::expect![[r#"
+        /v1/chat/completions -> 400 Bad Request {"error":{"message":"Cannot specify both structured_outputs and a non-text response_format.","type":"BadRequestError","param":"structured_outputs","code":400}}
+        /v1/completions -> 400 Bad Request {"error":{"message":"Cannot specify both structured_outputs and a non-text response_format.","type":"BadRequestError","param":"structured_outputs","code":400}}"#]].assert_eq(&results.join("\n"));
+}
+
 /// A request over a queue limit gets a retryable 503 before it reaches the
 /// engine, on both the text and the chat path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2993,6 +3449,87 @@ async fn render_rejects_max_tokens_above_max_model_len() {
     assert_eq!(status, StatusCode::OK, "{json}");
 }
 
+/// Like Python, render rejects beam search: the generate request it returns cannot carry it.
+#[tokio::test]
+async fn render_rejects_beam_search() {
+    let mut app = test_render_app();
+
+    let mut errors = Vec::new();
+    for (uri, body, expected_status) in [
+        (
+            "/v1/chat/completions/render",
+            json!({
+                "model": "render-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "use_beam_search": true,
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/completions/render",
+            json!({
+                "model": "render-model",
+                "prompt": "hello",
+                "use_beam_search": true,
+                "n": 2,
+                "length_penalty": 0.7,
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/chat/completions/render",
+            json!({
+                "model": "unknown-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "use_beam_search": true,
+            }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/v1/completions/render",
+            json!({
+                "model": "unknown-model",
+                "prompt": "hello",
+                "use_beam_search": true,
+            }),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, json) = post_json(&mut app, uri, body).await;
+        assert_eq!(status, expected_status, "{uri}: {json}");
+        errors.push(json.to_string());
+    }
+    expect_test::expect![[r#"
+        {"error":{"message":"Beam search is not supported by the render endpoint","type":"BadRequestError","param":"use_beam_search","code":400}}
+        {"error":{"message":"Beam search is not supported by the render endpoint","type":"BadRequestError","param":"use_beam_search","code":400}}
+        {"error":{"message":"The model `unknown-model` does not exist. Valid aliases: render-model.","type":"NotFoundError","param":"model","code":404}}
+        {"error":{"message":"The model `unknown-model` does not exist. Valid aliases: render-model.","type":"NotFoundError","param":"model","code":404}}"#]].assert_eq(&errors.join("\n"));
+
+    for (uri, body) in [
+        (
+            "/v1/chat/completions/render",
+            json!({
+                "model": "render-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "use_beam_search": false,
+                "length_penalty": 1.0,
+            }),
+        ),
+        (
+            "/v1/completions/render",
+            json!({
+                "model": "render-model",
+                "prompt": "hello",
+                "use_beam_search": false,
+                "length_penalty": 1.0,
+            }),
+        ),
+    ] {
+        let (status, json) = post_json(&mut app, uri, body).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {json}");
+    }
+}
+
 /// Render classifies a renderer's errors like the chat route: a refusal of
 /// the request is 400 with its parameter, the model's template failing on
 /// this request is 400, and a renderer failure is 500.
@@ -3082,6 +3619,31 @@ async fn render_chat_accepts_empty_message_content() {
     }
 }
 
+/// Python passes a deprecated `function` role message to the chat template
+/// under its own role, like any custom role.
+#[tokio::test]
+async fn render_chat_passes_function_role_messages_to_the_template() {
+    let mut app = test_render_app();
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        json!({
+            "model": "render-model",
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "function", "name": "get_weather", "content": "sunny"},
+            ],
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(
+        json["token_ids"],
+        json!(token_ids("user: weather?\nfunction: sunny\nassistant:")),
+    );
+}
+
 /// Python renders an assistant turn with null, missing, or `[]` content and no
 /// tool calls as an empty turn, the same as `content: ""`.
 #[tokio::test]
@@ -3148,11 +3710,12 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             files,
             "glm-test".into(),
             vllm_chat::LoadModelBackendsOptions {
-                renderer: vllm_chat::RendererSelection::Glm5Next,
+                renderer: vllm_chat::RendererSelection::Explicit("glm5_next".to_string()),
                 language_model_only: true,
                 ..Default::default()
             },
             Arc::new(tokenizer.clone()),
+            &crate::builtin_registry(),
         )
         .unwrap(),
     );
@@ -3315,6 +3878,118 @@ async fn render_chat_response_can_be_submitted_to_generate_unchanged() {
     // the prompt as the chat route would.
     assert_eq!(generate_json["prompt_token_ids"], expected_prompt_token_ids);
     engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_preserves_decode_options_and_stops_on_generate() {
+    let mut render_app = test_render_app();
+
+    let (status, mut chat_rendered) = post_json(
+        &mut render_app,
+        "/v1/chat/completions/render",
+        json!({
+            "request_id": "decode-opts-chat",
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 12,
+            "stop": ["END"],
+            "include_stop_str_in_output": true,
+            "skip_special_tokens": false
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chat_rendered}");
+    assert_eq!(chat_rendered["sampling_params"]["stop"], json!(["END"]));
+    assert_eq!(
+        chat_rendered["sampling_params"]["include_stop_str_in_output"],
+        json!(true)
+    );
+    assert_eq!(
+        chat_rendered["sampling_params"]["skip_special_tokens"],
+        json!(false)
+    );
+
+    // Submitting the rendered body to `/inference/v1/generate` enforces the
+    // stop string, keeps it in the decoded text, and preserves special tokens.
+    chat_rendered["output_mode"] = json!("text");
+    let mut first_chunk = vec![FAKE_BOS_TOKEN_ID];
+    first_chunk.extend(bytes_to_token_ids(b"say "));
+    let output_specs = vec![
+        (first_chunk, None),
+        (
+            bytes_to_token_ids(b"ENDmore"),
+            Some(EngineCoreFinishReason::Length),
+        ),
+    ];
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-render-decode-options",
+        move |request_id| engine_outputs_for_request(request_id, output_specs.clone()),
+        |_request| {},
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let mut generate_app = build_router_with_gates(
+        Arc::new(AppState::new(vec!["render-model".to_string()], chat)),
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+    let (status, generate_json) =
+        post_json(&mut generate_app, "/inference/v1/generate", chat_rendered).await;
+    assert_eq!(status, StatusCode::OK, "{generate_json}");
+    assert_eq!(generate_json["choices"][0]["text"], "<bos>say END");
+    assert_eq!(generate_json["choices"][0]["finish_reason"], "stop");
+    assert_eq!(generate_json["choices"][0]["stop_reason"], "END");
+    engine_task.finish().await;
+
+    let (status, completion_rendered) = post_json(
+        &mut render_app,
+        "/v1/completions/render",
+        json!({
+            "request_id": "decode-opts-cmpl",
+            "model": "render-model",
+            "prompt": "hello",
+            "max_tokens": 8,
+            "stop": "END",
+            "include_stop_str_in_output": true,
+            "skip_special_tokens": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completion_rendered}");
+    assert_eq!(
+        completion_rendered[0]["sampling_params"]["stop"],
+        json!(["END"])
+    );
+    assert_eq!(
+        completion_rendered[0]["sampling_params"]["include_stop_str_in_output"],
+        json!(true)
+    );
+    assert_eq!(
+        completion_rendered[0]["sampling_params"]["skip_special_tokens"],
+        json!(true)
+    );
+
+    let (status, empty_stop_rendered) = post_json(
+        &mut render_app,
+        "/v1/chat/completions/render",
+        json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 8,
+            "stop": []
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty_stop_rendered}");
+    let sampling_params = empty_stop_rendered["sampling_params"]
+        .as_object()
+        .expect("sampling_params object");
+    assert!(!sampling_params.contains_key("stop"));
+    assert!(!sampling_params.contains_key("include_stop_str_in_output"));
+    assert!(!sampling_params.contains_key("skip_special_tokens"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3939,6 +4614,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 hwm: 100_000,
                 max_queue_size: 100_000,
                 topic: "kv".to_string(),
+                frontend_endpoint: Some("ipc:///tmp/vllm-rs-i-kv0".to_string()),
             },
         ),
         ..default_ready_response()
@@ -3969,6 +4645,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 "hwm": 100000,
                 "max_queue_size": 100000,
                 "topic": "kv",
+                "_frontend_endpoint": null,
             }
         })
     );
@@ -4670,6 +5347,29 @@ async fn request_metrics_use_served_model_name_label() {
         .await
         .expect("call app");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    // Nor is a prompt over the context window, which the rendered prompt's
+    // length check rejects.
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "served-model-alias",
+                        "messages": [{
+                            "role": "user",
+                            "content": "x".repeat(DEFAULT_MOCK_MAX_MODEL_LEN as usize),
+                        }],
+                    })
+                    .to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     let response = app
         .call(
@@ -5344,6 +6044,109 @@ async fn chat_structured_outputs_use_configured_backend() {
     }
 }
 
+/// A JSON schema xgrammar would enforce only in part is rejected with the same
+/// error whether it stays on its own field (no tools) or a parser composes it
+/// into the output grammar (with tools).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_rejects_unsupported_json_schema_composed_into_output_grammar() {
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-composed-schema-check",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new().with_parser_selections(
+            ParserSelection::Explicit("qwen3_coder".to_string()),
+            ParserSelection::Auto,
+        )),
+    )
+    .await;
+    let mut app = build_router(Arc::new(AppState::new(
+        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+        chat,
+    )));
+
+    let mut errors = Vec::new();
+    for with_tools in [false, true] {
+        let mut body = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 2,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {"type": "array", "uniqueItems": true},
+                },
+            },
+        });
+        if with_tools {
+            body["tools"] = json!([{
+                "type": "function",
+                "function": {"name": "lookup", "parameters": {"type": "object"}, "strict": true},
+            }]);
+        }
+        let (status, json) = post_json(&mut app, "/v1/chat/completions", body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "with_tools={with_tools}: {json}"
+        );
+        errors.push(json["error"].clone());
+    }
+    assert_eq!(errors[0], errors[1]);
+    expect_test::expect![[r#"
+        {
+          "message": "invalid structured outputs params: The provided JSON schema contains features not supported by xgrammar.",
+          "type": "BadRequestError",
+          "param": "structured_outputs",
+          "code": 400
+        }"#]].assert_eq(&serde_json::to_string_pretty(&errors[0]).unwrap());
+}
+
+/// An answer constraint that must sit next to tool calls is a 400 when the
+/// tool parser builds no tool-call grammar, instead of a grammar that admits
+/// the answer alone and so excludes every call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_rejects_answer_with_calls_without_tool_grammar() {
+    let mut results = Vec::new();
+    for tool_choice in [json!("auto"), json!("required")] {
+        // A fresh app per case: the mock engine answers one request, so an
+        // accepted request would leave the next one hanging.
+        let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+            b"engine-answer-without-tool-grammar",
+            default_stream_output_specs(),
+            Arc::new(FakeChatBackend::new().with_parser_selections(
+                ParserSelection::Explicit("internlm".to_string()),
+                ParserSelection::Auto,
+            )),
+        )
+        .await;
+        let mut app = build_router(Arc::new(AppState::new(
+            vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+            chat,
+        )));
+        let body = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 2,
+            "tools": [{
+                "type": "function",
+                "function": {"name": "lookup", "parameters": {"type": "object"}},
+            }],
+            "tool_choice": tool_choice,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "answer", "schema": {"type": "object"}},
+            },
+        });
+        let (status, json) = post_json(&mut app, "/v1/chat/completions", body).await;
+        results.push(format!("{tool_choice} -> {status} {json}"));
+    }
+    expect_test::expect![[r#"
+        "auto" -> 400 Bad Request {"error":{"message":"failed to build output grammar: the tool parser builds no tool-call grammar, so `response_format` or `structured_outputs` cannot be combined with tool calls; set `tool_choice` to \"none\" or drop the constraint","type":"BadRequestError","param":null,"code":400}}
+        "required" -> 400 Bad Request {"error":{"message":"failed to build output grammar: the tool parser builds no tool-call grammar, so `response_format` or `structured_outputs` cannot be combined with tool calls; set `tool_choice` to \"none\" or drop the constraint","type":"BadRequestError","param":null,"code":400}}"#]].assert_eq(&results.join("\n"));
+}
+
 /// `allowed_tools` restricts the calls the grammar admits to the allowed
 /// subset, in both modes, while plain `required` admits every tool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5777,6 +6580,223 @@ async fn generate_stop_string_cuts_tokens_and_routed_experts() {
     }
 }
 
+/// Like Python, on an engine that writes auxiliary outputs to an object store,
+/// the generate route returns each sample's object listing on its final
+/// choice, or on the final chunk of its choice when streaming.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_returns_aux_objects_of_each_sample_on_final_choice() {
+    for stream in [false, true] {
+        let ipc = IpcNamespace::new().expect("create ipc namespace");
+        let handshake_address = ipc.handshake_endpoint();
+        let mut ready = default_ready_response();
+        ready.writes_aux_objects = true;
+        let engine_task = MockEngineTask::new(spawn_mock_engine_task_with_ready(
+            handshake_address.clone(),
+            b"engine-generate-aux-objects".to_vec(),
+            ready,
+            |dealer, push| {
+                boxed_test_future(async move {
+                    let mut request_ids = Vec::new();
+                    for _ in 0..2 {
+                        request_ids.push(
+                            decode_add_request(&recv_engine_message(dealer).await).request_id,
+                        );
+                    }
+                    for request_id in request_ids {
+                        let mut terminal = request_output(
+                            &request_id,
+                            vec![b'i' as u32],
+                            Some(EngineCoreFinishReason::Length),
+                        );
+                        terminal.aux_objects = Some(vec![AuxObject {
+                            key: format!("job/{request_id}"),
+                            start: 0,
+                            end: 3,
+                        }]);
+                        let outputs = vec![
+                            request_output(&request_id, vec![b'h' as u32], None),
+                            terminal,
+                        ];
+                        for output in outputs {
+                            send_outputs(
+                                push,
+                                RequestBatchOutputs {
+                                    outputs: vec![output],
+                                    ..Default::default()
+                                }
+                                .into(),
+                            )
+                            .await;
+                        }
+                    }
+                })
+            },
+        ));
+        let client = EngineCoreClient::connect(
+            EngineCoreClientConfig::new_single(handshake_address)
+                .with_model_name("test-model")
+                .with_local_input_output_addresses(
+                    Some(ipc.input_endpoint()),
+                    Some(ipc.output_endpoint()),
+                ),
+        )
+        .await
+        .expect("connect client");
+        let chat = ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()));
+        let mut app = build_router_with_gates(
+            Arc::new(AppState::new(
+                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+                chat,
+            )),
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        );
+
+        let (status, json) = post_json(
+            &mut app,
+            "/inference/v1/generate",
+            json!({
+                "request_id": "aux",
+                "token_ids": [11, 22],
+                "stream": stream,
+                "sampling_params": {"n": 2, "max_tokens": 2}
+            }),
+        )
+        .await;
+        // Checked first: an unexpected error leaves the engine waiting for samples.
+        assert_eq!(status, StatusCode::OK, "stream={stream}: {json}");
+        engine_task.await.expect("mock engine task");
+
+        let choices: Vec<serde_json::Value> = if stream {
+            sse_json_payloads(json["raw"].as_str().expect("SSE body"))
+                .into_iter()
+                .flat_map(|chunk| chunk["choices"].as_array().cloned().unwrap_or_default())
+                .collect()
+        } else {
+            json["choices"].as_array().cloned().expect("choices")
+        };
+        for index in 0..2 {
+            let choice_aux_objects = choices
+                .iter()
+                .filter(|choice| choice["index"] == json!(index))
+                .map(|choice| choice.get("aux_objects").cloned())
+                .collect::<Vec<_>>();
+            let listing = json!([[format!("job/{index}_generate-tokens-aux"), 0, 3]]);
+            let expected = if stream {
+                vec![None, Some(listing)]
+            } else {
+                vec![Some(listing)]
+            };
+            assert_eq!(choice_aux_objects, expected, "stream={stream}: {json}");
+        }
+    }
+}
+
+/// Like Python, an engine that writes auxiliary outputs to an object store
+/// rejects stop strings, which would finish a request before its terminal
+/// output lists the objects; stop token IDs and the OpenAI routes stay
+/// accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_stop_strings_on_an_engine_that_writes_aux_objects() {
+    let generate = |sampling_params: serde_json::Value| {
+        (
+            "/inference/v1/generate",
+            json!({"token_ids": [11, 22], "sampling_params": sampling_params}),
+        )
+    };
+    for (case, writes_aux_objects, (uri, request), expected) in [
+        (
+            "stop string",
+            true,
+            generate(json!({"stop": "!"})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "stop list",
+            true,
+            generate(json!({"stop": ["!", "?"]})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "empty stop list",
+            true,
+            generate(json!({"stop": []})),
+            StatusCode::OK,
+        ),
+        (
+            "stop token IDs",
+            true,
+            generate(json!({"stop_token_ids": [33]})),
+            StatusCode::OK,
+        ),
+        (
+            "inline outputs",
+            false,
+            generate(json!({"stop": ["!"]})),
+            StatusCode::OK,
+        ),
+        // Like Python, which checks the model before the engine sees the
+        // stop strings.
+        (
+            "unknown model",
+            true,
+            (
+                "/inference/v1/generate",
+                json!({"model": "unknown", "token_ids": [11, 22], "sampling_params": {"stop": ["!"]}}),
+            ),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "completions",
+            true,
+            (
+                "/v1/completions",
+                json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hello", "stop": ["!"]}),
+            ),
+            StatusCode::OK,
+        ),
+    ] {
+        let mut ready = default_ready_response();
+        ready.writes_aux_objects = writes_aux_objects;
+        let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+            format!("engine-generate-aux-objects-stop-{case}").into_bytes(),
+            ready,
+            |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+            |_| {},
+            Arc::new(FakeChatBackend::new()),
+        )
+        .await;
+        let mut app = build_router_with_gates(
+            Arc::new(AppState::new(
+                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+                chat,
+            )),
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        );
+
+        let (status, json) = post_json(&mut app, uri, request).await;
+
+        assert_eq!(status, expected, "{case}: {json}");
+        if expected == StatusCode::OK {
+            engine_task.finish().await;
+        } else if expected == StatusCode::BAD_REQUEST {
+            assert_eq!(json["error"]["param"], "stop", "{case}");
+            assert_eq!(
+                json["error"]["message"],
+                "An engine with AuxOutputConfig.object_key_prefix set does not support stop strings; use stop_token_ids.",
+                "{case}"
+            );
+        }
+    }
+}
+
 /// Like Python's `output_mode="text"`, the generate route returns the decoded
 /// text next to every generated token ID: the matched stop string is left out
 /// of the text, text that may begin it is held back while streaming, and
@@ -5914,8 +6934,8 @@ async fn generate_text_output_mode_returns_text_cut_at_stop_string() {
         assert_eq!(
             last_content.map(|content| &content["top_logprobs"]),
             Some(&json!([
-                {"token": "!", "logprob": -0.1, "bytes": [b'!']},
-                {"token": "\"", "logprob": -0.2, "bytes": [b'"']},
+                {"token": "!", "logprob": widened(-0.1), "bytes": [b'!']},
+                {"token": "\"", "logprob": widened(-0.2), "bytes": [b'"']},
             ])),
             "stream={stream}"
         );
@@ -6234,8 +7254,18 @@ async fn non_stream_chat_image_url_reaches_engine_mm_features() {
 const TINY_PNG_DATA_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 fn multimodal_render_app() -> axum::Router {
+    multimodal_render_app_with_media_access(&Default::default())
+}
+
+fn multimodal_render_app_with_media_access(
+    media_access: &vllm_chat::multimodal::MediaAccess,
+) -> axum::Router {
     let backend = Arc::new(FakeChatBackend::with_multimodal_model_info(
-        qwen_multimodal_model_info(),
+        qwen_multimodal_model_info_with_options(
+            Default::default(),
+            Default::default(),
+            media_access,
+        ),
     ));
     build_render_router(Arc::new(RenderState {
         text: TextRequestProcessor::new(backend.clone(), u32::MAX),
@@ -6256,7 +7286,11 @@ async fn render_startup_mm_processor_kwargs_control_engine_features() {
         }))
         .unwrap();
         let backend = Arc::new(FakeChatBackend::with_multimodal_model_info(
-            qwen_multimodal_model_info_with_options(Default::default(), kwargs),
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                kwargs,
+                &Default::default(),
+            ),
         ));
         let mut app = build_render_router(Arc::new(RenderState {
             text: TextRequestProcessor::new(backend.clone(), u32::MAX),
@@ -6284,6 +7318,134 @@ async fn render_startup_mm_processor_kwargs_control_engine_features() {
     "#]]
     .assert_debug_eq(&lengths);
     assert_ne!(features[0]["kwargs_data"], features[1]["kwargs_data"]);
+}
+
+/// A chat render request for one image at `url`.
+fn render_image_request(url: &str) -> serde_json::Value {
+    json!({
+        "model": "render-model",
+        "messages": [{"role": "user", "content": [{
+            "type": "image_url", "image_url": {"url": url}, "uuid": "image",
+        }]}],
+    })
+}
+
+/// A media URL whose host is off `--allowed-media-domains` is refused with
+/// Python's 400 before its host is resolved or connected.
+#[tokio::test]
+async fn render_refuses_media_host_off_allowed_domains() {
+    let mut app = multimodal_render_app_with_media_access(&vllm_chat::multimodal::MediaAccess {
+        allowed_domains: Some(vec!["media.example".to_string()]),
+        ..Default::default()
+    });
+    let (status, result) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        render_image_request("http://blocked.invalid/a.png"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    expect_test::expect!["media domain 'blocked.invalid' is not in the allow list"]
+        .assert_eq(result["error"]["message"].as_str().unwrap());
+}
+
+/// A loopback media host is fetched only when `--allowed-media-domains`
+/// lists it: without a list only public addresses are fetched.
+#[tokio::test]
+async fn render_fetches_loopback_media_host_only_when_listed() {
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(TINY_PNG_DATA_URI.split_once(',').unwrap().1)
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/a.png", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.read(&mut [0; 4096]).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                png.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&png).await;
+        }
+    });
+    let render = async |app: &mut axum::Router, url: &str| {
+        post_json(
+            app,
+            "/v1/chat/completions/render",
+            render_image_request(url),
+        )
+        .await
+    };
+
+    let (status, result) = render(&mut multimodal_render_app(), &url).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+
+    let mut app = multimodal_render_app_with_media_access(&vllm_chat::multimodal::MediaAccess {
+        allowed_domains: Some(vec!["127.0.0.1".to_string()]),
+        ..Default::default()
+    });
+    let (status, inline) = render(&mut app, TINY_PNG_DATA_URI).await;
+    assert_eq!(status, StatusCode::OK, "{inline}");
+    let (status, fetched) = render(&mut app, &url).await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["features"], inline["features"]);
+}
+
+/// `file:` URLs are read only under `--allowed-local-media-path`: a file under
+/// it renders as the same image sent inline, and one outside it is refused
+/// with Python's 400.
+#[tokio::test]
+async fn render_reads_file_urls_only_under_allowed_local_media_path() {
+    use base64::Engine as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("media");
+    fs::create_dir(&root).unwrap();
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(TINY_PNG_DATA_URI.split_once(',').unwrap().1)
+        .unwrap();
+    fs::write(root.join("a.png"), &png).unwrap();
+    fs::write(base.join("outside.png"), &png).unwrap();
+    let mut app = multimodal_render_app_with_media_access(&vllm_chat::multimodal::MediaAccess {
+        allowed_local_media_path: Some(root.clone()),
+        ..Default::default()
+    });
+    let mut render = async |url: &str| {
+        post_json(
+            &mut app,
+            "/v1/chat/completions/render",
+            render_image_request(url),
+        )
+        .await
+    };
+
+    let (status, inline) = render(TINY_PNG_DATA_URI).await;
+    assert_eq!(status, StatusCode::OK, "{inline}");
+    let local_url = format!("file://{}", root.join("a.png").display());
+    let (status, local) = render(&local_url).await;
+    assert_eq!(status, StatusCode::OK, "{local}");
+    assert_eq!(local["features"], inline["features"]);
+
+    let outside = format!("file://{}", base.join("outside.png").display());
+    let (status, result) = render(&outside).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    let message = result["error"]["message"].as_str().unwrap();
+    expect_test::expect!["local media path is not allowed: <dir>/outside.png"]
+        .assert_eq(&message.replace(&base.display().to_string(), "<dir>"));
+
+    // Without the flag no local file is read.
+    let (status, result) = post_json(
+        &mut multimodal_render_app(),
+        "/v1/chat/completions/render",
+        render_image_request(&local_url),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
 }
 
 async fn render_image_chat(mm_payload: Option<&str>, uuid: Option<&str>) -> axum::body::Bytes {
@@ -6477,6 +7639,63 @@ async fn generate_expands_content_parts_after_features() {
     engine_task.finish().await;
 }
 
+/// With the SHM processor cache, an image prepared from raw media carries a
+/// cache address instead of `pixel_values`. It still reaches an engine that
+/// is no EC or KV consumer: only inline features face the encoder-input gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_content_parts_through_shm_cache_reach_a_non_consumer_engine() {
+    let rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(None, Some("image-1")).await)
+            .expect("decode render response");
+    let placeholder = &rendered["features"]["mm_placeholders"]["image"][0];
+    let offset = placeholder["offset"].as_u64().unwrap() as usize;
+    let length = placeholder["length"].as_u64().unwrap() as usize;
+    let mut token_ids: Vec<u32> =
+        serde_json::from_value(rendered["token_ids"].clone()).expect("decode token IDs");
+    token_ids.splice(offset..offset + length, [151655]);
+
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            // Room for the image's 4.8 MB of `pixel_values`.
+            data_buffer_size: 1 << 24,
+            max_object_size: 1 << 23,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-generate-shm-content-parts",
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |request| {
+            let features = request.mm_features.as_ref().expect("multimodal features");
+            assert_eq!(features.len(), 1);
+            let data = features[0].data.as_ref().expect("feature data");
+            assert!(data.contains_key("address"), "{:?}", data.keys());
+            assert!(!features[0].is_metadata_only);
+        },
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat.with_mm_processor_cache(Some(cache))),
+        "/inference/v1/generate",
+        json!({
+            "token_ids": token_ids,
+            "content_parts": [{"type": "image_url", "url": TINY_PNG_DATA_URI, "uuid": "image-1"}],
+            "sampling_params": {},
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+}
+
 /// A `content_parts` placeholder before the last `features` range is left
 /// unexpanded, so its image finds no placeholder: a 400, as in Python.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6566,7 +7785,307 @@ async fn render_chat_mm_payload_none_returns_layout_only() {
     let features = &render_json["features"];
     assert_eq!(features["mm_hashes"], json!({"image": ["uuid:image-1"]}));
     assert!(features["mm_placeholders"]["image"][0]["length"].as_u64().unwrap() > 1);
-    assert!(features.get("kwargs_data").is_none(), "{features}");
+    assert_eq!(
+        features.get("kwargs_data"),
+        Some(&json!(null)),
+        "{features}"
+    );
+    assert_eq!(
+        features.get("mm_metadata"),
+        Some(&json!(null)),
+        "{features}"
+    );
+}
+
+fn decode_feature_item(item: &serde_json::Value) -> MmKwargsItem {
+    let bytes = BASE64.decode(item.as_str().expect("base64 item")).expect("base64");
+    crate::mm_wire::decode_kwargs(&bytes).expect("kwargs item")
+}
+
+#[tokio::test]
+async fn render_chat_mm_payload_metadata_returns_metadata_without_tensors() {
+    let decode = |body: axum::body::Bytes| -> serde_json::Value {
+        serde_json::from_slice(&body).expect("decode json")
+    };
+    let metadata = decode(render_image_chat(Some("metadata"), Some("image-1")).await);
+    let tensors = decode(render_image_chat(Some("tensors"), Some("image-1")).await);
+
+    let features = &metadata["features"];
+    assert_eq!(
+        features.get("kwargs_data"),
+        Some(&json!(null)),
+        "{features}"
+    );
+    for key in ["mm_hashes", "mm_placeholders", "mm_metadata"] {
+        assert_eq!(features[key], tensors["features"][key], "{key}");
+    }
+    let item = decode_feature_item(&features["mm_metadata"]["image"][0]);
+    assert_eq!(item.keys().collect::<Vec<_>>(), ["image_grid_thw"]);
+    assert!(item["image_grid_thw"].field.keep_on_cpu());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_metadata_only_features_without_transfer_params() {
+    let rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    // The same CPU-only item sent as `kwargs_data` has no encoder input either.
+    let mut as_kwargs = rendered.clone();
+    let features = &mut as_kwargs["features"];
+    features["kwargs_data"] = features["mm_metadata"].take();
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+    let (chat, _engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-without-transfer",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |_| {},
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+    let mut app = multimodal_generate_app(chat);
+
+    // Like Python, only a JSON `true` requests remote prefill.
+    for (rendered, kv_transfer_params) in [&rendered, &as_kwargs].into_iter().flat_map(|rendered| {
+        [
+            None,
+            Some(json!({"do_remote_prefill": false})),
+            Some(json!({"do_remote_prefill": "true"})),
+        ]
+        .map(|params| (rendered, params))
+    }) {
+        let mut request = rendered.clone();
+        if let Some(kv_transfer_params) = kv_transfer_params {
+            request["kv_transfer_params"] = kv_transfer_params;
+        }
+        let (status, json) = post_json(&mut app, "/inference/v1/generate", request).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["error"]["param"], "ec_transfer_params");
+        assert_eq!(
+            json["error"]["message"],
+            "metadata-only multimodal items require ec_transfer_params or kv_transfer_params with do_remote_prefill=true"
+        );
+    }
+}
+
+/// Remote prefill KV covers metadata-only items only on an engine that both
+/// receives KV and accepts missing embeddings. An EC-only consumer accepts
+/// missing embeddings but receives no KV; a language-model-only KV consumer
+/// receives KV but does not accept missing embeddings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_remote_prefill_metadata_only_features_without_a_multimodal_kv_consumer() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    rendered["kv_transfer_params"] = json!({"do_remote_prefill": true});
+
+    for (engine_id, allow_missing_mm_embeddings, is_kv_consumer) in [
+        ("engine-generate-metadata-only-ec-consumer", true, false),
+        (
+            "engine-generate-metadata-only-text-kv-consumer",
+            false,
+            true,
+        ),
+        ("engine-generate-metadata-only-no-consumer", false, false),
+    ] {
+        let mut ready = default_ready_response();
+        ready.allow_missing_mm_embeddings = allow_missing_mm_embeddings;
+        ready.is_kv_consumer = is_kv_consumer;
+        let (chat, _engine_task) = test_models_with_ready_engine_outputs_and_backend(
+            engine_id.as_bytes().to_vec(),
+            ready,
+            |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+            |_| {},
+            Arc::new(FakeChatBackend::with_multimodal_model_info(
+                qwen_multimodal_model_info(),
+            )),
+        )
+        .await;
+
+        let (status, json) = post_json(
+            &mut multimodal_generate_app(chat),
+            "/inference/v1/generate",
+            rendered.clone(),
+        )
+        .await;
+
+        let case = format!("{allow_missing_mm_embeddings} {is_kv_consumer}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {json}");
+        assert_eq!(json["error"]["param"], "kv_transfer_params", "{case}");
+        assert_eq!(
+            json["error"]["message"],
+            "Metadata-only remote prefill requires a multimodal KV consumer.",
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_accepts_metadata_only_features_with_remote_prefill_on_a_kv_consumer() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    let kv_transfer_params = json!({"do_remote_prefill": true, "remote_block_ids": [1, 2]});
+    rendered["kv_transfer_params"] = kv_transfer_params.clone();
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+    ready.is_kv_consumer = true;
+
+    let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-remote-prefill",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        move |request| {
+            let features = request.mm_features.as_ref().expect("multimodal features");
+            assert_eq!(features.len(), 1);
+            assert!(features[0].is_metadata_only);
+            let data = features[0].data.as_ref().expect("feature data");
+            assert_eq!(data.keys().collect::<Vec<_>>(), ["image_grid_thw"]);
+            let extra_args = request
+                .sampling_params
+                .as_ref()
+                .and_then(|params| params.extra_args.as_ref())
+                .expect("extra args");
+            assert_eq!(extra_args["kv_transfer_params"], kv_transfer_params);
+            assert!(!extra_args.contains_key("ec_transfer_params"));
+        },
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_accepts_metadata_only_features_with_ec_transfer_params() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    let ec_transfer_params = json!({"do_remote_encode": false});
+    rendered["ec_transfer_params"] = ec_transfer_params.clone();
+    let placeholder = rendered["features"]["mm_placeholders"]["image"][0].clone();
+    // An EC consumer reports that it accepts features without encoder inputs.
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+
+    let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-with-ec",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        move |request| {
+            let features = request.mm_features.as_ref().expect("multimodal features");
+            assert_eq!(features.len(), 1);
+            assert_eq!(features[0].identifier, "uuid:image-1");
+            assert_eq!(
+                features[0].mm_position.offset as u64,
+                placeholder["offset"].as_u64().unwrap()
+            );
+            assert!(features[0].is_metadata_only);
+            let data = features[0].data.as_ref().expect("feature data");
+            assert_eq!(data.keys().collect::<Vec<_>>(), ["image_grid_thw"]);
+            let extra_args = request
+                .sampling_params
+                .as_ref()
+                .and_then(|params| params.extra_args.as_ref())
+                .expect("extra args");
+            assert_eq!(extra_args["ec_transfer_params"], ec_transfer_params);
+        },
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+}
+
+/// A language-model-only decode server has no multimodal processor; on a
+/// KV consumer it still takes items whose embeddings arrive by transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_accepts_remote_prefill_metadata_only_features_without_a_processor() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    rendered["kv_transfer_params"] = json!({"do_remote_prefill": true});
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+    ready.is_kv_consumer = true;
+
+    let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-language-model-only",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |request| {
+            let features = request.mm_features.as_ref().expect("multimodal features");
+            assert_eq!(features.len(), 1);
+            assert!(features[0].is_metadata_only);
+        },
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+}
+
+/// Without a processor, an engine that does not accept missing embeddings
+/// still rejects metadata-only features, even with EC transfer params.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_metadata_only_features_without_a_processor_or_consumer_role() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    rendered["ec_transfer_params"] = json!({"do_remote_encode": false});
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-no-processor",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "features");
 }
 
 /// A client `uuid` spelled like another item's content hash gets a different
@@ -6589,6 +8108,165 @@ async fn render_chat_mm_cache_keys_keep_uuids_apart_from_content_hashes() {
     // A `uuid` that already carries a tag is tagged again, never trusted.
     let uuid_key = image_key(render_image_chat(Some("none"), Some(&content_key)).await);
     assert_eq!(uuid_key, format!("uuid:{content_key}"));
+}
+
+async fn test_shm_chat_app<F>(
+    script: F,
+) -> (
+    axum::Router,
+    Arc<vllm_chat::multimodal::MmProcessorCache>,
+    MockEngineTask,
+)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            data_buffer_size: 64 << 20,
+            max_object_size: 16 << 20,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+    let state_cache = cache.clone();
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+        move |mut state| {
+            state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
+            state
+        },
+        script,
+    )
+    .await;
+    let app = build_router_with_gates(
+        state,
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+    (app, cache, engine_task)
+}
+
+/// Render on the engine-backed server returns tensors even with the shm
+/// processor cache: its handles are only readable by the engine's workers,
+/// and nothing would consume them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_chat_bypasses_shm_processor_cache() {
+    use base64::Engine as _;
+
+    let (mut app, cache, engine_task) = test_shm_chat_app(|_, _| boxed_test_future(async {})).await;
+
+    let (status, rendered) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe "},
+                {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}, "uuid": "image-1"}
+            ]}],
+            "max_completion_tokens": 8
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    let kwargs_data = rendered["features"]["kwargs_data"]["image"][0]
+        .as_str()
+        .expect("kwargs_data string");
+    let item = crate::mm_wire::decode_kwargs(
+        &base64::engine::general_purpose::STANDARD.decode(kwargs_data).expect("base64"),
+    )
+    .expect("decode kwargs");
+    assert!(item.contains_key("pixel_values"), "{:?}", item.keys());
+    assert_eq!(
+        cache.cached_len(),
+        0,
+        "render must not put into the shm cache"
+    );
+    engine_task.await.expect("mock engine task");
+}
+
+/// With the SHM processor cache enabled, a warm UUID-only `/v1/chat/completions`
+/// request reuses the cached SHM address without fetching/decoding, while an
+/// uncached UUID-only reference returns 400 without reaching the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400() {
+    let (mut app, cache, engine_task) = test_shm_chat_app(|dealer, push| {
+        boxed_test_future(async move {
+            let mut first_data = None;
+            for _ in 0..2 {
+                let add = recv_engine_message(dealer).await;
+                let req = decode_add_request(&add);
+                let [feature] = req.mm_features.as_deref().expect("mm_features") else {
+                    panic!("expected one mm feature");
+                };
+                assert_eq!(feature.mm_hash.as_deref(), Some("uuid:image-1"));
+                let data = feature.data.as_ref().expect("feature data");
+                match &first_data {
+                    None => {
+                        assert!(data.contains_key("address"));
+                        assert!(data.contains_key("monotonic_id"));
+                        assert!(data.contains_key("signature"));
+                        first_data = Some(data.clone());
+                    }
+                    Some(prev) => assert_eq!(data, prev, "UUID-only hit must reuse SHM address"),
+                }
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(&req.request_id, default_stream_output_specs()),
+                )
+                .await;
+            }
+        })
+    })
+    .await;
+
+    let chat_req = |url: &str, uuid: &str| {
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "stream": false,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe "},
+                {"type": "image_url", "image_url": {"url": url}, "uuid": uuid}
+            ]}]
+        })
+    };
+
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        chat_req(TINY_PNG_DATA_URI, "image-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(cache.is_cached("uuid:image-1"));
+
+    let (status, body) = post_json(&mut app, "/v1/chat/completions", chat_req("", "image-1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        chat_req("", "missing-uuid"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Cache miss for image at index 0 but data is not provided."),
+        "{body}"
+    );
+
+    engine_task.await.expect("mock engine task");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6711,7 +8389,7 @@ async fn non_stream_chat_rejects_invalid_media_as_bad_request() {
     expect_test::expect![[r#"
         400 BadRequestError: base64 decode error: Invalid symbol 32, offset 3.
         400 BadRequestError: image decode error: The image format could not be determined
-        400 BadRequestError: unsupported media scheme: file"#]]
+        400 BadRequestError: local media path is not allowed: /etc/hosts"#]]
     .assert_eq(&rendered.join("\n"));
 }
 
@@ -7716,6 +9394,364 @@ async fn health_endpoint_returns_503_after_engine_core_dead_sentinel() {
     engine_task.await.expect("mock engine task");
 }
 
+/// The status and JSON body of a `/health_generate` call; `None` for an empty
+/// body.
+async fn health_generate(
+    app: &axum::Router,
+    query: &str,
+) -> (StatusCode, Option<serde_json::Value>) {
+    let response = app
+        .clone()
+        .call(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/health_generate{query}"))
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let body = (!body.is_empty()).then(|| serde_json::from_slice(&body).expect("json body"));
+    (status, body)
+}
+
+/// Receive one `check_health_generate` utility call and return its call ID.
+async fn recv_health_generate_call(dealer: &mut DealerSocket) -> u64 {
+    let utility = recv_engine_message(dealer).await;
+    let payload = decode_value(&utility[1]).expect("decode utility payload");
+    let array = payload.as_array().expect("utility payload array");
+    assert_eq!(array[2], Value::from("check_health_generate"));
+    assert_eq!(array[3], Value::Array(vec![]));
+    array[1].as_u64().expect("call id")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_returns_ok_when_the_engine_can_run_the_model() {
+    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            for state in ["ok", "busy"] {
+                let call_id = recv_health_generate_call(dealer).await;
+                send_outputs(push, utility_outputs(call_id, utility_result_value(state))).await;
+            }
+        })
+    })
+    .await;
+
+    for _ in 0..2 {
+        assert_eq!(health_generate(&app, "").await, (StatusCode::OK, None));
+    }
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_reports_a_sleeping_engine() {
+    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            let call_id = recv_health_generate_call(dealer).await;
+            send_outputs(
+                push,
+                utility_outputs(call_id, utility_result_value("sleeping")),
+            )
+            .await;
+        })
+    })
+    .await;
+
+    assert_eq!(
+        health_generate(&app, "").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(json!({
+                "status": "not_ready",
+                "reason": "sleeping",
+                "message": "Engine is sleeping or paused (engine ranks: [0])",
+                "engine_ranks": [0],
+            }))
+        )
+    );
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_reports_a_failed_probe() {
+    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            let call_id = recv_health_generate_call(dealer).await;
+            let output = UtilityCallOutput {
+                output: UtilityOutput {
+                    call_id: call_id.into(),
+                    failure_message: Some("Forward probe failed on worker 0".to_owned()),
+                    result: None,
+                },
+                ..Default::default()
+            };
+            send_outputs(push, output.into()).await;
+        })
+    })
+    .await;
+
+    let (status, body) = health_generate(&app, "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let body = body.expect("json body");
+    assert_eq!(body["reason"], "probe_failed");
+    assert_eq!(body["message"], "Health check failed (engine ranks: [0])");
+    assert_eq!(body["engine_ranks"], json!([0]));
+    let error = body["error"].as_str().expect("error string");
+    assert!(
+        error.contains("Forward probe failed on worker 0"),
+        "{error}"
+    );
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_reports_a_probe_timeout() {
+    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, _push| {
+        boxed_test_future(async move {
+            // Never answered.
+            recv_health_generate_call(dealer).await;
+        })
+    })
+    .await;
+
+    assert_eq!(
+        health_generate(&app, "?timeout_s=0.05").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(json!({
+                "status": "not_ready",
+                "reason": "probe_timeout",
+                "message": "Health check timed out after 0.05s (engine ranks: [0])",
+                "engine_ranks": [0],
+                "timeout_s": 0.05,
+            }))
+        )
+    );
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_rejects_a_non_positive_timeout() {
+    let (app, engine_task) =
+        test_admin_app_with_engine_script(|_dealer, _push| boxed_test_future(async move {})).await;
+
+    for timeout in ["0", "-1", "nan"] {
+        let (status, body) = health_generate(&app, &format!("?timeout_s={timeout}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{timeout}");
+        assert_eq!(
+            body.expect("json body")["error"]["param"],
+            "query.timeout_s",
+            "{timeout}"
+        );
+    }
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test]
+async fn render_server_health_generate_is_ready_and_validates_its_query() {
+    let app = test_render_app();
+    assert_eq!(
+        health_generate(&app, "?timeout_s=1").await,
+        (StatusCode::OK, None)
+    );
+    let (status, body) = health_generate(&app, "?timeout_s=0").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body.expect("json body")["error"]["param"],
+        "query.timeout_s"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn render_server_metrics_count_render_requests_by_status() {
+    async fn scrape(app: &mut axum::Router) -> String {
+        let response = app
+            .call(Request::builder().uri("/metrics").body(Body::empty()).expect("build request"))
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        String::from_utf8(body.to_vec()).expect("utf8 body")
+    }
+
+    let mut app = test_render_app();
+    let uri = "/v1/chat/completions/render";
+    let before = scrape(&mut app).await;
+    let message = json!([{"role": "user", "content": "hello"}]);
+    let (status, json) = post_json(
+        &mut app,
+        uri,
+        json!({"model": "render-model", "messages": message}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let (status, json) = post_json(
+        &mut app,
+        uri,
+        json!({"model": "unknown-model", "messages": message}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+    let after = scrape(&mut app).await;
+
+    let delta = |metric: &str, labels: &str| metric_delta(&before, &after, metric, Some(labels));
+    for (status, expected) in [("2xx", 1.0), ("4xx", 1.0), ("5xx", 0.0)] {
+        let labels = format!("method=\"POST\",status=\"{status}\",handler=\"{uri}\"");
+        assert_eq!(delta("http_requests_total", &labels), expected, "{status}");
+    }
+    assert_eq!(
+        delta(
+            "http_request_duration_seconds_count",
+            &format!("method=\"POST\",handler=\"{uri}\"")
+        ),
+        2.0
+    );
+    // Like Python, scrapes are not counted.
+    assert_eq!(delta("http_requests_total", "handler=\"/metrics\""), 0.0);
+}
+
+/// Like Python's `OnlineRenderer`, every successful chat, Messages and
+/// completions render records `vllm:request_render_duration_seconds` once, on
+/// the render server and on the engine-backed server alike; a batched
+/// completions render counts once, and a Responses render or a failed render,
+/// including a prompt over the context window, records nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_routes_record_render_duration() {
+    let render_app = build_render_router(Arc::new(RenderState {
+        served_model_names: ServedModelNames::new(vec!["render-duration-model".to_string()]),
+        ..test_render_state(Some(128))
+    }));
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-render-duration",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let serve_app = build_router_with_gates(
+        Arc::new(AppState::new(
+            vec!["render-duration-serve".to_string()],
+            chat.with_served_model_name("render-duration-serve"),
+        )),
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+
+    let messages = json!([{"role": "user", "content": "hello"}]);
+    // Over both context windows: 128 on the render server, the mock engine's
+    // on the engine-backed server.
+    let too_long = json!([{
+        "role": "user",
+        "content": "x".repeat(DEFAULT_MOCK_MAX_MODEL_LEN as usize),
+    }]);
+    for (mut app, model) in [
+        (render_app, "render-duration-model"),
+        (serve_app, "render-duration-serve"),
+    ] {
+        for (uri, body, expected_status, expected) in [
+            (
+                "/v1/chat/completions/render",
+                json!({"model": model, "messages": messages}),
+                StatusCode::OK,
+                [1.0, 0.0],
+            ),
+            (
+                "/v1/messages/render",
+                json!({"model": model, "messages": messages, "max_tokens": 8}),
+                StatusCode::OK,
+                [1.0, 0.0],
+            ),
+            (
+                "/v1/completions/render",
+                json!({"model": model, "prompt": ["hello", "world"]}),
+                StatusCode::OK,
+                [0.0, 1.0],
+            ),
+            (
+                "/v1/responses/render",
+                json!({"model": model, "input": "hello"}),
+                StatusCode::OK,
+                [0.0, 0.0],
+            ),
+            // The fake renderer cannot render a request chat template.
+            (
+                "/v1/chat/completions/render",
+                json!({"model": model, "messages": messages, "chat_template": "{{ messages }}"}),
+                StatusCode::BAD_REQUEST,
+                [0.0, 0.0],
+            ),
+            (
+                "/v1/chat/completions/render",
+                json!({"model": model, "messages": too_long}),
+                StatusCode::BAD_REQUEST,
+                [0.0, 0.0],
+            ),
+            (
+                "/v1/messages/render",
+                json!({"model": model, "messages": too_long, "max_tokens": 8}),
+                StatusCode::BAD_REQUEST,
+                [0.0, 0.0],
+            ),
+        ] {
+            let before = METRICS.render().unwrap();
+            let (status, json) = post_json(&mut app, uri, body).await;
+            assert_eq!(status, expected_status, "{model} {uri}: {json}");
+            let after = METRICS.render().unwrap();
+            let recorded = ["chat", "completion"].map(|request_type| {
+                metric_delta(
+                    &before,
+                    &after,
+                    "vllm:request_render_duration_seconds_count",
+                    Some(&format!(
+                        "model_name=\"{model}\",request_type=\"{request_type}\""
+                    )),
+                )
+            });
+            assert_eq!(recorded, expected, "{model} {uri} {expected_status}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_reports_a_dead_engine() {
+    let (app, state, engine_task) = test_health_app_with_engine_script(|push| {
+        boxed_test_future(async move {
+            push.send(ZmqMessage::from(ENGINE_CORE_DEAD_SENTINEL.to_vec()))
+                .await
+                .expect("send sentinel");
+        })
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.engine_core_client().is_healthy() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("wait for unhealthy client");
+
+    assert_eq!(
+        health_generate(&app, "").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(json!({"status": "not_ready", "reason": "engine_dead"}))
+        )
+    );
+    engine_task.await.expect("mock engine task");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn load_endpoint_resets_when_stream_response_is_dropped() {
@@ -7861,15 +9897,26 @@ async fn engine_request_errors_map_to_http_status() {
         message: "Invalid structured outputs: Grammar error: bad".to_string(),
         retryable: false,
     };
-    for (error, status, error_type) in [
+    for (error, status, openai_error_type, anthropic_error_type) in [
         (
             paused,
             StatusCode::SERVICE_UNAVAILABLE,
             "ServiceUnavailableError",
+            "overloaded_error",
         ),
-        (invalid, StatusCode::BAD_REQUEST, "BadRequestError"),
+        (
+            invalid,
+            StatusCode::BAD_REQUEST,
+            "BadRequestError",
+            "invalid_request_error",
+        ),
     ] {
         let cases = [
+            (
+                "/v1/messages",
+                json!({"model": model, "messages": messages, "max_tokens": 10}),
+                status,
+            ),
             (
                 "/v1/completions",
                 json!({"model": model, "prompt": "hello"}),
@@ -7969,12 +10016,20 @@ async fn engine_request_errors_map_to_http_status() {
             let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
             engine_task.await.expect("mock engine task");
             let text = String::from_utf8(body.to_vec()).expect("utf8 body");
-            assert!(
-                text.contains(&format!("\"type\":\"{error_type}\""))
-                    && text.contains(&format!("\"code\":{}", status.as_u16()))
-                    && text.contains(&error.message),
-                "{uri} {request}: {text}"
-            );
+            if uri == "/v1/messages" {
+                let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(
+                    body,
+                    json!({"type": "error", "error": {"type": anthropic_error_type, "message": error.message}})
+                );
+            } else {
+                assert!(
+                    text.contains(&format!("\"type\":\"{openai_error_type}\""))
+                        && text.contains(&format!("\"code\":{}", status.as_u16()))
+                        && text.contains(&error.message),
+                    "{uri} {request}: {text}"
+                );
+            }
             // Like Python, an echoed prompt does not precede the error of the
             // update it belongs to.
             if uri == "/v1/completions" && request["stream"] == true {
@@ -8834,13 +10889,19 @@ async fn non_stream_completions_include_logprobs() {
     assert_eq!(json["choices"][0]["logprobs"]["tokens"], json!(["h", "i"]));
     assert_eq!(
         json["choices"][0]["logprobs"]["token_logprobs"],
-        json!([-0.1, -0.1])
+        json!([widened(-0.1), widened(-0.1)])
     );
     assert_eq!(json["choices"][0]["logprobs"]["text_offset"], json!([0, 1]));
     assert_eq!(
         json["choices"][0]["logprobs"]["top_logprobs"][0],
-        json!({"h": -0.1, "H": -0.2})
+        json!({"h": widened(-0.1), "H": widened(-0.2)})
     );
+}
+
+/// A mock engine's fp32 logprob as the server writes it: its float64 widening,
+/// as Python does.
+fn widened(logprob: f32) -> f64 {
+    f64::from(logprob)
 }
 
 /// Send one request with output logprobs to an app whose server-wide
@@ -9112,7 +11173,16 @@ async fn non_stream_completions_include_prompt_logprobs() {
     );
     assert_eq!(
         json["choices"][0]["logprobs"]["token_logprobs"],
-        json!([null, -0.3, -0.4, -0.45, -0.5, -0.1, -0.1, -0.1])
+        json!([
+            null,
+            widened(-0.3),
+            widened(-0.4),
+            widened(-0.45),
+            widened(-0.5),
+            widened(-0.1),
+            widened(-0.1),
+            widened(-0.1)
+        ])
     );
     assert_eq!(
         json["choices"][0]["prompt_logprobs"][0],
@@ -9121,8 +11191,8 @@ async fn non_stream_completions_include_prompt_logprobs() {
     assert_eq!(
         json["choices"][0]["prompt_logprobs"][1],
         json!({
-            "97": {"logprob": -0.5, "rank": 1, "decoded_token": "a"},
-            "101": {"logprob": -0.3, "rank": 1, "decoded_token": "e"},
+            "97": {"logprob": widened(-0.5), "rank": 1, "decoded_token": "a"},
+            "101": {"logprob": widened(-0.3), "rank": 1, "decoded_token": "e"},
         })
     );
 }
@@ -9267,7 +11337,7 @@ async fn chat_completions_reject_request_body_above_configured_limit() {
         .await
         .expect("call app");
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("length limit exceeded"), "{body}");
@@ -9315,6 +11385,126 @@ async fn chat_completions_accept_request_body_above_default_limit_when_unlimited
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     engine_task.await.expect("mock engine task");
+}
+
+/// Compress `body` with the `Content-Encoding` coding `encoding`.
+async fn encode_request_body(encoding: &str, body: &[u8]) -> Vec<u8> {
+    use async_compression::tokio::bufread::{BrotliEncoder, GzipEncoder, ZlibEncoder, ZstdEncoder};
+    use tokio::io::AsyncReadExt as _;
+
+    let mut encoded = Vec::new();
+    let read = match encoding {
+        "gzip" => GzipEncoder::new(body).read_to_end(&mut encoded).await,
+        // HTTP `deflate` is the zlib format (RFC 9110).
+        "deflate" => ZlibEncoder::new(body).read_to_end(&mut encoded).await,
+        "br" => BrotliEncoder::new(body).read_to_end(&mut encoded).await,
+        "zstd" => ZstdEncoder::new(body).read_to_end(&mut encoded).await,
+        _ => panic!("unknown encoding {encoding}"),
+    };
+    read.expect("encode request body");
+    encoded
+}
+
+async fn post_encoded(
+    app: &mut axum::Router,
+    uri: &str,
+    encoding: &str,
+    body: Vec<u8>,
+) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("content-encoding", encoding)
+                .body(Body::from(body))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    (status, headers, json)
+}
+
+/// A compressed body reaches the handler as the same JSON as a plain one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn tokenize_decodes_compressed_request_bodies() {
+    let (mut app, _engine_task) = test_app().await;
+    let request = json!({ "model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "Hello world" });
+    let (status, plain) = post_json(&mut app, "/tokenize", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+
+    for encoding in ["gzip", "deflate", "br", "zstd", "identity"] {
+        let body = request.to_string().into_bytes();
+        let body = match encoding {
+            "identity" => body,
+            _ => encode_request_body(encoding, &body).await,
+        };
+        let (status, _, decoded) = post_encoded(&mut app, "/tokenize", encoding, body).await;
+        assert_eq!((status, &decoded), (StatusCode::OK, &plain), "{encoding}");
+    }
+}
+
+/// The request body limit caps both the decoded body and the encoded bytes,
+/// including encoded bytes that decode to nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn request_body_limit_caps_encoded_and_decoded_bytes() {
+    const LIMIT: usize = 1024;
+    let (chat, _engine_task) = test_chat_with_engine_outputs(
+        b"engine-openai-encoded-body-limit",
+        default_stream_output_specs(),
+    )
+    .await;
+    let mut app = build_router(Arc::new(
+        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat).with_api_server_options(
+            ApiServerOptions {
+                request_body_limit_bytes: Some(LIMIT),
+                ..Default::default()
+            },
+        ),
+    ));
+    let tokenize = |prompt: String| {
+        json!({ "model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": prompt })
+            .to_string()
+            .into_bytes()
+    };
+
+    let small = encode_request_body("zstd", &tokenize("hello".to_string())).await;
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "zstd", small.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let decoded_over = encode_request_body("zstd", &tokenize("a".repeat(LIMIT))).await;
+    assert!(decoded_over.len() < LIMIT);
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "zstd", decoded_over).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+
+    // A zstd skippable frame (magic 0x184D2A5?, little-endian length, payload)
+    // decodes to no output, so only the encoded cap rejects it.
+    let mut encoded_over = small;
+    encoded_over.extend_from_slice(&0x184D_2A50_u32.to_le_bytes());
+    encoded_over.extend_from_slice(&(LIMIT as u32).to_le_bytes());
+    encoded_over.extend(std::iter::repeat_n(0, LIMIT));
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "zstd", encoded_over).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    expect_test::expect![[r#"{"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"Payload Too Large","param":null,"code":413}}"#]].assert_eq(&body.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn request_body_with_malformed_encoding_is_rejected() {
+    let (mut app, _engine_task) = test_app().await;
+    let request = json!({ "model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hi" }).to_string();
+
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "gzip", request.into_bytes()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    expect_test::expect![[r#"{"error":{"message":"Failed to buffer the request body: Invalid gzip header","type":"Bad Request","param":null,"code":400}}"#]].assert_eq(&body.to_string());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10794,24 +12984,36 @@ async fn completions_echo_stream_reports_prompt_logprobs() {
                         "token_id:108",
                         "token_id:111"
                     ],
-                    [null, -0.3, -0.4, -0.45, -0.5],
+                    [
+                        null,
+                        widened(-0.3),
+                        widened(-0.4),
+                        widened(-0.45),
+                        widened(-0.5)
+                    ],
                     null,
                     [0, 12, 24, 36, 48],
                 ]),
-                json!(["h", ["token_id:104"], [-0.1], {"token_id:104": -0.1, "token_id:72": -0.2}, [60]]),
-                json!(["i", ["token_id:105"], [-0.1], {"token_id:105": -0.1, "token_id:73": -0.2}, [72]]),
+                json!(["h", ["token_id:104"], [widened(-0.1)], {"token_id:104": widened(-0.1), "token_id:72": widened(-0.2)}, [60]]),
+                json!(["i", ["token_id:105"], [widened(-0.1)], {"token_id:105": widened(-0.1), "token_id:73": widened(-0.2)}, [72]]),
             ]
         } else {
             [
                 json!([
                     "hello",
                     ["h", "e", "l", "l", "o"],
-                    [null, -0.3, -0.4, -0.45, -0.5],
+                    [
+                        null,
+                        widened(-0.3),
+                        widened(-0.4),
+                        widened(-0.45),
+                        widened(-0.5)
+                    ],
                     null,
                     [0, 1, 2, 3, 4],
                 ]),
-                json!(["h", ["h"], [-0.1], {"h": -0.1, "H": -0.2}, [5]]),
-                json!(["i", ["i"], [-0.1], {"i": -0.1, "I": -0.2}, [6]]),
+                json!(["h", ["h"], [widened(-0.1)], {"h": widened(-0.1), "H": widened(-0.2)}, [5]]),
+                json!(["i", ["i"], [widened(-0.1)], {"i": widened(-0.1), "I": widened(-0.2)}, [6]]),
             ]
         };
         assert_eq!(choices, expected, "{text}");
@@ -11483,6 +13685,110 @@ async fn reset_mm_cache_route_sends_expected_utility_call() {
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert!(body.is_empty());
+    engine_task.await.expect("mock engine task");
+}
+
+/// `/reset_mm_cache` must also clear the frontend-side (P0) shm cache, so
+/// both sides of the cache stay in sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn reset_mm_cache_route_clears_shm_processor_cache() {
+    use llm_multimodal::{Modality, PromptReplacement};
+
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            data_buffer_size: 1 << 20,
+            max_object_size: 1 << 17,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+    let item: MmKwargsItem = [(
+        "image_grid_thw".to_string(),
+        MmFieldElem {
+            data: Some(MmKwargValue::List(vec![
+                MmKwargValue::Int(1),
+                MmKwargValue::Int(2),
+                MmKwargValue::Int(3),
+            ])),
+            field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
+        },
+    )]
+    .into_iter()
+    .collect();
+    let replacement = Arc::new(PromptReplacement::repeated(
+        Modality::Image,
+        "<image>",
+        1,
+        2,
+    ));
+    let cached_replacement = Arc::downgrade(&replacement);
+    let stored = cache
+        .put_or_inline(
+            "mm-hash-0",
+            vllm_chat::multimodal::MmCacheItem {
+                data: item,
+                replacement,
+            },
+            std::num::NonZeroUsize::MIN,
+        )
+        .data;
+    assert!(
+        stored.contains_key("address"),
+        "item should be stored in shm"
+    );
+    assert!(cache.is_cached("mm-hash-0"));
+
+    let state_cache = cache.clone();
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
+        Arc::new(FakeChatBackend::new()),
+        move |mut state| {
+            state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
+            state
+        },
+        |dealer, push| {
+            boxed_test_future(async move {
+                let utility = recv_engine_message(dealer).await;
+                assert_eq!(utility[0].as_ref(), &[0x03]);
+
+                let payload = decode_value(&utility[1]).expect("decode utility payload");
+                let array = payload.as_array().expect("utility payload array");
+                let call_id = array[1].as_u64().expect("call id");
+
+                assert_eq!(array[2], Value::from("reset_mm_cache"));
+                assert_eq!(array[3], Value::Array(Vec::new()));
+
+                send_outputs(push, utility_outputs(call_id, utility_none_result())).await;
+            })
+        },
+    )
+    .await;
+    let mut app = build_router_with_gates(
+        state,
+        RouteGates {
+            dev_mode: true,
+            ..RouteGates::default()
+        },
+    );
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/reset_mm_cache")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(!cache.is_cached("mm-hash-0"), "shm cache should be cleared");
+    assert!(cached_replacement.upgrade().is_none());
     engine_task.await.expect("mock engine task");
 }
 
@@ -12666,6 +14972,16 @@ impl Llm for UnavailableLlm {
         self.readiness.subscribe()
     }
 
+    async fn check_health_generate(
+        &self,
+        _timeout: std::time::Duration,
+    ) -> Result<(), vllm_llm::NotReady> {
+        Err(vllm_llm::NotReady::ProbeFailed {
+            engine_ranks: vec![0],
+            error: "no engine can take the request".to_string(),
+        })
+    }
+
     async fn generate_n(
         &self,
         _request: GenerateRequest,
@@ -12692,15 +15008,17 @@ fn test_llm_info() -> LlmInfo {
         model_dtype: None,
         supports_lora: true,
         allow_missing_mm_embeddings: false,
+        is_kv_consumer: false,
+        writes_aux_objects: false,
         vllm_version: "test".to_string(),
-        fingerprint: LlmFingerprint {
+        fingerprint: Some(LlmFingerprint {
             vllm_version: "test".to_string(),
             config_hash: None,
             tensor_parallel_size: 1,
             pipeline_parallel_size: 1,
             data_parallel_size: 1,
             enable_expert_parallel: false,
-        },
+        }),
     }
 }
 
@@ -12737,6 +15055,13 @@ impl Llm for StreamErrorLlm {
 
     fn subscribe_readiness(&self) -> tokio::sync::watch::Receiver<bool> {
         self.health.subscribe()
+    }
+
+    async fn check_health_generate(
+        &self,
+        _timeout: std::time::Duration,
+    ) -> Result<(), vllm_llm::NotReady> {
+        Ok(())
     }
 
     async fn generate_n(
@@ -12912,6 +15237,12 @@ async fn llm_without_engine_core_serves_generation_routes_only() {
         .await
         .expect("call app");
     assert_eq!(response.status(), StatusCode::OK);
+
+    // Generation readiness is the `Llm`'s to answer.
+    let (status, body) = health_generate(&app, "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let body = body.expect("json body");
+    assert_eq!(body["reason"], "probe_failed");
 
     // Generation goes through the `Llm`, and its unavailability maps to 503.
     let (status, body) = post_json(
@@ -13604,13 +15935,23 @@ async fn post_json(
     uri: &str,
     body: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
+    post_json_text(app, uri, body.to_string()).await
+}
+
+/// Like [`post_json`], for a body a `serde_json::Value` cannot hold, such as
+/// one with a duplicate key.
+async fn post_json_text(
+    app: &mut axum::Router,
+    uri: &str,
+    body: String,
+) -> (StatusCode, serde_json::Value) {
     let response = app
         .call(
             Request::builder()
                 .method("POST")
                 .uri(uri)
                 .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
+                .body(Body::from(body))
                 .expect("build request"),
         )
         .await
@@ -13698,6 +16039,47 @@ async fn responses_input_audio_without_format_names_the_field() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     let message = json["error"]["message"].as_str().expect("error message");
     assert!(message.contains("missing field `format`"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn tokenize_accepts_loaded_lora_models() {
+    let mut ready = default_ready_response();
+    ready.supports_lora = true;
+    ready.max_loras = 4;
+    let (state, _engine_task) =
+        test_admin_state_with_ready_and_engine_script(ready, add_lora_script(true, |_| {})).await;
+    let adapter = LoraModulePath {
+        name: "alice".to_string(),
+        path: "/adapters/alice".to_string(),
+        base_model_name: None,
+        is_3d_lora_weight: false,
+    };
+    state.load_static_lora(&adapter).await.expect("load static lora");
+    let mut app = build_router(state);
+
+    // Python checks the adapter name and still tokenizes with the base
+    // model's tokenizer, so each response equals the base-model one.
+    let requests = [
+        ("/tokenize", json!({ "prompt": "hello" })),
+        (
+            "/tokenize",
+            json!({ "messages": [{ "role": "user", "content": "hello" }] }),
+        ),
+        ("/detokenize", json!({ "tokens": [72] })),
+    ];
+    for (uri, body) in requests {
+        let (base_status, base_json) = post_json(&mut app, uri, body.clone()).await;
+        let mut lora_body = body;
+        lora_body["model"] = json!("alice");
+        let (lora_status, lora_json) = post_json(&mut app, uri, lora_body).await;
+        assert_eq!(
+            (base_status, lora_status),
+            (StatusCode::OK, StatusCode::OK),
+            "{uri}"
+        );
+        assert_eq!(lora_json, base_json, "{uri}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13933,12 +16315,13 @@ async fn tokenize_allows_prompts_at_or_above_max_model_len() {
     assert_eq!(chat_json["max_model_len"], 4);
 }
 
-/// Like Python's `TokenizeParams` check, chat and completions reject a
-/// requested output budget above the context window before submitting. The
-/// mock engine answers the first request, so a submitted one returns 200.
+/// Like Python's `TokenizeParams` check, chat, completions and responses
+/// reject a requested output budget above the context window before
+/// submitting. The mock engine answers the first request, so a submitted one
+/// returns 200.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn chat_and_completions_reject_max_tokens_above_max_model_len() {
+async fn openai_routes_reject_max_tokens_above_max_model_len() {
     let (mut app, _engine_task) = test_app_with_engine_handle().await;
     let max_tokens = DEFAULT_MOCK_MAX_MODEL_LEN + 1;
 
@@ -13964,6 +16347,10 @@ async fn chat_and_completions_reject_max_tokens_above_max_model_len() {
             "/v1/completions",
             json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hello", "max_tokens": max_tokens}),
         ),
+        (
+            "/v1/responses",
+            json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "input": "hello", "max_output_tokens": max_tokens}),
+        ),
     ] {
         let (status, json) = post_json(&mut app, uri, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {json}");
@@ -13972,7 +16359,8 @@ async fn chat_and_completions_reject_max_tokens_above_max_model_len() {
     expect_test::expect![[r#"
         {"error":{"message":"max_completion_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_completion_tokens","code":400}}
         {"error":{"message":"max_completion_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_completion_tokens","code":400}}
-        {"error":{"message":"max_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_tokens","code":400}}"#]].assert_eq(&errors.join("\n"));
+        {"error":{"message":"max_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_tokens","code":400}}
+        {"error":{"message":"max_output_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_output_tokens","code":400}}"#]].assert_eq(&errors.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14178,6 +16566,63 @@ async fn tokenize_chat_continue_final_vs_new_assistant_differs() {
     let continue_len = continue_final["tokens"].as_array().unwrap().len();
     let new_len = new_assistant["tokens"].as_array().unwrap().len();
     assert!(new_len > continue_len);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn tokenize_chat_replays_assistant_refusal_as_its_text() {
+    let (mut app, _engine_task) = test_app().await;
+    let mut tokenize = async |assistant: serde_json::Value| {
+        post_json(
+            &mut app,
+            "/tokenize",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [
+                    {"role": "user", "content": "Can you share private details?"},
+                    assistant,
+                    {"role": "user", "content": "What alternative did you suggest?"},
+                ],
+            }),
+        )
+        .await
+    };
+    let refusal = "I cannot provide private details, but can suggest public sources.";
+    let (status, as_text) = tokenize(json!({"role": "assistant", "content": refusal})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, without_refusal) = tokenize(json!({"role": "assistant", "content": null})).await;
+
+    for (assistant, expected) in [
+        (json!({"role": "assistant", "refusal": refusal}), &as_text),
+        (
+            json!({"role": "assistant", "content": null, "refusal": refusal}),
+            &as_text,
+        ),
+        (
+            json!({"role": "assistant", "content": [], "refusal": refusal}),
+            &as_text,
+        ),
+        (
+            json!({"role": "assistant", "content": null, "refusal": ""}),
+            &without_refusal,
+        ),
+        (
+            json!({"role": "assistant", "content": null, "refusal": null}),
+            &without_refusal,
+        ),
+    ] {
+        let (status, body) = tokenize(assistant.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{assistant}");
+        assert_eq!(&body, expected, "{assistant}");
+    }
+
+    // A non-string refusal is a 400 even beside non-empty content, which Python
+    // accepts and ignores: the field's type is a string.
+    for content in [json!(null), json!("answer")] {
+        let (status, _) =
+            tokenize(json!({"role": "assistant", "content": content, "refusal": 1})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "content: {content}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14827,7 +17272,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorLogCapture {
     }
 }
 
-/// Send one good and two bad requests, and return what got logged.
+/// Send successful and failed requests and return what got logged.
 async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
     use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -14860,6 +17305,10 @@ async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
             .expect("build request"),
         chat(r#"{"model":"missing","messages":[{"role":"user","content":"hi"}]}"#),
         chat("{not json"),
+        Request::post("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from("{not json"))
+            .expect("build request"),
     ];
     for request in requests {
         let response = app.clone().oneshot(request).await.expect("call app");
@@ -14878,6 +17327,7 @@ async fn log_error_stack_logs_error_responses() {
         [
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=404 error_type=\"NotFoundError\" error=\"The model `missing` does not exist. Valid aliases: test-model.\"",
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
+            "ERROR message=Error response method=POST path=\"/v1/messages\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
         ]
     "#]].assert_debug_eq(&error_log_lines(true).await);
 }
@@ -14962,13 +17412,20 @@ where
 }
 
 /// Send one request to a fresh app whose engine replies with `output_specs`,
-/// and return the logged outputs.
-async fn output_logs_for_request(
+/// and return the successful response with the output log capture started
+/// before it. The app is returned too: dropping it can end the response
+/// stream early.
+async fn output_log_response(
     api_server_options: ApiServerOptions,
     output_specs: Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>,
     uri: &str,
     body: serde_json::Value,
-) -> String {
+) -> (
+    axum::Router,
+    axum::response::Response,
+    MockEngineTask,
+    OutputLogCapture,
+) {
     let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-log-outputs",
         output_specs,
@@ -14997,6 +17454,19 @@ async fn output_logs_for_request(
         .await
         .expect("call app");
     assert_eq!(response.status(), StatusCode::OK);
+    (app, response, engine_task, capture)
+}
+
+/// Send one request to a fresh app whose engine replies with `output_specs`,
+/// and return the logged outputs.
+async fn output_logs_for_request(
+    api_server_options: ApiServerOptions,
+    output_specs: Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>,
+    uri: &str,
+    body: serde_json::Value,
+) -> String {
+    let (_app, response, engine_task, capture) =
+        output_log_response(api_server_options, output_specs, uri, body).await;
     to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     engine_task.await.expect("mock engine task");
     capture.lines()
@@ -15078,6 +17548,32 @@ async fn log_outputs_logs_chat_text_released_at_finish_with_its_update() {
         INFO message=generated response stream="complete" output="Hello<tool_ca" finish_reason="length""#]].assert_eq(&logs);
 }
 
+/// Output a parser releases when the last update finishes belongs to that
+/// update, also when the engine fails the request instead of finishing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn log_outputs_logs_chat_text_released_at_a_stream_error_with_its_update() {
+    let mut body = chat_body(true);
+    body["tools"] = json!([{
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object"}}
+    }]);
+    let logs = output_logs_for_request(
+        log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+        vec![(
+            token_ids("Hello<tool_ca"),
+            Some(EngineCoreFinishReason::Error),
+        )],
+        "/v1/chat/completions",
+        body,
+    )
+    .await;
+
+    expect_test::expect![[r#"
+        DEBUG message=generated response details stream="delta" token_ids=[72, 101, 108, 108, 111, 60, 116, 111, 111, 108, 95, 99, 97]
+        INFO message=generated response stream="delta" output="Hello<tool_ca""#]].assert_eq(&logs);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn log_outputs_logs_chat_deltas_sent_before_a_stream_error() {
@@ -15098,6 +17594,100 @@ async fn log_outputs_logs_chat_deltas_sent_before_a_stream_error() {
         DEBUG message=generated response details stream="delta" token_ids=[33]
         INFO message=generated response stream="delta" output="!""#]]
     .assert_eq(&logs);
+}
+
+/// A client that disconnects mid-stream drops the stream outside the request
+/// span. Each update already sent is still logged on its own, under the
+/// request: the ended one with its token IDs, the one in progress without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn log_outputs_logs_stream_deltas_sent_before_a_client_disconnect() {
+    use http_body_util::BodyExt as _;
+
+    let mut messages_body = chat_body(true);
+    messages_body["max_tokens"] = json!(128);
+    let mut logs = Vec::new();
+    for (uri, body) in [
+        ("/v1/chat/completions", chat_body(true)),
+        ("/v1/messages", messages_body),
+        ("/v1/responses", json!({"input": "hello", "stream": true})),
+    ] {
+        let (_app, response, engine_task, capture) = output_log_response(
+            log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+            vec![
+                (token_ids("Hello"), None),
+                (token_ids(" world"), None),
+                (token_ids("."), Some(EngineCoreFinishReason::Length)),
+            ],
+            uri,
+            body,
+        )
+        .await;
+        // Read until the second update's text is sent, then disconnect.
+        let mut body = response.into_body();
+        loop {
+            let frame = body.frame().await.expect("stream frame").expect("frame");
+            if frame
+                .data_ref()
+                .is_some_and(|data| String::from_utf8_lossy(data).contains("world"))
+            {
+                break;
+            }
+        }
+        drop(body);
+        engine_task.await.expect("mock engine task");
+        logs.push(format!("{uri}\n{}", capture.lines()));
+    }
+
+    expect_test::expect![[r#"
+        /v1/chat/completions
+        DEBUG message=generated response details stream="delta" token_ids=[72, 101, 108, 108, 111]
+        INFO message=generated response stream="delta" output="Hello"
+        INFO message=generated response stream="delta" output=" world"
+        /v1/messages
+        DEBUG message=generated response details stream="delta" token_ids=[72, 101, 108, 108, 111]
+        INFO message=generated response stream="delta" output="Hello"
+        INFO message=generated response stream="delta" output=" world"
+        /v1/responses
+        DEBUG message=generated response details stream="delta" token_ids=[72, 101, 108, 108, 111]
+        INFO message=generated response stream="delta" output="Hello"
+        INFO message=generated response stream="delta" output=" world""#]]
+    .assert_eq(&logs.join("\n"));
+}
+
+/// One chat update can become several Responses frames: opening the message
+/// item comes before its first text delta. A client that disconnects after
+/// the opening frames never received that text, so it is not logged; the
+/// reasoning it did receive is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn log_outputs_logs_no_responses_text_whose_frame_was_not_sent() {
+    use http_body_util::BodyExt as _;
+
+    let (_app, response, engine_task, capture) = output_log_response(
+        log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+        reasoning_then_content_output_specs(),
+        "/v1/responses",
+        json!({"input": "hello", "stream": true}),
+    )
+    .await;
+    // Read until the message item is added, then disconnect before its text.
+    let mut body = response.into_body();
+    let mut items_added = 0;
+    while items_added < 2 {
+        let frame = body.frame().await.expect("stream frame").expect("frame");
+        if frame.data_ref().is_some_and(|data| {
+            String::from_utf8_lossy(data).contains("event: response.output_item.added")
+        }) {
+            items_added += 1;
+        }
+    }
+    drop(body);
+    engine_task.await.expect("mock engine task");
+
+    expect_test::expect![[r#"
+        DEBUG message=generated response details stream="delta" token_ids=[61441, 71, 114, 101, 101, 116, 46, 61442]
+        INFO message=generated response stream="delta" output="[reasoning: Greet.]""#]].assert_eq(&capture.lines());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15782,6 +18372,81 @@ async fn n_is_checked_like_python_sampling_params() {
     }
 }
 
+/// Like Python's `VLLM_MAX_COMPLETION_PROMPTS` check, a completions batch of more
+/// prompts than the server allows is a 400 before anything is submitted. A
+/// single prompt, a flat token-ID list included, is never counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn completions_prompt_batch_follows_max_completion_prompts_option() {
+    // Each mock engine answers one request; a bounded wait turns a batch that
+    // reaches it by mistake into a failure instead of a hang.
+    async fn post(
+        app: &mut axum::Router,
+        uri: &str,
+        prompt: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": prompt});
+        tokio::time::timeout(Duration::from_secs(10), post_json(app, uri, body))
+            .await
+            .expect("the request completes")
+    }
+    async fn app_with_limit(max_completion_prompts: i64) -> (axum::Router, MockEngineTask) {
+        let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
+            format!("engine-openai-max-completion-prompts-{max_completion_prompts}").into_bytes(),
+            default_stream_output_specs(),
+            Arc::new(FakeChatBackend::new()),
+        )
+        .await;
+        let app = build_router(Arc::new(
+            AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                .with_api_server_options(ApiServerOptions {
+                    max_completion_prompts,
+                    enable_scale_out: true,
+                    ..Default::default()
+                }),
+        ));
+        (app, engine_task)
+    }
+
+    let (mut app, _engine_task) = test_app().await;
+    let (status, json) = post(&mut app, "/v1/completions", json!(vec!["hi"; 1025])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    expect_test::expect![[r#"{"error":{"message":"prompt list length 1025 exceeds the maximum allowed count of 1024. To increase this limit, set the VLLM_MAX_COMPLETION_PROMPTS environment variable.","type":"BadRequestError","param":"prompt","code":400}}"#]].assert_eq(&json.to_string());
+
+    let (mut app, _engine_task) = app_with_limit(1).await;
+    for prompt in [json!(["hello", "world"]), json!([[104, 105], [33]])] {
+        let (status, json) = post(&mut app, "/v1/completions", prompt.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{prompt}");
+        assert_eq!(json["error"]["param"], "prompt", "{prompt}");
+        assert_eq!(
+            json["error"]["message"],
+            "prompt list length 2 exceeds the maximum allowed count of 1. To increase this \
+             limit, set the VLLM_MAX_COMPLETION_PROMPTS environment variable.",
+            "{prompt}"
+        );
+    }
+    // Render leaves the bound to `/v1/completions`, which fans the prompts out
+    // to the engine; each rendered request carries one prompt.
+    let (status, json) = post(
+        &mut app,
+        "/v1/completions/render",
+        json!(["hello", "world"]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json.as_array().map(Vec::len), Some(2), "{json}");
+    // A batch at the limit is served.
+    let (status, json) = post(&mut app, "/v1/completions", json!(["hello"])).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+
+    // Like Python, a limit of 0 rejects every batch but no single prompt.
+    let (mut app, _engine_task) = app_with_limit(0).await;
+    let (status, json) = post(&mut app, "/v1/completions", json!(["hello"])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let (status, json) = post(&mut app, "/v1/completions", json!([104, 105, 33])).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn n_limit_follows_max_n_sequences_option() {
@@ -16076,6 +18741,30 @@ async fn request_validation_reports_canonical_param_across_routes() {
             ),
             Some("stop"),
         ),
+        (
+            "/v1/chat/completions",
+            with_patch(
+                chat_base.clone(),
+                json!({"repetition_detection": {"max_pattern_size": 4}}),
+            ),
+            Some("repetition_detection"),
+        ),
+        (
+            "/v1/completions",
+            with_patch(
+                completion_base.clone(),
+                json!({"repetition_detection": {"max_pattern_size": 4}}),
+            ),
+            Some("repetition_detection"),
+        ),
+        (
+            "/inference/v1/generate",
+            with_patch(
+                generate_base.clone(),
+                json!({"sampling_params": {"repetition_detection": {"max_pattern_size": 4}}}),
+            ),
+            Some("repetition_detection"),
+        ),
     ] {
         let (status, json) = post_json(&mut app, uri, body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body} -> {json}");
@@ -16088,6 +18777,13 @@ async fn request_validation_reports_canonical_param_across_routes() {
             Some(&expected_value),
             "{uri} {body} -> {json}"
         );
+        if expected_param == Some("repetition_detection") {
+            let message = json["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains("`min_count` must be at least 2"),
+                "{uri} {body} -> {json}"
+            );
+        }
     }
 
     // Valid values previously rejected by `validator`'s artificial bounds are
@@ -16108,4 +18804,968 @@ async fn request_validation_reports_canonical_param_across_routes() {
     );
     let (status, json) = post_json(&mut app, "/v1/chat/completions", body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body} -> {json}");
+}
+
+/// Like Python, omitted `repetition_detection` fields default to 0, so these
+/// disabled forms are accepted and never reach the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_accept_disabled_repetition_detection() {
+    for repetition_detection in [
+        json!({}),
+        json!({"max_pattern_size": 0}),
+        json!({"min_count": 3}),
+    ] {
+        let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend::new()),
+            |request| {
+                let sampling_params = request.sampling_params.as_ref().expect("sampling params");
+                assert_eq!(sampling_params.repetition_detection, None);
+            },
+        )
+        .await;
+        let body = json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "repetition_detection": repetition_detection,
+        });
+        let (status, json) = post_json(&mut app, "/v1/chat/completions", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body} -> {json}");
+        engine_task.await.expect("mock engine task");
+    }
+}
+
+mod beam_search {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::{Notify, mpsc};
+
+    use super::*;
+
+    /// A visible byte, so a leaked EOS shows up in the text.
+    const EOS: u32 = b'.' as u32;
+
+    /// The engine's answer to one single-token beam-search step.
+    enum Step {
+        /// Candidates `(token, logprob)`, the sampled token first.
+        Candidates(&'static [(u8, f32)]),
+        Error,
+        /// Never answer.
+        Hang,
+    }
+
+    enum EngineEvent {
+        Add(Box<EngineCoreRequest>),
+        Abort(Vec<String>),
+    }
+
+    /// Answers the first step, then never the second.
+    fn hang_after_first_step(generated: &str) -> Step {
+        match generated {
+            "" => two_step_script(generated),
+            _ => Step::Hang,
+        }
+    }
+
+    /// Greedy decoding takes "a" then "x"; beam search keeps "b".
+    fn two_step_script(generated: &str) -> Step {
+        match generated {
+            "" => Step::Candidates(&[(b'a', -0.4), (b'a', -0.4), (b'b', -0.6), (b'c', -3.0)]),
+            "a" => Step::Candidates(&[(b'x', -1.5), (b'x', -1.5), (b'y', -1.6), (b'.', -2.0)]),
+            "b" => Step::Candidates(&[(b'z', -0.1), (b'z', -0.1), (b'.', -0.2), (b'w', -2.5)]),
+            _ => unreachable!("unexpected beam {generated:?}"),
+        }
+    }
+
+    fn step_logprobs(candidates: &[(u8, f32)]) -> Logprobs {
+        Logprobs {
+            positions: vec![PositionLogprobs {
+                entries: (0..)
+                    .zip(candidates)
+                    .map(|(index, &(token, logprob))| TokenLogprob {
+                        token_id: token.into(),
+                        logprob,
+                        rank: u32::max(index, 1),
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    /// Serve requests from an engine that answers each step with `script`.
+    async fn beam_test_app(
+        script: fn(&str) -> Step,
+    ) -> (
+        axum::Router,
+        MockEngineTask,
+        mpsc::UnboundedReceiver<EngineEvent>,
+    ) {
+        beam_test_app_with_backend(FakeChatBackend::new(), None, script, |llm| llm).await
+    }
+
+    async fn beam_test_app_with_backend<L: Llm>(
+        mut backend: FakeChatBackend,
+        mm_processor_cache: Option<Arc<vllm_chat::multimodal::MmProcessorCache>>,
+        script: fn(&str) -> Step,
+        wrap_llm: impl FnOnce(EngineCoreLlm) -> L,
+    ) -> (
+        axum::Router,
+        MockEngineTask,
+        mpsc::UnboundedReceiver<EngineEvent>,
+    ) {
+        let ipc = IpcNamespace::new().expect("create ipc namespace");
+        let handshake_address = ipc.handshake_endpoint();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+
+        let engine_task = MockEngineTask::new(spawn_mock_engine_task(
+            handshake_address.clone(),
+            b"engine-openai-beam-search".to_vec(),
+            move |dealer, push| {
+                boxed_test_future(async move {
+                    // The first step extends the bare prompt.
+                    let mut prompt_len = None;
+                    loop {
+                        let message = recv_engine_message(dealer).await;
+                        if message[0].as_ref() == [0x01] {
+                            let ids = rmp_serde::from_slice(&message[1]).expect("decode abort");
+                            let _ = events_tx.send(EngineEvent::Abort(ids));
+                            continue;
+                        }
+                        // Media tensors travel in auxiliary frames.
+                        let request = decode_add_request(&message);
+                        let prompt = decode_prompt_token_ids(&request).expect("prompt token ids");
+                        let prompt_len = *prompt_len.get_or_insert(prompt.len());
+                        let generated = String::from_utf8(
+                            prompt[prompt_len..].iter().map(|&id| id as u8).collect(),
+                        )
+                        .expect("ascii beam");
+                        let request_id = request.request_id.clone();
+                        let _ = events_tx.send(EngineEvent::Add(Box::new(request)));
+                        let output = match script(&generated) {
+                            Step::Candidates(candidates) => request_output_with_logprobs(
+                                &request_id,
+                                vec![candidates[0].0.into()],
+                                Some(EngineCoreFinishReason::Length),
+                                None,
+                                Some(step_logprobs(candidates)),
+                                None,
+                            ),
+                            Step::Error => request_output(
+                                &request_id,
+                                vec![],
+                                Some(EngineCoreFinishReason::Error),
+                            ),
+                            Step::Hang => continue,
+                        };
+                        let outputs = RequestBatchOutputs {
+                            outputs: vec![output],
+                            ..Default::default()
+                        };
+                        send_outputs(push, outputs.into()).await;
+                    }
+                })
+            },
+        ));
+
+        let client = EngineCoreClient::connect(
+            EngineCoreClientConfig::new_single(handshake_address)
+                .with_model_name("test-model")
+                .with_local_input_output_addresses(
+                    Some(ipc.input_endpoint()),
+                    Some(ipc.output_endpoint()),
+                ),
+        )
+        .await
+        .expect("connect client");
+        backend.sampling_hints.primary_eos_token_id = Some(EOS);
+        let chat = ChatLlm::from_shared_backend(wrap_llm(test_llm(client)), Arc::new(backend))
+            .with_mm_processor_cache(mm_processor_cache);
+        // Scale-out serves `/inference/v1/abort_requests`.
+        let app = build_router_with_gates(
+            Arc::new(AppState::new(
+                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+                chat,
+            )),
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        );
+        (app, engine_task, events_rx)
+    }
+
+    /// The step requests the engine received, as `(prompt suffix, max_tokens,
+    /// logprobs, beam index in the internal request ID)`, by step and then by
+    /// suffix, since the requests of a step race to the engine.
+    fn step_requests(
+        events: &mut mpsc::UnboundedReceiver<EngineEvent>,
+        prompt_len: usize,
+    ) -> Vec<(String, u32, Option<i32>, String)> {
+        let mut requests: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                EngineEvent::Add(request) => Some(request),
+                EngineEvent::Abort(_) => None,
+            })
+            .map(|request| {
+                let prompt = decode_prompt_token_ids(&request).expect("prompt token ids");
+                let params = request.sampling_params.expect("sampling params");
+                (
+                    prompt[prompt_len..].iter().map(|&id| id as u8 as char).collect::<String>(),
+                    params.max_tokens,
+                    params.logprobs,
+                    (request.request_id.rsplit_once("-beam-").expect("beam request ID").1)
+                        .to_string(),
+                )
+            })
+            .collect();
+        requests.sort_by(|a, b| (a.0.len(), &a.0).cmp(&(b.0.len(), &b.0)));
+        requests
+    }
+
+    /// Beams come back best first: length-capped "bz", then "b" stopped at EOS.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn completions_beam_search_returns_beams_in_score_order() {
+        let (mut app, engine_task, mut events) = beam_test_app(two_step_script).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/completions",
+            json!({"prompt": "hi", "max_tokens": 2, "n": 2, "use_beam_search": true,
+                "temperature": 0, "add_special_tokens": false}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        expect_test::expect![[r#"
+            [
+                Object {
+                    "index": Number(0),
+                    "text": String("bz"),
+                    "logprobs": Null,
+                    "finish_reason": String("length"),
+                    "stop_reason": Null,
+                    "prompt_logprobs": Null,
+                    "token_ids": Null,
+                    "prompt_token_ids": Null,
+                    "routed_experts": Null,
+                    "weight_versions": Null,
+                },
+                Object {
+                    "index": Number(1),
+                    "text": String("b"),
+                    "logprobs": Null,
+                    "finish_reason": String("stop"),
+                    "stop_reason": Number(46),
+                    "prompt_logprobs": Null,
+                    "token_ids": Null,
+                    "prompt_token_ids": Null,
+                    "routed_experts": Null,
+                    "weight_versions": Null,
+                },
+            ]
+        "#]]
+        .assert_debug_eq(body["choices"].as_array().unwrap());
+        // The prompt counts once.
+        expect_test::expect![[r#"{"prompt_tokens":2,"total_tokens":5,"completion_tokens":3,"completion_tokens_details":null}"#]]
+            .assert_eq(&body["usage"].to_string());
+
+        // One request for the first step, then one per live beam.
+        expect_test::expect![[r#"
+            [
+                (
+                    "",
+                    1,
+                    Some(
+                        4,
+                    ),
+                    "0",
+                ),
+                (
+                    "a",
+                    1,
+                    Some(
+                        4,
+                    ),
+                    "0",
+                ),
+                (
+                    "b",
+                    1,
+                    Some(
+                        4,
+                    ),
+                    "1",
+                ),
+            ]
+        "#]]
+        .assert_debug_eq(&step_requests(&mut events, 2));
+        engine_task.abort_and_join().await;
+    }
+
+    /// Like Python, each prompt of a batch runs its own search: its beams take
+    /// the next choice indices and its prompt counts once in usage.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn completions_beam_search_searches_each_batched_prompt() {
+        let (mut app, engine_task, _events) = beam_test_app(two_step_script).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/completions",
+            json!({"prompt": ["hi", "yo"], "max_tokens": 2, "n": 2, "use_beam_search": true,
+                "echo": true, "add_special_tokens": false}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let choices = (body["choices"].as_array().unwrap().iter())
+            .map(|choice| json!([choice["index"], choice["text"], choice["finish_reason"]]))
+            .collect::<Vec<_>>();
+        expect_test::expect![[
+            r#"[[0,"hibz","length"],[1,"hib","stop"],[2,"yobz","length"],[3,"yob","stop"]]"#
+        ]]
+        .assert_eq(&json!(choices).to_string());
+        expect_test::expect![[r#"{"prompt_tokens":4,"total_tokens":10,"completion_tokens":6,"completion_tokens_details":null}"#]].assert_eq(&body["usage"].to_string());
+        engine_task.abort_and_join().await;
+    }
+
+    /// Logprobs lead with the token each beam took.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_returns_one_message_per_beam() {
+        let (mut app, engine_task, _events) = beam_test_app(two_step_script).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2, "n": 2,
+                "use_beam_search": true, "logprobs": true, "top_logprobs": 1}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let choices = body["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|choice| {
+                let tokens = choice["logprobs"]["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|content| {
+                        let top = content["top_logprobs"].as_array().unwrap();
+                        format!("{}{:?}", content["token"], top.len())
+                    })
+                    .collect::<Vec<_>>();
+                json!([
+                    choice["index"],
+                    choice["message"]["content"],
+                    choice["finish_reason"],
+                    tokens
+                ])
+            })
+            .collect::<Vec<_>>();
+        expect_test::expect![[
+            r#"[[0,"bz","length",["\"b\"1","\"z\"1"]],[1,"b","stop",["\"b\"1"]]]"#
+        ]]
+        .assert_eq(&json!(choices).to_string());
+        engine_task.abort_and_join().await;
+    }
+
+    /// A chat search rejects unsupported values before it fetches or
+    /// processes the media.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_rejects_before_preparing_media() {
+        let backend = FakeChatBackend::with_multimodal_model_info(qwen_multimodal_model_info());
+        let (mut app, engine_task, mut events) =
+            beam_test_app_with_backend(backend, None, two_step_script, |llm| llm).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "describe "},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]}],
+                "n": 2, "use_beam_search": true, "top_p": 0.5}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["param"], "top_p", "{body}");
+        assert!(events.try_recv().is_err(), "no step reached the engine");
+        engine_task.abort_and_join().await;
+    }
+
+    /// Every step resubmits the prompt's media, which one shm handle cannot
+    /// cover, so a search sends the image's tensors and leaves the cache alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_bypasses_shm_processor_cache() {
+        let cache = Arc::new(
+            MmProcessorShmCache::create(MmCacheConfig {
+                shm_name: MmCacheConfig::unique_shm_name(),
+                data_buffer_size: 64 << 20,
+                max_object_size: 16 << 20,
+            })
+            .expect("create shm cache"),
+        );
+        cache.set_n_readers(1);
+        let backend = FakeChatBackend::with_multimodal_model_info(qwen_multimodal_model_info());
+        let (mut app, engine_task, mut events) =
+            beam_test_app_with_backend(backend, Some(cache.clone()), two_step_script, |llm| llm)
+                .await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "describe "},
+                    {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}}
+                ]}],
+                "max_tokens": 2, "n": 2, "use_beam_search": true}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let steps = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                EngineEvent::Add(request) => Some(request),
+                EngineEvent::Abort(_) => None,
+            })
+            .map(|request| {
+                let features = request.mm_features.expect("multimodal features");
+                assert_eq!(features.len(), 1);
+                let data = features[0].data.as_ref().expect("feature data");
+                assert!(data.contains_key("pixel_values"), "{:?}", data.keys());
+            })
+            .count();
+        assert_eq!(steps, 3, "one first step, then one step per beam");
+        assert_eq!(
+            cache.cached_len(),
+            0,
+            "beam search must not use the shm cache"
+        );
+        engine_task.abort_and_join().await;
+    }
+
+    /// Like Python, a streamed search sends each beam whole once it finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_streams_each_beam_whole() {
+        let (app, engine_task, _events) = beam_test_app(two_step_script).await;
+        let response = app
+            .clone()
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2,
+                            "n": 2, "use_beam_search": true, "stream": true,
+                            "stream_options": {"include_usage": true}})
+                        .to_string(),
+                    ))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        let text = std::str::from_utf8(&body).unwrap();
+        assert_eq!(sse_data_payloads(text).last(), Some(&"[DONE]"));
+
+        let mut choices = std::collections::BTreeMap::<u64, (String, String)>::new();
+        let mut usage = serde_json::Value::Null;
+        for chunk in sse_json_payloads(text) {
+            for choice in chunk["choices"].as_array().unwrap() {
+                let entry = choices.entry(choice["index"].as_u64().unwrap()).or_default();
+                entry.0 += choice["delta"]["content"].as_str().unwrap_or_default();
+                if let Some(reason) = choice["finish_reason"].as_str() {
+                    entry.1 = reason.to_string();
+                }
+            }
+            if !chunk["usage"].is_null() {
+                usage = chunk["usage"].clone();
+                assert!(chunk.get("metrics").is_none_or(serde_json::Value::is_null));
+            }
+        }
+        expect_test::expect![[r#"{"0":["bz","length"],"1":["b","stop"]}"#]]
+            .assert_eq(&json!(choices).to_string());
+        assert_eq!(usage["completion_tokens"], 3, "{usage}");
+        engine_task.abort_and_join().await;
+    }
+
+    /// Like Python, echo prepends the final assistant message to every beam
+    /// without asking for prompt logprobs, which beam search does not compute.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_echoes_the_final_message() {
+        let (mut app, engine_task, _events) = beam_test_app(two_step_script).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "ok "}],
+                "add_generation_prompt": false, "continue_final_message": true,
+                "echo": true, "max_tokens": 2, "n": 2, "use_beam_search": true,
+                "response_format": {"type": "text"}}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let contents = (body["choices"].as_array().unwrap().iter())
+            .map(|choice| choice["message"]["content"].clone())
+            .collect::<Vec<_>>();
+        expect_test::expect![[r#"["ok bz","ok b"]"#]].assert_eq(&json!(contents).to_string());
+        assert!(body["prompt_logprobs"].is_null(), "{body}");
+        engine_task.abort_and_join().await;
+    }
+
+    /// Steps ask for the requested logprobs when more than the `2 * n` that rank
+    /// candidates, so every position reports as many as a non-beam request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn beam_search_steps_request_the_larger_logprobs() {
+        let mut results = Vec::new();
+        for logprobs in [1, 5] {
+            let (mut app, engine_task, mut events) = beam_test_app(two_step_script).await;
+            let (status, body) = post_json(
+                &mut app,
+                "/v1/completions",
+                json!({"prompt": "hi", "max_tokens": 1, "n": 1, "use_beam_search": true,
+                    "logprobs": logprobs, "add_special_tokens": false}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let steps = step_requests(&mut events, 2);
+            results.push(format!(
+                "logprobs={logprobs}: step logprobs {:?}",
+                steps[0].2
+            ));
+            engine_task.abort_and_join().await;
+        }
+        expect_test::expect![[r#"
+            logprobs=1: step logprobs Some(2)
+            logprobs=5: step logprobs Some(5)"#]]
+        .assert_eq(&results.join("\n"));
+    }
+
+    /// A beam that stops at EOS on its first token reports empty logprobs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn beam_search_eos_only_beam_has_empty_logprobs() {
+        fn script(generated: &str) -> Step {
+            match generated {
+                "" => Step::Candidates(&[(b'.', -0.1), (b'.', -0.1), (b'a', -2.0)]),
+                "a" => Step::Candidates(&[(b'x', -1.0), (b'x', -1.0), (b'y', -2.0)]),
+                _ => unreachable!("unexpected beam {generated:?}"),
+            }
+        }
+        let beam = json!({"max_tokens": 2, "n": 1, "use_beam_search": true});
+        let mut chat = json!({"messages": [{"role": "user", "content": "hi"}], "logprobs": true});
+        let mut completion = json!({"prompt": "hi", "logprobs": 1});
+        for request in [&mut chat, &mut completion] {
+            request.as_object_mut().unwrap().extend(beam.as_object().unwrap().clone());
+        }
+
+        let mut results = Vec::new();
+        for (path, request) in [
+            ("/v1/chat/completions", chat),
+            ("/v1/completions", completion),
+        ] {
+            // The scripted engine reads beams relative to its first prompt.
+            let (mut app, engine_task, _events) = beam_test_app(script).await;
+            let (status, body) = post_json(&mut app, path, request).await;
+            let choice = &body["choices"][0];
+            results.push(format!(
+                "{path}: {status} {} {}",
+                choice["finish_reason"], choice["logprobs"]
+            ));
+            engine_task.abort_and_join().await;
+        }
+        expect_test::expect![[r#"
+            /v1/chat/completions: 200 OK "stop" {"content":[]}
+            /v1/completions: 200 OK "stop" {"tokens":[],"token_logprobs":[],"top_logprobs":[],"text_offset":[]}"#]].assert_eq(&results.join("\n"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn beam_search_step_error_fails_the_request() {
+        fn script(generated: &str) -> Step {
+            match generated {
+                "a" => Step::Error,
+                generated => two_step_script(generated),
+            }
+        }
+        let (mut app, engine_task, _events) = beam_test_app(script).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/completions",
+            json!({"prompt": "hi", "max_tokens": 2, "n": 2, "use_beam_search": true}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        engine_task.abort_and_join().await;
+    }
+
+    /// A client that goes away mid-search aborts the step requests in flight.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn dropped_beam_search_aborts_in_flight_steps() {
+        let (app, engine_task, mut events) = beam_test_app(hang_after_first_step).await;
+        // The router outlives the request, as in a server.
+        let mut request_app = app.clone();
+        let request = tokio::spawn(async move {
+            post_json(
+                &mut request_app,
+                "/v1/completions",
+                json!({"prompt": "hi", "max_tokens": 2, "n": 2, "use_beam_search": true}),
+            )
+            .await
+        });
+
+        let mut in_flight = BTreeSet::new();
+        while in_flight.len() < 3 {
+            match events.recv().await.expect("engine event") {
+                EngineEvent::Add(request) => in_flight.insert(request.request_id),
+                EngineEvent::Abort(_) => panic!("aborted before the client went away"),
+            };
+        }
+        request.abort();
+        let mut aborted = BTreeSet::new();
+        while aborted.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("abort timeout")
+                .expect("engine event")
+            {
+                EngineEvent::Abort(ids) => aborted.extend(ids),
+                EngineEvent::Add(request) => panic!("unexpected step {}", request.request_id),
+            }
+        }
+        // The first step finished; both second-step requests are aborted.
+        assert!(aborted.iter().all(|id| id.ends_with("-beam-0") || id.ends_with("-beam-1")));
+        assert!(
+            aborted.is_subset(&in_flight),
+            "{aborted:?} not in {in_flight:?}"
+        );
+        engine_task.abort_and_join().await;
+    }
+
+    /// `/inference/v1/abort_requests` by the request ID cancels the search,
+    /// which aborts each in-flight step.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn abort_by_request_id_cancels_in_flight_beam_steps() {
+        let (app, engine_task, mut events) = beam_test_app(hang_after_first_step).await;
+        let mut request_app = app.clone();
+        let request = tokio::spawn(async move {
+            post_json(
+                &mut request_app,
+                "/v1/completions",
+                json!({"prompt": "hi", "max_tokens": 2, "n": 2, "use_beam_search": true,
+                    "request_id": "beam-1"}),
+            )
+            .await
+        });
+
+        let mut in_flight = BTreeSet::new();
+        while in_flight.len() < 3 {
+            match events.recv().await.expect("engine event") {
+                EngineEvent::Add(request) => in_flight.insert(request.request_id),
+                EngineEvent::Abort(_) => panic!("aborted before the abort request"),
+            };
+        }
+        let request_id = "cmpl-beam-1";
+        let (status, body) = post_json(
+            &mut app.clone(),
+            "/inference/v1/abort_requests",
+            json!({"request_ids": [request_id]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let mut aborted = BTreeSet::new();
+        while aborted.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("abort timeout")
+                .expect("engine event")
+            {
+                EngineEvent::Abort(ids) => aborted.extend(ids),
+                EngineEvent::Add(request) => panic!("unexpected step {}", request.request_id),
+            }
+        }
+        // The first step finished; both second-step requests are aborted.
+        assert!(
+            aborted.is_subset(&in_flight),
+            "{aborted:?} not in {in_flight:?}"
+        );
+        assert!(aborted.iter().all(|id| id.starts_with(&format!("{request_id}-"))));
+        let (status, body) = request.await.expect("request task");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let finish_reasons = (body["choices"].as_array().unwrap().iter())
+            .map(|choice| choice["finish_reason"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(finish_reasons, [json!("abort"), json!("abort")], "{body}");
+        engine_task.abort_and_join().await;
+    }
+
+    /// Holds the requests after the first, the second step's, for good before
+    /// they submit, when no step request is in flight, so only the abort can
+    /// end the search.
+    ///
+    /// The gate signals from inside the search's poll, which may still be
+    /// running on a request runtime worker when the test aborts; a release
+    /// after the abort could let that same poll submit the held step.
+    struct SecondStepGate {
+        llm: EngineCoreLlm,
+        requests: AtomicUsize,
+        entered: Arc<Notify>,
+        /// Fail every engine abort.
+        fail_abort: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Llm for SecondStepGate {
+        fn info(&self) -> &LlmInfo {
+            Llm::info(&self.llm)
+        }
+
+        fn subscribe_health(&self) -> tokio::sync::watch::Receiver<bool> {
+            self.llm.subscribe_health()
+        }
+
+        fn subscribe_readiness(&self) -> tokio::sync::watch::Receiver<bool> {
+            self.llm.subscribe_readiness()
+        }
+
+        async fn check_health_generate(&self, timeout: Duration) -> Result<(), vllm_llm::NotReady> {
+            self.llm.check_health_generate(timeout).await
+        }
+
+        async fn generate_n(
+            &self,
+            request: GenerateRequest,
+            n: NonZeroU32,
+        ) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
+            if self.requests.fetch_add(1, Ordering::SeqCst) >= 1 {
+                self.entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Llm::generate_n(&self.llm, request, n).await
+        }
+
+        async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<()> {
+            if self.fail_abort {
+                return Err(vllm_llm::Error::Unavailable {
+                    message: "engine abort failed".to_string(),
+                });
+            }
+            self.llm.abort(external_ids).await
+        }
+
+        async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
+            self.llm.shutdown().await
+        }
+    }
+
+    /// An abort by the request ID that arrives between two steps, when no step
+    /// request is in flight, still ends the search, even when the engine abort
+    /// fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn abort_by_request_id_between_beam_steps_ends_the_search() {
+        for fail_abort in [false, true] {
+            abort_between_beam_steps(fail_abort).await;
+        }
+    }
+
+    async fn abort_between_beam_steps(fail_abort: bool) {
+        let entered = Arc::new(Notify::new());
+        let gate = |llm| SecondStepGate {
+            llm,
+            requests: AtomicUsize::new(0),
+            entered: entered.clone(),
+            fail_abort,
+        };
+        let (app, engine_task, _events) =
+            beam_test_app_with_backend(FakeChatBackend::new(), None, two_step_script, gate).await;
+        let mut request_app = app.clone();
+        let request = tokio::spawn(async move {
+            post_json(
+                &mut request_app,
+                "/v1/completions",
+                json!({"prompt": "hi", "max_tokens": 2, "n": 2, "use_beam_search": true,
+                    "request_id": "beam-1"}),
+            )
+            .await
+        });
+
+        entered.notified().await;
+        let (status, body) = post_json(
+            &mut app.clone(),
+            "/inference/v1/abort_requests",
+            json!({"request_ids": ["cmpl-beam-1"]}),
+        )
+        .await;
+        assert_eq!(status.is_success(), !fail_abort, "{body}");
+
+        let (status, body) = request.await.expect("request task");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let finish_reasons = (body["choices"].as_array().unwrap().iter())
+            .map(|choice| choice["finish_reason"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(finish_reasons, [json!("abort"), json!("abort")], "{body}");
+        engine_task.abort_and_join().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn beam_search_rejects_unsupported_requests() {
+        let (mut app, engine_task) = test_app_with_engine_handle().await;
+        let completion = json!({"prompt": "hi", "use_beam_search": true});
+        let chat = json!({"messages": [{"role": "user", "content": "hi"}],
+            "use_beam_search": true});
+        let mut errors = Vec::new();
+        for (path, base, extra) in [
+            ("/v1/completions", &completion, json!({"stream": true})),
+            (
+                "/v1/completions",
+                &completion,
+                json!({"echo": true, "logprobs": 1}),
+            ),
+            (
+                "/v1/completions",
+                &completion,
+                json!({"echo": true, "max_tokens": 0}),
+            ),
+            ("/v1/completions", &completion, json!({"n": 0})),
+            ("/v1/completions", &completion, json!({"top_p": 0.5})),
+            ("/v1/completions", &completion, json!({"stop": ["x"]})),
+            (
+                "/v1/completions",
+                &completion,
+                json!({"allowed_token_ids": [1]}),
+            ),
+            ("/v1/completions", &completion, json!({"n": 100})),
+            ("/v1/completions", &completion, json!({"logprobs": 21})),
+            (
+                "/v1/completions",
+                &completion,
+                json!({"logprobs": 1, "logprob_token_ids": [1]}),
+            ),
+            (
+                "/v1/completions",
+                &completion,
+                json!({"kv_transfer_params": {"do_remote_decode": true}}),
+            ),
+            (
+                "/v1/chat/completions",
+                &chat,
+                json!({"ec_transfer_params": {"do_remote_encode": true}}),
+            ),
+            ("/v1/chat/completions", &chat, json!({"seed": 1})),
+            (
+                "/v1/chat/completions",
+                &chat,
+                json!({"response_format": {"type": "json_object"}}),
+            ),
+            (
+                "/v1/completions",
+                &completion,
+                json!({"response_format": {"type": "json_object"}}),
+            ),
+            (
+                "/v1/completions",
+                &json!({"prompt": "hi"}),
+                json!({"length_penalty": 2.0}),
+            ),
+        ] {
+            let mut body = base.clone();
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let (status, error) = post_json(&mut app, path, body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {error}");
+            errors.push(format!(
+                "{extra} -> {} {}",
+                error["error"]["param"], error["error"]["message"]
+            ));
+        }
+        expect_test::expect![[r#"
+            {"stream":true} -> null "Streaming is not currently supported with beam search"
+            {"echo":true,"logprobs":1} -> "echo" "`echo` with `logprobs` is not supported with beam search because beam search does not compute prompt logprobs."
+            {"echo":true,"max_tokens":0} -> "max_tokens" "max_tokens=0 is not supported with beam search."
+            {"n":0} -> "n" "n must be at least 1, got 0."
+            {"top_p":0.5} -> "top_p" "`top_p` is not supported with beam search."
+            {"stop":["x"]} -> "stop" "`stop` is not supported with beam search."
+            {"allowed_token_ids":[1]} -> "allowed_token_ids" "`allowed_token_ids` is not supported with beam search."
+            {"n":100} -> "logprobs" "requested logprobs of 200, which is greater than max allowed: 20"
+            {"logprobs":21} -> "logprobs" "requested logprobs of 21, which is greater than max allowed: 20"
+            {"logprobs":1,"logprob_token_ids":[1]} -> "logprob_token_ids" "`logprob_token_ids` is not supported with beam search."
+            {"kv_transfer_params":{"do_remote_decode":true}} -> "kv_transfer_params" "`kv_transfer_params` is not supported with beam search."
+            {"ec_transfer_params":{"do_remote_encode":true}} -> "ec_transfer_params" "`ec_transfer_params` is not supported with beam search."
+            {"seed":1} -> "seed" "`seed` is not supported with beam search."
+            {"response_format":{"type":"json_object"}} -> "response_format" "`response_format` is not supported with beam search."
+            {"response_format":{"type":"json_object"}} -> "response_format" "`response_format` is not supported with beam search."
+            {"length_penalty":2.0} -> "length_penalty" "length_penalty is only supported with use_beam_search.""#]].assert_eq(&errors.join("\n"));
+        engine_task.abort_and_join().await;
+    }
+
+    /// Tools work unless `tool_choice` or a strict tool implies a grammar.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_accepts_tools_without_a_grammar() {
+        let mut statuses = Vec::new();
+        for (tool_choice, strict) in [
+            ("auto", false),
+            ("none", false),
+            ("required", false),
+            ("auto", true),
+        ] {
+            let tools = json!([{"type": "function", "function": {"name": "search",
+                "strict": strict, "parameters": {"type": "object", "properties": {}}}}]);
+            let (mut app, engine_task, _events) = beam_test_app_with_backend(
+                FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B"),
+                None,
+                two_step_script,
+                |llm| llm,
+            )
+            .await;
+            let (status, body) = post_json(
+                &mut app,
+                "/v1/chat/completions",
+                json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2,
+                    "n": 2, "use_beam_search": true, "tools": tools,
+                    "tool_choice": tool_choice}),
+            )
+            .await;
+            statuses.push(format!(
+                "{tool_choice}, strict={strict}: {status} {} {}",
+                body["error"]["param"], body["error"]["message"]
+            ));
+            engine_task.abort_and_join().await;
+        }
+        expect_test::expect![[r#"
+            auto, strict=false: 200 OK null null
+            none, strict=false: 200 OK null null
+            required, strict=false: 400 Bad Request "tool_choice" "Tool calling that constrains output is not supported with beam search: `tool_choice` `required` or a named function, strict tools or `--tool-strict-level`, or a tool parser that always constrains output."
+            auto, strict=true: 400 Bad Request "tools" "Tool calling that constrains output is not supported with beam search: `tool_choice` `required` or a named function, strict tools or `--tool-strict-level`, or a tool parser that always constrains output.""#]]
+        .assert_eq(&statuses.join("\n"));
+    }
+
+    /// Like Python, default beam fields are accepted without beam search.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn default_beam_fields_are_accepted_without_beam_search() {
+        let (mut app, engine_task) = test_app_with_engine_handle().await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/completions",
+            json!({"prompt": "hi", "n": 1, "length_penalty": 1.0, "use_beam_search": false}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["choices"].as_array().unwrap().len(), 1);
+        engine_task.abort_and_join().await;
+    }
 }

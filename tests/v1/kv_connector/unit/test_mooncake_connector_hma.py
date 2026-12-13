@@ -232,8 +232,8 @@ def test_metadata_hma_block_ids():
 @pytest.mark.asyncio
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.mooncake"
-    ".mooncake_connector.TransferEngine",
-    FakeMooncakeWrapper,
+    ".mooncake_connector._load_transfer_engine",
+    return_value=FakeMooncakeWrapper,
 )
 async def test_build_transfer_params_multi_group_trimming(monkeypatch):
     """_build_transfer_params trims per-group blocks when local > remote."""
@@ -328,8 +328,8 @@ async def test_build_transfer_params_multi_group_trimming(monkeypatch):
 @pytest.mark.asyncio
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.mooncake"
-    ".mooncake_connector.TransferEngine",
-    FakeMooncakeWrapper,
+    ".mooncake_connector._load_transfer_engine",
+    return_value=FakeMooncakeWrapper,
 )
 async def test_build_transfer_params_group_count_mismatch(monkeypatch):
     """_build_transfer_params reports an error when group counts differ."""
@@ -754,15 +754,15 @@ async def test_hisparse_full_prefix_hit_completes_without_writes(
                 pending = {"d": pull}
                 decoder.process_pulling_result(response, pending)
                 assert pending == {} and pull.pull_tasks_count == 0
-                assert await decoder.fetch_finished_recving_reqs() == set()
+                assert decoder.get_transfer_results().finished_recving == set()
                 assert decoder.get_block_ids_with_load_errors() == set()
                 reg.assert_called_once()
             assert torch.all(host == 0xCC) and torch.all(gpu == 0xDD)
             expected = {"p"} if index == len(ranks) - 1 else set()
-            assert await producer.fetch_finished_sending_reqs() == expected
+            assert producer.get_transfer_results().finished_sending == expected
         write.assert_not_called()
     assert "tx-1" not in producer.reqs_need_send
-    assert await producer.fetch_finished_sending_reqs() == set()
+    assert producer.get_transfer_results().finished_sending == set()
 
 
 @pytest.mark.cpu_test
