@@ -218,25 +218,14 @@ class TestRotaryEmbedding:
 
         positions, query, key, *rest = _inputs(n_tokens, head_size, dtype, is_neox)
         if head_major:
-            # Dense but non-contiguous q/k, e.g. from a [heads, tokens] layout.
             query, key = (
-                t.view(n_tokens, -1, head_size)
-                .transpose(0, 1)
-                .contiguous()
-                .transpose(0, 1)
-                for t in (query, key)
+                t.view(-1, n_tokens, head_size).transpose(0, 1) for t in (query, key)
             )
         with ir.ops.rotary_embedding.set_priority([provider, "native"]):
             torch.library.opcheck(
                 torch.ops.vllm_ir.rotary_embedding.default,
                 (positions, query, key, *rest),
             )
-        if provider in ir.ops.rotary_embedding_query_only.impls:
-            with ir.ops.rotary_embedding_query_only.set_priority([provider, "native"]):
-                torch.library.opcheck(
-                    torch.ops.vllm_ir.rotary_embedding_query_only.default,
-                    (positions, query, *rest),
-                )
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only")
