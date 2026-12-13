@@ -2375,6 +2375,22 @@ fn h11_args_set_request_head_limits() {
         err.contains("--h11-max-incomplete-event-size must be at least 8192"),
         "{err}"
     );
+
+    // Above 6553 headers, a crafted request can make hyper's `HeaderMap`
+    // panic, so a larger count fails startup.
+    let header_count = |count: usize| {
+        frontend(serde_json::json!({
+            "model_tag": "Qwen/Qwen3-0.6B",
+            "h11_max_header_count": count,
+        }))
+        .validate()
+    };
+    header_count(6553).unwrap();
+    let err = header_count(6554).unwrap_err().to_string();
+    assert!(
+        err.contains("--h11-max-header-count must be at most 6553"),
+        "{err}"
+    );
 }
 
 #[test]

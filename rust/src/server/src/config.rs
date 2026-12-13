@@ -342,7 +342,25 @@ impl RequestHeadLimits {
     /// The smallest `max_size` hyper accepts: the read buffer it starts with.
     const MIN_MAX_SIZE: usize = 8192;
 
+    /// The largest `max_headers` that no request can turn into a panic.
+    ///
+    /// hyper appends each parsed header to an `http::HeaderMap`, whose table
+    /// holds at most 32768 slots, and the append panics when the map would
+    /// grow past that. Header names chosen to collide under the map's
+    /// unkeyed hash make it grow once a fifth of its table is in use, so
+    /// more than a fifth of 32768 headers lets one request reach the panic.
+    /// The release profile has `panic = "abort"`, so that would stop the
+    /// server. Conservative: the growth check runs before each insert.
+    const MAX_MAX_HEADERS: usize = 6553;
+
     fn validate(&self) -> Result<()> {
+        if self.max_headers > Self::MAX_MAX_HEADERS {
+            bail!(
+                "--h11-max-header-count must be at most {} in Rust frontend, got {}",
+                Self::MAX_MAX_HEADERS,
+                self.max_headers
+            );
+        }
         if self.max_size < Self::MIN_MAX_SIZE {
             bail!(
                 "--h11-max-incomplete-event-size must be at least {} in Rust frontend, got {}",

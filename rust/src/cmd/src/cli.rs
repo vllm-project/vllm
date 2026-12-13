@@ -526,7 +526,7 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub h11_max_incomplete_event_size: Option<usize>,
     /// Maximum number of HTTP headers allowed in a request. Helps mitigate
-    /// header abuse. Default: 256.
+    /// header abuse. Default: 256. The Rust frontend allows at most 6553.
     #[arg(long)]
     #[serde(default)]
     pub h11_max_header_count: Option<usize>,
