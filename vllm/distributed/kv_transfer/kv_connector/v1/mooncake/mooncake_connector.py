@@ -2571,8 +2571,7 @@ class MooncakeConnectorWorker:
                 thread_name_prefix="vllm-mooncake-sender",
                 initializer=self._bind_sender_thread_device,
             )
-            # Bound post-readiness transfer admission to match the executor pool
-            # so congested pulls stay at sending == 0 and remain expirable.
+            # Bound transfer admission to match the executor pool.
             self._sender_transfer_semaphore = asyncio.Semaphore(self.num_sender_workers)
             logger.debug(
                 "Mooncake Prefiller: use %d workers to send kvcaches",
@@ -2857,10 +2856,7 @@ class MooncakeConnectorWorker:
         sock = self.async_zmq_ctx.socket(zmq.ROUTER)
         if self._layerwise:
             sock.setsockopt(zmq.LINGER, 0)
-        # Track the send-expiry task plus one asyncio task per incoming pull
-        # request so requests waiting on prefill readiness cannot head-of-line
-        # block already-ready pulls. Post-readiness transfer admission stays
-        # bounded by self._sender_transfer_semaphore and self._sender_executor.
+        # Per-request tasks avoid readiness HoL; transfer concurrency stays bounded.
         sender_tasks: set[asyncio.Task[None]] = set()
         try:
             self.side_channel_port = sock.bind_to_random_port(f"tcp://{self.hostname}")
@@ -2875,7 +2871,7 @@ class MooncakeConnectorWorker:
             ready_event.set()
             while True:
                 identity, metadata_bytes = await sock.recv_multipart()
-                # Answer lease control messages inline so they never queue behind transfers.
+                # Handle lease control inline so it never queues behind transfers.
                 if await self._handle_control_message(identity, metadata_bytes, sock):
                     continue
                 task = asyncio.create_task(
@@ -3166,8 +3162,7 @@ class MooncakeConnectorWorker:
                     ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
                     try:
                         for d_req_id, send_meta in done_reqs:
-                            # Recheck after admission: KV may have expired while
-                            # waiting for a free transfer slot.
+                            # Recheck after admission in case KV expired while queued.
                             if (
                                 self.reqs_need_send.get(send_meta.transfer_id)
                                 is send_meta
