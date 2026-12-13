@@ -40,9 +40,9 @@ def test_moe_quant_kl_gate(vllm_runner, quantization: str) -> None:
         pytest.skip(f"{quantization} is not supported on this GPU type.")
     band = GATE["candidates"][quantization]
     if band.get("requires_deep_gemm_e8m0") and not is_deep_gemm_e8m0_used():
-        # Other block-FP8 paths (Marlin W8A16, Triton W8A8) have a different
-        # quantization error, so these expected values don't apply to them.
-        pytest.skip(f"{quantization} expected values are for the DeepGEMM E8M0 path.")
+        # Its expected values are for DeepGEMM linears and MoE with E8M0 scales;
+        # other block-FP8 paths have a different quantization error.
+        pytest.skip(f"{quantization} needs DeepGEMM with E8M0 scales on this GPU.")
     ref = load_reference(DATA / GATE["reference"])
     with vllm_runner(
         GATE["model"],

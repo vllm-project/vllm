@@ -43,7 +43,8 @@
     },
     "fp8_per_block": {
       "engine_args": {
-        "attention_backend": "TRITON_ATTN"
+        "attention_backend": "TRITON_ATTN",
+        "moe_backend": "deep_gemm"
       },
       "requires_deep_gemm_e8m0": true,
       "known_good_pairs": 7,
