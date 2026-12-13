@@ -202,10 +202,11 @@ engine checkpoint lifecycle, but differ in what they release and allow:
 - `vllm snapshot create` releases both model weights and KV cache (sleep level
   2), refuses capture while a weight update is incomplete, and rejects
   `--kv-transfer-config`, `--checkpoint-prepare-on-startup`,
-  `--checkpoint-release-weights`, and non-local executors up front. A failed prepare or restore terminates the engine without
-  opening HTTP.
-- The `/checkpoint/*` endpoints keep model weights resident, release and
-  restore only the KV cache, and support compatible KV connectors.
+  `--checkpoint-release-weights`, and non-local executors up front. A failed
+  prepare or restore terminates the engine without opening HTTP.
+- The `/checkpoint/*` endpoints support compatible KV connectors. By default
+  they keep model weights resident and release and restore only the KV cache.
+  With `--checkpoint-release-weights` they also release and reload the weights.
 
 ## Tradeoffs and limitations
 

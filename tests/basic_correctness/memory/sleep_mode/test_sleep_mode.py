@@ -11,6 +11,7 @@ import torch
 import vllm.device_allocator.cumem as cumem
 import vllm.envs as envs
 from vllm import LLM, AsyncEngineArgs, AsyncLLMEngine, SamplingParams
+from vllm.device_allocator import get_mem_allocator_instance
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -407,7 +408,8 @@ def test_deep_sleep_async(gpu_memory_cleared):
 
 
 def _weights_asleep(worker) -> bool:
-    data = cumem.CuMemAllocator.get_instance().pointer_to_data.values()
+    allocator = get_mem_allocator_instance()
+    data = allocator.pointer_to_data.values()  # ty: ignore[missing-attribute]
     weights = [d for d in data if d.tag == "weights"]
     return bool(weights) and all(d.is_asleep for d in weights)
 

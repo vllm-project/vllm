@@ -392,6 +392,7 @@ def test_unsupported_checkpoint_configuration_fails_before_workers(
             enable_sleep_mode=True,
             enable_nccl_comm_suspend=False,
             sleep_mode_backend="cumem",
+            checkpoint_release_weights=False,
         ),
         weight_transfer_config=None,
         kv_transfer_config=None,
