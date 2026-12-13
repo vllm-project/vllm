@@ -535,6 +535,66 @@ class BranchedKVAttention(FakeAttention):
         return self.o_proj(attn_output.reshape(*input_shape, -1).contiguous()), None
 
 
+class GatedQueryAttention(FakeAttention):
+    """Qwen3.5-style: `q_proj` also emits the output gate, split off by a free
+    function, and both halves are rebound before k/v are projected."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        q = self.q_proj
+        self.q_proj = nn.Linear(
+            q.in_features, 2 * q.out_features, bias=q.bias is not None
+        )
+
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+        q, gate = torch.chunk(
+            self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2),
+            2,
+            dim=-1,
+        )
+        gate = gate.reshape(*input_shape, -1)
+        q = q.reshape(hidden_shape).transpose(1, 2)
+        k = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        v = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, None
+        )
+        attn_output, _ = attention_interface(
+            self, q, k, v, attention_mask, scaling=self.scaling, **kwargs
+        )
+        attn_output = attn_output.reshape(*input_shape, -1) * torch.sigmoid(gate)
+        return self.o_proj(attn_output), None
+
+
+class ScaledQueryAttention(FakeAttention):
+    """OPT-style: the query projection is scaled by an operator, then rebound."""
+
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+        q = self.q_proj(hidden_states) * self.scaling
+        q = q.view(hidden_shape).transpose(1, 2)
+        k = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        v = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, None
+        )
+        attn_output, _ = attention_interface(
+            self, q, k, v, attention_mask, scaling=1.0, **kwargs
+        )
+        return self.o_proj(attn_output.reshape(*input_shape, -1)), None
+
+
 class RebindArgAttention(FakeAttention):
     """The projection input is rebound (in an untaken branch) before k/v.
 
@@ -1161,6 +1221,26 @@ def test_fuses_gemma4_qkv_obstacles(attn_cls):
     expected, _ = real(x)
     fused = _apply_qkv_fuser_with_stubs(real, fuser)
     out, _ = fused(x)
+    torch.testing.assert_close(out, expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("attn_cls", [GatedQueryAttention, ScaledQueryAttention])
+def test_fuses_projection_wrapped_in_call_or_operator(attn_cls):
+    """A projection under a free function or an operator (`torch.chunk(q(x))`,
+    `q(x) * s`) is still fresh, so rebinding its result before k/v leaves their
+    input untouched and the rewrite is accepted."""
+    with torch.device("meta"):
+        meta = attn_cls()
+    fuser = get_fuser(meta, QKVFuser)
+    assert isinstance(fuser, QKVFuser)
+
+    real = attn_cls(layer_idx=3)
+    for p in real.parameters():
+        nn.init.normal_(p, std=0.05)
+    x = torch.randn(1, 5, 32)
+    real.attn = FakeSelfAttn()
+    expected, _ = real(x)
+    out, _ = _apply_qkv_fuser_with_stubs(real, fuser)(x)
     torch.testing.assert_close(out, expected, atol=1e-5, rtol=1e-5)
 
 
