@@ -91,6 +91,25 @@ def _k3_text_parts(content: list[Any]) -> list[dict[str, str]] | None:
     return parts
 
 
+def _drop_k3_tool_nulls(tools: list[Any]) -> list[Any]:
+    """Drop ``None`` fields of each tool and of its function.
+
+    ``model_dump()`` keeps them, and the encoder would render a missing
+    description as ``"description": null``. ``parameters`` is left as sent.
+    """
+    cleaned = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            cleaned.append(tool)
+            continue
+        tool = {k: v for k, v in tool.items() if v is not None}
+        function = tool.get("function")
+        if isinstance(function, dict):
+            tool["function"] = {k: v for k, v in function.items() if v is not None}
+        cleaned.append(tool)
+    return cleaned
+
+
 def _prepare_k3_conversation(
     messages: list[ChatCompletionMessageParam],
     conversation: list[ConversationMessage],
@@ -258,6 +277,8 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         # user/tool text as ordinary tokens, so we cannot defer to a plain
         # re-tokenization of the rendered string downstream.
         kwargs = params.get_apply_chat_template_kwargs()
+        if kwargs.get("tools"):
+            kwargs["tools"] = _drop_k3_tool_nulls(kwargs["tools"])
         _apply_k3_thinking_kwargs(kwargs, self._thinking_efforts)
         if params.tool_choice not in (None, "auto"):
             kwargs["tool_choice"] = _dump_k3_template_value(params.tool_choice)
