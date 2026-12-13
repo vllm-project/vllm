@@ -58,6 +58,21 @@ class CPUOffloadingSpec(OffloadingSpec):
         cls, extra_config: dict[str, Any]
     ) -> dict[str, OffloadingMetricMetadata]:
         definitions: dict[str, OffloadingMetricMetadata] = {
+            CPUOffloadingMetrics.HINT_ACTIONS: OffloadingCounterMetadata(
+                documentation=(
+                    "KV hint actions the CPU offloading tier acted on, labeled "
+                    "by action type and outcome (applied, ignored, rejected)."
+                ),
+                labelnames=("action_type", "outcome"),
+            ),
+            CPUOffloadingMetrics.HINT_KEYS: OffloadingCounterMetadata(
+                documentation=(
+                    "Keys targeted by applied KV hint actions, labeled by "
+                    "action type and outcome (applied, not_cached, "
+                    "lease_limit, retained)."
+                ),
+                labelnames=("action_type", "outcome"),
+            ),
             CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC: OffloadingGaugeMetadata(
                 documentation=(
                     "Fraction of CPU KV-cache space currently pinned by active "
@@ -118,8 +133,12 @@ class CPUOffloadingSpec(OffloadingSpec):
                 )
             ),
             CPUOffloadingMetrics.CPU_CHUNK_LIFETIME: OffloadingHistogramMetadata(
-                documentation="Seconds from CPU chunk readiness to capacity eviction.",
+                documentation=(
+                    "Seconds from CPU chunk readiness to its removal, by whether "
+                    "a capacity eviction or a cpu.invalidate hint removed it."
+                ),
                 buckets=_CHUNK_AGE_BUCKETS,
+                labelnames=("reason",),
             ),
             CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS: OffloadingCounterMetadata(
                 documentation=(
@@ -246,26 +265,25 @@ class CPUOffloadingSpec(OffloadingSpec):
         """Return the label names CPUOffloadingManager.config_info() fills."""
         return CPUOffloadingInfo.config_info_keys()
 
+    def _cpu_manager_kwargs(self) -> dict[str, Any]:
+        """CPUOffloadingManager arguments derived from extra_config."""
+        return {
+            "cache_policy": self.eviction_policy,
+            "cache_policy_module_path": self.cache_policy_module_path,
+            "enable_events": self.kv_events_config.enable_kv_cache_events,
+            # How many times a chunk must be offered before it is eligible
+            # for offloading. Values < 2 disable filtering (0 is the default).
+            "store_threshold": int(self.extra_config.get("store_threshold", 0)),
+            # Maximum entries in the internal tracker's LRU table.
+            "max_tracker_size": int(self.extra_config.get("max_tracker_size", 64_000)),
+            "info": self.cpu_info,
+        }
+
     @override
     def get_manager(self) -> OffloadingManager:
         if not self._manager:
-            # store_threshold: how many times a chunk must be offered for
-            # storage before it is eligible for CPU offloading.  Values < 2
-            # disable filtering (a threshold of 1 equals no filter; 0 is the
-            # default).
-            store_threshold = int(self.extra_config.get("store_threshold", 0))
-
-            # Maximum entries in the internal tracker's LRU table.
-            max_tracker_size = int(self.extra_config.get("max_tracker_size", 64_000))
-
             self._manager = CPUOffloadingManager(
-                num_chunks=self.num_chunks,
-                cache_policy=self.eviction_policy,
-                cache_policy_module_path=self.cache_policy_module_path,
-                enable_events=self.kv_events_config.enable_kv_cache_events,
-                store_threshold=store_threshold,
-                max_tracker_size=max_tracker_size,
-                info=self.cpu_info,
+                num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
             )
         return self._manager
 

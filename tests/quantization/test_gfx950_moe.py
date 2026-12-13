@@ -129,19 +129,6 @@ def test_qwen38_tep8_selects_native_aiter(requested_backend, monkeypatch):
     assert experts_cls is SupportedExperts
 
 
-@pytest.fixture
-def mxfp4_oracle_config():
-    """Stub the config the oracle reads (`model_config.quantization_config`)
-    so backend dispatch resolves without a real model / user override."""
-    from unittest.mock import patch
-
-    with patch(
-        "vllm.model_executor.layers.fused_moe.oracle.mxfp4.get_current_vllm_config"
-    ) as mock_get_config:
-        mock_get_config.return_value.model_config.quantization_config = None
-        yield
-
-
 @pytest.mark.skipif(not ROCM_GFX950, reason="Requires GFX950 (mi355x)")
 @pytest.mark.skipif(not ROCM_AITER_SUPPORTED, reason="Requires supported AITER")
 @pytest.mark.parametrize("requested_backend", ["auto", "aiter"])
@@ -192,7 +179,7 @@ def test_mxfp4_dispatches_to_aiter(
 
 @pytest.mark.skipif(not ROCM_GFX950, reason="Requires GFX950 (mi355x)")
 def test_w4a4_falls_back_without_aiter(
-    mxfp4_oracle_config,
+    default_vllm_config,
     disable_rocm_aiter,
 ):
     config = _make_w4a4_moe_config()
@@ -204,7 +191,7 @@ def test_w4a4_falls_back_without_aiter(
 
 
 @pytest.mark.skipif(not ROCM_GFX950, reason="Requires GFX950 (mi355x)")
-def test_w4a4_dispatches_to_emulation_with_moe_backend(mxfp4_oracle_config):
+def test_w4a4_dispatches_to_emulation_with_moe_backend(default_vllm_config):
     """With --moe-backend emulation, W4A4 selects EMULATION."""
     config = _make_w4a4_moe_config(moe_backend="emulation")
     backend, experts_cls = select_mxfp4_moe_backend(
