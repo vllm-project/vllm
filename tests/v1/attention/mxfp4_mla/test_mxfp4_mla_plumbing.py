@@ -267,6 +267,7 @@ def test_long_decode_takes_split_k_with_the_packed_cache(monkeypatch):
         max_query_len=1,
         max_seq_len=8192,
         topk_tokens=2048,
+        uniform_topk=False,
         paged_kv_indices=torch.zeros(4, dtype=torch.int32),
         paged_kv_indptr=torch.tensor([0, 2, 4], dtype=torch.int32),
     )

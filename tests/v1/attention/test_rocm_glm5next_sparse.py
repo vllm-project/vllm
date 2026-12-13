@@ -3,6 +3,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -12,13 +13,17 @@ from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as sparse_mod
 from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend,
+    _all_rows_select_topk,
     _use_rocm_sparse_triton,
     fit_kpool_indices_to_aiter,
 )
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    _get_aiter_sparse_mla_pp,
+    _rocm_sparse_attn_prefill_aiter_pp,
     _sparse_kv_row_offset,
     _validate_dsv4_sparse_dims,
     _validate_sparse_dims,
+    rocm_sparse_attn_prefill,
 )
 from vllm.v1.kv_cache_interface import KVCacheLayout
 
@@ -206,6 +211,7 @@ def test_rocm_long_bf16_prefill_dispatch(
         max_query_len=2,
         prefill_max_seq_len=prefill_max_seq_len,
         topk_tokens=128,
+        uniform_topk=False,
         work_meta_data=None,
         qo_indptr=torch.arange(3, dtype=torch.int32),
         paged_kv_indices=torch.empty(0, dtype=torch.int32),
@@ -263,6 +269,7 @@ def test_rocm_sparse_triton_route_preserves_padded_sinks(
         num_decodes=0,
         num_decode_tokens=0,
         max_query_len=2,
+        uniform_topk=False,
         paged_kv_indices=torch.empty(0, dtype=torch.int32),
         paged_kv_indptr=torch.zeros(3, dtype=torch.int32),
     )
@@ -308,3 +315,72 @@ def test_sparse_prefill_kv_row_offset_does_not_overflow_int32():
     _store_sparse_kv_row_offset_kernel[(1,)](slot, output, stride=512)
 
     assert output.item() == 6554 * 640 * 512
+
+
+@pytest.mark.parametrize(
+    ("seq_lens", "query_lens", "slack", "expected"),
+    [
+        pytest.param([18431], [16384], 0, True, id="second_prefill_chunk"),
+        pytest.param([16384], [16384], 0, False, id="first_prefill_chunk"),
+        pytest.param([18436, 2058], [16384, 6], 5, True, id="spec_row_at_bound"),
+        pytest.param([18436, 2057], [16384, 6], 5, False, id="spec_row_below_bound"),
+    ],
+)
+def test_all_rows_select_topk_subtracts_seq_lens_slack(
+    seq_lens, query_lens, slack, expected
+):
+    assert (
+        _all_rows_select_topk(np.array(seq_lens), np.array(query_lens), 2048, slack)
+        is expected
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm required")
+def test_uniform_topk_prefill_matches_stock_path_beyond_4gib(monkeypatch):
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    rocm_aiter_ops.refresh_env_variables()
+    _get_aiter_sparse_mla_pp.cache_clear()
+    try:
+        if _get_aiter_sparse_mla_pp() is None:
+            pytest.skip("needs gfx942 and AITER sparse_mla_pp")
+        set_random_seed(0)
+        num_tokens, topk, dim = 320, 2048, 512
+        # Rows past 2**22 of a bf16 [N, 512] pool start 4 GiB in.
+        kv = torch.empty((1 << 22) + 8192, dim, dtype=torch.bfloat16, device="cuda")
+        kv.normal_()
+        indices = torch.randint(
+            kv.shape[0] - 16384,
+            kv.shape[0],
+            (num_tokens * topk,),
+            dtype=torch.int32,
+            device="cuda",
+        )
+        indptr = torch.arange(num_tokens + 1, dtype=torch.int32, device="cuda") * topk
+        q = torch.randn(num_tokens, 16, dim, dtype=torch.bfloat16, device="cuda")
+        expected = torch.empty_like(q)
+        rocm_sparse_attn_prefill(
+            q=q,
+            kv=kv.unsqueeze(1),
+            indices=None,
+            topk_length=None,
+            scale=dim**-0.5,
+            head_dim=dim,
+            nope_head_dim=dim,
+            rope_head_dim=0,
+            attn_sink=None,
+            output=expected,
+            ragged_indices=indices,
+            ragged_indptr=indptr,
+        )
+        actual = torch.empty_like(q)
+        assert _rocm_sparse_attn_prefill_aiter_pp(
+            q, kv, indices, topk, dim**-0.5, actual
+        )
+        rel_err = (actual.float() - expected.float()).norm() / expected.float().norm()
+        assert rel_err < 1e-2
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()
+        _get_aiter_sparse_mla_pp.cache_clear()
