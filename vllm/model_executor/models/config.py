@@ -1092,10 +1092,18 @@ class BasilForBlockDiffusionConfig(VerifyAndUpdateConfig):
         if vllm_config.parallel_config.pipeline_parallel_size > 1:
             raise ValueError("Basil does not support pipeline parallelism.")
         attention_config = vllm_config.attention_config
+        if attention_config.backend is None:
+            from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+
+            # FA4 is Basil's fastest backend, most of all on long prompts.
+            fa4 = attention_config.flash_attn_version in (None, 4)
+            attention_config.backend = (
+                AttentionBackendEnum.FLASH_ATTN
+                if fa4 and is_fa_version_supported(4)
+                else AttentionBackendEnum.TRITON_ATTN
+            )
         backend = attention_config.backend
-        if backend is None:
-            attention_config.backend = AttentionBackendEnum.TRITON_ATTN
-        elif backend == AttentionBackendEnum.FLASH_ATTN:
+        if backend == AttentionBackendEnum.FLASH_ATTN:
             _require_fa4(vllm_config, "Basil")
         elif backend == AttentionBackendEnum.FLASHINFER:
             _require_trtllm_context(vllm_config, "Basil")

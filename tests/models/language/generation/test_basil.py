@@ -111,6 +111,7 @@ def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
     "backend,fa_version",
     [
         (None, None),
+        (None, 3),
         ("TRITON_ATTN", None),
         ("FLASH_ATTN", None),
         ("FLASH_ATTN", 3),
@@ -119,11 +120,13 @@ def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
     ],
 )
 def test_attention_backend_choice(backend, fa_version):
-    """Triton by default; FlashAttention runs FA4 and FlashInfer its TRTLLM-Gen
-    context kernel, the kernels with block-causal prompt segments."""
+    """FA4 by default where available, else Triton; FlashAttention runs FA4 and
+    FlashInfer its TRTLLM-Gen context kernel, the kernels with block-causal
+    prompt segments."""
     from vllm.config import ModelConfig, VllmConfig
     from vllm.config.attention import AttentionConfig
     from vllm.utils.flashinfer import has_flashinfer, supports_trtllm_attention
+    from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     attention = AttentionConfig(
@@ -137,7 +140,10 @@ def test_attention_backend_choice(backend, fa_version):
             attention_config=attention,
         )
 
-    if fa_version == 3:
+    if backend is None:
+        fa4 = fa_version is None and is_fa_version_supported(4)
+        backend = "FLASH_ATTN" if fa4 else "TRITON_ATTN"
+    if backend == "FLASH_ATTN" and fa_version == 3:
         error = "requires FA4"
     elif backend == "FLASHINFER" and not (
         has_flashinfer() and supports_trtllm_attention(is_prefill=True)
@@ -147,8 +153,10 @@ def test_attention_backend_choice(backend, fa_version):
         error = "not FLEX_ATTENTION"
     else:
         attention = make().attention_config
-        assert attention.backend == AttentionBackendEnum[backend or "TRITON_ATTN"]
-        assert attention.flash_attn_version == (4 if backend == "FLASH_ATTN" else None)
+        assert attention.backend == AttentionBackendEnum[backend]
+        assert attention.flash_attn_version == (
+            4 if backend == "FLASH_ATTN" else fa_version
+        )
         assert attention.use_trtllm_attention is (backend == "FLASHINFER" or None)
         return
     with pytest.raises(ValueError, match=error):
