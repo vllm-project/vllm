@@ -212,6 +212,98 @@ class GDNAttentionMetadata:
     token_chunk_offset_ptr: torch.Tensor | None = None
 
 
+class _GDNStagingPool:
+    """FULL-graph staging buffers shared by every GDN builder of one shape.
+
+    Each builder keeps a fixed per-slot view (so captured graphs see a stable
+    address), and the first `update_block_table` of a step stages all slots in
+    one launch instead of one copy + fill per KV cache group.
+    """
+
+    CAPACITY = 128
+
+    def __init__(self, batch_size: int, num_cols: int, device: torch.device):
+        self.spec = torch.empty(
+            (self.CAPACITY, batch_size, num_cols), dtype=torch.int32, device=device
+        )
+        self.non_spec = torch.empty(
+            (self.CAPACITY, batch_size), dtype=torch.int32, device=device
+        )
+        self.builders: list = []
+        self._staged_for: tuple | None = None
+        self._staged_metadata = None
+        self._plan_key: tuple | None = None
+        self._plan: tuple | None = None
+
+    def _plan_for(self, base: torch.Tensor):
+        """(slots, groups) of pooled builders whose indices are views of `base`."""
+        key = (base.data_ptr(), tuple(id(b) for b in self.builders))
+        if key == self._plan_key:
+            return self._plan
+        row_bytes = base.stride(0) * base.element_size()
+        slots, groups = [], []
+        for builder in self.builders:
+            aligned = getattr(builder, "mamba_aligned_state_indices", None)
+            if aligned is None or aligned.dim() != 2 or aligned._base is not base:
+                continue
+            offset = aligned.data_ptr() - base.data_ptr()
+            if offset % row_bytes:
+                continue
+            slots.append(builder._staging_slot)
+            groups.append(offset // row_bytes)
+        plan = None
+        if slots:
+            contiguous = slots == list(
+                range(slots[0], slots[0] + len(slots))
+            ) and groups == list(range(groups[0], groups[0] + len(groups)))
+            if contiguous:
+                plan = (
+                    slice(slots[0], slots[0] + len(slots)),
+                    slice(groups[0], groups[0] + len(groups)),
+                    set(slots),
+                )
+            else:
+                dev = base.device
+                plan = (
+                    torch.tensor(slots, device=dev),
+                    torch.tensor(groups, device=dev),
+                    set(slots),
+                )
+        self._plan_key, self._plan = key, plan
+        return plan
+
+    def stage(
+        self, builder, metadata, spec: bool, num_rows: int, batch_size: int
+    ) -> bool:
+        """Stage all pooled builders for this step; False -> caller stages itself."""
+        aligned = getattr(builder, "mamba_aligned_state_indices", None)
+        base = None if aligned is None else aligned._base
+        if base is None or base.dim() != 3:
+            return False
+        # Hold the step's metadata itself (not its id) so a freed object's id can
+        # never alias the next step's metadata and skip staging.
+        token = (spec, num_rows, batch_size, base.data_ptr())
+        if self._staged_metadata is metadata and self._staged_for == token:
+            return builder._staging_slot in self._plan[2]
+        plan = self._plan_for(base)
+        if plan is None or builder._staging_slot not in plan[2]:
+            return False
+        dst_slots, src_groups, _ = plan
+        if spec:
+            cols = self.spec.shape[2]
+            self.spec[dst_slots, :num_rows] = base[src_groups, :num_rows, :cols]
+            self.spec[dst_slots, num_rows:batch_size] = NULL_BLOCK_ID
+        else:
+            self.non_spec[dst_slots, :num_rows] = base[src_groups, :num_rows, 0]
+            self.non_spec[dst_slots, num_rows:batch_size] = NULL_BLOCK_ID
+        self._staged_for = token
+        self._staged_metadata = metadata
+        return True
+
+
+_GDN_STAGING_POOLS: dict[tuple, _GDNStagingPool] = {}
+
+
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
     kv_cache_spec: MambaSpec
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
@@ -301,16 +393,36 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 self.compilation_config.max_cudagraph_capture_size,
             )
 
-        self.spec_state_indices_tensor: torch.Tensor = torch.empty(
-            (self.decode_cudagraph_max_bs, self.num_spec + 1),
-            dtype=torch.int32,
-            device=device,
-        )
-        self.non_spec_state_indices_tensor: torch.Tensor = torch.empty(
-            (self.decode_cudagraph_max_bs,),
-            dtype=torch.int32,
-            device=device,
-        )
+        self._staging_pool: _GDNStagingPool | None = None
+        self._staging_slot = -1
+        pool_key = (str(device), self.decode_cudagraph_max_bs, self.num_spec + 1)
+        pool = _GDN_STAGING_POOLS.get(pool_key)
+        if self.supports_update_block_table and (
+            pool is None or len(pool.builders) < _GDNStagingPool.CAPACITY
+        ):
+            if pool is None:
+                pool = _GDNStagingPool(
+                    self.decode_cudagraph_max_bs, self.num_spec + 1, device
+                )
+                _GDN_STAGING_POOLS[pool_key] = pool
+            self._staging_slot = len(pool.builders)
+            pool.builders.append(self)
+            self._staging_pool = pool
+            self.spec_state_indices_tensor: torch.Tensor = pool.spec[self._staging_slot]
+            self.non_spec_state_indices_tensor: torch.Tensor = pool.non_spec[
+                self._staging_slot
+            ]
+        else:
+            self.spec_state_indices_tensor = torch.empty(
+                (self.decode_cudagraph_max_bs, self.num_spec + 1),
+                dtype=torch.int32,
+                device=device,
+            )
+            self.non_spec_state_indices_tensor = torch.empty(
+                (self.decode_cudagraph_max_bs,),
+                dtype=torch.int32,
+                device=device,
+            )
         self.spec_sequence_masks: torch.Tensor = torch.empty(
             (self.decode_cudagraph_max_bs,),
             dtype=torch.bool,
@@ -948,20 +1060,30 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         ):
             assert m.spec_state_indices_tensor is not None
             batch_size = m.spec_state_indices_tensor.shape[0]
-            self.spec_state_indices_tensor[: m.num_spec_decodes].copy_(
-                spec_indices, non_blocking=True
-            )
-            spec_indices = self.spec_state_indices_tensor[:batch_size]
-            spec_indices[m.num_spec_decodes :].fill_(NULL_BLOCK_ID)
+            if self._staging_pool is not None and self._staging_pool.stage(
+                self, m, True, m.num_spec_decodes, batch_size
+            ):
+                spec_indices = self.spec_state_indices_tensor[:batch_size]
+            else:
+                self.spec_state_indices_tensor[: m.num_spec_decodes].copy_(
+                    spec_indices, non_blocking=True
+                )
+                spec_indices = self.spec_state_indices_tensor[:batch_size]
+                spec_indices[m.num_spec_decodes :].fill_(NULL_BLOCK_ID)
 
         if self._stage_decode(m.num_prefills, m.num_decodes, m.num_spec_decodes):
             assert m.non_spec_state_indices_tensor is not None
             batch_size = m.non_spec_state_indices_tensor.shape[0]
-            self.non_spec_state_indices_tensor[: m.num_decodes].copy_(
-                non_spec_indices, non_blocking=True
-            )
-            non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
-            non_spec_indices[m.num_decodes :].fill_(NULL_BLOCK_ID)
+            if self._staging_pool is not None and self._staging_pool.stage(
+                self, m, False, m.num_decodes, batch_size
+            ):
+                non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
+            else:
+                self.non_spec_state_indices_tensor[: m.num_decodes].copy_(
+                    non_spec_indices, non_blocking=True
+                )
+                non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
+                non_spec_indices[m.num_decodes :].fill_(NULL_BLOCK_ID)
 
         return replace(
             m,
