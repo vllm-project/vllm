@@ -81,24 +81,20 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
         # The decode kernel covers H and top_k * inter with 64-value slices, at
         # most two per lane, and sums a top-k slot's slices (a power of two of
         # them) within one wave.
-        decode = (
+        self._decode_shapes = (
             w4a4
             and H % 64 == 0
             and 0 < H <= 4096
             and inter in (64, 128, 256, 512, 1024, 2048)
             and top_k * inter <= 4096
             and moe_config.num_local_experts <= 1024
-            # Syncs with the host, once, when the layer's weights are loaded.
-            and max(int(s.max()) for s in (self.w1_scale_val, self.w2_scale_val))
-            <= RDNA4_MXFP4_MAX_W_SCALE
         )
-        self.decode_max_tokens = RDNA4_MXFP4_DECODE_MAX_TOKENS if decode else 0
         # The prefill kernels tile H by 256 and inter by 128 columns, address
         # weights, the top-k slot rows (bf16) and their MXFP4 SiLU-and-mul
         # codes with 32-bit offsets, and sum each token's top-k rows, all of
         # which must be on this rank.
-        self.prefill_max_tokens = 0
-        self._w13_fold_ref = self._w2_fold_ref = None
+        self._flydsl_moe = None
+        self._prefill_limit = 0
         if (
             w4a4
             and H > 0
@@ -120,19 +116,35 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
                 )
 
                 self._flydsl_moe = flydsl_moe
-                if flydsl_moe.supports_w_scales(self.w1_scale_val, self.w2_scale_val):
-                    self._w13_fold_ref = flydsl_moe.w_fold_ref(self.w1_scale_val)
-                    self._w2_fold_ref = flydsl_moe.w_fold_ref(self.w2_scale_val)
-                    self.prefill_max_tokens = (2**31 - 1) // (
-                        top_k * max(2 * H, inter // 2)
-                    )
-                    logger.info_once(
-                        "W4A4 MXFP4 MoE batches of more than %d tokens run FlyDSL "
-                        "grouped GEMMs on the FP4 weights: the emulation, and its "
-                        "dequantization on the fly, runs only the calls neither "
-                        "these nor the decode kernel take.",
-                        RDNA4_MXFP4_DECODE_MAX_TOKENS,
-                    )
+                self._prefill_limit = (2**31 - 1) // (top_k * max(2 * H, inter // 2))
+                logger.info_once(
+                    "W4A4 MXFP4 MoE batches of more than %d tokens run FlyDSL "
+                    "grouped GEMMs on the FP4 weights: the emulation, and its "
+                    "dequantization on the fly, runs only the calls neither these "
+                    "nor the decode kernel take.",
+                    RDNA4_MXFP4_DECODE_MAX_TOKENS,
+                )
+        self._choose_kernels()
+
+    def _choose_kernels(self) -> None:
+        """Choose the kernels the weight scales allow. Syncs with the host:
+        call it when the weights are loaded."""
+        scales = (self.w1_scale_val, self.w2_scale_val)
+        decode = self._decode_shapes and (
+            max(int(s.max()) for s in scales) <= RDNA4_MXFP4_MAX_W_SCALE
+        )
+        self.decode_max_tokens = RDNA4_MXFP4_DECODE_MAX_TOKENS if decode else 0
+        self.prefill_max_tokens = 0
+        self._w13_fold_ref = self._w2_fold_ref = None
+        fly = self._flydsl_moe
+        if fly is not None and fly.supports_w_scales(*scales):
+            self._w13_fold_ref = fly.w_fold_ref(self.w1_scale_val)
+            self._w2_fold_ref = fly.w_fold_ref(self.w2_scale_val)
+            self.prefill_max_tokens = self._prefill_limit
+
+    def refresh_constants(self, layer: torch.nn.Module) -> None:
+        self._choose_kernels()
+        self.keep_constants(layer)
 
     def keep_constants(self, layer: torch.nn.Module, prefix: str = "_experts_") -> None:
         # CUDA graphs captured after the first build replay its kernels through

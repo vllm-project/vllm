@@ -626,6 +626,11 @@ class FusedMoEExperts(ABC):
                     self, name, refill_derived(layer, prefix + name.lstrip("_"), value)
                 )
 
+    def refresh_constants(self, layer: torch.nn.Module) -> None:  # noqa: B027
+        """Rederive `kept_constants` from `layer`'s weights after an update
+        that wrote them in place without rebuilding these experts: a
+        kernel-format weight update skips the quant method."""
+
     def _uses_post_gemm2_hook(self, num_tokens: int) -> bool:
         return self.post_gemm2_hook is not None and num_tokens > 0
 

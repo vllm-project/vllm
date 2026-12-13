@@ -18,6 +18,7 @@ apart.
 import pytest
 import torch
 
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.model_executor.layers.fused_moe.experts.ocp_mx_emulation_moe import (
     OCP_MXQuantizationEmulationTritonExperts,
 )
@@ -856,6 +857,86 @@ def test_rdna4_mxfp4_prefill_stays_off_through_reloads(monkeypatch):
     ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, x, topk_w, topk_ids,
                    w13, s13, w2, s2, None)  # fmt: skip
     assert prefill_calls == []
+    _assert_bitwise_equal(out, ref)
+
+
+@rdna4_only
+@flydsl_only
+@pytest.mark.parametrize("folds", [True, False])
+@override_parallel_groups(SingleRankGroup())
+@torch.inference_mode()
+def test_rdna4_mxfp4_kernel_format_reload(folds, default_vllm_config):
+    """A kernel-format weight update copies the weights into place and skips
+    the quant method that builds the experts. The layer's post-load hook
+    rederives their kernels and fold references: down scales that still fold
+    (all 128 after 127) give the emulation's output, ones that no longer fold
+    (99 in some columns) are refused."""
+    from vllm.config import ModelConfig
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4Mxfp4W4A4Experts,
+    )
+    from vllm.model_executor.layers.quantization.quark.quark_moe import (
+        QuarkOCP_MX_MoEMethod,
+    )
+    from vllm.model_executor.model_loader.reload.inplace import (
+        reload_weights_from_iterator,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    init_workspace_manager(torch.accelerator.current_device_index())
+    default_vllm_config.model_config = ModelConfig()
+    E, H, inter, top_k, M = 16, 1024, 128, 4, 80
+    x, topk_w, topk_ids, w13, s13, w2, s2, _ = _inputs(M, E, H, inter, top_k, "topk", 0)
+    s2.fill_(127)
+    model = torch.nn.Module()
+    with torch.device("cuda"):
+        model.moe = layer = FusedMoEFactory(
+            num_experts=E,
+            top_k=top_k,
+            hidden_size=H,
+            intermediate_size=inter,
+            prefix="moe",
+        ).routed_experts
+        method = QuarkOCP_MX_MoEMethod(
+            moe=layer.moe_config,
+            weight_quant_key=kMxfp4Static,
+            activation_quant_key=kMxfp4Dynamic,
+        )
+        # The factory's unquantized method is a submodule.
+        del layer.quant_method
+        layer.quant_method = method
+        method.create_weights(
+            layer=layer,
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size_per_partition=inter,
+            params_dtype=torch.bfloat16,
+        )
+    layer.w13_weight.data.copy_(w13)
+    layer.w13_weight_scale.data.copy_(s13)
+    layer.w2_weight.data.copy_(w2)
+    layer.w2_weight_scale.data.copy_(s2)
+    method.process_weights_after_loading(layer)
+    assert isinstance(method.moe_kernel.fused_experts, RDNA4Mxfp4W4A4Experts)
+
+    new_s2 = torch.full_like(s2, 128)
+    if not folds:
+        new_s2[:, ::4, 0] = 99
+    update = [("moe.w2_weight_scale", new_s2)]
+    if not folds:
+        with pytest.raises(ValueError, match="restart vLLM"):
+            reload_weights_from_iterator(
+                default_vllm_config, model, iter(update), is_checkpoint_format=False
+            )
+        return
+    reload_weights_from_iterator(
+        default_vllm_config, model, iter(update), is_checkpoint_format=False
+    )
+    out = _apply(method.moe_kernel, x, topk_w, topk_ids, layer.w13_weight,
+                 layer.w2_weight, None, E)  # fmt: skip
+    ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, x, topk_w, topk_ids,
+                   w13, s13, w2, new_s2, None)  # fmt: skip
     _assert_bitwise_equal(out, ref)
 
 
