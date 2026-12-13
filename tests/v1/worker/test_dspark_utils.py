@@ -7,8 +7,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.v1.core.utils import full_layer
 from vllm.config import ParallelConfig
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.platforms import current_platform
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.gpu import model_runner
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -19,22 +21,23 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import (
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class _FakeHFConfig:
     model_type: str
 
 
-@dataclass
+@dataclass(slots=True)
 class _FakeModelConfig:
     hf_config: _FakeHFConfig
 
 
-@dataclass
+@dataclass(slots=True)
 class _FakeEPLBConfig:
     num_redundant_experts: int = 0
+    initial_placement: str | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class _FakeParallelConfig:
     pipeline_parallel_size: int = 2
     tensor_parallel_size: int = 8
@@ -51,18 +54,13 @@ class _FakeParallelConfig:
             raise ValueError("elastic EP requires EPLB")
 
 
-@pytest.mark.parametrize(
-    ("model_type", "enable_eplb", "num_redundant_experts", "shares_eplb_config"),
-    [
-        ("deepseek_v4", True, 32, True),
-        ("deepseek_v41", False, 0, False),
-    ],
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v41"])
+@pytest.mark.skipif(
+    current_platform.is_rocm(),
+    reason="DSV4/DSV41 EPLB is disabled on ROCm",
 )
-def test_dspark_parallel_config_eplb_by_model_type(
+def test_dspark_parallel_config_preserves_eplb_for_dsv4_and_dsv41(
     model_type: str,
-    enable_eplb: bool,
-    num_redundant_experts: int,
-    shares_eplb_config: bool,
 ):
     target_config = _FakeParallelConfig()
     draft_model_config = _FakeModelConfig(
@@ -84,13 +82,57 @@ def test_dspark_parallel_config_eplb_by_model_type(
     assert draft_config is not target_config
     assert draft_config.pipeline_parallel_size == 1
     assert draft_config.tensor_parallel_size == 4
-    assert draft_config.enable_eplb is enable_eplb
-    assert draft_config.eplb_config.num_redundant_experts == num_redundant_experts
+    assert draft_config.enable_eplb
+    assert draft_config.eplb_config.num_redundant_experts == 32
     assert not draft_config.enable_elastic_ep
-    if shares_eplb_config:
-        assert draft_config.eplb_config is target_config.eplb_config
-    else:
-        assert draft_config.eplb_config is not target_config.eplb_config
+    assert draft_config.eplb_config is target_config.eplb_config
+
+
+def test_dspark_parallel_config_can_disable_draft_eplb():
+    target_config = _FakeParallelConfig(
+        eplb_config=_FakeEPLBConfig(num_redundant_experts=32, initial_placement="p.npz")
+    )
+    draft_model_config = _FakeModelConfig(
+        hf_config=_FakeHFConfig(model_type="deepseek_v41")
+    )
+
+    draft_config = _get_dspark_parallel_config(
+        target_config,
+        tensor_parallel_size=4,
+        draft_model_config=draft_model_config,
+        draft_enable_eplb=False,
+    )
+
+    assert not draft_config.enable_eplb
+    assert draft_config.eplb_config.num_redundant_experts == 0
+    # the target's placement plan does not apply to a draft without EPLB
+    assert draft_config.eplb_config.initial_placement is None
+    assert target_config.enable_eplb
+    assert target_config.eplb_config.num_redundant_experts == 32
+    assert target_config.eplb_config.initial_placement == "p.npz"
+
+
+def test_dspark_parallel_config_drops_initial_placement_with_draft_eplb(monkeypatch):
+    """A DSpark draft that registers with EPLB keeps the target's EPLB
+    settings but never loads the target's placement plan."""
+    import vllm.v1.worker.gpu.spec_decode.dspark.utils as dspark_utils
+
+    monkeypatch.setattr(dspark_utils, "dspark_draft_supports_eplb", lambda _: True)
+    target_config = _FakeParallelConfig(
+        eplb_config=_FakeEPLBConfig(num_redundant_experts=32, initial_placement="p.npz")
+    )
+    draft_config = _get_dspark_parallel_config(
+        target_config,
+        tensor_parallel_size=4,
+        draft_model_config=_FakeModelConfig(
+            hf_config=_FakeHFConfig(model_type="deepseek_v41")
+        ),
+    )
+
+    assert draft_config.enable_eplb
+    assert draft_config.eplb_config.num_redundant_experts == 32
+    assert draft_config.eplb_config.initial_placement is None
+    assert target_config.eplb_config.initial_placement == "p.npz"
 
 
 @pytest.mark.parametrize("pcp_size", [1, 4])
@@ -106,11 +148,13 @@ def test_draft_context_parallelism_without_changing_target(
         cp_kv_cache_interleave_size=16,
         distributed_executor_backend="mp",
     )
+    speculative_config = SimpleNamespace(
+        draft_decode_context_parallel_size=dcp_size if use_mla else 1,
+        enable_adaptive_verification=False,
+    )
+    speculative_config.speculator_config = DFlashSpeculatorConfig(speculative_config)
     target_config = SimpleNamespace(
-        parallel_config=target_parallel,
-        speculative_config=SimpleNamespace(
-            draft_decode_context_parallel_size=dcp_size if use_mla else 1
-        ),
+        parallel_config=target_parallel, speculative_config=speculative_config
     )
 
     class CapturedConfig(Exception):
@@ -210,11 +254,13 @@ def test_attention_uses_draft_dcp_setting_inside_target_process_group(
 
 @pytest.mark.parametrize("draft_dcp_size", [1, 4])
 def test_runner_marks_only_replicated_draft_caches(monkeypatch, draft_dcp_size):
-    spec = FullAttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    layer = full_layer(
+        AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
     )
     monkeypatch.setattr(
-        model_runner, "get_kv_cache_spec", lambda _: {"target": spec, "draft": spec}
+        model_runner,
+        "get_kv_cache_layer_configs",
+        lambda _: {"target": layer, "draft": layer},
     )
     runner = object.__new__(model_runner.GPUModelRunner)
     runner.vllm_config = None
@@ -223,7 +269,7 @@ def test_runner_marks_only_replicated_draft_caches(monkeypatch, draft_dcp_size):
     runner.speculator.dcp_size = draft_dcp_size
     runner.speculator.draft_attn_layer_names = {"draft"}
 
-    specs = runner.get_kv_cache_spec()
+    layer_configs = runner.get_kv_cache_layer_configs()
 
-    assert specs["target"].dcp_sharded
-    assert specs["draft"].dcp_sharded == (draft_dcp_size == 4)
+    assert layer_configs["target"].spec.dcp_sharded
+    assert layer_configs["draft"].spec.dcp_sharded == (draft_dcp_size == 4)

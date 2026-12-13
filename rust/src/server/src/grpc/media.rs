@@ -32,7 +32,7 @@ pub(super) fn from_proto(
         .iter()
         .any(|item| matches!(item.source, Some(pb::media_item::Source::Features(_))))
     {
-        return raw_parts_from_proto(media, video_fps).map(MultimodalInput::Raw);
+        return raw_parts_from_proto(media, video_fps).map(MultimodalInput::from);
     }
     if video_fps.is_some() {
         return Err(Status::invalid_argument(
@@ -46,11 +46,7 @@ pub(super) fn from_proto(
         };
         encoded_bytes = encoded_bytes.saturating_add(feature.kwargs.as_ref().map_or(0, Vec::len));
     }
-    if encoded_bytes > MAX_INLINE_MM_BYTES {
-        return Err(Status::resource_exhausted(format!(
-            "inline multimodal payload exceeds {MAX_INLINE_MM_BYTES} bytes"
-        )));
-    }
+    check_inline_kwargs_size(encoded_bytes)?;
     let features = media
         .into_iter()
         .enumerate()
@@ -60,7 +56,7 @@ pub(super) fn from_proto(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(MultimodalInput::Preprocessed(features))
+    Ok(MultimodalInput::from(features))
 }
 
 fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
@@ -88,9 +84,10 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
                 .map_err(Status::invalid_argument)?,
         )
     };
-    Ok(MmFeatureSpec {
+    let data = crate::mm_wire::decode_kwargs(&bytes).map_err(Status::invalid_argument)?;
+    let mut feature = MmFeatureSpec {
         modality,
-        data: Some(crate::mm_wire::decode_kwargs(&bytes).map_err(Status::invalid_argument)?),
+        data: Some(data),
         identifier: feature.identifier,
         mm_hash: feature.mm_hash,
         mm_position: PlaceholderRange {
@@ -98,7 +95,11 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
             length,
             is_embed,
         },
-    })
+        is_metadata_only: false,
+    };
+    // The wire has no metadata-only flag; the kwargs tell.
+    feature.is_metadata_only = !feature.has_encoder_input();
+    Ok(feature)
 }
 
 /// The `media_io_kwargs` options the Rust media loader applies; any other
@@ -146,6 +147,47 @@ fn video_fps(media_io_kwargs: Option<&prost_types::Struct>) -> Result<Option<f64
     Ok(fps)
 }
 
+/// Convert one prepared feature into the preprocessed-media form accepted by
+/// [`from_proto`].
+pub(super) fn feature_to_proto(feature: MmFeatureSpec) -> Result<pb::MediaItem, Status> {
+    let kwargs = match feature.data {
+        Some(data) => Some(crate::mm_wire::encode_kwargs(&data).map_err(Status::internal)?),
+        None => None,
+    };
+    let is_embed = match &feature.mm_position.is_embed {
+        Some(mask) => crate::mm_wire::mask_to_bools(mask).map_err(Status::internal)?,
+        None => Vec::new(),
+    };
+    Ok(pb::MediaItem {
+        modality: match feature.modality {
+            MmModality::Image => pb::Modality::Image,
+            MmModality::Video => pb::Modality::Video,
+            MmModality::Audio => pb::Modality::Audio,
+        } as i32,
+        source: Some(pb::media_item::Source::Features(
+            pb::PreprocessedMediaFeatures {
+                kwargs,
+                identifier: feature.identifier,
+                offset: feature.mm_position.offset as u64,
+                length: feature.mm_position.length as u64,
+                mm_hash: feature.mm_hash,
+                is_embed,
+            },
+        )),
+        ..Default::default()
+    })
+}
+
+/// Reject inline kwargs totalling more than one gRPC request may carry.
+pub(super) fn check_inline_kwargs_size(encoded_bytes: usize) -> Result<(), Status> {
+    if encoded_bytes > MAX_INLINE_MM_BYTES {
+        return Err(Status::resource_exhausted(format!(
+            "inline multimodal payload exceeds {MAX_INLINE_MM_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn mixed_media_error() -> Status {
     Status::invalid_argument("raw media and preprocessed media features cannot be mixed")
 }
@@ -182,7 +224,7 @@ fn raw_parts_from_proto(
                 pb::Modality::Image,
                 pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
             ) => MediaContentPart::ImageUrl {
-                url,
+                url: url.into(),
                 detail: None,
                 uuid,
                 max_long_side_pixel: None,
@@ -199,7 +241,7 @@ fn raw_parts_from_proto(
                 pb::Modality::Video,
                 pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
             ) => MediaContentPart::VideoUrl {
-                url,
+                url: url.into(),
                 uuid,
                 fps: video_fps,
                 max_long_side_pixel: None,
@@ -219,7 +261,10 @@ fn raw_parts_from_proto(
             (
                 pb::Modality::Audio,
                 pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
-            ) => MediaContentPart::AudioUrl { url, uuid },
+            ) => MediaContentPart::AudioUrl {
+                url: url.into(),
+                uuid,
+            },
             (pb::Modality::Audio, pb::media_item::Source::RawBytes(data)) => {
                 MediaContentPart::AudioData {
                     data,
@@ -314,9 +359,7 @@ mod tests {
             "https://example.com/clip.mp4".to_owned(),
         ));
         let kwargs = json_to_proto_struct(&serde_json::json!({"video": {"fps": 1}}));
-        let MultimodalInput::Raw(parts) = from_proto(vec![url], kwargs.as_ref()).unwrap() else {
-            unreachable!()
-        };
+        let parts = from_proto(vec![url], kwargs.as_ref()).unwrap().raw;
         expect_test::expect![[r#"
             [
                 VideoUrl {
@@ -369,6 +412,40 @@ mod tests {
                 "media_io_kwargs cannot change preprocessed media features",
             ]
         "#]].assert_debug_eq(&messages);
+    }
+
+    /// A payload of only `keep_on_cpu` fields, or none, is metadata-only;
+    /// precomputed embeddings are an encoder input.
+    #[test]
+    fn features_without_gpu_fields_decode_as_metadata_only() {
+        let feature = |fields: &[(&str, bool)]| {
+            let kwargs: BTreeMap<_, _> = fields
+                .iter()
+                .map(|&(key, keep_on_cpu)| {
+                    let elem = MmFieldElem {
+                        data: Some(MmKwargValue::Int(1)),
+                        field: MmField::Batched(MmBatchedField { keep_on_cpu }),
+                    };
+                    (key, elem)
+                })
+                .collect();
+            let mut item = preprocessed();
+            let Some(pb::media_item::Source::Features(feature)) = &mut item.source else {
+                unreachable!()
+            };
+            feature.kwargs = Some(rmp_serde::to_vec_named(&kwargs).unwrap());
+            feature_from_proto(item).unwrap().is_metadata_only
+        };
+        assert!(feature(&[]));
+        assert!(feature(&[("image_grid_thw", true)]));
+        assert!(!feature(&[
+            ("image_grid_thw", true),
+            ("pixel_values", false)
+        ]));
+        assert!(!feature(&[
+            ("image_embeds", false),
+            ("image_grid_thw", true)
+        ]));
     }
 
     #[test]
