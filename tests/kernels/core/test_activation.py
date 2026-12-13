@@ -220,6 +220,15 @@ def test_act_and_mul(
         opcheck(fn, (out, x))
 
 
+def test_swiglustep_preserves_nan() -> None:
+    x = torch.tensor([[torch.nan, 1.0, -torch.inf, 1.0, torch.nan, 1.0]], device="cuda")
+    gate, up = x.chunk(2, dim=-1)
+    expected = torch.nn.functional.silu(gate).clamp_max(7) * up.clamp(-7, 7)
+    out = torch.empty_like(expected)
+    swiglustep_and_mul_triton(out, x)
+    torch.testing.assert_close(out, expected, equal_nan=True)
+
+
 SWIGLU_LIMITS = [3.0, 7.0, 15.0]
 
 
