@@ -72,6 +72,7 @@ from .question_types import (
     LABELS,
     QUESTION_TYPES,
     Question,
+    ScoreQuestion,
     StructuredDecisionError,
     label_softmax,
 )
@@ -108,6 +109,7 @@ class DecisionLimits:
     max_options: int
     #: Whether the question type's label set limits the number of options.
     labeled: bool = True
+    max_score_levels: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -806,7 +808,16 @@ class LiquidStrategy(NextTokenStrategy):
     max_image_pixels = 1024 * 1024
 
     def limits(self) -> DecisionLimits:
-        return DecisionLimits(max_questions=64, max_options=100, labeled=False)
+        # Scheme 2 uses AA, AB, ... above 26 instead of two-digit codes.
+        scheme = getattr(
+            self.context.engine_client.model_config.hf_config, "d1_codes", 1
+        )
+        return DecisionLimits(
+            max_questions=64,
+            max_options=len(LABELS) if scheme == 2 else 100,
+            labeled=False,
+            max_score_levels=len(ScoreQuestion.label_set),
+        )
 
     def render_state(self, state: Any) -> str:
         if state is None:
@@ -867,11 +878,6 @@ class LiquidStrategy(NextTokenStrategy):
             sides = f"\nYes: {yes}\nNo: {no}" if yes or no else ""
             ask = f"{q.instructions}{sides}\n\nReply with yes or no only."
         elif q.type.name == "score":
-            if len(q.options) > len(q.type.label_set):
-                raise StructuredDecisionError(
-                    f"question {q.id!r}: at most {len(q.type.label_set)} "
-                    "options for this model"
-                )
             legend = "\n".join(
                 f"{label} {o.text}" for label, o in zip(q.labels, q.options)
             )
