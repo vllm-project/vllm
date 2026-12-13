@@ -25,6 +25,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     RSWAManager,
     SlidingWindowManager,
+    SparseSlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -434,6 +435,44 @@ def test_dflash_window_admission_reserves_at_most_the_request_span(
         new_dflash_window_layer(), num_gpu_blocks=64, max_admission_blocks=12
     )
     assert manager.get_num_blocks_to_reserve("r", num_tokens) == num_reserved_blocks
+
+
+def test_sparse_swa_backs_tails_and_reachable_boundaries():
+    """`SparseSlidingWindowManager` backs step tails, external load tails, and
+    reachable prefix-cache boundaries using null block 0."""
+    layer = SparseSlidingWindowManager.layer_config(
+        AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32),
+        sliding_window=4,
+        same_step_hits=False,
+        max_in_flight_steps=2,
+    )
+    assert (
+        SparseSlidingWindowManager.max_admission_blocks(
+            layer.manager_config, 4, 16384, 262144
+        )
+        == 9
+    )
+    manager = SparseSlidingWindowManager(
+        new_kv_cache_group(["layer"], layer),
+        block_pool=BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=4),
+        enable_caching=True,
+        kv_cache_group_id=0,
+        scheduler_block_size=16,
+        max_admission_blocks_per_request=9,
+        retention_interval=0,
+    )
+    boundaries = (163, 164, 0)
+    expected = manager.get_num_blocks_to_allocate(
+        "r", 164, [], 64, 0, 164, reachable_boundaries=boundaries
+    )
+    manager.add_local_computed_blocks("r", [], 0, 64)
+    manager.allocate_external_computed_blocks("r", 0, 64, num_tokens_main_model=164)
+    manager.allocate_new_blocks("r", 164, 164, reachable_boundaries=boundaries)
+    blocks = manager.req_to_blocks["r"]
+    backed = [i for i, b in enumerate(blocks) if not b.is_null]
+    assert backed == [15, 39, 40]
+    assert expected == len(backed)
+    assert all(b.block_id == 0 for b in blocks if b.is_null)
 
 
 @pytest.mark.parametrize(
