@@ -10,8 +10,8 @@ never advances its own cursors. The model keeps them in one
 - `base`: conv ring cursor; wraps at the ring's row count.
 - `hist_len`: tokens replayed from the checkpoint; flushes at `FLUSH_MIN`.
 - `ring_bank`: which half of the banked K / U / g rings holds the history.
-- `prev_query_len`: tokens the request ran in its last replay step, 0 after a
-  reset (new request or prefill), which marks "nothing to commit".
+- `prev_query_len`: tokens the request ran in its last replay step, 0 once
+  committed or reset (new request or prefill): "nothing to commit".
 
 A request holds one mamba block in each KV-cache group, and every group sees
 the same requests and tokens each step, so the cursors are the same in every
@@ -1348,10 +1348,7 @@ def validate_gdp_replay(vllm_config: VllmConfig) -> None:
             f"{model_config.dtype} and --mamba-cache-dtype "
             f"{cache_config.mamba_cache_dtype}"
         )
-    # The trackers commit each step from the previous step's accepted counts,
-    # inside one forward over the whole batch.
-    if parallel_config.pipeline_parallel_size > 1:
-        raise ValueError("GDP replay currently requires pipeline_parallel_size=1")
+    # Pipeline parallelism: the model rejects it for every configuration.
     if parallel_config.use_ubatching:
         raise ValueError("GDP replay does not support microbatching")
     speculative_config = vllm_config.speculative_config

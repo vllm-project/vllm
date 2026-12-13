@@ -156,7 +156,6 @@ def _vllm_config(
     kv_transfer=False,
     dtype=torch.bfloat16,
     conv_cache_dtype="auto",
-    pp_size=1,
     ubatching=False,
     adaptive_verification=False,
 ) -> SimpleNamespace:
@@ -182,7 +181,7 @@ def _vllm_config(
         ),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp_size,
-            pipeline_parallel_size=pp_size,
+            pipeline_parallel_size=1,
             use_ubatching=ubatching,
         ),
         speculative_config=SimpleNamespace(
@@ -218,7 +217,6 @@ def test_validator_accepts_a_supported_config(sm100):
         ({"num_spec": 0}, "needs speculative decoding"),
         ({"dtype": torch.float16}, "bfloat16 model and conv cache"),
         ({"conv_cache_dtype": "float32"}, "bfloat16 model and conv cache"),
-        ({"pp_size": 2}, "pipeline_parallel_size=1"),
         ({"ubatching": True}, "microbatching"),
         ({"adaptive_verification": True}, "adaptive verification"),
         ({"kv_transfer": True}, "does not support KV connectors"),
