@@ -336,8 +336,7 @@ class OnlineDerenderer:
         role = self._response_role(chat_request)
 
         for choice in generate_response.choices:
-            if not choice.token_ids:
-                raise ValueError(f"choice {choice.index} has empty or null token_ids")
+            token_ids = choice.token_ids or []
 
             resolved_logprobs = (
                 _resolve_logprobs(
@@ -356,7 +355,7 @@ class OnlineDerenderer:
             # (default True when no request was given).
             decoded_text, stop_reason = self._decode_output(
                 tokenizer,
-                choice.token_ids,
+                token_ids,
                 choice.finish_reason,
                 choice.stop_reason,
                 chat_request,
@@ -370,7 +369,7 @@ class OnlineDerenderer:
                 message, choice_reasoning_tokens = self._parse_and_assemble(
                     tokenizer,
                     decoded_text,
-                    choice.token_ids,
+                    token_ids,
                     chat_request,
                     chat_template_kwargs,
                     # The engine's ids are the full prompt; the caller's may
@@ -391,7 +390,7 @@ class OnlineDerenderer:
                         choice.finish_reason, chat_request, bool(message.tool_calls)
                     ),
                     stop_reason=stop_reason,
-                    token_ids=choice.token_ids if return_token_ids else None,
+                    token_ids=token_ids if return_token_ids else None,
                 )
             )
 
@@ -1150,15 +1149,11 @@ class OnlineDerenderer:
             )
             prompt_logprobs = _resolve_prompt_logprobs(gen.prompt_logprobs, tokenizer)
             for choice in gen.choices:
-                if not choice.token_ids:
-                    raise ValueError(
-                        f"choice {choice.index} in response {gen.request_id} "
-                        "has empty or null token_ids"
-                    )
+                token_ids = choice.token_ids or []
 
                 decoded_text, stop_reason = self._decode_output(
                     tokenizer,
-                    choice.token_ids,
+                    token_ids,
                     choice.finish_reason,
                     choice.stop_reason,
                     completion_request,
@@ -1187,11 +1182,11 @@ class OnlineDerenderer:
                         prompt_token_ids=(
                             gen.prompt_token_ids if return_token_ids else None
                         ),
-                        token_ids=choice.token_ids if return_token_ids else None,
+                        token_ids=token_ids if return_token_ids else None,
                         prompt_logprobs=prompt_logprobs,
                     )
                 )
-                total_completion_tokens += len(choice.token_ids)
+                total_completion_tokens += len(token_ids)
                 index += 1
             total_prompt_tokens += pt
 
