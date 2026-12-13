@@ -66,7 +66,6 @@ from vllm.model_executor.models.utils import (
     is_pp_missing_parameter,
     make_layers,
     maybe_prefix,
-    spec_decode_needs_target_embed,
 )
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -890,7 +889,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             dtype=torch.int32,
         )
 
-        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
+        if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -973,10 +972,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # of shape (num_tokens, hc_mult, hidden_size) — V4 expands the
         # token embedding to hc_mult streams before the first decoder
         # layer and keeps that shape until hc_head() collapses it.
+        # With sequence parallelism, each TP rank receives its own rows.
+        rows = batch_size
+        if self.use_sequence_parallel:
+            rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
         return IntermediateTensors(
             {
                 "hidden_states": torch.zeros(
-                    (batch_size, self.hc_mult, self.config.hidden_size),
+                    (rows, self.hc_mult, self.config.hidden_size),
                     dtype=dtype,
                     device=device,
                 ),
@@ -1007,9 +1010,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(
-                    forward_context.is_padding, hidden_states
+                    forward_context.is_padding, positions
                 )
-            hidden_states = sp_shard(hidden_states)
+            if get_pp_group().is_first_rank:
+                hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
 
         mega_gate_metadata = None
@@ -1058,9 +1062,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     hidden_states, residual, post_mix, res_mix
                 )
 
-        if self.use_sequence_parallel:
-            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
                 {
@@ -1068,6 +1069,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     **self.pack_local_aux_hidden_states(aux_hidden_states),
                 }
             )
+
+        if self.use_sequence_parallel:
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
         if self._mtp_hidden_buffer is not None:
             num_tokens = hidden_states.shape[0]
