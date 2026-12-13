@@ -1634,7 +1634,7 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
     assert 1 <= s <= MAX_TOKENS and not GFX942
     assert (nkey.tokens, nkey.tp) == (s, tp) and nkey.fold
     assert (key.tuned, key.tuned_front) == (nkey.tuned, nkey.tuned_front)
-    assert key.tuned_front and key.tuned_seam and BLOCKS == GRID_MAX
+    assert key.tuned_front and key.tuned_seam
     # a model's layers share one KV format
     assert key.plain_fp8_kv == nkey.plain_fp8_kv
     assert (key.experts, key.topk, key.ug_groups, key.swa_width) == (

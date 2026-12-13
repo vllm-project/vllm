@@ -787,6 +787,30 @@ def test_ug_groups_are_one_or_two(tp):
         assert groups == {2}
 
 
+@pytest.mark.parametrize("blocks,passes", [(256, 1), (80, 2)])
+def test_down_passes_place_every_down_task_once(blocks, passes):
+    """The MoE down stage's placement (`moe_plan.down_passes`): one round of one
+    or two tasks a CTA on 256 CTAs, passes of two on 80; every task once."""
+    pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono.stages import moe_plan
+
+    tasks = 320  # HIDDEN // ROWS (``moe.DOWN_TASKS``)
+    assert moe_plan.down_passes(tasks, blocks) == passes
+    if passes == 1:
+        # a task a CTA, then the first `tasks - blocks` to arrive a second one
+        placed = [*range(blocks), *(blocks + r for r in range(tasks - blocks))]
+    else:
+        placed = [
+            t
+            for b in range(blocks)
+            for p in range(passes)
+            for t in (b + 2 * blocks * p, b + 2 * blocks * p + blocks)
+        ]
+    assert sorted(placed) == list(range(tasks))
+    with pytest.raises(AssertionError):
+        moe_plan.down_passes(tasks, 96)  # 320 is no whole number of passes of 192
+
+
 @pytest.mark.parametrize("tp", [2, 4, 8])
 @pytest.mark.parametrize("rows", [6, 12, 24, 48])
 def test_down_y_units_and_lds_budget(monkeypatch, tp, rows):
