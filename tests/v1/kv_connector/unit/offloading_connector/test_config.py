@@ -1419,14 +1419,22 @@ def test_blocks_per_chunk_must_be_positive():
         build_offloading_config(config, _make_kv_cache_config())
 
 
-@pytest.mark.parametrize("spec_name", ["CPUOffloadingSpec", "TieringOffloadingSpec"])
-def test_routed_experts_are_retained_for_the_native_cpu_tier(spec_name: str):
+@pytest.mark.parametrize(
+    "spec_name,extra_config",
+    [
+        ("CPUOffloadingSpec", {"cpu_bytes_to_use": 1 << 20}),
+        ("TieringOffloadingSpec", {"cpu_bytes_to_use": 1 << 20}),
+        ("FSOffloadingSpec", {"root_dir": "/nonexistent"}),
+    ],
+    ids=["cpu", "tiering-cpu-primary", "fs-disk-zero"],
+)
+def test_routed_experts_are_retained_for_the_native_cpu_tier(
+    spec_name: str, extra_config: dict
+):
     """Without `max_bytes`, routed experts are retained for twice the GPU KV
-    cache plus every token the native CPU tier holds, so a prefix the tier
-    loads back keeps its rows. Other offloading specs keep the default."""
-    config = _make_vllm_config(
-        extra_config={"spec_name": spec_name, "cpu_bytes_to_use": 1 << 20}
-    )
+    cache plus every token a local CPU tier holds, so a prefix the tier
+    loads back keeps its rows. Non-CPU specs (e.g. disk) keep the default."""
+    config = _make_vllm_config(extra_config={"spec_name": spec_name, **extra_config})
     config.aux_output_config = AuxOutputConfig(enable_return_routed_experts=True)
     kv_cache_config = _make_kv_cache_config()
 
@@ -1434,7 +1442,11 @@ def test_routed_experts_are_retained_for_the_native_cpu_tier(spec_name: str):
 
     tier_tokens = 0
     if spec_name == "CPUOffloadingSpec":
-        cpu = CPUOffloadingSpec(build_offloading_config(config, kv_cache_config))
-        tier_tokens = cpu.num_chunks * cpu.blocks_per_chunk * 16
+        spec = CPUOffloadingSpec(build_offloading_config(config, kv_cache_config))
+        tier_tokens = spec.num_chunks * spec.blocks_per_chunk * 16
+        assert tier_tokens > 0
+    elif spec_name == "TieringOffloadingSpec":
+        spec = TieringOffloadingSpec(build_offloading_config(config, kv_cache_config))
+        tier_tokens = spec.num_chunks * spec.blocks_per_chunk * 16
         assert tier_tokens > 0
     assert num_objects * hash_block_size == 2 * 16 * 16 + tier_tokens
