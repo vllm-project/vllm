@@ -274,9 +274,14 @@ def replace_parameter(
             old_param.data = new_tensor  # online quantization frees the source
         else:
             # a recorded checkpoint layout must keep its storage across reloads
-            old_param.data = _in_own_storage(
+            new_data = _in_own_storage(
                 old_param, new_tensor, whole_storage=hasattr(old_param, "_ckpt")
             )
+            # an offloaded parameter keeps a result that did not fit offloaded
+            reoffload = getattr(old_param, "_vllm_reoffload", None)
+            if reoffload is not None and new_data is new_tensor:
+                new_data = reoffload(new_data)
+            old_param.data = new_data
         for attr_name, attr in new_tensor_attrs.items():
             setattr(old_param, attr_name, attr)
         return
