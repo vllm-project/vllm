@@ -418,9 +418,6 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "conch": {
         ConchLinearKernel,
     },
-    "exllama": {
-        ExllamaLinearKernel,
-    },
     "flydsl": {
         Rdna4Mxfp4LinearKernel,
     },
