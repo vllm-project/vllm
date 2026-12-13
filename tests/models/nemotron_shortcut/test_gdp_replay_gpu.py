@@ -29,12 +29,12 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
     gdp_state_shape,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
-    GdpReplayPublish,
     GdpReplayTrackers,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+from vllm.v1.worker.mamba_utils import PrefixCachePublish
 
 from .utils import make_config, make_kv_cache_config
 
@@ -993,7 +993,7 @@ def _publish_case(seed: int, device: str):
         buffer = torch.zeros(batch + 1, dtype=torch.int32)
         buffer[1:] = idx_mapping
         idx_mapping = buffer.to(device)[1:]
-    publish = GdpReplayPublish(
+    publish = PrefixCachePublish(
         idx_mapping=idx_mapping.to(device),
         num_computed_tokens=computed.to(device),
         live_cols=live_cols.to(device),
@@ -1120,7 +1120,7 @@ def test_a_published_block_continues_like_the_live_request(forward_context):
                 ours, theirs = outputs[2 * family], outputs[2 * family + 1]
                 error = (ours - theirs).norm()
                 assert error <= 3e-2 * theirs.norm(), f"F{family + 1} step {step}"
-        publish = GdpReplayPublish(
+        publish = PrefixCachePublish(
             idx_mapping=torch.arange(batch, dtype=torch.int32, device="cuda"),
             num_computed_tokens=torch.tensor(
                 computed, dtype=torch.int32, device="cuda"

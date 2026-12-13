@@ -40,7 +40,7 @@ from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.worker.mamba_utils import _memcpy_u64_tiled
+from vllm.v1.worker.mamba_utils import PrefixCachePublish, _memcpy_u64_tiled
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -89,26 +89,6 @@ class GdpReplayStep:
     dst: torch.Tensor | None = None
     """Where each ragged-window token goes in the `batch * tokens`
     rectangle; None when every window is full."""
-
-
-@dataclass
-class GdpReplayPublish:
-    """What prefix caching's publish needs after sampling, in the model
-    runner's terms (Mamba-2's ReplaySSM postprocess takes the same)."""
-
-    idx_mapping: torch.Tensor
-    """Batch row -> request-state index."""
-    num_computed_tokens: torch.Tensor
-    """Per request-state index, after this step."""
-    live_cols: torch.Tensor
-    """Per request-state index: the block-table column the step ran in."""
-    block_tables: Sequence[torch.Tensor]
-    """The step's int32 block table of every KV-cache group, in
-    `kv_cache_config.kv_cache_groups` order, one row per batch row. The GDP
-    layers' groups share a row stride."""
-    block_size: int
-    """Tokens per mamba block: the state after (c + 1) * block_size tokens
-    lives in column c."""
 
 
 @triton.jit
@@ -948,7 +928,7 @@ class GdpReplayTrackers:
         self,
         num_sampled: torch.Tensor,
         num_rows: int,
-        publish: GdpReplayPublish | None = None,
+        publish: PrefixCachePublish | None = None,
     ) -> None:
         """Commit this step right after sampling. `num_sampled[r]` is the
         tokens batch row r kept; the model runner calls this once per step
@@ -1101,7 +1081,7 @@ class GdpReplayTrackers:
             )
         return self._layer_groups_device
 
-    def _publish_args(self, publish: GdpReplayPublish) -> tuple:
+    def _publish_args(self, publish: PrefixCachePublish) -> tuple:
         """`_commit_publish_kernel`'s publish arguments, idx_mapping through
         num_active."""
         tables = self._group_tables(publish.block_tables)
@@ -1120,7 +1100,7 @@ class GdpReplayTrackers:
         self,
         num_sampled: torch.Tensor,
         num_rows: int,
-        publish: GdpReplayPublish | None,
+        publish: PrefixCachePublish | None,
     ) -> None:
         """The PyTorch reference of the after-sampling kernels."""
         batch = min(num_rows, int(self.step_batch[0]))

@@ -25,9 +25,9 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
     FLUSH_MIN,
-    GdpReplayPublish,
     GdpReplayTrackers,
 )
+from vllm.v1.worker.mamba_utils import PrefixCachePublish
 
 from .utils import make_config, make_kv_cache_config
 
@@ -157,7 +157,7 @@ def _publishing_step():
     trackers.step_batch[0] = len(rows)
     # A stale cursor set at a boundary block, which the publish must clear.
     trackers.trackers[:, 4] = torch.tensor([3, 5, 1, 2])
-    publish = GdpReplayPublish(
+    publish = PrefixCachePublish(
         idx_mapping=idx_mapping,
         num_computed_tokens=computed,
         live_cols=live_cols,

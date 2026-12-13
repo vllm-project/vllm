@@ -37,6 +37,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridModelState,
 )
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
+from vllm.v1.worker.mamba_utils import PrefixCachePublish
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -571,7 +572,34 @@ def test_state_hooks_commit_right_after_sampling() -> None:
     state.postprocess_state(idx_mapping, num_sampled)
     state.postprocess_state(idx_mapping, 0)
 
-    hook.commit_sampled.assert_called_once_with(num_sampled, 3)
+    hook.commit_sampled.assert_called_once_with(num_sampled, 3, publish=None)
+
+
+def test_state_hooks_get_the_steps_block_boundaries_with_prefix_caching() -> None:
+    """With prefix caching, the hooks' commit after sampling also gets what
+    saving states at the step's block boundaries needs: the post-step token
+    counts, the columns the step ran in and every group's batch-ordered
+    table."""
+    state = object.__new__(MambaHybridModelState)
+    state.prefix_caching = True
+    state._mamba_ctx = Mock(block_size=16)
+    state._mamba_state_idx_gpu = torch.tensor([1, 0, 2], dtype=torch.int32)
+    state._input_block_tables = (torch.zeros(3, 4, dtype=torch.int32),) * 2
+    idx_mapping = torch.tensor([2, 0], dtype=torch.int32)
+    computed = torch.tensor([20, 0, 33], dtype=torch.int32)
+
+    publish = state._prefix_cache_publish(idx_mapping, computed)
+
+    assert isinstance(publish, PrefixCachePublish)
+    assert publish.idx_mapping is idx_mapping
+    assert publish.num_computed_tokens is computed
+    assert publish.live_cols is state._mamba_state_idx_gpu
+    assert publish.block_tables is state._input_block_tables
+    assert publish.block_size == 16
+    # A step without post-step counts, or without prefix caching, saves none.
+    assert state._prefix_cache_publish(idx_mapping, None) is None
+    state.prefix_caching = False
+    assert state._prefix_cache_publish(idx_mapping, computed) is None
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
