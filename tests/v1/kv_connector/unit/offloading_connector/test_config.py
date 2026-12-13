@@ -180,11 +180,12 @@ def _make_mla_kv_cache_config(
             block_stride=spec.page_size_bytes,
         )
     ]
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=[make_kv_cache_group(layer_names, spec)],
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_hybrid_kv_cache_config() -> KVCacheConfig:
