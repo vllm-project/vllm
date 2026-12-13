@@ -435,10 +435,18 @@ class FreeKVCacheBlockQueue:
         if prev_block is None or next_block is None:
             raise RuntimeError("remove_range() called on an invalid block range")
 
+        curr_block = first_block
+        for _ in range(num_blocks):
+            next_range_block = curr_block.next_free_block
+            curr_block.prev_free_block = None
+            curr_block.next_free_block = None
+            curr_block = next_range_block
+            assert curr_block is not None
+
         prev_block.next_free_block = next_block
         next_block.prev_free_block = prev_block
 
-        if self._cached_head is first_block:
+        if self._cached_head is not None and self._cached_head.prev_free_block is None:
             self._cached_head = (
                 next_block if next_block is not self.fake_free_list_tail else None
             )

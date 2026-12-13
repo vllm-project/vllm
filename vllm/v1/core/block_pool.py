@@ -846,8 +846,6 @@ class BlockPool:
             )
 
             for block in blocks:
-                block.prev_free_block = None
-                block.next_free_block = None
                 block.ref_cnt = 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_accessed(block)

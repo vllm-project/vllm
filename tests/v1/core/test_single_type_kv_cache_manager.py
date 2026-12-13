@@ -104,6 +104,32 @@ def test_mamba_speculative_block_relocation_requires_exclusive_ownership():
         manager._relocate_speculative_block([pinned_block], 0)
 
 
+def test_block_pool_touch_range_containing_cached_head():
+    pool = BlockPool(
+        num_gpu_blocks=7,
+        enable_caching=True,
+        hash_block_size=4,
+    )
+
+    blocks = pool.get_new_blocks(3)
+    b0, b1, b2 = blocks
+
+    pool.unpin_blocks([b2, b1, b0], lambda block: None)
+
+    assert pool.free_block_queue._cached_head is b2
+
+    pool.deprioritize_blocks([b2])
+
+    assert pool.free_block_queue._cached_head is b1
+
+    pool.touch([b0, b1, b2])
+
+    assert pool.free_block_queue._cached_head is None
+
+    b5 = pool.blocks[5]
+    pool.deprioritize_blocks([b5])
+
+
 def test_block_pool_touch_reverse_contiguous_blocks():
     pool = BlockPool(
         num_gpu_blocks=8,
