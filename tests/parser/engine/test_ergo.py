@@ -335,3 +335,31 @@ def test_tool_call_argument_scan_grows_linearly(tokenizer, monkeypatch, shape):
 
     # 4x the length: about 4x the work when linear, 16x when quadratic.
     assert scan_work(8000) < 6 * scan_work(2000)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("body", "expected_args"),
+    [
+        ('{"name":"f","arguments":{"x":1', '{"x":1'),
+        ('{"name":"f","arguments":{x:1}}', "{x:1}"),
+    ],
+    ids=["truncated", "malformed"],
+)
+def test_unparsable_arguments_pass_through(tokenizer, streaming, body, expected_args):
+    """Arguments cut by `max_tokens` or not valid JSON are returned as-is,
+    without the call envelope, in both streaming and non-streaming."""
+    ids = _output_ids(tokenizer, "the", 2, "now", 3, body)
+    request = _request(tools=TOOLS)
+    parser = ErgoParser(tokenizer, request.tools)
+    if streaming:
+        _, _, calls = _stream(parser, tokenizer, ids, request)
+    else:
+        _, _, tool_calls = parser.parse(
+            tokenizer.decode(ids),
+            request,
+            enable_auto_tools=True,
+            model_output_token_ids=ids,
+        )
+        calls = [{"name": c.name, "arguments": c.arguments} for c in tool_calls or []]
+    assert calls == [{"name": "f", "arguments": expected_args}]
