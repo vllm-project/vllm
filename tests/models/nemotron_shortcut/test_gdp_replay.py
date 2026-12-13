@@ -400,6 +400,22 @@ def test_binding_sizes_the_trackers_and_keeps_captured_addresses():
         trackers.bind(torch.zeros(NUM_BLOCKS + 4, 8, 4))
 
 
+def test_a_copy_on_write_after_a_rebind_copies_the_cursors():
+    from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
+
+    trackers = GdpReplayTrackers()
+    trackers.bind(torch.zeros(NUM_BLOCKS, 8, 4))
+    # An extensible cache rebinds fewer blocks than the trackers hold; the
+    # scheduler's block copies need tensors of exactly that many blocks.
+    num_blocks = NUM_BLOCKS - 2
+    trackers.bind(torch.zeros(num_blocks, 8, 4))
+    trackers.trackers[:, 3] = torch.tensor([5, 2, 1, 4], dtype=torch.int32)
+    copy_kv_cache_blocks_inplace(
+        list(trackers.block_copy_tensors()), num_blocks, [(3, 7)]
+    )
+    assert trackers.trackers[:, 7].tolist() == [5, 2, 1, 4]
+
+
 def test_the_first_layer_to_see_a_steps_metadata_claims_it():
     step, other_group, next_step = (
         SimpleNamespace(),

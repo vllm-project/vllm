@@ -588,6 +588,8 @@ class GdpReplayTrackers:
         """base, hist_len, ring_bank and prev_query_len, one row each, so a
         reset is one kernel."""
         self.base, self.hist_len, self.ring_bank, self.prev_query_len = self.trackers
+        self.num_blocks = 0
+        """The blocks of the cache's latest bind; the trackers may hold more."""
         self.seeds = torch.zeros(1, 2, dtype=torch.int64)
         """The step's stochastic-rounding seeds, one per GDP layer, each in
         its own 16-B slot (`[:, 0]`); drawn fresh every step (also under CUDA
@@ -665,6 +667,7 @@ class GdpReplayTrackers:
                     f"blocks of {rows} rows on {conv_state.device} would drop "
                     "them"
                 )
+            self.num_blocks = num_blocks
             return
 
         device = conv_state.device
@@ -678,6 +681,7 @@ class GdpReplayTrackers:
         self.step_slots = torch.zeros(num_blocks, dtype=torch.int32, device=device)
         self.step_batch = torch.zeros(1, dtype=torch.int32, device=device)
         self.base_modulus = rows
+        self.num_blocks = num_blocks
 
     def bind_pools(self, layer: int, kv_cache: Sequence[torch.Tensor]) -> None:
         """Record GDP layer `layer`'s replay page. Every bind replaces it: an
@@ -706,8 +710,10 @@ class GdpReplayTrackers:
     def block_copy_tensors(self) -> tuple[torch.Tensor, ...]:
         """The cursors, one tensor per tracker indexed by block, for the
         whole-block copies the scheduler asks for (a prefix-cache hit's
-        copy-on-write); the replay pages are among the cache's tensors."""
-        return tuple(self.trackers)
+        copy-on-write); the replay pages are among the cache's tensors. Each
+        spans the blocks of the latest bind, as the block copies require: an
+        extensible cache rebinds fewer blocks than the trackers hold."""
+        return tuple(self.trackers[:, : self.num_blocks])
 
     def seed(self, layer: int) -> torch.Tensor:
         """GDP layer `layer`'s stochastic-rounding seed this step, the op's
