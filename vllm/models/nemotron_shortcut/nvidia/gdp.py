@@ -133,15 +133,17 @@ _GDP_KERNELS = (
 
 @functools.cache
 def missing_gdp_kernels() -> tuple[str, ...]:
-    """The FlashInfer GDP kernels that cannot be imported."""
+    """The FlashInfer GDP kernels this FlashInfer does not have: a module it
+    cannot import, or one without the function. Any other error while a
+    module loads raises."""
     missing = []
     for module_name, name in _GDP_KERNELS:
         try:
-            if hasattr(importlib.import_module(module_name), name):
-                continue
-        except Exception:  # ImportError, or a module failing to load
-            pass
-        missing.append(f"{module_name}.{name}")
+            module = importlib.import_module(module_name)
+        except ImportError:
+            module = None
+        if not hasattr(module, name):
+            missing.append(f"{module_name}.{name}")
     return tuple(missing)
 
 
@@ -507,23 +509,16 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         self.num_spec = vllm_config.num_speculative_tokens
         self.vllm_config = vllm_config
         # The MTP verify's kernel: the CUDA recurrence where it serves this
-        # layer, else FlashInfer's. The verify stores a state per window token.
+        # layer's shapes (gdp_recur.supported), else FlashInfer's. The verify
+        # stores a state per window token.
         self._recurrence = self.num_spec > 0 and gdp_recur.supported(
             self.num_householder, self.key_head_dim, self.head_dim
         )
         if self._recurrence:
             # NVRTC builds the kernels now: module loading is not allowed during
-            # a CUDA graph capture.
+            # a CUDA graph capture. A build error raises.
             device = torch.device("cuda", torch.accelerator.current_device_index())
-            try:
-                gdp_recur.precompile(self.num_spec + 1, device)
-            except Exception as e:
-                logger.warning_once(
-                    "GDP MTP verify: the CUDA recurrence does not build here (%r); "
-                    "FlashInfer's kernel runs it",
-                    e,
-                )
-                self._recurrence = False
+            gdp_recur.precompile(self.num_spec + 1, device)
         # With prefix caching, the prefill checkpoint is exported from inside
         # the chunk that reaches it by running the recurrence in two calls cut
         # there (GdpCheckpointSplit), so the scheduler need not stop the
@@ -1325,8 +1320,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         """The checkpoint split as one whole-row FROST call whose after-block
         series holds each row's checkpoint state (gdp_series.py). None, with
         nothing written, when the series does not apply: an offset off the
-        64-token cadence, a call FROST does not chain (the two calls are then
-        as fast), or a graph cuDNN does not build. `pdl`: gdp_pdl.py."""
+        64-token cadence or a call FROST does not chain (the two calls are then
+        as fast). `pdl`: gdp_pdl.py."""
         if split.series_rows is None:
             gdp_series.count("off_cadence")
             return None
@@ -1356,9 +1351,6 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             out,
             series,
         )
-        if res is None:
-            gdp_series.count("build_failed")
-            return None
         gdp_series.count("series")
         # Export first, then the final states: a checkpoint slot that is also
         # the running slot ends with the final state, as in the split.

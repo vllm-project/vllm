@@ -16,8 +16,10 @@ at n = 3) keeps FROST's piece unit (lcm(n, 3) chunks), so the call keeps the
 plan of the whole rows. Same kernels' precision recipe (BF16 MMA operands, FP32
 state, FP32 checkpoints); another plan than the two calls (reorder class).
 
-The series is taken only when the whole call chains (`chains`); otherwise,
-and for a graph that cuDNN does not build, the two calls stay.
+The series is taken only when every checkpoint is on the cadence and the
+whole call chains (`chains`, cuDNN's own planner on the call's shapes);
+otherwise the two calls stay. A graph cuDNN does not build for a call that
+qualifies raises.
 """
 
 import functools
@@ -36,7 +38,7 @@ _CHUNK = 64
 _GRAPHS: dict = {}
 _WS: dict = {}
 # Take-rate of the series among checkpoint-split calls, per process.
-_COUNTS = {"series": 0, "off_cadence": 0, "no_chain": 0, "build_failed": 0}
+_COUNTS = {"series": 0, "off_cadence": 0, "no_chain": 0}
 _LOG_EVERY = 8192
 
 
@@ -76,10 +78,9 @@ def _num_sm(device_index: int) -> int:
 def _chains(
     num_seqs: int, num_tokens: int, heads: int, num_householder: int, dev: int
 ) -> bool:
-    try:
-        from cudnn.linear_attention.frost.common.piece_chain import choose_pieces
-    except ImportError:
-        return False
+    # cudnn-frontend's own planner (1.33): a cudnn-frontend without it raises.
+    from cudnn.linear_attention.frost.common.piece_chain import choose_pieces
+
     pieces, _ = choose_pieces(
         num_seqs=num_seqs,
         heads_out=heads,
@@ -170,13 +171,10 @@ def gdp_prefill_series(
     cu_seqlens: torch.Tensor,
     output: torch.Tensor,
     checkpoints: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """chunk_gated_delta_product (cuDNN backend) as gdp.py calls it, plus the
-    after-block checkpoint series into `checkpoints` [cap, H, V, K].
-
-    Returns None, before writing anything, when cuDNN does not build the graph
-    for these shapes (remembered per shape); the caller keeps the two calls.
-    """
+    after-block checkpoint series into `checkpoints` [cap, H, V, K]. The graph
+    is built once per layout; a build error raises."""
     import cudnn
     from flashinfer.cudnn.linear_attention import _create_cudnn_handle
 
@@ -195,17 +193,8 @@ def gdp_prefill_series(
     )
     graph = _GRAPHS.get(key)
     if graph is None:
-        try:
-            graph = _build(handle, *ops, num_householder)
-        except Exception as e:  # noqa: BLE001 - any build failure keeps the split
-            logger.warning_once(
-                "GDP split series: cuDNN graph build failed, keeping the split: %r", e
-            )
-            graph = False
-        _GRAPHS[key] = graph
-    if graph is False:
-        return None
-    size = max(graph.get_workspace_size(), 1)  # type: ignore[union-attr]
+        graph = _GRAPHS[key] = _build(handle, *ops, num_householder)
+    size = max(graph.get_workspace_size(), 1)
     if torch.cuda.is_current_stream_capturing():
         ws = torch.empty(size, dtype=torch.uint8, device=q.device)
     else:
@@ -214,7 +203,7 @@ def gdp_prefill_series(
             ws = _WS[q.device.index] = torch.empty(
                 size, dtype=torch.uint8, device=q.device
             )
-    graph.execute(  # type: ignore[union-attr]
+    graph.execute(
         {
             1: q,
             2: k,

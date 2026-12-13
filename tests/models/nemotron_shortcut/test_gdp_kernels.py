@@ -378,7 +378,7 @@ def test_prefill_recording_leaves_other_threads_and_cudnn_alone(monkeypatch):
         assert torch.equal(actual, expected)
     stats = gdp_prefill_fast.STATS
     assert stats["recorded"] == before["recorded"] + 1
-    assert stats["unmapped"] == before["unmapped"]
+    assert stats["fresh_plan"] == before["fresh_plan"]
     assert stats["fast"] == before["fast"] + 1
     assert FrostLaPlan.__dict__["execute"] is execute
     (plan,) = plans
@@ -388,9 +388,48 @@ def test_prefill_recording_leaves_other_threads_and_cudnn_alone(monkeypatch):
         assert "_record" not in getattr(function, "__qualname__", "")
 
 
-@pytest.mark.skipif(
-    not gdp_recur.supported(3, KEY, VALUE), reason="needs NVRTC (cuda-python)"
-)
+def test_prefill_replay_raises_on_a_call_it_cannot_map(monkeypatch):
+    """A recorded call whose cuDNN launch reads an operand the replay does not
+    pass raises; the layout does not stay on FlashInfer's call. Here the
+    replay is made not to know the final state, which every launch writes.
+    cuDNN's plan functions are its own again after the error."""
+    from cudnn.linear_attention.frost.engine import FrostLaPlan
+
+    monkeypatch.setattr(gdp_prefill_fast, "_REPLAYS", {})
+    monkeypatch.setattr(gdp_prefill_fast, "_SEEN", set())
+    roles = gdp_prefill_fast._ROLES
+    assert roles[-1] == "index_final_state"
+    monkeypatch.setattr(gdp_prefill_fast, "_ROLES", roles[:-1])
+    lengths, heads, n = (5, 67), 4, 2
+    tokens, device = sum(lengths), torch.device("cuda")
+    torch.manual_seed(0)
+    q = _normalize(torch.randn(tokens, heads, KEY, device=device)).bfloat16()
+    k = _normalize(torch.randn(tokens * n, heads, KEY, device=device)).bfloat16()
+    v = torch.randn(tokens * n, heads, VALUE, device=device).bfloat16()
+    g = torch.rand(tokens, heads, device=device) * 0.5 + 0.5
+    beta = torch.rand(tokens * n, heads, device=device)
+    initial = torch.randn(len(lengths), heads, VALUE, KEY, device=device) * 0.1
+    starts = torch.tensor([0, *lengths], device=device).cumsum(0).int()
+    args = (q, k, v, g, beta, n, initial, starts)
+    execute = FrostLaPlan.__dict__["execute"]
+    gdp_prefill_fast.gdp_prefill(*args)  # the layout's first call
+    with pytest.raises(RuntimeError, match="operand the replay does not pass"):
+        gdp_prefill_fast.gdp_prefill(*args)
+    assert FrostLaPlan.__dict__["execute"] is execute
+    assert not gdp_prefill_fast._REPLAYS
+
+
+def test_prefill_replay_records_a_built_plan_only():
+    """A call that ran its cuDNN plan for the first time (cuDNN builds the
+    plan's launch in that run) gives no replay: the layout is recorded on its
+    next call. Any other call without exactly one plan and one launch
+    raises."""
+    assert gdp_prefill_fast._map({"executes": 1, "fresh": True}) is None
+    for rec in ({"executes": 2, "fresh": True}, {"executes": 1}, {"executes": 0}):
+        with pytest.raises(RuntimeError, match="exactly one of each"):
+            gdp_prefill_fast._map(rec)
+
+
 @pytest.mark.parametrize("heads", [4, 10])
 @pytest.mark.parametrize("width", [1, 2, 6])
 @pytest.mark.parametrize("batch", [1, 40])
@@ -401,6 +440,8 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
     snapshot, and a row with a negative read slot is skipped."""
     from flashinfer.cake_gdp import cake_gated_delta_product_mtp
 
+    # The shapes and the platform decide; nothing is probed.
+    assert gdp_recur.supported(3, KEY, VALUE)
     mixer = _mixer(heads, num_householder=3)
     device = mixer.A_log.device
     torch.manual_seed(321)

@@ -36,7 +36,6 @@ results differ from CAKE's in the last bits.
 # ruff: noqa: E501
 
 import ctypes
-import functools
 
 import torch
 
@@ -311,25 +310,18 @@ KERNEL_NAME = "nemotron_shortcut_gdp_recur"
 _CUDA_FUNCS: dict[tuple, tuple] = {}
 
 
-@functools.cache
-def _have_nvrtc() -> bool:
-    try:
-        from cuda.bindings import driver, nvrtc  # noqa: F401
-    except ImportError:
-        return False
-    return True
-
-
 def supported(num_householder: int, key_dim: int, value_dim: int) -> bool:
     """Whether these kernels serve a GDP layer of these shapes here: three
-    Householder steps, 128-wide keys and 64-wide values, on a CUDA device with
-    the CUDA Python bindings (NVRTC compiles the kernels at startup)."""
+    Householder steps, 128-wide keys and 64-wide values, on a CUDA device.
+
+    NVRTC compiles the kernels at startup through the CUDA Python bindings
+    (`cuda.bindings`, which PyTorch's CUDA wheels install), imported where
+    they are used: a missing binding or a failed build raises."""
     return (
         num_householder == NUM_HOUSEHOLDER
         and key_dim == HEAD_K
         and value_dim == HEAD_V
         and current_platform.is_cuda()
-        and _have_nvrtc()
     )
 
 

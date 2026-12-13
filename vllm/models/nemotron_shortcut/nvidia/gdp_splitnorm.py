@@ -17,11 +17,13 @@ result. The value rows are plain copies.
 
 import torch
 
-from vllm.logger import init_logger
+from vllm.triton_utils import HAS_TRITON
 
-logger = init_logger(__name__)
-
-try:
+# The kernel is defined where vLLM has Triton, so that the module imports
+# without it. The GDP prefill does not run without Triton: the l2norm kernel
+# this one replaces is a Triton kernel too. With Triton present, an import or
+# definition error here raises.
+if HAS_TRITON:
     from triton.experimental import gluon
     from triton.experimental.gluon import language as gl
 
@@ -103,11 +105,6 @@ try:
     # l2norm_fwd_kernel2's [32, 128] bf16 tile layout with 4 warps.
     L_NORM = gl.BlockedLayout([1, 8], [2, 16], [4, 1], [1, 0])
     L_COPY = gl.BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0])
-    HAVE_SPLITNORM = True
-except Exception:  # noqa: BLE001
-    HAVE_SPLITNORM = False
-# Whether the kernel builds here: None until its first launch.
-_BUILDS: list = [None]
 
 
 def split_heads_l2norm(
@@ -126,9 +123,7 @@ def split_heads_l2norm(
     T = mixed_vkq.size(0)
     width = nv * 64 + (nk + nq) * 128
     if not (
-        HAVE_SPLITNORM
-        and _BUILDS[0] is not False
-        and T > 0
+        T > 0
         and mixed_vkq.dim() == 2
         and mixed_vkq.size(1) == width
         and mixed_vkq.stride(1) == 1
@@ -142,33 +137,25 @@ def split_heads_l2norm(
     q = mixed_vkq.new_empty((T, nq, 128))
     # PDL is passed either way (a Gluon kernel; its default is not relied on).
     extra = {"PDL": True, "launch_pdl": True} if pdl else {"PDL": False}
-    try:
-        _splitnorm_kernel[(triton_cdiv(T, 32), nk + nq + nv)](
-            mixed_vkq,
-            mixed_vkq.stride(0),
-            nv * 64,
-            v,
-            k,
-            q,
-            T,
-            eps,
-            NK=nk,
-            NQ=nq,
-            NV=nv,
-            L=layout or L_NORM,
-            LV=L_COPY,
-            num_warps=4,
-            **extra,
-        )
-    except Exception as e:
-        # A Triton without the Gluon features the kernel uses fails to build it,
-        # before anything is launched: keep the original path from now on.
-        if _BUILDS[0]:
-            raise
-        _BUILDS[0] = False
-        logger.warning("GDP split-norm unavailable: %r", e)
-        return None
-    _BUILDS[0] = True
+    # A kernel that does not build here raises (Triton compiles it at its
+    # first launch, before anything runs).
+    _splitnorm_kernel[(triton_cdiv(T, 32), nk + nq + nv)](
+        mixed_vkq,
+        mixed_vkq.stride(0),
+        nv * 64,
+        v,
+        k,
+        q,
+        T,
+        eps,
+        NK=nk,
+        NQ=nq,
+        NV=nv,
+        L=layout or L_NORM,
+        LV=L_COPY,
+        num_warps=4,
+        **extra,
+    )
     return v, k, q
 
 

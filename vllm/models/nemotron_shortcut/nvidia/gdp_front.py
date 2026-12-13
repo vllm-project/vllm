@@ -40,6 +40,8 @@ import functools
 import torch
 
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 logger = init_logger(__name__)
@@ -49,7 +51,11 @@ BT = 64
 WARPS = 4
 MAX_SEQS = 64
 
-try:
+# The kernel is defined where vLLM has Triton, so that the module imports
+# without it. Nothing in the GDP prefill runs without Triton: the conv,
+# split-norm and gates kernels this one replaces are Triton kernels too. With
+# Triton present, an import or definition error here raises.
+if HAS_TRITON:
     from triton.experimental import gluon
     from triton.experimental.gluon import language as gl
     from triton.experimental.gluon.language.extra import libdevice
@@ -378,10 +384,6 @@ try:
                                     mask=xmask & (c2 < 128),
                                 )
 
-    HAVE_FRONT = True
-except Exception:  # noqa: BLE001
-    HAVE_FRONT = False
-
 
 def layouts(warps: int, bt: int):
     """(L, LH, LG, SUB): L = split-norm's row layout (8 bf16 per thread, 16 lanes
@@ -400,8 +402,6 @@ def layouts(warps: int, bt: int):
 # Host side.
 # ---------------------------------------------------------------------------
 STATS: dict = {}
-# Whether the kernel builds here: None until its first launch.
-_BUILDS: list = [None]
 _LOG_EVERY = 1 << 16
 _TILES: list = [
     None,
@@ -460,9 +460,7 @@ def front(
     H = a.size(1) if a.dim() == 2 else -1
     nseq = query_start_loc.numel() - 1
     if not (
-        HAVE_FRONT
-        and _BUILDS[0] is not False
-        and T > 0
+        T > 0
         and 1 <= nseq <= MAX_SEQS
         and x.dim() == 2
         and x.size(1) == D
@@ -575,18 +573,9 @@ def front(
         return v, k, q, g, beta
 
     _count("calls")
-    try:
-        got = launch()
-    except Exception as e:
-        # A Triton without the Gluon features the kernel uses fails to build it,
-        # before anything is launched: keep the three kernels from now on.
-        if _BUILDS[0]:
-            raise
-        _BUILDS[0] = False
-        logger.warning("GDP front-end fusion unavailable: %r", e)
-        return None
-    _BUILDS[0] = True
-    return got
+    # A kernel that does not build here raises (Triton compiles it at its
+    # first launch, before anything runs).
+    return launch()
 
 
 _PDL: list = [None]
@@ -595,10 +584,5 @@ _PDL: list = [None]
 def platform_pdl() -> bool:
     """The conv kernel's own launch_pdl (current_platform.is_arch_support_pdl())."""
     if _PDL[0] is None:
-        try:
-            from vllm.platforms import current_platform
-
-            _PDL[0] = bool(current_platform.is_arch_support_pdl())
-        except Exception:  # noqa: BLE001
-            _PDL[0] = False
+        _PDL[0] = bool(current_platform.is_arch_support_pdl())
     return _PDL[0]

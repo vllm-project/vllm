@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The GDP prefill's fused and overlapped paths give the bits of the kernels
 they replace: the one-launch front end against the conv, split-norm and gates
-kernels; PDL launches against plain ones; the split prefill's gather and
-scatter against index_select / index_copy_; and the mixed-step fork against
-the serial order."""
+kernels; the split-norm against the copies and l2norm launches; PDL launches
+against plain ones; the split prefill's gather and scatter against
+index_select / index_copy_; and the mixed-step fork against the serial order."""
 
 import pytest
 import torch
@@ -19,6 +19,7 @@ from vllm.models.nemotron_shortcut.nvidia import (
 from vllm.models.nemotron_shortcut.nvidia.gdp_splitnorm import split_heads_l2norm
 from vllm.models.nemotron_shortcut.nvidia.mixed_fast import gdp_gates
 from vllm.platforms import current_platform
+from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 
 pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
 
@@ -44,8 +45,6 @@ def _rows(num_tokens: int, width: int, device, scale: float = 1.0) -> torch.Tens
 def test_front_matches_the_three_kernels(lengths, pdl):
     """The fused front end's value / key / query, g / beta and conv state
     windows equal causal_conv1d_fn -> split_heads_l2norm -> gdp_gates."""
-    if not gdp_front.HAVE_FRONT:
-        pytest.skip("needs Triton's Gluon")
     if pdl and not current_platform.is_arch_support_pdl():
         pytest.skip("needs PDL")
     device = torch.device(current_platform.device_type)
@@ -105,10 +104,36 @@ def test_front_matches_the_three_kernels(lengths, pdl):
     assert _bits_equal(conv_state, expected_state)
 
 
+@pytest.mark.parametrize("num_tokens", [1, 33, 300])
+def test_split_norm_matches_l2norm(num_tokens):
+    """The split-norm kernel's value / key / query equal the value copy and
+    the l2norm_fwd launch over the key and query rows that it replaces."""
+    device = torch.device(current_platform.device_type)
+    torch.manual_seed(num_tokens)
+    x = _rows(num_tokens, CONV_DIM, device)
+    got = split_heads_l2norm(x, NV, NK, NQ)
+    assert got is not None
+    value, key, query = x.split([NV * 64, NK * 128, NQ * 128], dim=-1)
+    expected = (
+        value.contiguous(),
+        l2norm_fwd(key.contiguous().view(-1, 128)),
+        l2norm_fwd(query.contiguous().view(-1, 128)),
+    )
+    for name, actual, want in zip(("value", "key", "query"), got, expected):
+        assert _bits_equal(actual, want.view(actual.shape)), name
+
+
+def test_pdl_launches_follow_the_platform():
+    """PDL launches are on exactly where the platform supports PDL: decided
+    once from the GPU, with no probe launch."""
+    assert gdp_pdl.supported() == current_platform.is_arch_support_pdl()
+    assert gdp_front.platform_pdl() == current_platform.is_arch_support_pdl()
+
+
 @pytest.fixture
 def pdl_supported():
     if not gdp_pdl.supported():
-        pytest.skip("needs PDL launches")
+        pytest.skip("needs PDL (Hopper or newer)")
 
 
 @pytest.mark.parametrize("num_rows", [1, 37])
@@ -139,9 +164,8 @@ def test_pdl_launches_match_plain_launches(pdl_supported, num_tokens):
     x = _rows(num_tokens, CONV_DIM, device)
     plain = split_heads_l2norm(x, NV, NK, NQ)
     overlapped = split_heads_l2norm(x, NV, NK, NQ, pdl=True)
-    if plain is not None:
-        assert overlapped is not None
-        assert all(_bits_equal(p, o) for p, o in zip(plain, overlapped))
+    assert plain is not None and overlapped is not None
+    assert all(_bits_equal(p, o) for p, o in zip(plain, overlapped))
     a = _rows(num_tokens, HEADS, device, scale=4)
     b = _rows(num_tokens, NH * HEADS, device, scale=3)
     dt_bias = torch.randn(HEADS, device=device)
@@ -156,10 +180,8 @@ def test_pdl_launches_match_plain_launches(pdl_supported, num_tokens):
 def test_split_gather_matches_index_select(pdl):
     """Both phases' rows of the five prefill operands in one launch, phase 2
     from a 64-row multiple, and the phase-ordered output scattered back."""
-    if not gdp_splitgather.HAVE_SPLITGATHER:
-        pytest.skip("needs Triton")
     if pdl and not gdp_pdl.supported():
-        pytest.skip("needs PDL launches")
+        pytest.skip("needs PDL (Hopper or newer)")
     device = torch.device(current_platform.device_type)
     torch.manual_seed(5)
     num_tokens, n1 = 150, 70

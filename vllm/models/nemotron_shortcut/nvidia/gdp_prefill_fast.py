@@ -14,9 +14,16 @@ call site and step). This module records, on the second call of a layout, the
 positional arguments of that final DSL call (scalars, workspace regions,
 stream) and, from the third call on, replays it with the call's own tensors in
 the operand slots. Same compiled function, same arguments, same workspace
-regions: the launches are those of the FlashInfer call (bit-identical). Any
-layout the recording cannot map (an argument it does not recognize, q/k
-normalization in the kernel, a stream capture) stays on the FlashInfer call.
+regions: the launches are those of the FlashInfer call (bit-identical).
+
+Which calls are recorded is decided before the recording: none under a stream
+capture (those keep the FlashInfer call), and none that runs its cuDNN plan
+for the first time (cuDNN builds the plan's launch in that run, so a layout
+whose graph FlashInfer has just built again is recorded on its next call).
+The recording reads cudnn-frontend's FROST plan internals (1.33:
+`FrostLaPlan.execute`, `CompiledGdn.run` and its chain or warmup launch). A
+call it cannot map (not one plan with one launch, a plan of another kind, q/k
+normalization in the kernel, an operand the replay does not pass) raises.
 
 cuDNN assembles that call's arguments inside its compiled plan, so the
 recording wraps cuDNN's plan functions for the length of one FlashInfer call:
@@ -42,12 +49,12 @@ logger = init_logger(__name__)
 
 # One recording at a time: each wraps cuDNN's shared plan functions.
 _RECORD_LOCK = threading.Lock()
-# Layout key -> _Replay, or None for a layout that stays on the FlashInfer call.
+# Layout key -> _Replay.
 _REPLAYS: dict = {}
 # Layouts seen once (the first call builds the cuDNN graph and plan).
 _SEEN: set = set()
 _MAX_LAYOUTS = 512
-STATS = {"fast": 0, "slow": 0, "recorded": 0, "unmapped": 0}
+STATS = {"fast": 0, "slow": 0, "recorded": 0, "fresh_plan": 0}
 _LOG_EVERY = 50000
 
 # Operand roles, in the order gdp_prefill passes them to the replay.
@@ -99,10 +106,13 @@ def _flashinfer_call(
 
 def _record(q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output):
     """Run the FlashInfer call while recording its final DSL call; return the
-    call's result and the replay (None when the call cannot be mapped). Only
-    this thread's call is recorded; every function the recording wraps is put
-    back afterwards if it is still the recording's."""
+    call's result and the replay, or None for a call that ran its cuDNN plan
+    for the first time (the layout is recorded on its next call). A call the
+    replay cannot map raises. Only this thread's call is recorded; every
+    function the recording wraps is put back afterwards if it is still the
+    recording's."""
     from cudnn.linear_attention.frost.engine import FrostLaPlan
+    from cudnn.linear_attention.frost.gdn_engine import CompiledGdn
 
     rec: dict = {}
     thread = threading.get_ident()
@@ -126,21 +136,38 @@ def _record(q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
             if not recording():
                 return plan_execute(plan, graph, variant_pack, ctx)
             rec["executes"] = rec.get("executes", 0) + 1
-            if "plan" in rec or not hasattr(c, "warmup_launch"):
+            if "plan" in rec:
+                # A second plan in one call: _map raises.
                 return plan_execute(plan, graph, variant_pack, ctx)
+            if not isinstance(c, CompiledGdn):
+                raise RuntimeError(
+                    "GDP prefill replay: FlashInfer's call runs a "
+                    f"{type(c).__qualname__} plan; the replay records cuDNN's "
+                    "FROST GDN / GDP plan (CompiledGdn)"
+                )
+            if c.use_qk_l2norm:
+                raise RuntimeError(
+                    "GDP prefill replay: the cuDNN plan normalizes q/k in the "
+                    "kernel; the GDP prefill passes them normalized"
+                )
             rec["plan"] = c
+            if (c.chain_launch if c.chain else c.warmup_launch) is None:
+                # The plan's first run: cuDNN builds its launch in it.
+                rec["fresh"] = True
+                return plan_execute(plan, graph, variant_pack, ctx)
             run = type(c).run
 
             def recording_run(views, workspace, stream, *context):
-                if context or not recording():
+                if not recording():
                     return run(c, views, workspace, stream, *context)
+                if context:
+                    raise RuntimeError(
+                        "GDP prefill replay: the cuDNN plan takes a context; "
+                        "the replay records plans without one"
+                    )
                 rec["views"] = views
-                if getattr(c, "use_qk_l2norm", True):
-                    return run(c, views, workspace, stream)
                 if c.chain:
                     launch = c.chain_launch
-                    if launch is None:
-                        return run(c, views, workspace, stream)
 
                     def chain(*args):
                         record_launch(launch, args)
@@ -152,8 +179,6 @@ def _record(q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
                     finally:
                         if c.chain_launch is chain:
                             c.chain_launch = launch
-                if c.warmup_launch is None:
-                    return run(c, views, workspace, stream)
                 launch, facts = c.warmup_launch
 
                 def warmup(*args):
@@ -188,13 +213,22 @@ def _record(q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
 
 
 def _map(rec: dict) -> _Replay | None:
-    # Only a call that ran exactly one plan with exactly one launch replays.
-    if "args" not in rec or rec.get("executes") != 1 or rec.get("launches") != 1:
+    """The replay of a recorded call: its launch's arguments with the call's
+    operands taken out. None for a call that ran its plan for the first time;
+    a call the replay cannot reproduce from the operands it passes raises."""
+    executes, launches = rec.get("executes", 0), rec.get("launches", 0)
+    if executes == 1 and rec.get("fresh"):
         return None
+    if executes != 1 or launches != 1:
+        raise RuntimeError(
+            f"GDP prefill replay: FlashInfer's call ran {executes} cuDNN FROST "
+            f"plan(s) and {launches} recorded launch(es); the replay needs "
+            "exactly one of each"
+        )
     c, views, args = rec["plan"], rec["views"], list(rec["args"])
     role_of_view = {}
     for role, attr in enumerate(_ROLES):
-        index = getattr(c, attr, None)
+        index = getattr(c, attr)
         if index is not None:
             role_of_view[id(views[index])] = role
     view_ids = {id(view) for view in views}
@@ -204,13 +238,20 @@ def _map(rec: dict) -> _Replay | None:
         if id(arg) in view_ids:
             role = role_of_view.get(id(arg))  # type: ignore[assignment]
             if role is None:
-                # An operand this module does not pass (a_log, state indices).
-                return None
+                raise RuntimeError(
+                    "GDP prefill replay: the cuDNN launch reads an operand the "
+                    "replay does not pass (such as a_log, dt_bias, state "
+                    "indices or checkpoints)"
+                )
             slots.append((pos, role))
             found.add(role)
             args[pos] = None
     if found != set(role_of_view.values()):
-        return None
+        missing = [_ROLES[r] for r in sorted(set(role_of_view.values()) - found)]
+        raise RuntimeError(
+            "GDP prefill replay: the cuDNN launch does not take the call's "
+            f"{', '.join(missing)} as passed"
+        )
     return _Replay(rec["fn"], args, tuple(slots))
 
 
@@ -276,25 +317,15 @@ def gdp_prefill(
             logger.info("GDP prefill replay: %s, %d layouts", STATS, len(_REPLAYS))
         return output, final_state
     STATS["slow"] += 1
-    if (
-        key not in _REPLAYS
-        and key in _SEEN
-        and not torch.cuda.is_current_stream_capturing()
-    ):
-        try:
-            result, replay = _record(
-                q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
-            )
-        except Exception as e:
-            # cudnn-frontend internals other than the ones recorded here:
-            # this layout keeps the plain call (a rerun is exact: the call
-            # writes output and final_state and only reads initial_state).
-            logger.warning_once("GDP prefill replay unavailable: %r", e)
-            replay = None
-            result = _flashinfer_call(
-                q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
-            )
-        STATS["recorded" if replay is not None else "unmapped"] += 1
+    if key in _SEEN and not torch.cuda.is_current_stream_capturing():
+        # The layout's second call (its first built cuDNN's graph and plan).
+        result, replay = _record(
+            q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
+        )
+        if replay is None:
+            STATS["fresh_plan"] += 1
+            return result
+        STATS["recorded"] += 1
         if len(_REPLAYS) >= _MAX_LAYOUTS:
             _REPLAYS.clear()
             _SEEN.clear()

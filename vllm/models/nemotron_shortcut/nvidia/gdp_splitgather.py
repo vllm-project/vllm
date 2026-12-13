@@ -16,7 +16,13 @@ words: bit-identical.
 
 import torch
 
-try:
+from vllm.triton_utils import HAS_TRITON
+
+# The kernels are defined where vLLM has Triton, so that the module imports
+# without it. The GDP prefill does not run without Triton (its conv and l2norm
+# kernels are Triton kernels). With Triton present, an import or definition
+# error here raises.
+if HAS_TRITON:
     import triton
     import triton.language as tl
 
@@ -84,9 +90,6 @@ try:
         else:
             _copy_row(s4, d4, s_row, d_row, W4, B4)
 
-    HAVE_SPLITGATHER = True
-except Exception:  # noqa: BLE001
-    HAVE_SPLITGATHER = False
 
 # Phase 2's first row in the phase-ordered buffers: a multiple of this.
 ALIGN_ROWS = 64
@@ -132,7 +135,7 @@ def gather(
     `tokens[:n1]` at [0, n1) and `tokens[n1:]` at [padded_n1(n1), ...),
     in one launch (`pdl`: a PDL launch, gdp_pdl.py); None (nothing launched)
     when an input does not qualify."""
-    if not HAVE_SPLITGATHER or not 1 <= len(tensors) <= 5 or tokens.numel() == 0:
+    if not 1 <= len(tensors) <= 5 or tokens.numel() == 0:
         return None
     srcs = [_words(t) for t in tensors]
     if any(w is None for w in srcs):
@@ -154,7 +157,7 @@ def scatter(
     """dst[tokens[j]] = src[j] (phase 1) and src[padded_n1(n1) + j - n1]
     (phase 2), in one launch; False (nothing launched) when the tensors do not
     qualify."""
-    if not HAVE_SPLITGATHER or tokens.numel() == 0:
+    if tokens.numel() == 0:
         return False
     s, d = _words(src), _words(dst)
     if s is None or d is None or s.size(1) != d.size(1):

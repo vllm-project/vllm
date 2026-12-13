@@ -30,10 +30,16 @@ from __future__ import annotations
 import torch
 
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 
 logger = init_logger(__name__)
 
-try:
+# The kernels are defined where vLLM has Triton, so that the module imports
+# without it. The GDP prefill does not run without Triton (its conv and l2norm
+# kernels are Triton kernels). With Triton present, an import or definition
+# error here raises.
+if HAS_TRITON:
     import triton
     import triton.language as tl
 
@@ -86,30 +92,16 @@ try:
         v = tl.load(src + i * s_src + offs, mask=m)
         tl.store(dst + j * s_dst + offs, v, mask=m)
 
-    HAVE_KERNELS = True
-except Exception:  # noqa: BLE001
-    HAVE_KERNELS = False
 
 _SUPPORTED: list = [None]
 
 
 def supported() -> bool:
-    """PDL launches are available (Hopper or newer) and the kernels build."""
+    """PDL launches are available: the platform supports PDL (Hopper or
+    newer). Decided once; a kernel that does not build here raises at its
+    first launch."""
     if _SUPPORTED[0] is None:
-        ok = HAVE_KERNELS
-        try:
-            from vllm.platforms import current_platform
-
-            ok = ok and bool(current_platform.is_arch_support_pdl())
-            if ok:
-                # A Triton without griddepcontrol fails to build the kernels,
-                # before anything is launched.
-                rows = torch.zeros((1, 4), dtype=torch.float32, device="cuda")
-                index = torch.zeros(1, dtype=torch.int32, device="cuda")
-                ok = scatter_rows(rows, index, gather_rows(rows, index))
-        except Exception as e:  # noqa: BLE001
-            logger.warning("GDP prefill PDL launches unavailable: %r", e)
-            ok = False
+        ok = bool(current_platform.is_arch_support_pdl())
         _SUPPORTED[0] = ok
         logger.info(
             "GDP prefill PDL launches: %s", "available" if ok else "unavailable"
@@ -153,8 +145,7 @@ def gather_rows(
     launched) when the operands do not qualify."""
     n = idx.numel() if idx.dim() == 1 else 0
     if not (
-        HAVE_KERNELS
-        and n > 0
+        n > 0
         and _dense_rows(src)
         and _index_ok(idx, n)
         and idx.device == src.device
@@ -193,8 +184,7 @@ def scatter_rows(dst: torch.Tensor, idx: torch.Tensor, src: torch.Tensor) -> boo
     PDL launch; False (nothing launched) when the operands do not qualify."""
     n = src.size(0) if src.dim() >= 2 else 0
     if not (
-        HAVE_KERNELS
-        and n > 0
+        n > 0
         and src.dtype == dst.dtype
         and src.shape[1:] == dst.shape[1:]
         and _dense_rows(src)
