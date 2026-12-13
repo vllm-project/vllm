@@ -22,6 +22,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
 )
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import largest_power_of_2_divisor
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.ops.int4_per_token_head import single_rht
 from vllm.v1.kv_cache_interface import KVQuantMode, is_quantized_kv_cache
@@ -300,7 +301,7 @@ def test_reshape_and_cache_per_token_head(
 # ===========================================================================
 @pytest.mark.parametrize("num_tokens", [1, 16])
 @pytest.mark.parametrize("num_heads", [4])
-@pytest.mark.parametrize("head_size", [128])
+@pytest.mark.parametrize("head_size", [128, 192])
 @pytest.mark.parametrize("block_size", [16])
 @torch.inference_mode()
 def test_per_token_head_round_trip_accuracy(
@@ -312,6 +313,7 @@ def test_per_token_head_round_trip_accuracy(
 ):
     """Verify per-token-head round-trip: kernel dequant matches reference.
 
+    INT4: a 192-wide head rotates in three independent blocks of 64.
     INT8: round-to-nearest before int8 store.
     FP8: hardware cast (clamp then cast).
     """
@@ -375,10 +377,9 @@ def test_per_token_head_round_trip_accuracy(
                     full[0::2] = lo
                     full[1::2] = hi
                     deq_rht = (full - zp) * clean_sc
-                    actual_deq = (
-                        single_rht(deq_rht.unsqueeze(0), inverse=True).squeeze(0)
-                        / head_size
-                    )
+                    actual_deq = single_rht(deq_rht.unsqueeze(0), inverse=True).squeeze(
+                        0
+                    ) / largest_power_of_2_divisor(head_size)
                 else:
                     actual_deq = cache[blk, off, h].float() * actual_sc
                 torch.testing.assert_close(
