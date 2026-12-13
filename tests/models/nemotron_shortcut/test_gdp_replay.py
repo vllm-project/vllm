@@ -644,20 +644,20 @@ def test_a_rebind_takes_the_new_views(forward_context):
     assert mixer.gdp_replay_trackers.trackers is trackers
 
 
-def test_shared_replayssm_tracker_setup_skips_gdp_layers(forward_context):
-    """--use-replayssm makes the model runner bind the shared ReplaySSM trackers
+def test_shared_replayssm_setup_skips_gdp_layers(forward_context):
+    """--use-replayssm makes the model runner set up the shared ReplaySSM
     (Mamba-2, Gated DeltaNet) on every layer that sets MambaBase.use_replayssm.
-    GDP replay keeps its own cursors, so a GDP layer must not be picked up."""
-    from vllm.v1.worker.replayssm_utils import initialize_replayssm_ring_trackers
+    GDP replay plans its own steps, so a GDP layer must not be picked up."""
+    from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
 
-    name = "model.layers.0.shared_trackers"
+    name = "model.layers.0.shared_replayssm"
     mixer = _mixer(3, name)
     assert mixer.use_gdp_replayssm and not mixer.use_replayssm
     groups = [SimpleNamespace(layer_names=[name])]
-    initialize_replayssm_ring_trackers(
+    assign_replayssm_decode_planners(
         SimpleNamespace(kv_cache_groups=groups), {name: mixer}
     )
-    assert not hasattr(mixer, "_replayssm_ring_start")
+    assert not hasattr(mixer, "_plans_replayssm_decode")
 
 
 def test_without_replay_a_rebind_takes_the_new_views(forward_context):

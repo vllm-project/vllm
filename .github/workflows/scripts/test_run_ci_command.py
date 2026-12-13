@@ -15,14 +15,19 @@ from run_ci_command import (
     CI_AUTHORIZED_COMMENT_MARKER,
     COMMAND_CANCEL_AMD_CI,
     COMMAND_CANCEL_CI,
+    COMMAND_CANCEL_INTEL_CI,
     COMMAND_RETRY_AMD_FAILED,
     COMMAND_RETRY_FAILED,
+    COMMAND_RETRY_INTEL_FAILED,
     COMMAND_RUN_AMD_CI,
     COMMAND_RUN_AMD_CI_ALL,
     COMMAND_RUN_AMD_CI_NIGHTLY,
     COMMAND_RUN_CI,
     COMMAND_RUN_CI_ALL,
     COMMAND_RUN_CI_NIGHTLY,
+    COMMAND_RUN_INTEL_CI,
+    COMMAND_RUN_INTEL_CI_ALL,
+    COMMAND_RUN_INTEL_CI_NIGHTLY,
     RETRY_STATES,
     ROCM_BUILD_SH,
     ROCM_CACHE_CHECK_KEY,
@@ -374,6 +379,11 @@ class RunCiCommandTest(unittest.TestCase):
             COMMAND_RUN_CI_NIGHTLY,
             COMMAND_RETRY_FAILED,
             COMMAND_CANCEL_CI,
+            COMMAND_RUN_INTEL_CI,
+            COMMAND_RUN_INTEL_CI_ALL,
+            COMMAND_RUN_INTEL_CI_NIGHTLY,
+            COMMAND_RETRY_INTEL_FAILED,
+            COMMAND_CANCEL_INTEL_CI,
             COMMAND_RUN_AMD_CI,
             COMMAND_RUN_AMD_CI_ALL,
             COMMAND_RUN_AMD_CI_NIGHTLY,
@@ -397,6 +407,7 @@ class RunCiCommandTest(unittest.TestCase):
         self.assertIsNone(parse_command("/amdci run"))
         self.assertIsNone(parse_command("/ci run --allow-stale all"))
         self.assertIsNone(parse_command("/amd-ci run --allow-stale please"))
+        self.assertIsNone(parse_command("/intel-ci run please"))
 
     def test_surrounding_whitespace_is_ignored(self) -> None:
         self.assertEqual(parse_command("/ci run\r\n"), COMMAND_RUN_CI)
@@ -404,7 +415,14 @@ class RunCiCommandTest(unittest.TestCase):
         self.assertEqual(parse_command("/amd-ci retry\n"), COMMAND_RETRY_AMD_FAILED)
 
     def test_ci_command_attempts_are_detected(self) -> None:
-        for body in ("/ci", "/ci rn", "/CI run", "/amd-ci run please", " /ci\nrun"):
+        for body in (
+            "/ci",
+            "/ci rn",
+            "/CI run",
+            "/amd-ci run please",
+            "/intel-ci run please",
+            " /ci\nrun",
+        ):
             with self.subTest(body=body):
                 self.assertTrue(is_ci_command_attempt(body))
         for body in ("", "LGTM", "/cifoo", "/amdci run", "please /ci run"):
@@ -439,6 +457,11 @@ class RunCiCommandTest(unittest.TestCase):
             (COMMAND_RUN_CI_NIGHTLY, "ci"),
             (COMMAND_RETRY_FAILED, "ci"),
             (COMMAND_CANCEL_CI, "ci"),
+            (COMMAND_RUN_INTEL_CI, "intel-ci"),
+            (COMMAND_RUN_INTEL_CI_ALL, "intel-ci"),
+            (COMMAND_RUN_INTEL_CI_NIGHTLY, "intel-ci"),
+            (COMMAND_RETRY_INTEL_FAILED, "intel-ci"),
+            (COMMAND_CANCEL_INTEL_CI, "intel-ci"),
             (COMMAND_RUN_AMD_CI, "amd-ci"),
             (COMMAND_RUN_AMD_CI_ALL, "amd-ci"),
             (COMMAND_RUN_AMD_CI_NIGHTLY, "amd-ci"),
@@ -1017,6 +1040,32 @@ class RunCiCommandTest(unittest.TestCase):
                 self.assertEqual(command_env, expected_env)
                 self.assertIn("Buildkite AMD CI #123", github.comments[0])
 
+    def test_intel_run_variants_set_buildkite_environment(self) -> None:
+        cases = (
+            (COMMAND_RUN_INTEL_CI, {}),
+            (COMMAND_RUN_INTEL_CI_ALL, {"RUN_ALL": "1"}),
+            (
+                COMMAND_RUN_INTEL_CI_NIGHTLY,
+                {"RUN_ALL": "1", "NIGHTLY": "1"},
+            ),
+        )
+        for command, expected_env in cases:
+            with self.subTest(command=command):
+                github = FakeGitHub()
+                buildkite = FakeBuildkite([[], []])
+
+                run(make_event(command), github, buildkite)
+
+                payload = buildkite.created_builds[0]
+                self.assertEqual(payload["message"], f"PR #42 {command} by @reviewer")
+                command_env = {
+                    key: value
+                    for key, value in payload["env"].items()
+                    if key in {"RUN_ALL", "NIGHTLY"}
+                }
+                self.assertEqual(command_env, expected_env)
+                self.assertIn("Buildkite Intel CI #123", github.comments[0])
+
     def test_unapproved_authors_are_denied_without_buildkite(self) -> None:
         github = FakeGitHub(
             permission="read",
@@ -1047,6 +1096,20 @@ class RunCiCommandTest(unittest.TestCase):
 
         self.assertEqual(buildkite.list_calls, [])
         self.assertIn("`/amd-ci run`", github.comments[0])
+        self.assertNotIn("`/ci run`", github.comments[0])
+
+    def test_unapproved_author_gets_intel_specific_guidance(self) -> None:
+        github = FakeGitHub(
+            permission="read",
+            pr=make_pr(),
+            review_decision="REVIEW_REQUIRED",
+        )
+        buildkite = FakeBuildkite()
+
+        run(make_event(COMMAND_RUN_INTEL_CI, "author"), github, buildkite)
+
+        self.assertEqual(buildkite.list_calls, [])
+        self.assertIn("`/intel-ci run`", github.comments[0])
         self.assertNotIn("`/ci run`", github.comments[0])
 
     def test_untrusted_approval_cannot_launch_ci(self) -> None:
@@ -1090,6 +1153,12 @@ class RunCiCommandTest(unittest.TestCase):
         self.assertIn("`/amd-ci run` starts AMD CI only", comment)
         self.assertIn("`/amd-ci retry` retries failed jobs in AMD CI", comment)
         self.assertIn("`/amd-ci cancel` does the same for AMD CI only", comment)
+        self.assertIn("`/intel-ci run` starts Intel CI only", comment)
+        self.assertIn("`/intel-ci retry` retries failed jobs in Intel CI", comment)
+        self.assertIn(
+            "`/intel-ci cancel` cancels scheduled or running Intel CI",
+            comment,
+        )
         self.assertIn("CI build for the current PR head", comment)
         self.assertIn("only jobs that failed in the latest earlier CI build", comment)
         self.assertNotIn(COMMAND_RUN_CI_ALL, comment)
@@ -1401,6 +1470,34 @@ class RunCiCommandTest(unittest.TestCase):
         )
         self.assertIn("running 2 failed step", github.comments[0])
         self.assertIn("Buildkite CI #122", github.comments[0])
+
+    def test_ci_retry_new_head_leaves_shard_coverage_check_to_ci_infra(self) -> None:
+        github = FakeGitHub(permission="read", pr=make_pr(labels=[{"name": "ready"}]))
+        source_build = {
+            "commit": "old-commit",
+            "created_at": "2026-11-25T18:00:00Z",
+            "finished_at": "2026-11-25T20:00:00Z",
+            "number": 122,
+            "pull_request": {"id": 42},
+            "state": "failed",
+            "web_url": "https://buildkite.example/builds/122",
+        }
+        buildkite = FakeBuildkite(
+            [[], [source_build]],
+            [
+                [
+                    {"state": "failed", "step_key": key, "type": "script"}
+                    for key in ("examples", "runtime-shard-coverage-check")
+                ]
+            ],
+        )
+
+        run(make_event(COMMAND_RETRY_FAILED, "author"), github, buildkite)
+
+        payload = buildkite.created_builds[0]
+        self.assertEqual(
+            json.loads(payload["env"]["VLLM_CI_ONLY_STEP_KEYS"]), ["examples"]
+        )
 
     def test_ci_retry_new_head_accepts_finished_build_left_blocked(self) -> None:
         # The "Run more tests" picker leaves a finished build in state blocked.
@@ -2065,7 +2162,7 @@ class RocmImageCacheTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(
                     codeowners_for(codeowners, [path]),
-                    ["@tjtanaa", "@dllehr-amd", "@AndreasKaratzas"],
+                    ["@tjtanaa", "@dllehr-amd", "@AndreasKaratzas", "@Fangzhou-Ai"],
                 )
 
     def test_reconcile_creates_one_promote_build_at_the_merge_base(self) -> None:
@@ -2459,19 +2556,62 @@ class RocmImageCacheTest(unittest.TestCase):
         (promote,) = ci.created_builds
         self.assertEqual(promote["env"]["ROCM_PROMOTE_PR"], "42")
 
-    def test_status_of_a_running_build_waits_for_the_end(self) -> None:
-        # Buildkite posts failure as soon as a job fails.
+    def test_a_job_status_of_a_running_build_reconciles_its_pr(self) -> None:
+        # The cache check's own status: its build is still running.
         github = FakeRocmGitHub()
-        build = rocm_build(state="failing", finished_at=None)
+        build = rocm_build(state="running", finished_at=None)
         ci = FakeRocmBuildkite([build], {10: [REFRESH_PASSED]})
         event = {
             "sha": "fedcba9876543210",
-            "target_url": "https://buildkite.com/vllm/ci/builds/10",
+            "target_url": "https://buildkite.com/vllm/ci/builds/10#01a2106f-eff0",
         }
 
         handle_buildkite_status(event, github, ci, FakeRocmBuildkite(), set())
 
-        self.assertEqual(ci.created_builds, [])
+        (promote,) = ci.created_builds
+        self.assertEqual(promote["env"]["ROCM_PROMOTE_PR"], "42")
+
+    def test_a_promote_is_judged_by_its_cache_job(self) -> None:
+        """The promote job's status wakes the bot before its build finishes."""
+        running = promote_build(state="running", finished_at=None)
+        cache_job = {"id": "c", "step_key": ROCM_CACHE_STEP_KEY, "created_at": "4"}
+        cases = {
+            "passed": ({**cache_job, "state": "passed", "finished_at": "5"}, 1),
+            "retry pending": ({**cache_job, "state": "scheduled"}, 0),
+        }
+        for name, (job, retried) in cases.items():
+            with self.subTest(name):
+                github = FakeRocmGitHub()
+                ci = head_ci([gate_job()], running)
+                ci.jobs[501] = [job]
+                event = {
+                    "sha": "merge-base-of-fedcba9876543210",
+                    "target_url": "https://buildkite.com/vllm/ci/builds/501#c",
+                }
+
+                handle_buildkite_status(event, github, ci, FakeRocmBuildkite(), set())
+
+                self.assertEqual(len(ci.retried_jobs), retried)
+                self.assertEqual(ci.created_builds, [])
+
+    def test_the_workflow_listens_to_the_cache_jobs_statuses(self) -> None:
+        """ci-infra posts each job's status as `ci/step: <label>`, emoji
+        dropped; renaming either step must update rocm-image-cache.yml."""
+        steps, label = {}, ""
+        for line in (REPO_ROOT / ROCM_CACHE_YAML).read_text().splitlines():
+            name, _, value = line.strip().removeprefix("- ").partition(":")
+            if name == "label":
+                label = value.strip().strip("\"'")
+            elif name == "key":
+                steps[value.strip()] = label
+        for key in (ROCM_CACHE_CHECK_KEY, ROCM_CACHE_STEP_KEY):
+            words = steps[key].split()
+            label = " ".join(w for w in words if not (w[0] == w[-1] == ":"))
+            context = "'ci/step: " + label.replace("'", "''") + "'"
+            for workflow in ("rocm-image-cache.yml", "_reusable-rocm-image-cache.yml"):
+                with self.subTest(key=key, workflow=workflow):
+                    text = (REPO_ROOT / ".github/workflows" / workflow).read_text()
+                    self.assertIn(f"github.event.context == {context}", text)
 
     def test_status_of_a_promote_build_retries_its_prs_check(self) -> None:
         github = FakeRocmGitHub()

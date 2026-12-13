@@ -142,7 +142,7 @@ def test_replay_reserves_no_per_draft_state_blocks(use_replayssm, blocks):
     """Replay verifies the whole window off one checkpoint."""
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(use_replayssm=use_replayssm),
-        num_speculative_tokens=3,
+        num_spec_tokens_for_verification=3,
     )
     assert get_mamba_num_speculative_blocks(vllm_config) == blocks
 

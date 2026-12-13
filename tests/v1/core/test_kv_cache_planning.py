@@ -37,9 +37,9 @@ from vllm.config.attention import HiSparseConfig
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.core.kv_cache_planning import (
+    DefaultKVCacheConfigBuilder,
+    _estimate_max_model_len_from_groups,
     can_share_block_table,
-    check_enough_kv_cache_memory,
-    estimate_max_model_len,
     get_kv_cache_groups,
     get_pipeline_stages,
     kv_cache_groups_tp_replicas,
@@ -51,8 +51,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     DFlashSlidingWindowManager,
     FullAttentionManager,
+    HiSparseDeviceManager,
     HiSparseHotManager,
-    HiSparseResidentManager,
     MambaManager,
     SlidingWindowManager,
     get_kv_cache_kind,
@@ -124,7 +124,6 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
             distributed_executor_backend="mp",
         ),
         cache_config=SimpleNamespace(
-            num_gpu_blocks_override=7,
             prefix_cache_retention_interval=None,
             kv_cache_layout=KVCacheLayout.BLHNC.name,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
@@ -134,7 +133,7 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
         kv_cache_planning, "get_hisparse_host_pool_bytes", lambda _: 2**30
     )
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
-        config, get_hisparse_kv_cache_groups(config, specs), available_memory=2**30
+        config, get_hisparse_kv_cache_groups(config, specs), num_blocks=7
     )
     assert cache_config.num_blocks == 7
     assert cache_config.hisparse_host_num_blocks is not None
@@ -169,7 +168,7 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
     assert indexer_group.prefix_cacheable
     assert host_group.enable_kv_transfer
     auxiliary_managers = [group.manager_cls for group in auxiliary_groups]
-    assert HiSparseResidentManager in auxiliary_managers
+    assert HiSparseDeviceManager in auxiliary_managers
     assert HiSparseHotManager in auxiliary_managers
     assert all(
         isinstance(spec, HiSparsePageSpec) and spec.block_size == gpu_block_size
@@ -199,8 +198,8 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
         "get_hisparse_backend_cls",
         lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
     )
-    source_names = {"model.layers.0.self_attn", "model.layers.1.self_attn"}
-    indexer_names = {f"{name}.indexer" for name in source_names}
+    host_names = {"model.layers.0.self_attn", "model.layers.1.self_attn"}
+    indexer_names = {f"{name}.indexer" for name in host_names}
     layer_configs: dict[str, KVCacheLayerConfig] = {
         # Dense attention has no sparse cache role, so it stays on the device.
         "dense": full_layer(
@@ -209,7 +208,7 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
             )
         )
     }
-    for name in sorted(source_names):
+    for name in sorted(host_names):
         layer_configs[name] = full_layer(
             AttentionSpec(
                 block_size=16,
@@ -248,7 +247,6 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
             distributed_executor_backend="mp",
         ),
         cache_config=SimpleNamespace(
-            num_gpu_blocks_override=7,
             prefix_cache_retention_interval=None,
             enable_prefix_caching=False,
             kv_cache_layout=KVCacheLayout.BLNHC.name,
@@ -266,11 +264,11 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
     backend = SimpleNamespace(get_supported_kernel_block_sizes=lambda _: [16])
     layers = {
         name: SimpleNamespace(get_attn_backend=lambda: backend)
-        for name in source_names | indexer_names
+        for name in host_names | indexer_names
     }
     layer_configs = resolve_hisparse_specs(config, layer_configs, layers)
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
-        config, get_kv_cache_groups(config, layer_configs), available_memory=2**20
+        config, get_kv_cache_groups(config, layer_configs), num_blocks=7
     )
 
     # A logical block has 2 layers x 16 tokens x 2 unique heads x K/V x
@@ -279,14 +277,14 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
     assert cache_config.hisparse_host_num_blocks == 128
     assert cache_config.hisparse_host_block_stride == 4096
     (host_group,) = [g for g in cache_config.kv_cache_groups if g.host_resident]
-    assert set(host_group.layer_names) == source_names
+    assert set(host_group.layer_names) == host_names
     hot_groups = [
         group
         for group in cache_config.kv_cache_groups
         if group.manager_cls is HiSparseHotManager
     ]
     assert {tuple(group.layer_names) for group in hot_groups} == {
-        (f"{name}.hisparse_hot",) for name in source_names
+        (f"{name}.hisparse_hot",) for name in host_names
     }
     # One decode query plus one selection's LRU slack: 70 rows occupy five
     # 16-token blocks, without reducing the 35 selected token slots.
@@ -309,10 +307,10 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
 def test_hisparse_pool_must_fit_max_model_len(
     monkeypatch, max_model_len, num_gpu_blocks, ok
 ):
-    """Each resident group takes its own blocks from HiSparse's shared GPU pool,
+    """Each device group takes its own blocks from HiSparse's shared GPU pool,
     so a pool that fits only the indexer pages must be rejected at startup.
-    Resident pages are capped at the in-flight window: at 32768 tokens with 2048
-    in flight, one request needs 512 indexer + 4 x 32 resident + 16 hot blocks,
+    Device pages are capped at the in-flight window: at 32768 tokens with 2048
+    in flight, one request needs 512 indexer + 4 x 32 device + 16 hot blocks,
     plus the null block. Auto-fit (-1) must pick a length that passes the same
     check."""
     monkeypatch.setattr(
@@ -352,11 +350,11 @@ def test_hisparse_pool_must_fit_max_model_len(
     config.model_config.hf_config.index_topk = 128
     config.cache_config.num_gpu_blocks_override = num_gpu_blocks
     config.cache_config.kv_cache_layout = "BLHNC"
-    # Workers report the resident/hot caches HiSparse derives.
+    # Workers report the device/hot caches HiSparse derives.
     specs |= {
         name: KVCacheLayerConfig(group.manager_config, spec)
         for group in get_hisparse_kv_cache_groups(config, specs) or []
-        if issubclass(group.manager_cls, (HiSparseResidentManager, HiSparseHotManager))
+        if issubclass(group.manager_cls, (HiSparseDeviceManager, HiSparseHotManager))
         for name, spec in group.kv_cache_specs.items()
     }
 
@@ -873,7 +871,7 @@ def test_kv_cache_config_skips_uniform_group_owned_by_other_pp_stage():
         ),
     )
     kv_cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
-        config, groups, available_memory=2**20
+        config, groups, num_blocks=16
     )
     assert [tensor.layers for tensor in kv_cache_config.kv_cache_tensors] == [
         ["layer2"]
@@ -925,7 +923,7 @@ def test_sparse_mla_preserves_physical_row_addressing(with_draft, indexer_alignm
         del specs["draft"]
     groups = get_kv_cache_groups(config, specs)
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
-        config, groups, available_memory=8 * 1024 * 1024
+        config, groups, num_blocks=16
     )
     caches = allocate_kv_cache(
         cache_config, torch.device("cpu"), KVCacheLayout.BLHNC, [64] * len(groups)
@@ -1030,6 +1028,7 @@ def test_estimate_max_model_len(model_id, max_model_len, want_estimated_max_len)
         model_config=model_config,
         scheduler_config=scheduler_config,
     )
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
 
     # Create KV cache specs
     kv_cache_spec = {}
@@ -1041,14 +1040,15 @@ def test_estimate_max_model_len(model_id, max_model_len, want_estimated_max_len)
             )
         )
     # Estimate the maximum model length, 16384 model_len need 8GB
-    estimated_max_len = estimate_max_model_len(
-        vllm_config, kv_cache_spec, 8 * GiB_bytes
+    groups = get_kv_cache_groups(vllm_config, kv_cache_spec)
+    estimated_max_len = _estimate_max_model_len_from_groups(
+        DefaultKVCacheConfigBuilder(), vllm_config, groups, 8 * GiB_bytes
     )
     assert estimated_max_len == want_estimated_max_len
 
 
 def test_get_kv_cache_config_one_worker():
-    # pass max_model_len to pass check_enough_kv_cache_memory
+    # pass max_model_len to pass _check_enough_kv_cache_memory
     model_config = ModelConfig(max_model_len=16)
     vllm_config = VllmConfig(model_config=model_config)
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
@@ -1502,7 +1502,7 @@ def test_packed_groups_glm5_like_hybrid():
     assert sum(len(g.layer_names) for g in mamba) == 34
 
     kv_cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
-        vllm_config, groups, available_memory=2 * 1024**3
+        vllm_config, groups, num_blocks=16
     )
     strides = {t.block_stride for t in kv_cache_config.kv_cache_tensors}
     assert len(strides) == 1
@@ -1645,7 +1645,7 @@ def test_multi_run_layer_compact_strides_place_hoisted_heads():
             new_kv_cache_group(["full.0", "full.1"], full),
             new_kv_cache_group(["swa.0", "swa.1"], swa),
         ],
-        available_memory=4 * page * 8,
+        num_blocks=16,
     )
 
     num_blocks = config.num_blocks
@@ -2113,6 +2113,36 @@ def test_unify_hybrid_promotes_manager_and_keeps_spec_class():
     assert promoted.spec == swa_mla.spec
 
 
+def test_unify_hybrid_rejects_same_step_hits_false():
+    """A sliding-window group with `same_step_hits=False` (Inkling's short conv)
+    cannot be promoted to `FullAttentionManager`: keeping every block does not
+    remove the single-launch read/write race, so disabling HMA must fail closed
+    rather than silently dropping `same_step_hits=False`."""
+    conv = sliding_window_layer(
+        new_kv_cache_spec(num_kv_heads=1, head_size=64, dtype=torch.bfloat16),
+        sliding_window=4,
+        same_step_hits=False,
+    )
+    layers = {
+        "full": new_kv_cache_layer(dtype=torch.bfloat16),
+        "swa": new_sliding_window_layer(sliding_window=1024, dtype=torch.bfloat16),
+        "conv": conv,
+    }
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
+    with pytest.raises(ValueError, match="Failed to promote local KV cache specs"):
+        get_kv_cache_groups(vllm_config, layers)
+
+    # A model whose layers are all `same_step_hits=False` already shares one
+    # block table and keeps its `SlidingWindowManager` intact.
+    conv_only = {"conv_0": conv, "conv_1": conv}
+    groups = get_kv_cache_groups(vllm_config, conv_only)
+    assert len(groups) == 1
+    assert groups[0].manager_cls is SlidingWindowManager
+    assert isinstance(groups[0].manager_config.params, SlidingWindowManager.Params)
+    assert groups[0].manager_config.params.same_step_hits is False
+
+
 def test_unify_kv_cache_spec_page_size_mamba():
     """Regression test for https://github.com/vllm-project/vllm/issues/43626.
 
@@ -2210,6 +2240,84 @@ def test_unify_kv_cache_spec_page_size_mamba():
     assert kv_cache_planning.unify_kv_cache_spec_page_size(specs) == specs
 
 
+@pytest.mark.parametrize(
+    "draft_page,expected_block,expected_padded",
+    [
+        # Unpadded (16 KiB) divides 256 KiB: scale block_size and drop padding.
+        (262144, 256, None),
+        # Only padded (18 KiB) divides 36 KiB: scale block_size and padding.
+        (36864, 32, 36864),
+        # Neither divides 50 KiB: keep block_size and pad directly.
+        (51200, 16, 51200),
+    ],
+)
+def test_unify_kv_cache_spec_page_size_padded_attention(
+    draft_page, expected_block, expected_padded
+):
+    """Unifying a padded non-MLA AttentionSpec (16 KiB unpadded, 18 KiB padded)
+    against a larger page prefers unpadded integer scaling, then padded integer
+    scaling, then direct padding."""
+    target_swa = sliding_window_layer(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+            page_size_padded=18432,
+        ),
+        sliding_window=2048,
+    )
+    draft_swa = sliding_window_layer(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+            page_size_padded=draft_page,
+        ),
+        sliding_window=2048,
+    )
+    unified = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {"target.sw": target_swa, "draft.sw": draft_swa}
+    )
+    sw_spec = unified["target.sw"].spec
+    assert isinstance(sw_spec, AttentionSpec)
+    assert sw_spec.block_size == expected_block
+    assert sw_spec.page_size_padded == expected_padded
+    assert sw_spec.page_size_bytes == draft_page
+
+
+def test_unify_kv_cache_spec_page_size_aligned_mla_not_padded():
+    """An alignment-padded MLAAttentionSpec is never padded to an arbitrary
+    max_page_size."""
+    mla_aligned = full_layer(
+        MLAAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=656,
+            dtype=torch.uint8,
+            alignment=4096,
+        )
+    )
+    assert isinstance(mla_aligned.spec, MLAAttentionSpec)
+    assert mla_aligned.spec.page_size_padded == 45056
+
+    larger_swa = sliding_window_layer(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+            page_size_padded=51200,
+        ),
+        sliding_window=2048,
+    )
+    with pytest.raises(NotImplementedError):
+        kv_cache_planning.unify_kv_cache_spec_page_size(
+            {"mla": mla_aligned, "draft.sw": larger_swa}
+        )
+
+
 @pytest.mark.parametrize("use_override", [True, False])
 def test_kv_cache_reserves_null_block_for_max_model_len(use_override):
     """A KV cache sized to exactly the blocks a max_model_len request needs must
@@ -2237,6 +2345,16 @@ def test_kv_cache_reserves_null_block_for_max_model_len(use_override):
             vllm_config, [{"layer1": full_layer(spec)}], available_memory
         )
 
+    # 33 blocks -> 32 usable after the null block -> accept.
+    if use_override:
+        vllm_config.cache_config.num_gpu_blocks_override = 33
+    else:
+        available_memory = [spec.page_size_bytes * 33]
+    configs = get_kv_cache_configs(
+        vllm_config, [{"layer1": full_layer(spec)}], available_memory
+    )
+    assert configs[0].num_blocks == 33
+
 
 def test_auto_fit_max_model_len_reserves_null_block():
     """Auto-fit (max_model_len=-1) must size max_model_len against usable
@@ -2257,31 +2375,6 @@ def test_auto_fit_max_model_len_reserves_null_block():
     get_kv_cache_configs(vllm_config, [{"layer1": full_layer(spec)}], available_memory)
 
     assert vllm_config.model_config.max_model_len == 63 * block_size
-
-
-def test_check_enough_kv_cache_memory_reserves_null_block():
-    """The public admission check must reject a KV cache sized to exactly the
-    blocks a max_model_len request needs. BlockPool keeps one block as the
-    null block, so only num_blocks - 1 are usable; accepting
-    num_blocks == needed would leave the request unschedulable and hang the
-    engine.
-    """
-    block_size = 16
-    max_model_len = 512  # needs 512 / 16 = 32 blocks
-    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=max_model_len))
-    vllm_config.cache_config.kv_cache_layout = "LBNHC"
-    spec = new_kv_cache_spec(block_size=block_size)
-
-    # 32 blocks -> only 31 usable after the null block: one short -> reject.
-    with pytest.raises(ValueError, match="max seq len"):
-        check_enough_kv_cache_memory(
-            vllm_config, {"layer1": full_layer(spec)}, spec.page_size_bytes * 32
-        )
-
-    # 33 blocks -> 32 usable after the null block -> accept.
-    check_enough_kv_cache_memory(
-        vllm_config, {"layer1": full_layer(spec)}, spec.page_size_bytes * 33
-    )
 
 
 @pytest.mark.parametrize(
@@ -2465,7 +2558,7 @@ def test_shrink_kv_cache_configs_keeps_tensors_and_checks_fit():
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
     config = kv_cache_planning.get_kv_cache_config_from_groups(
-        vllm_config, groups, available_memory=2 * spec.page_size_bytes * 16
+        vllm_config, groups, num_blocks=16
     )
     scheduler_config = generate_scheduler_kv_cache_config([config])
     assert config.num_blocks == 16
@@ -2500,7 +2593,7 @@ def test_finalize_extensible_kv_cache_keeps_measured_count():
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
     capacity = 1000
     config = kv_cache_planning.get_kv_cache_config_from_groups(
-        vllm_config, groups, available_memory=2 * spec.page_size_bytes * capacity
+        vllm_config, groups, num_blocks=capacity
     )
     scheduler_config = generate_scheduler_kv_cache_config([config])
 
@@ -2531,7 +2624,7 @@ def test_finalize_extensible_kv_cache_refits_auto_max_model_len():
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
     config = kv_cache_planning.get_kv_cache_config_from_groups(
-        vllm_config, groups, available_memory=2 * spec.page_size_bytes * 32
+        vllm_config, groups, num_blocks=32
     )
     scheduler_config = generate_scheduler_kv_cache_config([config])
 
@@ -2565,7 +2658,7 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_warns_when_short(
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
     config = kv_cache_planning.get_kv_cache_config_from_groups(
-        vllm_config, groups, available_memory=2 * spec.page_size_bytes * 32
+        vllm_config, groups, num_blocks=32
     )
     scheduler_config = generate_scheduler_kv_cache_config([config])
 
@@ -2601,7 +2694,7 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_no_room():
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
     config = kv_cache_planning.get_kv_cache_config_from_groups(
-        vllm_config, groups, available_memory=2 * spec.page_size_bytes * 32
+        vllm_config, groups, num_blocks=32
     )
     scheduler_config = generate_scheduler_kv_cache_config([config])
 
@@ -2623,7 +2716,7 @@ def test_shrink_kv_cache_configs_leaves_host_resident_tensors():
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
     config = kv_cache_planning.get_kv_cache_config_from_groups(
-        vllm_config, groups, available_memory=2 * spec.page_size_bytes * 16
+        vllm_config, groups, num_blocks=16
     )
     host_tensor = KVCacheTensor(
         size=16 * 3000,
