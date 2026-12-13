@@ -164,13 +164,28 @@ def test_kimi_k3_render_server_rejects_jinja_fallback(model_with_jinja_template)
             _K3_VIDEO_DEFAULTS,
             {
                 "image": {"image_mode": None},
-                "video": {
-                    **_K3_VIDEO_DEFAULTS,
-                    "video_backend": "opencv",
-                    "num_frames": 8,
-                },
+                "video": {**_K3_VIDEO_DEFAULTS, "num_frames": 8},
             },
             id="video-override",
+        ),
+        pytest.param(
+            {"video": {"backend": "pynvvideocodec", "hw_decoders": 4}},
+            _K3_VIDEO_DEFAULTS,
+            {
+                "image": {"image_mode": None},
+                "video": {
+                    **_K3_VIDEO_DEFAULTS,
+                    "backend": "pynvvideocodec",
+                    "hw_decoders": 4,
+                },
+            },
+            id="video-decoder-options",
+        ),
+        pytest.param(
+            {"video": {"fps": 2}},
+            _K3_VIDEO_DEFAULTS,
+            {"image": {"image_mode": None}, "video": {**_K3_VIDEO_DEFAULTS, "fps": 2}},
+            id="video-fps",
         ),
         pytest.param(
             {"video": {"media_proc_cfg": {"sample_fps": 1000.0}}},
@@ -181,7 +196,10 @@ def test_kimi_k3_render_server_rejects_jinja_fallback(model_with_jinja_template)
     ],
 )
 def test_k3_media_io_defaults(media_io_kwargs, video_defaults, expected):
-    assert _merge_k3_media_io_kwargs(media_io_kwargs, video_defaults) == expected
+    defaults: dict = {"image": {"image_mode": None}}
+    if video_defaults:
+        defaults["video"] = video_defaults
+    assert _merge_k3_media_io_kwargs(defaults, media_io_kwargs) == expected
 
 
 def test_apply_chat_template_forces_tokenize_and_pins_return_dict():
