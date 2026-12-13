@@ -6481,3 +6481,20 @@ steps:
   - tests/evals/gpt_oss/
   commands:
   - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+
+- label: ":amd: (R9700) MoE Kernels"
+  timeout_in_minutes: 30
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/rocm/
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/model_executor/layers/quantization/quark/
+  - vllm/platforms/rocm.py
+  - tests/kernels/moe/test_rdna4_mxfp4_w4a4_moe.py
+  - tests/kernels/moe/utils.py
+  commands:
+  - pytest -v -s tests/kernels/moe/test_rdna4_mxfp4_w4a4_moe.py
