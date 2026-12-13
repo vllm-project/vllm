@@ -4,8 +4,11 @@
 random-weight Nemotron Shortcut with an MTP head. The first turn decodes
 across a Mamba block boundary, which saves its state there after sampling;
 the second turn extends that conversation, so it hits the saved block and
-prefills from it. Both turns must decode as they do without prefix caching.
-Needs FlashInfer with `gdp_conv_replay_decode` on B200 / B300."""
+prefills from it. A third request shares only part of the first prompt: it
+hits the first block, or with `--prefix-match-unit` the first prompt's
+checkpoint inside the second block. All three must decode as they do without
+prefix caching. Needs FlashInfer with `gdp_conv_replay_decode` on B200 /
+B300."""
 
 import random
 
@@ -33,6 +36,9 @@ DECODE_TOKENS = 48
 # The first turn's prompt ends this many tokens before a block boundary, so
 # its decode crosses it.
 MARGIN = 8
+# A prefix-cache hit unit finer than the Mamba block: the first prompt's
+# checkpoint lands MARGIN tokens before its end.
+MATCH_UNIT = 2 * MARGIN
 
 
 def _mamba_block_size(worker) -> int:
@@ -58,13 +64,20 @@ def _launches(worker) -> tuple[list[str], bool]:
     return names, trackers._materialize_graph is False
 
 
-def _turns(path, prefix_caching: bool, prompts: list[list[int]] | None = None):
-    """Both turns, greedy and one after the other (so the second finds the
-    first's blocks cached), with their outputs, prompts and cached token
-    counts, the Mamba block size, and the trackers' launches after start-up
-    and after both turns. Without `prompts`, the first turn's prompt ends
-    MARGIN tokens before a block boundary of the engine's Mamba block size,
-    and the second extends the first's conversation by 16."""
+def _turns(
+    path,
+    prefix_caching: bool,
+    prompts: list[list[int]] | None = None,
+    prefix_match_unit: int | None = None,
+):
+    """The three requests, greedy and one after the other (so each finds the
+    earlier ones' blocks cached), with their outputs, prompts and cached
+    token counts, the Mamba block size, and the trackers' launches after
+    start-up and after the requests. Without `prompts`, the first turn's
+    prompt ends MARGIN tokens before a block boundary of the engine's Mamba
+    block size, the second extends the first's conversation by 16, and the
+    third keeps the first prompt but its last MARGIN tokens, then adds
+    32."""
     with VllmRunner(
         str(path),
         trust_remote_code=True,  # the checkpoint's config is remote code
@@ -75,6 +88,7 @@ def _turns(path, prefix_caching: bool, prompts: list[list[int]] | None = None):
         block_size=None,  # type: ignore[arg-type]  # the hybrid model picks it
         enable_chunked_prefill=True,
         enable_prefix_caching=prefix_caching,
+        prefix_match_unit=prefix_match_unit,
         use_replayssm=True,
         speculative_config={"method": "mtp", "num_speculative_tokens": 3},
         limit_mm_per_prompt={"image": 0, "video": 0},
@@ -96,9 +110,11 @@ def _turns(path, prefix_caching: bool, prompts: list[list[int]] | None = None):
         if prompts is None:
             prompts = [tokens(2 * block_size - MARGIN)]
         outputs, cached = [], []
-        for turn in range(2):
-            if turn == len(prompts):
+        for turn in range(3):
+            if turn == len(prompts) == 1:
                 prompts.append(prompts[0] + list(outputs[0][0]) + tokens(16))
+            if turn == len(prompts) == 2:
+                prompts.append(prompts[0][:-MARGIN] + tokens(32))
             (out,) = vllm.llm.generate([{"prompt_token_ids": prompts[turn]}], params)
             completion = out.outputs[0]
             outputs.append((completion.token_ids, "", completion.logprobs))
@@ -107,8 +123,11 @@ def _turns(path, prefix_caching: bool, prompts: list[list[int]] | None = None):
         return outputs, prompts, cached, block_size, (warm, served)
 
 
-def test_a_second_turn_hits_the_block_the_first_saved_while_decoding(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    "prefix_match_unit", [None, MATCH_UNIT], ids=["block", "match_unit"]
+)
+def test_later_requests_prefill_from_the_states_the_first_saved(
+    tmp_path, monkeypatch, prefix_match_unit: int | None
 ) -> None:
     pytest.importorskip("flashinfer.gdp_conv_replay_decode")
     # The skip check above initialized CUDA in this process.
@@ -143,7 +162,9 @@ def test_a_second_turn_hits_the_block_the_first_saved_while_decoding(
     )
     save_checkpoint_config(tmp_path, text, image_token_id=VOCAB - 1)
 
-    cached_turns, prompts, cached, block_size, launches = _turns(tmp_path, True)
+    cached_turns, prompts, cached, block_size, launches = _turns(
+        tmp_path, True, prefix_match_unit=prefix_match_unit
+    )
     # Start-up's warmup steps compiled the migration and the publish and
     # captured the materialize launch; serving compiled nothing more.
     (names, capture_failed), served = launches
@@ -152,13 +173,17 @@ def test_a_second_turn_hits_the_block_the_first_saved_while_decoding(
     assert served == launches[0], launches
     # The hit reaches past the first prompt: into the block its decode saved.
     assert cached[1] >= 2 * block_size > len(prompts[0]), (cached, block_size)
-    # The same two prompts: a greedy flip in the first turn must not change
-    # what the second turn is compared on.
+    # The third request hits the first block, or, hashed finer, the first
+    # prompt's checkpoint inside the second.
+    shared = len(prompts[0]) - MARGIN if prefix_match_unit else block_size
+    assert cached[2] == shared, (cached, block_size)
+    # The same prompts: a greedy flip in the first turn must not change what
+    # the later requests are compared on.
     baseline, _, uncached, _, launches = _turns(tmp_path, False, prompts)
     # Without prefix caching the commit stays in the forward.
     (names, capture_failed), _ = launches
     assert not names and not capture_failed, launches
-    assert uncached == [0, 0]
+    assert uncached == [0, 0, 0]
 
     check_logprobs_close(
         outputs_0_lst=baseline,
