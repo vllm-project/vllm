@@ -94,3 +94,39 @@ def pinned_host_allreduce(monkeypatch, tp_size, pp_size, rank, distributed_init_
 )
 def test_pinned_host_allreduce(monkeypatch: pytest.MonkeyPatch):
     multi_process_parallel(monkeypatch, 2, 1, pinned_host_allreduce)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_graph_capture_orders_caller_stream_after_capture_stream(monkeypatch, fails):
+    # Eager warmups on the capture stream may still run when graph_capture()
+    # exits; later calls on the caller's stream (or a stream created after it)
+    # must not overlap them, or two calls would share one sequence number.
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from vllm.distributed.parallel_state import GraphCaptureContext, GroupCoordinator
+
+    curr, capture = Mock(name="curr"), Mock(name="capture")
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: curr)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _stream: nullcontext())
+    group = GroupCoordinator.__new__(GroupCoordinator)
+    group.device_communicator = None
+
+    with (
+        pytest.raises(RuntimeError) if fails else nullcontext(),
+        group.graph_capture(GraphCaptureContext(capture)),
+    ):
+        capture.wait_stream.assert_called_once_with(curr)
+        curr.wait_stream.assert_not_called()
+        if fails:
+            raise RuntimeError
+    if fails:
+        curr.wait_stream.assert_not_called()
+    else:
+        curr.wait_stream.assert_called_once_with(capture)
+
+    # Capturing on the caller's own stream needs no ordering.
+    curr.reset_mock()
+    with group.graph_capture(GraphCaptureContext(curr)):
+        pass
+    curr.wait_stream.assert_not_called()

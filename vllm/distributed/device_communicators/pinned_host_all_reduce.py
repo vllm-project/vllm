@@ -29,8 +29,9 @@ class PinnedHostAllReduce:
     graphs. Both ranks add in float32 and round once, which is NCCL's two-rank
     sum, so results match NCCL bitwise. Larger messages stay on NCCL.
 
-    All calls on an instance must be ordered on one stream (eager calls and
-    captured graphs on the model stream are).
+    All calls on an instance must be stream-ordered: eager calls and graphs on
+    the model stream are, and `graph_capture()` orders its capture stream after
+    the model stream on entry and before it on exit.
     """
 
     _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
