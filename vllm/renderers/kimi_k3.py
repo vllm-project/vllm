@@ -344,7 +344,10 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         messages, tool_attrs = _order_k3_tool_messages(messages)
         conversation, mm_data, mm_uuids = self._parse_chat_messages(
-            messages, _with_k3_media_io_defaults(params), content_format="openai"
+            messages,
+            _with_k3_media_io_defaults(params),
+            content_format="openai",
+            parse_tool_call_arguments=False,
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
@@ -364,7 +367,10 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         messages, tool_attrs = _order_k3_tool_messages(messages)
         conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
-            messages, _with_k3_media_io_defaults(params), content_format="openai"
+            messages,
+            _with_k3_media_io_defaults(params),
+            content_format="openai",
+            parse_tool_call_arguments=False,
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
