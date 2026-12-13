@@ -22,6 +22,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
     StoreCandidates,
+    add_store_job,
     final_swa_tail_start_chunk,
     select_store_candidates,
 )
@@ -295,7 +296,9 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             next_idxs[config_group_idx] = max(next_idxs[config_group_idx], num_chunks)
 
         # Non-sliding-window blocks are watched only once the request finishes.
-        self._add_store_job(
+        add_store_job(
+            self._config,
+            self._events_tracker,
             req_status,
             new_offload_keys,
             candidates.key_chunks,

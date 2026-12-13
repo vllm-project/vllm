@@ -24,6 +24,7 @@ from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+from vllm.v1.request import RequestStatus
 
 pytestmark = pytest.mark.cpu_test
 
@@ -512,3 +513,78 @@ def test_reset_running_requests_readmit_spills_on_next_preemption(request_runner
     free_q.num_free_blocks = saved_free
     assert scheduler.reset_prefix_cache()
     runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=blocks)
+
+
+@pytest.mark.parametrize(
+    ("num_gpu_blocks", "decode_steps", "expect_hit"),
+    [
+        pytest.param(8, 4, True, id="out_of_window_null_placeholder"),
+        pytest.param(9, 8, False, id="in_window_null_with_live_tail"),
+        pytest.param(10, 12, False, id="all_null_chunk"),
+    ],
+)
+def test_preemption_swa_null_block_filtering(
+    request_runner, num_gpu_blocks: int, decode_steps: int, expect_hit: bool
+):
+    """A fresh peer needs both in-window blocks of the spilled prompt."""
+    spec = dict(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=num_gpu_blocks,
+        blocks_per_chunk=3,
+        async_scheduling=False,
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], AttentionSpec(**spec)),
+            make_kv_cache_group(
+                ["swa"], sliding_window_layer(**spec, sliding_window=8)
+            ),
+        ],
+        extra_config_overrides={
+            "store_trigger": "on_preemption",
+            "offload_prompt_only": True,
+        },
+    )
+    _attach_cpu_manager(runner)
+    scheduler = runner.scheduler
+    prefix = [11] * 12
+    runner.new_request(prefix, req_id="victim")
+    runner.run(decoded_tokens=[12])
+    full, swa = scheduler.kv_cache_manager.get_block_ids("victim")
+
+    # Each extra GPU block lets decode recycle one more SWA prompt block
+    # before preemption: [0, a, b], [0, 0, b], then [0, 0, 0].
+    runner.run(decoded_tokens=[12] * decode_steps)
+    out = scheduler.schedule()
+    assert out.preempted_req_ids == {"victim"}
+    meta = out.kv_connector_metadata
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    ((job_id, job),) = meta.store_jobs.items()
+    assert job_id in meta.jobs_to_flush
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.group_sizes == [3, 3 if expect_hit else 0]
+    expected_swa = [0, *swa[1:]] if expect_hit else []
+    assert job.src_spec.block_ids.tolist() == full + expected_swa
+    fenced = runner.connector_scheduler._job_statuses[job_id].fenced_block_ids
+    assert fenced == (swa[1:] if expect_hit else None)
+
+    completed = OffloadingWorkerMetadata(completed_jobs={job_id: 1})
+    scheduler.update_from_output(
+        out,
+        create_model_runner_output(
+            reqs=scheduler.running, token_id=0, kv_connector_worker_meta=completed
+        ),
+    )
+    scheduler.finish_requests(["victim"], RequestStatus.FINISHED_ABORTED)
+    assert scheduler.reset_prefix_cache()
+    runner.new_request(prefix + [13], req_id="peer")
+    peer = scheduler.schedule()
+    assert isinstance(peer.kv_connector_metadata, OffloadingConnectorMetadata)
+    loads = peer.kv_connector_metadata.load_jobs
+    if expect_hit:
+        (load,) = loads.values()
+        assert isinstance(load.dst_spec, GPULoadStoreSpec)
+        assert load.dst_spec.group_sizes == [3, 2]
+        assert load.dst_spec.block_indices == [0, 1]
+    else:
+        assert not loads
+        assert peer.num_scheduled_tokens == {"peer": len(prefix) + 1}

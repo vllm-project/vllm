@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping
 from typing import ClassVar, Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
@@ -179,82 +179,3 @@ class StoreTriggerHandler(ABC):
 
         """
         return ()
-
-    def _add_store_job(
-        self,
-        req_status: RequestOffloadState,
-        offered_keys: Sequence[OffloadKey],
-        offered_chunks: Sequence[tuple[int, int]],
-        store_output: PrepareStoreOutput,
-        sink: StoreJobSink,
-        *,
-        fence_all: bool = False,
-    ) -> None:
-        """Build the GPU spec and fencing lists for accepted keys and add the job."""
-        req = req_status.req
-        blocks_per_chunk = self._config.blocks_per_chunk
-        ordered_keys = tuple(dict.fromkeys(store_output.keys_to_store))
-        keys_to_store = set(ordered_keys)
-
-        store_chunks: list[list[tuple[int, OffloadKey]]] = [
-            [] for _ in self._config.kv_group_configs
-        ]
-        for key, (group_idx, chunk_idx) in zip(
-            offered_keys, offered_chunks, strict=True
-        ):
-            if key in keys_to_store:
-                store_chunks[group_idx].append((chunk_idx, key))
-
-        group_sizes: list[int] = []
-        block_indices: list[int] = []
-        src_block_ids: list[int] = []
-        fenced_block_ids: list[int] = []
-        deferred_fence_block_ids: list[int] = []
-        for group_config, group_state, chunks in zip(
-            self._config.kv_group_configs,
-            req_status.group_states,
-            store_chunks,
-        ):
-            fence_now = fence_all or (
-                group_config.sliding_window_size_in_chunks is not None
-            )
-            block_ids = group_state.block_ids
-            num_group_blocks = 0
-            start_gpu_block_idx: int | None = None
-            for chunk_idx, offload_key in chunks:
-                self._events_tracker.record_store(
-                    req, group_config, chunk_idx, offload_key
-                )
-                gpu_block_idx = chunk_idx * blocks_per_chunk
-                if start_gpu_block_idx is None:
-                    start_gpu_block_idx = gpu_block_idx
-                for i in range(blocks_per_chunk):
-                    block_id = block_ids[gpu_block_idx + i]
-                    # Keep null pages inside the chunk as placeholders so
-                    # later blocks retain their logical offsets in the CPU
-                    # chunk. The null GPU block is zeroed and can be copied
-                    # safely; it must not be fenced as a live allocation.
-                    src_block_ids.append(block_id)
-                    num_group_blocks += 1
-                    if block_id == 0:
-                        continue
-                    if fence_now:
-                        fenced_block_ids.append(block_id)
-                    else:
-                        deferred_fence_block_ids.append(block_id)
-
-            group_sizes.append(num_group_blocks)
-            block_indices.append(start_gpu_block_idx or 0)
-
-        sink.add_job(
-            req.request_id,
-            ordered_keys,
-            GPULoadStoreSpec(
-                src_block_ids,
-                group_sizes=group_sizes,
-                block_indices=block_indices,
-            ),
-            store_output.store_spec,
-            fenced_block_ids=fenced_block_ids or None,
-            deferred_fence_block_ids=deferred_fence_block_ids or None,
-        )

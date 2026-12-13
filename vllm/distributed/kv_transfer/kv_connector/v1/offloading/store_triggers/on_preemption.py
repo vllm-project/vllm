@@ -18,6 +18,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
     StoreTriggerHandler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
+    KeyChunk,
+    add_store_job,
+    iter_store_chunks,
+    store_boundaries,
+)
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
@@ -128,11 +134,13 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         sink: StoreJobSink,
     ) -> None:
         req_id = req_status.req.request_id
-        blocks_per_chunk = self._config.blocks_per_chunk
         num_offloadable = req_status.num_offloadable_tokens(computed_tokens)
 
+        boundaries = store_boundaries(
+            self._config, req_status.req, resume_tokens=num_offloadable
+        )
         candidate_keys: list[OffloadKey] = []
-        key_chunks: list[tuple[int, int]] = []
+        key_chunks: list[KeyChunk] = []
         for group_idx, (group_config, group_state) in enumerate(
             zip(self._config.kv_group_configs, req_status.group_states)
         ):
@@ -143,21 +151,21 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             )
             if num_chunks <= 0:
                 continue
-            start_chunk = 0
             window = group_config.load_window_size_in_chunks(num_offloadable)
-            if window is not None:
-                start_chunk = max(0, num_chunks - window)
-            block_ids = group_state.block_ids
-            offload_keys = group_state.offload_keys
-            for chunk_idx in range(start_chunk, num_chunks):
-                blk_start = chunk_idx * blocks_per_chunk
-                blk_end = blk_start + blocks_per_chunk
-                if blk_end > len(block_ids):
-                    break
-                if 0 in block_ids[blk_start:blk_end]:
-                    continue
-                candidate_keys.append(offload_keys[chunk_idx])
-                key_chunks.append((group_idx, chunk_idx))
+            start_chunk = 0 if window is None else max(0, num_chunks - window)
+            for chunk_idx in iter_store_chunks(
+                self._config,
+                group_config,
+                group_state,
+                start_chunk,
+                num_chunks,
+                final_segment_end_chunk_idx=(
+                    num_chunks if self._config.retention_interval is None else None
+                ),
+                reachable_boundaries=boundaries,
+            ):
+                candidate_keys.append(group_state.offload_keys[chunk_idx])
+                key_chunks.append(KeyChunk(group_idx, chunk_idx))
 
         if not candidate_keys:
             return
@@ -173,11 +181,12 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         if not store_output.keys_to_store:
             return
 
-        self._add_store_job(
+        add_store_job(
+            self._config,
+            self._events_tracker,
             req_status,
             candidate_keys,
             key_chunks,
             store_output,
             sink,
-            fence_all=True,
         )
