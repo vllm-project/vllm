@@ -177,9 +177,10 @@ class LlamaNemotronNanoVLImageProcessor(InternVLChatImageProcessor):
             use_thumbnail=False,  # Applied in image_to_pixel_values
         )
 
+        # The HF processor upsamples each image 2x before tiling.
         return [
             image_to_pixel_values_nemotron_vl(
-                image,
+                image.resize((image.width * 2, image.height * 2), Image.BILINEAR),
                 input_size=self.image_size,
                 min_num=min_num,
                 max_num=max_num,
@@ -231,8 +232,8 @@ class LlamaNemotronNanoVLProcessor(InternVLChatProcessor):
         )
 
         num_patches, _, _ = calculate_nemotron_vl_targets(
-            orig_width=image_width,
-            orig_height=image_height,
+            orig_width=image_width * 2,
+            orig_height=image_height * 2,
             image_size=image_processor.image_size,
             target_ratios=target_ratios,
             use_thumbnail=image_processor.use_thumbnail,
