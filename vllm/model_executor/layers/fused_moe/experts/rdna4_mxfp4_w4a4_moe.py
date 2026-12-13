@@ -129,17 +129,22 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
     def _choose_kernels(self) -> None:
         """Choose the kernels the weight scales allow. Syncs with the host:
         call it when the weights are loaded."""
-        scales = (self.w1_scale_val, self.w2_scale_val)
+        w1_scale, w2_scale = self.w1_scale_val, self.w2_scale_val
+        assert w1_scale is not None and w2_scale is not None
         decode = self._decode_shapes and (
-            max(int(s.max()) for s in scales) <= RDNA4_MXFP4_MAX_W_SCALE
+            max(int(w1_scale.max()), int(w2_scale.max())) <= RDNA4_MXFP4_MAX_W_SCALE
         )
         self.decode_max_tokens = RDNA4_MXFP4_DECODE_MAX_TOKENS if decode else 0
         self.prefill_max_tokens = 0
         self._w13_fold_ref = self._w2_fold_ref = None
         fly = self._flydsl_moe
-        if fly is not None and fly.supports_w_scales(*scales):
-            self._w13_fold_ref = fly.w_fold_ref(self.w1_scale_val)
-            self._w2_fold_ref = fly.w_fold_ref(self.w2_scale_val)
+        if fly is not None and fly.supports_w_scales(w1_scale, w2_scale):
+            # Scales may come flattened per expert; the references are per row.
+            cfg = self.moe_config
+            E, H = cfg.num_local_experts, cfg.hidden_dim
+            rows13 = 2 * cfg.intermediate_size_per_partition
+            self._w13_fold_ref = fly.w_fold_ref(w1_scale.view(E, rows13, -1))
+            self._w2_fold_ref = fly.w_fold_ref(w2_scale.view(E, H, -1))
             self.prefill_max_tokens = self._prefill_limit
 
     def refresh_constants(self, layer: torch.nn.Module) -> None:
@@ -217,11 +222,16 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
             expert_tokens_meta,
             activation,
         )
-        if self.prefill_max_tokens and M > RDNA4_MXFP4_DECODE_MAX_TOKENS:
+        fly = self._flydsl_moe
+        if (
+            fly is not None
+            and self.prefill_max_tokens
+            and M > RDNA4_MXFP4_DECODE_MAX_TOKENS
+        ):
             # The prefill kernels keep their scratch in workspace2 (bf16):
             # workspace13 shares its storage with the output they write. Sized
             # for every M above the decode range, so the size grows with M.
-            nbytes = self._flydsl_moe.workspace_bytes(M, topk, K, N // 2)
+            nbytes = fly.workspace_bytes(M, topk, K, N // 2)
             workspace2 = (max(prod(workspace2), cdiv(nbytes, 2)),)
         return workspace13, workspace2, output
 
@@ -278,7 +288,9 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
                 apply_router_weight_on_input,
             )
         if prefill:
-            self._flydsl_moe.mxfp4_moe(
+            fly = self._flydsl_moe
+            assert fly is not None
+            fly.mxfp4_moe(
                 hidden_states,
                 w1,
                 self.w1_scale_val,
@@ -292,6 +304,8 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
                 self._w2_fold_ref,
             )
             return
+        w1_scale, w2_scale = self.w1_scale_val, self.w2_scale_val
+        assert w1_scale is not None and w2_scale is not None
         # workspace2 holds the fp32 SiLU-and-mul output: at least
         # M * topk * max(N, K) bf16 values with N = 2 * inter. The kernel maps
         # topk_ids through expert_map and skips slots of other ranks' experts.
@@ -304,7 +318,7 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
             workspace2,
             w1,
             # Scales flattened per expert, as the emulation also reads them.
-            self.w1_scale_val.view(*w1.shape[:2], -1),
+            w1_scale.view(*w1.shape[:2], -1),
             w2,
-            self.w2_scale_val.view(*w2.shape[:2], -1),
+            w2_scale.view(*w2.shape[:2], -1),
         )

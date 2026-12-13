@@ -224,7 +224,9 @@ def _mxfp4_weights(E, rows, cols, gen):
     return w.cuda(), s.cuda()
 
 
-def _make_kernel(experts_cls, w4a4, E, s13, s2, top_k):
+def _make_kernel(experts_cls, w4a4, E, s13, s2, top_k, dims=None):
+    """The modular kernel of `experts_cls` for these weight scales; `dims`
+    (intermediate size, H) for scales flattened per expert."""
     from vllm.model_executor.layers.fused_moe import FusedMoEConfig
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import (
@@ -237,13 +239,13 @@ def _make_kernel(experts_cls, w4a4, E, s13, s2, top_k):
         make_mxfp4_moe_kernel,
     )
 
-    E_local, inter2, _ = s13.shape
+    inter, H = dims or (s13.size(1) // 2, s2.size(1))
     moe_config = FusedMoEConfig(
         num_experts=E,
         experts_per_token=top_k,
-        hidden_dim=s2.size(1),
-        intermediate_size=inter2 // 2,
-        num_local_experts=E_local,
+        hidden_dim=H,
+        intermediate_size=inter,
+        num_local_experts=s13.size(0),
         num_logical_experts=E,
         moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
         activation=MoEActivation.SILU,
@@ -289,7 +291,8 @@ def _run_moe(experts_cls, w4a4, x, topk_w, topk_ids, w13, s13, w2, s2, expert_ma
 
     E = s13.size(0) if expert_map is None else expert_map.numel()
     with set_current_vllm_config(VllmConfig()):
-        kernel = _make_kernel(experts_cls, w4a4, E, s13, s2, topk_ids.size(1))
+        dims = w13.size(1) // 2, 2 * w13.size(2)
+        kernel = _make_kernel(experts_cls, w4a4, E, s13, s2, topk_ids.size(1), dims)
         return _apply(kernel, x, topk_w, topk_ids, w13, w2, expert_map, E)
 
 
@@ -541,6 +544,7 @@ def test_rdna4_mxfp4_experts_extreme_e8m0_scales(
         ("strided_experts", 4),
         ("misaligned_x", 4),
         ("flat_scales", 4),
+        ("flat_scales", 65),
         ("strided_expert_map", 4),
         ("strided_topk_ids", 65),
     ],
