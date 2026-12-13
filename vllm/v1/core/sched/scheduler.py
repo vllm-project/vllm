@@ -1101,6 +1101,18 @@ class Scheduler(SchedulerInterface):
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
+        max_loras = self.lora_config.max_loras if self.lora_config else 0
+
+        def waiting_lora_blocked(request: Request) -> bool:
+            return (
+                request.lora_request is not None
+                and len(scheduled_loras) == max_loras
+                and request.lora_request.lora_int_id not in scheduled_loras
+            )
+
+        if self.lora_config and self.ec_connector is not None:
+            self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
+
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
@@ -1176,14 +1188,7 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 # Check that adding the request still respects the max_loras constraint.
-                if (
-                    self.lora_config
-                    and request.lora_request
-                    and (
-                        len(scheduled_loras) == self.lora_config.max_loras
-                        and request.lora_request.lora_int_id not in scheduled_loras
-                    )
-                ):
+                if self.lora_config and waiting_lora_blocked(request):
                     # Scheduling would exceed max_loras, skip.
                     skip_request(request_queue)
                     continue
@@ -1230,6 +1235,10 @@ class Scheduler(SchedulerInterface):
                         if request.skip_reading_external_kv:
                             ext_tokens, load_kv_async = 0, False
 
+                        if self.ec_connector is not None and request.mm_features:
+                            self.ec_connector.set_waiting_kv_lookup_blocked(
+                                request, ext_tokens is None
+                            )
                         if ext_tokens is None:
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
@@ -1800,6 +1809,9 @@ class Scheduler(SchedulerInterface):
                 req_to_new_blocks[req.request_id].get_block_ids(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
+                # Recomputing a failed KV load can roll a request back below them.
+                strip_computed_prompt_embeds=self.connector is None
+                or not self.recompute_kv_load_failures,
             )
             for req in scheduled_new_reqs
         ]
@@ -3239,15 +3251,17 @@ class Scheduler(SchedulerInterface):
         scheduled_encoder_inputs: dict[str, list[int]],
     ) -> dict[str, dict[int, MultiModalKwargsItem | None]]:
         # Installations (including resume/streaming) replace worker features.
-        # SHM descriptors follow the processor cache's separate ACK protocol;
-        # EngineCore cannot replay their resolved tensors.
+        # SHM descriptors and their aliases retain their worker-side payload;
+        # EngineCore cannot replay the resolved tensors.
         for new_request in new_requests:
             if not new_request.mm_features:
                 continue
             self._pending_encoder_input_ids[new_request.req_id] = {
                 i
                 for i, feature in enumerate(new_request.mm_features)
-                if feature.data is not None and "address" not in feature.data
+                if feature.data is not None
+                and "address" not in feature.data
+                and feature.shm_encoder_input_source is None
             }
 
         updates: dict[str, dict[int, MultiModalKwargsItem | None]] = {}
@@ -3260,11 +3274,13 @@ class Scheduler(SchedulerInterface):
             if not pending and not encoding:
                 continue
             for input_id in encoding:
-                data = request.mm_features[input_id].data
+                feature = request.mm_features[input_id]
+                data = feature.data
                 if (
                     input_id not in pending
                     and data is not None
                     and "address" not in data
+                    and feature.shm_encoder_input_source is None
                 ):
                     # A running request may rewind without being reinstalled.
                     updates.setdefault(req_id, {})[input_id] = data

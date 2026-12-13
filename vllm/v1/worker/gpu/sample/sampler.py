@@ -234,21 +234,22 @@ class Sampler:
         seq_lens_upper_bound_np: np.ndarray,
         skip_top_k_top_p: bool = False,
     ) -> torch.Tensor:
-        if not np.any(self.needs_logits_processing[idx_mapping_np]):
-            if not (
-                envs.VLLM_BATCH_INVARIANT
-                and self.logprobs_mode in PROCESSED_LOGPROBS_MODES
-            ):
-                return logits
-            # Other batches return FP32 here, and the logprob kernel sums
-            # FP32 and BF16 inputs in a different order.
-            return logits.float()
+        needs_processing = np.any(self.needs_logits_processing[idx_mapping_np])
+        if not needs_processing and not (
+            envs.VLLM_BATCH_INVARIANT and self.logprobs_mode in PROCESSED_LOGPROBS_MODES
+        ):
+            return logits
 
         # Copy logits to a new FP32 tensor. It must be contiguous even for one
-        # row: Triton specializes the sampling kernels on the row stride.
+        # row: Triton specializes the sampling kernels on the row stride. Under
+        # batch invariance, processed logprobs take this copy even when nothing
+        # is processed, since the logprob kernel sums FP32 and BF16 inputs in a
+        # different order.
         logits = torch.empty_like(
             logits, dtype=torch.float32, memory_format=torch.contiguous_format
         ).copy_(logits)
+        if not needs_processing:
+            return logits
 
         ctx = LogitsContext(
             expanded_idx_mapping=expanded_idx_mapping,
