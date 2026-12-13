@@ -4,11 +4,12 @@ import bisect
 import heapq
 from collections import OrderedDict
 from collections.abc import Iterator
-from typing import Generic, TypeVar
+from typing import Generic, TypeAlias, TypeVar
 
 from vllm.v1.kv_offload.base import OffloadKey
 
 _RankT = TypeVar("_RankT", int, tuple[int, int])
+_IndexEntry: TypeAlias = tuple[_RankT, OffloadKey]
 
 # Target sublist length of _SortedEntries; a sublist is split at twice this.
 _SUBLIST_LOAD = 512
@@ -25,14 +26,14 @@ class _SortedEntries(Generic[_RankT]):
     __slots__ = ("_len", "_lists", "_maxes")
 
     def __init__(self) -> None:
-        self._lists: list[list[tuple[_RankT, OffloadKey]]] = []
-        self._maxes: list[tuple[_RankT, OffloadKey]] = []
+        self._lists: list[list[_IndexEntry[_RankT]]] = []
+        self._maxes: list[_IndexEntry[_RankT]] = []
         self._len = 0
 
     def __len__(self) -> int:
         return self._len
 
-    def __iter__(self) -> Iterator[tuple[_RankT, OffloadKey]]:
+    def __iter__(self) -> Iterator[_IndexEntry[_RankT]]:
         for sublist in self._lists:
             yield from sublist
 
@@ -41,7 +42,7 @@ class _SortedEntries(Generic[_RankT]):
         self._maxes.clear()
         self._len = 0
 
-    def add(self, entry: tuple[_RankT, OffloadKey]) -> None:
+    def add(self, entry: _IndexEntry[_RankT]) -> None:
         lists, maxes = self._lists, self._maxes
         if not maxes:
             lists.append([entry])
@@ -64,7 +65,7 @@ class _SortedEntries(Generic[_RankT]):
             maxes.insert(i + 1, upper[-1])
         self._len += 1
 
-    def remove(self, entry: tuple[_RankT, OffloadKey]) -> None:
+    def remove(self, entry: _IndexEntry[_RankT]) -> None:
         lists, maxes = self._lists, self._maxes
         i = bisect.bisect_left(maxes, entry)
         if i == len(maxes):
@@ -114,7 +115,7 @@ class EvictionIndex(Generic[_RankT]):
         self.sorted_entries.add((rank, key))
         self.sorted_ranks[key] = rank
 
-    def __iter__(self) -> Iterator[tuple[_RankT, OffloadKey]]:
+    def __iter__(self) -> Iterator[_IndexEntry[_RankT]]:
         tail_entries = ((rank, key) for key, rank in self.tail.items())
         if not self.sorted_ranks:
             return tail_entries

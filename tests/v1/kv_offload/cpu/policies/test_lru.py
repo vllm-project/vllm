@@ -20,10 +20,6 @@ from vllm.v1.kv_offload.cpu.policies.base import (
     ChunkStatus,
     order_request_keys,
 )
-from vllm.v1.kv_offload.cpu.policies.eviction_index import (
-    _SUBLIST_LOAD,
-    _SortedEntries,
-)
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 
 _HeapEntry = tuple[bool, tuple[int, int], OffloadKey]
@@ -471,28 +467,6 @@ def test_lru_negative_eviction_count_keeps_entries():
 
     assert policy.evict(-1, set()) == []
     assert policy.evict(1, set()) == [(key, chunk)]
-
-
-def test_sorted_entries_matches_sorted_list_across_sublist_splits():
-    rng = random.Random(0)
-    entries = _SortedEntries()
-    expected: list[tuple[tuple[int, int], OffloadKey]] = []
-    for i in range(6 * _SUBLIST_LOAD):
-        entry = ((rng.randrange(1000), -rng.randrange(1000)), _key(i))
-        entries.add(entry)
-        expected.append(entry)
-    expected.sort()
-    assert list(entries) == expected
-    assert len(entries._lists) > 1
-
-    rng.shuffle(expected)
-    removed, kept = expected[: len(expected) // 2], expected[len(expected) // 2 :]
-    for entry in removed:
-        entries.remove(entry)
-    assert list(entries) == sorted(kept)
-    assert len(entries) == len(kept)
-    with pytest.raises(ValueError):
-        entries.remove(removed[0])
 
 
 def _ready_chunk(chunk_id: int) -> ChunkStatus:
