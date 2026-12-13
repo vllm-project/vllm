@@ -22,8 +22,6 @@ class FSOffloadingSpec(OffloadingSpec):
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
-        if self.preemptions_only:
-            raise ValueError("preemptions_only is not supported for FSOffloadingSpec")
         # Fail at startup, on the scheduler too, if the backend is unknown.
         FSWorkerFactory.get_worker_cls(self.extra_config)
         root_dir = self.extra_config.get("root_dir")

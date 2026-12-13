@@ -31,8 +31,8 @@ pytestmark = pytest.mark.cpu_test
 class _RecordingCPUManager(CPUOffloadingManager):
     """Real CPUOffloadingManager returning MockLoadStoreSpec for RequestRunner."""
 
-    def __init__(self, num_chunks: int, *, preemptions_only: bool = True):
-        super().__init__(num_chunks=num_chunks, preemptions_only=preemptions_only)
+    def __init__(self, num_chunks: int):
+        super().__init__(num_chunks=num_chunks)
         self.seen_store_triggers: list[StoreTrigger] = []
 
     def _get_load_store_spec(self, keys, chunks):
@@ -53,68 +53,88 @@ class _RecordingCPUManager(CPUOffloadingManager):
 def _attach_cpu_manager(
     runner: RequestRunner, *, num_chunks: int = 32
 ) -> _RecordingCPUManager:
-    manager = _RecordingCPUManager(num_chunks=num_chunks, preemptions_only=True)
+    manager = _RecordingCPUManager(num_chunks=num_chunks)
     runner.connector_scheduler.manager = manager
     return manager
 
 
-def test_cpu_spec_preemptions_only_config_and_prompt_only_default():
+def test_store_trigger_config_and_prompt_only_default(tmp_path):
     spec_default = CPUOffloadingSpec(
+        make_offloading_config(cpu_bytes_to_use=1024 * 1024)
+    )
+    assert spec_default.store_triggers == (StoreTrigger.ON_COMPUTE,)
+    assert spec_default.offload_prompt_only is True
+
+    spec_preempt = CPUOffloadingSpec(
         make_offloading_config(
             cpu_bytes_to_use=1024 * 1024,
-            extra_config={"preemptions_only": True},
+            extra_config={"store_trigger": " ON_PREEMPTION "},
         )
     )
-    assert spec_default.preemptions_only is True
-    assert spec_default.offload_prompt_only is False
-    manager = spec_default.get_manager()
-    assert isinstance(manager, CPUOffloadingManager)
-    assert manager._preemptions_only is True
+    assert spec_preempt.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    assert spec_preempt.offload_prompt_only is False
 
     spec_prompt_only = CPUOffloadingSpec(
         make_offloading_config(
             cpu_bytes_to_use=1024 * 1024,
-            extra_config={"preemptions_only": True, "offload_prompt_only": True},
+            extra_config={
+                "store_trigger": "on_preemption",
+                "offload_prompt_only": True,
+            },
         )
     )
-    assert spec_prompt_only.preemptions_only is True
+    assert spec_prompt_only.store_triggers == (StoreTrigger.ON_PREEMPTION,)
     assert spec_prompt_only.offload_prompt_only is True
 
-
-def test_unsupported_specs_reject_preemptions_only(tmp_path):
-    with pytest.raises(
-        ValueError, match="preemptions_only is not supported for TieringOffloadingSpec"
-    ):
-        TieringOffloadingSpec(
-            make_offloading_config(
-                spec_name="TieringOffloadingSpec",
-                cpu_bytes_to_use=1024 * 1024,
-                extra_config={"preemptions_only": True},
-            )
+    # Built-in specs inherit store_trigger parsing from OffloadingSpec.
+    tiering_spec = TieringOffloadingSpec(
+        make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=1024 * 1024,
+            extra_config={"store_trigger": "on_preemption"},
         )
+    )
+    assert tiering_spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    assert tiering_spec.offload_prompt_only is False
 
-    with pytest.raises(
-        ValueError, match="preemptions_only is not supported for FSOffloadingSpec"
-    ):
-        FSOffloadingSpec(
+    fs_spec = FSOffloadingSpec(
+        make_offloading_config(
+            spec_name="FSOffloadingSpec",
+            cpu_bytes_to_use=None,
+            extra_config={
+                "root_dir": str(tmp_path),
+                "store_trigger": "on_preemption",
+            },
+        )
+    )
+    assert fs_spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    assert fs_spec.offload_prompt_only is False
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["on_handoff", "on_overwrite", "unknown", 123, StoreTrigger.ON_HANDOFF],
+)
+def test_store_trigger_rejects_invalid_values(bad_value):
+    with pytest.raises(ValueError, match="store_trigger"):
+        CPUOffloadingSpec(
             make_offloading_config(
-                spec_name="FSOffloadingSpec",
-                cpu_bytes_to_use=None,
-                extra_config={"root_dir": str(tmp_path), "preemptions_only": True},
+                cpu_bytes_to_use=1024 * 1024,
+                extra_config={"store_trigger": bad_value},
             )
         )
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_preemptions_only_end_to_end_spill_restrict_fresh_and_reload(
+def test_on_preemption_store_trigger_spill_reload_and_prefix_reuse(
     request_runner,
     async_scheduling: bool,
 ):
-    """End-to-end with real CPUOffloadingManager:
+    """End-to-end with unmodified CPUOffloadingManager:
     - zero stores during normal prefill & decode;
     - preemption spills prompt + decode chunks with ON_PREEMPTION and flushes;
-    - fresh request with the same prefix gets MISS from CPUOffloadingManager;
-    - preempted request reloads all spilled chunks on resume.
+    - preempted request reloads all spilled chunks on resume;
+    - a subsequent fresh request with a matching prefix reuses those CPU chunks.
     """
     block_size = 4
     blocks_per_chunk = 2
@@ -125,7 +145,7 @@ def test_preemptions_only_end_to_end_spill_restrict_fresh_and_reload(
         num_gpu_blocks=100,
         async_scheduling=async_scheduling,
         blocks_per_chunk=blocks_per_chunk,
-        extra_config_overrides={"preemptions_only": True},
+        extra_config_overrides={"store_trigger": "on_preemption"},
     )
     cpu_manager = _attach_cpu_manager(runner, num_chunks=16)
     free_q = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
@@ -148,9 +168,8 @@ def test_preemptions_only_end_to_end_spill_restrict_fresh_and_reload(
     )
     assert cpu_manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
 
-    # Step 3: restore GPU blocks, clear GPU prefix cache, and submit a fresh
-    # request with the same prefix while req_0 waits behind it -> fresh req
-    # cannot load req_0's spilled chunks; req_0 reloads all 3 chunks.
+    # Step 3: restore GPU blocks and clear GPU prefix cache -> preempted req
+    # reloads all 3 chunks (prompt + decode) from CPU and finishes.
     free_q.num_free_blocks = saved_free
     assert runner.scheduler.reset_prefix_cache()
     runner.run(
@@ -159,13 +178,13 @@ def test_preemptions_only_end_to_end_spill_restrict_fresh_and_reload(
         expected_stored=(),
     )
 
-    # Clear GPU prefix cache again: CPU still holds req_0's chunks in LRU,
-    # but a fresh request with the identical prefix must get MISS.
+    # Step 4: clear GPU prefix cache again -> CPU hits serve any subsequent
+    # request with a matching prefix, not only preempted ones.
     assert runner.scheduler.reset_prefix_cache()
     runner.new_request(token_ids=prefix + [9])
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
-        expected_loaded=(),
+        expected_loaded=(0, 1, 2, 3),
         expected_stored=(),
     )
 
@@ -184,7 +203,7 @@ def test_double_preemption_reuses_resident_chunks_and_spills_only_delta(
         num_gpu_blocks=100,
         async_scheduling=False,
         blocks_per_chunk=blocks_per_chunk,
-        extra_config_overrides={"preemptions_only": True},
+        extra_config_overrides={"store_trigger": "on_preemption"},
     )
     _attach_cpu_manager(runner, num_chunks=16)
     free_q = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
@@ -238,7 +257,7 @@ def test_preemption_partial_cpu_capacity_stores_earliest_prefix(request_runner):
         num_gpu_blocks=100,
         async_scheduling=False,
         blocks_per_chunk=blocks_per_chunk,
-        extra_config_overrides={"preemptions_only": True},
+        extra_config_overrides={"store_trigger": "on_preemption"},
     )
     # Only 2 CPU chunks available, while the request has 3 computed chunks.
     _attach_cpu_manager(runner, num_chunks=2)
@@ -276,7 +295,7 @@ def test_preempt_after_rejected_spec_draft_never_stores_uncommitted_kv(
         async_scheduling=False,
         speculative_config=SpeculativeConfig(model="ngram", num_speculative_tokens=1),
         extra_config_overrides={
-            "preemptions_only": True,
+            "store_trigger": "on_preemption",
             "offload_prompt_only": prompt_only,
         },
     )
@@ -339,7 +358,7 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
         num_gpu_blocks=25,
         async_scheduling=False,
         kv_cache_groups=kv_cache_groups,
-        extra_config_overrides={"preemptions_only": True},
+        extra_config_overrides={"store_trigger": "on_preemption"},
     )
     cpu_manager = _attach_cpu_manager(runner, num_chunks=32)
 
@@ -413,9 +432,9 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
     assert all(cpu_manager.lookup(k, req2_ctx).name == "HIT" for k in keys_stored)
 
 
-def test_preemptions_only_rejects_mamba_prefix_caching_group(request_runner):
+def test_on_preemption_rejects_mamba_prefix_caching_group(request_runner):
     """Mamba prefix-caching groups rely on transient CoW hand-offs and reject
-    preemptions_only explicitly."""
+    store_trigger='on_preemption' explicitly."""
     block_size = 4
     kv_cache_groups = [
         make_kv_cache_group(
@@ -439,12 +458,12 @@ def test_preemptions_only_rejects_mamba_prefix_caching_group(request_runner):
     ]
     with pytest.raises(
         ValueError,
-        match="preemptions_only is not supported for models with Mamba",
+        match="store_trigger='on_preemption' is not supported for models with Mamba",
     ):
         request_runner(
             block_size=block_size,
             num_gpu_blocks=32,
             async_scheduling=False,
             kv_cache_groups=kv_cache_groups,
-            extra_config_overrides={"preemptions_only": True},
+            extra_config_overrides={"store_trigger": "on_preemption"},
         )

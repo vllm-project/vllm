@@ -73,6 +73,11 @@ logger = init_logger(__name__)
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
 
+_STORE_HANDLER_CLASSES: dict[StoreTrigger, type[StoreTriggerHandler]] = {
+    StoreTrigger.ON_COMPUTE: OnComputeStoreHandler,
+    StoreTrigger.ON_PREEMPTION: OnPreemptionStoreHandler,
+}
+
 
 @dataclass(slots=True)
 class _LookupProbe:
@@ -324,12 +329,13 @@ class OffloadingConnectorScheduler:
         )
 
         handler_classes: list[type[StoreTriggerHandler]] = []
-        if self.config.preemptions_only:
-            handler_classes.append(OnPreemptionStoreHandler)
-        else:
-            if self.config.supports_handoff:
-                handler_classes.append(OnHandoffStoreHandler)
-            handler_classes.append(OnComputeStoreHandler)
+        if self.config.supports_handoff:
+            handler_classes.append(OnHandoffStoreHandler)
+        for trigger in self.config.store_triggers:
+            handler_cls = _STORE_HANDLER_CLASSES.get(trigger)
+            if handler_cls is None:
+                raise ValueError(f"Unsupported store trigger: {trigger!r}")
+            handler_classes.append(handler_cls)
         self._store_handlers: dict[StoreTrigger, StoreTriggerHandler] = {
             handler_cls.trigger: handler_cls(self.config, self._events_tracker)
             for handler_cls in handler_classes

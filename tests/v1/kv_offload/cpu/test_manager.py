@@ -17,7 +17,6 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
-    ScheduleEndContext,
     StepEndContext,
     StoreTrigger,
     make_offload_key,
@@ -55,7 +54,6 @@ def make_cpu_manager(
     enable_events: bool = False,
     store_threshold: int = 0,
     max_tracker_size: int = 64_000,
-    preemptions_only: bool = False,
 ) -> CPUOffloadingManager:
     return CPUOffloadingManager(
         num_chunks=num_chunks,
@@ -64,7 +62,6 @@ def make_cpu_manager(
         enable_events=enable_events,
         store_threshold=store_threshold,
         max_tracker_size=max_tracker_size,
-        preemptions_only=preemptions_only,
     )
 
 
@@ -3232,101 +3229,3 @@ def test_store_trigger_and_success_are_keyword_only():
             keys, _EMPTY_REQ_CTX, StoreTrigger.ON_COMPUTE
         )
     manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
-
-
-@pytest.mark.parametrize("trigger", [StoreTrigger.ON_COMPUTE, StoreTrigger.ON_HANDOFF])
-def test_preemptions_only_skips_non_preemption_stores(trigger: StoreTrigger):
-    manager = make_cpu_manager(num_chunks=4, preemptions_only=True)
-    ctx = make_req_context("req-1")
-    keys = to_keys([1, 2])
-
-    output = manager.prepare_store(keys, ctx, trigger=trigger)
-    assert output is not None
-    assert output.keys_to_store == []
-    assert output.evicted_keys == []
-    assert manager.get_num_available_chunks() == 4
-
-
-def test_preemptions_only_restricts_loads_to_preempted_requests():
-    manager = make_cpu_manager(num_chunks=4, preemptions_only=True)
-    preempted_ctx = make_req_context("req-preempted")
-    fresh_ctx = make_req_context("req-fresh")
-    keys = to_keys([1, 2])
-
-    manager.on_new_request(preempted_ctx)
-    manager.on_new_request(fresh_ctx)
-
-    store_out = manager.prepare_store(
-        keys, preempted_ctx, trigger=StoreTrigger.ON_PREEMPTION
-    )
-    assert store_out is not None
-    assert store_out.keys_to_store == keys
-    manager.complete_store(keys, preempted_ctx, trigger=StoreTrigger.ON_PREEMPTION)
-    manager.on_schedule_end(
-        ScheduleEndContext(
-            new_req_ids=(),
-            preempted_req_ids=(preempted_ctx.req_id,),
-            live_plan_req_ids=(),
-        )
-    )
-
-    # Fresh request cannot load preemption-spilled chunks.
-    assert manager.lookup(keys[0], fresh_ctx) is LookupResult.MISS
-    assert manager.commit_hits(keys, fresh_ctx) is None
-
-    # Preempted request can look up, commit, and load its chunks.
-    assert manager.lookup(keys[0], preempted_ctx) is LookupResult.HIT
-    assert manager.commit_hits(keys, preempted_ctx) == dict.fromkeys(
-        keys, CacheHitSource.HOST
-    )
-    load_spec = manager.prepare_load(keys, preempted_ctx)
-    verify_load_output(load_spec, [0, 1])
-    manager.complete_load(keys, preempted_ctx)
-
-    # Finishing clears eligibility; reusing the same req_id cannot load either.
-    manager.on_request_finished(preempted_ctx)
-    assert manager.lookup(keys[0], preempted_ctx) is LookupResult.MISS
-    # Same-step on_schedule_end after finish must not re-add the finished req.
-    manager.on_schedule_end(
-        ScheduleEndContext(
-            new_req_ids=(),
-            preempted_req_ids=(preempted_ctx.req_id,),
-            live_plan_req_ids=(),
-        )
-    )
-    assert manager.lookup(keys[0], preempted_ctx) is LookupResult.MISS
-
-
-def test_preemptions_only_clears_eligibility_on_new_request_and_reset_cache():
-    manager = make_cpu_manager(num_chunks=4, preemptions_only=True)
-    ctx = make_req_context("req-1")
-    keys = to_keys([1])
-
-    manager.on_new_request(ctx)
-    store_out = manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_PREEMPTION)
-    assert store_out is not None
-    manager.complete_store(keys, ctx, trigger=StoreTrigger.ON_PREEMPTION)
-    manager.on_schedule_end(
-        ScheduleEndContext(
-            new_req_ids=(),
-            preempted_req_ids=(ctx.req_id,),
-            live_plan_req_ids=(),
-        )
-    )
-    assert manager.lookup(keys[0], ctx) is LookupResult.HIT
-
-    # Re-registering the same req_id as a new request resets eligibility.
-    manager.on_new_request(ctx)
-    assert manager.lookup(keys[0], ctx) is LookupResult.MISS
-
-    # Re-mark preempted, then reset_cache() clears both chunks and eligibility.
-    manager.on_schedule_end(
-        ScheduleEndContext(
-            new_req_ids=(),
-            preempted_req_ids=(ctx.req_id,),
-            live_plan_req_ids=(),
-        )
-    )
-    assert manager.lookup(keys[0], ctx) is LookupResult.HIT
-    manager.reset_cache()
-    assert manager.lookup(keys[0], ctx) is LookupResult.MISS
