@@ -79,7 +79,7 @@ class RouteShape:
 
     @property
     def tp4_tuned(self) -> bool:
-        """The TP4 tuned build (``layer.MonoBuild.tp4_tuned``)."""
+        """The TP4 tuned build (`layer.MonoBuild.tp4_tuned`)."""
         return self.tuned and self.tp == 4
 
     @property

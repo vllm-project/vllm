@@ -39,6 +39,8 @@ ids, so the GPU cannot hang forever.
 The mailbox protocol is the one of `draft_head.py`.
 """
 
+from typing import cast
+
 import torch
 import torch.distributed as dist
 
@@ -365,7 +367,7 @@ class MergedHead:
         self._warm: set = set()
         self.splits = triton.cdiv(local_cols, SPLIT)
         self.peer = PeerBuffer(tp * ROWCAP * self.splits * 8, group, rank, tp, device)
-        self.mail = self.peer.bytes.view(torch.int64)
+        self.mail = cast(torch.Tensor, self.peer.bytes).view(torch.int64)
         self.addresses = (self.peer.addresses.tolist() + [0] * MAX_PEERS)[:MAX_PEERS]
         self.mail.zero_()
         self.error = torch.zeros(1, dtype=torch.int32, device=device)

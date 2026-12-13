@@ -16,6 +16,7 @@ the epochs agree across ranks.
 
 import functools
 from dataclasses import dataclass
+from typing import cast
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -104,12 +105,12 @@ def _reread_cached(body):
         mods = (moe, stages_gemv)
         saved = [m.CM_NT for m in mods]
         for m in mods:
-            m.CM_NT = 0
+            vars(m)["CM_NT"] = 0
         try:
             return body(key, *args, **kwargs)
         finally:
             for m, nt in zip(mods, saved):
-                m.CM_NT = nt
+                vars(m)["CM_NT"] = nt
 
     return run
 
@@ -358,7 +359,7 @@ def dense_bytes(tp: int) -> int:
 
 def peer_alloc_bytes(tp: int) -> int:
     """The runner's peer buffer: both parities' tagged halves, then at TP4 each
-    parity's tag-free ATTN and FFN regions (``dense_shift``)."""
+    parity's tag-free ATTN and FFN regions (`dense_shift`)."""
     return 2 * peer_half_bytes(tp) + (4 * dense_bytes(tp) if tp == 4 else 0)
 
 
@@ -525,7 +526,7 @@ def _k1_body(
         # K1's seam chain (slice -> gate -> norm) on the same dual zone
         _enable_dual(amb, layout, scratch, bid, only=("lin", "pmix"))
         if const_expr(_dual_offs(layout) is not None and "qkvp" in c):
-            zone, local = amb.dual[0], amb.dual[1]
+            zone, local = cast(tuple, amb.dual)[:2]
             for r in ("qkvp", "qrdy", "fxrdy"):
                 if const_expr(DUAL_SRC.get(r, r) in c):
                     c[DUAL_SRC.get(r, r)] = DualBase(zone, local, _dual_offs(layout)[r])
@@ -833,7 +834,7 @@ def build_mono_k1(key: MonoBuild):
 
 @traced
 def put_xtag(c, t, col, ys, live):
-    """The normed row's 8 values also as tagged bf16 pairs (``moe.stage_router``
+    """The normed row's 8 values also as tagged bf16 pairs (`moe.stage_router`
     polls them instead of the row's flag and a load)."""
     if live:
         c["put_bf"](c["xtag"], t * HIDDEN + col, ys[0:4])
@@ -1232,7 +1233,7 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
         _enable_dual(dmb, layout, scratch, fx.block_idx.x, only=())
         for r in ("srdy", "crdy", "ardy"):
             if const_expr(r in c):
-                c[r] = DualBase(dmb.dual[0], dmb.dual[1], _dual_offs(layout)[r])
+                c[r] = DualBase(*cast(tuple, dmb.dual)[:2], _dual_offs(layout)[r])
 
     if const_expr(key.dense_seam):
         dshift = dense_shift(tp, ep)

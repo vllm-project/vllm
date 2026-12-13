@@ -501,7 +501,7 @@ def _shift_won(won, lists, pad, keep):
 @traced
 def stage_route_wide(c, t):
     """`stage_route_wave`, its elementwise part (logit sums, scores, bias, NaN
-    guards: an expert a thread) over the CTA's waves through LDS ``red``,
+    guards: an expert a thread) over the CTA's waves through LDS `red`,
     then the same per-lane sort and picks on wave 0. Every value is computed
     by the same expressions as there, so the picks, weights and their order
     are the same bits. A round's winner lane is the ballot's lowest lane (the

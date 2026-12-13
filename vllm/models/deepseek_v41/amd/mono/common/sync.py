@@ -8,6 +8,7 @@ between GPUs (system scope), every address a named region (`Addr`)."""
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import cast
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -130,9 +131,10 @@ class Mailbox:
         if const_expr(x0 is None):
             bo.buffer_store(vec, rsrc(a.value), w, cache_modifier=cm)
         else:
+            dual = cast(tuple, self.dual)  # set whenever `x0` is not None
             for c in range_constexpr(2):
                 bo.buffer_store(
-                    vec, rsrc(self.dual[0]), self._didx(x0, w, c), cache_modifier=cm
+                    vec, rsrc(dual[0]), self._didx(x0, w, c), cache_modifier=cm
                 )
 
     def put(self, a, i, v):
@@ -190,8 +192,9 @@ class Mailbox:
                 if const_expr(x0 is None):
                     rs_, at_ = rsrc(b), fx.Int32(i) * 2
                 else:
-                    rs_ = rsrc(self.dual[0])
-                    at_ = self._didx(x0, fx.Int32(i) * 2, self.dual[1])
+                    dual = cast(tuple, self.dual)  # set whenever `x0` is not None
+                    rs_ = rsrc(dual[0])
+                    at_ = self._didx(x0, fx.Int32(i) * 2, dual[1])
                 w = fx.Vector(
                     bo.buffer_load(
                         rs_,

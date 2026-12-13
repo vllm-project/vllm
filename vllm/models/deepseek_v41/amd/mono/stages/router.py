@@ -15,6 +15,8 @@ a token tile a CTA too, which the order allows: a CTA alone cannot read a
 tile, or every token's x, fast enough.
 """
 
+from typing import cast
+
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, range_constexpr
@@ -67,7 +69,7 @@ def router_x_loads(x, part, s, lane, wave, x_cm=0, t0=0, tagged=None):
     if const_expr(not isinstance(t0, int) or t0 != 0):
         tok = tok + t0
     if const_expr(tagged is not None):
-        poll, region = tagged
+        poll, region = cast(tuple, tagged)
         k0s = _k0s(part, lane, wave)
         got = poll(
             [
