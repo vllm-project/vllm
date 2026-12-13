@@ -113,6 +113,10 @@ SM121_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     (151936, 5120): {
         1: SkinnyGemmConfig(1, 256, 1, vector_width=4, static_k=5120),
     },
+    # Qwen3.5-9B fused q(+gate)/k/v projection.
+    (10240, 4096): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=4, static_k=4096),
+    },
     # Qwen3.5-9B LM head. Qwen3.5-4B and smaller tie the LM head to the input
     # embeddings, which do not take the skinny GEMM, so they have no entries.
     (248320, 4096): {
