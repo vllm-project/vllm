@@ -554,6 +554,7 @@ class CohereServingChatV2(OpenAIServingChat):
         request: CohereChatV2Request,
         openai_messages: list[dict[str, Any]],
     ) -> ChatCompletionRequest:
+        thinking = request.thinking
         return ChatCompletionRequest(
             model=request.model,
             messages=openai_messages,
@@ -571,6 +572,11 @@ class CohereServingChatV2(OpenAIServingChat):
             # Cohere logprob items carry token ids alongside the logprobs.
             return_token_ids=request.logprobs,
             priority=request.priority or 0,
+            thinking_token_budget=(
+                thinking.token_budget
+                if thinking is not None and thinking.type == "enabled"
+                else None
+            ),
             kv_transfer_params=request.kv_transfer_params,
             chat_template_kwargs=request.chat_template_kwargs,
         )
