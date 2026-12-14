@@ -141,7 +141,11 @@ def make_experts(data):
     return MarlinExperts(config, quant)
 
 
-@pytest.mark.parametrize("tokens", [4, 65], ids=["two_kernel", "one_shot"])
+@pytest.mark.parametrize(
+    "tokens",
+    [4, FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS + 1],
+    ids=["two_kernel", "one_shot"],
+)
 @pytest.mark.parametrize("with_lora", [False, True], ids=["base", "adapter"])
 @pytest.mark.parametrize("normalize", [False, True], ids=["plain", "norm"])
 @torch.inference_mode()
@@ -151,7 +155,6 @@ def test_marlin_lora_precedes_expert_norm(
     assert torch.cuda.is_available()
     assert torch.cuda.get_device_capability() >= (8, 0)
     assert not envs.VLLM_BATCH_INVARIANT
-    assert FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS == 64
     assert check_marlin_supported(scalar_types.uint4b8, GROUP_SIZE)
     data = make_inputs(tokens, "cuda")
     experts = make_experts(data)
