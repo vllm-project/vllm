@@ -192,7 +192,7 @@ def run_eviction_and_cross_tp_restart_promotion(
         with manager1.lock:
             assert [primary1.lookup(k, probe_ctx) for k in target_keys] == [
                 LookupResult.MISS
-            ] * 2
+            ] * len(target_keys)
             manager1.on_new_request(probe_ctx)
         _lookup_and_promote(manager1, target_keys, probe_ctx)
         with manager1.lock:
@@ -211,7 +211,7 @@ def run_eviction_and_cross_tp_restart_promotion(
         with manager2.lock:
             assert [primary2.lookup(k, restart_ctx) for k in target_keys] == [
                 LookupResult.MISS
-            ] * 2
+            ] * len(target_keys)
             manager2.on_new_request(restart_ctx)
         _lookup_and_promote(manager2, target_keys, restart_ctx)
         with manager2.lock:

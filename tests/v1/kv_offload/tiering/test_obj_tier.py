@@ -195,13 +195,11 @@ class MockNixlAgent:
         self.backends: dict[str, dict[str, str]] = {}
         self._shared_objects = shared_objects
         self._stored_obj_keys: set[str] = set()
-        self._dram_blocks: list[tuple[int, int, int]] = []
         # handle_id -> (op, dram_blocks, local_indices, [obj_keys])
         self._pending: dict[
             int, tuple[str, list[tuple[int, int, int]], list[int], list[str]]
         ] = {}
         self._handle_counter = 0
-        self._last_obj_keys: list[str] = []
         self.created_backends: list[tuple[str, dict[str, str]]] = []
         # Bind default implementations as instance attributes.
         self.register_memory = self._register_memory
@@ -214,28 +212,21 @@ class MockNixlAgent:
         self.backends[backend_type] = params
 
     def _register_memory(self, descs, mem_type=None, backends=None):
-        mock = MagicMock()
-        trimmed = MagicMock()
-        mock.trim.return_value = trimmed
         # Capture obj_keys from OBJ 4-tuples: (addr, len, dev_id, obj_key)
-        if mem_type == "OBJ" and descs:
-            obj_keys = [d[3] for d in descs if d[3]]
-            self._last_obj_keys = obj_keys
-            trimmed._obj_keys = [d[3] for d in descs]
-        return mock
+        trimmed = (
+            SimpleNamespace(_obj_keys=[d[3] for d in descs])
+            if mem_type == "OBJ"
+            else SimpleNamespace()
+        )
+        return SimpleNamespace(trim=lambda: trimmed)
 
     def deregister_memory(self, desc):
         pass
 
     def prep_xfer_dlist(self, agent_name, descs, mem_type=None, backends=None):
-        handle = MagicMock()
         if mem_type == "DRAM":
-            blocks = list(descs)
-            self._dram_blocks = blocks
-            handle._dram_blocks = blocks
-        elif hasattr(descs, "_obj_keys"):
-            handle._obj_keys = list(descs._obj_keys)
-        return handle
+            return SimpleNamespace(_dram_blocks=list(descs))
+        return SimpleNamespace(_obj_keys=list(descs._obj_keys))
 
     def _make_prepped_xfer(
         self,
@@ -248,14 +239,12 @@ class MockNixlAgent:
         backends=None,
         skip_desc_merge=False,
     ):
-        handle = MagicMock()
-        handle._id = self._handle_counter
+        handle = SimpleNamespace(_id=self._handle_counter)
         local_idxs = [int(i) for i in local_indices]
         remote_idxs = [int(i) for i in remote_indices]
         assert len(local_idxs) == len(remote_idxs)
-        remote_obj_keys = getattr(remote_handle, "_obj_keys", self._last_obj_keys)
-        obj_keys = [remote_obj_keys[i] for i in remote_idxs]
-        dram_blocks = getattr(local_handle, "_dram_blocks", self._dram_blocks)
+        obj_keys = [remote_handle._obj_keys[i] for i in remote_idxs]
+        dram_blocks = local_handle._dram_blocks
         self._pending[self._handle_counter] = (op, dram_blocks, local_idxs, obj_keys)
         self._handle_counter += 1
         return handle
@@ -1548,14 +1537,12 @@ def test_obj_tier_cross_tp_canonical_round_trip(make_tier, writer_tp, reader_tp)
     assert torch.equal(reader_tensor[[3, 2]], expected)
 
 
-def test_obj_tier_isolates_direct_head_sharded_and_incompatible_layouts(make_tier):
+def test_obj_tier_direct_head_sharded_misses_across_tp_sizes(make_tier):
     """Direct head-sharded object-store blocks hit at the same TP size and miss
-    across TP sizes; canonical blocks isolate direct and incompatible layouts."""
+    at another TP size, and never collide with canonical namespaces."""
     direct_tp1_spec = _gqa_obj_spec(1, canonical=False)
     direct_tp2_spec = _gqa_obj_spec(2, canonical=False)
-    canon_tp1_nhd = _gqa_obj_spec(1, canonical=True, layout="LBNHC")
-    canon_tp2_nhd = _gqa_obj_spec(2, canonical=True, layout="LBNHC")
-    canon_tp2_hnd = _gqa_obj_spec(2, canonical=True, layout="LBHNC")
+    canon_tp1_spec = _gqa_obj_spec(1, canonical=True)
     chunk_bytes = direct_tp1_spec.kv_bytes_per_chunk
     assert direct_tp2_spec.kv_bytes_per_chunk == chunk_bytes
 
@@ -1601,19 +1588,41 @@ def test_obj_tier_isolates_direct_head_sharded_and_incompatible_layouts(make_tie
         ),
         shared_objects=shared_objects,
     )
+    canon_reader, _ = make_tier(
+        offloading_spec=canon_tp1_spec,
+        primary_kv_view=memoryview(
+            torch.zeros((4, chunk_bytes), dtype=torch.uint8).numpy()
+        ),
+        shared_objects=shared_objects,
+    )
+    assert direct_tp2._file_mapper.base_path != direct_writer._file_mapper.base_path
+    assert direct_tp2._file_mapper.get_run_config()["tp_size"] == 2
+    assert lookup_and_wait(direct_tp2, keys) == [LookupResult.MISS] * 2
+    assert canon_reader._file_mapper.base_path != direct_writer._file_mapper.base_path
+    assert lookup_and_wait(canon_reader, keys) == [LookupResult.MISS] * 2
+
+
+def test_obj_tier_canonical_isolates_incompatible_kv_layouts(make_tier):
+    """Canonical object-store blocks hit across TP for the same layout family
+    and miss when the KV cache layout family differs (NHD vs HND)."""
+    canon_tp1_nhd = _gqa_obj_spec(1, canonical=True, layout="LBNHC")
+    canon_tp2_nhd = _gqa_obj_spec(2, canonical=True, layout="LBNHC")
+    canon_tp2_hnd = _gqa_obj_spec(2, canonical=True, layout="LBHNC")
+    chunk_bytes = canon_tp1_nhd.kv_bytes_per_chunk
+
+    shared_objects: dict[str, bytes] = {}
+    keys = [key(62), key(63)]
+    canon_payload = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    canon_payload = ((canon_payload % 239) + 11).to(torch.uint8)
+
     canon_writer_tensor = torch.zeros((4, chunk_bytes), dtype=torch.uint8)
+    canon_writer_tensor[:2] = canon_payload
     canon_writer, _ = make_tier(
         offloading_spec=canon_tp1_nhd,
         primary_kv_view=memoryview(canon_writer_tensor.numpy()),
         shared_objects=shared_objects,
     )
-    assert lookup_and_wait(direct_tp2, keys) == [LookupResult.MISS] * 2
-    assert lookup_and_wait(canon_writer, keys) == [LookupResult.MISS] * 2
-
-    # Write canonical NHD at TP=1: TP=2 NHD hits, TP=2 HND misses.
-    canon_payload = ((direct_payload.to(torch.int64) + 19) % 251).to(torch.uint8)
-    canon_writer_tensor[:2] = canon_payload
-    canon_writer.submit_store(make_job(3, keys, [0, 1]))
+    canon_writer.submit_store(make_job(1, keys, [0, 1]))
     results = drain(canon_writer)
     assert len(results) == 1 and results[0].success
     for k, row in zip(keys, canon_payload, strict=True):
@@ -1636,10 +1645,19 @@ def test_obj_tier_isolates_direct_head_sharded_and_incompatible_layouts(make_tie
         shared_objects=shared_objects,
     )
     assert lookup_and_wait(canon_nhd_reader, keys) == [LookupResult.HIT] * 2
-    canon_nhd_reader.submit_load(make_job(4, keys, [1, 0]))
+    canon_nhd_reader.submit_load(make_job(2, keys, [1, 0]))
     results = drain(canon_nhd_reader)
     assert len(results) == 1 and results[0].success
     assert torch.equal(canon_nhd_tensor[[1, 0]], canon_payload)
+
+    assert (
+        canon_hnd_reader._file_mapper.base_path
+        != canon_nhd_reader._file_mapper.base_path
+    )
+    assert (
+        canon_hnd_reader._file_mapper.fields["canonical_format"]
+        != canon_nhd_reader._file_mapper.fields["canonical_format"]
+    )
     assert lookup_and_wait(canon_hnd_reader, keys) == [LookupResult.MISS] * 2
 
 
