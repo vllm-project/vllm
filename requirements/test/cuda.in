@@ -1,3 +1,6 @@
+# Note: requirements/test/cuda.txt is compiled with `-c requirements/release/cuda.txt`.
+# Shared runtime pins (e.g. transformers, grpcio) and runtime transitive GHSA
+# floors must be updated in requirements/release/cuda.in as well.
 -r ../common.txt
 
 # testing

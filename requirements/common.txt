@@ -4,6 +4,7 @@ psutil
 sentencepiece  # Required for LLaMA tokenizer.
 numpy
 requests >= 2.33.0
+urllib3 >= 2.8.0  # split_zmq_path requires urllib3 >= 2 for port 0 (#72367); GHSA floor
 certifi >= 2026.10.19
 tqdm
 blake3

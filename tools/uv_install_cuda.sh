@@ -12,10 +12,12 @@
 #   index_base_url  PyTorch wheel index, e.g. https://download.pytorch.org/whl
 #   what            passed to `uv pip install`: wheel files, or -r <file>
 #
-# uv searches --extra-index-url before --index-url, so the CUDA-specific
-# PyTorch index goes in --extra-index-url to be searched first. With
-# unsafe-first-match, PyTorch packages then come from that index rather
-# than PyPI's default CUDA build.
+# Scope PyTorch's CUDA index strictly to PyTorch ecosystem packages via
+# --torch-backend so non-PyTorch deps (e.g. urllib3) always resolve from
+# PyPI rather than stale mirrors on download.pytorch.org (#72367).
+# On locked release/CI images (/etc/vllm-release-locked), runtime dependencies
+# were already hash-verified in vllm-runtime-base, so install wheels with
+# --no-deps to prevent shifting locked package versions.
 set -euo pipefail
 
 torch_nightly=$1
@@ -25,6 +27,7 @@ shift 3
 cuda_tag="cu$(echo "${cuda_version}" | cut -d. -f1,2 | tr -d '.')"
 
 if [ "${torch_nightly}" = "1" ]; then
+    rm -f /etc/vllm-release-locked
     # uv only warns on an empty -r file, which would leave torch unpinned.
     test -s torch_lib_versions.txt || {
         echo "torch_lib_versions.txt is missing or empty; nightly torch would be unpinned" >&2
@@ -35,9 +38,13 @@ if [ "${torch_nightly}" = "1" ]; then
         --index-url "${nightly_index}"
     uv pip install --system "$@" --verbose \
         --extra-index-url "${nightly_index}"
+elif [ -f /etc/vllm-release-locked ]; then
+    uv pip install --system --no-deps "$@" --verbose
 else
-    uv pip install --system "$@" --verbose \
-        --index-url https://pypi.org/simple \
-        --extra-index-url "${index_base_url}/${cuda_tag}" \
-        --index-strategy unsafe-first-match
+    if [ "${index_base_url}" = "https://download.pytorch.org/whl" ]; then
+        torch_index_args=(--torch-backend="${cuda_tag}")
+    else
+        torch_index_args=(--extra-index-url "${index_base_url}/${cuda_tag}")
+    fi
+    uv pip install --system "$@" --verbose "${torch_index_args[@]}"
 fi
