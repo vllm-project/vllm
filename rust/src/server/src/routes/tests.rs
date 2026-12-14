@@ -60,7 +60,7 @@ use vllm_llm::{
     BoxGenerateOutputStream, EngineCoreLlm, GenerateRequest, Llm, LlmFingerprint, LlmInfo,
 };
 use vllm_metrics::METRICS;
-use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
+use vllm_mm_cache::{MmCacheConfig, MmHandouts, MmProcessorShmCache};
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, TextBackend, TextLlm, TextRequestProcessor};
 use vllm_tokenizer::test_utils::TestTokenizer;
@@ -2267,10 +2267,26 @@ async fn test_admin_state_with_backend_and_engine_script<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
+    test_admin_state_with_mm_cache_and_engine_script(ready, backend, None, configure, script).await
+}
+
+/// Like [`test_admin_state_with_backend_and_engine_script`], with the shm
+/// processor cache wired as `build_state` does.
+async fn test_admin_state_with_mm_cache_and_engine_script<F>(
+    ready: EngineCoreReadyResponse,
+    backend: Arc<FakeChatBackend>,
+    mm_cache: Option<Arc<vllm_chat::multimodal::MmProcessorCache>>,
+    configure: impl FnOnce(AppState) -> AppState,
+    script: F,
+) -> (Arc<AppState>, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     test_admin_state_on_engine(
         b"engine-openai-admin".to_vec(),
         ready,
         backend,
+        mm_cache,
         configure,
         script,
     )
@@ -2283,6 +2299,7 @@ async fn test_admin_state_on_engine<F>(
     engine_id: impl Into<EngineId>,
     ready: EngineCoreReadyResponse,
     backend: Arc<FakeChatBackend>,
+    mm_cache: Option<Arc<vllm_chat::multimodal::MmProcessorCache>>,
     configure: impl FnOnce(AppState) -> AppState,
     script: F,
 ) -> (Arc<AppState>, MockEngineTask)
@@ -2311,7 +2328,9 @@ where
     .await
     .expect("connect client");
 
-    let chat = ChatLlm::from_shared_backend(test_llm(client), backend);
+    let llm = test_llm(client)
+        .with_mm_handouts(mm_cache.clone().map(|cache| cache as Arc<dyn MmHandouts>));
+    let chat = ChatLlm::from_shared_backend(llm, backend).with_mm_processor_cache(mm_cache);
     (
         Arc::new(configure(
             AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
@@ -7665,24 +7684,37 @@ async fn generate_content_parts_through_shm_cache_reach_a_non_consumer_engine() 
         .expect("create shm cache"),
     );
     cache.set_n_readers(1);
-    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
-        b"engine-generate-shm-content-parts",
-        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
-        |request| {
-            let features = request.mm_features.as_ref().expect("multimodal features");
-            assert_eq!(features.len(), 1);
-            let data = features[0].data.as_ref().expect("feature data");
-            assert!(data.contains_key("address"), "{:?}", data.keys());
-            assert!(!features[0].is_metadata_only);
-        },
+    let (state, engine_task) = test_admin_state_with_mm_cache_and_engine_script(
+        default_ready_response(),
         Arc::new(FakeChatBackend::with_multimodal_model_info(
             qwen_multimodal_model_info(),
         )),
+        Some(cache),
+        |state| state,
+        |dealer, push| {
+            boxed_test_future(async move {
+                let request = decode_add_request(&recv_engine_message(dealer).await);
+                let features = request.mm_features.as_ref().expect("multimodal features");
+                assert_eq!(features.len(), 1);
+                let data = features[0].data.as_ref().expect("feature data");
+                assert!(data.contains_key("address"), "{:?}", data.keys());
+                assert!(!features[0].is_metadata_only);
+                let outputs =
+                    engine_outputs_for_request(&request.request_id, default_stream_output_specs());
+                send_outputs(push, outputs).await;
+            })
+        },
     )
     .await;
 
     let (status, json) = post_json(
-        &mut multimodal_generate_app(chat.with_mm_processor_cache(Some(cache))),
+        &mut build_router_with_gates(
+            state,
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        ),
         "/inference/v1/generate",
         json!({
             "token_ids": token_ids,
@@ -8129,16 +8161,13 @@ where
         .expect("create shm cache"),
     );
     cache.set_n_readers(1);
-    let state_cache = cache.clone();
-    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+    let (state, engine_task) = test_admin_state_with_mm_cache_and_engine_script(
         default_ready_response(),
         Arc::new(FakeChatBackend::with_multimodal_model_info(
             qwen_multimodal_model_info(),
         )),
-        move |mut state| {
-            state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
-            state
-        },
+        Some(cache.clone()),
+        |state| state,
         script,
     )
     .await;
@@ -8265,6 +8294,262 @@ async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400
             .contains("Cache miss for image at index 0 but data is not provided."),
         "{body}"
     );
+
+    engine_task.await.expect("mock engine task");
+}
+
+/// A shm cache that holds one preprocessed `TINY_PNG_DATA_URI`, with an engine
+/// script that runs `script` while every `Add` it is handed is read once by
+/// each worker, as the Python workers do for every scheduled request.
+async fn test_one_slot_shm_chat_app<F>(
+    script: F,
+) -> (
+    axum::Router,
+    Arc<vllm_chat::multimodal::MmProcessorCache>,
+    MockEngineTask,
+)
+where
+    F: for<'a> FnOnce(
+            &'a mut DealerSocket,
+            &'a mut PushSocket,
+            Arc<vllm_chat::multimodal::MmProcessorCache>,
+        ) -> TestFuture<'a>
+        + Send
+        + 'static,
+{
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            data_buffer_size: 96 << 10,
+            max_object_size: 96 << 10,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+    let script_cache = cache.clone();
+    let (state, engine_task) = test_admin_state_with_mm_cache_and_engine_script(
+        default_ready_response(),
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                std::collections::HashMap::from([
+                    ("min_pixels".to_string(), json!(3136)),
+                    ("max_pixels".to_string(), json!(3136)),
+                ]),
+                &Default::default(),
+            ),
+        )),
+        Some(cache.clone()),
+        |state| state,
+        move |dealer, push| script(dealer, push, script_cache),
+    )
+    .await;
+    (build_router(state), cache, engine_task)
+}
+
+/// Let every worker read the shm handles an `Add` carries.
+fn read_shm_handles(cache: &vllm_chat::multimodal::MmProcessorCache, request: &EngineCoreRequest) {
+    for feature in request.mm_features.iter().flatten() {
+        if let Some(data) = feature.data.as_ref().filter(|data| data.contains_key("address")) {
+            cache.record_reads(data);
+        }
+    }
+}
+
+fn shm_image_request(uuid: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut body = json!({
+        "model": "Qwen/Qwen1.5-0.5B-Chat",
+        "stream": false,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "hi"},
+            {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}, "uuid": uuid}
+        ]}],
+        "max_completion_tokens": 4
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    body
+}
+
+/// The workers read an shm handle once per `Add` that carries it, so an
+/// `n = 2` request reads its image twice. A later request that hits the image
+/// must keep it until its own `Add` is read: another image arriving meanwhile
+/// is sent inline rather than evicting it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn shm_cache_keeps_a_hit_until_its_own_add_is_read() {
+    let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+    let (kept_tx, kept_rx) = tokio::sync::oneshot::channel();
+    let (mut app, _cache, engine_task) = test_one_slot_shm_chat_app(|dealer, push, cache| {
+        boxed_test_future(async move {
+            // `n = 2`: one `Add` per sample, each read by the workers.
+            for _ in 0..2 {
+                let add = decode_add_request(&recv_engine_message(dealer).await);
+                read_shm_handles(&cache, &add);
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(&add.request_id, default_stream_output_specs()),
+                )
+                .await;
+            }
+            // `n = 1` hit, still queued in the engine.
+            let queued = decode_add_request(&recv_engine_message(dealer).await);
+            queued_tx.send(()).unwrap();
+            let other = decode_add_request(&recv_engine_message(dealer).await);
+            kept_tx.send(cache.is_cached("uuid:a")).unwrap();
+            for add in [queued, other] {
+                read_shm_handles(&cache, &add);
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(&add.request_id, default_stream_output_specs()),
+                )
+                .await;
+            }
+        })
+    })
+    .await;
+
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        shm_image_request("a", json!({"n": 2, "temperature": 1.0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let mut queued_app = app.clone();
+    let queued = tokio::spawn(async move {
+        post_json(
+            &mut queued_app,
+            "/v1/chat/completions",
+            shm_image_request("a", json!({})),
+        )
+        .await
+    });
+    queued_rx.await.expect("queued request reached the engine");
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        shm_image_request("b", json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = queued.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        kept_rx.await.unwrap(),
+        "the queued request's image was evicted before its workers read it"
+    );
+
+    engine_task.await.expect("mock engine task");
+}
+
+/// Chat requests that fail downstream after caching media (`PromptTooLong` or
+/// submission-time `GreedyParallelSampling`) must release their SHM entries so
+/// subsequent distinct requests can evict them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn failed_chat_requests_release_shm_mm_cache_handles() {
+    // Fits one preprocessed TINY_PNG_DATA_URI (~75 KiB in f32) and not two.
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            data_buffer_size: 96 << 10,
+            max_object_size: 96 << 10,
+        })
+        .expect("create tight shm cache"),
+    );
+    cache.set_n_readers(1);
+    let mut ready = default_ready_response();
+    ready.max_model_len = 32;
+    let (state, engine_task) = test_admin_state_with_mm_cache_and_engine_script(
+        ready,
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                std::collections::HashMap::from([
+                    ("min_pixels".to_string(), json!(3136)),
+                    ("max_pixels".to_string(), json!(3136)),
+                ]),
+                &Default::default(),
+            ),
+        )),
+        Some(cache.clone()),
+        |state| state,
+        |dealer, push| {
+            boxed_test_future(async move {
+                let request = decode_add_request(&recv_engine_message(dealer).await);
+                let data = request.mm_features.as_ref().expect("mm features")[0]
+                    .data
+                    .as_ref()
+                    .expect("mm data");
+                assert!(
+                    data.contains_key("address"),
+                    "subsequent request must cache in SHM after failed requests released handles"
+                );
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(
+                        &request.request_id,
+                        vec![(vec![10], Some(EngineCoreFinishReason::Stop))],
+                    ),
+                )
+                .await;
+            })
+        },
+    )
+    .await;
+    let mut app = build_router(state);
+
+    let chat_req = |text: &str, uuid: &str, extra: serde_json::Value| {
+        let mut body = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "stream": false,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}, "uuid": uuid}
+            ]}],
+            "max_completion_tokens": 4
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        body
+    };
+
+    // 1. PromptTooLong releases its SHM handle.
+    let (status, _) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        chat_req(&"word ".repeat(40), "chat-too-long", json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(cache.is_cached("uuid:chat-too-long"));
+
+    // 2. Submission-time GreedyParallelSampling evicts the previous failed entry
+    // and releases its own handle on Err.
+    let (status, _) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        chat_req("hi", "chat-greedy-n2", json!({"n": 2, "temperature": 0.0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!cache.is_cached("uuid:chat-too-long"));
+    assert!(cache.is_cached("uuid:chat-greedy-n2"));
+
+    // 3. Valid request evicts `chat-greedy-n2` and caches `chat-ok` in SHM.
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        chat_req("hi", "chat-ok", json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!cache.is_cached("uuid:chat-greedy-n2"));
+    assert!(cache.is_cached("uuid:chat-ok"));
 
     engine_task.await.expect("mock engine task");
 }
@@ -13725,13 +14010,13 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
     ));
     let cached_replacement = Arc::downgrade(&replacement);
     let stored = cache
+        .pins()
         .put_or_inline(
             "mm-hash-0",
             vllm_chat::multimodal::MmCacheItem {
                 data: item,
                 replacement,
             },
-            std::num::NonZeroUsize::MIN,
         )
         .data;
     assert!(
@@ -13740,14 +14025,11 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
     );
     assert!(cache.is_cached("mm-hash-0"));
 
-    let state_cache = cache.clone();
-    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+    let (state, engine_task) = test_admin_state_with_mm_cache_and_engine_script(
         default_ready_response(),
         Arc::new(FakeChatBackend::new()),
-        move |mut state| {
-            state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
-            state
-        },
+        Some(cache.clone()),
+        |state| state,
         |dealer, push| {
             boxed_test_future(async move {
                 let utility = recv_engine_message(dealer).await;

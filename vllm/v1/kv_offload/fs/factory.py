@@ -18,6 +18,9 @@ logger = init_logger(__name__)
 class _FSWorkerConstructor(Protocol):
     __name__: str
 
+    @property
+    def extra_config_keys(self) -> frozenset[str]: ...
+
     def __call__(
         self,
         *,
@@ -62,6 +65,7 @@ class FSWorkerFactory:
     extra_config=).
     """
 
+    extra_config_keys = frozenset({"fs_backend", "fs_backend_module_path"})
     _registry: dict[str, Callable[[], type[FSOffloadingWorker]]] = {}
 
     @classmethod
