@@ -108,6 +108,8 @@ def test_extract_hidden_states_with_predictable_dummy_model(
     num_layers = len(layer_ids)
     max_num_batched_tokens = 128
 
+    # This test runs in its own process. Workers inherit the directory at startup.
+    os.chdir(tmp_path)
     llm = LLM(
         model=predictable_llama_config_path,
         model_class_overrides={
@@ -205,6 +207,7 @@ def test_extract_hidden_states_with_predictable_dummy_model(
     # --- Scenario 3: per-request options ----------------------------------
     max_tokens = 5
     custom_path = os.path.join(tmp_path, "subdir", "custom.safetensors")
+    filename = "local.safetensors"
 
     sampling_params_list = [
         SamplingParams(max_tokens=max_tokens, temperature=0.0),
@@ -218,8 +221,13 @@ def test_extract_hidden_states_with_predictable_dummy_model(
                 }
             },
         ),
+        SamplingParams(
+            max_tokens=1,
+            temperature=0.0,
+            extra_args={"kv_transfer_params": {"hidden_states_path": filename}},
+        ),
     ]
-    per_req_prompts = ["Short", "Medium length"]
+    per_req_prompts = ["Short", "Medium length", "Local output"]
     outputs = llm.generate(per_req_prompts, sampling_params_list)
 
     # First output: prompt-only hidden states, default path
@@ -260,6 +268,14 @@ def test_extract_hidden_states_with_predictable_dummy_model(
             atol=1e-5,
         )
     example_hidden_states_connector.cleanup_hidden_states(custom_path)
+
+    # A filename without a directory should work like "./local.safetensors".
+    out2 = outputs[2]
+    assert out2.kv_transfer_params is not None
+    assert out2.kv_transfer_params["hidden_states_path"] == filename
+    assert out2.prompt_token_ids is not None
+    get_and_check_output(out2, (len(out2.prompt_token_ids), num_layers, hidden_size))
+    example_hidden_states_connector.cleanup_hidden_states(filename)
 
 
 @dataclass(frozen=True)

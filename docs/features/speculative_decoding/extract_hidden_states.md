@@ -70,6 +70,8 @@ Both offline and online modes support per-request options via `kv_transfer_param
 | `hidden_states_path` | Auto-generated | Custom file path for saving hidden states. If not set, files are saved to `<shared_storage_path>/<request_id>.safetensors`. Requires `allow_custom_save_path` to be enabled in the server config. |
 | `include_output_tokens` | `False` | When `True`, save hidden states for both prompt and generated output tokens. When `False`, only prompt token hidden states are saved. |
 
+The worker resolves relative paths against its working directory. For example, `hidden_states_path="draft.safetensors"` saves the file in that directory.
+
 ### Offline usage
 
 Pass per-request options via `extra_args` on `SamplingParams`:
