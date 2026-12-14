@@ -2412,36 +2412,29 @@ def test_reset_pending_eager_stores() -> None:
 # Test 13: Reset with pending lazy stores waits for completion
 # ---------------------------------------------------------------------------
 def test_reset_pending_lazy_stores() -> None:
-    """Lazy mode: reset() abandons in-flight stores until they complete."""
-    fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=8, lazy=True)
+    """A step draining abandoned stores must not start another lazy store."""
+    fix = make_scheduler(num_cpu_blocks=16, num_gpu_blocks=16, lazy=True)
     sched = fix.scheduler
     gpu_pool = fix.gpu_block_pool
 
-    num_blocks = 2
+    # Leave more cached blocks than the first store can transfer.
+    num_blocks = gpu_pool.get_num_free_blocks()
     req = make_request(num_blocks=num_blocks)
-
-    # Release the hashed blocks for eviction.
-    gpu_blocks = _allocate_gpu_blocks(gpu_pool, req, num_blocks, group_id=0)
-    gpu_pool.free_blocks(gpu_blocks)
-
-    # Push hashed blocks to LRU head
-    fillers = _flush_old_blocks_to_lru_head(gpu_pool, num_filler_blocks=5)
-
-    # Lazy scanner offloads old hashed blocks
+    gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, num_blocks))
     sched_out = make_scheduler_output({})
     meta = sched.build_connector_meta(sched_out)
     assert meta.store_event >= 0
-    assert len(sched._store_event_to_blocks) > 0
-
-    gpu_pool.free_blocks(fillers)
+    assert 0 < len(meta.store_gpu_blocks) < num_blocks
 
     # Reset should keep DMA refs pinned until the worker reports completion.
     assert sched.reset() is False
-    assert len(sched._store_event_to_blocks) == 0
-    assert len(sched._abandoned_store_event_to_blocks) == 1
+    assert sched.has_pending_stores()
+    assert gpu_pool.get_num_free_blocks() == num_blocks - len(meta.store_gpu_blocks)
+    assert sched.build_connector_meta(sched_out).store_event == -1
 
     simulate_store_completion(sched, meta.store_event)
-    assert len(sched._abandoned_store_event_to_blocks) == 0
+    assert not sched.has_pending_stores()
+    assert gpu_pool.get_num_free_blocks() == num_blocks
     assert sched.reset() is True
 
     # No CPU cache hits after reset

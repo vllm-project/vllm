@@ -623,6 +623,9 @@ class SimpleCPUOffloadScheduler:
         gpu_pool = self._gpu_block_pool
         if gpu_pool is None or self._target_free <= 0:
             return [], [], [], None
+        # Steps draining transfers during reset must not pin more blocks.
+        if self._abandoned_store_event_to_blocks or self._abandoned_reqs_to_load:
+            return [], [], [], None
 
         cpu_pool = self.cpu_block_pool
         num_cpu_free = cpu_pool.get_num_free_blocks()
