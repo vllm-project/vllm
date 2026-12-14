@@ -38,6 +38,7 @@ class FileMapper:
         parallel_agnostic: bool = False,
         replicated_layout: bool = False,
         canonical_format: str | None = None,
+        layout_tag: str | None = None,
     ):
         """Initialize the file mapper. Each worker constructs its own, but
         `config.json` is shared across workers since rank lives outside the hash.
@@ -71,6 +72,8 @@ class FileMapper:
         # identity participates in the storage namespace.
         if canonical_format is not None:
             self.fields["canonical_format"] = canonical_format
+        if layout_tag is not None:
+            self.fields["layout_tag"] = layout_tag
         self.base_path: str = self._compute_base_path(root_dir, self.fields)
 
     @classmethod
@@ -113,6 +116,7 @@ class FileMapper:
             ),
             replicated_layout=(parallel_agnostic and config.replicated_layout),
             canonical_format=canonical_format,
+            layout_tag=config.layout_tag,
         )
 
     def get_file_name(self, key: OffloadKey) -> str:
