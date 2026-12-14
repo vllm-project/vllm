@@ -1102,12 +1102,13 @@ async def benchmark(
         # their own connection.
         async with make_session(1) as probe_session:
             while not probe_stop.is_set():
+                next_start = time.perf_counter() + interval
                 probe_outputs.append(
                     await request_func(
                         request_func_input=probe_input, session=probe_session
                     )
                 )
-                await asyncio.sleep(interval)
+                await asyncio.sleep(next_start - time.perf_counter())
 
     probe_task: asyncio.Task | None = None
     if probe_request_rate > 0:
