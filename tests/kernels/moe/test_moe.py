@@ -2459,6 +2459,14 @@ def test_moe_sum_pad_aware(topk: int, dtype: torch.dtype, topk_ids_dtype: torch.
     opcheck(torch.ops._moe_C.moe_sum, (input, actual, topk_ids, expert_map))
 
 
+def test_moe_sum_rejects_zero_hidden_size():
+    """hidden_size == 0 must raise instead of dividing by zero on the host."""
+    input = torch.empty((8, 4, 0), device="cuda", dtype=torch.float16)
+    output = torch.empty((8, 0), device="cuda", dtype=torch.float16)
+    with pytest.raises(RuntimeError, match="hidden_size must be positive"):
+        torch.ops._moe_C.moe_sum(input, output)
+
+
 @pytest.mark.parametrize(
     ("quant_dtype", "scale_max"),
     [(torch.float8_e4m3fn, 448.0), (torch.int8, 127.0)],
