@@ -16,11 +16,13 @@ from vllm.distributed import (
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.packed_argmax import pack, select
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.flashinfer import has_flashinfer
 
 logger = init_logger(__name__)
@@ -244,6 +246,29 @@ class LogitsProcessor(PluggableLayer):
             logits *= self.scale
 
         self._mask_outside_vocab(logits, lm_head)
+
+        # Each rank uses the same collective layout, even for masked shards.
+        width = logits.shape[-1]
+        if (
+            tp_size > 1
+            and logits.is_cuda
+            and current_platform.is_cuda()
+            and HAS_TRITON
+            and logits.dtype in (torch.bfloat16, torch.float16)
+            and logits.ndim == 2
+            and 0 < width <= 65536
+            # Keep global IDs exact in the reference FP32 pair path.
+            and tp_size * width <= 1 << 24
+            and tp_size * logits.shape[0] <= (1 << 31) - 1
+            and lm_head.parallel_group is None
+            and lm_head.num_added_embeddings == 0
+            and lm_head.org_vocab_size_padded == tp_size * width
+            and lm_head.org_vocab_size >= (tp_size - 1) * width
+        ):
+            local = pack(logits.contiguous())
+            words = tensor_model_parallel_all_gather(local, dim=0)
+            # Rank-major NCCL output needs no copy. The rank gives the ID offset.
+            return select(words, tp_size, width)
 
         local_max_vals, local_max_indices = logits.max(dim=-1)
 
