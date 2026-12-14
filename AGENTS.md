@@ -58,6 +58,8 @@ Read the relevant guide before changing code in its area. If it conflicts with t
 - **Tests (`tests/`)**: [`tests/AGENTS.md`](tests/AGENTS.md)
 - **Rust frontend (`rust/`)**: [`rust/AGENTS.md`](rust/AGENTS.md); Rust benchmark client: [`rust/src/bench/AGENTS.md`](rust/src/bench/AGENTS.md)
 - **C++/CUDA kernels (`csrc/`)**: [`csrc/AGENTS.md`](csrc/AGENTS.md)
+- **KV offload core (`vllm/v1/kv_offload/`)**: [`vllm/v1/kv_offload/AGENTS.md`](vllm/v1/kv_offload/AGENTS.md)
+- **Offloading connector (`vllm/distributed/kv_transfer/kv_connector/v1/offloading/`, `vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py`)**: [`vllm/distributed/kv_transfer/kv_connector/v1/offloading/AGENTS.md`](vllm/distributed/kv_transfer/kv_connector/v1/offloading/AGENTS.md)
 - **Output parsing**: [`vllm/parser/`](vllm/parser/AGENTS.md), [`vllm/reasoning/`](vllm/reasoning/AGENTS.md), [`vllm/tool_parsers/`](vllm/tool_parsers/AGENTS.md)
 - **Model Runner V2**: [development philosophy](docs/design/model_runner_v2.md#development-philosophy)
 - **Model implementations**: [model guide](docs/contributing/model/basic.md); some models have their own `AGENTS.md` (e.g. `specialized_decode/`)

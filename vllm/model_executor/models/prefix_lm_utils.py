@@ -37,7 +37,7 @@ class PrefixLMMixin(DefaultModelState):
         super().initialize_kv_cache(kv_cache_config, block_tables)
         # Sliding-window groups also hold an AttentionSpec, so read the kind.
         self.full_groups = [
-            get_kv_cache_kind(group.manager_config, group.distinct_specs)
+            get_kv_cache_kind(group.manager_config, group.kv_cache_specs.values())
             == KVCacheSpecKind.FULL_ATTENTION
             for group in kv_cache_config.kv_cache_groups
         ]

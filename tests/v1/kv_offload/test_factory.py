@@ -29,7 +29,10 @@ from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
-from vllm.v1.kv_offload.tiering.manager import CPUPrimaryTierOffloadingManager
+from vllm.v1.kv_offload.tiering.manager import (
+    CPUPrimaryTierOffloadingManager,
+    TieringOffloadingManager,
+)
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 
@@ -383,6 +386,25 @@ def test_tiering_spec_passes_the_cpu_facts_to_the_primary_tier():
             # 32 tokens for each chunk, over a request of 32 chunks.
             "cpu_kv_cache_size_tokens": spec.num_chunks * 32,
         }
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires /dev/shm")
+def test_tiering_spec_forwards_cpu_manager_params_to_the_primary_tier():
+    """A CPU manager parameter in extra_config reaches the tiering primary tier."""
+    spec = _create_spec(
+        spec_name="TieringOffloadingSpec",
+        engine_id=f"test-tiering-{uuid.uuid4().hex}",
+        blocks_per_chunk=2,
+        max_model_len=1024,
+        extra_config={"max_tracker_size": 17},
+    )
+    manager = spec.get_manager()
+    assert isinstance(manager, TieringOffloadingManager)
+    try:
+        assert manager.primary_tier.max_tracker_size == 17
     finally:
         manager.shutdown()
 
@@ -894,6 +916,28 @@ def test_unregistered_spec_without_module_path_raises():
 def test_cpu_spec_missing_cpu_bytes_to_use_raises():
     with pytest.raises(Exception, match="cpu_bytes_to_use must be specified"):
         _create_spec(cpu_bytes_to_use=None)
+
+
+@pytest.mark.parametrize("blocks_per_chunk", [1, 4])
+def test_cpu_spec_default_num_blocks_sizes_without_cpu_bytes(blocks_per_chunk):
+    spec = _create_spec(
+        cpu_bytes_to_use=None,
+        default_num_blocks=37,
+        blocks_per_chunk=blocks_per_chunk,
+        world_size=4,
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == -(-37 // blocks_per_chunk)
+
+
+def test_cpu_spec_cpu_bytes_to_use_overrides_default_num_blocks():
+    spec = _create_spec(cpu_bytes_to_use=65536, default_num_blocks=1)
+    baseline = _create_spec(cpu_bytes_to_use=65536)
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert isinstance(baseline, CPUOffloadingSpec)
+    assert spec.num_chunks == baseline.num_chunks
 
 
 def test_duplicate_registration_raises():
