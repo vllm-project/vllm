@@ -880,14 +880,16 @@ def test_register_kv_caches_uniform_type(backend):
 
 
 def _cpu_worker(worker, runtime=None):
+    from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
     from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 
-    return CPUOffloadingWorker(
-        worker._kv_caches,
+    endpoint = LocalCPUEndpoint(
+        kv_caches=worker._kv_caches,
         blocks_per_chunk=1,
         num_cpu_chunks=NUM_BLOCKS,
         runtime=runtime,
     )
+    return CPUOffloadingWorker(endpoint=endpoint)
 
 
 def test_make_compute_wait_covers_every_direction_handler():
