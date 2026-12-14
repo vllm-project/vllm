@@ -55,6 +55,30 @@ Every plugin has three parts:
 
 - **Endpoint plugins** (with group name `vllm.endpoint_plugins`): The primary use case for these plugins is to register custom, out-of-the-tree HTTP routes on the OpenAI compatible API server. Unlike the other plugin groups above, endpoint plugins are loaded only in the API server front end process and are **not loaded by default**. See [Endpoint Plugins](endpoint_plugins.md) for the interface and [Security](../usage/security.md#endpoint-plugins) for the opt-in and trust model.
 
+- ### V1 Out-of-Tree Attention Backend Example
+
+External V1 attention backends (such as 4-bit Paged KV-Cache / Block-Sparse kernels) can register via `vllm.general_plugins` without modifying vLLM's core source tree:
+
+:::code
+
+```python
+def register_custom_attention():
+    from vllm.v1.attention.backends.registry import (
+        AttentionBackendEnum,
+        register_backend,
+    )
+
+    register_backend(
+        AttentionBackendEnum.CUSTOM,
+        "my_attention_pkg.vllm_backend.MyCustomAttentionBackend",
+    )
+```
+
+:::
+
+Ensure `get_kv_cache_shape()` returns a contiguous byte-aligned shape matching your packed KV layout so vLLM's V1 KV-cache manager allocates blocks natively.
+
+
 ## Guidelines for Writing Plugins
 
 - **Being re-entrant**: The function specified in the entry point should be re-entrant, meaning it can be called multiple times without causing issues. This is necessary because the function might be called multiple times in some processes.
