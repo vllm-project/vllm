@@ -524,6 +524,8 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
         self._use_aiter_sparse_mla = _aiter_sparse_mla_enabled(
             kv_connector_may_load_foreign_kv(self.vllm_config)
         )
+        # Set while this step's causal decode SWA metadata is already written.
+        self.decode_meta_prelaunched = False
 
     def build(
         self,
