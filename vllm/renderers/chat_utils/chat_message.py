@@ -579,8 +579,7 @@ def strip_claude_code_billing_header(
     Its `cch` value changes on every request, so a prompt that keeps it
     misses the prefix cache from the header on. Gateways that translate
     Anthropic requests to chat completions keep it; `/v1/messages` drops
-    the same block. This runs on the request's messages, which some
-    renderers encode directly.
+    the same block.
     """
     out: list[ChatCompletionMessageParam] = []
     for message in messages:
@@ -592,7 +591,7 @@ def strip_claude_code_billing_header(
             out.append({**message, "content": parts[0] if parts else []})
         else:
             parts = _strip_billing_header_parts(content)
-            out.append({**message, "content": parts})  # type: ignore[typeddict-item]
+            out.append({**message, "content": parts})
     return out
 
 
