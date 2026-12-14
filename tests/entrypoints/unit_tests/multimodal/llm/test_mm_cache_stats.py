@@ -227,3 +227,31 @@ def test_shm_cache_abort_parallel_child(small_shm_llm, steps):
     assert storage.key_index and not storage.is_cached(red_hash)
     (replacement,) = llm.wait_for_completion(use_tqdm=False)
     assert replacement.finished and replacement.outputs[0].text.strip() == "blue"
+
+
+def test_shm_cache_reclaims_waiting_child_on_scheduler_error(small_shm_llm):
+    llm = small_shm_llm
+    engine = llm.llm_engine
+    cache = engine.renderer.mm_processor_cache
+    assert isinstance(cache, ShmObjectStoreSenderCache)
+    storage = cache._shm_cache
+    parallel = SamplingParams(n=2, max_tokens=2, top_k=1, seed=0, ignore_eos=True)
+
+    red = _color_messages("red")
+    llm.enqueue_chat(red, parallel, use_tqdm=False)
+    assert engine.step() == []
+    # Child 0 has read the image. Fail child 1 before its first dispatch.
+    scheduler = engine.engine_core.engine_core.scheduler
+    waiting = scheduler.waiting.peek_request()
+    scheduler.encoder_cache_mismatch_reqs.add(waiting.request_id)
+    llm.enqueue_chat(red, SamplingParams(temperature=0, max_tokens=1), use_tqdm=False)
+    (parent,) = engine.step()
+    assert [out.finish_reason for out in parent.outputs] == ["length", "error"]
+
+    # The independent request still needs the image.
+    storage.free_unused()
+    assert storage.key_index
+    (follower,) = llm.wait_for_completion(use_tqdm=False)
+    assert follower.outputs[0].finish_reason == "length"
+    storage.free_unused()
+    assert not storage.key_index
