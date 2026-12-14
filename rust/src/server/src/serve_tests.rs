@@ -43,6 +43,7 @@ impl TestLlm {
                 supports_lora: false,
                 allow_missing_mm_embeddings: false,
                 is_kv_consumer: false,
+                writes_aux_objects: false,
                 vllm_version: "test".to_string(),
                 fingerprint: Some(LlmFingerprint {
                     vllm_version: "test".to_string(),

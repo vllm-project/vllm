@@ -84,6 +84,7 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         supports_prompt_logprobs: true,
         allow_missing_mm_embeddings: false,
         is_kv_consumer: false,
+        writes_aux_objects: false,
         max_mm_embeds_per_request: None,
         device_type: None,
         kv_connectors: Vec::new(),
