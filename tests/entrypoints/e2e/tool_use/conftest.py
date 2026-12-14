@@ -80,7 +80,6 @@ def pytest_itemcollected(item):
         or "server_config" not in callspec.params
     ):
         return
-    skip = CONFIGS[callspec.params["server_config"]].get("rust_frontend_skip", {})
-    reason = skip if isinstance(skip, str) else skip.get(item.originalname)
+    reason = CONFIGS[callspec.params["server_config"]].get("rust_frontend_skip")
     if reason is not None:
         item.add_marker(pytest.mark.skip_rust_frontend(reason))
