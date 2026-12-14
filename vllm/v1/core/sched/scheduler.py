@@ -1534,7 +1534,15 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
 
-                    if 0 < long_prefill_token_threshold < num_new_tokens:
+                    # A padded spec-decode step is not a prefill chunk: it
+                    # schedules 1 + num_spec_tokens rows for a request that has
+                    # a single token to compute, because the drafter needs a
+                    # uniform width for the graph. Capping it clipped the
+                    # padded width and failed the assert further down.
+                    if (
+                        not pad_spec_decode
+                        and 0 < long_prefill_token_threshold < num_new_tokens
+                    ):
                         num_new_tokens = long_prefill_token_threshold
 
                     # chunked prefill has to be enabled explicitly to allow
