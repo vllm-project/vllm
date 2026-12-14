@@ -3,6 +3,7 @@
 """Engine-level parity: ReplaySSM standard decode vs the baseline SSM kernel."""
 
 import os
+import time
 from inspect import signature
 
 import pytest
@@ -803,4 +804,109 @@ def test_flashinfer_replayssm_mtp_preemption_and_boundary_reuse(vllm_runner):
         outputs_1_lst=boundary_outputs[True],
         name_0="baseline_fresh_accepted_history",
         name_1="replayssm_cached_accepted_history",
+    )
+
+
+@pytest.mark.parametrize(
+    ("model_name", "mamba_backend", "num_speculative_tokens"),
+    [
+        pytest.param(
+            GDN_MODEL, "triton", 3, marks=large_gpu_mark(min_gb=40), id="gdn-mtp3"
+        ),
+        pytest.param(
+            GDN_MODEL, "triton", 0, marks=large_gpu_mark(min_gb=40), id="gdn-stp"
+        ),
+        pytest.param(
+            QWEN4_EXP_MODEL, "triton", 3, marks=qwen4_exp_marks, id="qwen4-exp-mtp3"
+        ),
+    ],
+)
+@pytest.mark.parametrize("lazy_offload", [False, True], ids=["eager", "lazy"])
+def test_replayssm_simple_cpu_offload_hit_matches_cold(
+    vllm_runner,
+    monkeypatch,
+    model_name: str,
+    mamba_backend: str,
+    num_speculative_tokens: int,
+    lazy_offload: bool,
+):
+    """A Mamba block restored from the SimpleCPUOffloadConnector CPU tier
+    resumes ReplaySSM like a cold run: with lazy offload, the block decode
+    completed; with eager offload, the last block prefill cached."""
+    from vllm import TokensPrompt
+    from vllm.config import KVTransferConfig
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
+    speculative_config = (
+        {"method": "mtp", "num_speculative_tokens": num_speculative_tokens}
+        if num_speculative_tokens
+        else None
+    )
+    with vllm_runner(
+        model_name,
+        use_replayssm=True,
+        replayssm_buffer_len=16,
+        mamba_backend=mamba_backend,
+        gdn_prefill_backend="triton",
+        max_model_len=8192,
+        max_num_seqs=1,
+        num_gpu_blocks_override=32,
+        enable_prefix_caching=True,
+        speculative_config=speculative_config,
+        disable_log_stats=speculative_config is None,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="SimpleCPUOffloadConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "cpu_bytes_to_use": 8 << 30,
+                "lazy_offload": lazy_offload,
+            },
+        ),
+        **MODEL_KWARGS.get(model_name, {}),
+    ) as runner:
+        llm = runner.get_llm()
+        block = llm.llm_engine.vllm_config.cache_config.mamba_block_size
+        assert block is not None and 2 * block + 64 <= 8192
+
+        def generate(tokens: list[int], max_tokens: int, read_cache: bool = True):
+            params = SamplingParams(
+                temperature=0, max_tokens=max_tokens, ignore_eos=True, logprobs=5
+            )
+            params.skip_reading_prefix_cache = not read_cache
+            return llm.generate(
+                TokensPrompt(prompt_token_ids=tokens), params, use_tqdm=False
+            )[0]
+
+        def reset_gpu_prefix_cache() -> None:
+            deadline = time.monotonic() + 60
+            while not llm.reset_prefix_cache(reset_connector=False):
+                assert time.monotonic() < deadline, "CPU stores did not finish"
+                llm.llm_engine.step()
+
+        # Decode crosses the second block end, so decode, not the prefill
+        # checkpoint exporter, produces the block the next turn hits.
+        prompt = [100 + (7 * i) % 1000 for i in range(2 * block - 8)]
+        first = generate(prompt, 32)
+        next_turn = prompt + list(first.outputs[0].token_ids) + [11, 12, 13, 14]
+        # Unique requests walk the first turn's blocks out of the GPU pool;
+        # lazy offload copies them to CPU on the way.
+        for seed in range(12):
+            generate([2000 + seed] * (block + 1), 1)
+        reset_gpu_prefix_cache()
+
+        warm = generate(next_turn, 32)
+        # Eager offload stores the blocks prefill caches; lazy offload also
+        # stores the one decode completed, which the hit then resumes from.
+        assert warm.num_cached_tokens == (2 if lazy_offload else 1) * block
+        # The reference skips both tiers; resetting the CPU tier would abandon
+        # the lazy stores still in flight.
+        cold = generate(next_turn, 32, read_cache=False)
+        assert cold.num_cached_tokens == 0
+
+    check_logprobs_close(
+        outputs_0_lst=[(list(cold.outputs[0].token_ids), "", cold.outputs[0].logprobs)],
+        outputs_1_lst=[(list(warm.outputs[0].token_ids), "", warm.outputs[0].logprobs)],
+        name_0="cold",
+        name_1="cpu_hit",
     )
