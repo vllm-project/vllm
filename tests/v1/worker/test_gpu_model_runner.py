@@ -712,6 +712,7 @@ def test_reload_weights_explicit_configs_do_not_touch_vllm_config(monkeypatch):
         return loader
 
     monkeypatch.setattr(reload_inplace_module, "get_model_loader", fake_get_loader)
+    monkeypatch.setattr(reload_inplace_module, "start_reload", Mock())
     finished: list[object] = []
     monkeypatch.setattr(
         reload_inplace_module,
