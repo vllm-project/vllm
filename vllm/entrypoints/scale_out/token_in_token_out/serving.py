@@ -668,7 +668,7 @@ class ServingTokens(GenerateBaseServing):
             allow_shm_handles = isinstance(
                 renderer.mm_processor_cache, ShmObjectStoreSenderCache
             )
-            ec_config = self.engine_client.vllm_config.ec_transfer_config
+            ec_config = renderer.config.ec_transfer_config
             allow_ec_metadata = bool(
                 request.ec_transfer_params and ec_config and ec_config.is_ec_consumer
             )

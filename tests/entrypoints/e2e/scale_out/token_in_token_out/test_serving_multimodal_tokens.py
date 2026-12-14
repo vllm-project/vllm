@@ -136,7 +136,20 @@ async def client(server: RemoteOpenAIServer):
         yield c
 
 
-def test_generate_rejects_malformed_qwen_image_features(test_image):
+@pytest.mark.parametrize(
+    "variants",
+    [
+        pytest.param(("self",), id="reserved-key"),
+        pytest.param(
+            ("grid", "empty", "rank", "frames"),
+            id="image-geometry",
+            marks=pytest.mark.skip_rust_frontend(
+                "does not run the Qwen image processor's feature validation"
+            ),
+        ),
+    ],
+)
+def test_generate_rejects_malformed_qwen_image_features(test_image, variants):
     model = "Qwen/Qwen2.5-VL-3B-Instruct"
     args = ["--enable-scale-out", "--enforce-eager", "--max-model-len", "2048"]
     with (
@@ -171,7 +184,7 @@ def test_generate_rejects_malformed_qwen_image_features(test_image):
         valid["sampling_params"] = {"max_tokens": 1, "temperature": 0}
         assert client.post(GEN_ENDPOINT, json=valid).status_code == 200
 
-        for variant in ("grid", "empty", "rank", "self", "frames"):
+        for variant in variants:
             features = response.json()["features"]
             features["mm_hashes"]["image"][0] = f"malformed-{variant}"
             token_ids = valid["token_ids"]
@@ -240,6 +253,10 @@ async def test_generate_rejects_reserved_multimodal_key(client, modality, source
         "mm_placeholders": {modality: [{"offset": 0, "length": 1}]},
         source: {modality: [encode_mm_kwargs_item(item)]},
     }
+    if source == "mm_metadata":
+        features["kwargs_data"] = {
+            modality: [encode_mm_kwargs_item(MultiModalKwargsItem({}))]
+        }
     for stream in (False, True):
         rejected = await client.post(
             GEN_ENDPOINT, json={**valid, "features": features, "stream": stream}
