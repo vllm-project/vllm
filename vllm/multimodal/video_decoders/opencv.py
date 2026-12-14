@@ -88,11 +88,11 @@ def _decode_opencv_worker(
 
 
 def _run_in_opencv_decode_process(fn, /, *args, **kwargs):
-    """Run ``fn`` in the OpenCV decode process pool.
+    """Run `fn` in the OpenCV decode process pool.
 
     A native fault in the child (for example SIGSEGV inside OpenCV/FFmpeg)
     breaks the pool instead of the API server process. Map that to a
-    ``ValueError`` so the request fails closed.
+    `ValueError` so the request fails closed.
     """
     try:
         return _get_decode_pool().submit(fn, *args, **kwargs).result()
@@ -203,7 +203,7 @@ class OpenCVVideoBackendMixin:
 
     @staticmethod
     def get_video_metadata(
-        data: bytes, *, cap: "cv2.VideoCapture | None" = None
+        data: bytes, *, cap: cv2.VideoCapture | None = None
     ) -> VideoSourceMetadata:
         if cap is None:
             cap = OpenCVVideoBackendMixin.open_video_capture(data)
