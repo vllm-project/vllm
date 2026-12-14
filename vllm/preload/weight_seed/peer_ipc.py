@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The `peer_ipc` weight mover: copy storages between GPUs on one host."""
 
-import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
@@ -80,7 +79,7 @@ class PeerIpcMover(WeightMover):
         seed: Mapping,
         buffers: list[torch.Tensor],
         indices: Sequence[int],
-    ) -> Callable[[], float]:
+    ) -> Callable[[], None]:
         source_index, entries = self._resolve_source(storages, seed)
         sources = rebuild_entries([entries[i] for i in indices], source_index)
         dests = [buffers[i] for i in indices]
@@ -88,35 +87,24 @@ class PeerIpcMover(WeightMover):
         stream = (
             torch.cuda.Stream(device=gpu_device) if gpu_device is not None else None
         )
-        start_ev = torch.cuda.Event(enable_timing=True) if stream is not None else None
-        end_ev = torch.cuda.Event(enable_timing=True) if stream is not None else None
-        t0 = time.perf_counter()
         try:
             with torch.cuda.stream(stream) if stream is not None else nullcontext():
-                if start_ev is not None:
-                    start_ev.record(stream)
                 for source, buf in zip(sources, dests, strict=True):
                     source_bytes = record_bytes(source, buf.nbytes)
                     buf.copy_(source_bytes, non_blocking=True)
                     if stream is not None and buf.is_cuda:
                         buf.record_stream(stream)
-                if end_ev is not None:
-                    end_ev.record(stream)
         except BaseException:
             if stream is not None:
                 stream.synchronize()
             sources.clear()
             dests.clear()
             raise
-        cpu_elapsed = time.perf_counter() - t0
 
-        def _wait() -> float:
+        def _wait() -> None:
             try:
                 if stream is not None:
                     stream.synchronize()
-                    assert start_ev is not None and end_ev is not None
-                    return start_ev.elapsed_time(end_ev) / 1e3
-                return cpu_elapsed
             finally:
                 sources.clear()
                 dests.clear()

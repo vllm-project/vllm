@@ -3,7 +3,6 @@
 """The Mooncake weight mover: pull storages through the TransferEngine."""
 
 import threading
-import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -140,12 +139,12 @@ class MooncakeMover(WeightMover):
         seed: Mapping,
         buffers: list[torch.Tensor],
         indices: Sequence[int],
-    ) -> Callable[[], float]:
+    ) -> Callable[[], None]:
         session, transfers, subset = self._prepare_transfers(
             storages, seed, buffers, indices
         )
         if not transfers:
-            return lambda: 0.0
+            return lambda: None
         local_pointers, remote_pointers, lengths = (
             list(column) for column in zip(*transfers)
         )
@@ -154,11 +153,9 @@ class MooncakeMover(WeightMover):
             raise RuntimeError("Mooncake failed to register mirror storages")
 
         error: BaseException | None = None
-        elapsed = 0.0
 
         def _worker() -> None:
-            nonlocal error, elapsed
-            t0 = time.perf_counter()
+            nonlocal error
             try:
                 ret = engine.batch_transfer_sync_read(
                     session, local_pointers, remote_pointers, lengths
@@ -167,15 +164,13 @@ class MooncakeMover(WeightMover):
                     error = RuntimeError(f"Mooncake weight-cache read failed: {ret}")
             except BaseException as exc:
                 error = exc
-            finally:
-                elapsed = time.perf_counter() - t0
 
         thread = threading.Thread(
             target=_worker, name="vllm-mooncake-async-read", daemon=True
         )
         thread.start()
 
-        def _wait() -> float:
+        def _wait() -> None:
             thread.join()
             err = error
             if err is None:
@@ -190,7 +185,6 @@ class MooncakeMover(WeightMover):
             if err is not None:
                 _retained_copies.append((engine, subset))
                 raise err
-            return elapsed
 
         return _wait
 

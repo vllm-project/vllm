@@ -95,49 +95,32 @@ class WeightMover(ABC):
     ) -> None:
         """Copy source storage bytes into `buffers` (all, or only `indices`)."""
 
-    def _log_mirrored(
-        self, total_gib: float, num_storages: int, elapsed: float
-    ) -> None:
-        logger.info(
-            "Mirrored %.2f GiB in %d storage(s) over %s in %.2fs (%.1f GiB/s)",
-            total_gib,
-            num_storages,
-            self.name,
-            elapsed,
-            total_gib / max(elapsed, 1e-9),
-        )
-
     def start_copy_into(
         self,
         storages: list[Mapping[str, Any]],
         seed: Mapping[str, Any],
         buffers: list[torch.Tensor],
         indices: Sequence[int],
-    ) -> Callable[[], float]:
-        """Start copying `indices` asynchronously and return `wait() -> elapsed_s`."""
+    ) -> Callable[[], None]:
+        """Start copying `indices` asynchronously and return `wait()`."""
         error: BaseException | None = None
-        elapsed = 0.0
 
         def _worker() -> None:
-            nonlocal error, elapsed
-            t0 = time.perf_counter()
+            nonlocal error
             try:
                 self.copy_into(storages, seed, buffers, indices=indices)
             except BaseException as exc:
                 error = exc
-            finally:
-                elapsed = time.perf_counter() - t0
 
         thread = threading.Thread(
             target=_worker, name=f"vllm-{self.name}-async-load", daemon=True
         )
         thread.start()
 
-        def _wait() -> float:
+        def _wait() -> None:
             thread.join()
             if error is not None:
                 raise error
-            return elapsed
 
         return _wait
 
@@ -146,7 +129,7 @@ class WeightMover(ABC):
         manifest: Mapping[str, Any],
         seed: Mapping[str, Any],
         device: torch.device,
-    ) -> tuple[dict[str, torch.Tensor], Callable[[], None] | None]:
+    ) -> tuple[dict[str, torch.Tensor], Callable[[], None]]:
         """Copy storages, overlapping large GPU weight transfers."""
         started = time.perf_counter()
         storages = manifest["storages"]
@@ -155,20 +138,27 @@ class WeightMover(ABC):
         if sync_idx:
             self.copy_into(storages, seed, buffers, indices=sync_idx)
         tensors = rebuild_tensors(manifest, buffers)
-        sync_elapsed = time.perf_counter() - started
-        total_gib = manifest_nbytes(manifest) / 1024**3
-        if not async_idx:
-            self._log_mirrored(total_gib, len(buffers), sync_elapsed)
-            return tensors, None
-        for i in async_idx:
-            buffers[i].zero_()
-        torch.accelerator.synchronize()
-        wait_copy = self.start_copy_into(storages, seed, buffers, async_idx)
+        wait_copy: Callable[[], None] | None = None
+        if async_idx:
+            for i in async_idx:
+                buffers[i].zero_()
+            torch.accelerator.synchronize()
+            wait_copy = self.start_copy_into(storages, seed, buffers, async_idx)
 
         def _wait() -> None:
-            async_elapsed = wait_copy()
-            torch.accelerator.synchronize()
-            self._log_mirrored(total_gib, len(buffers), sync_elapsed + async_elapsed)
+            if wait_copy is not None:
+                wait_copy()
+                torch.accelerator.synchronize()
+            elapsed = time.perf_counter() - started
+            total_gib = manifest_nbytes(manifest) / 1024**3
+            logger.info(
+                "Mirrored %.2f GiB in %d storage(s) over %s in %.2fs (%.1f GiB/s)",
+                total_gib,
+                len(buffers),
+                self.name,
+                elapsed,
+                total_gib / max(elapsed, 1e-9),
+            )
 
         return tensors, _wait
 
@@ -180,8 +170,7 @@ class WeightMover(ABC):
     ) -> dict[str, torch.Tensor]:
         """Copy the source's storages and rebuild its tensors on them."""
         tensors, wait = self.start_fill(manifest, seed, device)
-        if wait is not None:
-            wait()
+        wait()
         return tensors
 
     def release(self) -> None:
