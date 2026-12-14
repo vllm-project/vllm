@@ -5,6 +5,7 @@
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -76,17 +77,30 @@ async def test_custom_pooling_sends_object_prompt_without_tokenizer(
 @pytest.mark.benchmark
 @pytest.mark.skip_global_cleanup
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tokens,usage", [(2, True), (2, False), (1, True)])
+@pytest.mark.parametrize(
+    "counts,expect_tpot",
+    [
+        ([2], True),
+        ([None], False),
+        ([1], False),
+        ([2, None], False),
+        ([2, 0], False),
+        ([2, 1], True),
+    ],
+)
 async def test_stream_latency_without_tokenizer(
-    tmp_path: Path, tokens: int, usage: bool
+    tmp_path: Path, counts: list[int | None], expect_tpot: bool
 ):
     dataset = tmp_path / "prompts.jsonl"
-    dataset.write_text('{"prompt": "hello"}\n')
+    dataset.write_text('{"prompt": "hello"}\n' * len(counts))
+    replies = iter(counts)
 
     async def completions(request: web.Request) -> web.Response:
-        events = [{"choices": [{"text": "hi"}]} for _ in range(tokens)]
-        if usage:
-            events.append({"usage": {"completion_tokens": tokens}})
+        count = next(replies)
+        chunks = 1 if count == 1 else 2
+        events = [{"choices": [{"text": "hi"}]} for _ in range(chunks)]
+        if count is not None:
+            events.append({"usage": {"completion_tokens": count}})
         body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
         return web.Response(
             text=body + "data: [DONE]\n\n", content_type="text/event-stream"
@@ -111,7 +125,7 @@ async def test_stream_latency_without_tokenizer(
                 str(dataset),
                 "--skip-tokenizer-init",
                 "--num-prompts",
-                "1",
+                str(len(counts)),
                 "--ready-check-timeout-sec",
                 "0",
                 "--save-detailed",
@@ -119,8 +133,13 @@ async def test_stream_latency_without_tokenizer(
         )
         result = await main_async(args)
 
-    assert result["p99_ttft_ms"] == pytest.approx(result["ttfts"][0] * 1000)
-    assert ("p99_itl_ms" in result) == (tokens > 1)
-    assert ("p99_tpot_ms" in result) == (tokens > 1 and usage)
-    if tokens > 1:
-        assert result["p99_itl_ms"] == pytest.approx(result["itls"][0][0] * 1000)
+    assert result["completed"] == len(counts)
+    assert ("p99_tpot_ms" in result) == expect_tpot
+    assert result["p99_ttft_ms"] == pytest.approx(
+        np.percentile(result["ttfts"], 99) * 1000
+    )
+    if all(count == 1 for count in counts):
+        assert "p99_itl_ms" not in result
+    else:
+        itls = [t for row in result["itls"] for t in row]
+        assert result["p99_itl_ms"] == pytest.approx(np.percentile(itls, 99) * 1000)
