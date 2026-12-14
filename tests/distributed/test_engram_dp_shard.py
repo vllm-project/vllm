@@ -200,7 +200,9 @@ def test_engram_group_creation_honors_model_and_options(
     assert (group is parallel_state._DP) == full_dp
 
 
-def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:
+def _worker(
+    rank: int, tp_size: int, port: int, store_dir: str, row_wise_only: bool = False
+) -> None:
     torch.accelerator.set_device_index(rank)
     update_environment_variables(
         {
@@ -245,14 +247,17 @@ def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:
         ]
         assert engram_head_shard_rank() == tp_rank * dp_size + dp_rank
 
-        for failure in ("create", "open", "mmap", "register", "pinned", None):
-            _check_shared_storage_lifetime_and_failures(failure)
-        for failure, packed_fp4 in product((None, "create", "import"), (False, True)):
-            _check_cumem_host_table(failure, packed_fp4)
-        for shm_fits in (True, False):
-            _check_ple_shared_table(shm_fits)
-        if tp_size == 1:
-            _check_pool_tables(store_dir)
+        if not row_wise_only:
+            for failure in ("create", "open", "mmap", "register", "pinned", None):
+                _check_shared_storage_lifetime_and_failures(failure)
+            for failure, packed_fp4 in product(
+                (None, "create", "import"), (False, True)
+            ):
+                _check_cumem_host_table(failure, packed_fp4)
+            for shm_fits in (True, False):
+                _check_ple_shared_table(shm_fits)
+            if tp_size == 1:
+                _check_pool_tables(store_dir)
 
         # GPU peer reads need NVLink P2P, which CI's L4s lack.
         p2p = current_platform.is_fully_connected(
@@ -267,7 +272,7 @@ def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:
             dp_shared_memory,
         ), n_heads, sequence_parallel, packed_fp4 in product(
             [(False, False), (True, False), (True, True)],
-            [8, 7],
+            [1] if row_wise_only else [8, 7, 1],
             [False, True] if tp_size > 1 else [False],
             [False, True],
         ):
@@ -280,7 +285,7 @@ def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:
                 p2p,
                 packed_fp4,
             )
-        if tp_size == 1 and p2p:
+        if tp_size == 1 and p2p and not row_wise_only:
             # Without NVLink P2P, GPU tables keep the DP collectives.
             for packed_fp4 in (False, True):
                 _check_table(
@@ -292,7 +297,7 @@ def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:
                     p2p=False,
                     packed_fp4=packed_fp4,
                 )
-        if tp_size == 1:
+        if tp_size == 1 and not row_wise_only:
             _check_fp8_batch(vllm_config)
     finally:
         cleanup_dist_env_and_memory()
@@ -860,7 +865,9 @@ def _check_table(
             assert (layer.peer_rows > 0) == (not cpu_offload and tp_size == 1 and p2p)
             if dp_shared_memory:
                 assert layer.dp_size == 1
-                assert layer.head_start == tp_rank * layer.part_n_hash_cols
+                assert layer.row_wise or layer.head_start == (
+                    tp_rank * layer.part_n_hash_cols
+                )
                 # A dmabuf CPU mapping cannot be pinned; lookups use the GPU views.
                 shared = layer._shared_memory
                 huge_pages = shared is not None and shared.huge_pages
@@ -922,7 +929,7 @@ def _check_table(
                 dp_shared_memory,
             )
 
-        replay = n_heads == 7 and (
+        replay = n_heads in (7, 1) and (
             (dp_shared_memory and sequence_parallel == (tp_size > 1))
             or (
                 cpu_offload
@@ -1108,6 +1115,7 @@ def _check_prefetch_replay(
 ):
     """DP-sharded and shared prefetches must replay with new IDs."""
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from vllm.distributed.parallel_state import graph_capture
 
     ids = _make_ids(head_sizes, 8, seed=501)
     tp_rank = engram_ops.get_tensor_model_parallel_rank()
@@ -1127,15 +1135,20 @@ def _check_prefetch_replay(
         warmup.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(warmup):
             step()
-        if capture == "breakable":
-            graph = BreakableCUDAGraphCapture()
-            with torch.cuda.stream(warmup), graph:
-                step()
-            assert graph.num_eager_breaks == 2
-        else:
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=warmup):
-                step()
+        with ExitStack() as capture_stack:
+            if engram.embed_tokens.row_wise:
+                capture_stack.enter_context(
+                    graph_capture(device=ids.device, stream=warmup)
+                )
+            if capture == "breakable":
+                graph = BreakableCUDAGraphCapture()
+                with torch.cuda.stream(warmup), graph:
+                    step()
+                assert graph.num_eager_breaks == 2
+            else:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=warmup):
+                    step()
         torch.cuda.current_stream().wait_stream(warmup)
         for iteration in range(2):
             ids.copy_(_make_ids(head_sizes, 8, seed=600 + iteration))
@@ -1157,6 +1170,23 @@ def test_engram_table_shared_across_dp_replicas(tp_size, monkeypatch, tmp_path):
         pytest.skip(f"Need {WORLD_SIZE} GPUs to run the test.")
     monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
     mp.spawn(_worker, args=(tp_size, get_open_port(), str(tmp_path)), nprocs=WORLD_SIZE)
+    cleanup_dist_env_and_memory()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="CUDA or ROCm required"
+)
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_engram_row_wise_across_tp_and_dp(tp_size, monkeypatch, tmp_path):
+    """Reduce balanced row ranges over Engram DP and then TP for both formats."""
+    if torch.accelerator.device_count() < WORLD_SIZE:
+        pytest.skip(f"Need {WORLD_SIZE} GPUs to run the test.")
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
+    mp.spawn(
+        _worker,
+        args=(tp_size, get_open_port(), str(tmp_path), True),
+        nprocs=WORLD_SIZE,
+    )
     cleanup_dist_env_and_memory()
 
 
