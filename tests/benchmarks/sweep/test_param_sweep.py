@@ -250,6 +250,37 @@ class TestParameterSweepItemKeyNormalization:
         assert any("compilation-config.some_nested_param" in arg for arg in cmd)
 
 
+def test_linked_sweep_starts_only_servers_with_pending_matches(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    serve = ParameterSweep.from_records([{"max_num_seqs": n} for n in (1, 2, 4)])
+    bench = ParameterSweep.from_records([{"max_concurrency": n} for n in (2, 4)])
+    # Server 1 has no match, and server 2's only match is already complete.
+    cached = sweep_serve._get_comb_base_path(tmp_path, serve[1], bench[0])
+    cached.mkdir()
+    (cached / "summary.json").write_text("[{}]")
+    (cached / "run=0.json").write_text("{}")
+
+    sweep_serve.run_combs(
+        ["vllm", "serve", "model"],
+        ["vllm", "bench", "serve"],
+        [],
+        show_stdout=False,
+        server_ready_timeout=1,
+        serve_params=serve,
+        bench_params=bench,
+        link_vars=[("max_num_seqs", "max_concurrency")],
+        experiment_dir=tmp_path,
+        num_runs=1,
+        warmup_num_prompts=0,
+        dry_run=True,
+    )
+    output = capsys.readouterr().out
+    assert output.count("[BEGIN SERVER]") == 1
+    assert "Server overrides: {'max_num_seqs': 4}" in output
+    assert output.count("[SKIPPED BENCHMARK]") == 1
+
+
 def test_run_comb_excludes_warmup_from_measured_results(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
