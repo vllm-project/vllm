@@ -21,6 +21,7 @@ from vllm.v1.worker.gpu.input_batch import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 logger = init_logger(__name__)
@@ -84,7 +85,6 @@ class PCPManager:
         self.moe_gathers_tokens = moe_gathers_tokens
 
         self._global_batch: InputBatch | None = None
-        self._profile_partitioned = False
         self._local_batch: InputBatch | None = None
         self._local_gather_idx: torch.Tensor | None = None
         self.draft_prefill_batch: InputBatch | None = None
@@ -727,25 +727,34 @@ class PCPManager:
         )
         return self._local_batch
 
-    @property
-    def profile_partitioned(self) -> bool:
-        """Whether the last staged profile batch runs on a rank-local shard."""
-        return self._profile_partitioned
+    def should_partition_profile(self, is_profile: bool) -> bool:
+        """Profile a rank-local prefill only when MoE keeps tokens local."""
+        return is_profile and not self.moe_gathers_tokens
 
     def prepare_inputs_for_capture_or_profile(
-        self, input_batch: InputBatch, is_profile: bool = False
-    ) -> InputBatch:
-        """Stage a capture or dummy batch in persistent PCP input buffers.
+        self,
+        input_batch: InputBatch,
+        batch_desc: "BatchExecutionDescriptor | None" = None,
+        dp_sync_state: "DPSyncState | None" = None,
+    ) -> tuple[InputBatch, "DPSyncState | None"]:
+        """Shard fresh profile prefills and stage all other dummy batches in full."""
+        if input_batch.has_prefill:
+            assert batch_desc is not None
+            input_batch = self.partition_batch(input_batch, batch_desc)
+            if dp_sync_state is not None:
+                # Each DP rank runs the same padded PCP shard size. The forward
+                # context and drafter must see that size and prefill semantics.
+                dp_sync_state = replace(
+                    dp_sync_state,
+                    num_tokens_across_dp=torch.full_like(
+                        dp_sync_state.num_tokens_across_dp,
+                        input_batch.num_tokens_after_padding,
+                    ),
+                    uniform_token_count=None,
+                    max_query_len=None,
+                )
+            return input_batch, dp_sync_state
 
-        Capture replays the full dummy batch on every rank, so it is staged
-        as-is. A memory profile with EP enabled (`moe_gathers_tokens` false)
-        instead runs each rank's own token shard, because MoE does not gather
-        the other ranks' tokens. Such a profile is partitioned exactly like a
-        real prefill so its rank-local token count matches execution.
-        """
-        self._profile_partitioned = False
-        if is_profile and not self.moe_gathers_tokens:
-            return self._partition_profile_batch(input_batch)
         input_buffers = self.input_buffers
         num_reqs = input_batch.num_reqs_after_padding
         num_tokens = input_batch.num_tokens_after_padding
@@ -761,37 +770,7 @@ class PCPManager:
             ),
             seq_lens=input_buffers.seq_lens[:num_reqs].copy_(input_batch.seq_lens),
         )
-        return input_batch
-
-    def _partition_profile_batch(self, input_batch: InputBatch) -> InputBatch:
-        """Shard a memory-profile dummy batch like a real prefill.
-
-        The dummy batch is built from the global scheduler budget. Treat each
-        dummy request as a fresh prefill and reuse `partition_batch` so every
-        rank profiles the rows it would run in a real prefill step.
-        """
-        from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-
-        num_scheduled_tokens = np.asarray(
-            input_batch.num_scheduled_tokens, dtype=np.int32
-        )
-        prefill_batch = replace(
-            input_batch,
-            prefill_len_np=num_scheduled_tokens.copy(),
-            num_computed_prefill_tokens_np=np.zeros_like(num_scheduled_tokens),
-            is_prefilling_np=np.ones_like(num_scheduled_tokens, dtype=np.bool_),
-            has_prefill=bool(num_scheduled_tokens.any()),
-            decode_graph_eligible=False,
-        )
-        # Profiles run eagerly, so there is no graph padding to mirror.
-        batch_desc = BatchExecutionDescriptor(
-            cg_mode=CUDAGraphMode.NONE,
-            num_tokens=input_batch.num_tokens_after_padding,
-            num_reqs=None,
-        )
-        local_batch = self.partition_batch(prefill_batch, batch_desc)
-        self._profile_partitioned = True
-        return local_batch
+        return input_batch, dp_sync_state
 
     def moe_is_padding(self, is_padding: torch.Tensor) -> torch.Tensor:
         """Expand a capture/dummy padding mask, identical on every PCP rank, to

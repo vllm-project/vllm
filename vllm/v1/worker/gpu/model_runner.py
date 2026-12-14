@@ -1027,7 +1027,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_hidden_states = hidden_states
         if (
             self.pcp_manager is not None
-            and self.pcp_manager.profile_partitioned
+            and input_batch.pcp is not None
             and hidden_states is not None
         ):
             hidden_states, aux_hidden_states, input_batch = (
@@ -2032,6 +2032,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 cdiv(batch_desc.num_tokens, self.max_model_len),
             )
             dummy_num_reqs = min(needed_num_reqs, self.max_num_reqs)
+            partition_profile = (
+                self.pcp_manager is not None
+                and self.pcp_manager.should_partition_profile(is_profile)
+            )
             input_batch = InputBatch.make_dummy(
                 dummy_num_reqs,
                 batch_desc.num_tokens,
@@ -2049,28 +2053,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # Profiling and warmup must route the dummy tokens to experts
                 # so MoE memory is measured and MoE kernels are exercised.
                 is_padding=not is_profile,
+                # Only PCP memory profiling without MoE token gathering needs
+                # fresh prefills so each rank profiles its own token shard.
+                is_prefill=partition_profile,
             )
             if randomize_inputs:
                 # All-zero input_ids route every token to the same experts.
                 input_batch.input_ids.random_(0, self.vocab_size)
             if self.pcp_manager is not None:
-                input_batch = self.pcp_manager.prepare_inputs_for_capture_or_profile(
-                    input_batch, is_profile=is_profile
-                )
-                if dp_sync_state is not None and self.pcp_manager.profile_partitioned:
-                    # A partitioned profile runs fewer rows per rank than the
-                    # global dummy batch the DP sync agreed on. The shard is
-                    # identical on every rank, so report it to the forward
-                    # context and the dummy drafter.
-                    dp_sync_state = replace(
-                        dp_sync_state,
-                        num_tokens_across_dp=torch.full_like(
-                            dp_sync_state.num_tokens_across_dp,
-                            input_batch.num_tokens_after_padding,
-                        ),
-                        uniform_token_count=None,
-                        max_query_len=None,
+                input_batch, dp_sync_state = (
+                    self.pcp_manager.prepare_inputs_for_capture_or_profile(
+                        input_batch, batch_desc, dp_sync_state
                     )
+                )
             if skip_attn_for_dummy_run:
                 assert batch_desc.cg_mode != CUDAGraphMode.FULL, (
                     "Attention metadata must be prepared for dummy runs when using "
