@@ -1704,8 +1704,32 @@ Shutdown sends SIGTERM to the root process. If it fails to exit within 30
 seconds, the benchmark marks the iteration failed and skips later starts.
 It sends SIGKILL to the process group to clear any remaining workers.
 
-Cold starts use empty `VLLM_CACHE_ROOT`, TorchInductor and Triton caches.
-Other libraries' caches follow the environment. Warmup and warm starts reuse
+Cold starts use empty `VLLM_CACHE_ROOT`, FlashInfer workspace
+(`FLASHINFER_WORKSPACE_BASE`), TorchInductor and Triton caches. Other
+libraries' caches follow the environment. Warmup and warm starts reuse
 the caller's caches. `--server-ready-timeout` defaults to 1800 seconds to
 allow for a large model's first start. With `--output-json`, each iteration
 records the path to its server log. Otherwise the server writes to the terminal.
+
+Both modes also print a startup breakdown per phase: each worker's startup
+spans (device init, weight loading, `torch.compile`, JIT warmup, FlashInfer
+autotuning, CUDA graph capture, ...), plus the FlashInfer
+JIT build, Triton compile, Triton cache load and Triton autotune time spent
+inside each span. Kernel times are summed per kernel, so parallel compiles can
+exceed the span's wall time. Each value is the slowest rank's. For example,
+`.../FlashInfer autotune [flashinfer_jit]` is JIT build time inside FlashInfer
+autotuning, and the rest of that span is tactic profiling. With `--serve-cmd`
+and `--output-json`, the per-rank JSON files are kept next to each server log.
+
+Outside the benchmark, every server logs a one-line startup summary
+(`Worker startup took ...`) on rank 0, with the full breakdown at DEBUG level.
+It includes FlashInfer JIT build time only when FlashInfer writes a build log:
+when `VLLM_STARTUP_TIMING_DIR` or `FLASHINFER_JIT_BUILD_LOG` is set. The
+per-rank JSON files come from `VLLM_STARTUP_TIMING_DIR`. To measure many
+replicas starting at once, point every replica at one shared directory, then
+summarize it:
+
+```bash
+VLLM_STARTUP_TIMING_DIR=/shared/startup-timing vllm serve ...
+python -m vllm.tracing.startup_timing /shared/startup-timing
+```

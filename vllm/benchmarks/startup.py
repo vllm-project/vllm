@@ -6,6 +6,10 @@ This script measures total startup time (including model loading, compilation,
 and cache operations) for both cold and warm scenarios:
 - Cold startup: Fresh start with no caches (temporary cache directories)
 - Warm startup: Using cached compilation and model info
+
+Each start also reports its startup phases and the kernel compilation and
+autotuning time inside them (see vllm/tracing/startup_timing.py), taking the
+slowest rank per metric.
 """
 
 import argparse
@@ -31,6 +35,7 @@ from vllm.benchmarks.lib.utils import (
 )
 from vllm.benchmarks.sweep.server import ServerProcess
 from vllm.engine.arg_utils import EngineArgs
+from vllm.tracing import startup_timing
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 PERCENTAGES = [10, 25, 50, 75, 90, 99]
@@ -115,28 +120,65 @@ def _metric_to_json(m: MetricStats) -> dict[str, Any]:
 
 
 @contextmanager
+def _env_dir(name: str, path: str | None, prefix: str):
+    """Point env var `name` at `path`, or at a temporary dir removed on exit."""
+    original = os.environ.get(name)
+    value = tempfile.mkdtemp(prefix=prefix) if path is None else path
+    os.environ[name] = value
+    try:
+        yield value
+    finally:
+        if path is None:
+            shutil.rmtree(value, ignore_errors=True)
+        if original:
+            os.environ[name] = original
+        else:
+            os.environ.pop(name, None)
+
+
+@contextmanager
 def cold_startup():
     """Context manager to measure cold startup time:
-    1. Uses a temporary directory for vLLM cache to avoid any pollution
+    1. Uses temporary directories for the vLLM and FlashInfer (JIT builds,
+       downloaded cubins, autotune results) caches to avoid any pollution
        between cold startup iterations.
-    2. Uses inductor's fresh_cache to clear torch.compile caches.
+    2. Uses inductor's fresh_cache to clear torch.compile and Triton caches.
     """
     from torch._inductor.utils import fresh_cache
 
-    # Use temporary directory for caching to avoid any pollution between cold startups
-    original_cache_root = os.environ.get("VLLM_CACHE_ROOT")
-    temp_cache_dir = tempfile.mkdtemp(prefix="vllm_startup_bench_cold_")
-    try:
-        os.environ["VLLM_CACHE_ROOT"] = temp_cache_dir
-        with fresh_cache():
+    with (
+        _env_dir("VLLM_CACHE_ROOT", None, "vllm_startup_bench_cold_"),
+        _env_dir("FLASHINFER_WORKSPACE_BASE", None, "flashinfer_startup_bench_cold_"),
+        fresh_cache(),
+    ):
+        yield
+
+
+@contextmanager
+def _record_startup_timing(row: dict[str, Any], path: str | None):
+    """Collect the started workers' timing summary into `row`."""
+    with _env_dir(
+        "VLLM_STARTUP_TIMING_DIR", path, "vllm_startup_timing_"
+    ) as timing_dir:
+        try:
             yield
-    finally:
-        # Clean up temporary cache directory
-        shutil.rmtree(temp_cache_dir, ignore_errors=True)
-        if original_cache_root:
-            os.environ["VLLM_CACHE_ROOT"] = original_cache_root
-        else:
-            os.environ.pop("VLLM_CACHE_ROOT", None)
+        finally:
+            row["startup_timing"] = startup_timing.summarize(timing_dir)
+
+
+def _print_startup_timing(phase: str, rows: list[dict[str, Any]]) -> dict:
+    """Print and return avg/max per startup timing metric over `rows`."""
+    names = list(dict.fromkeys(k for row in rows for k in row["startup_timing"]))
+    if not names:
+        return {}
+    stats = {}
+    width = max(map(len, names))
+    print(f"\n{phase.upper()} STARTUP BREAKDOWN (slowest rank; avg / max s):")
+    for name in names:
+        values = [row["startup_timing"].get(name, 0.0) for row in rows]
+        stats[name] = {"avg": float(np.mean(values)), "max": max(values)}
+        print(f"  {name:<{width}}  {stats[name]['avg']:9.2f} {max(values):9.2f}")
+    return stats
 
 
 def run_startup_in_subprocess(engine_args, result_queue):
@@ -320,8 +362,10 @@ def _bench_server(args: argparse.Namespace) -> None:
                         )
                     )
                 log_path = log_dir / f"{phase}-{len(rows)}.log" if log_dir else None
+                timing_path = str(log_path.with_suffix(".timing")) if log_path else None
                 with (
                     cold_startup() if phase == "cold" else nullcontext(),
+                    _record_startup_timing(row, timing_path),
                     log_path.open("wb") if log_path else nullcontext() as log,
                     requests.Session() as session,
                 ):
@@ -370,6 +414,7 @@ def _bench_server(args: argparse.Namespace) -> None:
             ]
             metrics.extend(phase_metrics)
             _print_phase(f"{phase.upper()} STARTUP", phase_metrics)
+            results[f"{phase}_startup_timing"] = _print_startup_timing(phase, verified)
         print(f"{phase.capitalize()} verified starts: {len(verified)}/{len(rows)}")
 
     if args.output_json:
@@ -443,6 +488,12 @@ def main(args: argparse.Namespace):
         """Create LLM instance in a subprocess and measure startup time.
         Returns timing metrics, using subprocess for complete isolation.
         """
+        row: dict[str, Any] = {}
+        with _record_startup_timing(row, None):
+            row.update(_create_llm_and_measure_startup())
+        return row
+
+    def _create_llm_and_measure_startup():
         # Create a queue for inter-process communication
         result_queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
         process = multiprocessing.Process(
@@ -503,11 +554,15 @@ def main(args: argparse.Namespace):
     print("=" * 60)
     _print_phase("COLD STARTUP", cold_metrics)
     _print_phase("WARM STARTUP", warm_metrics)
+    timing = {
+        "cold_startup_timing": _print_startup_timing("cold", cold_iterations),
+        "warm_startup_timing": _print_startup_timing("warm", warm_iterations),
+    }
     print("=" * 60)
 
     # Output JSON results if specified
     if args.output_json:
-        results: dict[str, Any] = {}
+        results: dict[str, Any] = timing
         for m in all_metrics:
             results.update(_metric_to_json(m))
         with open(args.output_json, "w") as f:

@@ -51,6 +51,7 @@ from vllm.model_executor.warmup.watermark_sample_warmup import (
     watermark_sample_warmup,
 )
 from vllm.platforms import current_platform
+from vllm.tracing import instrument, startup_timing
 from vllm.utils.deep_gemm import is_deep_gemm_supported
 from vllm.utils.flashinfer import has_flashinfer
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
@@ -309,7 +310,8 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         logger.info("JIT kernel warmup starting.")
         jit_warmup_start = time.perf_counter()
         try:
-            worker.model_runner.jit_warmup_registry.warmup()
+            with startup_timing.phase("JIT warmup"):
+                worker.model_runner.jit_warmup_registry.warmup()
         except Exception:
             logger.exception(
                 "JIT kernel warmup failed after %.2fs.",
@@ -622,6 +624,7 @@ def _load_shared_autotune_cache(cache_path: Path, tuner, tune_group) -> bool:
     return loaded
 
 
+@instrument(span_name="FlashInfer autotune")
 def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) -> None:
     """Autotune FlashInfer operations.
     FlashInfer have many implementations for the same operation,
