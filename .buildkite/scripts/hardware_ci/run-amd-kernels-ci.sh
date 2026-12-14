@@ -3,17 +3,25 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #
 # Run the pinned amd-kernels test suite inside the ROCm CI test image against the
-# installed amd_kernels package (offline, without touching PyPI or Docker Hub).
+# installed amd_kernels package (offline when /opt/amd-kernels-src is baked in, or
+# cloned from AMD_KERNELS_REPO@AMD_KERNELS_REF during draft CI debugging).
 set -euo pipefail
-
-SRC="${AMD_KERNELS_SRC:-/opt/amd-kernels-src}"
-if [[ ! -f "$SRC/tools/ci/ci.py" ]]; then
-  echo "amd-kernels test source not found at $SRC" >&2
-  exit 1
-fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/akr-ci-XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+
+SRC="${AMD_KERNELS_SRC:-/opt/amd-kernels-src}"
+if [[ ! -f "$SRC/tools/ci/ci.py" ]]; then
+  REPO="${AMD_KERNELS_REPO:-https://github.com/benenzhu/amd-kernels.git}"
+  REF="${AMD_KERNELS_REF:-main}"
+  SRC="$WORK/src"
+  echo "Cloning $REPO @ $REF into $SRC"
+  git clone --depth 1 --branch "$REF" "$REPO" "$SRC"
+  echo "Checked out $(git -C "$SRC" rev-parse --short HEAD)"
+  pip install --no-cache-dir --no-deps --force-reinstall --no-build-isolation "$SRC" \
+    || pip install --no-cache-dir --no-deps --force-reinstall "$SRC"
+  rm -rf "$SRC/.git"
+fi
 
 # amd-kernels targets are orchestrated by tools/ci/ci.py with per-target timeouts
 # and JUnit XML output; clear vLLM's PYTEST_ADDOPTS (e.g. amd_ci_fast_exit, durations)
@@ -37,6 +45,7 @@ PY
 python3 "$SRC/tools/ci/ci.py" plan --mode all > "$WORK/targets.tsv"
 echo "Planned $(wc -l < "$WORK/targets.tsv") amd-kernels CI targets"
 
+SECONDS=0
 rc=0
 AKR_STRICT_ENV=1 python3 "$SRC/tools/ci/ci.py" run \
   --runner direct \
@@ -45,8 +54,9 @@ AKR_STRICT_ENV=1 python3 "$SRC/tools/ci/ci.py" run \
   --tree "$SRC" \
   --trees "$WORK/trees" \
   --out "$WORK/out" || rc=$?
+elapsed=$SECONDS
 
-echo "=== amd-kernels CI report ==="
+echo "=== amd-kernels CI report (rc=$rc, elapsed=${elapsed}s) ==="
 python3 "$SRC/tools/ci/ci.py" report --out "$WORK/out" || true
 
 # Copy logs and summary into Buildkite's diagnostics directory on failure.
@@ -58,4 +68,6 @@ if [[ $rc != 0 && -d "$WORK/out" ]]; then
   cp -a "$WORK/out/." "$diag/" || true
 fi
 
-exit "$rc"
+# Draft debug mode: force non-zero exit so `/ci retry` keeps re-running only this step.
+echo "[debug] amd-kernels suite finished with rc=$rc in ${elapsed}s; forcing exit 1 for /ci retry"
+exit 1
