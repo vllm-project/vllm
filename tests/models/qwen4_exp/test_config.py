@@ -727,6 +727,25 @@ def test_qwen4_exp_aux_hidden_state_source_resolution_and_dflash2_rejection(
     )
     assert resolve(dflash2_opt_in_hc_mean) == "hc_mean"
 
+    # CLI `--hf-overrides '{"aux_hidden_state": "hc_mean"}'` must propagate
+    # through SpeculativeConfig.compose_draft_hf_overrides to draft hf_config.
+    from transformers import PreTrainedConfig
+
+    draft_hf_cfg = SpeculativeConfig.compose_draft_hf_overrides(
+        {"aux_hidden_state": "hc_mean"}
+    )(PreTrainedConfig(architectures=["DFlash2DraftModel"], model_type="dflash2"))
+    assert (
+        resolve(
+            SimpleNamespace(
+                draft_model_config=SimpleNamespace(
+                    architectures=["DFlash2DraftModel"],
+                    hf_config=draft_hf_cfg,
+                )
+            )
+        )
+        == "hc_mean"
+    )
+
     dspark_default = SimpleNamespace(
         draft_model_config=SimpleNamespace(
             architectures=["Qwen3DSparkModel"],

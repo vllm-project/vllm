@@ -64,6 +64,9 @@ _ROPE_HF_OVERRIDE_KEYS = frozenset(
         "partial_rotary_factor",
     }
 )
+# Dict ``hf_overrides`` keys forwarded to the draft config: rope parameters
+# plus draft-consumed auxiliary hidden state source selection.
+_DRAFT_HF_OVERRIDE_KEYS = _ROPE_HF_OVERRIDE_KEYS | frozenset({"aux_hidden_state"})
 # Nested HF configs that commonly wrap those rope fields (VL / hybrid).
 _NESTED_HF_CONFIG_KEYS = frozenset(
     {
@@ -1401,10 +1404,10 @@ class SpeculativeConfig:
     def _select_draft_hf_overrides(
         overrides: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Keep rope-relevant keys, including those nested under VL wrappers."""
+        """Keep draft-relevant keys, including those nested under VL wrappers."""
         selected: dict[str, Any] = {}
         for key, value in overrides.items():
-            if key in _ROPE_HF_OVERRIDE_KEYS:
+            if key in _DRAFT_HF_OVERRIDE_KEYS:
                 selected[key] = copy.deepcopy(value)
             elif key in _NESTED_HF_CONFIG_KEYS and isinstance(value, Mapping):
                 nested = SpeculativeConfig._select_draft_hf_overrides(value)
@@ -1450,8 +1453,10 @@ class SpeculativeConfig:
 
         Dict overrides are mostly target-specific key patches, but
         rope-relevant keys (`rope_parameters` / `rope_theta`, including nested
-        `text_config`) must reach the draft or a YaRN-style target override
-        leaves the draft on native rope (#58080). `max_position_embeddings`
+        `text_config`) and draft auxiliary-state selection (`aux_hidden_state`)
+        must reach the draft — otherwise a YaRN-style target override leaves
+        the draft on native rope (#58080) or `--hf-overrides` cannot override
+        a checkpoint's auxiliary state source. `max_position_embeddings`
         stays target-only so the draft max-model-len clamp keeps holding
         (#63909).
 
