@@ -714,6 +714,7 @@ steps:
     label: production
     gpu: 1+
     mem: 16+
+    device: b60
   no_plugin: true
   working_dir: "."
   env:
