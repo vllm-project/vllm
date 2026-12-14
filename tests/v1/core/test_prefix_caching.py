@@ -27,6 +27,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
     HiSparseConnectorWorkerMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    OffloadingConnectorScheduler,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
@@ -66,6 +69,8 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SlidingWindowSpec,
 )
+from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
+from vllm.v1.kv_offload.config import OffloadingHostPoolConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
@@ -394,9 +399,78 @@ def test_hisparse_indexer_offload_is_capped_by_missing_host_prefix():
     _, num_local, _ = manager.get_computed_blocks(resumed)
     connector = object.__new__(OffloadingConnector)
     connector._kv_cache_config = manager.kv_cache_config
+    connector._host_pool = None
     connector.bind_kv_cache_manager(manager)
     assert num_local == 0
     assert connector._max_loadable_tokens(resumed, num_local) == 0
+
+
+@pytest.mark.parametrize("tier_result", [LookupResult.HIT_PENDING, LookupResult.MISS])
+def test_hisparse_tiers_extend_host_prefix_by_restoring_it_first(tier_result):
+    """Host pages a secondary tier still holds are restored into the host
+    pool before the indexer is loaded past the host prefix: the request
+    waits, and the indexer may then reach the restored pages."""
+    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
+    tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
+    original = make_request("original", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert manager.allocate_slots(original, num_new_tokens=len(tokens)) is not None
+    _publish_hisparse_pages(manager)
+    host_blocks = manager.get_blocks(original.request_id).blocks[0]
+    manager.free(original)
+    get_hisparse_coordinator(manager).host_manager.block_pool.evict_blocks(
+        {host_blocks[1].block_id, host_blocks[2].block_id}
+    )
+    resumed = make_request("resumed", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    _, num_local, _ = manager.get_computed_blocks(resumed)
+    assert num_local == HISPARSE_BLOCK_SIZE
+
+    looked_up = []
+
+    def lookup(key, req_context):
+        looked_up.append((key, req_context.get_offload_key_position(key)))
+        return tier_result
+
+    host_pool = OffloadingHostPoolConfig(
+        region_id="host",
+        group_id=0,
+        tokens_per_block=HISPARSE_BLOCK_SIZE,
+        num_blocks=16,
+        total_bytes=0,
+        segments=(),
+    )
+    scheduler = object.__new__(OffloadingConnectorScheduler)
+    scheduler._host_pool = host_pool
+    scheduler._restores_host_source = True
+    scheduler.config = SimpleNamespace(tokens_per_hash=HISPARSE_BLOCK_SIZE)
+    scheduler.manager = SimpleNamespace(lookup=lookup)
+    scheduler._req_status = {
+        "resumed": SimpleNamespace(req_context=ReqContext(req_id="resumed"))
+    }
+    bounds = []
+
+    def match(request, num_computed_tokens, max_num_new_tokens=None):
+        bounds.append(max_num_new_tokens)
+        return max_num_new_tokens, bool(max_num_new_tokens)
+
+    scheduler.get_num_new_matched_tokens = match
+    connector = object.__new__(OffloadingConnector)
+    connector._kv_cache_config = manager.kv_cache_config
+    connector._host_pool = host_pool
+    connector._kv_cache_manager = manager
+    connector.connector_scheduler = scheduler
+
+    result = connector.get_num_new_matched_tokens(resumed, num_local)
+
+    # The last page holds the token the request must compute itself.
+    expected = [(make_offload_key(resumed.block_hashes[1], 0), 32)]
+    if tier_result is LookupResult.HIT_PENDING:
+        expected.append((make_offload_key(resumed.block_hashes[2], 0), 48))
+        assert result == (None, False)
+        assert bounds == [2 * HISPARSE_BLOCK_SIZE]
+    else:
+        assert result == (0, False)
+        assert bounds == [0]
+    assert looked_up == expected
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -432,6 +506,7 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
 
     connector = object.__new__(OffloadingConnector)
     connector._kv_cache_config = manager.kv_cache_config
+    connector._host_pool = None
     connector.connector_scheduler = SimpleNamespace(get_num_new_matched_tokens=lookup)
     if nested:
         for _ in range(2):
@@ -1140,6 +1215,51 @@ def test_hisparse_finished_request_leaves_free_copies():
     pool.get_new_blocks(pool.get_num_free_blocks())
     assert not coordinator.copies
     assert not coordinator.spills_to_send
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_hisparse_freed_request_publishes_pages_still_being_written(finished):
+    """A finished request's pages still in flight to the host are published
+    once written (a P/D producer finishes before its spills land); their
+    host blocks stay allocated until then. A preempted request recomputes
+    them instead."""
+    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
+    coordinator = get_hisparse_coordinator(manager)
+    published = []
+    coordinator.add_publish_listener(
+        lambda request, blocks, first_new: published.append(
+            (request.request_id, [b.block_id for b in blocks], first_new)
+        )
+    )
+    tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
+    request = make_request("req", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert manager.allocate_slots(request, num_new_tokens=len(tokens)) is not None
+    host_blocks = list(manager.get_blocks(request.request_id).blocks[0])
+    spills = coordinator.build_offload_command().page_transfers
+    assert len(spills) == 4
+    if finished:
+        request.status = RequestStatus.FINISHED_STOPPED
+
+    manager.free(request)
+    assert coordinator.has_pending_publication("req") == finished
+    host_pool = coordinator.get_host_block_pool()
+    assert all(block.ref_cnt > 0 for block in host_blocks)
+
+    counts = {spill.transfer_id: 1 for spill in spills}
+    coordinator.update_spills(counts, counts)
+
+    cached = [
+        host_pool.get_cached_block(block_hash, [0])
+        for block_hash in request.block_hashes[:4]
+    ]
+    if finished:
+        assert published == [("req", [b.block_id for b in host_blocks], 0)]
+        assert [blocks[0] for blocks in cached] == host_blocks
+    else:
+        assert not published
+        assert cached == [None] * 4
+    assert not coordinator.has_pending_publication("req")
+    assert all(block.ref_cnt == 0 for block in host_blocks)
 
 
 def test_hisparse_reset_prefix_cache_drops_copies():

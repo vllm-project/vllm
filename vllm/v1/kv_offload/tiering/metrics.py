@@ -6,6 +6,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Protocol
 
+import numpy as np
+
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
@@ -50,10 +52,14 @@ class TieringMetricsTracker:
         tier_types: list[str],
         num_primary_chunks: int,
         primary_chunk_size: int,
+        host_chunk_size: int = 0,
     ) -> None:
+        """``host_chunk_size`` is the bytes of a HiSparse host block, whose
+        chunk ids follow the primary tier's ``num_primary_chunks``."""
         self._tier_types = tier_types
         self._num_primary_chunks = num_primary_chunks
         self._primary_chunk_size = primary_chunk_size
+        self._host_chunk_size = host_chunk_size
         self._request_states: dict[str, _RequestMetricsState] = {}
         self._tier_states = [_TierState() for _ in tier_types]
         self._stats = OffloadingConnectorStats()
@@ -109,10 +115,18 @@ class TieringMetricsTracker:
             observed = state.observed_lookups.setdefault(tier_label, {})
             observed.setdefault(key, time.monotonic() - lookup_duration)
 
+    def _primary_chunk_count(self, chunk_ids: np.ndarray) -> int:
+        return int(np.count_nonzero(chunk_ids < self._num_primary_chunks))
+
+    def _chunk_nbytes(self, chunk_id: int) -> int:
+        if chunk_id < self._num_primary_chunks:
+            return self._primary_chunk_size
+        return self._host_chunk_size
+
     def on_job_registered(self, job_metadata: _JobMetadataLike) -> None:
         transfer_job = job_metadata.transfer_job
         state = self._tier_states[job_metadata.tier_idx]
-        chunk_count = len(transfer_job.chunk_ids)
+        chunk_count = self._primary_chunk_count(transfer_job.chunk_ids)
         if transfer_job.is_promotion:
             state.active_promotion_count += 1
             state.primary_write_chunk_count += chunk_count
@@ -188,7 +202,7 @@ class TieringMetricsTracker:
     def _decrement_tier_state(self, job_metadata: _JobMetadataLike) -> None:
         transfer_job = job_metadata.transfer_job
         state = self._tier_states[job_metadata.tier_idx]
-        chunk_count = len(transfer_job.chunk_ids)
+        chunk_count = self._primary_chunk_count(transfer_job.chunk_ids)
         if transfer_job.is_promotion:
             assert state.active_promotion_count > 0
             state.active_promotion_count -= 1
@@ -207,7 +221,7 @@ class TieringMetricsTracker:
     ) -> None:
         transfer_job = job_metadata.transfer_job
         labelvalues = self.tier_label(job_metadata.tier_idx)
-        completed_key_count = len(transfer_job.keys)
+        completed_keys = None
         if not completed_job.success:
             failure_metric = (
                 TieringOffloadingMetrics.PROMOTION_JOB_FAILURES
@@ -216,7 +230,7 @@ class TieringMetricsTracker:
             )
             self._stats.increase_counter(failure_metric, labelvalues=labelvalues)
             if transfer_job.is_promotion and completed_job.successful_keys:
-                completed_key_count = len(completed_job.successful_keys)
+                completed_keys = set(completed_job.successful_keys)
             else:
                 return
 
@@ -230,7 +244,11 @@ class TieringMetricsTracker:
             if transfer_job.is_promotion
             else TieringOffloadingMetrics.WRITE_TIME
         )
-        transfer_size = completed_key_count * self._primary_chunk_size
+        transfer_size = sum(
+            self._chunk_nbytes(chunk_id)
+            for key, chunk_id in zip(transfer_job.keys, transfer_job.chunk_ids.tolist())
+            if completed_keys is None or key in completed_keys
+        )
         self._stats.increase_counter(bytes_metric, transfer_size, labelvalues)
         if completed_job.transfer_time is not None:
             self._stats.increase_counter(

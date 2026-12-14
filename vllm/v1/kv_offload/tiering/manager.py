@@ -20,7 +20,7 @@ Key Design Principles:
 """
 
 import time
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -31,6 +31,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
 from vllm.logger import init_logger
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
     LookupResult,
@@ -53,7 +54,9 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.hisparse_host import HiSparseHostPrimary
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
+from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -65,6 +68,8 @@ class PendingPromotion:
     req_context: ReqContext
     keys: list[OffloadKey] = field(default_factory=list)
     chunk_ids: list[int] = field(default_factory=list)
+    # HiSparse host keys; their blocks are allocated when the job is built.
+    host_keys: list[OffloadKey] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -74,6 +79,9 @@ class RequestState:
     is_finished: bool = False
     request_level_tiers: set[int] | None = None
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
+    # HiSparse host blocks of the request already stored to the
+    # request-level tiers.
+    num_host_blocks_cascaded: int = 0
 
 
 class JobMetadata(NamedTuple):
@@ -209,13 +217,8 @@ class TieringOffloadingManager(OffloadingManager):
         #   True:  secondary → primary (promotion)
         #   False: primary → secondary (cascade)
         self._jobs: dict[JobId, JobMetadata] = {}
-        primary_view = self.primary_tier.get_kv_memoryview()
-        assert primary_view.strides is not None
-        self._metrics = TieringMetricsTracker(
-            tier_types=[tier.tier_type for tier in self.secondary_tiers],
-            num_primary_chunks=self.primary_tier._num_chunks,
-            primary_chunk_size=primary_view.strides[0],
-        )
+        self.host: HiSparseHostPrimary | None = None
+        self._metrics = self._make_metrics_tracker()
 
         # Pending promotion requests accumulated during lookup() calls; flushed
         # as one batched submit_load() per (tier, request) in on_schedule_end().
@@ -241,6 +244,77 @@ class TieringOffloadingManager(OffloadingManager):
         self._tier_index: dict[SecondaryTierManager, int] = {
             tier: i for i, tier in enumerate(self.secondary_tiers)
         }
+
+    def _make_metrics_tracker(self) -> TieringMetricsTracker:
+        primary_view = self.primary_tier.get_kv_memoryview()
+        assert primary_view.strides is not None
+        host_chunk_size = 0
+        if self.host is not None and self.secondary_tiers:
+            rows = self.secondary_tiers[0].kv_rows
+            host_chunk_size = rows.row_nbytes(self.host.first_row)
+        return TieringMetricsTracker(
+            tier_types=[tier.tier_type for tier in self.secondary_tiers],
+            num_primary_chunks=self.primary_tier._num_chunks,
+            primary_chunk_size=primary_view.strides[0],
+            host_chunk_size=host_chunk_size,
+        )
+
+    def attach_hisparse_host(
+        self, host: HiSparseHostPrimary, publication_pending: Callable[[str], bool]
+    ) -> None:
+        """Make the HiSparse host pool the primary tier of its source group.
+
+        ``publication_pending(req_id)`` tells whether host blocks of a request
+        will still be published, and so stored to the secondary tiers.
+        """
+        assert not self._jobs
+        self.host = host
+        self._host_publication_pending = publication_pending
+        self._metrics = self._make_metrics_tracker()
+
+    def _owned_by_host(self, key: OffloadKey) -> bool:
+        return self.host is not None and self.host.owns(key)
+
+    def _split_host_keys(
+        self, keys: Collection[OffloadKey]
+    ) -> tuple[list[OffloadKey], list[OffloadKey]]:
+        primary_keys: list[OffloadKey] = []
+        host_keys: list[OffloadKey] = []
+        for key in keys:
+            (host_keys if self._owned_by_host(key) else primary_keys).append(key)
+        return primary_keys, host_keys
+
+    def cascade_host_blocks(
+        self, request: Request, blocks: Sequence[KVCacheBlock], first_new: int
+    ) -> None:
+        """Store newly published HiSparse host blocks to the secondary tiers.
+
+        Request-level tiers get every published block of the request, prefix
+        hits included; the others only ``blocks[first_new:]``.
+        """
+        state = self._req_state.get(request.request_id)
+        if state is not None:
+            req_context = state.req_context
+            request_level_tiers = state.request_level_tiers or set()
+        else:
+            req_context = ReqContext(req_id=request.request_id)
+            request_level_tiers = set()
+        indexed_keys = [
+            (index, OffloadKey(block.block_hash))
+            for index, block in enumerate(blocks)
+            if block.block_hash is not None
+        ]
+        for tier_idx, tier in enumerate(self.secondary_tiers):
+            start = first_new
+            if tier_idx in request_level_tiers:
+                assert state is not None
+                start = state.num_host_blocks_cascaded
+            tier_keys = [key for index, key in indexed_keys if index >= start]
+            if not tier_keys or not self._should_store_to_tier(tier, len(tier_keys)):
+                continue
+            tier.submit_store(self.create_store_job(tier_keys, req_context, tier_idx))
+        if state is not None:
+            state.num_host_blocks_cascaded = len(blocks)
 
     @property
     def _transfer_jobs(self) -> dict[JobId, JobMetadata]:
@@ -293,18 +367,14 @@ class TieringOffloadingManager(OffloadingManager):
             successful_keys = ()
             failed_keys = transfer_job.keys
 
-        if successful_keys:
-            self.primary_tier.complete_write(
-                successful_keys,
-                transfer_job.req_context,
-                True,
-            )
-        if failed_keys:
-            self.primary_tier.complete_write(
-                failed_keys,
-                transfer_job.req_context,
-                False,
-            )
+        req_context = transfer_job.req_context
+        for keys, success in ((successful_keys, True), (failed_keys, False)):
+            primary_keys, host_keys = self._split_host_keys(keys)
+            if primary_keys:
+                self.primary_tier.complete_write(primary_keys, req_context, success)
+            if host_keys:
+                assert self.host is not None
+                self.host.complete_restore(host_keys, req_context, success)
 
     def _process_finished_jobs(self):
         """Unconditionally poll all secondary tiers for completed jobs.
@@ -338,9 +408,14 @@ class TieringOffloadingManager(OffloadingManager):
                 else:
                     # primary→secondary transfer completed.
                     # Decrement ref_cnt on primary chunks.
-                    self.primary_tier.complete_read(
-                        transfer_job.keys, transfer_job.req_context
-                    )
+                    primary_keys, host_keys = self._split_host_keys(transfer_job.keys)
+                    if primary_keys:
+                        self.primary_tier.complete_read(
+                            primary_keys, transfer_job.req_context
+                        )
+                    if host_keys:
+                        assert self.host is not None
+                        self.host.complete_read(host_keys)
                     if completed_job.success:
                         self._update_backpressure(tier, job_metadata, completed_job)
 
@@ -416,7 +491,11 @@ class TieringOffloadingManager(OffloadingManager):
         self._maybe_process_finished_jobs()
 
         start_time = time.monotonic()
-        primary_hit = self.primary_tier.lookup(key, req_context)
+        if self._owned_by_host(key):
+            assert self.host is not None
+            primary_hit = self.host.lookup(key)
+        else:
+            primary_hit = self.primary_tier.lookup(key, req_context)
         lookup_duration = time.monotonic() - start_time
         self._metrics.on_lookup(
             req_context,
@@ -487,6 +566,21 @@ class TieringOffloadingManager(OffloadingManager):
             True if promotion was initiated, False if primary tier is full.
 
         """
+        tier_pending = self._pending_load_submissions.setdefault(tier_idx, {})
+        if self._owned_by_host(key):
+            # Host blocks are allocated when the job is built, between steps.
+            assert self.host is not None
+            if not self.host.reserve_restore(key, req_context):
+                self._metrics.on_promotion_allocation_failure()
+                return False
+            entry = tier_pending.get(req_context.req_id)
+            if entry is None:
+                entry = tier_pending[req_context.req_id] = PendingPromotion(
+                    req_context=req_context
+                )
+            entry.host_keys.append(key)
+            return True
+
         # Allocate space in primary tier for promoted chunk.
         # Must happen immediately so primary.lookup() returns None (in-flight)
         # for this key on any subsequent lookup() call within the same step,
@@ -503,7 +597,6 @@ class TieringOffloadingManager(OffloadingManager):
         assert isinstance(store_spec, CPULoadStoreSpec)
         # Defer submit_load to on_schedule_end(). Group by (tier, request) so
         # each request's chunks are submitted as one batched job per tier.
-        tier_pending = self._pending_load_submissions.setdefault(tier_idx, {})
         ctx_id = req_context.req_id
         if ctx_id not in tier_pending:
             tier_pending[ctx_id] = PendingPromotion(
@@ -526,6 +619,16 @@ class TieringOffloadingManager(OffloadingManager):
         for tier_idx, pending_by_ctx in self._pending_load_submissions.items():
             tier = self.secondary_tiers[tier_idx]
             for entry in pending_by_ctx.values():
+                if entry.host_keys:
+                    assert self.host is not None
+                    rows = self.host.allocate_restores(entry.host_keys)
+                    if rows is None:
+                        self._metrics.on_promotion_allocation_failure()
+                    else:
+                        entry.keys.extend(entry.host_keys)
+                        entry.chunk_ids.extend(rows.tolist())
+                if not entry.keys:
+                    continue
                 job_id = self._next_job_id()
                 job_metadata = TransferJob(
                     job_id=job_id,
@@ -769,13 +872,31 @@ class TieringOffloadingManager(OffloadingManager):
         The caller is responsible for the actual data transfer and
         reporting completion via get_finished_jobs().
         """
-        primary_chunks_spec = self.primary_tier.prepare_read(keys, req_context)
-        assert isinstance(primary_chunks_spec, CPULoadStoreSpec)
+        primary_keys, host_keys = self._split_host_keys(keys)
+        if not host_keys:
+            primary_chunks_spec = self.primary_tier.prepare_read(keys, req_context)
+            assert isinstance(primary_chunks_spec, CPULoadStoreSpec)
+            chunk_ids = primary_chunks_spec.chunk_ids
+        else:
+            assert self.host is not None
+            host_rows = iter(self.host.prepare_read(host_keys).tolist())
+            primary_rows: Iterator[int] = iter(())
+            if primary_keys:
+                spec = self.primary_tier.prepare_read(primary_keys, req_context)
+                assert isinstance(spec, CPULoadStoreSpec)
+                primary_rows = iter(spec.chunk_ids.tolist())
+            chunk_ids = np.array(
+                [
+                    next(host_rows if self._owned_by_host(key) else primary_rows)
+                    for key in keys
+                ],
+                dtype=np.int64,
+            )
         job_id = self._next_job_id()
         job_metadata = TransferJob(
             job_id=job_id,
             keys=keys,
-            chunk_ids=primary_chunks_spec.chunk_ids,
+            chunk_ids=chunk_ids,
             is_promotion=False,
             req_context=req_context,
         )
@@ -842,6 +963,8 @@ class TieringOffloadingManager(OffloadingManager):
             return
         if state.pending_cascade_keys:
             return
+        if self.host is not None and self._host_publication_pending(req_id):
+            return
 
         for tier_idx, tier in enumerate(self.secondary_tiers):
             if tier_idx == exclude_tier_idx:
@@ -862,6 +985,14 @@ class TieringOffloadingManager(OffloadingManager):
         # lookup()/prepare_store() were never called (e.g. no requests
         # scheduled but a tier still has_pending_work()).
         self._maybe_process_finished_jobs()
+        if self.host is not None:
+            # Scheduling is over for this step, so restored host blocks can
+            # become prefix hits, and requests that waited for their host
+            # blocks to be published can finish.
+            self.host.publish_restored()
+            for req_id, state in list(self._req_state.items()):
+                if state.is_finished:
+                    self._maybe_finalize_request(req_id)
 
         for tier in self.secondary_tiers:
             tier.serve_external_requests(self._tier_parents[tier])
@@ -876,10 +1007,10 @@ class TieringOffloadingManager(OffloadingManager):
             tier.on_schedule_end(context)
 
         for req_id in context.new_req_ids:
-            state = self._req_state.get(req_id)
-            if state is None:
+            new_state = self._req_state.get(req_id)
+            if new_state is None:
                 continue
-            self._metrics.on_request_allocated(state.req_context)
+            self._metrics.on_request_allocated(new_state.req_context)
 
     @override
     def has_pending_work(self) -> bool:
@@ -890,6 +1021,10 @@ class TieringOffloadingManager(OffloadingManager):
             bool(self._jobs)
             or any(state.pending_cascade_keys for state in self._req_state.values())
             or any(tier.has_pending_work() for tier in self.secondary_tiers)
+            or (
+                self.host is not None
+                and any(state.is_finished for state in self._req_state.values())
+            )
         )
 
     @override
@@ -930,6 +1065,8 @@ class TieringOffloadingManager(OffloadingManager):
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
+        if self.host is not None:
+            self.host.reset()
         self._metrics.assert_idle()
 
         finished_req_ids = []

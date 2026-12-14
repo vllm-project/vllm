@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -64,6 +64,24 @@ class _HiSparseRequestState:
     copies_recorded_blocks: int = 0
     pinned_clean: set[int] = field(default_factory=set)
     unpinned_pages: set[int] = field(default_factory=set)
+
+
+@dataclass
+class _DetachedPublication:
+    """A finished request's publication still waiting for durable pages.
+
+    Holds a reference on each host block it will publish, so the pool can
+    neither reuse them nor lose their contents before they are cached.
+    """
+
+    state: _HiSparseRequestState
+    blocks: list[KVCacheBlock]
+    num_cached_blocks: int
+
+
+# Called with the request, its published host blocks (a prefix of its host
+# block table) and the index of the first one this publication added.
+HostPublishListener = Callable[[Request, Sequence[KVCacheBlock], int], None]
 
 
 @dataclass
@@ -174,6 +192,38 @@ class HiSparseCoordinator:
         self._copy_by_block: dict[int, BlockHashWithGroupId] = {}
         # Unpinned GPU block id -> (request, page) pairs still reading it.
         self._owners: dict[int, set[tuple[str, int]]] = {}
+        self._detached: dict[str, _DetachedPublication] = {}
+        self._publish_listeners: list[HostPublishListener] = []
+
+    def add_publish_listener(self, listener: HostPublishListener) -> None:
+        """Call ``listener`` with every request whose host pages get
+        published, e.g. to store them to slower tiers."""
+        self._publish_listeners.append(listener)
+
+    def has_pending_publication(self, request_id: str) -> bool:
+        """Whether the request has host pages that will be published once
+        their writes finish, including after the request was freed."""
+        if request_id in self._detached:
+            return True
+        state = self.request_states.get(request_id)
+        return state is not None and state.publication is not None
+
+    def _publish(self, publication: _PendingPublication) -> None:
+        manager = self.host_manager
+        assert manager is not None
+        request = publication.request
+        first_new = manager.num_cached_block.get(request.request_id, 0)
+        manager.publish_blocks(
+            request,
+            publication.num_computed_tokens,
+            retention_interval=publication.retention_interval,
+            replay_boundaries=publication.replay_boundaries,
+        )
+        if self._publish_listeners:
+            num_published = manager.num_cached_block.get(request.request_id, 0)
+            blocks = manager.req_to_blocks[request.request_id][:num_published]
+            for listener in self._publish_listeners:
+                listener(request, blocks, first_new)
 
     def _get_request_state(self, request_id: str) -> _HiSparseRequestState:
         state = self.request_states.get(request_id)
@@ -448,23 +498,19 @@ class HiSparseCoordinator:
         num_pages = num_computed_tokens // manager.block_size
         request_id = request.request_id
         state = self._get_request_state(request_id)
-        if state.ready_prefix_pages >= num_pages:
-            manager.publish_blocks(
-                request,
-                num_computed_tokens,
-                retention_interval=retention_interval,
-                replay_boundaries=replay_boundaries,
-            )
-            self._record_copies(request_id, num_computed_tokens)
-            state.publication = None
-            return
-        state.publication = _PendingPublication(
+        publication = _PendingPublication(
             request=request,
             num_computed_tokens=num_computed_tokens,
             num_pages=num_pages,
             retention_interval=retention_interval,
             replay_boundaries=replay_boundaries,
         )
+        if state.ready_prefix_pages >= num_pages:
+            self._publish(publication)
+            self._record_copies(request_id, num_computed_tokens)
+            state.publication = None
+            return
+        state.publication = publication
 
     def _publish_host_blocks_if_ready(self, request_id: str) -> None:
         state = self.request_states.get(request_id)
@@ -473,13 +519,7 @@ class HiSparseCoordinator:
         publication = state.publication
         if publication is None or state.ready_prefix_pages < publication.num_pages:
             return
-        assert self.host_manager is not None
-        self.host_manager.publish_blocks(
-            publication.request,
-            publication.num_computed_tokens,
-            retention_interval=publication.retention_interval,
-            replay_boundaries=publication.replay_boundaries,
-        )
+        self._publish(publication)
         self._record_copies(request_id, publication.num_computed_tokens)
         state.publication = None
 
@@ -709,11 +749,16 @@ class HiSparseCoordinator:
             and pending.worker_completions >= pending.expected_worker_completions
         ]
         completed_request_ids: set[str] = set()
+        detached_request_ids: set[str] = set()
         for pending in completed:
             self.pending_spills.pop(pending.transfer_id, None)
             request_id, page_idx = pending.page
             pending.request_state.pending_pages.pop(page_idx, None)
-            if self.request_states.get(request_id) is pending.request_state:
+            detached = self._detached.get(request_id)
+            if detached is not None and detached.state is pending.request_state:
+                pending.request_state.valid_pages.add(page_idx)
+                detached_request_ids.add(request_id)
+            elif self.request_states.get(request_id) is pending.request_state:
                 if not pending.restore:
                     pending.request_state.valid_pages.add(page_idx)
                 if page_idx in pending.request_state.valid_pages:
@@ -728,6 +773,63 @@ class HiSparseCoordinator:
             while state.ready_prefix_pages in state.valid_pages:
                 state.ready_prefix_pages += 1
             self._publish_host_blocks_if_ready(request_id)
+        for request_id in detached_request_ids:
+            self._publish_detached_if_ready(request_id)
+
+    def _detach_publication(
+        self, request_id: str, state: _HiSparseRequestState
+    ) -> None:
+        """Keep a finished request's pending publication alive.
+
+        Pages already durable or still being written are published once the
+        writes land; the publication stops at the first page that neither is
+        nor will be durable.
+        """
+        publication = state.publication
+        if publication is None or not publication.request.is_finished():
+            return
+        manager = self.host_manager
+        assert manager is not None
+        num_pages = state.ready_prefix_pages
+        while num_pages < publication.num_pages and (
+            num_pages in state.valid_pages or num_pages in state.pending_pages
+        ):
+            num_pages += 1
+        num_cached_blocks = manager.num_cached_block.get(request_id, 0)
+        if num_pages <= num_cached_blocks:
+            return
+        blocks = manager.req_to_blocks[request_id][:num_pages]
+        manager.block_pool.touch(blocks)
+        publication.num_pages = num_pages
+        publication.num_computed_tokens = num_pages * manager.block_size
+        self._detached[request_id] = _DetachedPublication(
+            state, blocks, num_cached_blocks
+        )
+        self._publish_detached_if_ready(request_id)
+
+    def _publish_detached_if_ready(self, request_id: str) -> None:
+        detached = self._detached[request_id]
+        state = detached.state
+        while state.ready_prefix_pages in state.valid_pages:
+            state.ready_prefix_pages += 1
+        publication = state.publication
+        assert publication is not None
+        if state.ready_prefix_pages < publication.num_pages:
+            return
+        del self._detached[request_id]
+        manager = self.host_manager
+        assert manager is not None
+        manager.block_pool.cache_full_blocks(
+            request=publication.request,
+            blocks=detached.blocks,
+            num_cached_blocks=detached.num_cached_blocks,
+            num_full_blocks=publication.num_pages,
+            block_size=manager.block_size,
+            kv_cache_group_id=manager.kv_cache_group_id,
+        )
+        for listener in self._publish_listeners:
+            listener(publication.request, detached.blocks, detached.num_cached_blocks)
+        manager.block_pool.free_blocks(reversed(detached.blocks))
 
     def free(self, request_id: str) -> None:
         """Detach the request; its clean pages stay readable copies in the pool."""
@@ -735,6 +837,7 @@ class HiSparseCoordinator:
         state = self.request_states.pop(request_id, None)
         if state is None:
             return
+        self._detach_publication(request_id, state)
         for manager in self.resident_managers:
             blocks = manager.req_to_blocks.get(request_id)
             if not blocks:

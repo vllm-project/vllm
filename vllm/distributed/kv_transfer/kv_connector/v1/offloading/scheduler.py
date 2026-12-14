@@ -4,7 +4,7 @@ import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import chain, islice
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
@@ -58,6 +58,9 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
+
+if TYPE_CHECKING:
+    from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 
 logger = init_logger(__name__)
 
@@ -572,6 +575,8 @@ class OffloadingConnectorScheduler:
         )
         self.manager: OffloadingManager = spec.get_manager()
         self._connector_stats = OffloadingConnectorStats()
+        self._host_pool = spec.config.host_pool
+        self._restores_host_source = False
 
         full_attention_groups: list[int] = []
         sliding_window_groups: list[int] = []
@@ -632,6 +637,67 @@ class OffloadingConnectorScheduler:
         self._block_id_to_pending_jobs: dict[int, set[int]] = {}
 
         self._events_tracker = OffloadingEventsTracker(spec.kv_events_config)
+
+    def attach_hisparse_host(self, coordinator: "HiSparseCoordinator") -> None:
+        """Offload the HiSparse host pool through the secondary tiers.
+
+        The pool becomes the primary tier of its source group's keys, and the
+        coordinator's published host blocks are stored to the tiers.
+        """
+        from vllm.v1.kv_offload.tiering.hisparse_host import HiSparseHostPrimary
+        from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
+
+        host_pool = self._host_pool
+        assert host_pool is not None
+        manager = self.manager
+        assert isinstance(manager, TieringOffloadingManager)
+        block_pool = coordinator.get_host_block_pool()
+        assert block_pool is not None
+        assert coordinator.host_group_id == host_pool.group_id
+        rows = manager.secondary_tiers[0].kv_rows
+        manager.attach_hisparse_host(
+            HiSparseHostPrimary(
+                block_pool,
+                host_pool.group_id,
+                host_pool.tokens_per_block,
+                first_row=rows.first_row[1],
+            ),
+            coordinator.has_pending_publication,
+        )
+        coordinator.add_publish_listener(manager.cascade_host_blocks)
+        self._restores_host_source = True
+
+    def restore_host_source(self, request: Request, num_host_tokens: int) -> int:
+        """Restore the HiSparse host prefix of ``request`` beyond its first
+        ``num_host_tokens`` tokens, which the host pool already holds.
+
+        Returns the number of tokens being restored from the secondary tiers;
+        they become host prefix hits once restored, so the caller waits.
+        """
+        if not self._restores_host_source or request.skip_reading_prefix_cache:
+            return 0
+        host_pool = self._host_pool
+        assert host_pool is not None
+        block_size = host_pool.tokens_per_block
+        hashes_per_block = block_size // self.config.tokens_per_hash
+        req_context = self._req_status[request.request_id].req_context
+        num_restoring = 0
+        for block_idx in range(
+            num_host_tokens // block_size, (request.num_tokens - 1) // block_size
+        ):
+            end_token = (block_idx + 1) * block_size
+            key = make_offload_key(
+                request.block_hashes[(block_idx + 1) * hashes_per_block - 1],
+                host_pool.group_id,
+            )
+            req_context.set_offload_key_position(key, end_token)
+            result = self.manager.lookup(key, req_context)
+            if result is LookupResult.MISS:
+                break
+            # A HIT here was published this step; it counts once the KV cache
+            # manager sees it on the next one.
+            num_restoring += block_size
+        return num_restoring
 
     def _maybe_observe_lookup_async_delay(
         self, req_status: RequestOffloadState
@@ -1024,6 +1090,9 @@ class OffloadingConnectorScheduler:
     def on_new_request(self, request: Request) -> None:
         """Called when a new request is added to the scheduler."""
         req_context = _create_req_context(request)
+        if self._restores_host_source:
+            # Restored host blocks are published with their request's tokens.
+            req_context.set_state(request)
         offloading_context = self.manager.on_new_request(req_context)
         req_status = RequestOffloadState(
             config=self.config,
