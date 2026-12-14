@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, overload
@@ -40,11 +41,10 @@ from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.outputs import PoolingRequestOutput, RequestOutput
 from vllm.platforms import current_platform
-from vllm.renderers import ChatParams
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
+    ChatTemplateConfig,
     ChatTemplateContentFormatOption,
-    load_chat_template,
 )
 from vllm.sampling_params import SamplingParams
 from vllm.tokenizers import TokenizerLike
@@ -103,7 +103,13 @@ class LLM(
             a tag name, or a commit id.
         tokenizer_revision: The specific tokenizer version to use. It can be a
             branch name, a tag name, or a commit id.
-        chat_template: The chat template to apply.
+        chat_template: Deprecated. Use `chat_template_config` instead.
+        chat_template_config: Default settings for rendering chat, including the
+            template, message content format, and template kwargs. The template
+            can be inline Jinja, a file path (`str` or `Path`), or a built-in
+            template name. A template set in this config takes precedence over
+            `chat_template`, which serves as a fallback when the config leaves
+            the template unset.
         seed: The seed to initialize the random number generator for sampling.
         gpu_memory_utilization: The ratio (between 0 and 1) of GPU memory to
             reserve for the model weights, activations, and KV cache. Higher
@@ -126,7 +132,7 @@ class LLM(
         enable_extensible_kv_cache: Reserve the KV cache address range with
             device virtual memory and commit physical pages after warmup, so
             the cache is sized from the memory actually free after CUDA graph
-            capture. Defaults to on for CUDA and ROCm.
+            capture. Defaults to on for CUDA and ROCm (off on XPU).
         cpu_offload_gb: The size (GiB) of CPU memory to use for offloading
             the model weights. This virtually increases the GPU memory space
             you can use to hold the model weights, at the cost of CPU-GPU data
@@ -202,6 +208,7 @@ class LLM(
         revision: str | None = None,
         tokenizer_revision: str | None = None,
         chat_template: Path | str | None = None,
+        chat_template_config: ChatTemplateConfig | None = None,
         seed: int = 0,
         gpu_memory_utilization: float | None = None,
         cpu_offload_gb: float = 0,
@@ -373,10 +380,27 @@ class LLM(
 
         self.runner_type = self.model_config.runner_type
         self.renderer = self.llm_engine.renderer
-        self.chat_template = load_chat_template(chat_template)
         self.input_processor = self.llm_engine.input_processor
 
-        self.renderer.warmup(ChatParams(chat_template=self.chat_template))
+        if chat_template is not None:
+            warning = (
+                "LLM(chat_template=...) is deprecated. "
+                "Use LLM(chat_template_config=ChatTemplateConfig(...)) instead."
+            )
+            if (
+                chat_template_config is not None
+                and chat_template_config.chat_template is not None
+            ):
+                warning += (
+                    " chat_template_config.chat_template overrides chat_template."
+                )
+            warnings.warn(warning, DeprecationWarning, stacklevel=2)
+
+        chat_template_config = ChatTemplateConfig.resolve_offline_chat_template_config(
+            chat_template_config, legacy_chat_template=chat_template
+        )
+        self.renderer.set_chat_template_config(chat_template_config)
+        self.renderer.warmup()
 
         # The renderer thread pool is only consumed by the async renderer
         # path; the synchronous `LLM` entrypoint runs multimodal
@@ -686,7 +710,7 @@ class LLM(
                 When it is a list, the list must have the same length as the
                 prompts and it is paired one by one with the prompt.
             chat_template: The template to use for structuring the chat.
-                If not provided, the model's default chat template will be used.
+                Defaults to the configured template, then the model's template.
             chat_template_content_format: The format to render message content.
 
                 - "string" will render the content as a string.
@@ -860,6 +884,10 @@ class LLM(
         return self.llm_engine.reset_prefix_cache(
             reset_running_requests, reset_connector
         )
+
+    def reset_encoder_cache(self) -> None:
+        """Drop cached encoder outputs, e.g. after a weight update."""
+        self.llm_engine.reset_encoder_cache()
 
     def sleep(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True

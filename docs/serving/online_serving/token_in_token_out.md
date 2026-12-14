@@ -230,15 +230,29 @@ vllm serve Qwen/Qwen3-VL-2B-Instruct --enable-scale-out \
     --mm-tensor-refs-config '{"s3_allowed_uri_prefix": "s3://mm-tensors/rollouts"}'
 ```
 
+To load referenced tensors from Azure Blob Storage instead (or alongside S3), set `azure_allowed_uri_prefix` and pass `az://container/blob` URIs in `kwargs_refs`:
+
+```bash
+AZURE_STORAGE_ACCOUNT_NAME=myaccount \
+vllm serve Qwen/Qwen3-VL-2B-Instruct --enable-scale-out \
+    --mm-tensor-refs-config '{"azure_allowed_uri_prefix": "az://mm-tensors/rollouts"}'
+```
+
 The config's fields are:
 
-- `s3_allowed_uri_prefix`: the `s3://bucket/prefix` that every reference must be under. Required.
+- `s3_allowed_uri_prefix`: the `s3://bucket/prefix` that every S3 reference must be under.
+- `azure_allowed_uri_prefix`: the `az://container/prefix` that every Azure Blob reference must be under. At least one of `s3_allowed_uri_prefix` or `azure_allowed_uri_prefix` is required.
 - `max_object_bytes`: the largest object the server downloads. Default: 1 GiB.
 - `max_request_bytes`: the largest total size of the objects one request references. A request over it fails with a 400 before anything is downloaded. Default: 1 GiB.
 - `max_reserved_bytes`: the memory one API server reserves for referenced tensors. Each request reserves twice the declared size of its objects, for the downloaded bytes and the decoded tensors, and keeps the reservation until it finishes, even if the client disconnects. Requests wait in arrival order until their reservation fits. It must be at least twice `max_request_bytes`. Default: 8 GiB.
 - `max_concurrent_reads`: how many requests per API server can download references at once. Default: 32.
 
-The endpoint and credentials come from the server's environment, never from the request: `S3_ENDPOINT_URL` if set, otherwise the standard boto3 configuration (for example `AWS_ENDPOINT_URL_S3`, or `addressing_style` in the AWS config file). The server needs `boto3` installed, creates its S3 client at startup, and never deletes objects, so expire them on the client side, for example with a bucket lifecycle rule. Only the Python frontend accepts `kwargs_refs`.
+The endpoint and credentials come from the server's environment, never from the request:
+
+- **S3**: `S3_ENDPOINT_URL` if set, otherwise the standard boto3 configuration (for example `AWS_ENDPOINT_URL_S3`, or `addressing_style` in the AWS config file). Needs `boto3` installed.
+- **Azure Blob Storage**: `AZURE_STORAGE_CONNECTION_STRING`, or `AZURE_STORAGE_ACCOUNT_NAME` (with optional `AZURE_STORAGE_ENDPOINT_SUFFIX`) paired with `AZURE_STORAGE_SAS_TOKEN`, `AZURE_STORAGE_ACCOUNT_KEY`, or `DefaultAzureCredential` (managed identity, workload identity, `az login`, or service principal env vars). Needs `azure-storage-blob` and `azure-identity` installed.
+
+The server creates its object-storage client(s) at startup and never deletes objects, so expire them on the client side, for example with a bucket/container lifecycle rule. Only the Python frontend accepts `kwargs_refs`.
 
 Like `kwargs_data`, `kwargs_refs` is meant for clients in one trust domain:
 
@@ -260,3 +274,13 @@ curl -X POST http://localhost:8000/inference/v1/abort_requests \
 The request ID is the `request_id` the server returned: the `X-Request-Id` header or body `request_id` you sent, prefixed with `generate-tokens-`. A missing `request_ids` returns a 400. The response is empty and the abort finishes in the background.
 
 With `--tokens-only`, the same handler is also served at `POST /abort_requests` for existing deployments. That path doesn't require the API key, even when `--api-key` is set. See [Security](../../usage/security.md#unprotected-endpoints-no-api-key-required).
+
+## Rust frontend with a remote generation worker
+
+Set `--remote-generation-url` to the worker’s gRPC address. This requires `--max-model-len` to be the worker’s effective context limit in tokens. Use the same model on both sides. The frontend and worker can use different `--served-model-name` aliases for that model.
+
+```bash
+vllm-rs serve Qwen/Qwen3-0.6B --remote-generation-url http://worker:50051 --max-model-len 512
+```
+
+The frontend sends stop strings to a worker that has a tokenizer, and the worker ends the request on a match. The worker matches stop strings with its own tokenizer and checks them against its own `VLLM_MAX_STOP_STRINGS`, so use the same tokenizer and the same `VLLM_MAX_STOP_STRINGS` on both sides. With a different tokenizer, the frontend may not find a match the worker stopped on, and the stop string stays in the text. With `--skip-tokenizer-init` or `--tokens-only` on the worker, the frontend matches stop strings itself and cancels the request. The frontend reads this from the worker's `vllm.Control` service whenever the worker turns serving, and matches stop strings itself if that read fails. Where that service is not reachable, for example behind a gateway that routes only `vllm.Inference`, the frontend assumes a tokenizer, so a worker without one returns an error for stop strings; route `vllm.Control` to such workers.
