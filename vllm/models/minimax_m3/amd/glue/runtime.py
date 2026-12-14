@@ -132,7 +132,7 @@ class M3Glue:
         # padded M -> True, or None when refused
         self._sp_ok: dict[int, bool | None] = {}
         self.shared: dict[int, object] = {}  # layer id -> SharedWeights
-        self.shared_fused: str | None = None  # "mxfp8" / "bf16": inside the MoE
+        self.shared_fused: str | None = None  # "mxfp8": inside the MoE
         self._tls = threading.local()
         self._moe: dict[int, object] = {}  # layer id -> AiterMoe (lazy, host only)
         # width -> (tuned row, activation dtype), or None when refused
@@ -202,9 +202,9 @@ class M3Glue:
                 "MiniMax-M3 glue paths off: %s", err or "refused on another rank"
             )
             return
-        # the shared expert inside the a16w4 MoE launches when the installed AITER
-        # takes it and the model's SwiGLU is the kernels' (MXFP8 weights when that
-        # AITER reads them, else their bf16 upcast); else separate MXFP8 GEMMs
+        # the shared expert inside the a16w4 MoE launches (on its MXFP8 weights)
+        # when the installed AITER takes it and the model's SwiGLU is the kernels';
+        # else separate MXFP8 GEMMs
         fmts = {
             fused_shared_supported(layer.block_sparse_moe.shared_experts)
             for layer in self.layers
