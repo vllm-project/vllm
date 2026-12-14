@@ -93,7 +93,7 @@ def test_extract_hidden_states_with_predictable_dummy_model(
 
     Tests 3 scenarios:
 
-    1. **Basic extraction**: unsorted layer selection, multiple prompts
+    1. **Basic extraction**: unsorted, repeated layer IDs, multiple prompts
        of varying length — verifies correct layer association and
        deterministic values.
     2. **Chunked prefill**: max_num_batched_tokens=128 with ~500-token
@@ -103,9 +103,9 @@ def test_extract_hidden_states_with_predictable_dummy_model(
        include_output_tokens — verifies per-request kv_transfer_params
        plumbing.
     """
-    layer_ids = [5, 2, 10]
-    expected_layer_ids = sorted(layer_ids)
-    num_layers = len(layer_ids)
+    layer_ids = [5, 2, 10, 5]
+    expected_layer_ids = [2, 5, 10]
+    num_layers = len(expected_layer_ids)
     max_num_batched_tokens = 128
 
     llm = LLM(
