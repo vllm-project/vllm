@@ -24,7 +24,9 @@ class ReasoningConfig:
     reasoning_start_str: str = ""
     """String that indicates the start of reasoning."""
     reasoning_end_str: str = ""
-    """String forced when the thinking budget is exhausted."""
+    """String forced when the thinking budget is exhausted. Defaults to the
+    reasoning parser's `forced_reasoning_end_str` if it defines one, otherwise
+    to the parser's reasoning end marker."""
 
     _reasoning_start_token_ids: list[int] | None = field(
         default=None, init=False, repr=False
@@ -90,8 +92,11 @@ class ReasoningConfig:
                 reasoning_start_str = start_token
 
             end_token = reasoning_parser.reasoning_end_str
-            if end_token and not reasoning_end_str:
-                reasoning_end_str = end_token
+            forced_end_token = (
+                getattr(reasoning_parser, "forced_reasoning_end_str", None) or end_token
+            )
+            if forced_end_token and not reasoning_end_str:
+                reasoning_end_str = forced_end_token
             natural_reasoning_end_str = end_token or ""
 
         if not natural_reasoning_end_str:
