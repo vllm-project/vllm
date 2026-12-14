@@ -256,6 +256,10 @@ class ErgoMoE(nn.Module):
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
         # Pre-processed weights bind `fused_moe_impl` at the first forward.
+        # FIXME: drop the quantized-activation conditions once vllm-xpu-kernels
+        # ships https://github.com/vllm-project/vllm-xpu-kernels/pull/775
+        # (https://github.com/vllm-project/vllm-xpu-kernels/issues/774) and
+        # requirements/xpu.txt pins that release.
         impl = experts.fused_moe_impl if isinstance(experts, XPUExperts) else None
         if (
             experts.quant_dtype is not None and not experts.expects_unquantized_inputs
@@ -271,7 +275,8 @@ class ErgoMoE(nn.Module):
                 "Ergo's per-route norm runs as a vllm-xpu-kernels MoE hook, "
                 "which needs the kernel path with unquantized activations; on "
                 f"this GPU and environment {type(experts).__name__} takes the "
-                "reference path or quantizes the activations."
+                "reference path or quantizes the activations; see "
+                "https://github.com/vllm-project/vllm-xpu-kernels/issues/774."
             )
         experts.post_gemm2_hook = self._finalize_routes
 
