@@ -225,6 +225,7 @@ class TrtLlmBf16ExpertsModular(TrtLlmBf16ExpertsBase, mk.FusedMoEExpertsModular)
             hidden_states,
             quant_mode="bf16",
             hidden_size=self.hidden_dim,
+            do_finalize=not defer,
             intermediate_size=self.intermediate_size_per_partition,
             num_experts=global_num_experts,
             top_k=topk_ids.size(1),

@@ -363,7 +363,7 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
 
         workspace = self._get_workspace(
             hidden_states,
-            do_finalize=output is not None,
+            do_finalize=output is not None and not defer,
             quant_mode="nvfp4",
             hidden_size=self.hidden_dim,
             intermediate_size=self.intermediate_size_per_partition,
