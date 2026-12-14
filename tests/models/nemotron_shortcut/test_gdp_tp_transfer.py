@@ -133,11 +133,92 @@ def test_decode_ranks_get_their_channels(
         assert torch.equal(d_page[0], expected)
 
 
+def _replay_rank_page(
+    states: list[torch.Tensor], tp_size: int, rank: int, conv_parts: list[int]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A rank's replay page: its channels of every conv part of the conv ring
+    (one row at a time), then its heads of the other four states."""
+    conv, *by_head = states
+    local_conv = torch.cat(
+        [
+            part[:, :, rank * size // tp_size : (rank + 1) * size // tp_size]
+            for part, size in zip(conv.split(conv_parts, dim=2), conv_parts)
+        ],
+        dim=2,
+    ).flatten(1)
+    heads = len(by_head[0][0]) // tp_size
+    raw = torch.cat(
+        [local_conv.view(torch.uint8)]
+        + [
+            s[:, rank * heads : (rank + 1) * heads].flatten(1).view(torch.uint8)
+            for s in by_head
+        ],
+        dim=1,
+    ).flatten()
+    return raw, raw.view(torch.int8).view(NUM_BLOCKS, 1, 1, -1)
+
+
+@pytest.mark.parametrize("p_tp,d_tp", TP_PAIRS)
 @pytest.mark.parametrize("num_spec", [1, 3])
-def test_replay_page_is_left_undeclared(num_spec):
-    """The replay page keeps its five states whole: its layer does not declare
-    parts for it (KV connectors reject GDP replay), and building its spec does
-    not fail."""
-    spec = _layer_spec(2, 2, "SD", num_spec, replay=True)
-    assert len(spec.shapes) == 5
-    assert not spec.component_specs
+def test_replay_page_ranks_get_their_states(p_tp, d_tp, num_spec):
+    """Every state of the replay page (conv ring, checkpoint, K, U and g
+    rings) reaches each decode rank as its own channels or heads."""
+    num_householder = 3
+    shapes = gdp_replay_state_shape(
+        1, NUM_HEADS, NUM_HEADS, KEY_HEAD, VALUE_HEAD, CONV_KERNEL,
+        num_householder, num_spec,
+    )  # fmt: skip
+    dtypes = gdp_replay_state_dtype(torch.float16, "auto", "float32")
+    values = iter(range(1, 1 << 24))
+
+    def state(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        n = NUM_BLOCKS * torch.Size(shape).numel()
+        data = [next(values) % 1000 for _ in range(n)]
+        return torch.tensor(data, dtype=dtype).view(NUM_BLOCKS, *shape)
+
+    states = [state(shape, dtype) for shape, dtype in zip(shapes, dtypes)]
+    conv_parts = (
+        [NUM_HEADS * VALUE_HEAD] * num_householder
+        + [NUM_HEADS * KEY_HEAD] * num_householder
+        + [NUM_HEADS * KEY_HEAD]
+    )
+    p_spec = _layer_spec(num_householder, p_tp, "SD", num_spec, replay=True)
+    d_spec = _layer_spec(num_householder, d_tp, "SD", num_spec, replay=True)
+    assert len(p_spec.component_specs) == 5
+    assert p_spec.state_content_size_bytes == sum(
+        torch.Size(s).numel() * d.itemsize
+        for s, d in zip(
+            gdp_replay_state_shape(
+                p_tp,
+                NUM_HEADS,
+                NUM_HEADS,
+                KEY_HEAD,
+                VALUE_HEAD,
+                CONV_KERNEL,
+                num_householder,
+                num_spec,
+            ),  # fmt: skip
+            dtypes,
+        )
+    )
+    p_pages = [_replay_rank_page(states, p_tp, r, conv_parts) for r in range(p_tp)]
+    for d_rank in range(d_tp):
+        expected, _ = _replay_rank_page(states, d_tp, d_rank, conv_parts)
+        zeros = torch.zeros_like(expected)
+        d_page = (zeros, zeros.view(torch.int8).view(NUM_BLOCKS, 1, 1, -1))
+        transfer_kv(p_spec, p_pages, p_tp, d_spec, d_page, d_tp, d_rank)
+        assert torch.equal(d_page[0], expected)
+
+
+def test_plain_and_replay_pages_do_not_pair():
+    """A plain GDP prefill and a replay decode engine disagree on the page;
+    the transfer refuses instead of copying bytes of another layout."""
+    plain = _layer_spec(3, 1, "SD", 1)
+    replay = _layer_spec(3, 2, "SD", 1, replay=True)
+
+    def page(spec: MambaSpec) -> tuple[torch.Tensor, torch.Tensor]:
+        raw = torch.zeros(NUM_BLOCKS * spec.state_content_size_bytes, dtype=torch.uint8)
+        return raw, raw.view(torch.int8).view(NUM_BLOCKS, 1, 1, -1)
+
+    with pytest.raises(NotImplementedError):
+        transfer_kv(plain, [page(plain)], 1, replay, page(replay), 2, 0)

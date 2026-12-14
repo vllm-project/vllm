@@ -328,6 +328,40 @@ def test_add_request_seeds_state_idx_in_mamba_blocks() -> None:
     assert state._mamba_state_idx_gpu[1] == 121
 
 
+@pytest.mark.parametrize(
+    "prefix_caching,num_computed,column",
+    [(False, 0, None), (False, 64, 0), (True, 64, 0), (True, 2_000, 1)],
+)
+def test_a_request_that_arrives_with_computed_tokens_has_its_cursors_reset(
+    prefix_caching, num_computed, column
+) -> None:
+    """A request that arrives with computed tokens (a KV connector loaded
+    them) has its block's replay cursors reset; a fresh request does not. Adding
+    the request alone, as a streaming update of a resident one does, resets
+    nothing."""
+    state = object.__new__(MambaHybridModelState)
+    state.cache_config = SimpleNamespace(block_size=16, mamba_block_size=1_000)
+    state.prefix_caching = prefix_caching
+    state.mm_prefix_ranges = None
+    state.rope_state = None
+    state.prompt_embeds_state = None
+    state.num_accepted_tokens_gpu = torch.ones(2, dtype=torch.int32)
+    state._mamba_state_idx_gpu = torch.zeros(2, dtype=torch.int32)
+    manager = Mock()
+    state._state_managers = [manager]
+    block_ids = ([4, 5, 6],)
+    data = SimpleNamespace(num_computed_tokens=num_computed, block_ids=block_ids)
+
+    state.add_request(1, data)
+    manager.reset_arrived.assert_not_called()
+
+    state.on_request_arrived(1, data)
+    if column is None:
+        manager.reset_arrived.assert_not_called()
+    else:
+        manager.reset_arrived.assert_called_once_with(block_ids, column)
+
+
 def test_padded_prompt_tail_builds_as_spec_decode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

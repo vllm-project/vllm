@@ -126,6 +126,13 @@ class ModelState(ABC):
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         return None
 
+    def on_request_arrived(self, req_index: int, new_req_data: NewRequestData) -> None:
+        """After `add_request`, for a request new to this worker. A streaming
+        update of a resident request skips it. Computed tokens the request
+        arrives with were not computed here: a prefix-cache hit or a KV
+        connector load."""
+        return None
+
     def get_mrope_position_delta(self, req_index: int) -> int | None:
         """M-RoPE position delta of the request at `req_index`, or None if the
         model does not use M-RoPE."""

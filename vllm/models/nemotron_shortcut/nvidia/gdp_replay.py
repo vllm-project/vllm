@@ -789,6 +789,16 @@ class GdpReplayTrackers:
         copies it to the device with a blocking memcpy."""
         self.trackers.index_fill_(1, slots.long(), 0)
 
+    def reset_arrived(self, block_ids: Sequence[Sequence[int]], column: int) -> None:
+        """A request whose state a KV connector loaded arrives with the
+        cursors of its block's previous owner, but its first step is a replay
+        decode, not a prefill that resets them: zero them. The block table's
+        first GDP group holds the cursors. Asynchronous, so no sync."""
+        if self.base.numel() == 0:
+            return
+        block = block_ids[self.group_ids[0]][column]
+        self.reset(async_tensor_h2d([block], self.base.device, torch.int32))
+
     def plan_step(
         self,
         metadatas: Sequence[object],
@@ -1243,12 +1253,17 @@ def validate_gdp_replay(vllm_config: VllmConfig) -> None:
     ):
         raise ValueError("GDP replay does not support adaptive verification")
     kv_transfer_config = vllm_config.kv_transfer_config
-    if kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance:
-        # The cursors live outside the KV cache, so a transferred block
-        # arrives without them.
+    if (
+        kv_transfer_config is not None
+        and kv_transfer_config.is_kv_transfer_instance
+        and kv_transfer_config.kv_connector != "NixlConnector"
+    ):
+        # A producer's pages are canonical after its prefill, and the decode
+        # side resets a loaded request's cursors (`reset_arrived`). Offload
+        # would copy live decode pages, whose rings are not folded yet.
         raise ValueError(
-            "GDP replay does not support KV connectors (P/D disaggregation, "
-            "KV cache offload) yet"
+            "GDP replay supports only the NIXL connector (P/D disaggregation), "
+            f"not {kv_transfer_config.kv_connector} (KV cache offload) yet"
         )
     mamba_config = vllm_config.mamba_config
     if (

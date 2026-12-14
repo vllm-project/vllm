@@ -29,6 +29,11 @@ class MambaStateManager(Protocol):
     def block_copy_tensors(self) -> Sequence[torch.Tensor]:
         """Per-block tensors that the scheduler's block copies also move."""
 
+    def reset_arrived(self, block_ids: Sequence[Sequence[int]], column: int) -> None:
+        """A request arrived with computed tokens (a KV connector loaded its
+        state, which was prefilled elsewhere): zero its cursors in the block
+        at block-table `column`, which hold the block's previous owner's."""
+
     def migrate(
         self,
         idx_mapping: torch.Tensor,

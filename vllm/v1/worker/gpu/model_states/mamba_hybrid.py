@@ -162,6 +162,17 @@ class MambaHybridModelState(DefaultModelState):
             for tensor in manager.block_copy_tensors()
         ]
 
+    def on_request_arrived(self, req_index: int, new_req_data: NewRequestData) -> None:
+        if not self._state_managers or new_req_data.num_computed_tokens == 0:
+            return
+        column = 0
+        if self.prefix_caching:
+            column = (
+                new_req_data.num_computed_tokens - 1
+            ) // self.cache_config.mamba_block_size
+        for manager in self._state_managers:
+            manager.reset_arrived(new_req_data.block_ids, column)
+
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:

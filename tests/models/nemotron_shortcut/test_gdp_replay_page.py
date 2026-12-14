@@ -88,7 +88,7 @@ def _vllm_config(
     num_spec=3,
     prefix_caching=False,
     key_dim=KEY_DIM,
-    kv_transfer=False,
+    kv_transfer: str | None = None,
     dtype=torch.bfloat16,
     conv_cache_dtype="auto",
     ubatching=False,
@@ -126,7 +126,9 @@ def _vllm_config(
         ),
         num_speculative_tokens=num_spec,
         kv_transfer_config=(
-            SimpleNamespace(is_kv_transfer_instance=True) if kv_transfer else None
+            SimpleNamespace(is_kv_transfer_instance=True, kv_connector=kv_transfer)
+            if kv_transfer
+            else None
         ),
         mamba_config=SimpleNamespace(
             enable_stochastic_rounding=stochastic_rounding,
@@ -149,6 +151,10 @@ def test_validator_accepts_a_supported_config(sm100, prefix_caching):
     validate_gdp_replay(_vllm_config(prefix_caching=prefix_caching))
 
 
+def test_validator_accepts_the_nixl_connector(sm100):
+    validate_gdp_replay(_vllm_config(kv_transfer="NixlConnector"))
+
+
 @pytest.mark.parametrize(
     "overrides,match",
     [
@@ -160,7 +166,7 @@ def test_validator_accepts_a_supported_config(sm100, prefix_caching):
         ({"conv_cache_dtype": "float32"}, "bfloat16 model and conv cache"),
         ({"ubatching": True}, "microbatching"),
         ({"adaptive_verification": True}, "adaptive verification"),
-        ({"kv_transfer": True}, "does not support KV connectors"),
+        ({"kv_transfer": "OffloadingConnector"}, "supports only the NIXL connector"),
     ],
 )
 def test_validator_rejects_what_the_op_cannot_run(sm100, overrides, match):

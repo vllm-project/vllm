@@ -37,6 +37,20 @@ def _bound_trackers(num_blocks: int, conv_rows: int) -> GdpReplayTrackers:
     return trackers
 
 
+def test_a_loaded_request_starts_with_zero_cursors():
+    """A block a KV connector filled holds the cursors of its previous owner,
+    and its first step is a replay decode; only that block is reset."""
+    trackers = _bound_trackers(NUM_BLOCKS, 8)
+    trackers.group_ids = [1]
+    trackers.trackers.fill_(7)
+
+    trackers.reset_arrived(([3, 4], [5, 6]), column=1)
+
+    assert (trackers.trackers[:, 6] == 0).all()
+    others = [b for b in range(NUM_BLOCKS) if b != 6]
+    assert (trackers.trackers[:, others] == 7).all()
+
+
 def test_each_step_starts_without_the_last_steps_plans():
     """A runner may hand a later step the same metadata object; it must not
     find the last step's plan on it."""
