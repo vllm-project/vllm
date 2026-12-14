@@ -16,6 +16,8 @@ import torch
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
+    _POSSIBLE_KERNELS,
+    _POSSIBLE_NVFP4_KERNELS,
     AiterInt8LinearKernel,
     ChannelWiseTorchFp8LinearKernel,
     CPUInt8LinearKernel,
@@ -31,10 +33,8 @@ from vllm.model_executor.kernels.linear import (
     TritonInt8LinearKernel,
     XPUFp8BlockLinearKernel,
     XPUFp8W8A16BlockLinearKernel,
-    XPUW8A16Fp8LinearKernel,
     XPUW8A8Fp8LinearKernel,
-    _POSSIBLE_KERNELS,
-    _POSSIBLE_NVFP4_KERNELS,
+    XPUW8A16Fp8LinearKernel,
     _get_linear_backend,
     _resolve_backend_kernels,
     init_fp8_linear_kernel,
