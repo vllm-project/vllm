@@ -309,7 +309,7 @@ def test_logger_logs_every_iteration_record(gpu, monkeypatch):
 
 
 class FakeCollectiveTimer:
-    """Reports `ns` for every iteration since the last reset."""
+    """Reports `ns` in dispatch and half of it in combine for every iteration."""
 
     def __init__(self, ns: int, scale: float):
         self.ns, self.scale, self.resets = ns, scale, 0
@@ -318,12 +318,13 @@ class FakeCollectiveTimer:
         self.resets += 1
 
     def snapshot(self):
-        return SimpleNamespace(item=lambda: self.ns)
+        return SimpleNamespace(tolist=lambda: [self.ns, self.ns // 2])
 
 
 def test_record_carries_the_ep_collective_time(gpu):
     worker = FakeWorker()
-    # 1 ms over the sampled layers, 48 layers sampled as 6
+    # 1 ms dispatch and 0.5 ms combine over the sampled layers, 48 layers
+    # sampled as 6
     timer = FakeCollectiveTimer(1_000_000, 8.0)
     worker.iteration_timer.ep_collective_timer = timer
 
@@ -331,7 +332,8 @@ def test_record_carries_the_ep_collective_time(gpu):
     worker.execute_dummy_batch()
     real, dummy = worker.completed()
 
-    assert real.ep_collective_ms == dummy.ep_collective_ms == 8.0
+    assert real.ep_dispatch_ms == dummy.ep_dispatch_ms == 8.0
+    assert real.ep_combine_ms == dummy.ep_combine_ms == 4.0
     assert timer.resets == 2
 
 
@@ -339,4 +341,4 @@ def test_record_without_expert_parallelism_has_no_ep_collective_time(gpu):
     worker = FakeWorker()
     worker.step()
     (record,) = worker.completed()
-    assert record.ep_collective_ms is None
+    assert record.ep_dispatch_ms is None and record.ep_combine_ms is None

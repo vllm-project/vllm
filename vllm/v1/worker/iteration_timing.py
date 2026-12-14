@@ -8,7 +8,8 @@ interval covers the model forward pass, sampling and speculative drafting,
 including host submission gaps.
 
 On expert-parallel workers the iteration also carries the GPU time spent
-inside EP dispatch and combine, see vllm/distributed/ep_collective_timing.py.
+inside EP dispatch and, separately, inside EP combine, see
+vllm/distributed/ep_collective_timing.py.
 
 The end event is often still pending when the iteration's own output is built,
 so a finished timing leaves the worker as a record with the first reply built
@@ -70,13 +71,19 @@ class _TimedIteration:
     is_dummy: bool
     start: torch.Event
     end: torch.Event
-    # Pinned host copy of the sampled EP collective time in ns, complete with
-    # `end`, and the factor from the sampled MoE layers to all of them.
+    # Pinned host copy of the sampled EP dispatch and combine times in ns,
+    # complete with `end`, and the factor from the sampled MoE layers to all.
     ep_collective_ns: torch.Tensor | None = None
     ep_collective_scale: float | None = None
 
     def read(self) -> SchedulerIterationDetails:
         """Read the elapsed time. Both events must have completed."""
+        ep_ms: list[float | None] = [None, None]
+        if self.ep_collective_ns is not None and self.ep_collective_scale is not None:
+            ep_ms = [
+                ns * self.ep_collective_scale / 1e6
+                for ns in self.ep_collective_ns.tolist()
+            ]
         details = self.details
         return SchedulerIterationDetails(
             iteration_index=self.index,
@@ -85,11 +92,8 @@ class _TimedIteration:
             num_generation_requests=details.num_generation_requests,
             num_generation_tokens=details.num_generation_tokens,
             elapsed_ms=self.start.elapsed_time(self.end),
-            ep_collective_ms=(
-                None
-                if self.ep_collective_ns is None or self.ep_collective_scale is None
-                else self.ep_collective_ns.item() * self.ep_collective_scale / 1e6
-            ),
+            ep_dispatch_ms=ep_ms[0],
+            ep_combine_ms=ep_ms[1],
             num_encoder_inputs=details.num_encoder_inputs,
             num_encoder_output_tokens=details.num_encoder_output_tokens,
             is_dummy=self.is_dummy,

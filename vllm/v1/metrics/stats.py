@@ -206,9 +206,11 @@ class SchedulerIterationDetails:
     num_generation_tokens: int
     # GPU time, measured by the output worker; None where it does not time.
     elapsed_ms: float | None = None
-    # GPU time inside EP dispatch and combine, summed over MoE layers; None
-    # without expert parallelism. See vllm/distributed/ep_collective_timing.py.
-    ep_collective_ms: float | None = None
+    # GPU time inside EP dispatch and inside EP combine, each summed over MoE
+    # layers; None without expert parallelism. See
+    # vllm/distributed/ep_collective_timing.py.
+    ep_dispatch_ms: float | None = None
+    ep_combine_ms: float | None = None
     num_encoder_inputs: int = 0
     num_encoder_output_tokens: int = 0
     is_dummy: bool = False

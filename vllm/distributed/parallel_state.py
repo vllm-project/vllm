@@ -1521,7 +1521,7 @@ class GroupCoordinator:
             timer.begin(opens_layer)
         yield
         if timer is not None:
-            timer.end()
+            timer.end(opens_layer)
 
 
 _WORLD: GroupCoordinator | None = None

@@ -8,8 +8,12 @@ slowest rank. Two one-thread kernels bracket a collective: the first stores the
 GPU global timer, the second adds the elapsed time to a device counter. Both
 are captured in CUDA graphs and never synchronize the host.
 
+Dispatch and combine are summed separately. Attention runs on each rank without
+synchronizing, so attention imbalance shows up as wait in the next dispatch,
+while wait in combine comes from imbalanced expert load.
+
 Ranks leave a collective together, so in one iteration the rank with the least
-time inside the collectives arrived last at most of them, and another rank's
+time inside a collective type arrived last at most of them, and another rank's
 excess over it estimates how long that rank waited for slower ranks.
 
 Covers the collectives that go through `GroupCoordinator` (the
@@ -32,23 +36,28 @@ LAYER_STRIDE = 8
 FIRST_TIMED_LAYER = 1
 
 
-# Device state: [0] ns accumulated this iteration, [1] open collective's start.
+# Device state: ns accumulated this iteration in dispatch [0] and combine [1],
+# and [2] the open collective's start (a literal in the kernels, which cannot
+# read Python globals).
+DISPATCH, COMBINE, START = 0, 1, 2
+
+
 @triton.jit
 def _begin_kernel(state):
-    tl.store(state + 1, tl.extra.cuda.globaltimer())
+    tl.store(state + 2, tl.extra.cuda.globaltimer())
 
 
 @triton.jit
-def _end_kernel(state):
-    elapsed = tl.extra.cuda.globaltimer() - tl.load(state + 1)
-    tl.store(state, tl.load(state) + elapsed)
+def _end_kernel(state, total: tl.constexpr):
+    elapsed = tl.extra.cuda.globaltimer() - tl.load(state + 2)
+    tl.store(state + total, tl.load(state + total) + elapsed)
 
 
 class EPCollectiveTimer:
     """Per-iteration EP collective time of one worker, read without waiting."""
 
     def __init__(self, device: torch.device) -> None:
-        self._state = torch.zeros(2, dtype=torch.int64, device=device)
+        self._state = torch.zeros(3, dtype=torch.int64, device=device)
         self._forward = lambda: None  # weak reference to the current forward
         self._layer = 0
         self._timed = False
@@ -69,9 +78,9 @@ class EPCollectiveTimer:
         if self._timed:
             _begin_kernel[(1,)](self._state)
 
-    def end(self) -> None:
+    def end(self, opens_layer: bool) -> None:
         if self._timed:
-            _end_kernel[(1,)](self._state)
+            _end_kernel[(1,)](self._state, DISPATCH if opens_layer else COMBINE)
 
     @property
     def scale(self) -> float | None:
@@ -81,12 +90,13 @@ class EPCollectiveTimer:
 
     def reset(self) -> None:
         """Start a new iteration, on the stream the iteration runs on."""
-        self._state[0].zero_()
+        self._state[:START].zero_()
 
     def snapshot(self) -> torch.Tensor:
-        """Copy the iteration's sampled total in ns to the host, ordered after
-        its work. Valid once an event recorded after this call has completed.
+        """Copy the iteration's sampled dispatch and combine totals in ns to the
+        host, ordered after its work. Valid once an event recorded after this
+        call has completed.
         """
-        host = torch.empty(1, dtype=torch.int64, pin_memory=True)
-        host.copy_(self._state[:1], non_blocking=True)
+        host = torch.empty(START, dtype=torch.int64, pin_memory=True)
+        host.copy_(self._state[:START], non_blocking=True)
         return host

@@ -28,21 +28,22 @@ def forward(monkeypatch):
     return current
 
 
-def run_forward(timer: EPCollectiveTimer, forward, sleep_layers=()) -> None:
+def run_forward(timer: EPCollectiveTimer, forward, sleep_layers=(), sleep_in=0):
+    """Sleeps inside dispatch (sleep_in=0) or combine (1) of `sleep_layers`."""
     forward.ctx = FakeForwardContext()
     for layer in range(NUM_LAYERS):
-        timer.begin(opens_layer=True)  # dispatch
-        if layer in sleep_layers:
-            torch.cuda._sleep(SLEEP_CYCLES)
-        timer.end()
-        timer.begin(opens_layer=False)  # combine
-        timer.end()
+        for opens_layer in (True, False):  # dispatch, combine
+            timer.begin(opens_layer)
+            if layer in sleep_layers and sleep_in == (0 if opens_layer else 1):
+                torch.cuda._sleep(SLEEP_CYCLES)
+            timer.end(opens_layer)
 
 
-def read(timer: EPCollectiveTimer) -> int:
+def read(timer: EPCollectiveTimer) -> list[int]:
+    """Dispatch and combine ns of the iteration."""
     host = timer.snapshot()
     torch.accelerator.synchronize()
-    return int(host.item())
+    return host.tolist()
 
 
 def test_only_sampled_layers_are_timed(forward):
@@ -50,15 +51,25 @@ def test_only_sampled_layers_are_timed(forward):
     run_forward(timer, forward)  # first launches load the kernels between stamps
     timer.reset()
     run_forward(timer, forward, sleep_layers=(0, 2, 3))
-    unsampled = read(timer)
+    unsampled = sum(read(timer))
     timer.reset()
     run_forward(timer, forward, sleep_layers=(1,))
-    sampled = read(timer)
+    sampled = sum(read(timer))
 
     assert timer.num_layers == NUM_LAYERS and timer.scale == NUM_LAYERS / 2
     assert sampled > 10 * unsampled
     timer.reset()
-    assert read(timer) == 0
+    assert read(timer) == [0, 0]
+
+
+@pytest.mark.parametrize("sleep_in", [0, 1])
+def test_dispatch_and_combine_are_separate(forward, sleep_in):
+    timer = EPCollectiveTimer(torch.device("cuda"))
+    run_forward(timer, forward)
+    timer.reset()
+    run_forward(timer, forward, sleep_layers=(1,), sleep_in=sleep_in)
+    totals = read(timer)
+    assert totals[sleep_in] > 10 * totals[1 - sleep_in]
 
 
 def test_cuda_graph_replay_accumulates(forward):
@@ -69,6 +80,6 @@ def test_cuda_graph_replay_accumulates(forward):
         run_forward(timer, forward, sleep_layers=(9,))
     timer.reset()
     graph.replay()
-    once = read(timer)
+    (once, _) = read(timer)
     graph.replay()
-    assert read(timer) > once > 0
+    assert read(timer)[0] > once > 0
