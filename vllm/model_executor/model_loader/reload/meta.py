@@ -173,7 +173,7 @@ class CopyCounter(TorchDispatchMode):
         super().__init__()
         self.copied_numel = 0
 
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+    def __torch_dispatch__(self, func, types, args: tuple = (), kwargs=None):
         if kwargs is None:
             kwargs = {}
 
