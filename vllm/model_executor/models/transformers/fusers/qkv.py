@@ -18,6 +18,7 @@ from vllm.model_executor.models.transformers.fusers.base import (
 from vllm.model_executor.models.transformers.fx_utils import (
     block_chain,
     compile_forward,
+    fixes_head_count,
     is_linear,
     recover_forward,
     returned_linear,
@@ -95,6 +96,9 @@ class QKVFuser(StackedFuser):
             and module.get_submodule(o_name).in_features
             != module.get_submodule(q.target).out_features
         ):
+            o_name = None
+        # q/k/v viewed with a fixed head count can't be sharded
+        if any(fixes_head_count(user) for node in qkv_nodes for user in node.users):
             o_name = None
         names["o_name"] = o_name
         return cls(source_cls=type(module).__name__, **names)

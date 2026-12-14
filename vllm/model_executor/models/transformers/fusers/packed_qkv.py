@@ -22,6 +22,7 @@ from vllm.model_executor.models.transformers.fusers.base import (
 )
 from vllm.model_executor.models.transformers.fx_utils import (
     compile_forward,
+    fixes_head_count,
     is_fn,
     is_linear,
     is_method,
@@ -127,6 +128,9 @@ class PackedQKVFuser(RewriteFuser):
                 o_name is not None
                 and module.get_submodule(o_name).in_features != q_size
             ):
+                o_name = None
+            # q/k/v viewed with a fixed head count can't be sharded
+            if any(fixes_head_count(u) for part in node.users for u in part.users):
                 o_name = None
             return cls(
                 source_cls=type(module).__name__,

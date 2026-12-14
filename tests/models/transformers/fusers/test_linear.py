@@ -280,6 +280,17 @@ class SplitBeforeOutputQKV(PlainQKV):
         return self.o_proj(torch.cat(list((q * k + v).split(lengths))))
 
 
+class FixedHeadsAttention(FakeAttention):
+    """VideoLLaMA3-style: q/k/v are viewed with a fixed head count, not `-1`."""
+
+    def forward(self, hidden_states, **kwargs):
+        shape = (*hidden_states.shape[:-1], 4, -1)
+        q = self.q_proj(hidden_states).view(shape)
+        k = self.k_proj(hidden_states).view(shape)
+        v = self.v_proj(hidden_states).view(shape)
+        return self.o_proj((q * k + v).flatten(-2))
+
+
 class ExtraProjAttention(FakeAttention):
     """A second non-qkv linear of a different width -> `o_proj` still found."""
 
@@ -749,6 +760,17 @@ class PackedQKVAttention(nn.Module):
         )
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         return self.resid_dropout(self.c_proj(attn_output)), attn_weights
+
+
+class FixedHeadsPackedAttention(PackedQKVAttention):
+    """Packed q/k/v, with q viewed with a fixed head count, not `-1`."""
+
+    def forward(self, hidden_states, **kwargs):
+        q, k, v = self.c_attn(hidden_states).split(
+            (self.embed_dim, self.kv_dim, self.kv_dim), dim=-1
+        )
+        q = q.view(*hidden_states.shape[:-1], 4, -1)
+        return self.c_proj(q.flatten(-2)), (k, v)
 
 
 class SlicedQKVAttention(nn.Module):
@@ -1727,7 +1749,11 @@ def test_validate_accepts_a_layer_the_model_wide_head_size_would_reject():
         (FakeAttention, QKVFuser, False, True),
         (PlainQKV, QKVFuser, False, False),
         (PlainQKV, QKVFuser, True, True),
+        (FixedHeadsAttention, QKVFuser, False, False),
+        (FixedHeadsAttention, QKVFuser, True, True),
         (PackedQKVAttention, PackedQKVFuser, False, True),
+        (FixedHeadsPackedAttention, PackedQKVFuser, False, False),
+        (FixedHeadsPackedAttention, PackedQKVFuser, True, True),
         (FourParallelLinears, MergedColumnParallelFuser, False, False),
         (FourParallelLinears, MergedColumnParallelFuser, True, True),
     ],
