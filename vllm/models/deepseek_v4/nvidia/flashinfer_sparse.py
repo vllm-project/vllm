@@ -49,12 +49,13 @@ _flashinfer_dsv4_workspace_bytes = _FLASHINFER_DSV4_WORKSPACE_BUFFER_SIZE
 _flashinfer_dsv4_workspace_by_device: dict[torch.device, torch.Tensor] = {}
 
 
-def reserve_flashinfer_dsv4_workspace(num_bytes: int) -> None:
-    """Grow the shared workspace to at least `num_bytes` before first use."""
+def _require_flashinfer_dsv4_workspace_bytes(num_bytes: int) -> None:
+    """Raise the shared workspace size. Call before the first get."""
     global _flashinfer_dsv4_workspace_bytes
     if num_bytes > _flashinfer_dsv4_workspace_bytes:
+        # Never reallocate: captured CUDA graphs hold the buffer's address.
+        assert not _flashinfer_dsv4_workspace_by_device
         _flashinfer_dsv4_workspace_bytes = num_bytes
-        _flashinfer_dsv4_workspace_by_device.clear()
 
 
 def get_flashinfer_dsv4_workspace(device: torch.device) -> torch.Tensor:
@@ -685,7 +686,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         }.get(self.compress_ratio, 0)
         # Split-K decode needs bf16 partials and fp32 LSEs for up to 64 tokens.
         splits = cdiv(required_topk, 64) + cdiv(extra_topk, 64)
-        reserve_flashinfer_dsv4_workspace(
+        _require_flashinfer_dsv4_workspace_bytes(
             64 * self.padded_heads * (splits * (512 * 2 + 4) + 4)
         )
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe()
