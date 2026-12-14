@@ -473,7 +473,7 @@ def test_prefill_request_finished_exports_lease_deadline(kv_lease_duration):
 def test_decode_scheduler_ships_the_lease_with_heartbeats():
     """on_new_request carries the producer's deadline and renewal amount into
     the engine's HeartbeatInfo, and _stop_heartbeat drops them."""
-    scheduler = make_nixl_scheduler(heartbeat=True)
+    scheduler = make_nixl_scheduler()
     req = create_request(request_id=1, do_remote_prefill=True)
     assert req.kv_transfer_params is not None
     req.kv_transfer_params["remote_blocks_expiry_time"] = 1234.5

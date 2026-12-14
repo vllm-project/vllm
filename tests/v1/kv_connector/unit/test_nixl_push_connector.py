@@ -57,6 +57,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     validate_remote_agent_handshake,
     validate_remote_parallel_config,
 )
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -130,20 +132,9 @@ def _make_request(
     return req
 
 
-class _BlocksMock:
-    """Minimal stand-in for `KVCacheBlocks` used in update_state_after_alloc."""
-
-    def __init__(self, block_ids: tuple[list[int], ...]):
-        self._block_ids = block_ids
-
-    def get_unhashed_block_ids_all_groups(self) -> tuple[list[int], ...]:
-        return self._block_ids
-
-
-def _stub_sw_clipping(scheduler) -> None:
-    """Make `get_exchange_clipped_blocks` a passthrough so tests don't
-    need the full sliding-window machinery."""
-    scheduler.get_exchange_clipped_blocks = lambda block_ids, clip_ssm=True: block_ids
+def _unhashed_blocks(block_ids: tuple[list[int], ...]) -> KVCacheBlocks:
+    """A request's newly allocated blocks, none of them prefix cached."""
+    return KVCacheBlocks(tuple([KVCacheBlock(b) for b in ids] for ids in block_ids))
 
 
 # ----------------------------------------------------------------- #
@@ -165,8 +156,8 @@ class TestPushScheduler:
         assert request.kv_transfer_params["_p_side_truncated"] is True
 
         with patch.object(
-            sched,
-            "_truncate_request_for_prefill",
+            sched._handoff,
+            "_truncate",
             side_effect=AssertionError("must not truncate after cache lookup"),
         ):
             assert sched.get_num_new_matched_tokens(request, 0) == (0, False)
@@ -174,10 +165,10 @@ class TestPushScheduler:
     def test_d_side_update_state_after_alloc_stages_registration(self):
         """D scheduler stashes registration data + arms watchdog deadline."""
         sched = make_nixl_push_scheduler()
-        _stub_sw_clipping(sched)
 
         request = _make_request(request_id="req-d-1")
-        blocks = _BlocksMock(block_ids=([10, 11, 12],))
+        sched.on_new_request(request)
+        blocks = _unhashed_blocks(([10, 11, 12],))
 
         sched.update_state_after_alloc(request, blocks, num_external_tokens=48)
 
@@ -202,7 +193,6 @@ class TestPushScheduler:
     def test_d_side_without_transfer_id_prefills_locally(self):
         # Given
         sched = make_nixl_push_scheduler()
-        _stub_sw_clipping(sched)
         request = _make_request(request_id="req-d-1", transfer_id=None)
         request.prompt_token_ids = list(range(64))
         sched.on_new_request(request)
@@ -210,7 +200,7 @@ class TestPushScheduler:
         # When
         matched = sched.get_num_new_matched_tokens(request, 0)
         heartbeats = dict(sched._heartbeat_req_engine)
-        sched.update_state_after_alloc(request, _BlocksMock(([1],)), 0)
+        sched.update_state_after_alloc(request, _unhashed_blocks(([1],)), 0)
         sched.request_finished(request, ([1],))
 
         # Then
@@ -222,7 +212,6 @@ class TestPushScheduler:
     def test_p_side_without_transfer_id_frees_blocks(self):
         # Given
         sched = make_nixl_push_scheduler()
-        _stub_sw_clipping(sched)
         request = _make_request(request_id="req-p-1", is_d_side=False, transfer_id=None)
 
         # When
@@ -237,7 +226,6 @@ class TestPushScheduler:
         """P scheduler pushes blocks into both _finished_request_blocks (lease)
         and _newly_finished_push_blocks (metadata for next step)."""
         sched = make_nixl_push_scheduler()
-        _stub_sw_clipping(sched)
 
         request = _make_request(request_id="req-p-1", is_d_side=False)
         block_ids = ([20, 21, 22, 23],)
@@ -256,12 +244,12 @@ class TestPushScheduler:
         """meta.push_registrations and meta.push_finished_blocks are filled
         from the staging dicts and the staging dicts are cleared."""
         sched = make_nixl_push_scheduler()
-        _stub_sw_clipping(sched)
 
         # Stage one D registration and one P finished entry.
         d_req = _make_request(request_id="req-d-9", transfer_id="xfer-9")
+        sched.on_new_request(d_req)
         sched.update_state_after_alloc(
-            d_req, _BlocksMock(([1, 2, 3],)), num_external_tokens=48
+            d_req, _unhashed_blocks(([1, 2, 3],)), num_external_tokens=48
         )
         p_req = _make_request(
             request_id="req-p-9", is_d_side=False, transfer_id="xfer-9"
@@ -296,7 +284,6 @@ class TestPushScheduler:
 
     def test_has_pending_push_work_lifecycle(self):
         sched = make_nixl_push_scheduler()
-        _stub_sw_clipping(sched)
 
         assert sched.has_pending_push_work() is False
 
@@ -332,11 +319,11 @@ class TestPushScheduler:
 
     def test_update_connector_output_clears_lease_and_watchdog(self):
         sched = make_nixl_push_scheduler()
-        _stub_sw_clipping(sched)
 
         d_req = _make_request(request_id="req-d-x")
+        sched.on_new_request(d_req)
         sched.update_state_after_alloc(
-            d_req, _BlocksMock(([1, 2],)), num_external_tokens=32
+            d_req, _unhashed_blocks(([1, 2],)), num_external_tokens=32
         )
         p_req = _make_request(request_id="req-p-x", is_d_side=False)
         sched.request_finished(p_req, ([3, 4],))
@@ -355,7 +342,6 @@ class TestPushScheduler:
         """The KV checksums of requests finished since the last step ride the
         same metadata as their finished blocks."""
         sched = make_nixl_push_scheduler()
-        _stub_sw_clipping(sched)
         request = _make_request(request_id="req-p-1", is_d_side=False)
         sched.request_finished(request, ([4, 5, 6],))
 
@@ -381,11 +367,11 @@ class TestPushScheduler:
             logger=("vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler"),
         )
         sched = make_nixl_push_scheduler()
-        _stub_sw_clipping(sched)
 
         d_req = _make_request(request_id="req-d-stale")
+        sched.on_new_request(d_req)
         sched.update_state_after_alloc(
-            d_req, _BlocksMock(([7, 8],)), num_external_tokens=32
+            d_req, _unhashed_blocks(([7, 8],)), num_external_tokens=32
         )
         # Force the deadline into the past.
         sched._push_registration_deadlines[d_req.request_id] = time.perf_counter() - 1.0
@@ -1455,14 +1441,13 @@ class TestPushSchedulerNegative:
     def test_update_state_after_alloc_no_kv_transfer_params_is_noop(self):
         """Requests without kv_transfer_params must not register anything."""
         sched = make_nixl_push_scheduler()
-        _stub_sw_clipping(sched)
 
         request = MagicMock()
         request.request_id = "req-no-params"
         request.kv_transfer_params = None
 
         sched.update_state_after_alloc(
-            request, _BlocksMock(([1, 2, 3],)), num_external_tokens=64
+            request, _unhashed_blocks(([1, 2, 3],)), num_external_tokens=64
         )
 
         assert sched._push_pending_registrations == {}
@@ -1472,11 +1457,11 @@ class TestPushSchedulerNegative:
     def test_update_state_after_alloc_zero_external_tokens_does_not_register(self):
         """num_external_tokens=0 should not stage a D registration."""
         sched = make_nixl_push_scheduler()
-        _stub_sw_clipping(sched)
 
         request = _make_request(request_id="req-zero-ext")
+        sched.on_new_request(request)
         sched.update_state_after_alloc(
-            request, _BlocksMock(([1, 2, 3],)), num_external_tokens=0
+            request, _unhashed_blocks(([1, 2, 3],)), num_external_tokens=0
         )
 
         assert sched._push_pending_registrations == {}
@@ -1486,7 +1471,6 @@ class TestPushSchedulerNegative:
         """If a request is still RUNNING, request_finished must not stash
         blocks for the worker (no push needed)."""
         sched = make_nixl_push_scheduler()
-        _stub_sw_clipping(sched)
 
         request = _make_request(
             request_id="req-running", is_d_side=False, finished=False
@@ -1503,7 +1487,6 @@ class TestPushSchedulerNegative:
         """Empty block-id groups should still complete cleanly without
         arming the lease/finished maps."""
         sched = make_nixl_push_scheduler()
-        _stub_sw_clipping(sched)
 
         request = _make_request(request_id="req-empty", is_d_side=False)
         delay, ret = sched.request_finished(request, ((),))
@@ -1518,7 +1501,6 @@ class TestPushSchedulerNegative:
         """Idempotent cleanup: clearing a request that was never staged
         must not raise or mutate other state."""
         sched = make_nixl_push_scheduler()
-        _stub_sw_clipping(sched)
 
         # Stage one real request to ensure it's NOT touched.
         live = _make_request(request_id="req-live", is_d_side=False)

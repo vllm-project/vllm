@@ -15,7 +15,7 @@ _ENGINE_A = "my-engine-id"
 
 
 def _sched(kv_lease_duration: int = 30):
-    return make_nixl_scheduler(heartbeat=True, kv_lease_duration=kv_lease_duration)
+    return make_nixl_scheduler(kv_lease_duration=kv_lease_duration)
 
 
 def _req(request_id: int = 1):
@@ -164,8 +164,6 @@ def test_request_finished_stops_heartbeat():
     r = _req(1)
     s.on_new_request(r)
 
-    # Simulate update_state_after_alloc having consumed do_remote_prefill.
-    r.kv_transfer_params["do_remote_prefill"] = False
     s.request_finished(r, block_ids=())
 
     assert len(s._heartbeat_by_engine) == 0

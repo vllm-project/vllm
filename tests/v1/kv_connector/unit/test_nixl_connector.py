@@ -386,7 +386,7 @@ def test_abort_immediately_remote_prefill_enqueues_empty_recv():
     assert isinstance(meta, NixlConnectorMetadata)
     assert set(meta.reqs_to_recv) == {request.request_id}
     req_meta = meta.reqs_to_recv[request.request_id]
-    assert req_meta.local_block_ids == []
+    assert not req_meta.local_block_ids  # nothing to pull, only a notification
     assert req_meta.remote is not None
     assert req_meta.remote.request_id == f"prefill-{42}"
     # do_remote_prefill is consumed by request_finished to prevent re-issuing.

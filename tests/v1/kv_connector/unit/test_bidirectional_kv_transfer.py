@@ -11,13 +11,12 @@ Tests cover the new behaviors added by the bi-directional KV transfer PR:
 4. D-node request_finished: returns kv_transfer_params with remote_block_ids
    and remote_num_tokens so P can pull KV in future turns.
 5. Edge cases:
-   - No double read after reschedule (_remote_blocks_processed flag)
+   - No double read after reschedule
    - remote_num_tokens bounded by block capacity (num_computed_tokens)
    - kv_recompute_threshold skips small transfers
    - P-node holds blocks for D after finishing
    - Cache MISS first turn falls back to local prefill
    - Partial remote coverage: P pulls partial, computes the rest
-   - _remote_blocks_processed flag persists across reschedules
 
 P-node flags: do_remote_prefill=False (prefill locally),
 do_remote_decode=True (don't decode locally, send KV to D).
@@ -656,9 +655,9 @@ def test_d_node_partial_last_block_remote_num_tokens():
 def test_no_double_read_blocks_after_reschedule():
     """Edge case 1: update_state_after_alloc called twice for the same
     bidirectional request (once on initial schedule, once after
-    WAITING_FOR_REMOTE_KVS → reschedule). The _remote_blocks_processed
-    flag must prevent the request from being added to _reqs_need_recv
-    twice, which would cause P to read D's blocks twice."""
+    WAITING_FOR_REMOTE_KVS → reschedule). The request must load once, not
+    be added to _reqs_need_recv twice, which would cause P to read D's
+    blocks twice."""
     vllm_config = create_vllm_config(
         kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG,
     )
@@ -689,7 +688,7 @@ def test_no_double_read_blocks_after_reschedule():
     scheduler.update_from_output(so, mro)
 
     # Second schedule after recv: update_state_after_alloc called again.
-    # The _remote_blocks_processed flag should prevent re-entry.
+    # The request loads once.
     so = scheduler.schedule()
     meta2 = so.kv_connector_metadata
     assert isinstance(meta2, NixlConnectorMetadata)
@@ -901,56 +900,6 @@ def test_partial_remote_tokens_less_than_prompt():
     mro = create_model_runner_output(reqs=[req])
     scheduler.update_from_output(so, mro)
     assert req.status == RequestStatus.FINISHED_LENGTH_CAPPED
-    so = scheduler.schedule()
-    scheduler.update_from_output(so, EMPTY_MODEL_RUNNER_OUTPUT)
-    so = scheduler.schedule()
-    mro = copy.deepcopy(EMPTY_MODEL_RUNNER_OUTPUT)
-    mro.kv_connector_output = KVConnectorOutput(finished_sending={req_id})
-    scheduler.update_from_output(so, mro)
-    assert_scheduler_empty(scheduler)
-
-
-def test_remote_blocks_processed_flag_persists():
-    """Edge case 7: After recv completes and request is rescheduled,
-    the _remote_blocks_processed flag in kv_transfer_params prevents
-    the bidirectional path from re-entering _reqs_need_recv."""
-    vllm_config = create_vllm_config(
-        kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG,
-    )
-    scheduler = create_scheduler(vllm_config)
-    BS = vllm_config.cache_config.block_size
-    req = _make_p_node_turn2_request(506, BS, int(BS * 2.5))
-    scheduler.add_request(req)
-    req_id = req.request_id
-    assert isinstance(scheduler.connector, NixlConnector)
-    conn = scheduler.connector.connector_scheduler
-    assert conn is not None
-
-    # First schedule → WAITING_FOR_REMOTE_KVS
-    so = scheduler.schedule()
-    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    scheduler.update_from_output(so, EMPTY_MODEL_RUNNER_OUTPUT)
-
-    # Recv completes
-    so = scheduler.schedule()
-    mro = copy.deepcopy(EMPTY_MODEL_RUNNER_OUTPUT)
-    mro.kv_connector_output = KVConnectorOutput(finished_recving={req_id})
-    scheduler.update_from_output(so, mro)
-
-    # Verify the flag is set
-    assert req.kv_transfer_params.get("_remote_blocks_processed") is True
-
-    # Next schedule: update_state_after_alloc is called again.
-    # _reqs_need_recv must NOT contain this request.
-    so = scheduler.schedule()
-    assert req_id not in conn._reqs_need_recv
-    meta = so.kv_connector_metadata
-    assert isinstance(meta, NixlConnectorMetadata)
-    assert req_id not in meta.reqs_to_recv
-
-    # Clean up
-    mro = create_model_runner_output(reqs=[req])
-    scheduler.update_from_output(so, mro)
     so = scheduler.schedule()
     scheduler.update_from_output(so, EMPTY_MODEL_RUNNER_OUTPUT)
     so = scheduler.schedule()

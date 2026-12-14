@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The boundary between core and a P/D handoff connector.
+
+A handoff connector moves a request's prompt KV between this engine and a
+peer engine: in, for a request a peer prefilled (`incoming`, then `load`), and
+out, for a request this engine prefilled for a peer (`outgoing`). Which prompt
+tokens are handed off and which blocks of each KV cache group carry them are
+decided by core (`HandoffPlanner`), never by the connector.
+"""
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class RequestInfo:
+    request_id: str
+    kv_transfer_params: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class GroupBlocks:
+    """Blocks of a request in one KV cache group: `block_ids[i]` is at
+    position `first_block + i` of the request's blocks in the group."""
+
+    group_id: int
+    first_block: int
+    block_ids: list[int]
+
+
+GPUBlocks = tuple[GroupBlocks, ...]
+"""One entry per transfer group (`KVCacheConfig.transfer_group_ids`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class IncomingTransfer:
+    """Prompt KV a peer offers for a request."""
+
+    num_tokens: int | None = None
+    """Prompt tokens the peer computed, or None if it does not say: it then
+    stops where this engine would stop a prefill it hands off."""
+    min_tokens: int = 1
+    """Load only if this many tokens remain past the local prefix hit."""
+
+
+@dataclass(frozen=True, slots=True)
+class OutgoingTransfer:
+    """A finished request's prompt KV, offered to a peer."""
+
+    kv_transfer_params: dict[str, Any] | None = None
+    """Returned to the client, which passes them to the peer."""
+
+
+class KVHandoffConnector(ABC):
+    """Scheduler side of a P/D handoff connector.
+
+    Core calls these methods on the engine thread; they must return promptly.
+    """
+
+    @abstractmethod
+    def incoming(self, request: RequestInfo) -> IncomingTransfer | None:
+        """The prompt KV a peer offers for a request that has just arrived,
+        read from its kv_transfer_params, or None."""
+
+    @abstractmethod
+    def load(self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks) -> None:
+        """Receive the offered KV of `num_tokens` prompt tokens, past the
+        local prefix hit, into `blocks`.
+
+        Called once per offer. With `num_tokens` 0 there are no blocks:
+        nothing is received, and the peer's KV can be released.
+        """
+
+    @abstractmethod
+    def outgoing(
+        self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks
+    ) -> OutgoingTransfer | None:
+        """Offer the KV of a request's first `num_tokens` tokens, held in
+        `blocks`, to a peer, or return None not to.
+
+        Called when the request finishes with its KV complete. Core keeps
+        `blocks`, if any, until the connector reports them sent.
+        """
