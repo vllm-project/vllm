@@ -7,6 +7,8 @@ import regex as re
 
 from tests.utils import VLLM_PATH, RemoteOpenAIServer
 
+pytestmark = pytest.mark.skip_rust_frontend("no hunyuan_a13b tool or reasoning parser")
+
 # A small stand-in for the 80B Hunyuan A13B. With the Hunyuan tokenizer and
 # template the server renders and parses what Hunyuan A13B would; the regex
 # pins the reply, from the first token since the model cannot write it itself.
