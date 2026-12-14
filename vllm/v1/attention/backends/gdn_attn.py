@@ -199,10 +199,10 @@ class GDNAttentionMetadata:
     chunk_offsets: torch.Tensor | None = None
     # Chunk-kernel inputs for prefill
     prefill_query_start_loc: torch.Tensor | None = None
-    # SM80 FlashInfer picks its route from the batch's longest sequence and the
-    # host copy of prefill_query_start_loc, and cannot read either off the
-    # device without synchronising. Only set for it.
-    prefill_max_seq_len: int | None = None
+    # Host copy of prefill_query_start_loc: prefill only, rebased to 0. SM80
+    # FlashInfer picks its route from the batch's longest sequence and cannot
+    # read it off the device without synchronising, so it reads it off this
+    # copy. Only set for it.
     prefill_query_start_loc_cpu: torch.Tensor | None = None
     prefill_state_indices: torch.Tensor | None = None
     prefill_has_initial_state: torch.Tensor | None = None
@@ -260,7 +260,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             "triton", "flashinfer", "cutedsl", "aiter_flydsl", "sycl", "hip"
         ]
         _, self.gdn_prefill_backend = _resolve_gdn_prefill_backend(vllm_config)
-        self.pass_prefill_max_seq_len = (
+        self.pass_prefill_query_start_loc_cpu = (
             self.gdn_prefill_backend == "flashinfer"
             and _flashinfer_picks_route_by_length()
         )
@@ -645,7 +645,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
 
         chunk_indices: torch.Tensor | None = None
         chunk_offsets: torch.Tensor | None = None
-        prefill_max_seq_len: int | None = None
         prefill_query_start_loc: torch.Tensor | None = None
         prefill_query_start_loc_cpu: torch.Tensor | None = None
         prefill_state_indices: torch.Tensor | None = None
@@ -673,13 +672,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 prefill_state_indices = non_spec_state_indices_tensor
 
             assert prefill_query_start_loc_cpu is not None
-            if self.pass_prefill_max_seq_len:
-                # The host copy is already here, so the longest sequence costs
-                # a diff rather than the device-to-host sync the kernel would
-                # need.
-                prefill_max_seq_len = int(
-                    prefill_query_start_loc_cpu.diff().max().item()
-                )
             if self.gdn_prefill_backend == "aiter_flydsl":
                 # AITER carries its own reusable varlen metadata and has no use
                 # for FLA's chunk indices, so it replaces them rather than
@@ -886,10 +878,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             convolve_decodes_separately=convolve_decodes_separately,
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
-            prefill_max_seq_len=prefill_max_seq_len,
             prefill_query_start_loc=prefill_query_start_loc,
             prefill_query_start_loc_cpu=(
-                prefill_query_start_loc_cpu if self.pass_prefill_max_seq_len else None
+                prefill_query_start_loc_cpu
+                if self.pass_prefill_query_start_loc_cpu
+                else None
             ),
             prefill_state_indices=prefill_state_indices,
             prefill_has_initial_state=prefill_has_initial_state,

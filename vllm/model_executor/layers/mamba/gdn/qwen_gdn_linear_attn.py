@@ -282,9 +282,10 @@ _FI_GDN_PREFILL_CP_MIN_TOKENS = 8192
 
 
 def _flashinfer_picks_route_by_length() -> bool:
-    """Whether to give FlashInfer's GDN prefill the batch's longest sequence.
-    Only its SM80 CP and V32 rules choose a route from it; other GPUs size
-    from the whole batch, as they did before."""
+    """Whether to give FlashInfer's GDN prefill the host copy of cu_seqlens.
+    Only its SM80 CP and V32 rules choose a route from the batch's longest
+    sequence, which they read off that copy; other GPUs size from the whole
+    batch, as they did before."""
     return current_platform.is_device_capability(80)
 
 
@@ -590,7 +591,6 @@ def fi_chunk_gated_delta_rule(
     checkpoint_state_indices: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
     output_state_indices: torch.Tensor | None = None,
-    max_seq_len: int | None = None,
     cu_seqlens_cpu: torch.Tensor | None = None,
 ):
     """With `state_indices`, `initial_state` is the state pool: sequence `i`
@@ -621,10 +621,8 @@ def fi_chunk_gated_delta_rule(
     fi_g = g.to(torch.float32)
     fi_beta = beta.to(torch.float32)
     # cu_seqlens goes through as is: FlashInfer accepts int32 and int64.
-    # The batch's longest sequence sizes the CP grids, which otherwise fall back
-    # to the whole-batch length; the host copy of cu_seqlens is what the SM80
-    # auto CP and V32 rules read the exact maximum from. The wrapper will not
-    # read cu_seqlens off the device for either.
+    # The SM80 auto CP and V32 rules read the batch's longest sequence off its
+    # host copy, so they never have to read cu_seqlens off the device.
     result = chunk_gated_delta_rule_fi(
         q=q,
         k=k,
@@ -644,7 +642,6 @@ def fi_chunk_gated_delta_rule(
         backend="flashinfer",
         output_state_indices=output_state_indices,
         checkpoint_state_indices=checkpoint_state_indices,
-        max_seqlen=max_seq_len,
         cu_seqlens_cpu=cu_seqlens_cpu,
     )
     # FlashInfer returns (output, state) when output_final_state=True,
@@ -701,7 +698,6 @@ class ChunkGatedDeltaRule(CustomOp):
         chunk_offsets: torch.Tensor | None = None,
         use_qk_l2norm_in_kernel: bool = True,
         core_attn_out: torch.Tensor | None = None,
-        max_seq_len: int | None = None,
         cu_seqlens_cpu: torch.Tensor | None = None,
         aiter_prefill_metadata: object | None = None,
     ):
@@ -718,7 +714,6 @@ class ChunkGatedDeltaRule(CustomOp):
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-            max_seq_len=max_seq_len,
             cu_seqlens_cpu=cu_seqlens_cpu,
         )
         if core_attn_out is not None:
@@ -2110,11 +2105,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         chunk_indices = None
         chunk_offsets = None
         aiter_prefill_metadata = None
-        batch_maximum: dict[str, int | torch.Tensor] = {}
+        host_lengths: dict[str, torch.Tensor] = {}
         if self.gdn_prefill_backend == "flashinfer":
             if _flashinfer_picks_route_by_length():
-                batch_maximum = {
-                    "max_seq_len": T,
+                host_lengths = {
                     "cu_seqlens_cpu": torch.tensor([0, T], dtype=torch.int32),
                 }
         elif self.gdn_prefill_backend == "cutedsl":
@@ -2143,7 +2137,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 chunk_offsets=chunk_offsets,
                 use_qk_l2norm_in_kernel=False,
                 aiter_prefill_metadata=aiter_prefill_metadata,
-                **batch_maximum,
+                **host_lengths,
             )
             if self.gdn_prefill_backend == "flashinfer":
                 self._warmup_flashinfer_prefill_variants(q, k, v, g, beta, state)
@@ -2244,10 +2238,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             checkpoint_configs += [(buffer, None), (buffer, slots)]
         T = q.shape[1]
         cu_seqlens = torch.tensor([0, T], device=q.device, dtype=torch.int32)
-        batch_maximum: dict[str, int | torch.Tensor] = {}
+        host_lengths: dict[str, torch.Tensor] = {}
         if _flashinfer_picks_route_by_length():
-            batch_maximum = {
-                "max_seq_len": T,
+            host_lengths = {
                 "cu_seqlens_cpu": torch.tensor([0, T], dtype=torch.int32),
             }
         checkpoint_cu_starts = torch.tensor([0, 1], device=q.device)
@@ -2281,7 +2274,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 checkpoint_state_indices=slots,
                 state_indices=state_indices,
                 output_state_indices=write_indices,
-                **batch_maximum,
+                **host_lengths,
             )
 
     def _warm_flydsl_prefill(
@@ -3189,7 +3182,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             checkpoint_state_indices=None if plan is None else plan.slots,
             state_indices=read_indices,
             output_state_indices=write_indices,
-            max_seq_len=attn_metadata.prefill_max_seq_len,
             cu_seqlens_cpu=attn_metadata.prefill_query_start_loc_cpu,
         )
         if plan is None:
