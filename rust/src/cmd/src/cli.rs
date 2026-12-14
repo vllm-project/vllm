@@ -1117,16 +1117,18 @@ impl SharedRuntimeArgs {
     }
 
     fn validate_mm_processor_cache(&self) -> Result<(), String> {
-        if self.mm_processor_cache_gb < 0.0 {
+        if !self.mm_processor_cache_gb.is_finite() || self.mm_processor_cache_gb < 0.0 {
             return Err(format!(
-                "`--mm-processor-cache-gb` must be non-negative, got {}",
+                "`--mm-processor-cache-gb` must be non-negative and finite, got {}",
                 self.mm_processor_cache_gb
             ));
         }
         if self.mm_processor_cache_type == Some(MmProcessorCacheType::Shm) {
             return Ok(());
         }
-        if self.mm_processor_cache_gb != default_mm_processor_cache_gb() {
+        if self.mm_processor_cache_gb != 0.0
+            && self.mm_processor_cache_gb != default_mm_processor_cache_gb()
+        {
             return Err(
                 "`--mm-processor-cache-gb` requires `--mm-processor-cache-type shm`".to_string(),
             );
