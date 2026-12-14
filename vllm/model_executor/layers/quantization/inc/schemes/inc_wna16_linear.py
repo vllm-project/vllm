@@ -372,7 +372,7 @@ class INCARKLinearMethod(INCXPULinearBase):
         from .inc_ark_ops import get_ark_state
 
         is_available, error_str, ark, quant_linear_cls = get_ark_state()
-        if not is_available or quant_linear_cls is None:
+        if not is_available or ark is None or quant_linear_cls is None:
             reason = error_str or "unknown error"
             raise ImportError(f"Failed to import auto_round_kernel. {reason}")
 
