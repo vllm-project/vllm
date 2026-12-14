@@ -146,6 +146,28 @@ def test_modelopt_nvfp4_quantizes_parallel_lm_head(moe_activation):
     assert method.spec.activation is kNvfp4Dynamic
 
 
+@pytest.mark.parametrize(
+    "moe, unquantized",
+    [
+        (None, False),
+        ({}, False),
+        ({"activation": "nvfp4_per_token"}, False),
+        ({"activation": None}, True),
+    ],
+)
+def test_modelopt_nvfp4_moe_activation_null_requests_unquantized(moe, unquantized):
+    """`moe.activation: null` asks the ModelOpt NVFP4 MoE method for unquantized
+    activations (W4A16); an unset activation keeps the checkpoint's."""
+    config = ModelOptNvFp4Config(
+        is_checkpoint_nvfp4_serialized=True,
+        kv_cache_quant_algo=None,
+        exclude_modules=[],
+        quantization_args=QuantizationConfigArgs(moe=moe),
+    )
+
+    assert config.moe_activation_unquantized is unquantized
+
+
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_modelopt_mxfp8_preserves_per_row_checkpoint_scales(monkeypatch):

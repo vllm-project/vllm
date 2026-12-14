@@ -826,6 +826,12 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
         self.moe_activation_override: QuantKey | None = (
             moe_spec.activation if moe_spec is not None else None
         )
+        # An explicit `moe.activation: null`: unquantized (W4A16) activations.
+        self.moe_activation_unquantized = (
+            moe_spec is not None
+            and "activation" in moe_spec.fields_set
+            and moe_spec.activation is None
+        )
         if weight_scale_encoding is not None and (
             weight_scale_encoding not in CSF_SCALE_ENCODINGS
         ):
@@ -964,7 +970,9 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         self.uses_input_scales = True
         activation_key = None if self.use_a16 else kNvfp4Dynamic
 
-        if quant_config.moe_activation_override is not None:
+        if quant_config.moe_activation_unquantized:
+            activation_key = None
+        elif quant_config.moe_activation_override is not None:
             if self.use_a16:
                 raise ValueError(
                     "NVFP4 activation overrides require a W4A4 checkpoint."

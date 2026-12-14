@@ -64,11 +64,26 @@ def _nvfp4_routed_experts(layer):
 
 
 class _Nvfp4Moe(NamedTuple):
-    """A layer's routed experts on AiterNvFp4Experts, run on the glue routing."""
+    """A layer's routed experts on AiterNvFp4Experts, run on the glue routing.
+    SP prefill all-gathers bf16 rows for it (`sp_input`)."""
 
     experts: Any  # RoutedExperts
+    sp_input = "bf16"
 
-    def run(self, x, topk_ids, topk_weights, out):
+    @property
+    def topk(self) -> int:
+        return self.experts.moe_config.experts_per_token
+
+    def sp_refusal(self, rows: int) -> str | None:
+        return None
+
+    def describe(self, rows: int) -> str:
+        return f"M={rows} AITER moe_nvfp4 (bf16 rows)"
+
+    def scatter_deferrable(self, rows: int) -> bool:
+        return False
+
+    def run(self, x, topk_ids, topk_weights, out=None):
         from aiter.ops.moe_nvfp4 import moe_nvfp4
 
         e = self.experts
@@ -169,8 +184,7 @@ class M3Glue:
         self._seen: set = set()
         self._loaded = False  # load_weights finished at least once
         self._ready = False  # the setup ran (first eager forward)
-        # NVFP4 routed experts: AITER moe_nvfp4 on the glue routing (decode only:
-        # SP feeds MXFP4 rows to the A4W4 MoE)
+        # NVFP4 routed experts: AITER moe_nvfp4 on the glue routing
         self.nvfp4 = _nvfp4_routed_experts(self.layers[0]) is not None
 
     # ------------------------------------------------------------ setup
@@ -244,14 +258,13 @@ class M3Glue:
             self.shared[layer.layer_id] = build_shared_weights(
                 layer.block_sparse_moe.shared_experts,
                 True,
-                not self.nvfp4,
+                True,
                 self.group,
                 fused=self.shared_fused,
             )
         from .sp import SpPrefill
 
-        if not self.nvfp4:
-            self.sp = SpPrefill(self.group, SP_MIN_ROWS, SP_MAX_ROWS)
+        self.sp = SpPrefill(self.group, SP_MIN_ROWS, SP_MAX_ROWS)
         self._setup_decode()
         torch.accelerator.synchronize()
 
