@@ -64,6 +64,7 @@ pub use vllm_llm::AdmissionLimits;
 use vllm_llm::{EngineCoreLlm, Llm};
 pub use vllm_metrics::CustomHistogramBuckets;
 use vllm_metrics::METRICS;
+use vllm_mm_cache::MmHandouts;
 use vllm_text::TextLlm;
 
 use crate::listener::{Listener, ListenerAddr, MaybeTlsListener};
@@ -201,7 +202,7 @@ async fn build_state(
             let (llm, server_info) = connect_engine_core(
                 config,
                 &engine_core,
-                mm_processor_cache.as_deref(),
+                mm_processor_cache.as_ref(),
                 text_backend.is_moe(),
                 metrics_model_name.clone(),
             )
@@ -281,7 +282,7 @@ async fn build_state(
 async fn connect_engine_core(
     config: &ServerConfig,
     engine_core: &EngineCoreConfig,
-    mm_processor_cache: Option<&MmProcessorCache>,
+    mm_processor_cache: Option<&Arc<MmProcessorCache>>,
     model_is_moe: bool,
     metrics_model_name: String,
 ) -> Result<(EngineCoreLlm, ServerInfoSnapshot)> {
@@ -310,6 +311,7 @@ async fn connect_engine_core(
     // The handshake is complete, so the engine world size (TP * PP) is known:
     // teach the shm cache its reader count before serving traffic. Until this
     // runs, all cache operations safely fall back to sending items inline.
+    let mut mm_handouts = None;
     if let Some(cache) = mm_processor_cache {
         // A dense headless rank reports DP=1. Coordinated ranks keep the
         // deployment DP size and their workers have no shared cache receiver.
@@ -318,6 +320,7 @@ async fn connect_engine_core(
             let n_readers = engine.world_size as u32;
             info!(shm_name = %cache.shm_name(), n_readers, "shm mm processor cache reader count set");
             cache.set_n_readers(n_readers);
+            mm_handouts = Some(Arc::clone(cache) as Arc<dyn MmHandouts>);
         } else {
             warn!("Sending multimodal inputs inline for coordinated data parallel ranks.");
         }
@@ -329,7 +332,8 @@ async fn connect_engine_core(
         .with_log_stats(engine_core.log_stats_interval.filter(|_| !engine_core.disable_log_stats))
         .with_request_id_randomization(!engine_core.disable_request_id_randomization)
         .with_stream_interval(engine_core.stream_interval)
-        .with_admission_limits(engine_core.admission_limits);
+        .with_admission_limits(engine_core.admission_limits)
+        .with_mm_handouts(mm_handouts);
     Ok((llm, server_info))
 }
 
