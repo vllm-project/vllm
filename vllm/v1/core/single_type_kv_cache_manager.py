@@ -1585,20 +1585,18 @@ class SparseSlidingWindowManager(_TailBackedSlidingWindowManager):
     ) -> list[bool]:
         if start >= end:
             return []
-        if not self.enable_caching:
-            mask = [False] * (end - start)
-        else:
-            assert len(reachable_boundaries) <= 3
-            mask = self.reachable_block_mask(
-                start,
-                end,
-                self.cache_hit_alignment_tokens,
-                self.group_block_size,
-                self.manager_config,
-                retention_interval=0,
-                reachable_boundaries=reachable_boundaries,
-            )
-            assert mask is not None
+        # A KV connector can return a hit even with local prefix caching off.
+        assert len(reachable_boundaries) <= 3
+        mask = self.reachable_block_mask(
+            start,
+            end,
+            self.cache_hit_alignment_tokens,
+            self.group_block_size,
+            self.manager_config,
+            retention_interval=0,
+            reachable_boundaries=reachable_boundaries,
+        )
+        assert mask is not None
         tail = max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
         mask[max(tail - start, 0) :] = [True] * max(end - max(tail, start), 0)
         return mask
