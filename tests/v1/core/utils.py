@@ -20,6 +20,7 @@ from vllm.config import (
     SpeculativeConfig,
     VllmConfig,
 )
+from vllm.config.cache import SlabSharingPreference
 from vllm.config.model import RunnerOption
 from vllm.config.scheduler import SchedulerPolicy
 from vllm.multimodal.inputs import (
@@ -110,6 +111,8 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
+    blocks_per_slab: int = 1,
+    slab_sharing_preference: SlabSharingPreference = "exclusive",
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -261,13 +264,18 @@ def create_scheduler(
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,  # A large number of blocks to hold all requests
         kv_cache_tensors=[],
-        kv_cache_groups=[new_kv_cache_group(["layer"], kv_cache_layer_config)]
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["layer"], kv_cache_layer_config, blocks_per_slab=blocks_per_slab
+            )
+        ]
         + (
             [new_kv_cache_group(["mamba"], mamba_layer_config)]
             if mamba_layer_config
             else []
         ),
         prefix_cache_retention_interval=prefix_cache_retention_interval,
+        slab_sharing_preference=slab_sharing_preference,
     )
     cache_config.num_gpu_blocks = num_blocks
     if scheduler_cls is None:

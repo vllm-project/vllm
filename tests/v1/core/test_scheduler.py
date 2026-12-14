@@ -9382,6 +9382,30 @@ def test_async_load_reservation_prevents_wedge_e2e():
     assert b.request_id not in req_to_blocks
 
 
+@pytest.mark.parametrize("sharing", ["exclusive", "shared"])
+def test_async_load_reservation_does_not_count_shared_free_blocks(sharing):
+    """A parked load reserves whole slabs: the free blocks of its slab serve every
+    request of the group, so another load's step could take them first."""
+    scheduler = create_scheduler(
+        num_blocks=2,  # one usable slab of four blocks
+        max_num_batched_tokens=64,
+        use_kv_connector=mock_kv(matched_tokens=16, is_async=True),
+        blocks_per_slab=4,
+        slab_sharing_preference=sharing,
+    )
+    [a] = create_requests(num_requests=1, num_tokens=64, req_ids=["a"])
+    [c] = create_requests(num_requests=1, num_tokens=32, req_ids=["c"])
+    scheduler.add_request(a)
+    scheduler.add_request(c)
+
+    # A loads its first block; its three remaining blocks are the slab's free
+    # blocks, which C's load must not take while A is parked.
+    scheduler.schedule()
+    assert a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert c.status == RequestStatus.WAITING
+    assert scheduler.kv_cache_manager.get_block_ids(c.request_id) == ([],)
+
+
 def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
     """Admitting an async KV load computes only its own reservation, not that of
     every load already parked, which made admissions quadratic in a burst."""

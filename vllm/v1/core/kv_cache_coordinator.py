@@ -229,10 +229,12 @@ class KVCacheCoordinator(ABC):
         )
 
     def remaining_slabs(self, request: Request, num_tokens: int, main_end: int) -> int:
-        """Reserve the remaining sequence of an already admitted request."""
+        """Reserve the remaining sequence of an already admitted request in whole
+        slabs: free blocks of held slabs serve every request of the group, so a
+        reservation cannot count on them."""
         computed = request.num_computed_tokens
         return sum(
-            m.block_pool.slabs_to_cover(
+            cdiv(
                 m.get_num_blocks_to_reserve(
                     request,
                     (),
@@ -240,7 +242,8 @@ class KVCacheCoordinator(ABC):
                     num_local_computed_tokens=computed,
                     num_tokens_main_model=main_end,
                     num_tokens=num_tokens,
-                )
+                ),
+                m.block_pool.blocks_per_slab,
             )
             for m in self.device_managers
         )
@@ -306,11 +309,10 @@ class KVCacheCoordinator(ABC):
 
         A step that leaves slabs to others must fit where its groups prefer to
         put the blocks: squeezing into slabs other requests hold would evict
-        their cached blocks and take the free blocks their reservations count
-        on. Every group gets the slabs it needs at least; whole slabs beyond
-        those come from the spare ones in group order. Groups prefer them over
-        free blocks of held slabs only while the prefix-cached Mamba states of
-        other requests keep room to grow.
+        their cached blocks. Every group gets the slabs it needs at least;
+        whole slabs beyond those come from the spare ones in group order. Groups
+        prefer them over free blocks of held slabs only while the prefix-cached
+        Mamba states of other requests keep room to grow.
         """
         num_free_slabs = self.block_pool.slab_pool.get_num_free_slabs()
         if not any(g.num_blocks or g.hits for g in plan.groups):
