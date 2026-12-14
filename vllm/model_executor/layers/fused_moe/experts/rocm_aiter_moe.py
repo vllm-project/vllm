@@ -43,7 +43,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 if TYPE_CHECKING:
     from aiter import ActivationType
 
-    from vllm.distributed.device_communicators.fp8_combine import Fp8ColumnCombine
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 logger = init_logger(__name__)
@@ -606,7 +605,7 @@ def _gemm2_in_column_blocks(
     *,
     num_blocks: int,
     output: torch.Tensor,
-    combine: "Fp8ColumnCombine | None",
+    combine: mk.ColumnCombine | None,
     stream: torch.cuda.Stream | None,
 ) -> torch.Tensor:
     """AITER `_stage2_override` for w2 and its scale rearranged into column

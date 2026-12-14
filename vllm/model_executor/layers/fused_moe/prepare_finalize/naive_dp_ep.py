@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
 
 import torch
 
@@ -24,9 +23,6 @@ from vllm.v1.worker.ubatching import (
     dbo_switch_to_compute_sync,
     dbo_yield_and_switch_from_compute_to_comm,
 )
-
-if TYPE_CHECKING:
-    from vllm.distributed.device_communicators.fp8_combine import Fp8ColumnCombine
 
 
 def _quantize_and_setup_dispatch(
@@ -299,7 +295,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
 
     def column_combine(
         self, output: torch.Tensor, num_tokens: int, num_blocks: int
-    ) -> "Fp8ColumnCombine | None":
+    ) -> mk.ColumnCombine | None:
         from vllm.distributed.device_communicators.all2all import (
             AgRsAll2AllManager,
         )

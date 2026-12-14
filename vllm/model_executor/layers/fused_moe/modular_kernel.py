@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from math import prod
-from typing import TYPE_CHECKING, Any, final
+from typing import TYPE_CHECKING, Any, Protocol, final
 
 import torch
 
@@ -48,7 +48,7 @@ from vllm.v1.worker.ubatching import (
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
-    from vllm.distributed.device_communicators.fp8_combine import Fp8ColumnCombine
+    pass
 
 #
 # This file defines a set of base classes used to make MoE kernels more modular.
@@ -197,6 +197,18 @@ class TopKWeightAndReduce(ABC):
         function.
         """
         raise NotImplementedError
+
+
+class ColumnCombine(Protocol):
+    """A combine of the expert outputs fed one block of output columns at a
+    time (see `FusedMoEPrepareAndFinalizeModular.column_combine`)."""
+
+    def add(self, index: int, block: torch.Tensor, stream: torch.cuda.Stream) -> None:
+        """Combine block `index`, a contiguous [rows, width] tensor of all the
+        dispatched rows, on `stream` while the current stream goes on."""
+
+    def finish(self) -> None:
+        """Have the current stream wait for the blocks."""
 
 
 #
@@ -507,12 +519,12 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
 
     def column_combine(
         self, output: torch.Tensor, num_tokens: int, num_blocks: int
-    ) -> "Fp8ColumnCombine | None":
+    ) -> ColumnCombine | None:
         """A combine into `output` of the expert outputs for `num_tokens`
         dispatched rows, fed one block of columns at a time by experts with
-        `gemm2_column_blocks == num_blocks`, in place of `finalize` (not
-        `finalize_async`); or None to run `finalize`. Must decide the same on
-        every rank."""
+        `gemm2_column_blocks == num_blocks`, in place of `finalize`; or None to
+        run `finalize`. Only for prepare/finalizes without `supports_async`.
+        Must decide the same on every rank."""
         return None
 
 
@@ -996,7 +1008,7 @@ class FusedMoEExpertsModular(FusedMoEExperts):
     gemm2_column_blocks: int = 0
     # Set by the modular kernel for one `apply`: the experts `add` each block
     # to it and leave `output` unwritten.
-    column_combine: "Fp8ColumnCombine | None" = None
+    column_combine: ColumnCombine | None = None
 
     @staticmethod
     def is_monolithic() -> bool:
@@ -1772,29 +1784,39 @@ class FusedMoEKernelModularImpl:
             column_combine = self.prepare_finalize.column_combine(
                 output, a1q.shape[0], num_blocks
             )
+            # The early return below skips `_finalize`, whose async path also
+            # runs the shared experts.
+            assert (
+                column_combine is None or not self.prepare_finalize.supports_async()
+            ), (
+                f"{type(self.prepare_finalize).__name__} returned a column combine "
+                "but finalizes asynchronously."
+            )
         self.fused_experts.column_combine = column_combine
 
-        fused_out = self._fused_experts(
-            in_dtype=hidden_states.dtype,
-            a1q=a1q,
-            a1q_scale=a1q_scale,
-            w1=w1,
-            w2=w2,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            activation=activation,
-            global_num_experts=global_num_experts,
-            local_num_experts=local_num_experts,
-            expert_map=expert_map,
-            apply_router_weight_on_input=apply_router_weight_on_input,
-            expert_tokens_meta=expert_tokens_meta,
-            # The combine writes `output` while the experts run.
-            output_alias=output if column_combine is None else None,
-        )
+        try:
+            fused_out = self._fused_experts(
+                in_dtype=hidden_states.dtype,
+                a1q=a1q,
+                a1q_scale=a1q_scale,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=activation,
+                global_num_experts=global_num_experts,
+                local_num_experts=local_num_experts,
+                expert_map=expert_map,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+                expert_tokens_meta=expert_tokens_meta,
+                # The combine writes `output` while the experts run.
+                output_alias=output if column_combine is None else None,
+            )
+        finally:
+            self.fused_experts.column_combine = None
 
         if lora_ctx is not None:
             lora_ctx.original_hidden_states = None
-        self.fused_experts.column_combine = None
 
         if column_combine is not None:
             column_combine.finish()

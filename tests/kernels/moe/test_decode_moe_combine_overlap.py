@@ -328,7 +328,9 @@ def test_modular_kernel_hands_combine_to_column_block_experts(num_blocks, has_co
         return output.copy_(fused_out[: output.shape[0]])
 
     kernel = SimpleNamespace(
-        prepare_finalize=SimpleNamespace(column_combine=column_combine),
+        prepare_finalize=SimpleNamespace(
+            column_combine=column_combine, supports_async=lambda: False
+        ),
         fused_experts=experts,
         router_weight_application=None,
         _prepare=lambda *args: (gathered, None, None, topk_ids, topk_weights),
@@ -349,6 +351,48 @@ def test_modular_kernel_hands_combine_to_column_block_experts(num_blocks, has_co
     else:
         assert handed is None and alias is out and last == "finalize"
         assert torch.equal(out, gathered[:3])
+
+
+@pytest.mark.parametrize("supports_async", [False, True])
+def test_modular_kernel_clears_column_combine(supports_async):
+    """The experts hold the column combine only while they run, also when they
+    raise; a prepare/finalize that finalizes asynchronously must not return
+    one."""
+    topk_ids = torch.zeros(3, 2, dtype=torch.int32)
+    topk_weights = torch.ones(3, 2)
+    gathered = torch.randn(5, 256)
+    combine = SimpleNamespace(finish=lambda: None)
+    experts = SimpleNamespace(
+        gemm2_column_blocks=2, column_combine=None, output_hidden_dim=lambda k: k
+    )
+    held: list = []
+
+    def fused_experts(**kwargs):
+        held.append(experts.column_combine)
+        raise RuntimeError("experts failed")
+
+    kernel = SimpleNamespace(
+        prepare_finalize=SimpleNamespace(
+            column_combine=lambda *args: combine,
+            supports_async=lambda: supports_async,
+        ),
+        fused_experts=experts,
+        router_weight_application=None,
+        _prepare=lambda *args: (gathered, None, None, topk_ids, topk_weights),
+        _fused_experts=fused_experts,
+    )
+    w1 = torch.empty(4, 1, 1)
+    error, match = (
+        (AssertionError, "finalizes asynchronously")
+        if supports_async
+        else (RuntimeError, "experts failed")
+    )
+    with pytest.raises(error, match=match):
+        FusedMoEKernelModularImpl.apply(
+            kernel, torch.randn(3, 256), w1, w1, topk_ids, topk_weights
+        )
+    assert held == ([] if supports_async else [combine])
+    assert experts.column_combine is None
 
 
 def _communicator(aiter_rs: bool | None):
