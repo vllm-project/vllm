@@ -54,6 +54,8 @@ class _Lookup:
     # Keys a reservation found gone, missing from then on.
     gone: set[KVKey] = field(default_factory=set)
     failed_reservations: int = 0
+    # A load the store is still securing: (local tokens, hit tokens, keys).
+    reserving: tuple[int, int, list[KVKey]] | None = None
     # The reserved load: (external tokens, keys).
     plan: tuple[int, list[KVKey]] | None = None
 
@@ -175,11 +177,16 @@ class StoreLoadPlanner:
         request_id = request.request_id
         lookup = self._lookup(request)
         lookup.plan = None
+        reserving, lookup.reserving = lookup.reserving, None
         if (
             lookup.max_hit <= num_computed_tokens
             or lookup.failed_reservations >= _MAX_RESERVATIONS
         ):
             return 0, False
+        if reserving is not None and reserving[0] == num_computed_tokens:
+            # Wait for the reservation alone: a new lookup would also wait
+            # for a fresh lookup answer.
+            return self._reserve(request, lookup, *reserving)
         results = self.store.lookup(request_id, lookup.keys, request.block_hashes)
         if all(result is LookupResult.PENDING for result in results):
             return None, False
@@ -217,8 +224,21 @@ class StoreLoadPlanner:
             return 0, False
         if not pending.isdisjoint(keys):
             return None, False
-        kept = self.store.prepare_load(request_id, keys, request.block_hashes)
+        return self._reserve(request, lookup, num_computed_tokens, num_hit_tokens, keys)
+
+    def _reserve(
+        self,
+        request: "Request",
+        lookup: _Lookup,
+        num_computed_tokens: int,
+        num_hit_tokens: int,
+        keys: list[KVKey],
+    ) -> tuple[int | None, bool]:
+        """Have the store keep a planned load's keys, and plan the load once
+        it has."""
+        kept = self.store.prepare_load(request.request_id, keys, request.block_hashes)
         if kept is None:
+            lookup.reserving = (num_computed_tokens, num_hit_tokens, keys)
             return None, False
         if not all(kept):
             lookup.gone.update(

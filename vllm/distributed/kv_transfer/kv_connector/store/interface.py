@@ -100,7 +100,9 @@ class KVStoreConnector(ABC):
         chooses: core does not report when the load ends.
 
         Returns whether each key is kept, or None while the store is still
-        securing them. A key not kept is gone, and core plans without it.
+        securing them; core then asks again with the same keys while the
+        request's local hit is unchanged. A key not kept is gone, and core
+        plans without it.
         """
 
     def discard_lookup(self, request_id: str) -> None:  # noqa: B027

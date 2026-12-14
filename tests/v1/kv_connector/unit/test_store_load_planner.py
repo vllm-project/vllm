@@ -181,6 +181,21 @@ def test_pending_answer_waits_and_then_plans():
     assert planner.get_num_new_matched_tokens(request, 0) == (32, True)
 
 
+def test_load_waits_only_for_the_keys_being_secured():
+    """A store may have dropped its lookup answer by the time it has secured
+    the planned keys: the planner asks for those keys again, not for a new
+    lookup that would start the wait over."""
+    store = HeldKeysStore({(0, 16), (0, 32)})
+    store.securing = True
+    planner = _planner(store, make_kv_cache_config(16))
+    request = create_request(num_tokens=48, block_size=16)
+    assert planner.get_num_new_matched_tokens(request, 0) == (None, False)
+
+    store.securing = False
+    store.pending = True
+    assert planner.get_num_new_matched_tokens(request, 0) == (32, True)
+
+
 def test_key_evicted_before_the_load_shortens_the_hit():
     store = HeldKeysStore({(0, end) for end in (16, 32, 48, 64)})
     store.evicted_on_prepare = {(0, 64)}

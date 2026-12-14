@@ -1245,13 +1245,15 @@ def test_lookup_key_client_discard_clears_state():
     gate.set()  # release the executor so the worker thread can drain
 
 
-def _async_lookup_store() -> tuple[MooncakeKVStore, worker.LookupKeyClient, MagicMock]:
-    """A store over a real `lookup_async` lookup client, the client, and the
-    socket that stands in for rank 0."""
+def _lookup_store(
+    **extra_config,
+) -> tuple[MooncakeKVStore, worker.LookupKeyClient, MagicMock]:
+    """A store over a real lookup client configured by `extra_config`, the
+    client, and the socket that stands in for rank 0."""
     vllm_config = create_vllm_config(
         kv_connector="MooncakeStoreConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"lookup_async": True},
+        kv_connector_extra_config=extra_config,
     )
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
@@ -1280,7 +1282,7 @@ def _sent_mode_and_keys(sock: MagicMock) -> tuple[bytes, list[list[int]]]:
 def test_store_answers_pending_until_the_lookup_arrives():
     """An async lookup answers PENDING until rank 0 replies, then per key. It
     leases what it finds, so a load sends no lease."""
-    store, client, sock = _async_lookup_store()
+    store, client, sock = _lookup_store(lookup_async=True)
     gate = threading.Event()
     sock.recv.side_effect = _gated_recv(gate)
 
@@ -1301,7 +1303,7 @@ def test_selective_lease_reports_which_planned_keys_it_kept(monkeypatch):
     """With selective leases, a lookup only probes, and a load leases exactly
     its keys and reports the ones evicted since the probe."""
     monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
-    store, client, sock = _async_lookup_store()
+    store, client, sock = _lookup_store(lookup_async=True)
     sock.recv.return_value = _PRESENT
     assert _answered_lookup(store, _keys()) == [
         LookupResult.HIT,
@@ -1321,6 +1323,33 @@ def test_selective_lease_reports_which_planned_keys_it_kept(monkeypatch):
     assert kept == [True, False]
     assert _sent_mode_and_keys(sock) == (protocol.LEASE_MODE, [[0, 0, 16], [0, 16, 32]])
     client.close()
+
+
+def test_blocking_probe_and_lease_share_the_lookup_timeout(monkeypatch):
+    """Without `lookup_async`, a probe and the selective lease after it wait
+    for rank 0 at most `lookup_timeout_s` together; a lease the timeout cuts
+    short keeps nothing."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store, client, sock = _lookup_store(lookup_timeout_s=1.0)
+    _answer_every_key(sock)
+    clock = [0.0]
+    monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
+
+    def poll(timeout_ms: int, event: int) -> int:
+        # Rank 0 replies 0.6 s after each request.
+        if event != zmq.POLLIN:
+            return event
+        waited = min(0.6, timeout_ms / 1000)
+        clock[0] += waited
+        return event if waited == 0.6 else 0
+
+    sock.poll.side_effect = poll
+    try:
+        assert store.lookup("r1", _keys(), _HASHES[:3]) == [LookupResult.HIT] * 3
+        assert store.prepare_load("r1", _keys(32), _HASHES[:3]) == [False, False]
+        assert clock[0] == pytest.approx(1.0)
+    finally:
+        client.close()
 
 
 def test_protocol_tags_are_distinct_and_non_empty():

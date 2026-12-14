@@ -767,6 +767,8 @@ class HeldKeysStore(KVStoreConnector):
     def __init__(self, held: Iterable[tuple[int, int]] = ()):
         self.held = set(held)
         self.pending = False
+        # Whether a load's keys are still being secured.
+        self.securing = False
         # Keys found evicted when a load reserves them.
         self.evicted_on_prepare: set[tuple[int, int]] = set()
         # The keys of the last lookup, as (group id, start, end).
@@ -785,6 +787,8 @@ class HeldKeysStore(KVStoreConnector):
         ]
 
     def prepare_load(self, request_id, keys, block_hashes):
+        if self.securing:
+            return None
         evicted = {(key.group_id, key.end) for key in keys} & self.evicted_on_prepare
         self.held -= evicted
         self.evicted_on_prepare -= evicted

@@ -2864,6 +2864,10 @@ class LookupKeyClient:
         )
         self._lookups: dict[str, LookupState] = {}
         self._leases: dict[str, LookupState] = {}
+        # (request id, deadline) of the last blocking lookup. A blocking lease
+        # of that request waits within the same deadline, so the two together
+        # wait at most `lookup_timeout_s`.
+        self._blocking_lookup: tuple[str, float] | None = None
         prefetch_limit = extra_config.get("lookup_prefetch_limit", 0)
         self._prefetch_slots = (
             threading.BoundedSemaphore(prefetch_limit) if prefetch_limit > 0 else None
@@ -2915,6 +2919,7 @@ class LookupKeyClient:
         block_hashes: Sequence[BlockHash],
         mode: bytes,
         non_block: bool,
+        deadline: float | None = None,
     ) -> list[bool] | None:
         now = time.monotonic()
         signature = _lookup_signature(keys)
@@ -2932,7 +2937,8 @@ class LookupKeyClient:
             # Only new lookups are gated; pending ones are bounded by deadline.
             if not self.circuit_breaker.allow():
                 return [False] * len(keys)
-            deadline = now + self._lookup_timeout_s
+            if deadline is None:
+                deadline = now + self._lookup_timeout_s
             state = LookupState(
                 future=self.executor.submit(
                     self._lookup,
@@ -2974,7 +2980,13 @@ class LookupKeyClient:
         leases what it finds, PROBE_MODE only probes). With `non_block`, None
         until the answer arrives; the answer is then cached until it expires or
         `discard()`. A failed or expired lookup answers False for every key."""
-        result = self._query(self._lookups, req_id, keys, block_hashes, mode, non_block)
+        deadline = None
+        if not non_block:
+            deadline = time.monotonic() + self._lookup_timeout_s
+            self._blocking_lookup = (req_id, deadline)
+        result = self._query(
+            self._lookups, req_id, keys, block_hashes, mode, non_block, deadline
+        )
         if not non_block:
             self._drop(self._lookups, req_id)
         return result
@@ -2987,9 +2999,14 @@ class LookupKeyClient:
         non_block: bool = False,
     ) -> list[bool] | None:
         """Lease `keys` for a load and answer which the store still holds, as
-        `lookup` does. Each answer is returned once."""
+        `lookup` does. Each answer is returned once. Without `non_block`, it
+        waits only for what is left of the request's blocking lookup."""
+        blocking, self._blocking_lookup = self._blocking_lookup, None
+        deadline = None
+        if not non_block and blocking is not None and blocking[0] == req_id:
+            deadline = blocking[1]
         result = self._query(
-            self._leases, req_id, keys, block_hashes, LEASE_MODE, non_block
+            self._leases, req_id, keys, block_hashes, LEASE_MODE, non_block, deadline
         )
         if result is not None:
             self._drop(self._leases, req_id)
