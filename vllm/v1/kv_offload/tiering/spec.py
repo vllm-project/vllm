@@ -107,6 +107,11 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     SHARED_REGION_PER_RANK = False
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
+    extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
+        "backpressure",
+        "secondary_tiers",
+        "tier_poll_interval_s",
+    }
 
     @classmethod
     @override
@@ -463,11 +468,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 # Create primary tier (CPU-based)
                 primary_tier = CPUPrimaryTierOffloadingManager(
                     num_chunks=self.num_chunks,
-                    cache_policy=self.eviction_policy,
-                    cache_policy_module_path=self.cache_policy_module_path,
-                    enable_events=self.kv_events_config.enable_kv_cache_events,
                     mmap_region=scheduler_mmap,
-                    info=self.cpu_info,
+                    **self._cpu_manager_kwargs(),
                 )
 
                 # Create secondary tiers. The lock is shared by the tiers and
