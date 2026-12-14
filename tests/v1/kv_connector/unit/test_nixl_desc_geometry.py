@@ -79,6 +79,8 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.worker.utils import allocate_kv_cache
 
 from .utils import (
+    as_pipeline_stage,
+    as_single_stage,
     create_model_runner_output,
     create_request,
     create_scheduler,
@@ -258,7 +260,9 @@ def _make_packed_mla_view_worker(
         patch("threading.Thread"),
     ):
         worker = worker_cls(
-            config, "producer" if pp_size > 1 else "consumer", kv_cache_config
+            config,
+            "producer" if pp_size > 1 else "consumer",
+            as_single_stage(kv_cache_config),
         )
         worker.use_mla = True
         worker.register_kv_caches(caches)
@@ -791,7 +795,7 @@ def _make_mla_hybrid_worker(
         set_current_vllm_config(vllm_config),
     ):
         worker = (worker_cls or NixlConnectorWorker)(
-            vllm_config, "local-engine", kv_cache_config
+            vllm_config, "local-engine", as_single_stage(kv_cache_config)
         )
         worker.use_mla = True
 
@@ -956,7 +960,9 @@ def test_nixl_compressed_kernel_split(layout, kernel_block_size, raises):
         set_current_vllm_config(vllm_config),
         ctx,
     ):
-        worker = NixlConnectorWorker(vllm_config, "local-engine", kv_cache_config)
+        worker = NixlConnectorWorker(
+            vllm_config, "local-engine", as_single_stage(kv_cache_config)
+        )
         worker.shutdown()
 
 
@@ -998,7 +1004,9 @@ def _register_kernel_rows_worker(layer, layout, transfer_block_size):
         patch("threading.Thread"),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlPullConnectorWorker(vllm_config, "local-engine", kv_cache_config)
+        worker = NixlPullConnectorWorker(
+            vllm_config, "local-engine", as_single_stage(kv_cache_config)
+        )
         worker.use_mla = isinstance(spec, MLAAttentionSpec)
         # Stage through host buffers as an accelerator does; a CPU platform
         # would not.
@@ -1098,6 +1106,18 @@ def test_padded_kernel_rows_transfer_only_their_kv(peer):
             assert all(offset + size <= used for offset, _, size in ranges)
 
 
+def _pp_stage_kv_cache_config(
+    num_blocks: int, tensors: list[KVCacheTensor], groups: list[KVCacheGroup]
+) -> KVCacheConfig:
+    """A PP stage worker's config of a model whose groups are `groups`; the
+    stage holds the layers `tensors` place."""
+    layers = {name for tensor in tensors for name in tensor.layers}
+    stage_groups = [group.for_layers(layers) for group in groups]
+    return as_pipeline_stage(
+        KVCacheConfig(num_blocks, tensors, stage_groups), groups, [layers]
+    )
+
+
 # Kimi K3 with a FLASH_ATTN DSpark draft, scaled down: the MLA target takes
 # 4-token kernel blocks, the draft keeps one 16-token row per block (2 heads x
 # 5 B, token-major), padded from 160 B to the shared 192 B page.
@@ -1139,9 +1159,9 @@ def _whole_row_draft_worker(
     )
     # Each layer has a region of its own, so rows of the two groups never alias.
     layer_stride = num_blocks * _ROW_PAGE
-    kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
+    kv_cache_config = _pp_stage_kv_cache_config(
+        num_blocks,
+        [
             KVCacheTensor(
                 size=len(layers) * layer_stride,
                 layers=[name],
@@ -1151,13 +1171,8 @@ def _whole_row_draft_worker(
             )
             for index, name in enumerate(layers)
         ],
-        kv_cache_groups=[
-            KVCacheGroup(
-                {name: spec} if name in layers else {},
-                FullAttentionManager.config(),
-                _ROW_BLOCK,
-                unprojected_specs=(spec,),
-            )
+        [
+            KVCacheGroup({name: spec}, FullAttentionManager.config(), _ROW_BLOCK)
             for name, spec in (("target", target), ("draft", draft))
         ],
     )
@@ -2069,7 +2084,9 @@ def _make_csa_linear_ple_worker(
         ),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(vllm_config, "local-engine", kv_cache_config)
+        worker = NixlConnectorWorker(
+            vllm_config, "local-engine", as_single_stage(kv_cache_config)
+        )
         worker.register_kv_caches(
             allocate_kv_cache(kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC)
         )
@@ -2224,7 +2241,9 @@ def _make_ring_worker():
         patch.object(bw, "current_platform", fake_platform),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(vllm_config, "local-engine", kv_cache_config)
+        worker = NixlConnectorWorker(
+            vllm_config, "local-engine", as_single_stage(kv_cache_config)
+        )
         worker.register_kv_caches(
             allocate_kv_cache(kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC)
         )
@@ -2318,7 +2337,9 @@ def _make_shared_base_ring_worker():
         patch.object(bw, "current_platform", fake_platform),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(vllm_config, "local-engine", kv_cache_config)
+        worker = NixlConnectorWorker(
+            vllm_config, "local-engine", as_single_stage(kv_cache_config)
+        )
         worker.register_kv_caches(
             allocate_kv_cache(kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC)
         )
@@ -2578,7 +2599,7 @@ def _real_model_side(model, layout, stage_starts=(0,)):
     from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
     from vllm.v1.core.kv_cache_planning import (
         get_global_kv_cache_groups,
-        get_kv_cache_configs,
+        plan_kv_cache,
     )
 
     block_size, layers = _REAL_MODELS[model]
@@ -2616,11 +2637,9 @@ def _real_model_side(model, layout, stage_starts=(0,)):
     vllm_config.cache_config.num_gpu_blocks_override = 2 + sum(
         _blocks_per_request(g) for g in groups
     )
+    _, worker_configs = plan_kv_cache(vllm_config, stages, [1 << 40] * pp_size, groups)
     sides = []
-    for kv_cache_config in get_kv_cache_configs(
-        vllm_config, stages, [1 << 40] * pp_size, groups
-    ):
-        kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
+    for kv_cache_config in worker_configs:
         caches = allocate_kv_cache(
             kv_cache_config,
             torch.device("cpu"),
@@ -2880,28 +2899,22 @@ def _make_pp_attn_worker(
     kwargs = dict(
         block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16
     )
-    target = [name for name in _PP_TARGET_LAYERS if name in layer_names]
-    draft = [_PP_DRAFT_LAYER] if _PP_DRAFT_LAYER in layer_names else []
     spec = AttentionSpec(**kwargs)
     full = FullAttentionManager.config()
 
     def make_group(names, manager_config):
-        # As projected onto a PP stage: it keeps the whole group's specs, so a
-        # stage holding none of the group's layers still knows its cache kind.
-        return KVCacheGroup(
-            dict.fromkeys(names, spec),
-            manager_config,
-            block_size,
-            unprojected_specs=(spec,),
-        )
+        return KVCacheGroup(dict.fromkeys(names, spec), manager_config, block_size)
 
     if hma:
-        groups = [
-            make_group(target, full),
-            make_group(draft, SlidingWindowManager.config(sliding_window=8)),
+        model_groups = [
+            make_group(_PP_TARGET_LAYERS, full),
+            make_group(
+                [_PP_DRAFT_LAYER], SlidingWindowManager.config(sliding_window=8)
+            ),
         ]
     else:
-        groups = [make_group(target + draft, full)]
+        model_groups = [make_group([*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER], full)]
+    groups = [group.for_layers(layer_names) for group in model_groups]
     page = spec.page_size_bytes
     placed = [list(group.layer_names) for group in groups if group.layer_names]
     if layout.is_block_outermost:
@@ -2922,7 +2935,7 @@ def _make_pp_attn_worker(
         )
         for names, offset in zip(placed, offsets)
     ]
-    kv_cache_config = KVCacheConfig(num_blocks, tensors, groups)
+    kv_cache_config = _pp_stage_kv_cache_config(num_blocks, tensors, model_groups)
     caches = allocate_kv_cache(
         kv_cache_config,
         torch.device("cpu"),

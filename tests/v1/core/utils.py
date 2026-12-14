@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
+
 import torch
 
 from tests.v1.kv_connector.unit.utils import MockKVConfig
@@ -482,9 +484,6 @@ def new_kv_cache_group(
         layer = KVCacheLayerConfig(manager_config or manager_cls.config(), layer)
     else:
         assert manager_config is None
-    if not layer_names:
-        # A pipeline stage holding none of the group's layers.
-        kwargs.setdefault("unprojected_specs", (layer.spec,))
     return KVCacheGroup(
         dict.fromkeys(layer_names, layer.spec),
         layer.manager_config,
@@ -506,12 +505,13 @@ def new_mla_spec(cache_dtype_str=None, block_size: int = 16):
     )
 
 
-def get_kv_cache_configs(
+def plan_kv_cache(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
-) -> list[KVCacheConfig]:
-    return kv_cache_planning.get_kv_cache_configs(
+) -> tuple[KVCacheConfig, list[KVCacheConfig]]:
+    """Plan scheduler and worker configs from the workers' layer configs."""
+    return kv_cache_planning.plan_kv_cache(
         vllm_config,
         layer_configs,
         available_memory,
@@ -541,3 +541,22 @@ def region_bytes(
         for region in regions
         for i in range(region.length)
     }
+
+
+def get_kv_cache_configs(
+    vllm_config: VllmConfig,
+    layer_configs: list[dict[str, KVCacheLayerConfig]],
+    available_memory: list[int],
+) -> list[KVCacheConfig]:
+    """Each worker's config, without the layout and the whole model's groups
+    and stages, which have tests of their own."""
+    _, worker_configs = plan_kv_cache(vllm_config, layer_configs, available_memory)
+    return [
+        replace(
+            config,
+            kv_cache_layout=None,
+            global_kv_cache_groups=(),
+            pipeline_stages=(),
+        )
+        for config in worker_configs
+    ]

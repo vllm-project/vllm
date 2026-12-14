@@ -104,6 +104,7 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 from .utils import (
+    as_single_stage,
     create_model_runner_output,
     create_request,
     create_scheduler,
@@ -488,7 +489,7 @@ def test_kv_transfer_handshake(dist_init):
             vllm_config, kv_cache_groups, num_blocks=2, device="cpu"
         )
         prefill_connector = NixlConnector(
-            vllm_config, KVConnectorRole.WORKER, kv_cache_config
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
         )
         prefill_connector.register_kv_caches(kv_caches)
 
@@ -531,7 +532,7 @@ def test_kv_transfer_handshake(dist_init):
 
         # Decode connector will be able to create handshake with the prefill connector.
         decode_connector = NixlConnector(
-            vllm_config, KVConnectorRole.WORKER, kv_cache_config
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
         )
         decode_connector.register_kv_caches(kv_caches)
 
@@ -577,7 +578,7 @@ class FakeNixlConnectorWorker(NixlConnectorWorker):
             kv_cache_config = make_kv_cache_config(
                 block_size=vllm_config.cache_config.block_size
             )
-        super().__init__(vllm_config, engine_id, kv_cache_config)
+        super().__init__(vllm_config, engine_id, as_single_stage(kv_cache_config))
         self._hand_shake_latency = hand_shake_latency
         self.kv_cache_layout = kv_cache_layout
         # Mock register_kv_caches attributes needed for tests that do not call it.
@@ -2816,7 +2817,9 @@ def test_register_kv_caches(
             num_blocks,
         )
         # Create connector
-        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config,
             connector.engine_id,
@@ -2957,7 +2960,9 @@ def test_register_block_outermost_dsv4_mla_cache_one_region_per_layer(
             ],
             num_blocks,
         )
-        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config,
             connector.engine_id,
@@ -3156,7 +3161,9 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
         vllm_config, [KVCacheGroupSpec(["layer0"], spec)], num_blocks=2, device="cpu"
     )
     with set_current_vllm_config(vllm_config):
-        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
         connector.register_kv_caches(kv_caches)
     worker = connector.connector_worker
     assert worker is not None
@@ -3203,7 +3210,9 @@ def test_checkpoint_restore_creates_the_agent_under_a_new_engine_id(
         vllm_config, [new_kv_cache_group(["layer0"], spec)], num_blocks=2, device="cpu"
     )
     with set_current_vllm_config(vllm_config):
-        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
         connector.register_kv_caches(kv_caches)
     worker = connector.connector_worker
     assert worker is not None
@@ -5281,7 +5290,9 @@ def test_mla_broadcast_notif_uses_remote_request_id(
     with contextlib.ExitStack() as cleanup:
         if current_platform.is_cpu() and sys.platform == "linux":
             cleanup.callback(os.sched_setaffinity, 0, os.sched_getaffinity(0))
-        worker = NixlConnectorWorker(vllm_config, "decode_engine", kv_cache_config)
+        worker = NixlConnectorWorker(
+            vllm_config, "decode_engine", as_single_stage(kv_cache_config)
+        )
         cleanup.callback(worker.shutdown)
         worker.register_kv_caches(kv_caches)
         assert worker.use_mla
@@ -5509,10 +5520,12 @@ def test_pp_rejects_ssm_only_stage(
     config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
     config.parallel_config.pipeline_parallel_size = 2
     cache = make_kv_cache_config(block_size=block_size)
-    cache = KVCacheConfig(
-        num_blocks=cache.num_blocks,
-        kv_cache_tensors=cache.kv_cache_tensors,
-        kv_cache_groups=[_mamba_group(block_size)],
+    cache = as_single_stage(
+        KVCacheConfig(
+            num_blocks=cache.num_blocks,
+            kv_cache_tensors=cache.kv_cache_tensors,
+            kv_cache_groups=[_mamba_group(block_size)],
+        )
     )
 
     with pytest.raises(NotImplementedError, match="NIXL connectors.*attention layer"):
