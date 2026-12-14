@@ -29,6 +29,19 @@ pub enum Error {
          (for example, it runs with --kv-sharing-fast-prefill)"
     )]
     PromptLogprobsUnsupported { parameter: &'static str },
+    /// A multimodal item needs more encoder cache than the engine has, so the
+    /// request could never be scheduled.
+    #[error(
+        "The decoder prompt contains a(n) {modality} item with {num_embeds} embedding tokens, \
+         which exceeds the pre-allocated encoder cache size {max_embeds}. Please reduce the \
+         input size or increase the encoder cache size by setting --limit-mm-per-prompt at \
+         startup."
+    )]
+    MmItemExceedsEncoderCache {
+        modality: &'static str,
+        num_embeds: u64,
+        max_embeds: u64,
+    },
     /// Without chunked prefill, the request's multimodal items are all encoded
     /// in one step, and need more encoder cache than the engine has.
     #[error(

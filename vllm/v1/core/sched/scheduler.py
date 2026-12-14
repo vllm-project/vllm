@@ -340,6 +340,9 @@ class Scheduler(SchedulerInterface):
             and not self.is_mm_encoder_only
             else None
         )
+        # An item larger than the cache could never be scheduled, with or
+        # without chunked prefill. Reported to frontends, which reject it.
+        self.max_mm_embeds_per_item = encoder_cache_size if mm_budget else None
         if self.ec_connector is not None and not self.is_encoder_decoder:
             self.ec_connector.bind_encoder_cache_query(
                 self.encoder_cache_manager.get_cached_num_encoder_embeds

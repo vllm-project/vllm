@@ -269,23 +269,40 @@ impl EngineCoreLlm {
         Err(Error::PromptLogprobsUnsupported { parameter })
     }
 
-    /// Reject a request whose multimodal items can't fit the engine's encoder
-    /// cache together, when the engine must encode them all in one step.
+    /// Reject a request with a multimodal item larger than the engine's
+    /// encoder cache, or whose items can't fit it together when the engine
+    /// must encode them all in one step.
     fn check_mm_embeds_fit(&self, mm_features: Option<&MmFeatures>) -> Result<()> {
-        let (Some(max_embeds), Some(features)) =
-            (self.client.max_mm_embeds_per_request(), mm_features)
-        else {
+        let Some(features) = mm_features else {
             return Ok(());
         };
+        let max_embeds_per_item = self.client.max_mm_embeds_per_item();
+        let max_embeds_per_request = self.client.max_mm_embeds_per_request();
+        if max_embeds_per_item.is_none() && max_embeds_per_request.is_none() {
+            return Ok(());
+        }
         // A repeated item is encoded once.
         let mut num_embeds_by_id = HashMap::new();
         for feature in features {
             let num_embeds = feature
                 .mm_position
                 .num_embeds()
-                .map_err(|message| Error::InvalidMultimodalInput { message })?;
-            num_embeds_by_id.insert(feature.identifier.as_str(), num_embeds as u64);
+                .map_err(|message| Error::InvalidMultimodalInput { message })?
+                as u64;
+            if let Some(max_embeds) = max_embeds_per_item
+                && num_embeds > max_embeds
+            {
+                return Err(Error::MmItemExceedsEncoderCache {
+                    modality: feature.modality.as_str(),
+                    num_embeds,
+                    max_embeds,
+                });
+            }
+            num_embeds_by_id.insert(feature.identifier.as_str(), num_embeds);
         }
+        let Some(max_embeds) = max_embeds_per_request else {
+            return Ok(());
+        };
         let num_embeds = num_embeds_by_id.values().sum();
         if num_embeds > max_embeds {
             return Err(Error::MmEmbedsExceedEncoderCache {
