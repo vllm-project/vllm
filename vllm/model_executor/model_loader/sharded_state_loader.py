@@ -218,10 +218,13 @@ class ShardedStateLoader(BaseModelLoader):
         state_dict = self._filter_subtensors(model.state_dict())
         counter_before_loading_weights = time.perf_counter()
         for key, tensor in self.iterate_over_files(filepaths):
-            # If loading with LoRA enabled, additional padding may
-            # be added to certain parameters. We only load into a
-            # narrowed view of the parameter data.
             param = state_dict[key]
+            if tensor.shape != param.shape:
+                raise ValueError(
+                    f"Sharded weight '{key}' has shape {tuple(tensor.shape)}, "
+                    f"expected {tuple(param.shape)}. Check that the tensor parallel "
+                    "size matches the one used to save the checkpoint."
+                )
             if param.dtype != tensor.dtype:
                 logger.warning(
                     "Attempted to load weight %s with dtype %s into "
@@ -230,19 +233,7 @@ class ShardedStateLoader(BaseModelLoader):
                     tensor.dtype,
                     param.dtype,
                 )
-            param_data = param.data
-            param_shape = param.shape
-            for dim, size in enumerate(tensor.shape):
-                if size < param_shape[dim]:
-                    param_data = param_data.narrow(dim, 0, size)
-            if tensor.shape != param_shape:
-                logger.warning(
-                    "loading tensor of shape %s into parameter '%s' of shape %s",
-                    tensor.shape,
-                    key,
-                    param_shape,
-                )
-            param_data.copy_(tensor)
+            param.data.copy_(tensor)
             state_dict.pop(key)
         counter_after_loading_weights = time.perf_counter()
         logger.info_once(
