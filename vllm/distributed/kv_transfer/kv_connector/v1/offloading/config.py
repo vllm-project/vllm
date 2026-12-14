@@ -22,7 +22,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_offload.base import OffloadingSpec
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
     OffloadingConfig,
@@ -42,17 +41,13 @@ _CONNECTOR_EXTRA_CONFIG_KEYS = frozenset(
 )
 
 
-def validate_extra_config(
-    spec_cls: type[OffloadingSpec], config: OffloadingConfig
-) -> None:
+def validate_extra_config(config: OffloadingConfig) -> None:
     """Reject unknown top-level keys before constructing the selected spec."""
-    # A custom subclass may consume keys its parent does not know about.
-    if "extra_config_keys" not in vars(spec_cls):
-        return
+    spec_cls = OffloadingSpecFactory.get_spec_cls(config.extra_config)
     allowed_keys = (
         OffloadingSpecFactory.extra_config_keys
         | _CONNECTOR_EXTRA_CONFIG_KEYS
-        | spec_cls.extra_config_keys
+        | spec_cls.get_extra_config_keys(config.extra_config)
     )
     unexpected_keys = config.extra_config.keys() - allowed_keys
     if unexpected_keys:

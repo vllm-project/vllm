@@ -56,6 +56,8 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_offload.base import OffloadingSpec
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
+from vllm.v1.kv_offload.fs.worker import FSOffloadingWorker
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 
@@ -1419,7 +1421,7 @@ def _create_connector_spec(**extra_config: Any) -> OffloadingSpec:
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20, **extra_config},
+        kv_connector_extra_config=extra_config,
     )
     connector = OffloadingConnector(
         config, KVConnectorRole.WORKER, _make_kv_cache_config()
@@ -1431,18 +1433,24 @@ def _create_connector_spec(**extra_config: Any) -> OffloadingSpec:
 @pytest.mark.parametrize("spec_name", ["CPUOffloadingSpec", "TieringOffloadingSpec"])
 def test_builtin_spec_reports_all_unknown_keys(spec_name):
     with pytest.raises(ValueError, match=f"{spec_name}: bad_key, unknown_option"):
-        _create_connector_spec(spec_name=spec_name, unknown_option=True, bad_key=1)
+        _create_connector_spec(
+            spec_name=spec_name,
+            cpu_bytes_to_use=1 << 20,
+            unknown_option=True,
+            bad_key=1,
+        )
 
 
 def test_default_cpu_rejects_tiering_keys():
     with pytest.raises(ValueError, match="CPUOffloadingSpec: secondary_tiers"):
-        _create_connector_spec(secondary_tiers=[])
+        _create_connector_spec(cpu_bytes_to_use=1 << 20, secondary_tiers=[])
 
 
 @pytest.mark.parametrize("spec_name", ["CPUOffloadingSpec", "TieringOffloadingSpec"])
 def test_builtin_spec_accepts_shared_extra_config(spec_name):
     spec = _create_connector_spec(
         spec_name=spec_name,
+        cpu_bytes_to_use=1 << 20,
         access_mode="read",
         blocks_per_chunk=2,
         canonical_layout=False,
@@ -1458,21 +1466,77 @@ def test_builtin_spec_accepts_shared_extra_config(spec_name):
 def test_tiering_preserves_nested_tier_options():
     tiers = [{"type": "example", "custom_param": 67}]
     spec = _create_connector_spec(
-        spec_name="TieringOffloadingSpec", secondary_tiers=tiers
+        spec_name="TieringOffloadingSpec",
+        cpu_bytes_to_use=1 << 20,
+        secondary_tiers=tiers,
     )
     assert isinstance(spec, TieringOffloadingSpec)
     assert spec.secondary_tier_configs == tiers
 
 
 class ExternalCPUOffloadingSpec(CPUOffloadingSpec):
-    pass
+    extra_config_keys = CPUOffloadingSpec.extra_config_keys | {"custom_option"}
 
 
 def test_custom_cpu_spec_accepts_its_own_extra_config():
     spec = _create_connector_spec(
         spec_name="ExternalCPUOffloadingSpec",
         spec_module_path=__name__,
+        cpu_bytes_to_use=1 << 20,
         custom_option=True,
     )
     assert isinstance(spec, ExternalCPUOffloadingSpec)
     assert spec.extra_config["custom_option"] is True
+
+
+class InheritedCPUOffloadingSpec(ExternalCPUOffloadingSpec):
+    pass
+
+
+def test_custom_spec_inherits_key_validation():
+    with pytest.raises(ValueError, match="InheritedCPUOffloadingSpec: unknown_option"):
+        _create_connector_spec(
+            spec_name="InheritedCPUOffloadingSpec",
+            spec_module_path=__name__,
+            cpu_bytes_to_use=1 << 20,
+            custom_option=True,
+            unknown_option=True,
+        )
+
+
+def test_fs_spec_accepts_gds_options(tmp_path):
+    spec = _create_connector_spec(
+        spec_name="FSOffloadingSpec",
+        root_dir=str(tmp_path),
+        fs_index_size=128,
+        gds_max_io_threads=4,
+    )
+    assert isinstance(spec, FSOffloadingSpec)
+    assert spec.index_size == 128
+
+
+def test_fs_spec_rejects_cpu_options(tmp_path):
+    with pytest.raises(ValueError, match="FSOffloadingSpec: cpu_bytes_to_use"):
+        _create_connector_spec(
+            spec_name="FSOffloadingSpec",
+            root_dir=str(tmp_path),
+            cpu_bytes_to_use=1 << 20,
+        )
+
+
+class ExternalFSWorker(FSOffloadingWorker):
+    extra_config_keys = frozenset({"custom_option"})
+
+
+def test_fs_spec_uses_selected_backend_keys(tmp_path):
+    config = {
+        "spec_name": "FSOffloadingSpec",
+        "root_dir": str(tmp_path),
+        "fs_backend": "ExternalFSWorker",
+        "fs_backend_module_path": __name__,
+        "custom_option": True,
+    }
+    spec = _create_connector_spec(**config)
+    assert spec.extra_config["custom_option"] is True
+    with pytest.raises(ValueError, match="FSOffloadingSpec: gds_max_io_threads"):
+        _create_connector_spec(**config, gds_max_io_threads=4)

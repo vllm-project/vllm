@@ -99,9 +99,8 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
         offloading_config = build_offloading_config(vllm_config, kv_cache_config)
         self._canonical_layout = offloading_config.canonical_layout
-        spec = OffloadingSpecFactory.create_spec(
-            offloading_config, validate_config=validate_extra_config
-        )
+        validate_extra_config(offloading_config)
+        spec = OffloadingSpecFactory.create_spec(offloading_config)
 
         self.connector_scheduler: OffloadingConnectorScheduler | None = None
         self.connector_worker: OffloadingConnectorWorker | None = None

@@ -34,7 +34,6 @@ Native offload core
 | `Scheduler`, `KVCacheManager`, `BlockPool` | Admission, GPU block allocation, prefix cache, request lifecycle. | Connector implementation, offload capacity, offload keys, tiers. |
 | `KVConnectorBase_V1` | The two-role contract: scheduler-side planning and worker-side transfer hooks. | Any concrete policy or backend. |
 | `OffloadingConnector` | The v1 facade: builds an `OffloadingSpec` and owns the scheduler/worker halves. | Policy, transfer mechanics, tiering. |
-| Connector config (`offloading/config.py`) | Translates vLLM metadata and checks top-level keys against the factory, connector, and selected spec declarations. | Backend-specific key lists and nested tier options. |
 | `OffloadingConnectorScheduler` | Per-request `RequestOffloadState`, key lookup/commit, job creation, events and stats. | GPU bytes, blocking I/O, tier internals, group semantics beyond the normalized config. |
 | `OffloadingConnectorWorker` | Executes scheduler metadata: submits loads/stores, reports completions. Common code lives in `worker.py`; platform code sits behind an abstraction. | Eviction, hit policy, request scheduling. |
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
