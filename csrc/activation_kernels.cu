@@ -243,12 +243,12 @@ packed_gelu_tanh_kernel(const packed_t& val, const float /*alpha*/) {
 // activation function is applied.
 #define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL, PACKED_KERNEL, ACT_FIRST,        \
                                       HAS_CLAMP, LIMIT, ALPHA, BETA)           \
+  if (input.numel() == 0) {                                                    \
+    return;                                                                    \
+  }                                                                            \
   auto dtype = input.scalar_type();                                            \
   int d = input.size(-1) / 2;                                                  \
   int64_t num_tokens = input.numel() / input.size(-1);                         \
-  if (num_tokens == 0) {                                                       \
-    return;                                                                    \
-  }                                                                            \
   dim3 grid(num_tokens);                                                       \
   int cc_major = get_device_prop()->major;                                     \
   int support_vec =                                                            \
@@ -949,12 +949,12 @@ __global__ void masked_activation_kernel(
 }  // namespace vllm
 
 #define LAUNCH_ACTIVATION_GATE_KERNEL_WITH_PARAM(KERNEL, PACKED_KERNEL, PARAM) \
+  if (input.numel() == 0) {                                                    \
+    return;                                                                    \
+  }                                                                            \
   auto dtype = input.scalar_type();                                            \
   int d = input.size(-1) / 2;                                                  \
   int64_t num_tokens = input.numel() / input.size(-1);                         \
-  if (num_tokens == 0) {                                                       \
-    return;                                                                    \
-  }                                                                            \
   dim3 grid(num_tokens);                                                       \
   int cc_major = get_device_prop()->major;                                     \
   int support_vec =                                                            \
@@ -1009,6 +1009,9 @@ __global__ void masked_activation_kernel(
   }
 
 #define LAUNCH_SIGLUOAI_AND_MUL(KERNEL, ALPHA, LIMIT)                         \
+  if (input.numel() == 0) {                                                   \
+    return;                                                                   \
+  }                                                                           \
   int d = input.size(-1) / 2;                                                 \
   int64_t num_tokens = input.numel() / input.size(-1);                        \
   dim3 grid(num_tokens);                                                      \
@@ -1041,11 +1044,11 @@ void swigluoai_and_mul(torch::stable::Tensor& out,    // [..., d]
 void situ_and_mul(torch::stable::Tensor& out,    // [..., d]
                   torch::stable::Tensor& input,  // [..., 2 * d]
                   double beta, double linear_beta) {
-  int d = input.size(-1) / 2;
-  int64_t num_tokens = input.numel() / input.size(-1);
-  if (num_tokens == 0) {
+  if (input.numel() == 0) {
     return;
   }
+  int d = input.size(-1) / 2;
+  int64_t num_tokens = input.numel() / input.size(-1);
   dim3 grid(num_tokens);
   dim3 block(std::min(d, 1024));
   const torch::stable::accelerator::DeviceGuard device_guard(
@@ -1188,11 +1191,11 @@ void situ_and_mul_quant(torch::stable::Tensor& out,    // [..., d]  (fp8)
                       scale.get_device_index() == input.get_device_index(),
                   "situ_and_mul_quant: input, out and scale must be CUDA "
                   "tensors on the same device");
-  int d = input.size(-1) / 2;
-  int64_t num_tokens = input.numel() / input.size(-1);
-  if (num_tokens == 0) {
+  if (input.numel() == 0) {
     return;
   }
+  int d = input.size(-1) / 2;
+  int64_t num_tokens = input.numel() / input.size(-1);
   STD_TORCH_CHECK(out.size(-1) == d && out.numel() == num_tokens * (int64_t)d,
                   "situ_and_mul_quant: out shape must be [num_tokens, d]");
   const int32_t* num_valid_tokens_ptr = nullptr;
@@ -1325,12 +1328,12 @@ __global__ void activation_kernel(
 
 // Launch element-wise activation kernel.
 #define LAUNCH_ACTIVATION_KERNEL(KERNEL)                                       \
+  if (input.numel() == 0) {                                                    \
+    return;                                                                    \
+  }                                                                            \
   auto dtype = input.scalar_type();                                            \
   int d = input.size(-1);                                                      \
   int64_t num_tokens = input.numel() / input.size(-1);                         \
-  if (num_tokens == 0) {                                                       \
-    return;                                                                    \
-  }                                                                            \
   dim3 grid(num_tokens);                                                       \
   int cc_major = get_device_prop()->major;                                     \
   int support_vec =                                                            \
