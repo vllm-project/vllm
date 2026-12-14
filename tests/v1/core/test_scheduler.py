@@ -94,7 +94,18 @@ from vllm.v1.metrics.iteration_workload import (
     QueuedWorkload,
     ScheduledWorkload,
 )
-from vllm.v1.metrics.stats import SchedulerIterationDetails
+from vllm.v1.metrics.stats import (
+    DEFERRED_BLOCKED,
+    DEFERRED_ENCODER_TRANSFER,
+    DEFERRED_KV_CONNECTOR,
+    DEFERRED_KV_TRANSFER,
+    DEFERRED_LORA,
+    DEFERRED_NO_SCHEDULABLE_TOKENS,
+    DEFERRED_REASONS,
+    DEFERRED_SAME_STEP_CACHE_HIT,
+    DEFERRED_STALE_OUTPUT,
+    SchedulerIterationDetails,
+)
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     DraftTokenIds,
@@ -4175,6 +4186,263 @@ def test_scheduler_stats_waiting_queues():
     assert stats.num_running_reqs == 2  # 2 were scheduled
     assert stats.num_waiting_reqs == 1  # 1 waiting on capacity
     assert stats.num_skipped_waiting_reqs == 2  # 2 blocked by constraints
+
+
+def test_scheduler_stats_deferred_by_reason():
+    """Deferred waiting requests are attributed to the constraint that deferred
+    them, so a sustained backlog can be traced to its cause."""
+    scheduler = create_scheduler(max_num_batched_tokens=100)
+
+    requests = create_requests(num_requests=3, num_tokens=50)
+    # Blocked before the scheduling scan ever reaches it.
+    requests[0].status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    # Scanned, then deferred because deliverable stale output is in flight.
+    requests[1].num_stale_output_tokens = 1
+    for request in requests:
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert len(output.scheduled_new_reqs) == 1
+    assert scheduler.deferred_waiting == {
+        requests[0]: DEFERRED_BLOCKED,
+        requests[1]: DEFERRED_STALE_OUTPUT,
+    }
+
+    stats = scheduler.make_stats()
+    assert stats is not None
+    assert stats.num_skipped_waiting_reqs == 2
+    assert stats.num_deferred_reqs_by_reason == dict.fromkeys(DEFERRED_REASONS, 0) | {
+        DEFERRED_BLOCKED: 1,
+        DEFERRED_STALE_OUTPUT: 1,
+    }
+
+
+def test_scheduler_stats_deferred_same_step_cache_hit():
+    """A prompt copy deferred because a `same_step_hits=False` group cannot
+    read blocks filled this step is reported as `same_step_cache_hit`, and
+    leaves the breakdown once it is scheduled."""
+    block_size = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=4,
+            same_step_hits=False,
+        ),
+    )
+    num_tokens = 3 * block_size + 5
+    (a,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a"]
+    )
+    (a_copy,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a_copy"]
+    )
+    scheduler.add_request(a)
+    scheduler.add_request(a_copy)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a"]
+    assert scheduler.deferred_waiting == {a_copy: DEFERRED_SAME_STEP_CACHE_HIT}
+    stats = scheduler.make_stats()
+    assert stats is not None
+    assert stats.num_skipped_waiting_reqs == 1
+    assert stats.num_deferred_reqs_by_reason == dict.fromkeys(DEFERRED_REASONS, 0) | {
+        DEFERRED_SAME_STEP_CACHE_HIT: 1
+    }
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[0]])
+    )
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a_copy"]
+    assert not scheduler.deferred_waiting
+    stats = scheduler.make_stats()
+    assert stats is not None
+    assert stats.num_skipped_waiting_reqs == 0
+    assert stats.num_deferred_reqs_by_reason == dict.fromkeys(DEFERRED_REASONS, 0)
+
+
+def test_scheduler_stats_deferred_kv_transfer_holds_while_loading():
+    """A request waiting on an async remote KV load is reported as
+    `kv_transfer` on every step the load is in flight, not only on the step
+    it started, and leaves the breakdown once the load lands."""
+    block_size = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        use_kv_connector=mock_kv(matched_tokens=2 * block_size, is_async=True),
+        block_size=block_size,
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=3 * block_size,
+        max_tokens=2,
+        block_size=block_size,
+        req_ids=["remote"],
+    )
+    scheduler.add_request(request)
+    kv_transfer_only = dict.fromkeys(DEFERRED_REASONS, 0) | {DEFERRED_KV_TRANSFER: 1}
+
+    # Step 1 starts the load; steps 2 and 3 run while it is still in flight.
+    for _ in range(3):
+        output = scheduler.schedule()
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert scheduler.deferred_waiting == {request: DEFERRED_KV_TRANSFER}
+        stats = scheduler.make_stats()
+        assert stats is not None
+        assert stats.num_deferred_reqs_by_reason == kv_transfer_only
+        scheduler.update_from_output(output, _runner_output([]))
+
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, _runner_output([], {"remote"}))
+    output = scheduler.schedule()
+    assert "remote" in output.num_scheduled_tokens
+    assert not scheduler.deferred_waiting
+    stats = scheduler.make_stats()
+    assert stats is not None
+    assert stats.num_deferred_reqs_by_reason == dict.fromkeys(DEFERRED_REASONS, 0)
+
+
+def _assert_deferred_by_reason(scheduler: Scheduler, expected: dict[str, int]):
+    stats = scheduler.make_stats()
+    assert stats is not None
+    assert stats.num_skipped_waiting_reqs == sum(expected.values())
+    assert stats.num_deferred_reqs_by_reason == (
+        dict.fromkeys(DEFERRED_REASONS, 0) | expected
+    )
+
+
+def test_scheduler_stats_deferred_stopped_while_preempted():
+    """A request deferred while preempted, whose in-flight output then stops
+    it, leaves `deferred_waiting` and its reason's count drops to zero."""
+    scheduler = create_scheduler()
+    (request,) = create_requests(num_requests=1, max_tokens=1)
+    scheduler.add_request(request)
+    in_flight = scheduler.schedule()
+
+    scheduler.running.remove(request)
+    scheduler._preempt_request(request, 0.0)
+    assert request.num_stale_output_tokens > 0
+    assert not scheduler.schedule().num_scheduled_tokens
+    assert scheduler.deferred_waiting == {request: DEFERRED_STALE_OUTPUT}
+    _assert_deferred_by_reason(scheduler, {DEFERRED_STALE_OUTPUT: 1})
+
+    scheduler.update_from_output(
+        in_flight,
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[0]]),
+    )
+    assert request.is_finished()
+    assert not scheduler.deferred_waiting
+    _assert_deferred_by_reason(scheduler, {})
+
+
+def test_scheduler_stats_deferred_lora():
+    """A request whose adapter would exceed max_loras is reported as `lora`."""
+    scheduler = create_scheduler(lora_config=LoRAConfig(max_loras=1))
+    req_a, req_b = create_requests(num_requests=2, num_tokens=8, req_ids=["a", "b"])
+    req_a.lora_request = LoRARequest("lora-a", 1, "/path/a")
+    req_b.lora_request = LoRARequest("lora-b", 2, "/path/b")
+    scheduler.add_request(req_a)
+    scheduler.add_request(req_b)
+
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 8}
+    assert scheduler.deferred_waiting == {req_b: DEFERRED_LORA}
+    _assert_deferred_by_reason(scheduler, {DEFERRED_LORA: 1})
+
+    # Aborting a deferred request drops it from the breakdown.
+    scheduler.finish_requests("b", RequestStatus.FINISHED_ABORTED)
+    assert not scheduler.deferred_waiting
+    _assert_deferred_by_reason(scheduler, {})
+
+
+def test_scheduler_stats_deferred_kv_connector():
+    """A request the KV connector cannot yet match is reported as
+    `kv_connector` on each step it defers, then leaves the breakdown."""
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        use_kv_connector=mock_kv(
+            matched_tokens=0, is_async=False, num_defers_before_matching=2
+        ),
+    )
+    (request,) = create_requests(num_requests=1, num_tokens=32, block_size=16)
+    scheduler.add_request(request)
+
+    for _ in range(2):
+        assert not scheduler.schedule().scheduled_new_reqs
+        assert scheduler.deferred_waiting == {request: DEFERRED_KV_CONNECTOR}
+        _assert_deferred_by_reason(scheduler, {DEFERRED_KV_CONNECTOR: 1})
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == [request.request_id]
+    assert not scheduler.deferred_waiting
+    _assert_deferred_by_reason(scheduler, {})
+
+
+def test_scheduler_stats_deferred_encoder_transfer():
+    """A multimodal request whose encoder output is still in transit from the
+    EC connector is reported as `encoder_transfer`."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        use_ec_connector=True,
+        ec_role="ec_consumer",
+    )
+    assert scheduler.ec_connector is not None
+    scheduler.ec_connector.ensure_cache_available = Mock(  # type: ignore[method-assign]
+        return_value=False
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=200,
+        mm_hashes_list=[["hash_in_transit"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=100)]],
+    )
+    scheduler.add_request(request)
+
+    assert not scheduler.schedule().num_scheduled_tokens
+    assert scheduler.deferred_waiting == {request: DEFERRED_ENCODER_TRANSFER}
+    _assert_deferred_by_reason(scheduler, {DEFERRED_ENCODER_TRANSFER: 1})
+
+
+def test_scheduler_stats_deferred_encoder_transfer_after_kv_load():
+    """A request resuming after its remote KV load lands, whose encoder output
+    is still in transit, moves from `kv_transfer` to `encoder_transfer`."""
+    block_size = 16
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        enable_prefix_caching=True,
+        use_kv_connector=mock_kv(matched_tokens=2 * block_size, is_async=True),
+        block_size=block_size,
+        use_ec_connector=True,
+        ec_role="ec_consumer",
+    )
+    assert scheduler.ec_connector is not None
+    encoder_output_ready = True
+    scheduler.ec_connector.ensure_cache_available = Mock(  # type: ignore[method-assign]
+        side_effect=lambda *_: encoder_output_ready
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=3 * block_size,
+        block_size=block_size,
+        mm_hashes_list=[["hash_in_transit"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=block_size)]],
+        req_ids=["remote"],
+    )
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler.deferred_waiting == {request: DEFERRED_KV_TRANSFER}
+
+    encoder_output_ready = False
+    scheduler.update_from_output(output, _runner_output([], {"remote"}))
+    assert not scheduler.schedule().num_scheduled_tokens
+    assert request.num_computed_tokens > 0
+    assert scheduler.deferred_waiting == {request: DEFERRED_ENCODER_TRANSFER}
+    _assert_deferred_by_reason(scheduler, {DEFERRED_ENCODER_TRANSFER: 1})
 
 
 def _assert_right_scheduler_output(
@@ -8816,7 +9084,7 @@ def test_waiting_encoder_stall_is_counted_as_deferred():
 
     scheduler.schedule()
 
-    assert stalled in scheduler.deferred_waiting
+    assert scheduler.deferred_waiting[stalled] == DEFERRED_NO_SCHEDULABLE_TOKENS
 
 
 def test_waiting_encoder_stall_kv_holder_keeps_drain_priority():

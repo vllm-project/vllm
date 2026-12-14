@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from math import lcm
@@ -84,6 +84,15 @@ from vllm.v1.metrics.iteration_workload import (
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.spec_decode import SpecDecodingStats
 from vllm.v1.metrics.stats import (
+    DEFERRED_BLOCKED,
+    DEFERRED_ENCODER_TRANSFER,
+    DEFERRED_KV_CONNECTOR,
+    DEFERRED_KV_TRANSFER,
+    DEFERRED_LORA,
+    DEFERRED_NO_SCHEDULABLE_TOKENS,
+    DEFERRED_REASONS,
+    DEFERRED_SAME_STEP_CACHE_HIT,
+    DEFERRED_STALE_OUTPUT,
     KV_FETCH_COMPLETED_WAITING,
     KV_FETCH_IN_PROGRESS,
     KV_FETCH_STAGES,
@@ -267,8 +276,9 @@ class Scheduler(SchedulerInterface):
         # separate so throttling their loads doesn't block local requests.
         self.async_kv_waiting = create_request_queue(self.policy, tally)
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
-        # scan or enqueued in a blocked status.
-        self.deferred_waiting: set[Request] = set()
+        # scan or enqueued in a blocked status, mapped to the reason they were
+        # deferred (one of DEFERRED_REASONS).
+        self.deferred_waiting: dict[Request, str] = {}
         self.running: list[Request] = []
 
         # The request IDs that are finished in between the previous and the
@@ -1188,9 +1198,9 @@ class Scheduler(SchedulerInterface):
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
 
-            def skip_request(from_queue: RequestQueue) -> None:
+            def skip_request(from_queue: RequestQueue, reason: str) -> None:
                 request_to_skip = from_queue.pop_request()
-                self.deferred_waiting.add(request_to_skip)
+                self._defer(request_to_skip, reason)
                 holds_blocks = self._holds_kv_blocks(request_to_skip)
                 if holds_blocks and from_queue is not self.kv_holding_waiting:
                     step_started_kv_loads.append(request_to_skip)
@@ -1240,7 +1250,7 @@ class Scheduler(SchedulerInterface):
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
-                    skip_request(request_queue)
+                    skip_request(request_queue, self._blocked_deferral_reason(request))
                     continue
 
                 if (
@@ -1256,13 +1266,13 @@ class Scheduler(SchedulerInterface):
                     # Deliverable stale output still in flight: resuming now
                     # could resample a position that output later delivers.
                     # It drains within the pipeline depth.
-                    skip_request(request_queue)
+                    skip_request(request_queue, DEFERRED_STALE_OUTPUT)
                     continue
 
                 # Check that adding the request still respects the max_loras constraint.
                 if self.lora_config and waiting_lora_blocked(request):
                     # Scheduling would exceed max_loras, skip.
-                    skip_request(request_queue)
+                    skip_request(request_queue, DEFERRED_LORA)
                     continue
 
                 num_external_computed_tokens = 0
@@ -1321,7 +1331,7 @@ class Scheduler(SchedulerInterface):
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
                             # the number of matched tokens.
-                            skip_request(request_queue)
+                            skip_request(request_queue, DEFERRED_KV_CONNECTOR)
                             continue
 
                         if self.prefix_replay_tokens and not (
@@ -1429,10 +1439,10 @@ class Scheduler(SchedulerInterface):
                         num_new_local_computed_tokens > 0
                         and self.kv_cache_manager.defers_hit(new_computed_blocks)
                     ):
-                        skip_request(request_queue)
+                        skip_request(request_queue, DEFERRED_SAME_STEP_CACHE_HIT)
                         continue
                     if self._ec_transfer_pending(request, effective_computed_tokens):
-                        skip_request(request_queue)
+                        skip_request(request_queue, DEFERRED_ENCODER_TRANSFER)
                         continue
 
                     # Track first scheduled prefill, not post-preemption repeat prefills
@@ -1457,7 +1467,7 @@ class Scheduler(SchedulerInterface):
                     effective_computed_tokens = num_computed_tokens
 
                     if self._ec_transfer_pending(request, effective_computed_tokens):
-                        skip_request(request_queue)
+                        skip_request(request_queue, DEFERRED_ENCODER_TRANSFER)
                         continue
 
                 encoder_inputs_to_schedule = None
@@ -1622,7 +1632,7 @@ class Scheduler(SchedulerInterface):
                         ):
                             self.encoder_cache_manager.free(request)
                         # Requeue it so it does not stall the requests behind it.
-                        skip_request(request_queue)
+                        skip_request(request_queue, DEFERRED_NO_SCHEDULABLE_TOKENS)
                         continue
 
                 # During async KV load, no forward pass is run yet.
@@ -1780,11 +1790,11 @@ class Scheduler(SchedulerInterface):
                         )
                     self._reserve_parked(request)
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
-                    skip_request(request_queue)
+                    skip_request(request_queue, DEFERRED_KV_TRANSFER)
                     continue
 
                 request = request_queue.pop_request()
-                self.deferred_waiting.discard(request)
+                self._undefer(request)
                 self.running.append(request)
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
@@ -3037,7 +3047,7 @@ class Scheduler(SchedulerInterface):
             self.waiting.remove_requests(stopped_preempted_reqs)
             self.kv_holding_waiting.remove_requests(stopped_preempted_reqs)
             self.async_kv_waiting.remove_requests(stopped_preempted_reqs)
-            self.deferred_waiting.difference_update(stopped_preempted_reqs)
+            self._drop_deferred(stopped_preempted_reqs)
         for request in continuing_reqs:
             self._enqueue_waiting_request(request)
 
@@ -3216,6 +3226,14 @@ class Scheduler(SchedulerInterface):
         )
 
     @staticmethod
+    def _blocked_deferral_reason(request: Request) -> str:
+        # A request waiting on its remote KV stays attributed to the transfer
+        # for every step the load is in flight, not only the step it started.
+        if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+            return DEFERRED_KV_TRANSFER
+        return DEFERRED_BLOCKED
+
+    @staticmethod
     def _holds_kv_blocks(request: Request) -> bool:
         # Whether a request currently has kv blocks allocated.
         # While always the case when status is WAITING_FOR_REMOTE_KVS
@@ -3234,9 +3252,19 @@ class Scheduler(SchedulerInterface):
         if self.queued_workload_tally is not None:
             self.queued_workload_tally.refresh(request)
 
+    def _defer(self, request: Request, reason: str) -> None:
+        self.deferred_waiting[request] = reason
+
+    def _undefer(self, request: Request) -> None:
+        self.deferred_waiting.pop(request, None)
+
+    def _drop_deferred(self, requests: Iterable[Request]) -> None:
+        for request in requests:
+            self.deferred_waiting.pop(request, None)
+
     def _enqueue_waiting_request(self, request: Request) -> None:
         if self._is_blocked_waiting_status(request.status):
-            self.deferred_waiting.add(request)
+            self._defer(request, self._blocked_deferral_reason(request))
         if self._holds_kv_blocks(request):
             self.kv_holding_waiting.add_request(request)
         elif (
@@ -3619,7 +3647,7 @@ class Scheduler(SchedulerInterface):
             self.waiting.remove_requests(waiting_requests_to_remove)
             self.kv_holding_waiting.remove_requests(waiting_requests_to_remove)
             self.async_kv_waiting.remove_requests(waiting_requests_to_remove)
-            self.deferred_waiting.difference_update(waiting_requests_to_remove)
+            self._drop_deferred(waiting_requests_to_remove)
 
         # Second pass: set status and free requests
         for request in valid_requests:
@@ -3926,6 +3954,7 @@ class Scheduler(SchedulerInterface):
         )
         num_running, num_waiting = self.get_request_counts()
         num_deferred = len(self.deferred_waiting)
+        deferred_by_reason = Counter(self.deferred_waiting.values())
         num_preempted_reqs, self._num_preempted_reqs = self._num_preempted_reqs, 0
         queued_workload = None
         if self.queued_workload_tally is not None:
@@ -3935,6 +3964,9 @@ class Scheduler(SchedulerInterface):
             num_waiting_reqs=num_waiting - num_deferred,
             num_skipped_waiting_reqs=num_deferred,
             num_preempted_reqs=num_preempted_reqs,
+            num_deferred_reqs_by_reason={
+                reason: deferred_by_reason[reason] for reason in DEFERRED_REASONS
+            },
             num_kv_fetch_reqs_by_stage=self._kv_fetch_counts.copy(),
             kv_cache_usage=self.kv_cache_manager.usage,
             prefix_cache_stats=prefix_cache_stats,

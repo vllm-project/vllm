@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info};
-use vllm_engine_core_client::protocol::stats::KvFetchReqsByStage;
+use vllm_engine_core_client::protocol::stats::{DeferredReqsByReason, KvFetchReqsByStage};
 use vllm_metrics::{
     CachingMetrics, EngineLabels, F64Gauge, KvFetchStageLabels, METRICS, PromptTokenSourceLabels,
     SchedulerLogStatsAccumulator, SchedulerLogStatsInterval, U64Counter, U64Gauge,
@@ -45,6 +45,8 @@ struct EngineMetrics {
     scheduler_running: U64Gauge,
     scheduler_waiting: U64Gauge,
     scheduler_deferred: U64Gauge,
+    /// One handle per `DeferredReqsByReason::REASONS` entry.
+    scheduler_deferred_by_reason: [U64Gauge; 8],
     /// One handle per `KvFetchReqsByStage::STAGES` entry.
     scheduler_kv_fetch_by_stage: [U64Gauge; 3],
     kv_cache_usage: F64Gauge,
@@ -181,6 +183,13 @@ fn resolve_engine_metrics(model_name: &str, engine_indices: &[u32]) -> Vec<Engin
                     .state
                     .waiting_by_reason
                     .get_or_create_owned(&deferred),
+                scheduler_deferred_by_reason: DeferredReqsByReason::REASONS.map(|reason| {
+                    m.scheduler.state.deferred_by_reason.get_or_create_owned(&WaitingReasonLabels {
+                        model_name: model_name.to_string(),
+                        engine,
+                        reason,
+                    })
+                }),
                 scheduler_kv_fetch_by_stage: KvFetchReqsByStage::STAGES.map(|stage| {
                     m.scheduler.state.kv_fetch_by_stage.get_or_create_owned(&KvFetchStageLabels {
                         model_name: model_name.to_string(),
@@ -248,6 +257,7 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
         // Read scheduler gauges (aggregate across engines).
         let (num_running, num_waiting, kv_cache_usage) = read_scheduler_gauges(&engines);
         let num_deferred = read_deferred_waiting(&engines);
+        let deferred_by_reason = read_deferred_by_reason(&engines);
         let [
             kv_fetch_waiting_to_start,
             kv_fetch_in_progress,
@@ -271,7 +281,7 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
         )
         .unwrap();
         if num_deferred > 0 {
-            write!(msg, ", Deferred: {num_deferred} reqs").unwrap();
+            format_deferred(&mut msg, num_deferred, &deferred_by_reason);
         }
         write!(msg, ", Finished: {delta_finished_reqs} reqs").unwrap();
         if kv_fetch_waiting_to_start + kv_fetch_in_progress + kv_fetch_completed_waiting > 0 {
@@ -418,6 +428,37 @@ fn read_scheduler_gauges(engines: &[EngineMetrics]) -> (u64, u64, f64) {
 /// Read deferred waiting requests across all engines.
 fn read_deferred_waiting(engines: &[EngineMetrics]) -> u64 {
     engines.iter().map(|e| e.scheduler_deferred.get()).sum()
+}
+
+/// Read deferred waiting requests per reason across all engines, in
+/// `DeferredReqsByReason::REASONS` order.
+fn read_deferred_by_reason(engines: &[EngineMetrics]) -> [u64; 8] {
+    let mut counts = [0u64; 8];
+    for e in engines {
+        for (count, gauge) in counts.iter_mut().zip(&e.scheduler_deferred_by_reason) {
+            *count += gauge.get();
+        }
+    }
+    counts
+}
+
+/// Write the deferred count, then the non-zero reasons as `reason count`,
+/// comma separated and in parentheses, as the Python frontend's stats line
+/// does. The parentheses are left out when no reason is non-zero.
+fn format_deferred(output: &mut String, num_deferred: u64, counts: &[u64; 8]) {
+    write!(output, ", Deferred: {num_deferred} reqs").unwrap();
+    let mut first = true;
+    for (reason, count) in DeferredReqsByReason::REASONS.iter().zip(counts) {
+        if *count == 0 {
+            continue;
+        }
+        output.push_str(if first { " (" } else { ", " });
+        first = false;
+        write!(output, "{reason} {count}").unwrap();
+    }
+    if !first {
+        output.push(')');
+    }
 }
 
 /// Read waiting requests per async KV load stage across all engines, in
@@ -744,6 +785,23 @@ mod tests {
 
         assert_eq!(stats.tflops_per_gpu, 1.0);
         assert_eq!(stats.gbps_per_gpu, 1.0);
+    }
+
+    #[test]
+    fn format_deferred_lists_non_zero_reasons_in_order() {
+        let mut output = String::new();
+        format_deferred(&mut output, 6, &[1, 0, 2, 0, 0, 0, 0, 3]);
+        assert_eq!(
+            output,
+            ", Deferred: 6 reqs (blocked 1, lora 2, same_step_cache_hit 3)"
+        );
+    }
+
+    #[test]
+    fn format_deferred_omits_parentheses_without_breakdown() {
+        let mut output = String::new();
+        format_deferred(&mut output, 3, &[0; 8]);
+        assert_eq!(output, ", Deferred: 3 reqs");
     }
 
     #[test]
