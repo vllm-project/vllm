@@ -26,6 +26,7 @@ from vllm.distributed.kv_events import (
     BlockRemoved,
     BlockStored,
 )
+from vllm.distributed.kv_transfer.kv_connector.utils import get_offload_candidates
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
     HiSparseConnector,
@@ -7584,7 +7585,8 @@ def test_checkpoint_reuse_refreshes_only_the_matched_prefix(groups):
         assert manager.get_computed_blocks(ancestor)[1] == 0
 
 
-def test_lazy_offload_previews_queued_checkpoints_before_ancestors():
+@pytest.mark.parametrize("reuse_parent", [False, True])
+def test_lazy_offload_previews_inherited_blocks(reuse_parent):
     manager = _make_hybrid_manager(["full", "sliding_window"])
     request = make_request("prompt", list(range(32)), 16, sha256)
     other = make_request("other", [99] * 16, 16, sha256)
@@ -7592,18 +7594,20 @@ def test_lazy_offload_previews_queued_checkpoints_before_ancestors():
     _run_finished_request(manager, other, [16])
 
     pool = manager.block_pool
-    cache = pool.checkpoint_cache
-    # The first checkpoint was just reused. Its child and the other
-    # request should be evicted before it.
-    cache.touch(request.block_hashes[0])
-    preview = cache.iter_best_effort_eviction_candidates
-    assert len(list(preview(1))) == 2
-    candidates = list(preview(2))
-    assert len(candidates) == 4
-    assert len(list(preview(4))) == 6
+    if reuse_parent:
+        # Refreshing the parent leaves its child and the unrelated prompt first.
+        pool.checkpoint_cache.touch(request.block_hashes[0])
+
     held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
+    candidates = get_offload_candidates(pool, 4)
     evicted = pool.get_new_blocks(4)
-    assert candidates == evicted
+    if reuse_parent:
+        assert candidates == evicted
+    else:
+        # Evicting the parent and child together also releases inherited blocks.
+        assert sorted(b.block_id for b in candidates) == sorted(
+            b.block_id for b in evicted
+        )
     pool.free_blocks(held + evicted)
 
 
