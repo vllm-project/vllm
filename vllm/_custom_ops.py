@@ -1907,9 +1907,7 @@ def scaled_fp8_quant(
 
             # None when padding flags are unavailable; CUDA then keeps old behavior.
             row_is_padding = get_moe_padding_mask(input.shape[0])
-            torch.ops._C.dynamic_scaled_fp8_quant(
-                output, input, scale, row_is_padding
-            )
+            torch.ops._C.dynamic_scaled_fp8_quant(output, input, scale, row_is_padding)
     else:
         torch.ops._C.static_scaled_fp8_quant(output, input, scale, group_shape)
 

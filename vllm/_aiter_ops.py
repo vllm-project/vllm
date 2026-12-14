@@ -4770,7 +4770,9 @@ class rocm_aiter_ops:
                 rows = x.reshape(num_tokens, x.shape[-1])
                 real_rows = rows[~row_is_padding]
                 fp8_max = get_fp8_min_max()[1]
-                amax = real_rows.abs().amax() if real_rows.numel() > 0 else x.new_zeros(())
+                amax = (
+                    real_rows.abs().amax() if real_rows.numel() > 0 else x.new_zeros(())
+                )
                 amax = amax.to(torch.float32)
                 scale = (amax / fp8_max).reshape(1)
                 is_dynamic = False
