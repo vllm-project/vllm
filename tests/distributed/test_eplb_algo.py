@@ -20,7 +20,7 @@ from vllm.distributed.eplb.eplb_state import (
     _compute_eplb_load_stats,  # pyright: ignore[reportPrivateUsage]
     compute_logical_maps,
 )
-from vllm.distributed.eplb.policy import EplbStats
+from vllm.distributed.eplb.policy import EplbStats, Lpt2dEplbPolicy, PhasedEplbStats
 from vllm.distributed.eplb.policy.default import DefaultEplbPolicy
 from vllm.distributed.eplb.policy_process import (
     EplbPolicyProcess,
@@ -825,3 +825,116 @@ def test_preserve_intragpu_slots(
         num_ranks,
         slots_per_gpu,
     )
+
+
+def _gpu_loads(load: torch.Tensor, phy2log: torch.Tensor, num_gpus: int):
+    """[layers, gpus] load of each GPU, a replicated expert's load split evenly."""
+    logcnt = torch.stack([torch.bincount(r, minlength=load.shape[1]) for r in phy2log])
+    per_slot = load.gather(1, phy2log) / logcnt.gather(1, phy2log)
+    return per_slot.reshape(phy2log.shape[0], num_gpus, -1).sum(-1)
+
+
+def _imbalance(load, phy2log, num_gpus):
+    per_gpu = _gpu_loads(load.double(), phy2log, num_gpus)
+    return per_gpu.max(1).values / per_gpu.mean(1)
+
+
+def _check_placement(phy2log, num_experts, num_gpus):
+    spg = phy2log.shape[1] // num_gpus
+    for row in phy2log:
+        assert set(row.tolist()) == set(range(num_experts))
+        for g in range(num_gpus):
+            assert len(set(row[g * spg : (g + 1) * spg].tolist())) == spg
+
+
+def _replicas_changing_gpu(old, new, num_gpus):
+    spg = old.shape[1] // num_gpus
+    moved = []
+    for a, b in zip(old, new):
+        n = int(max(a.max(), b.max())) + 1
+        moved.append(
+            sum(
+                int(
+                    (
+                        torch.bincount(b[g * spg : (g + 1) * spg], minlength=n)
+                        - torch.bincount(a[g * spg : (g + 1) * spg], minlength=n)
+                    )
+                    .clamp(min=0)
+                    .sum()
+                )
+                for g in range(num_gpus)
+            )
+        )
+    return moved
+
+
+def _phased_loads(num_layers=3, num_experts=64, seed=0):
+    """Decode and prefill-carrying steps that favor different hot experts."""
+    g = torch.Generator().manual_seed(seed)
+    decode = (torch.rand(num_layers, num_experts, generator=g) ** 4) * 1000
+    prefill = (torch.rand(num_layers, num_experts, generator=g) ** 4) * 1000
+    return (decode + prefill).round(), prefill.round()
+
+
+def test_lpt_2d_plans_both_step_kinds_from_scratch():
+    """Without a current placement, the plan balances the decode and the
+    prefill load each, not just their sum."""
+    num_gpus, num_replicas = 8, 72
+    total, prefill = _phased_loads()
+    phy2log = Lpt2dEplbPolicy().rebalance_experts(
+        PhasedEplbStats(total, num_replicas, 1, 1, num_gpus, prefill)
+    )
+    assert phy2log.shape == (3, num_replicas)
+    _check_placement(phy2log, 64, num_gpus)
+    assert (_imbalance(total - prefill, phy2log, num_gpus) < 1.05).all()
+    assert (_imbalance(prefill, phy2log, num_gpus) < 1.05).all()
+
+
+def test_lpt_2d_moves_few_replicas_near_balance():
+    """A placement planned on slightly different load is tuned in place: at most
+    `max_moved_replicas_per_layer` replicas change GPU per layer, and the
+    result is no worse than the current placement."""
+    num_gpus, num_replicas = 8, 72
+    policy = Lpt2dEplbPolicy()
+    total, prefill = _phased_loads()
+    old = policy.rebalance_experts(
+        PhasedEplbStats(total, num_replicas, 1, 1, num_gpus, prefill)
+    )
+    drifted, drifted_prefill = _phased_loads(seed=1)
+    total2 = 0.8 * total + 0.2 * drifted
+    prefill2 = 0.8 * prefill + 0.2 * drifted_prefill
+    new = policy.rebalance_experts(
+        PhasedEplbStats(total2, num_replicas, 1, 1, num_gpus, prefill2), old
+    )
+    _check_placement(new, 64, num_gpus)
+    assert max(_replicas_changing_gpu(old, new, num_gpus)) <= (
+        policy.max_moved_replicas_per_layer
+    )
+    for load in (total2 - prefill2, prefill2):
+        assert (
+            _imbalance(load, new, num_gpus) <= _imbalance(load, old, num_gpus) + 1e-9
+        ).all()
+
+
+def test_lpt_2d_keeps_a_placement_without_material_gain():
+    num_gpus, num_replicas = 8, 72
+    policy = Lpt2dEplbPolicy()
+    total, prefill = _phased_loads()
+    stats = PhasedEplbStats(total, num_replicas, 1, 1, num_gpus, prefill)
+    old = policy.rebalance_experts(stats)
+    assert torch.equal(policy.rebalance_experts(stats, old), old)
+
+
+def test_lpt_2d_replans_a_far_from_balanced_layer():
+    """The checkpoint order on skewed load is re-planned from scratch, beyond
+    the incremental move budget; plain EplbStats count as decode load."""
+    num_gpus, num_replicas, num_experts = 8, 72, 64
+    total, _ = _phased_loads()
+    old = (torch.arange(num_replicas) % num_experts).repeat(3, 1)
+    policy = Lpt2dEplbPolicy()
+    new = policy.rebalance_experts(EplbStats(total, num_replicas, 1, 1, num_gpus), old)
+    _check_placement(new, num_experts, num_gpus)
+    assert max(_replicas_changing_gpu(old, new, num_gpus)) > (
+        policy.max_moved_replicas_per_layer
+    )
+    assert (_imbalance(total, new, num_gpus) < 1.05).all()
