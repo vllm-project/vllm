@@ -5,7 +5,7 @@
 The residual stream stays in fp32 and is rounded to the model dtype only at
 projection inputs. Module names follow the checkpoint.
 
-XPU copy of `nvidia/model.py`, built on `xpu/attention.py`,
+XPU copy of `nvidia/model.py` at `f31448d799`, built on `xpu/attention.py`,
 `xpu/moe.py` and the XPU copies of the Triton kernels in `xpu/ops/`.
 """
 

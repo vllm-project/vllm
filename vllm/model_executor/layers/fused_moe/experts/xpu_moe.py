@@ -17,7 +17,7 @@ from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRACon
 from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
     LoRAExpertsMixin,
 )
-from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.moe_output import permuted_moe_output
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -235,6 +235,11 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         hooked_topk_ids = (
             topk_ids if self._uses_post_gemm2_hook(hidden_states.size(0)) else None
         )
+        if hooked_topk_ids is not None and apply_router_weight_on_input:
+            raise NotImplementedError(
+                "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
+                "support router weights on the input."
+            )
         if self.moe_config.ep_size > 1:
             # Avoid topk_ids = -1, remap them to an
             # expert not owned by this rank so they are skipped.
@@ -272,7 +277,9 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
                     "support LoRA."
                 )
-            hooks = self._post_gemm2_hooks(output, topk_weights, hooked_topk_ids)
+            hooks = self._post_gemm2_hooks(
+                output, topk_weights, hooked_topk_ids, expert_map
+            )
             # moe_gather still runs after the hook; the hook's output replaces
             # its weighted sum, which goes to a scratch buffer.
             output = torch.empty_like(output)
@@ -298,13 +305,14 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         output: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
     ) -> dict[str, Callable[..., None]]:
         """Builds the XpuFusedMoe `output_hook` that hands the unweighted
         GEMM2 rows to `post_gemm2_hook`, which writes the finalized `output`.
 
         gemm2_output holds one row per (token, topk) pair grouped by expert;
-        `row_map` gives each pair's row (-1 for skipped pairs), i.e. the
-        `expanded_idx_to_permuted_idx` of `UnfinalizedMoEOutput`.
+        `row_map` gives each pair's row. Remote (EP) and padding routes map to
+        -1 in the `UnfinalizedMoEOutput`.
         """
         hook = self.post_gemm2_hook
         assert hook is not None
@@ -315,11 +323,8 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             row_map: torch.Tensor,
         ):
             hook(
-                UnfinalizedMoEOutput(
-                    gemm2_permuted=gemm2_output,
-                    expert_weights=topk_weights,
-                    expanded_idx_to_permuted_idx=row_map,
-                    topk_ids=topk_ids,
+                permuted_moe_output(
+                    gemm2_output, topk_weights, topk_ids, expert_map, row_map
                 ),
                 output,
             )
