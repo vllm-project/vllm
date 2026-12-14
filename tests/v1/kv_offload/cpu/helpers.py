@@ -29,6 +29,7 @@ def _make_region(
     num_segments: int = 1,
     populate: bool = True,
     mmap_path: str | None = None,
+    use_thp: bool = False,
 ) -> SharedOffloadRegion:
     assert cpu_page_size % PAGE_SIZE == 0
     if unlink_owner is None:
@@ -47,6 +48,7 @@ def _make_region(
         num_segments=num_segments,
         populate=populate,
         mmap_path=mmap_path,
+        use_thp=use_thp,
     )
 
 

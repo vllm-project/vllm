@@ -9,8 +9,8 @@ import os
 import shutil
 import time
 from collections.abc import Callable, Iterator
-from ctypes import c_int, c_long, c_size_t, c_void_p
-from typing import Protocol
+from ctypes import c_int, c_long, c_size_t, c_ulong, c_void_p
+from typing import Any, Protocol
 
 import numpy as np
 import torch
@@ -48,6 +48,8 @@ _NOOP_REGISTRAR: HostRegistrar = _NoopRegistrar()
 
 # MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
 _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
+_MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", 14)
+_HUGEPAGE_SIZE = 2 << 20
 _MAP_FIXED = 0x10
 # Page-cache inserts are serialized per shm file, capping pre-faulting of one
 # file near 10 GiB/s; smaller segments are not worth a file.
@@ -55,6 +57,85 @@ _MIN_SEGMENT_BYTES = 1 << 30
 # Split the shared region into this many shm files so workers pre-fault them
 # in parallel (page-cache inserts are serialized per file).
 REGION_SEGMENTS = 32
+_PR_SET_THP_DISABLE = 41
+_PR_GET_THP_DISABLE = 42
+_CPU_MEMORY_BACKENDS = ("default", "shm", "thp")
+
+
+def parse_use_thp(extra_config: dict[str, Any]) -> bool:
+    """Return whether the CPU KV region should request transparent huge pages."""
+    value = extra_config.get("cpu_memory_backend", "default")
+    backend = str(value).strip().lower()
+    if backend not in _CPU_MEMORY_BACKENDS:
+        raise ValueError(
+            f"Invalid cpu_memory_backend {value!r}; supported values are "
+            f"{', '.join(repr(value) for value in _CPU_MEMORY_BACKENDS)}."
+        )
+    return backend == "thp"
+
+
+@functools.cache
+def _libc_prctl() -> Callable[..., int]:
+    prctl_fn = ctypes.CDLL(None, use_errno=True).prctl
+    prctl_fn.argtypes = [c_int, c_ulong, c_ulong, c_ulong, c_ulong]
+    prctl_fn.restype = c_int
+    return prctl_fn
+
+
+def _clear_process_thp_disable() -> None:
+    """Re-enable THP when the process inherited PR_SET_THP_DISABLE.
+
+    ``MADV_HUGEPAGE`` is ignored while THP is disabled process-wide.  Keep the
+    flag cleared for the lifetime of the process because deferred pre-faulting
+    (``prefault``) can run long after the region is constructed.
+    """
+    prctl_fn = _libc_prctl()
+    if prctl_fn(_PR_GET_THP_DISABLE, 0, 0, 0, 0) != 1:
+        return
+    if prctl_fn(_PR_SET_THP_DISABLE, 0, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, "Failed to enable THP for the CPU offload region")
+    logger.info(
+        "Re-enabled transparent huge pages for this process to back the "
+        "opt-in CPU KV offload region"
+    )
+
+
+def _thp_range(address: int, total_size: int) -> tuple[int, int]:
+    """Return a 2 MiB-aligned (offset, length) range inside the mapping."""
+    start = (-address) % _HUGEPAGE_SIZE
+    length = ((total_size - start) // _HUGEPAGE_SIZE) * _HUGEPAGE_SIZE
+    return start, max(0, length)
+
+
+def _enable_thp(mmap_obj: mmap.mmap, total_size: int) -> tuple[int, int]:
+    """Request THP for the aligned interior of a shared mmap."""
+    address = ctypes.addressof(ctypes.c_char.from_buffer(mmap_obj))
+    start, length = _thp_range(address, total_size)
+    if length <= 0:
+        logger.warning(
+            "CPU KV offload region is smaller than 2 MiB; THP is not applicable"
+        )
+        return start, 0
+    _clear_process_thp_disable()
+    try:
+        mmap_obj.madvise(_MADV_HUGEPAGE, start, length)
+    except OSError as e:
+        raise RuntimeError(
+            "Could not request transparent huge pages for the CPU KV offload "
+            "region. Ensure the host kernel supports THP and that "
+            "/sys/kernel/mm/transparent_hugepage/shmem_enabled is "
+            "'advise' or 'always'."
+        ) from e
+    logger.info(
+        "Requested THP for CPU KV offload region: base=%#x range=[%d, %d) "
+        "(%.2f GiB)",
+        address,
+        start,
+        start + length,
+        length / (1 << 30),
+    )
+    return start, length
 
 
 def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0) -> None:
@@ -194,6 +275,7 @@ class SharedOffloadRegion:
         private: bool = False,
         populate: bool = True,
         mmap_path: str | None = None,
+        use_thp: bool = False,
         registrar: HostRegistrar | None = None,
     ) -> None:
         assert not private or (
@@ -210,6 +292,8 @@ class SharedOffloadRegion:
         self._row_stride = kv_bytes_per_chunk
         self.total_size_bytes = self.num_chunks * self._row_stride
         self.cpu_page_size = cpu_page_size
+        self.use_thp = use_thp
+        self._thp_range = (0, 0)
 
         self.mmap_path = mmap_path or os.path.join(
             SHM_PATH, f"vllm_offload_{engine_id}.mmap"
@@ -327,6 +411,8 @@ class SharedOffloadRegion:
                     os.close(reservation)
                 self._map_segments()
             exclude_from_core_dump(self.mmap_obj)
+            if use_thp:
+                self._thp_range = _enable_thp(self.mmap_obj, self.total_size_bytes)
             if barrier is not None:
                 barriers_remaining -= 1
                 barrier()
