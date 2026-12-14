@@ -2092,7 +2092,7 @@ def test_xpu_moe_lora_support_boundaries():
             7168,
             256,
             64,
-            101376,
+            65536,
             {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "SPLIT_K": 16},
         ),
         (
