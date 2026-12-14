@@ -1048,6 +1048,39 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         # KV Cache residency metrics
         #
         if self.kv_cache_metrics_enabled:
+            self.counter_mamba_early_evictions = create_metric_per_engine(
+                self._counter_cls(
+                    name="vllm:mamba_checkpoint_early_evictions",
+                    documentation=(
+                        "Mamba checkpoints evicted while the corresponding "
+                        "full-attention KV was still cached on the GPU."
+                    ),
+                    labelnames=labelnames,
+                ),
+                per_engine_labelvalues,
+            )
+            self.counter_mamba_reloads = create_metric_per_engine(
+                self._counter_cls(
+                    name="vllm:mamba_checkpoint_reloads",
+                    documentation=(
+                        "External KV loads that reread a GPU prefix after "
+                        "early Mamba checkpoint eviction."
+                    ),
+                    labelnames=labelnames,
+                ),
+                per_engine_labelvalues,
+            )
+            self.counter_mamba_reload_tokens = create_metric_per_engine(
+                self._counter_cls(
+                    name="vllm:mamba_checkpoint_reload_tokens",
+                    documentation=(
+                        "Full-attention KV tokens reread from external cache "
+                        "after early Mamba checkpoint eviction."
+                    ),
+                    labelnames=labelnames,
+                ),
+                per_engine_labelvalues,
+            )
             kv_cache_residency_buckets = histogram_buckets(
                 "kv_cache_residency", overrides=custom_buckets
             )
@@ -1223,6 +1256,14 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
 
             if scheduler_stats.perf_stats is not None:
                 self.perf_metrics_prom.observe(scheduler_stats.perf_stats, engine_idx)
+
+            mamba = scheduler_stats.prefix_cache_stats.mamba
+            if self.kv_cache_metrics_enabled and mamba is not None:
+                self.counter_mamba_early_evictions[engine_idx].inc(
+                    mamba.early_evictions
+                )
+                self.counter_mamba_reloads[engine_idx].inc(mamba.reloads)
+                self.counter_mamba_reload_tokens[engine_idx].inc(mamba.reload_tokens)
 
             if (
                 self.kv_cache_metrics_enabled

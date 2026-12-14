@@ -286,7 +286,7 @@ class BlockPool:
                     and blk.block_hash_num_tokens < num_hash_tokens
                 )
                 removed_hashes = self._remove_cached_block_hashes(blk)
-                self._emit_block_removed_events(removed_hashes)
+                self._on_block_hashes_removed(removed_hashes)
             self._insert_block_hash(
                 block_hash_with_group_id,
                 blk,
@@ -541,7 +541,7 @@ class BlockPool:
             and block.block_hash_num_tokens < num_hash_blocks * self.hash_block_size
         ):
             removed_hashes = self._remove_cached_block_hashes(block)
-            self._emit_block_removed_events(removed_hashes)
+            self._on_block_hashes_removed(removed_hashes)
         self._insert_block_hash(
             block_hash_with_group_id,
             block,
@@ -641,10 +641,14 @@ class BlockPool:
         block.reset_hash()
         return removed_hashes
 
-    def _emit_block_removed_events(
+    def _on_block_hashes_removed(
         self,
         block_hashes: list[BlockHashWithGroupId],
+        *,
+        evicted: bool = False,
     ) -> None:
+        if self.metrics_collector and self.metrics_collector.mamba:
+            self.metrics_collector.mamba.on_removed(block_hashes, evicted=evicted)
         if not self.enable_kv_cache_events:
             return
         for block_hash in block_hashes:
@@ -677,6 +681,8 @@ class BlockPool:
                 block_hash_with_group_id
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
+        if self.metrics_collector and self.metrics_collector.mamba:
+            self.metrics_collector.mamba.on_cached(block_hash_with_group_id)
 
     def move_block_hashes(
         self,
@@ -803,7 +809,7 @@ class BlockPool:
             # The block doesn't have hash, eviction is not needed
             return False
 
-        self._emit_block_removed_events(evicted_hashes)
+        self._on_block_hashes_removed(evicted_hashes, evicted=block.ref_cnt == 0)
         return True
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:

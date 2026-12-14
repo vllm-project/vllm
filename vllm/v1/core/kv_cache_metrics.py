@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.metrics.mamba_cache import MambaCheckpointMetrics
 
 from vllm.v1.metrics.stats import KVCacheEvictionEvent
 
@@ -53,6 +54,7 @@ class KVCacheMetricsCollector:
         self.sample_rate = sample_rate
 
         self.block_metrics: dict[int, BlockMetricsState] = {}
+        self.mamba: MambaCheckpointMetrics | None = None
 
         self._eviction_events: list[KVCacheEvictionEvent] = []
 
@@ -89,6 +91,8 @@ class KVCacheMetricsCollector:
         """Clear all state on cache reset."""
         self.block_metrics.clear()
         self._eviction_events.clear()
+        if self.mamba is not None:
+            self.mamba.reset()
 
     def drain_events(self) -> list[KVCacheEvictionEvent]:
         events = self._eviction_events

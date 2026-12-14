@@ -47,6 +47,7 @@ from vllm.utils.hashing import sha256, sha256_cbor
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
+from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -7590,6 +7591,110 @@ def _run_mamba_finished_request(
     request.status = RequestStatus.FINISHED_STOPPED
     manager.free(request)
     return hit
+
+
+def _make_mamba_metrics_manager(other_group: str = "mamba") -> KVCacheManager:
+    return make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, 40, ["full", "mamba", other_group]),
+        max_model_len=256,
+        hash_block_size=16,
+        collect_stats=True,
+        metrics_collector=KVCacheMetricsCollector(),
+    )
+
+
+@pytest.mark.parametrize(
+    "other_group,load,expected_tokens",
+    [
+        ("mamba", "sync", 16),
+        ("mamba", "async", 16),
+        ("mamba", "async_failed", 0),
+        # A missing window would force the same read even with the checkpoint.
+        ("sliding_window", "sync", 0),
+    ],
+)
+def test_mamba_early_eviction_counts_only_reloaded_prefix(
+    other_group, load, expected_tokens
+):
+    """A lost checkpoint can account for only part of an external load."""
+    manager = _make_mamba_metrics_manager(other_group)
+    warm = make_request("warm", list(range(49)), 16, sha256)
+    _run_mamba_finished_request(manager, warm, [16, 32, 48, 49])
+    pool = manager.block_pool
+    victims = pool.get_cached_block(warm.block_hashes[2], [1, 2])
+    assert victims is not None
+    pool.deprioritize_blocks(victims)
+    assert manager.make_prefix_cache_stats().mamba.early_evictions == 0
+    uncached = sum(
+        b.block_hash is None for b in pool.free_block_queue.get_all_free_blocks()
+    )
+    pool.free_blocks(pool.get_new_blocks(uncached + len(victims)))
+    assert manager.make_prefix_cache_stats().mamba.early_evictions == 1
+
+    req = make_request("load", list(range(65)), 16, sha256)
+    blocks, local, req.shared_prefix_boundary = manager.get_computed_blocks(req)
+    assert (local, req.shared_prefix_boundary) == (32, 48)
+    async_load = load != "sync"
+    assert manager.allocate_slots(
+        req,
+        0 if async_load else 1,
+        local,
+        blocks,
+        num_external_computed_tokens=32,
+        delay_cache_blocks=async_load,
+    )
+    if async_load:
+        assert manager.make_prefix_cache_stats().mamba.reloads == 0
+        req.has_failed_kv_load = load == "async_failed"
+        manager.cache_blocks(req, local if req.has_failed_kv_load else 64)
+    stats = manager.make_prefix_cache_stats().mamba
+    assert stats.early_evictions == 0
+    assert stats.reloads == int(expected_tokens > 0)
+    assert stats.reload_tokens == expected_tokens
+    assert manager.make_prefix_cache_stats().mamba.reloads == 0
+
+
+def test_mamba_early_eviction_requires_last_copy_and_resident_kv():
+    manager = _make_mamba_metrics_manager()
+    for req_id in ("first", "second"):
+        req = make_request(req_id, list(range(16)), 16, sha256)
+        assert manager.allocate_slots(req, 16)
+        manager.free(req)
+    pool = manager.block_pool
+    prefix = req.block_hashes[0]
+    for group in (1, 0, 0, 1):
+        # Drop one Mamba copy, both FA copies, then the last Mamba copy.
+        blocks = pool.get_cached_block(prefix, [group])
+        assert blocks is not None
+        pool.evict_blocks({blocks[0].block_id})
+    assert manager.make_prefix_cache_stats().mamba.early_evictions == 0
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_mamba_early_eviction_expires_with_full_attention_kv(reset):
+    """The same FA hash can return without a new checkpoint under sparse caching."""
+    manager = _make_mamba_metrics_manager()
+    warm = make_request("warm", list(range(16)), 16, sha256)
+    _run_mamba_finished_request(manager, warm, [16])
+    blocks = manager.block_pool.get_cached_block(warm.block_hashes[0], [0, 1])
+    assert blocks is not None
+    fa, state = blocks
+    manager.evict_blocks({state.block_id})
+    assert manager.make_prefix_cache_stats().mamba.early_evictions == 1
+    if reset:
+        assert manager.reset_prefix_cache()
+    else:
+        manager.evict_blocks({fa.block_id})
+
+    longer = make_request("longer", list(range(32)), 16, sha256)
+    _run_mamba_finished_request(manager, longer, [32])
+    req = make_request("load", list(range(17)), 16, sha256)
+    blocks, local, req.shared_prefix_boundary = manager.get_computed_blocks(req)
+    assert (local, req.shared_prefix_boundary) == (0, 16)
+    assert manager.allocate_slots(
+        req, 1, local, blocks, num_external_computed_tokens=16
+    )
+    assert manager.make_prefix_cache_stats().mamba.reloads == 0
 
 
 def test_mamba_deprioritize_superseded_state():

@@ -119,6 +119,15 @@ class CachingMetrics:
 
 
 @dataclass(slots=True)
+class MambaCheckpointStats:
+    """Logical checkpoints lost before their full-attention KV and subsequent reads."""
+
+    early_evictions: int = 0
+    reloads: int = 0
+    reload_tokens: int = 0
+
+
+@dataclass(slots=True)
 class PrefixCacheStats(BaseCacheStats):
     """Stores prefix cache hit statistics.
     - `reset`: Whether `reset_prefix_cache` was invoked.
@@ -135,6 +144,7 @@ class PrefixCacheStats(BaseCacheStats):
     """The `hits` number for preempted requests."""
     hits_by_source: dict[CacheHitSource, int] = field(default_factory=dict)
     """`hits` split by the cache tier that supplied them (connector stats only)."""
+    mamba: MambaCheckpointStats | None = None
 
     def record(
         self,

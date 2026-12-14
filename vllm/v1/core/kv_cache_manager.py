@@ -26,6 +26,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     get_reusable_prefix_length,
 )
+from vllm.v1.metrics.mamba_cache import MambaCheckpointMetrics
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
@@ -212,6 +213,13 @@ class KVCacheManager:
             ),
             None,
         )
+        if (
+            metrics_collector
+            and self.state_checkpoint_alignment
+            and isinstance(self.coordinator, HybridKVCacheCoordinator)
+            and self.coordinator.full_attention_group_id is not None
+        ):
+            metrics_collector.mamba = MambaCheckpointMetrics(self.coordinator)
 
         # Watermark: minimum number of KV cache blocks to keep free when
         # admitting waiting/preempted requests, to avoid frequent preemptions.
@@ -256,6 +264,9 @@ class KVCacheManager:
         if not self.collect_stats:
             return None
         stats = self.prefix_cache_stats
+        if self.metrics_collector and self.metrics_collector.mamba:
+            assert stats is not None
+            stats.mamba = self.metrics_collector.mamba.drain()
         self.prefix_cache_stats = PrefixCacheStats()
         return stats
 
@@ -659,6 +670,18 @@ class KVCacheManager:
             return None
 
         if (
+            num_external_computed_tokens
+            and self.metrics_collector
+            and (mamba := self.metrics_collector.mamba)
+        ):
+            mamba.on_load(
+                request,
+                num_local_computed_tokens,
+                total_computed_tokens,
+                async_load=delay_cache_blocks,
+            )
+
+        if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
@@ -868,6 +891,8 @@ class KVCacheManager:
 
         """
         if self.enable_caching:
+            if self.metrics_collector and self.metrics_collector.mamba:
+                self.metrics_collector.mamba.on_load_finished(request)
             self.coordinator.cache_blocks(request, num_computed_tokens)
 
     def create_kv_cache_blocks(

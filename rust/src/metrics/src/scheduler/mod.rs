@@ -46,8 +46,8 @@ pub use log_stats::{
 };
 pub use perf::{DebugPerfStats, PerfHandles, PerfMetrics, PerfStats};
 pub use prefix_cache::{
-    BaseCacheStats, CacheHitSourceLabels, CachedTokensBySource, PrefixCacheHandles,
-    PrefixCacheMetrics, PrefixCacheStats,
+    BaseCacheStats, CacheHitSourceLabels, CachedTokensBySource, MambaCheckpointStats,
+    PrefixCacheHandles, PrefixCacheMetrics, PrefixCacheStats,
 };
 pub use spec_decode::{
     EnginePositionLabels, SpecDecodeHandles, SpecDecodeMetrics, SpecDecodingStats,
@@ -137,7 +137,7 @@ impl SchedulerMetrics {
         SchedulerStatsHandles {
             state: self.state.resolve(&labels),
             engine_sleep_state: self.engine_state.resolve(&labels),
-            prefix_cache: self.prefix_cache.resolve(&labels),
+            prefix_cache: self.prefix_cache.resolve(&labels, config.kv_cache_metrics),
             spec_decode: self.spec_decode.resolve(&labels),
             log_stats: self.log_stats.get_or_create_owned(&labels),
             perf: self.perf.resolve(&labels),

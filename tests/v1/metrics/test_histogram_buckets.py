@@ -19,6 +19,7 @@ from vllm.v1.metrics.buckets import (
 )
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.stats import MambaCheckpointStats, PrefixCacheStats, SchedulerStats
 
 pytestmark = pytest.mark.cpu_test
 
@@ -316,6 +317,31 @@ def test_prometheus_logger_applies_overrides():
         assert set(found) == set(METRIC_FAMILIES)
         for metric_name, family in METRIC_FAMILIES.items():
             assert found[metric_name] == overridden[family], metric_name
+    finally:
+        unregister_vllm_metrics()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_mamba_checkpoint_counters(enabled: bool):
+    """Checkpoint counts are independent of sampled block eviction events."""
+    config = build_logger_config(ObservabilityConfig(kv_cache_metrics=enabled))
+    try:
+        logger = PrometheusStatLogger(config, engine_indexes=[0, 1])
+        stats = PrefixCacheStats(mamba=MambaCheckpointStats(3, 2, 48))
+        logger.record(SchedulerStats(prefix_cache_stats=stats), None, engine_idx=1)
+        samples = {
+            sample.name: sample.value
+            for metric in prometheus_client.REGISTRY.collect()
+            if metric.name.startswith("vllm:mamba_checkpoint_")
+            for sample in metric.samples
+            if sample.name.endswith("_total") and sample.labels["engine"] == "1"
+        }
+        expected = {
+            "vllm:mamba_checkpoint_early_evictions_total": 3,
+            "vllm:mamba_checkpoint_reloads_total": 2,
+            "vllm:mamba_checkpoint_reload_tokens_total": 48,
+        }
+        assert samples == (expected if enabled else {})
     finally:
         unregister_vllm_metrics()
 

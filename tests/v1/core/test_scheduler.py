@@ -9561,6 +9561,7 @@ def _create_hybrid_mamba_connector_scheduler(
     block_size: int = 16,
     num_blocks: int = 100,
     supports_divergent_hits: bool = True,
+    kv_cache_metrics: bool = False,
 ) -> Scheduler:
     """FA + Mamba ("align" cache mode) scheduler with a MockKVConnector."""
     model_config = ModelConfig(
@@ -9590,6 +9591,7 @@ def _create_hybrid_mamba_connector_scheduler(
             },
         ),
     )
+    vllm_config.observability_config.kv_cache_metrics = kv_cache_metrics
     vllm_config.cache_config.num_gpu_blocks = num_blocks
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
@@ -9743,11 +9745,13 @@ def test_hybrid_divergent_hit_fallback_is_capped_at_retained_auxiliary_outputs(
         "matched_tokens",
         "replay_blocks",
         "expected_num_computed",
+        "expected_reload_tokens",
     ),
     [
-        (True, 0, 5, 16),
-        (True, 16, 6, 80),
-        (False, 16, 6, 32),
+        (True, 0, 5, 16, 0),
+        (True, 16, 6, 80, 0),
+        (False, 16, 6, 32, 16),
+        (False, 64, 6, 80, 48),
     ],
 )
 def test_hybrid_fa_deeper_hit_respects_connector_lookup_policy(
@@ -9755,6 +9759,7 @@ def test_hybrid_fa_deeper_hit_respects_connector_lookup_policy(
     matched_tokens: int,
     replay_blocks: int,
     expected_num_computed: int,
+    expected_reload_tokens: int,
 ):
     """A capable connector may restore missing Mamba state at the deeper FA
     boundary. An external miss or an incapable connector uses a locally
@@ -9764,6 +9769,7 @@ def test_hybrid_fa_deeper_hit_respects_connector_lookup_policy(
     scheduler = _create_hybrid_mamba_connector_scheduler(
         matched_tokens,
         supports_divergent_hits=supports_divergent_local_hybrid_hits,
+        kv_cache_metrics=True,
     )
     manager = scheduler.kv_cache_manager
     assert isinstance(manager.coordinator, HybridKVCacheCoordinator)
@@ -9792,6 +9798,14 @@ def test_hybrid_fa_deeper_hit_respects_connector_lookup_policy(
     output = scheduler.schedule()
     [new_req] = output.scheduled_new_reqs
     assert new_req.num_computed_tokens == expected_num_computed
+
+    stats = scheduler.make_stats()
+    assert stats is not None
+    mamba = stats.prefix_cache_stats.mamba
+    assert mamba is not None
+    assert mamba.early_evictions == 3
+    assert mamba.reloads == int(expected_reload_tokens > 0)
+    assert mamba.reload_tokens == expected_reload_tokens
 
 
 def _make_encoder_instance_request(scheduler, text_prefix=8, image_tokens=16):
