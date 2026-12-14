@@ -1558,6 +1558,47 @@ def test_sync_load_budget_is_shared_per_step():
     assert scheduler._current_batch_sync_loads == {"a"}
 
 
+@pytest.mark.parametrize("first_worker_failed", [False, True])
+def test_load_counter_waits_for_all_workers(first_worker_failed: bool):
+    scheduler = _make_partial_tail_scheduler(
+        change_config=lambda config: config._replace(num_workers=3)
+    )
+    request = _make_real_partial_tail_request(scheduler, "req")
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
+    scheduler.update_state_after_alloc(
+        request,
+        KVCacheBlocks(
+            (
+                [KVCacheBlock(31), KVCacheBlock(32)],
+                [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+            )
+        ),
+        num_external_tokens=28,
+    )
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [job_id] = meta.load_jobs
+
+    def report(count: int, failed: bool = False):
+        scheduler.update_connector_output(
+            KVConnectorOutput(
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs={job_id: count},
+                    failed_jobs={job_id} if failed else set(),
+                )
+            )
+        )
+        stats = scheduler.get_stats()
+        if stats is None:
+            return {}
+        _, values = stats.metric_sections()
+        return values.get(_ConnectorMetricName.COMPLETED_LOAD_JOBS, {})
+
+    assert report(1, first_worker_failed) == {}
+    assert report(2) == ({} if first_worker_failed else {("async",): 1})
+
+
 def test_lookup_cap_stops_at_authoritative_prefix_boundary():
     scheduler = _make_partial_tail_scheduler()
     request = _make_partial_tail_request(scheduler)
@@ -4450,6 +4491,11 @@ def test_small_hit_loads_synchronously(request_runner, async_scheduling: bool):
     runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=(0, 1, 2))
     assert matched[0] == (tokens_per_chunk, True)
 
+    reduced = _reduce_kv_connector_stats(runner)
+    name = _ConnectorMetricName.COMPLETED_LOAD_JOBS
+    assert reduced[f"{name}:('sync',)"] == 1
+    assert reduced[f"{name}:('async',)"] == 2
+
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
 @pytest.mark.parametrize("cpu_hit", [True, False])
@@ -4968,6 +5014,9 @@ def test_abort_loading_requests(request_runner, async_scheduling: bool):
 
     # assert request is deleted
     assert req_id not in runner.scheduler.requests
+    # The load completed successfully even though its request was cancelled.
+    name = _ConnectorMetricName.COMPLETED_LOAD_JOBS
+    assert _reduce_kv_connector_stats(runner)[f"{name}:('async',)"] == 1
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
@@ -7206,6 +7255,18 @@ def test_reset_cache(request_runner, async_scheduling: bool):
     # Job reset counter must equal the job counter so that completions for
     # pre-reset jobs arriving from workers are silently discarded.
     assert runner.connector_scheduler._stale_job_threshold == job_counter_before_reset
+
+    runner.connector_scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs=dict.fromkeys(load_job_ids, 1)
+            )
+        )
+    )
+    stats = runner.connector_scheduler.get_stats()
+    if stats is not None:
+        _, values = stats.metric_sections()
+        assert _ConnectorMetricName.COMPLETED_LOAD_JOBS not in values
 
     # The ON_COMPUTE progress must be reset to 0 for every active request so
     # that post-reset stores restart from block 0.

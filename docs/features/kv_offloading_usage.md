@@ -229,6 +229,28 @@ Requirements and limitations:
 - If a layer can't be mapped to the canonical layout, the engine fails at startup with an error that says to remove `canonical_layout`, rather than silently storing non-portable bytes.
 - Every load and store goes through a scatter/gather copy instead of a straight page copy, which adds some transfer overhead. Leave it off if you need none of the capabilities above.
 
+## Completed KV load jobs
+
+`vllm:kv_offload_completed_load_jobs_total` counts each load job once when
+all workers report success, regardless of the number of blocks or workers.
+The `load_mode` label records the scheduler's choice for that job.
+
+- `sync` loads are required before the forward pass in the same step.
+- `async` loads let the request resume in a later step.
+
+Use this counter to see how often each path runs as you tune
+`sync_load_budget_bytes`. A positive budget can still produce async loads
+when a hit exceeds the remaining budget or leaves no tokens to compute.
+Each mode appears after its first successful load. Failed loads and stale
+completions discarded after a cache reset are excluded. A successful load
+still counts if its request was cancelled while the transfer was in flight.
+
+To compare completed jobs per second over five minutes, group by load mode.
+
+```promql
+sum by (load_mode) (rate(vllm:kv_offload_completed_load_jobs_total[5m]))
+```
+
 ## CPU cache occupancy metrics
 
 The CPU tier publishes five gauges, and they answer different questions. The `usage` family counts chunks that an unfinished transfer pins, so it drops back to 0.0 once the tier is full of KV that nobody is reading. The resident family counts what the pool holds at all. The retained gauge counts the part of it that a `cpu.retain` lease keeps out of eviction.

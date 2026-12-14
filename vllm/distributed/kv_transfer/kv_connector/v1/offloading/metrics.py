@@ -54,6 +54,7 @@ class _ConnectorMetricName:
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_lookup_async_delay_seconds"
     ALLOCATION_FAILURE = "vllm:kv_offload_allocation_failure"
     DROPPED_CHUNKS = "vllm:kv_offload_dropped_chunks"
+    COMPLETED_LOAD_JOBS = "vllm:kv_offload_completed_load_jobs"
 
 
 class _TransferType:
@@ -138,6 +139,10 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
                 5,
                 10,
             ),
+        ),
+        _ConnectorMetricName.COMPLETED_LOAD_JOBS: OffloadingCounterMetadata(
+            documentation="Successful KV load jobs across all workers, by load mode.",
+            labelnames=("load_mode",),
         ),
         _ConnectorMetricName.ALLOCATION_FAILURE: OffloadingCounterMetadata(
             documentation=(

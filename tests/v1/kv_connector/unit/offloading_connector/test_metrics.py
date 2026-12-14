@@ -513,6 +513,7 @@ def test_prom_metrics_observes_manager_counter():
 
 
 def test_prom_metrics_observes_flat_transfer_metrics_and_legacy_metrics():
+    jobs = _ConnectorMetricName.COMPLETED_LOAD_JOBS
     prom_metrics = OffloadPromMetrics(
         vllm_config=_FakeVllmConfig(),
         metric_types={
@@ -527,6 +528,7 @@ def test_prom_metrics_observes_flat_transfer_metrics_and_legacy_metrics():
     prom_metrics.observe(
         {
             _StatsKey.TYPES: {
+                jobs: _MetricType.COUNTER,
                 LOAD_BYTES: _MetricType.COUNTER,
                 LOAD_TIME: _MetricType.COUNTER,
                 LOAD_SIZE: _MetricType.HISTOGRAM,
@@ -535,6 +537,7 @@ def test_prom_metrics_observes_flat_transfer_metrics_and_legacy_metrics():
                 STORE_SIZE: _MetricType.HISTOGRAM,
             },
             _StatsKey.DATA: {
+                jobs: {("sync",): 1, ("async",): 2},
                 LOAD_BYTES: {(): 24},
                 LOAD_TIME: {(): 1.5},
                 LOAD_SIZE: {(): [16, 8]},
@@ -545,6 +548,8 @@ def test_prom_metrics_observes_flat_transfer_metrics_and_legacy_metrics():
         }
     )
 
+    assert prom_metrics.offloading_metrics[(0, jobs, ("sync",))].increments == [1]
+    assert prom_metrics.offloading_metrics[(0, jobs, ("async",))].increments == [2]
     assert prom_metrics.offloading_metrics[(0, LOAD_BYTES, ())].increments == [24]
     assert prom_metrics.offloading_metrics[(0, LOAD_TIME, ())].increments == [1.5]
     assert prom_metrics.offloading_metrics[(0, LOAD_SIZE, ())].observed == [16, 8]

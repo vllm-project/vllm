@@ -158,6 +158,12 @@ const DEFINITIONS: &[Definition] = &[
         kind: Kind::Histogram(LOOKUP_ASYNC_DELAY_BUCKETS),
     },
     Definition {
+        name: "vllm:kv_offload_completed_load_jobs",
+        help: "Successful KV load jobs across all workers, by load mode",
+        labels: &["load_mode"],
+        kind: Kind::Counter,
+    },
+    Definition {
         name: "vllm:kv_offload_allocation_failure",
         help: "Number of KV offload store allocation attempts that failed",
         labels: &[],
@@ -715,6 +721,13 @@ mod tests {
         let interval = |usage, info| OffloadingStats {
             data: BTreeMap::from([
                 ("vllm:kv_offload_load_bytes".to_string(), value(4096.0)),
+                (
+                    "vllm:kv_offload_completed_load_jobs".to_string(),
+                    BTreeMap::from([
+                        (vec!["sync".to_string()], OffloadingSample::Value(1.0)),
+                        (vec!["async".to_string()], OffloadingSample::Value(2.0)),
+                    ]),
+                ),
                 ("vllm:kv_offload_dropped_chunks".to_string(), value(3.0)),
                 ("vllm:kv_offload_store_time".to_string(), value(0.25)),
                 (
@@ -779,6 +792,8 @@ mod tests {
         }
 
         expect![[r#"
+            vllm:kv_offload_completed_load_jobs_total{model_name="model",engine="0",load_mode="async"} 4.0
+            vllm:kv_offload_completed_load_jobs_total{model_name="model",engine="0",load_mode="sync"} 2.0
             vllm:kv_offload_config_info{model_name="model",engine="0",cpu_kv_cache_size_tokens="None",cpu_num_chunks="64"} 1.0
             vllm:kv_offload_cpu_cache_resident_perc{model_name="model",engine="0"} 0.75
             vllm:kv_offload_cpu_cache_usage_perc{model_name="model",engine="0"} 0.75

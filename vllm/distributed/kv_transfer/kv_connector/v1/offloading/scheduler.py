@@ -1881,6 +1881,11 @@ class OffloadingConnectorScheduler:
                         job_status.req_id,
                     )
                     req_status.load_failed = True
+                else:
+                    labels = ("sync",) if job_status.is_sync_load else ("async",)
+                    self._connector_stats.increase_counter(
+                        _ConnectorMetricName.COMPLETED_LOAD_JOBS, labelvalues=labels
+                    )
                 transfers.append(
                     CompletedTransfer(
                         keys=job_status.keys,
