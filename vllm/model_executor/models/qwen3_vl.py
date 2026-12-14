@@ -500,7 +500,12 @@ class Qwen3_VisionBlock(nn.Module):
         rotary_pos_emb_sin: torch.Tensor,
         max_seqlen: torch.Tensor,  # Only used for Flash Attention
         sequence_lengths: torch.Tensor,  # Only used for FlashInfer CuDNN backend
+        q4_layout=None,
     ) -> torch.Tensor:
+        _meta=q4_layout
+        if _meta is not None:
+            from q4_vision import block
+            return block(self,x,_meta,True)
         x = x + self.attn(
             self.norm1(x),
             cu_seqlens=cu_seqlens,
@@ -877,6 +882,12 @@ class Qwen3_VisionTransformer(nn.Module):
         hidden_states = self.input_norm(
             x.to(device=self.device, non_blocking=True), self.dtype
         )
+        import os as _os
+        if grid_thw is not None:
+            # Both image processors start with 8-bit RGB. Invert their 1:1 normalization,
+            # then apply identical FP32 centering before the BF16 patch projection.
+            rgb=((hidden_states.float()+1.0)*127.5).round()
+            hidden_states=((rgb-127.5)/127.5).bfloat16()
         hidden_states = self.patch_embed(hidden_states)
 
         if encoder_metadata is None:
@@ -887,6 +898,11 @@ class Qwen3_VisionTransformer(nn.Module):
             encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
 
         pos_embeds = encoder_metadata["pos_embeds"]
+        from q4_vision import layout,interp,merge
+        _meta=None
+        if grid_thw is not None:
+            _meta=layout(grid_thw,hidden_states.device)
+            pos_embeds=interp(self.pos_embed,_meta)
         hidden_states = hidden_states + pos_embeds
         hidden_states = hidden_states.unsqueeze(1)
 
@@ -894,6 +910,7 @@ class Qwen3_VisionTransformer(nn.Module):
         for layer_num, blk in enumerate(self.blocks):
             hidden_states = blk(
                 hidden_states,
+                q4_layout=_meta,
                 cu_seqlens=encoder_metadata["cu_seqlens"],
                 rotary_pos_emb_cos=encoder_metadata["rotary_pos_emb_cos"],
                 rotary_pos_emb_sin=encoder_metadata["rotary_pos_emb_sin"],
@@ -906,7 +923,7 @@ class Qwen3_VisionTransformer(nn.Module):
                     hidden_states
                 )
                 deepstack_feature_lists.append(deepstack_feature)
-        hidden_states = self.merger(hidden_states)
+        hidden_states = merge(self.merger,hidden_states,True) if _meta is not None else self.merger(hidden_states)
         hidden_states = torch.cat(
             [hidden_states] + deepstack_feature_lists, dim=1
         )  # [seq_len, hidden_size * (1 + depth_of_deepstack)]

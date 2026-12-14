@@ -169,7 +169,7 @@ class EncoderRunner:
         order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
         encoder_outputs: list[torch.Tensor] = []
         for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
-            [mm_kwargs[i] for i in order], device=self.device, pin_memory=PIN_MEMORY
+            [mm_kwargs[i] for i in order], device=self.device, pin_memory=False
         ):
             cg_manager = self.cudagraph_manager
             cudagraph_output = (

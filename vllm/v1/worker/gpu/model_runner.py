@@ -1930,6 +1930,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        # One remaining prompt token over a live cache can normally use a decode graph.
+        # A graph for generated rows has no per-prompt TextGR tile. Run that prompt row
+        # with the same canonical geometry as the actor, including when it is the last row.
+        if (not dummy_run and batch_req_state is not None and batch_req_state.has_prefill
+                and self.vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
+                and self.vllm_config.speculative_config is None
+                and not self.vllm_config.cache_config.enable_prefix_caching):
+            idx = batch_req_state.idx_mapping_np
+            from q4_prompt_qsa import MAX_CANONICAL_TOKENS
+            prompt_lengths = self.req_states.prompt_len.np[idx]
+            computed = self.req_states.num_computed_tokens_np[idx]
+            wide_end = prompt_lengths // 512 * 512
+            sparse_prompt_end = np.minimum(prompt_lengths, MAX_CANONICAL_TOKENS)
+            needs_prompt_attention = (computed >= 2048) & (computed < sparse_prompt_end)
+            skip_compiled |= bool((batch_req_state.is_prefilling_np
+                                   & ((computed < wide_end) | needs_prompt_attention)).any())
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1947,6 +1964,40 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
+
+        # Read the scheduler-owned counters before prepare_inputs mutates state.
+        # The generic Ascend metadata may report the model limit (1,048,576), even for 1K prefill.
+        q4_segments = None
+        hc_segments = None
+        q4_eager_bound = None
+        if (batch_desc.cg_mode != CUDAGraphMode.FULL and not dummy_run and batch_req_state is not None
+                and self.vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
+                and self.vllm_config.speculative_config is None and len(batch_req_state.idx_mapping_np)):
+            host_ends = (self.req_states.num_computed_tokens_np[batch_req_state.idx_mapping_np]
+                         + batch_req_state.num_scheduled_tokens)
+            q4_eager_bound = int(host_ends.max())
+            if not self.vllm_config.cache_config.enable_prefix_caching:
+                from q4_phase_gdn import prefix_length
+                idx = batch_req_state.idx_mapping_np
+                hc_segments = tuple(
+                    (int(end) - int(count), int(count), int(prompt))
+                    for end, count, prompt in zip(
+                        host_ends, batch_req_state.num_scheduled_tokens, self.req_states.prompt_len.np[idx], strict=True)
+                )
+                q4_segments = tuple((start, count, prefix_length(prompt)) for start, count, prompt in hc_segments)
+        if batch_desc.cg_mode == CUDAGraphMode.FULL:
+            from q4_decode_classes import route
+            batch_desc = route(self, batch_desc, batch_req_state, num_toks, dummy_run)
+
+        if (not getattr(self, "_q4_sparse_graph_seen", False) and not dummy_run
+                and batch_desc.cg_mode == CUDAGraphMode.FULL and batch_req_state is not None
+                and len(batch_req_state.idx_mapping_np) > 0):
+            # CPU scheduler metadata. Record one real sparse decode graph per worker.
+            live_length = int((self.req_states.num_computed_tokens_np[batch_req_state.idx_mapping_np]
+                               + batch_req_state.num_scheduled_tokens).max())
+            if live_length > 2048:
+                print("Q4_SPARSE_GRAPH", self.dp_rank, live_length, batch_desc.num_tokens, flush=True)
+                self._q4_sparse_graph_seen = True
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
@@ -2077,7 +2128,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                     for groups in attn_groups
                 ]
-            attn_metadata = self.model_state.prepare_attn(
+            from q4_decode_classes import prepare_for_graph
+            attn_metadata = prepare_for_graph(self, batch_desc,
                 input_batch,
                 batch_desc.cg_mode,
                 block_tables,
@@ -2088,6 +2140,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # from the zeroed dummy block tables instead of retaining state
                 # indices from the previous real batch.
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                q4_eager_bound=q4_eager_bound, q4_phase_spans=q4_segments, q4_prompt_spans=hc_segments,
             )
 
         input_ids = input_batch.input_ids
@@ -2215,8 +2268,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.model, model_inputs
                     )
                 else:
-                    # Eager (NONE): call the raw model directly.
-                    model_output = self.model(**model_inputs)
+                    if q4_segments is None:
+                        model_output = self.model(**model_inputs)
+                    else:
+                        from q4_prompt_textgr import scheduled_rows
+                        token = scheduled_rows.set(hc_segments)
+                        try:
+                            model_output = self.model(**model_inputs)
+                        finally:
+                            scheduled_rows.reset(token)
 
         self.kv_connector.finish_forward()
 

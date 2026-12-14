@@ -106,6 +106,9 @@ class Scheduler(SchedulerInterface):
         collect_stats: bool = False,
     ) -> None:
         self.vllm_config = vllm_config
+        self._q4_chunk_prompts = (vllm_config.speculative_config is None
+                and not vllm_config.cache_config.enable_prefix_caching
+                and vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp"))
         self.scheduler_config = vllm_config.scheduler_config
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
@@ -678,6 +681,15 @@ class Scheduler(SchedulerInterface):
         )
         return blocks, num_local, shared_prefix_boundary, False
 
+    def _q4_clip_prompt(self, request, start, count):
+        if not self._q4_chunk_prompts:
+            return count
+        cut = max(0, (request.num_prompt_tokens - 1) // 32 * 32)
+        end = start + count
+        if start < cut and end < cut:
+            return max(0, end // 32 * 32 - start)
+        return count
+
     def _reserve_prefill_lookahead(
         self,
         request: Request,
@@ -694,6 +706,7 @@ class Scheduler(SchedulerInterface):
         Either finish the prefill or leave at least num_prefill_lookahead for
         the next chunk. No-op for eagle-family drafters (lookahead 1).
         """
+        num_new_tokens = self._q4_clip_prompt(request, num_computed_tokens, num_new_tokens)
         remaining = request.num_tokens - num_computed_tokens - num_new_tokens
         if 0 < remaining < self.num_prefill_lookahead:
             num_new_tokens -= self.num_prefill_lookahead - remaining
@@ -2108,7 +2121,18 @@ class Scheduler(SchedulerInterface):
         for input_id in duplicate_input_ids:
             self.encoder_cache_manager.check_and_update_cache(request, input_id)
 
-    def _try_schedule_encoder_inputs(
+    def _try_schedule_encoder_inputs(self, request, num_computed_tokens, num_new_tokens,
+                                     encoder_compute_budget, shift_computed_tokens=0):
+        count = self._q4_clip_prompt(request, num_computed_tokens, num_new_tokens)
+        while True:
+            plan = self._plan_encoder_inputs(request, num_computed_tokens, count,
+                                             encoder_compute_budget, shift_computed_tokens)
+            allowed = self._q4_clip_prompt(request, num_computed_tokens, plan[1])
+            if allowed == plan[1]:
+                return plan
+            count = allowed
+
+    def _plan_encoder_inputs(
         self,
         request: Request,
         num_computed_tokens: int,

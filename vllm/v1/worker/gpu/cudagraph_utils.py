@@ -87,6 +87,8 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+    q4_dense_graph: bool = False
+    q4_long_graph: bool = False
 
 
 def make_cudagraph_stats(
@@ -391,6 +393,15 @@ class CudaGraphManager:
         for desc in decode_descs + token_keyed_descs:
             descs_by_mode[desc.cg_mode].append(desc)
         for mode, descs in descs_by_mode.items():
+            if (mode == CUDAGraphMode.FULL and self.vllm_config.speculative_config is None
+                    and self.vllm_config.parallel_config.data_parallel_size == 1
+                    and self.vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
+                    and {d.num_tokens for d in descs} == {4, 8, 12, 16, 24, 32, 48, 56, 64}):
+                choices = [d for d in descs if d.num_tokens == d.num_reqs
+                           and d.num_ubatches == 1 and d.num_active_loras == 0
+                           and (d.uniform_token_count == 1 or (d.uniform_token_count is None and d.max_query_len == 1))]
+                descs.extend(replace(d, q4_long_graph=True) for d in choices)
+                descs.extend(replace(d, q4_dense_graph=True) for d in choices)
             descs.sort(key=lambda d: d.num_tokens, reverse=True)
             self._capture_descs[mode] = descs
 
@@ -502,7 +513,8 @@ class CudaGraphManager:
                     forward_fn = create_forward_fn(desc, warmup=True)
 
                     # Warmup
-                    forward_fn(CUDAGraphMode.NONE)
+                    from q4_decode_classes import capture_forward
+                    capture_forward(self, desc, forward_fn, CUDAGraphMode.NONE)
 
                     # Capture
                     logger.debug(
@@ -537,7 +549,7 @@ class CudaGraphManager:
                                 graph, pool, stream=self._capture_stream(desc)
                             ),
                         ):
-                            forward_fn(CUDAGraphMode.FULL)
+                            capture_forward(self, desc, forward_fn, CUDAGraphMode.FULL)
                             # Join offloader's copy stream after forward to avoid
                             # unjoined stream error. The last layer's start_prefetch
                             # forks copy_stream, but wait_prefetch only happens in
