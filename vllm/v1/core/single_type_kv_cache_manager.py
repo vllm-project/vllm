@@ -1954,6 +1954,7 @@ class MambaManager(SingleTypeKVCacheManager):
             and self.scheduler_block_size > self.block_size
         )
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
+        self._prompt_checkpoints: dict[str, KVCacheBlock] = {}
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
             # allocated in the previous step
@@ -2620,6 +2621,17 @@ class MambaManager(SingleTypeKVCacheManager):
         """Drain pending detached prefill checkpoints for this step."""
         pending = self._pending_prefill_checkpoints
         self._pending_prefill_checkpoints = {}
+        if pending and self.retention_interval == 0:
+            for request_id, (_, block) in pending.items():
+                # Without a hit on a tracked tip, the prompt checkpoint may
+                # be the only reusable state. Keep one through decode.
+                if (
+                    request_id in self._prompt_checkpoints
+                    or self._req_hit.get(request_id) in self._tips
+                ):
+                    continue
+                block.ref_cnt += 1
+                self._prompt_checkpoints[request_id] = block
         return pending
 
     def estimate_cached_tokens(self, request_id: str) -> int:
@@ -2688,7 +2700,10 @@ class MambaManager(SingleTypeKVCacheManager):
             ) is not None:
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
-        return super().pop_blocks_for_free(request_id)
+        blocks = super().pop_blocks_for_free(request_id)
+        if (checkpoint := self._prompt_checkpoints.pop(request_id, None)) is not None:
+            blocks.append(checkpoint)
+        return blocks
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only

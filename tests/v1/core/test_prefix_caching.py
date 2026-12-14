@@ -5193,6 +5193,48 @@ def test_lookahead_checkpoint_has_available_hash(
     assert hit_tokens == expected_boundary
 
 
+def test_sparse_mamba_prompt_checkpoint_survives_decode_pressure():
+    """A detached prompt state should outlive competing allocations during decode."""
+    config = _make_hybrid_kv_cache_config(16, 12, ["full", "mamba"])
+    _replace_group(
+        config, 1, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=16
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=128,
+        enable_caching=True,
+        hash_block_size=16,
+        retention_interval=0,
+    )
+    tokens = list(range(35))
+    request = make_request("producer", tokens, 16, sha256)
+    assert manager.allocate_slots(request, len(tokens)) is not None
+    request.num_computed_tokens = len(tokens)
+    _, retained = manager.take_mamba_prefill_checkpoints()
+    assert len(retained) == 1
+    manager.free_blocks(retained)
+    manager.new_step_starts()
+
+    pool = manager.coordinator.single_type_managers[0].block_pool
+    pressure = pool.get_new_blocks(manager.get_num_free_slabs())
+    manager.free_blocks(pressure)
+    request.status = RequestStatus.FINISHED_STOPPED
+    manager.free(request)
+    assert manager.get_num_free_slabs() == 11
+
+    # A continuation from a tracked tip can recycle its prompt checkpoint.
+    replay = make_request("replay", list(range(51)), 16, sha256)
+    hits, matched, _ = manager.get_computed_blocks(replay)
+    assert matched == 32
+    assert manager.allocate_slots(replay, 51 - matched, matched, hits) is not None
+    _, retained = manager.take_mamba_prefill_checkpoints()
+    assert len(retained) == 1
+    before = manager.get_num_free_slabs()
+    manager.free_blocks(retained)
+    assert manager.get_num_free_slabs() == before + 1
+    manager.free(replay)
+
+
 def test_hash_lookahead_hybrid_mamba_hits_partial_prompt_boundary():
     hash_block_size = 16
     mamba_block_size = 544
