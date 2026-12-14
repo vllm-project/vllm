@@ -83,7 +83,7 @@ from .ops.qsa_nvfp4 import (
     qsa_nvfp4_primts_attention,
     qsa_store_nvfp4_cache,
 )
-from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton
+from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton, qsa_nvfp4_triton_physical
 from .qsa_hisparse import (
     Qwen4ExpQSAHiSparseMetadata,
     Qwen4ExpQSAHiSparseMetadataBuilder,
@@ -455,14 +455,20 @@ class Qwen4ExpQSAImpl(
             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
         )
         self.index_group = index_group
-        if self.is_nvfp4 and index_group is not None:
-            raise NotImplementedError("QSA NVFP4 does not support HiSparse")
+        # HiSparse reads NVFP4 K/V through the Triton kernel, which masks every
+        # unselected row, so stale bytes in staged or hot rows never reach it.
+        if (
+            self.is_nvfp4
+            and index_group is not None
+            and not current_platform.has_device_capability(110)
+        ):
+            raise NotImplementedError("QSA NVFP4 with HiSparse requires SM11x-12x")
 
     def kv_view(self, rows: torch.Tensor) -> torch.Tensor:
         """View `[blocks, block_size, row_width]` rows as this impl's KV cache."""
-        return rows.unflatten(-1, (self.num_kv_heads, 2 * self.head_size)).transpose(
-            1, 2
-        )
+        return rows.unflatten(
+            -1, (self.num_kv_heads, 2 * self.cache_head_size)
+        ).transpose(1, 2)
 
     def do_kv_cache_update(
         self,
@@ -518,7 +524,7 @@ class Qwen4ExpQSAImpl(
         token_to_req = token_to_req[:num_tokens]
         out = output[:num_tokens]
         output_gate = output_gate[:num_tokens]
-        if self.is_nvfp4:
+        if self.is_nvfp4 and self.index_group is None:
             nvidia_metadata = cast(Qwen4ExpQSANvidiaMetadata, attn_metadata)
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 self.cache_head_size, dim=-1
@@ -676,6 +682,37 @@ class Qwen4ExpQSAImpl(
         valid_counts: torch.Tensor | None = None,
     ) -> None:
         if query.shape[0] == 0:
+            return
+        if self.is_nvfp4:
+            # HiSparse only: resident and staged-prefill rows are addressed by
+            # logical block indices; decode reads physical hot-cache rows.
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(
+                self.cache_head_size, dim=-1
+            )
+            if valid_counts is None:
+                assert positions is not None
+                qsa_nvfp4_triton(
+                    query,
+                    key_cache,
+                    value_cache,
+                    selected_indices,
+                    block_table,
+                    token_to_req,
+                    positions,
+                    layer.indexer.compress_ratio,
+                    output,
+                    output_gate,
+                )
+            else:
+                qsa_nvfp4_triton_physical(
+                    query,
+                    key_cache,
+                    value_cache,
+                    selected_indices,
+                    valid_counts,
+                    output,
+                    output_gate,
+                )
             return
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         k_scale = v_scale = None
@@ -873,7 +910,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             vllm_config,
             config.indexer_budget // config.indexer_compress_ratio,
             config.indexer_compress_ratio,
-            row_width=self.num_kv_heads * 2 * self.head_dim,
+            # NVFP4 rows are packed E2M1 plus E4M3 scales: 144 B per 256 dims.
+            row_width=self.num_kv_heads
+            * 2
+            * (
+                nvfp4_kv_cache_full_dim(self.head_dim)
+                if self.kv_cache_dtype == "nvfp4"
+                else self.head_dim
+            ),
             kv_cache_dtype=self.kv_cache_dtype,
             device=topk_indices_buffer.device,
         )
