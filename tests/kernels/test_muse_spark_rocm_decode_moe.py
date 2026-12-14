@@ -683,7 +683,7 @@ def test_rocm_prefill_moe_prequant_rows_match_the_bf16_rows(
         if decode_moe._sorted_rows_block_m() is None:
             pytest.skip("AITER lacks stage 2 on sorted rows")
         kernels = decode_moe._stage_kernels(num_tokens, 8, 64, 4096, 4096)
-        if kernels is None or kernels.block_m != 64:
+        if kernels is None or kernels.block_m not in (64, 128):
             pytest.skip("AITER sorts this shape in other blocks")
     else:
         monkeypatch.setattr(decode_moe, "_sorted_rows_block_m", lambda: None)

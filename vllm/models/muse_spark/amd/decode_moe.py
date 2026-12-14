@@ -486,8 +486,8 @@ def _native_routes_experts(
     `SORT_QUANT_MAX_TOKENS` tokens, `sort_quant` does the sorting and that quant
     in one launch.
 
-    Pre-quantized rows of calls that AITER sorts in 64-row blocks run stage 1 on
-    AITER's MXMOE gemm1 (sorted-order rows) and stage 2 on those rows by sorted
+    Pre-quantized rows of calls that AITER sorts in 64- or 128-row blocks run stage 1
+    on AITER's MXMOE gemm1 (sorted-order rows) and stage 2 on those rows by sorted
     position, when the installed AITER supports it.
 
     Bf16 rows of calls that `supports_compact_moe` accepts take `compact_moe_experts`
@@ -510,10 +510,12 @@ def _native_routes_experts(
             hidden_states, topk_ids, local_index, w1, w2, w1_scale, w2_scale
         )
     block_m = kernels.block_m
-    # Calls that AITER sorts in 64-row blocks take the sorted-rows stage pair, whose
-    # stage 1 runs taller tiles; sorting then uses the gemm1 kernel's row block.
+    # Calls that AITER sorts in 64- or 128-row blocks take the sorted-rows stage pair;
+    # sorting then uses the gemm1 kernel's row block.
     sorted_rows_block_m = (
-        _sorted_rows_block_m() if prequant_scale is not None and block_m == 64 else None
+        _sorted_rows_block_m()
+        if prequant_scale is not None and block_m in (64, 128)
+        else None
     )
     if sorted_rows_block_m is not None:
         block_m = sorted_rows_block_m
