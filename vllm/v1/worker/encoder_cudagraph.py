@@ -348,7 +348,10 @@ class EncoderCudaGraphManager:
             for token_budget in sorted(budgets, reverse=True):
                 if token_budget == 0:
                     continue
-                for axis_keys in itertools.product(*self._capture_axes):
+                # Largest keys first so smaller graphs reuse the pool's blocks.
+                for axis_keys in itertools.product(
+                    *(reversed(axis) for axis in self._capture_axes)
+                ):
                     self._capture_budget_graph(
                         token_budget,
                         path=path,

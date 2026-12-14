@@ -108,7 +108,8 @@ class EncoderCudaGraphConfig:
     capture_axes: tuple[tuple[Hashable, ...], ...] = ()
     """Extra capture axes beyond the token budget; empty to disable.
 
-    Each entry is the ordered key set of one axis. When non-empty, one graph
+    Each entry is the key set of one axis, ordered from the smallest graph to
+    the largest; graphs are captured in reverse order. When non-empty, one graph
     is captured per token budget per combination of axis keys (cartesian
     product), so the total number of captured graphs is
     `num_budgets * prod(len(axis) for axis in capture_axes)`."""
