@@ -1602,6 +1602,7 @@ steps:
   key: amd-moe-split-ag-rs-mi355
   dind: false
   device: mi355_2
+  num_devices: 2
   timeout_in_minutes: 15
   working_dir: "/vllm-workspace/"
   depends_on:
