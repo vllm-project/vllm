@@ -279,7 +279,7 @@ def _parallelism_agnostic(
         kv_cache_groups=kv_cache_groups,
     )
     return build_offloading_config(
-        config, kv_cache_config
+        config, as_single_stage(kv_cache_config)
     ).parallel.is_parallelism_agnostic
 
 
@@ -463,6 +463,46 @@ def test_pipeline_stages_size_cpu_chunks_alike(stage_layers: tuple[int, int]):
     for kv_cache_config in (scheduler_config, *worker_configs):
         offloading_config = build_offloading_config(config, kv_cache_config)
         assert offloading_config.worker_kv_bytes_per_block == largest
+
+
+@pytest.mark.parametrize("use_mla", [False, True], ids=["gqa", "mla"])
+def test_canonical_rows_match_across_pipeline_partitions(use_mla: bool):
+    """The scheduler and the workers of every pipeline stage size the same
+    canonical row as a single-stage engine, under one storage namespace."""
+    layers = [f"layer.{i}" for i in range(8)]
+    group = make_kv_cache_group(
+        layers, _mla_spec() if use_mla else _full_attention_spec()
+    )
+    rows, namespaces = set(), set()
+    for stage_layers in ([layers], [layers[:3], layers[3:]], [layers[:5], layers[5:]]):
+        config = _make_vllm_config(
+            extra_config={"canonical_layout": True, "cpu_bytes_to_use": 1 << 30},
+            use_mla=use_mla,
+            pipeline_parallel_size=len(stage_layers),
+        )
+        config.cache_config.kv_cache_layout = "LBNHC"
+        config.parallel_config.distributed_executor_backend = "mp"
+        scheduler_config = as_pipeline_stage(
+            KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group]),
+            [group],
+            stage_layers,
+        )
+        for kv_cache_config in (
+            scheduler_config,
+            *make_stage_configs(scheduler_config),
+        ):
+            offloading_config = build_offloading_config(config, kv_cache_config)
+            assert offloading_config.parallel.is_parallelism_agnostic
+            assert offloading_config.replicated_layout is use_mla
+            spec = TieringOffloadingSpec(offloading_config)
+            rows.add((spec.kv_bytes_per_chunk, spec.num_chunks))
+            if kv_cache_config is scheduler_config:
+                mapper = FileMapper.from_offloading_spec(
+                    "/cache", spec, parallel_agnostic=True
+                )
+                namespaces.add(mapper.base_path)
+    assert len(rows) == 1
+    assert len(namespaces) == 1
 
 
 def test_offloading_skips_scratch_group():
@@ -1368,15 +1408,14 @@ def test_canonical_gqa_file_size_matches_across_tp(total_kv_heads, tp_size, cano
     )
     off_config = build_offloading_config(config, as_single_stage(kv_config))
     off = TieringOffloadingSpec(off_config)
-    replicas = max(1, tp_size // total_kv_heads) if canonical else 1
-    assert off_config.canonical_kv_replicas == replicas
     expected_bytes = 8192 * (
         total_kv_heads if canonical else max(total_kv_heads, tp_size)
     )
     expected_bytes = round_up(expected_bytes, off.BLOCK_SIZE_ALIGNMENT)
     assert off.kv_bytes_per_chunk == expected_bytes
     assert off.num_chunks == (1 << 20) // expected_bytes
-    assert off.cpu_page_size_per_worker == cache_spec.page_size_bytes
+    if not canonical:
+        assert off.cpu_page_size_per_worker == cache_spec.page_size_bytes
 
 
 def test_parallelism_agnostic_disabled_on_v2_model_runner():

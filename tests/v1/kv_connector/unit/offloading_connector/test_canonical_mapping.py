@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
     _opaque_fallback_mapping,
     _RankContext,
     _verify_tiling,
+    canonical_row,
     derive_canonical_mappings,
 )
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
@@ -39,13 +40,13 @@ def _ctx(rank, tp=1, dcp=1, pcp=1, interleave=1, total=None, heads=2):
     )
 
 
-def _full_spec(num_kv_heads: int = 2, **kwargs) -> AttentionSpec:
-    # block_size=4, head_dim=64, int8
+def _full_spec(num_kv_heads: int = 2, head_size: int = 64, **kwargs) -> AttentionSpec:
+    # block_size=4, int8
     return TritonAttentionBackend.customize_spec(
         AttentionSpec(
             block_size=4,
             num_kv_heads=num_kv_heads,
-            head_size=64,
+            head_size=head_size,
             dtype=torch.int8,
             **kwargs,
         )
@@ -363,7 +364,7 @@ def _sliding_window_mappings(
         for group in groups
         for name, spec in group.kv_cache_specs.items()
     }
-    mappings = derive_canonical_mappings(config, _kv_cache_config(groups), caches)
+    mappings = _derive(config, groups, caches)
     assert mappings.keys() == caches.keys()
     assert all(mapping.parallelism_agnostic for mapping in mappings.values())
     return mappings
@@ -563,6 +564,7 @@ def _vllm_config(tp=1, dcp=1, pcp=1, pp=1, interleave=1, total_kv_heads=2):
     config.parallel_config.decode_context_parallel_size = dcp
     config.parallel_config.prefill_context_parallel_size = pcp
     config.parallel_config.cp_kv_cache_interleave_size = interleave
+    config.parallel_config.pipeline_parallel_size = pp
     config.parallel_config.world_size = pp * tp * pcp
     config.parallel_config.rank = 0
     config.model_config.get_total_num_kv_heads.return_value = total_kv_heads
@@ -576,26 +578,30 @@ def _kv_cache_config(groups):
     return config
 
 
+def _derive(vllm_config, groups, kv_caches, global_groups=None):
+    """Mappings of a worker holding `groups`, a stage of `global_groups`."""
+    row = canonical_row(vllm_config, global_groups or groups)
+    return derive_canonical_mappings(
+        vllm_config, _kv_cache_config(groups), kv_caches, row
+    )
+
+
 def test_derive_mixed_model_with_dcp():
     attn_spec = _full_spec(num_kv_heads=1)
     mla_spec = _mla_spec()
     quant_spec = _full_spec(
         num_kv_heads=1, kv_quant_mode=KVQuantMode.FP8_PER_TOKEN_HEAD
     )
-    kv_cache_config = _kv_cache_config(
-        [
-            make_kv_cache_group(["attn"], attn_spec),
-            make_kv_cache_group(["mla"], mla_spec),
-            make_kv_cache_group(["quant"], quant_spec),
-        ]
-    )
+    groups = [
+        make_kv_cache_group(["attn"], attn_spec),
+        make_kv_cache_group(["mla"], mla_spec),
+        make_kv_cache_group(["quant"], quant_spec),
+    ]
     kv_caches = {
         "attn": _split_nhd_cache(attn_spec),
         "quant": _split_nhd_cache(quant_spec),
     }
-    mappings = derive_canonical_mappings(
-        _vllm_config(tp=4, dcp=2, total_kv_heads=2), kv_cache_config, kv_caches
-    )
+    mappings = _derive(_vllm_config(tp=4, dcp=2, total_kv_heads=2), groups, kv_caches)
     assert set(mappings) == {"attn", "mla", "quant"}
     assert not mappings["attn"].parallelism_agnostic
     assert mappings["attn"].runs
@@ -609,11 +615,99 @@ def test_derive_mixed_model_with_dcp():
 
 def test_derive_refuses_foreign_worker_groups():
     attn_spec = _full_spec()
-    kv_cache_config = _kv_cache_config([make_kv_cache_group(["attn"], attn_spec)])
-    kv_caches = {"attn": _split_nhd_cache(attn_spec)}
-    assert (
-        derive_canonical_mappings(
-            _vllm_config(tp=2, pp=2, total_kv_heads=4), kv_cache_config, kv_caches
-        )
-        == {}
+    groups = [make_kv_cache_group(["attn"], attn_spec)]
+    config = _vllm_config(tp=2, pp=2, total_kv_heads=4)
+    # An external launcher's workers include its data-parallel replicas.
+    config.parallel_config.world_size *= 2
+    assert _derive(config, groups, {"attn": _split_nhd_cache(attn_spec)}) == {}
+
+
+def test_unrecognized_layout_of_replicated_heads_outgrows_its_slot():
+    """An unrecognized page layout falls back to one opaque page per rank,
+    larger than the slot sized for the certified page when TP replicates
+    heads; the canonical layout then refuses to start."""
+    spec = _full_spec(num_kv_heads=1)
+    groups = [make_kv_cache_group(["attn"], spec)]
+    config = _vllm_config(tp=4, total_kv_heads=2)
+    cache = torch.zeros(
+        2 * NUM_BLOCKS, 2, spec.block_size // 2, 1, spec.head_size, dtype=torch.int8
     )
+    mapping = _derive(config, groups, {"attn": cache})["attn"]
+    assert not mapping.parallelism_agnostic
+    slot_size = canonical_row(config, groups).slot_sizes[mapping.slot]
+    assert slot_size == 2 * spec.real_page_size_bytes
+    assert mapping.canonical_page_size_bytes == 4 * spec.real_page_size_bytes
+
+
+def _layer_page(form, layer: int, tokens, heads, head_size) -> bytes:
+    """`_reference_page`, distinct for each layer."""
+    page = _reference_page(form, tokens, heads, head_size)
+    return bytes((value + 17 * layer) % 256 for value in page)
+
+
+@pytest.mark.parametrize("total_heads", [1, 2], ids=["replicated", "sharded"])
+@pytest.mark.parametrize("form", sorted(CACHE_BUILDERS))
+def test_pipeline_stages_fill_one_canonical_row(form, total_heads):
+    """Every PP x TP topology stores a chunk's row as the same bytes: slot i
+    holds the canonical page of each group's i-th layer, and each stage fills
+    only the slots of its own layers."""
+    tokens = range(4)
+    # Each chunk holds one group; the second group's smaller pages share the
+    # first group's slots.
+    group_layers = (("a0", "a1", "a2"), ("b0", "b1"))
+    head_sizes = (64, 32)
+    stage_layers = ({"a0", "b0", "a1"}, {"a2", "b1"})
+    layer_ids = {name: i for i, name in enumerate(sum(group_layers, ()))}
+
+    def local_heads(tp: int) -> int:
+        return max(1, total_heads // tp)
+
+    def model_groups(tp: int):
+        return [
+            make_kv_cache_group(list(names), _full_spec(local_heads(tp), size))
+            for names, size in zip(group_layers, head_sizes)
+        ]
+
+    row = canonical_row(_vllm_config(total_kv_heads=total_heads), model_groups(1))
+    offsets = [sum(row.slot_sizes[:slot]) for slot in range(len(row.slot_sizes))]
+    expected = {}
+    for names, size in zip(group_layers, head_sizes):
+        chunk = bytearray(sum(row.slot_sizes))
+        for slot, name in enumerate(names):
+            page = _layer_page(form, layer_ids[name], tokens, range(total_heads), size)
+            chunk[offsets[slot] : offsets[slot] + len(page)] = page
+        expected[names] = bytes(chunk)
+
+    for pp, tp in ((1, 1), (1, 2), (2, 1), (2, 2)):
+        global_groups = model_groups(tp)
+        stored = {names: bytearray(sum(row.slot_sizes)) for names in group_layers}
+        for rank in range(pp * tp):
+            config = _vllm_config(tp=tp, pp=pp, total_kv_heads=total_heads)
+            config.parallel_config.rank = rank
+            layers = set(layer_ids) if pp == 1 else stage_layers[rank // tp]
+            groups = [group.for_layers(layers) for group in global_groups]
+            caches = {
+                name: CACHE_BUILDERS[form](spec)
+                for group in groups
+                for name, spec in group.kv_cache_specs.items()
+            }
+            mappings = _derive(config, groups, caches, global_groups)
+            assert mappings.keys() == caches.keys()
+            shard = rank % tp // max(1, tp // total_heads)
+            heads = range(shard * local_heads(tp), (shard + 1) * local_heads(tp))
+            for names, size, group in zip(group_layers, head_sizes, groups):
+                for name in group.layer_names:
+                    mapping = mappings[name]
+                    page = _layer_page(form, layer_ids[name], tokens, heads, size)
+                    start = offsets[mapping.slot]
+                    slot_bytes = expected[names][start:]
+                    assert _load_one(mapping, slot_bytes) == page, (pp, tp, name)
+                    if not mapping.is_writer(0):
+                        continue
+                    for local, canonical, n in _triples(mapping.runs):
+                        stored[names][start + canonical : start + canonical + n] = page[
+                            local : local + n
+                        ]
+        assert {names: bytes(chunk) for names, chunk in stored.items()} == expected, (
+            f"PP{pp} x TP{tp}"
+        )

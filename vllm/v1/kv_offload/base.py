@@ -677,6 +677,8 @@ class CanonicalPageMapping:
     writer_index: int
     # Canonical bytes identical under any parallel config with this block span
     parallelism_agnostic: bool
+    # Slot of the CPU chunk row that holds the canonical page
+    slot: int = 0
 
     def is_writer(self, block_id: int) -> bool:
         """Whether this worker stores the canonical page of the given block.

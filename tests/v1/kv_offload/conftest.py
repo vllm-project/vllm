@@ -48,9 +48,11 @@ def make_offloading_config(
     is_parallelism_agnostic: bool = False,
     replicated_layout: bool = False,
     canonical_layout: bool = False,
+    canonical_slot_sizes: tuple[int, ...] | None = None,
     extra_config: dict[str, Any] | None = None,
     default_num_blocks: int | None = None,
 ) -> OffloadingConfig:
+    """A canonical row defaults to one slot holding every worker's bytes."""
     normalized_extra_config = dict(extra_config or {})
     if spec_name is not None:
         normalized_extra_config["spec_name"] = spec_name
@@ -59,6 +61,10 @@ def make_offloading_config(
 
     if groups is None:
         groups = (OffloadingGroupConfig(16, ("layer",), 0),)
+    if canonical_slot_sizes is None:
+        canonical_slot_sizes = (
+            (worker_kv_bytes_per_block * world_size,) if canonical_layout else ()
+        )
 
     return OffloadingConfig(
         groups=groups,
@@ -90,5 +96,6 @@ def make_offloading_config(
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
+        canonical_slot_sizes=canonical_slot_sizes,
         default_num_blocks=default_num_blocks,
     )

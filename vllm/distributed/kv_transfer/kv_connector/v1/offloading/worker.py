@@ -8,6 +8,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    canonical_row,
     derive_canonical_mappings,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
@@ -89,8 +90,15 @@ class OffloadingConnectorWorker:
         selected_groups = tuple(
             kv_cache_config.kv_cache_groups[group_id] for group_id in selected_group_ids
         )
+        row = canonical_row(
+            self.vllm_config,
+            [
+                kv_cache_config.global_kv_cache_groups[group_id]
+                for group_id in selected_group_ids
+            ],
+        )
         mappings = derive_canonical_mappings(
-            self.vllm_config, kv_cache_config, kv_caches
+            self.vllm_config, kv_cache_config, kv_caches, row
         )
 
         # layer_name -> (num_blocks, page_size_bytes) tensor

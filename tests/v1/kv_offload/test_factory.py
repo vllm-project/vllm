@@ -5,7 +5,6 @@
 import logging
 import os
 import uuid
-from dataclasses import replace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -14,7 +13,10 @@ import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import (
+    CanonicalKVCacheRef,
     CanonicalKVCaches,
+    CanonicalPageMapping,
+    CopyRun,
     OffloadingGaugeMetadata,
     OffloadingHistogramMetadata,
     OffloadingManager,
@@ -496,24 +498,20 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
 
 
 @pytest.mark.parametrize(
-    "rank,replicas,expected_slot",
-    [(1, 1, 1), (3, 4, 0), (3, 2, 1)],
-    ids=["sharded", "fully-replicated", "partially-replicated"],
+    "rank,canonical_layout", [(1, False), (3, True)], ids=["direct", "canonical"]
 )
 def test_tiering_spec_create_worker_uses_correct_population_slot(
-    monkeypatch, rank, replicas, expected_slot
+    monkeypatch, rank, canonical_layout
 ):
+    """Each worker pre-faults its own share of the row."""
     import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 
-    config = replace(
-        make_offloading_config(
-            spec_name="TieringOffloadingSpec",
-            worker_kv_bytes_per_block=32768,
-            rank=rank,
-            world_size=4,
-        ),
-        canonical_layout=replicas > 1,
-        canonical_kv_replicas=replicas,
+    config = make_offloading_config(
+        spec_name="TieringOffloadingSpec",
+        worker_kv_bytes_per_block=32768,
+        rank=rank,
+        world_size=4,
+        canonical_layout=canonical_layout,
     )
     spec = TieringOffloadingSpec(config)
 
@@ -535,9 +533,26 @@ def test_tiering_spec_create_worker_uses_correct_population_slot(
     spec.create_worker(MagicMock())
 
     args = region_calls[0]
-    assert args["rank"] == expected_slot
+    assert args["rank"] == rank
     assert (args["rank"] + 1) * args["cpu_page_size"] <= args["kv_bytes_per_chunk"]
     assert region_calls[0]["populate_shard"] is None
+
+
+def test_tiering_spec_rejects_canonical_pages_beyond_their_slot():
+    """A canonical page larger than its slot would spill into the next slot of
+    the row, so the worker refuses to start."""
+    config = make_offloading_config(
+        spec_name="TieringOffloadingSpec",
+        canonical_layout=True,
+        canonical_slot_sizes=(1024,),
+    )
+    run = CopyRun(0, 0, 512, 1, 512, 512)
+    mapping = CanonicalPageMapping(2048, 512, (run,), 1, 0, False)
+    kv_caches = CanonicalKVCaches(
+        tensors=[], group_data_refs=[[CanonicalKVCacheRef(0, 512, mapping)]]
+    )
+    with pytest.raises(RuntimeError, match="could not be certified"):
+        TieringOffloadingSpec(config).create_worker(kv_caches)
 
 
 @pytest.mark.parametrize(

@@ -223,7 +223,12 @@ class CPUOffloadingSpec(OffloadingSpec):
                 region_copies = world_size // config.parallel.local_world_size
             region_budget = int(cpu_bytes_to_use) // region_copies
             num_copies = self._num_kv_copies()
-            kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
+            # A canonical row holds every layer's canonical page once.
+            kv_bytes_per_block = (
+                sum(config.canonical_slot_sizes)
+                if config.canonical_layout
+                else config.worker_kv_bytes_per_block * num_copies
+            )
             kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
 
             # calculate cpu_page_size_per_worker
