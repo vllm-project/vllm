@@ -802,37 +802,34 @@ class Scheduler(SchedulerInterface):
             num_running + num_waiting
         )
 
-        # First, schedule the RUNNING requests.
         req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
-            request = self.running[req_index]
-            if input_budget <= draft_slots:
-                break
 
+        def schedule_running_request(request: Request) -> bool:
+            """Schedule a running request. Returns False to stop scheduling the
+            running requests in this step."""
+            nonlocal token_budget, input_budget, encoder_compute_budget
+            nonlocal num_scheduled_encoder_inputs, drafts_needed, prefill_scheduled
+            nonlocal req_index
             if self._needs_no_more_steps(request):
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
                 # the in-flight steps reach request.max_tokens. We don't schedule
                 # partial draft tokens since this prevents uniform decode optimizations.
-                req_index += 1
-                continue
+                return True
 
             if self.current_step < request.next_decode_eligible_step:
                 # PP+async: enforce `pp_size` steps between same-req decodes
                 # to match worker-side sampled-tokens broadcast slot ring cadence.
-                req_index += 1
-                continue
+                return True
 
             if defer_prefills and request.is_prefill_chunk:
                 # DP prefill balancing: defer this in-progress prefill chunk to a
                 # cadence-aligned step; decodes still run to fill this step.
-                req_index += 1
-                continue
+                return True
 
             if self._ec_transfer_pending(
                 request, request.num_computed_tokens - request.num_output_placeholders
             ):
-                req_index += 1
-                continue
+                return True
 
             num_new_tokens = (
                 request.num_tokens_with_spec
@@ -906,11 +903,10 @@ class Scheduler(SchedulerInterface):
                 #    models with Mamba prefix caching.
                 # 5. Insufficient budget to keep a multi-module MTP prefill
                 #    chunk out of the prefill-lookahead window.
-                # NOTE(woosuk): Here, by doing `continue` instead of `break`,
-                # we do not strictly follow the FCFS scheduling policy and
-                # allow the lower-priority requests to be scheduled.
-                req_index += 1
-                continue
+                # NOTE(woosuk): Here, by going on to the next request instead
+                # of stopping, we do not strictly follow the FCFS scheduling
+                # policy and allow the lower-priority requests to be scheduled.
+                return True
 
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
@@ -1002,16 +998,9 @@ class Scheduler(SchedulerInterface):
                         break
 
             if new_blocks is None:
-                if request.status == RequestStatus.PREEMPTED and req_index < len(
-                    self.running
-                ):
-                    # The request preempted itself ahead of other running
-                    # requests, which may still fit (it just freed its
-                    # blocks); it was removed from `self.running`, so
-                    # `req_index` already points at the next one.
-                    continue
-                # Cannot schedule this request.
-                break
+                # A request that preempted itself freed its blocks, so the
+                # other running requests may still fit.
+                return request.status == RequestStatus.PREEMPTED
 
             # Schedule the request.
             scheduled_running_reqs.append(request)
@@ -1021,7 +1010,6 @@ class Scheduler(SchedulerInterface):
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
-            req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
                 request, request.num_computed_tokens, num_new_tokens
             )
@@ -1067,6 +1055,19 @@ class Scheduler(SchedulerInterface):
                 )
                 if evictions:
                     running_encoder_evictions[request_id] = evictions
+            return True
+
+        # First, schedule the RUNNING requests.
+        while req_index < len(self.running) and token_budget > 0:
+            if input_budget <= draft_slots:
+                break
+            request = self.running[req_index]
+            if not schedule_running_request(request):
+                break
+            if request.status == RequestStatus.RUNNING:
+                # Otherwise it preempted itself, and `req_index` already points
+                # at the next request.
+                req_index += 1
 
         # Record the LoRAs of all running requests, including those not
         # scheduled in this step, which can join a later batch.
