@@ -177,14 +177,12 @@ class _Engine:
         heads = 1 if mla else HEADS
         replicas = max(1, tp_size // heads)
         heads_per_rank = max(1, heads // tp_size)
-        configs = [
+        scheduler_config, *worker_configs = [
             _kv_cache_config(
                 heads_per_rank, layers, has_extra, mamba_spec, block_size, mla, dcp_size
             )
-            for layers in stages
+            for layers in [LAYERS, *stages]
         ]
-        # Like the engine's, the scheduler's config is the first worker's.
-        scheduler_config = configs[0]
         vllm_config.adjust_dcp_kv_cache_interleave_size(
             scheduler_config.kv_cache_groups
         )
@@ -235,7 +233,7 @@ class _Engine:
                     caches[MAMBA_LAYER] = state.view(torch.int8)[:, None, None, :]
                 self.workers.append(
                     KVChecksumWorker(
-                        configs[pp_rank],
+                        worker_configs[pp_rank],
                         caches,
                         tp_rank=tp_rank,
                         tp_size=tp_size,

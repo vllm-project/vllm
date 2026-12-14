@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Iterable
 from contextlib import contextmanager
-from dataclasses import is_dataclass
+from dataclasses import fields, is_dataclass
 from datetime import datetime
 from enum import IntEnum
 from functools import lru_cache
@@ -56,6 +56,7 @@ from .mamba import (
     prefill_backend_ssm_dtypes,
 )
 from .model import ModelConfig
+from .model_share import ModelShareConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
 from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
@@ -561,6 +562,9 @@ class VllmConfig:
     sizes (fine-grained CUDA graphs, latency-oriented kernels).
     'throughput' favors aggregate tokens/sec at high concurrency (larger CUDA
     graphs, more aggressive batching, throughput-oriented kernels)."""
+
+    model_share_config: ModelShareConfig | None = None
+    """Configuration for copying weights from live peer vLLM engines."""
 
     weight_transfer_config: WeightTransferConfig | None = None
     """The configurations for weight transfer during RL training."""
@@ -1343,6 +1347,74 @@ class VllmConfig:
         # This is the same for all backends
         self.kv_transfer_config.kv_role = "kv_both"
 
+    def _build_hisparse_kv_transfer_config(self) -> None:
+        """Add HiSparse's connectors for `hisparse_config.auto_total_host_mem_gib`, with
+        an indexer offload tier sharing the budget under prefix caching, next
+        to any other connector (e.g. P/D) the user configured."""
+        hisparse_config = self.attention_config.hisparse_config
+        if hisparse_config is None or hisparse_config.auto_total_host_mem_gib is None:
+            return
+        if self.cache_config.kv_offloading_size is not None:
+            raise ValueError(
+                "hisparse_config.auto_total_host_mem_gib cannot be combined with "
+                "--kv-offloading-size."
+            )
+        kv_transfer_config = self.kv_transfer_config
+        if (
+            hisparse_host_pool_gib(kv_transfer_config)
+            == hisparse_config.auto_total_host_mem_gib
+        ):
+            return
+        if kv_transfer_config is not None and any(
+            kv_transfer_config.has_connector(name)
+            for name in (
+                "HiSparseConnector",
+                "OffloadingConnector",
+                "MooncakeStoreConnector",
+            )
+        ):
+            raise ValueError(
+                "hisparse_config.auto_total_host_mem_gib adds HiSparse's connectors "
+                "itself; remove HiSparseConnector and KV offloading connectors "
+                "from --kv-transfer-config, or configure them there without "
+                "hisparse_config.auto_total_host_mem_gib."
+            )
+        connectors: list[dict[str, Any]] = [
+            {
+                "kv_connector": "HiSparseConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {
+                    "host_pool_gib": hisparse_config.auto_total_host_mem_gib
+                },
+            }
+        ]
+        if self.cache_config.enable_prefix_caching:
+            connectors.append(
+                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
+            )
+        if kv_transfer_config is None:
+            self.kv_transfer_config = KVTransferConfig(
+                kv_connector="MultiConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={"connectors": connectors},
+            )
+            return
+        if kv_transfer_config.kv_connector == "MultiConnector":
+            kv_transfer_config.kv_connector_extra_config["connectors"].extend(
+                connectors
+            )
+            return
+        user_connector = {
+            f.name: getattr(kv_transfer_config, f.name)
+            for f in fields(kv_transfer_config)
+            if f.name != "engine_id"
+        }
+        kv_transfer_config.kv_connector = "MultiConnector"
+        kv_transfer_config.kv_connector_module_path = None
+        kv_transfer_config.kv_connector_extra_config = {
+            "connectors": [user_connector, *connectors]
+        }
+
     def _verify_aux_output_compatibility(self) -> None:
         """Reject configurations unsupported by enabled auxiliary outputs."""
         if not self.aux_output_config.enabled:
@@ -1737,6 +1809,14 @@ class VllmConfig:
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
 
+        if (
+            self.model_share_config is not None
+            and self.model_share_config.peers
+            and self.load_config.load_format == "auto"
+        ):
+            logger.info("Model share peers set; using load_format='model_share'.")
+            self.load_config.load_format = "model_share"
+
         if self.is_mm_encoder_only and self.cache_config.enable_prefix_caching:
             # Such an instance publishes encoder embeddings and runs no language
             # model, so it holds no KV cache for prefix caching to reuse and its
@@ -2107,6 +2187,7 @@ class VllmConfig:
                 5 if self.model_config.max_model_len <= 256 * 1024 else 2
             )
 
+        self._build_hisparse_kv_transfer_config()
         if (
             self.attention_config.hisparse_config is None
             and self.kv_transfer_config is not None
@@ -2464,9 +2545,25 @@ class VllmConfig:
             and hisparse_host_pool_gib(self.kv_transfer_config) is None
         ):
             raise ValueError(
-                "HiSparse requires a KV transfer config with HiSparseConnector "
-                "and host_pool_gib; to combine it with another connector, nest "
-                "both in MultiConnector instead of using --kv-offloading-size."
+                "HiSparse requires hisparse_config.auto_total_host_mem_gib, or a KV "
+                "transfer config with HiSparseConnector and host_pool_gib; to "
+                "combine it with another connector, nest both in MultiConnector "
+                "instead of using --kv-offloading-size."
+            )
+        if (
+            self.attention_config.hisparse_config is not None
+            and self.cache_config.enable_prefix_caching
+            and self.kv_transfer_config is not None
+            and not self.kv_transfer_config.has_connector("OffloadingConnector")
+            and not self.kv_transfer_config.has_connector("MooncakeStoreConnector")
+        ):
+            logger.warning(
+                "HiSparse is running with prefix caching but nothing offloads "
+                "its indexer cache. A prefix hit needs the indexer cache too, "
+                "and it is evicted from the GPU long before the host pool "
+                "fills. Add an OffloadingConnector, or set "
+                "hisparse_config.auto_total_host_mem_gib instead of configuring "
+                "HiSparseConnector in --kv-transfer-config."
             )
         if (
             self.speculative_config is not None
