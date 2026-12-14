@@ -96,6 +96,8 @@ if current_platform.is_cuda():
         FlashAttnMLASparseFA4Impl,
         FlashAttnMLASparseImpl,
         FlashAttnMLASparseMetadataBuilder,
+        _fa3_sparse_num_splits,
+        _fa3_sparse_num_splits_small_batch,
         _fa4_cute_mla_available,
     )
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
@@ -4952,6 +4954,142 @@ def test_flashattn_shared_indices_match_independent_conversion(
                 )
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     stream.synchronize()
+
+
+def test_fa3_sparse_num_splits_matches_batch_occupancy():
+    """FA3 sparse MLA splits scale with batch M-blocks, not batch=1 worst case."""
+    _fa3_sparse_num_splits_small_batch.cache_clear()
+    cpu = torch.device("cpu")  # _get_device_sm_count falls back to 132 SMs
+
+    def splits(t: int, h: int = 128, *, bi: bool = False) -> int:
+        return _fa3_sparse_num_splits(
+            num_tokens=t,
+            num_heads=h,
+            kv_lora_rank=512,
+            max_seqlen_k=2048,
+            device=cpu,
+            batch_invariant=bi,
+        )
+
+    # Short-circuit non-positive and >992 batches before @cache.
+    assert splits(0) == 1 and splits(2048) == 1
+    assert _fa3_sparse_num_splits_small_batch.cache_info().currsize == 0
+
+    assert _fa3_sparse_num_splits_small_batch(1, 128, 512, 2048, 132) == 28
+    assert _fa3_sparse_num_splits_small_batch(16, 128, 512, 2048, 132) == 4
+    assert _fa3_sparse_num_splits_small_batch(1, 128, 512, 256, 132) == 1
+    assert _fa3_sparse_num_splits_small_batch(1, 128, 256, 2048, 132) > 1
+    assert splits(1, bi=True) == 1
+
+    for num_heads, first_unsplit in ((128, 53), (64, 106), (32, 106)):
+        assert splits(first_unsplit - 1, num_heads) > 1
+        for num_tokens in (first_unsplit, 256, 512, 992, 2048):
+            assert splits(num_tokens, num_heads) == 1
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(90),
+    reason="FA3 sparse MLA kernel requires Hopper (SM90)",
+)
+@pytest.mark.parametrize(
+    ("qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim"),
+    [(256, 0, 256), (128, 64, 128)],
+    ids=["nope", "rope"],
+)
+@pytest.mark.parametrize("num_tokens", [1, 16, 128, 512])
+def test_sm90_fa3_sparse_mla_kernel_and_workspace(
+    default_vllm_config,
+    dist_init,
+    monkeypatch,
+    qk_nope_head_dim: int,
+    qk_rope_head_dim: int,
+    v_head_dim: int,
+    num_tokens: int,
+):
+    """Verify native OnlyQv, packed-Q equivalence, and unsplit workspace on SM90."""
+    device = torch.device(DEVICE_TYPE)
+    torch.manual_seed(0)
+    num_heads, kv_lora_rank, topk, block_size, num_blocks = 64, 512, 2048, 64, 64
+    head_size = kv_lora_rank + qk_rope_head_dim
+    scale = 256**-0.5
+
+    bf16 = {"dtype": torch.bfloat16, "device": device}
+    i32 = {"dtype": torch.int32, "device": device}
+    q_nope = torch.randn(num_tokens, num_heads, kv_lora_rank, **bf16)
+    q_rope = torch.randn(num_tokens, num_heads, qk_rope_head_dim, **bf16)
+    kv_cache = torch.randn(num_blocks, block_size, head_size, **bf16)
+    topk_indices = torch.randint(0, num_blocks * block_size, (num_tokens, topk), **i32)
+    valid_counts = torch.randint(1, topk + 1, (num_tokens,), **i32)
+    valid_counts[0] = topk
+
+    def make_impl() -> FlashAttnMLASparseImpl:
+        return FlashAttnMLASparseImpl(
+            num_heads=num_heads,
+            head_size=head_size,
+            scale=scale,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="auto",
+            logits_soft_cap=None,
+            attn_type="decoder",
+            kv_sharing_target_layer_name=None,
+            topk_indices_buffer=topk_indices,
+            q_lora_rank=None,
+            kv_lora_rank=kv_lora_rank,
+            qk_nope_head_dim=qk_nope_head_dim,
+            qk_rope_head_dim=qk_rope_head_dim,
+            qk_head_dim=qk_nope_head_dim + qk_rope_head_dim,
+            v_head_dim=v_head_dim,
+            kv_b_proj=ColumnParallelLinear(
+                kv_lora_rank, num_heads * (qk_nope_head_dim + v_head_dim), bias=False
+            ),
+        )
+
+    def run(target: FlashAttnMLASparseImpl, query):
+        return target._forward_mqa_kernel(
+            query,
+            kv_cache,
+            topk_indices,
+            valid_counts,
+            layer=None,  # type: ignore[arg-type]
+            block_size=block_size,
+            is_decode=True,
+        )
+
+    impl = make_impl()
+    run(impl, (q_nope, q_rope))
+    torch.accelerator.synchronize()
+    torch.accelerator.reset_peak_memory_stats(device)
+    base_mem = torch.accelerator.memory_allocated(device)
+
+    out, lse = run(impl, (q_nope, q_rope))
+    torch.accelerator.synchronize()
+    peak_delta = torch.accelerator.max_memory_allocated(device) - base_mem
+    assert lse is None
+    if num_tokens >= 128:
+        assert peak_delta < 96 * 1024 * 1024, (
+            f"Expected < 96 MiB scratch at T={num_tokens}, got {peak_delta} B"
+        )
+
+    out_packed, _ = run(impl, torch.cat((q_nope, q_rope), dim=-1))
+    torch.testing.assert_close(out_packed, out, rtol=0, atol=0)
+
+    if num_tokens in (1, 16):
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+        impl_inv = make_impl()
+        assert impl_inv.batch_invariant_enabled is True
+        out_inv, _ = run(impl_inv, (q_nope, q_rope))
+        torch.testing.assert_close(out_inv, out, rtol=1e-2, atol=1e-2)
+
+    kv_flat = kv_cache.view(-1, head_size)
+    q_full = torch.cat((q_nope, q_rope), dim=-1).float()
+    for row in (0, num_tokens // 2, num_tokens - 1):
+        cnt = int(valid_counts[row].item())
+        kv_sel = kv_flat[topk_indices[row, :cnt].long()].float()
+        probs = torch.softmax((q_full[row] @ kv_sel.T) * scale, dim=-1)
+        ref = probs @ kv_sel[:, :kv_lora_rank]
+        torch.testing.assert_close(out[row].float(), ref, rtol=1e-2, atol=1e-2)
 
 
 def test_flashinfer_sm120_hisparse_decode_uses_index_group(monkeypatch):

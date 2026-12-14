@@ -8,6 +8,7 @@ from typing import Any, ClassVar
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -215,6 +216,7 @@ class FlashAttnMLASparseImpl(SparseMLACommonImpl[FlashAttnMLASparseMetadata]):
             dtype=torch.int32,
             device=self.topk_indices_buffer.device,
         )
+        self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
         self.supports_quant_query_input = False
 
     def _forward_mqa_kernel(
@@ -233,20 +235,31 @@ class FlashAttnMLASparseImpl(SparseMLACommonImpl[FlashAttnMLASparseMetadata]):
         else:
             # ShardQ exchanges the absorbed query and RoPE columns together.
             q_nope = q[..., : self.kv_lora_rank]
-            q_rope = q[..., self.kv_lora_rank :]
+            q_rope = q[
+                ..., self.kv_lora_rank : self.kv_lora_rank + self.qk_rope_head_dim
+            ]
         kv_rows, _ = flat_kv_row_view(kv_cache, block_size)
 
-        cu_seqlens_q = self.cu_seqlens_q_buffer[: q_rope.shape[0] + 1]
-        v_cache = kv_rows[:, : self.kv_lora_rank].unsqueeze(1).unsqueeze(1)
-        if self.qk_rope_head_dim == 0:
-            # FA3's QV path requires the 64-wide Q/K specialization. For NoPE
-            # MLA, zero Q preserves QV-only attention scores while providing a
-            # valid TMA shape.
-            _FA3_QV_HEAD_DIM = 64
-            q_rope = q_nope.new_zeros(*q_nope.shape[:-1], _FA3_QV_HEAD_DIM)
-            k_cache = v_cache[..., :_FA3_QV_HEAD_DIM]
-        else:
-            k_cache = kv_rows[:, self.kv_lora_rank :].unsqueeze(1).unsqueeze(1)
+        num_tokens, num_heads, kv_lora_rank = q_nope.shape
+        max_seqlen_k = topk_indices.shape[1]
+        cu_seqlens_q = self.cu_seqlens_q_buffer[: num_tokens + 1]
+        # For NoPE MLA (qk_rope_head_dim == 0), zero-width q_rope/k_cache
+        # activate FA3's native OnlyQv specialization (skipping Q/K loads and
+        # the QK GEMM instead of materializing a 64-wide zero query).
+        v_cache = kv_rows[:, :kv_lora_rank].unsqueeze(1).unsqueeze(1)
+        k_cache = (
+            kv_rows[:, kv_lora_rank : kv_lora_rank + self.qk_rope_head_dim]
+            .unsqueeze(1)
+            .unsqueeze(1)
+        )
+        num_splits = _fa3_sparse_num_splits(
+            num_tokens=num_tokens,
+            num_heads=num_heads,
+            kv_lora_rank=kv_lora_rank,
+            max_seqlen_k=max_seqlen_k,
+            device=q_nope.device,
+            batch_invariant=getattr(self, "batch_invariant_enabled", False),
+        )
 
         out = flash_attn_varlen_func(
             q=q_rope,
@@ -255,14 +268,87 @@ class FlashAttnMLASparseImpl(SparseMLACommonImpl[FlashAttnMLASparseMetadata]):
             q_v=q_nope,
             max_seqlen_q=1,
             cu_seqlens_q=cu_seqlens_q,
-            max_seqlen_k=topk_indices.shape[1],
+            max_seqlen_k=max_seqlen_k,
             seqused_k=valid_counts,
             block_table=topk_indices,
             softmax_scale=self.scale,
             causal=True,
+            num_splits=num_splits,
             fa_version=3,
         )
         return out, None
+
+
+_FA3_PREPARE_VARLEN_MAX_BATCHES_1CTA = 992
+_FA3_MAX_SPLITS = 128
+
+
+@cache
+def _get_device_sm_count(device: torch.device) -> int:
+    if device.type != "cuda":
+        return 132
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+@cache
+def _fa3_sparse_num_splits_small_batch(
+    num_tokens: int,
+    num_heads: int,
+    kv_lora_rank: int,
+    max_seqlen_k: int,
+    num_sms: int,
+) -> int:
+    # Matches FA3 hopper/tile_size.h `tile_size_fwd_sm90` for d_rounded == 64
+    # on the q_v path (256 <= head_size_v <= 512) and hopper/heuristics.h
+    # `num_splits_heuristic`, using the true batch M-block count (`num_tokens`
+    # independent `seqlen_q = 1` rows) instead of FA3's varlen `batch = 1`
+    # worst-case overestimation.
+    k_block_m, k_block_n = (128, 96) if kv_lora_rank <= 256 else (64, 64)
+    num_m_blocks = (num_heads + k_block_m - 1) // k_block_m
+    total_mblocks = num_tokens * num_m_blocks
+    if total_mblocks >= 0.8 * num_sms:
+        return 1
+
+    num_n_blocks = (max_seqlen_k + k_block_n - 1) // k_block_n
+    if num_n_blocks <= 4:
+        return 1
+
+    max_splits = min(_FA3_MAX_SPLITS, num_sms, num_n_blocks)
+    max_efficiency = 0.0
+    efficiencies: list[float] = []
+    for s in range(1, max_splits + 1):
+        n_waves = float(total_mblocks * s) / num_sms
+        eff = n_waves / math.ceil(n_waves)
+        if eff > max_efficiency:
+            max_efficiency = eff
+        efficiencies.append(eff)
+    for s, eff in enumerate(efficiencies, start=1):
+        if eff >= 0.85 * max_efficiency:
+            return s
+    return 1
+
+
+def _fa3_sparse_num_splits(
+    *,
+    num_tokens: int,
+    num_heads: int,
+    kv_lora_rank: int,
+    max_seqlen_k: int,
+    device: torch.device,
+    batch_invariant: bool,
+) -> int:
+    if (
+        batch_invariant
+        or num_tokens <= 0
+        or num_tokens > _FA3_PREPARE_VARLEN_MAX_BATCHES_1CTA
+    ):
+        return 1
+    num_sms = _get_device_sm_count(device)
+    if num_sms <= 0:
+        return 1
+    return _fa3_sparse_num_splits_small_batch(
+        num_tokens, num_heads, kv_lora_rank, max_seqlen_k, num_sms
+    )
 
 
 def _fa4_cute_mla_available() -> str | None:
