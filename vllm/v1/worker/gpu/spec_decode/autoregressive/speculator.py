@@ -117,7 +117,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         return None
 
     def _configure_decode_metadata_update(self) -> None:
-        if self.num_speculative_steps == 1:
+        if self.speculative_config.resolved_drafter_num_speculative_tokens <= 1:
             self.supports_decode_metadata_update = False
             return
         super()._configure_decode_metadata_update()
@@ -162,7 +162,11 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         self.on_prefill_end(self.max_num_reqs)
 
         # Skip decode capture if verification is off or prefill produces the only draft.
-        if self.vllm_config.num_spec_tokens_for_verification <= 1:
+        max_draft_steps = min(
+            self.vllm_config.num_spec_tokens_for_verification,
+            self.speculative_config.resolved_drafter_num_speculative_tokens,
+        )
+        if max_draft_steps <= 1:
             return
 
         assert self.decode_cudagraph_manager is not None

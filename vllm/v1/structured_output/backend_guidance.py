@@ -324,6 +324,40 @@ class GuidanceGrammar(StructuredOutputGrammar):
         # This method may be not needed anymore? TODO
         self.ll_matcher.reset()
 
+    def supports_jump_forward(self) -> bool:
+        return hasattr(self.ll_matcher, "compute_ff_tokens")
+
+    def find_jump_forward_tokens(self, tokenizer: "TokenizerLike") -> list[int]:
+        if (
+            self.terminated
+            or self.ll_matcher.is_stopped()
+            or self.ll_matcher.is_error()
+        ):
+            return []
+        try:
+            tokens = list(self.ll_matcher.compute_ff_tokens())
+            if not tokens:
+                self.check_error()
+                return []
+            eos_token = self.ll_tokenizer.eos_token
+            if any(
+                isinstance(token, bool)
+                or not isinstance(token, int)
+                or token < 0
+                or token >= self.vocab_size
+                or token == eos_token
+                for token in tokens
+            ):
+                return []
+            validated = self.ll_matcher.validate_tokens(tokens)
+        except Exception:
+            self.check_error()
+            return []
+        self.check_error()
+        if validated != len(tokens):
+            return []
+        return tokens
+
 
 def serialize_guidance_grammar(
     request_type: StructuredOutputOptions,

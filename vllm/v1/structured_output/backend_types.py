@@ -94,6 +94,19 @@ class StructuredOutputGrammar(ABC):
     def reset(self):
         """Resets the state of the structured output grammar."""
 
+    def supports_jump_forward(self) -> bool:
+        """Whether this grammar supports deterministic forced-token lookup."""
+        return False
+
+    def find_jump_forward_tokens(self, tokenizer: "TokenizerLike") -> list[int]:
+        """Return canonical token IDs uniquely forced from the current state.
+
+        Must leave the grammar state unchanged. Returns an empty list if no
+        continuation is uniquely forced or if the canonical encoding is not
+        accepted by the grammar.
+        """
+        return []
+
 
 @dataclass
 class StructuredOutputBackend(ABC):
