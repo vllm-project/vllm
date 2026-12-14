@@ -16,7 +16,6 @@ class ExpertLoadModelState:
     current: torch.Tensor
     history_storage: torch.Tensor | None
     history_buffer: torch.Tensor | None
-    history: torch.Tensor | None
     active_width: int
 
 
@@ -91,7 +90,6 @@ class ExpertLoadState:
             current=current_buffer[:, :active_width],
             history_storage=history_storage,
             history_buffer=history_buffer,
-            history=history_buffer,
             active_width=active_width,
         )
         self.models.append(model_state)
@@ -124,7 +122,6 @@ class ExpertLoadState:
                 model_state.history_storage.zero_()
             model_state.history_storage = history_storage
             model_state.history_buffer = history_buffer
-        model_state.history = model_state.history_buffer
         model_state.active_width = width
 
     def advance_step(self) -> None:
@@ -176,8 +173,8 @@ class ExpertLoadState:
             if row is None:
                 raise RuntimeError("Expert-load history has no reclaimable slot")
             for model_state in self.models:
-                assert model_state.history is not None
-                model_state.history[row].copy_(model_state.current)
+                assert model_state.history_buffer is not None
+                model_state.history_buffer[row].copy_(model_state.current)
             if self.policy_eligibility is not None:
                 self.policy_eligibility[row] = policy_record
             if policy_record and self.policy_window_size:
@@ -205,8 +202,8 @@ class ExpertLoadState:
             trace_only_rows = self._trace_claims - self._policy_claims
             for model_state in self.models:
                 for row in trace_only_rows:
-                    assert model_state.history is not None
-                    model_state.history[row].zero_()
+                    assert model_state.history_buffer is not None
+                    model_state.history_buffer[row].zero_()
             if self.policy_eligibility is not None:
                 for row in trace_only_rows:
                     self.policy_eligibility[row] = False

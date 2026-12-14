@@ -134,6 +134,7 @@ def _make_runner(**overrides: Any) -> Any:
     runner.eplb = eplb.EPLBController(
         runner.parallel_config,
         runner.device,
+        runner.vllm_config.expert_load_stats_config,
     )
     runner.expert_load_stats = None
     runner.jit_warmup_registry = JitWarmupRegistry(runner.vllm_config)

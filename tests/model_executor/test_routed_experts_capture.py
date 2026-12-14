@@ -10,7 +10,9 @@ import torch
 from vllm.config import CUDAGraphMode, DeviceConfig, ModelConfig, VllmConfig
 from vllm.config.compilation import CompilationMode
 from vllm.config.expert_load import ExpertLoadStatsConfig
+from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb.eplb_state import EplbLayerState
+from vllm.distributed.expert_load import ExpertLoadState
 from vllm.forward_context import (
     BatchDescriptor,
     DPMetadata,
@@ -39,7 +41,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     MLAAttentionSpec,
 )
-from vllm.v1.worker.expert_load_stats import ExpertLoadStats
+from vllm.v1.worker.expert_load_stats import ExpertLoadStats, ExpertLoadStatsMetadata
 
 pytestmark = pytest.mark.cpu_test
 
@@ -239,14 +241,15 @@ def test_expert_load_binding_preserves_placement_and_capture(
     module.router.capture_fn = Mock()
     capture = module.router.capture_fn
     mapping = torch.tensor([2, 0, 3, 1])
-    expert_load_buffer = torch.zeros(1, 4, dtype=torch.int32)
+    load_owner = ExpertLoadState(torch.device("cpu"), history_size=0)
+    model_load_state = load_owner.add_model(1, 4)
     module.router.eplb_state = None
     if enable_eplb:
         eplb_state = EplbLayerState(
             logical_to_physical_map=mapping,
-            expert_load_buffer=expert_load_buffer,
             moe_layer_idx=0,
-            expert_load_view=expert_load_buffer[0],
+            expert_load_view=model_load_state.current[0],
+            expert_load_state=model_load_state,
         )
         module.router.eplb_state = eplb_state
     eplb_state = module.router.eplb_state
@@ -313,17 +316,34 @@ def test_expert_load_binding_preserves_placement_and_capture(
             eplb_config=EPLBConfig(log_balancedness_interval=1),
         ),
     )
+    config.model_config = SimpleNamespace(
+        model="capture-test",
+        get_num_experts=lambda: 4,
+        compile_factors=lambda: {},
+    )
+    map_metadata = ExpertLoadStatsMetadata(snapshot_capacity=0)
+    map_metadata.register_model(
+        hash_config_cached(config.model_config), None, 2, 2, 1, 4
+    )
     model = torch.nn.ModuleList([module] if has_moe else [])
     stats = ExpertLoadStats.create(
-        config, model, torch.device("cpu"), _registration_layout_agreed=True
+        config,
+        model,
+        torch.device("cpu"),
+        map_metadata_owner=map_metadata,
+        _registration_layout_agreed=True,
     )
     if collect:
         assert stats is not None
         if enable_eplb:
             assert module.router.expert_load_stats is None
             assert module.router.eplb_state is not None
+            assert module.router.eplb_state.expert_load_state is not None
             assert stats.shared_counts[0] is module.router.eplb_state.expert_load_view
-            assert stats.counts is module.router.eplb_state.expert_load_buffer
+            assert (
+                stats.counts
+                is module.router.eplb_state.expert_load_state.current_buffer
+            )
         else:
             assert module.router.expert_load_stats is not None
             assert (

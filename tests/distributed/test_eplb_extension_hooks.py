@@ -42,6 +42,7 @@ from vllm.distributed.eplb.policy_process import (
     EplbPolicyProcessError,
 )
 from vllm.distributed.eplb.rebalance_execute import AsyncEplbLayerResult, transfer_layer
+from vllm.distributed.expert_load import ExpertLoadState
 from vllm.distributed.parallel_state import get_ep_group, get_eplb_group
 from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform, PlatformEnum
@@ -246,15 +247,14 @@ class _State(EplbState):
 def _make_model_state(cpu_group, mapping):
     model = _ExpertModel()
     logical, replicas = compute_logical_maps(mapping, 4)
-    loads = torch.zeros(1, 4, dtype=torch.int64)
+    load_state = ExpertLoadState(mapping.device, 4).add_model(1, 4)
+    assert load_state.history_buffer is not None
     return _State.model_state_cls(
         physical_to_logical_map=mapping,
         physical_to_logical_map_buffer=mapping,
         logical_to_physical_map=logical,
         logical_replica_count=replicas,
-        expert_load_pass=loads,
-        expert_load_pass_buffer=loads,
-        expert_load_window=torch.zeros(4, 1, 4, dtype=torch.int64),
+        expert_load_state=load_state,
         last_expert_load=torch.ones(1, 4, dtype=torch.int64),
         model_name="expert-test",
         model=model,

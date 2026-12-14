@@ -42,6 +42,7 @@ from vllm.compilation.wrapper import (
 )
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.config.utils import hash_config_cached
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
     get_aux_output_connector,
@@ -146,6 +147,7 @@ from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import (
     EPLBController,
+    eplb_draft_model_name,
     finish_eplb_step_no_forward,
     step_eplb_after,
 )
@@ -649,6 +651,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             config_override=self.eplb.reporting_config,
             compatibility_mode=self.eplb.compatibility_reporting,
             map_metadata_owner=self.expert_load_stats_metadata,
+            defer_trace_collective=True,
         )
         if target_stats is not None:
             stats_trackers.append(target_stats)
@@ -660,36 +663,41 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.speculative_config is not None
             and not self.speculative_config.prefill_context_kv_only
         ):
-            draft_model = self.speculator.model
-            draft_moe = get_mixture_of_experts_model(draft_model)
             draft_config = self.speculative_config
-            if self.eplb.compatibility_reporting:
-                draft_eligible = (
-                    draft_moe is not None
-                    and draft_config is not None
-                    and draft_config.draft_model_config is not None
-                    and self.eplb.has_registered_model(draft_config.draft_model_config)
+            if (
+                self.eplb.compatibility_reporting
+                and draft_config.draft_model_config is not None
+                and self.eplb.state is not None
+            ):
+                draft_state = self.eplb.state.model_states.get(
+                    hash_config_cached(draft_config.draft_model_config)
                 )
-            else:
+                draft_model_name = eplb_draft_model_name(
+                    draft_config.draft_model_config
+                )
+                if (
+                    draft_state is not None
+                    and draft_state.model_name == draft_model_name
+                ):
+                    draft_model = draft_state.model
+                    draft_registration_attempted = True
+            elif self.eplb.stats_enabled:
+                draft_model = self.speculator.model
+                draft_moe = get_mixture_of_experts_model(draft_model)
                 draft_eligible = (
                     draft_moe is not None
-                    and draft_config is not None
                     and draft_config.draft_model_config is not None
                     and type(draft_config.speculator_config).supports_draft_eplb(
                         draft_config.draft_model_config
                     )
                 )
-            if (
-                draft_moe is not None
-                and not draft_eligible
-                and not self.eplb.compatibility_reporting
-            ):
-                logger.warning_once(
-                    "Skipping expert-load stats for the draft MoE model because "
-                    "its speculative method does not support draft EPLB."
-                )
-            elif draft_eligible:
-                draft_registration_attempted = True
+                if draft_moe is not None and not draft_eligible:
+                    logger.warning_once(
+                        "Skipping expert-load stats for the draft MoE model because "
+                        "its speculative method does not support draft EPLB."
+                    )
+                elif draft_eligible:
+                    draft_registration_attempted = True
 
         draft_stats = ExpertLoadStats.create_optional(
             self.vllm_config,
@@ -703,6 +711,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             config_override=self.eplb.reporting_config,
             compatibility_mode=self.eplb.compatibility_reporting,
             map_metadata_owner=self.expert_load_stats_metadata,
+            defer_trace_collective=True,
         )
         if isinstance(self.speculator, DraftModelSpeculator):
             self.speculator.set_expert_load_stats(draft_stats)
@@ -2749,7 +2758,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.expert_load_stats is not None:
             self.expert_load_stats.flush_trace_window(local_only=True)
             self.expert_load_stats.close(
-                wait_timeout=max(0.0, shutdown_deadline - time.monotonic())
+                wait_timeout=max(0.0, shutdown_deadline - time.monotonic()),
+                wait_for_summaries=False,
             )
             self.expert_load_stats = None
         self._summary_job_owner.wait_for_pending(shutdown_deadline)

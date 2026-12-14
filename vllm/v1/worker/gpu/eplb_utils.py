@@ -225,7 +225,6 @@ class EPLBController:
             self.state.stop_async_loop()
         self.state = None
         self.expert_load_state = expert_load_state
-        self.stats_metadata_owner = stats_metadata_owner
         self._has_registered_models = False
         if self.parallel_config.enable_eplb:
             trace_window_size = (
@@ -256,10 +255,6 @@ class EPLBController:
         self.stats_recording = False
         if self.state is not None:
             self.refresh_recording_gate()
-
-    @property
-    def history_step(self) -> int | None:
-        return self.state.expert_load_window_step if self.state is not None else None
 
     def has_registered_model(self, model_config: ModelConfig) -> bool:
         return (
@@ -369,8 +364,11 @@ class EPLBController:
             and self.stats_config.enabled
             and bool(self.stats_config.trace_output_dir)
         )
-        history_step = self.state.commit_load_step(
-            policy_record=policy_recording, stats_trace=stats_trace
+        assert self.expert_load_state is not None
+        history_step = self.expert_load_state.commit_step(
+            policy_record=policy_recording,
+            trace_record=stats_trace,
+            clear_current=False,
         )
         self._load_step_prepared = True
         self._load_step_clear = not skip_counter_clear and (

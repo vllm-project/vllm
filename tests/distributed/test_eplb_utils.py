@@ -94,18 +94,17 @@ def _make_model_state(
     ep_size: int = 1,
 ) -> EplbModelState:
     """Build a real EplbModelState for map-only tests."""
-    loads = torch.zeros_like(phy2log)
-    load_window = loads.unsqueeze(0)
+    load_owner = ExpertLoadState(phy2log.device, 1)
+    load_state = load_owner.add_model(
+        phy2log.shape[0],
+        phy2log.shape[1],
+        phy2log_storage.shape[1] if phy2log_storage is not None else None,
+    )
     map_commit_callback = None
     if map_metadata_owner is not None:
-        initial_maps = (
-            phy2log.detach().cpu().tolist()
-            if map_metadata_owner.snapshot_capacity > 1
-            else None
-        )
         map_metadata_owner.register_model(
             model_key,
-            initial_maps,
+            phy2log,
             ep_size,
             phy2log.shape[1] // ep_size,
             phy2log.shape[0],
@@ -113,11 +112,7 @@ def _make_model_state(
         )
 
         def map_commit_callback(layer, mapping):
-            rows = mapping.detach().cpu().tolist()
-            if layer is None:
-                map_metadata_owner.commit_model(model_key, rows)
-            else:
-                map_metadata_owner.commit_layer(model_key, layer, rows)
+            map_metadata_owner.publish_placement(model_key, layer, mapping)
 
     return EplbModelState(
         physical_to_logical_map=phy2log,
@@ -126,9 +121,7 @@ def _make_model_state(
         else phy2log_storage,
         logical_to_physical_map=log2phy,
         logical_replica_count=logcnt,
-        expert_load_pass=loads,
-        expert_load_pass_buffer=loads,
-        expert_load_window=load_window,
+        expert_load_state=load_state,
         map_commit_callback=map_commit_callback,
         last_expert_load=logcnt,
         model_name="map-test",
@@ -138,7 +131,6 @@ def _make_model_state(
         eplb_stats=None,
         device_index=None,
         communicator=MagicMock(),
-        expert_load_window_buffer=load_window,
     )
 
 
@@ -178,14 +170,14 @@ def test_shared_history_covers_policy_and_trace_windows():
         stats_metadata_owner=trace_metadata,
     )
 
-    assert no_trace_state.expert_load_policy_eligibility is None
+    assert no_trace_state.expert_load_state.policy_eligibility is None
     assert no_trace_state.stats_metadata_owner is no_trace_metadata
     assert no_trace_state.stats_metadata_owner.snapshot_capacity == 0
-    assert state.expert_load_history_size == state.expert_load_window_size + 6
+    assert state.expert_load_state.history_size == state.expert_load_window_size + 6
     assert state.stats_metadata_owner.snapshot_capacity == 3
-    assert state.expert_load_policy_eligibility is not None
-    assert state.expert_load_policy_eligibility.numel() == (
-        state.expert_load_history_size
+    assert state.expert_load_state.policy_eligibility is not None
+    assert state.expert_load_state.policy_eligibility.numel() == (
+        state.expert_load_state.history_size
     )
 
 
@@ -262,11 +254,10 @@ def test_elastic_eplb_releases_full_capacity_history_after_shrink(monkeypatch):
     gc.collect()
 
     assert history_storage_ref() is None
-    assert model_state.expert_load_storage is pass_storage
-    assert model_state.expert_load_pass_buffer.data_ptr() == pass_storage.data_ptr()
-    assert model_state.expert_load_window_buffer is not None
-    assert model_state.expert_load_window_buffer.shape == (4, 1, 2)
-    assert model_state.expert_load_window_buffer.data_ptr() != pass_storage.data_ptr()
+    assert load_state.storage is pass_storage
+    assert load_state.history_buffer is not None
+    assert load_state.history_buffer.shape == (4, 1, 2)
+    assert load_state.history_buffer.data_ptr() != pass_storage.data_ptr()
 
 
 def test_no_forward_trace_step_skips_counter_clear(monkeypatch):
@@ -324,8 +315,8 @@ def test_no_forward_trace_step_skips_counter_clear(monkeypatch):
 
     assert owner.clear_count == 0
     assert owner.history_step == 1
-    assert load_state.history is not None
-    assert not load_state.history[0].any()
+    assert load_state.history_buffer is not None
+    assert not load_state.history_buffer[0].any()
     assert owner.policy_eligibility is not None
     assert not owner.policy_eligibility[0]
 
@@ -368,12 +359,7 @@ def test_elastic_eplb_reconfigure_preserves_policy_history(monkeypatch):
         logcnt=torch.zeros(num_layers, 4, dtype=torch.long),
         model=_EplbTestModel(old_size, 0),
     )
-    model_state.expert_load_storage = storage
     model_state.expert_load_state = load_state
-    model_state.expert_load_pass_buffer = load_pass_buffer
-    model_state.expert_load_pass = load_pass_buffer[:, :old_size]
-    model_state.expert_load_window_buffer = load_window_buffer
-    model_state.expert_load_window = load_window_buffer[:, :, :old_size]
     map_metadata = ExpertLoadStatsMetadata(snapshot_capacity=3)
     map_metadata.register_model(
         "elastic",
@@ -408,9 +394,9 @@ def test_elastic_eplb_reconfigure_preserves_policy_history(monkeypatch):
         expert_load_state=owner,
         stats_metadata_owner=map_metadata,
     )
-    state.expert_load_window_step = 2
-    assert state.expert_load_history_size == history_size
-    assert state.expert_load_policy_eligibility is not None
+    state.expert_load_state.history_step = 2
+    assert state.expert_load_state.history_size == history_size
+    assert state.expert_load_state.policy_eligibility is not None
     model_config = _EplbTestModelConfig("elastic")
     state.model_states[hash_config_cached(model_config)] = model_state
     monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: _EplbTestGroup())
@@ -419,36 +405,40 @@ def test_elastic_eplb_reconfigure_preserves_policy_history(monkeypatch):
     map_metadata_model = map_metadata.get_model("elastic")
     assert map_metadata_model is not None
 
-    assert model_state.expert_load_pass.shape == (num_layers, new_size)
-    assert model_state.expert_load_window.shape == (
+    assert model_state.expert_load_state.current.shape == (num_layers, new_size)
+    assert model_state.expert_load_state.history_buffer is not None
+    assert model_state.expert_load_state.history_buffer.shape == (
         history_size,
         num_layers,
         new_size,
     )
     assert (
-        model_state.expert_load_pass.untyped_storage().data_ptr() == storage.data_ptr()
+        model_state.expert_load_state.current.untyped_storage().data_ptr()
+        == storage.data_ptr()
     )
     assert (
-        model_state.expert_load_window.untyped_storage().data_ptr()
-        == model_state.expert_load_window_buffer.data_ptr()
+        model_state.expert_load_state.history_buffer.untyped_storage().data_ptr()
+        == model_state.expert_load_state.history_storage.data_ptr()
     )
     assert not load_pass_buffer.any()
     assert not load_window_buffer.any()
-    assert not model_state.expert_load_pass.any()
+    assert not model_state.expert_load_state.current.any()
     expected_history = torch.zeros(
         (history_size, num_layers, new_size), dtype=torch.int32
     )
     for row, value in enumerate((1, 2, 3)):
         expected_history[row, :, :old_size].fill_(value)
-    torch.testing.assert_close(model_state.expert_load_window, expected_history)
+    torch.testing.assert_close(
+        model_state.expert_load_state.history_buffer, expected_history
+    )
     assert map_metadata_model.physical_slot_owners == (0, 0, 0, 1, 1, 1)
     assert map_metadata_model.map_generations == [0, 0]
     assert map_metadata_model.map_snapshots == [
         {0: (0, 1, 2, 3, -1, -1)},
         {0: (3, 2, 1, 0, -1, -1)},
     ]
-    assert state.expert_load_window_step == 2
-    assert state.expert_load_policy_eligibility.tolist() == [
+    assert state.expert_load_state.history_step == 2
+    assert state.expert_load_state.policy_eligibility.tolist() == [
         True,
         True,
         True,
@@ -892,18 +882,17 @@ def test_async_rearrangement_interval_starts_after_last_layer_commit(dist_init):
     model_state.model.expert_weights = [[] for _ in range(num_layers)]
     model_state.rebalanced = False
     model_state.pending_result = None
-    model_state.expert_load_pass = torch.zeros(
-        num_layers, num_experts, dtype=torch.int32, device=device
-    )
-    model_state.expert_load_window = torch.zeros(
-        interval, num_layers, num_experts, dtype=torch.int32, device=device
-    )
-
     state = EplbState(ParallelConfig(), device)
     state.is_async = True
     state.expert_load_window_size = interval
-    state.expert_load_history_size = interval
-    state.expert_load_policy_eligibility = torch.ones(interval, dtype=torch.bool)
+    state.expert_load_state.history_size = interval
+    state.expert_load_state.policy_window_size = interval
+    state.expert_load_state.policy_eligibility = torch.ones(interval, dtype=torch.bool)
+    model_state.expert_load_state = state.expert_load_state.add_model(
+        num_layers, num_experts
+    )
+    assert model_state.expert_load_state.history_buffer is not None
+    model_state.expert_load_state.history_buffer.fill_(0)
     state.expert_rearrangement_step_interval = interval
     state.expert_rearrangement_step = interval - 1
     state.model_states = {"m": model_state}
@@ -1129,7 +1118,8 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
     state.add_model(model, model_config)
     state.policy = _SwapMiddleExpertsPolicy()
     model_state = state.model_states[hash_config_cached(model_config)]
-    model_state.expert_load_window[0] = torch.tensor(layer_loads)
+    assert model_state.expert_load_state.history_buffer is not None
+    model_state.expert_load_state.history_buffer[0] = torch.tensor(layer_loads)
 
     state.rearrange()
 
@@ -1264,7 +1254,8 @@ def test_static_placement_never_records_or_moves(monkeypatch):
     assert model_state.expert_buffer == []
     assert not state.is_async
     # only rearrangement reads the load window: one step is kept
-    assert model_state.expert_load_window.shape[0] == 1
+    assert model_state.expert_load_state.history_buffer is not None
+    assert model_state.expert_load_state.history_buffer.shape[0] == 1
     rearranged = []
     monkeypatch.setattr(state, "rearrange", lambda **kw: rearranged.append(kw))
     state.step(is_profile=True)

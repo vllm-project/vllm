@@ -11,7 +11,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from tests.utils import multi_gpu_test
-from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
+from vllm.config import EPLBConfig, ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.expert_load import ExpertLoadStatsConfig
 from vllm.config.utils import hash_config_cached
 from vllm.distributed import (
@@ -243,6 +243,36 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
         with set_current_vllm_config(config):
             init_distributed_environment(local_rank=rank)
             ensure_model_parallel_initialized(world_size, 1)
+            compatibility_config = VllmConfig(
+                parallel_config=ParallelConfig(
+                    tensor_parallel_size=world_size,
+                    enable_expert_parallel=True,
+                    enable_eplb=True,
+                    is_moe_model=True,
+                    all2all_backend="allgather_reducescatter",
+                    eplb_config=EPLBConfig(log_balancedness=True),
+                )
+            )
+
+            def create_with_one_rank_failure(cls, *args, **kwargs):
+                if rank == 1:
+                    raise ValueError("injected compatibility registration failure")
+                return SimpleNamespace(close=lambda: None)
+
+            with patch.object(
+                ExpertLoadStats,
+                "_create",
+                classmethod(create_with_one_rank_failure),
+            ):
+                assert (
+                    ExpertLoadStats.create(
+                        compatibility_config,
+                        torch.nn.Module(),
+                        device,
+                        compatibility_mode=True,
+                    )
+                    is None
+                )
             assert not ExpertLoadStats.agree_optional_registration_attempt(
                 rank == 0, device, "draft"
             )
