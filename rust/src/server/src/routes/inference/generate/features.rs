@@ -115,26 +115,14 @@ impl MultiModalFeatures {
         })
     }
 
-    /// Whether some item has metadata but no kwargs, so that its embedding
-    /// has to come through the EC connector.
-    pub(crate) fn has_metadata_only_items(&self) -> bool {
-        let Some(mm_metadata) = &self.mm_metadata else {
-            return false;
-        };
-        mm_metadata.iter().any(|(modality, items)| {
-            let kwargs = self.kwargs_data.as_ref().and_then(|data| data.get(modality));
-            items.iter().enumerate().any(|(index, item)| {
-                item.is_some()
-                    && kwargs.and_then(|kwargs| kwargs.get(index)).is_none_or(Option::is_none)
-            })
-        })
-    }
-
     /// Rebuild the prepared features, ordered by placeholder offset.
     ///
     /// Every item must carry kwargs or metadata: the Rust frontend has no
     /// multimodal processor cache to resolve a missing item from. As in
-    /// Python, an item's metadata fields override its kwargs fields.
+    /// Python, an item's metadata fields override its kwargs fields. An item
+    /// without an encoder input is marked `is_metadata_only` whether it came
+    /// in `kwargs_data` or `mm_metadata`: its embedding has to come through
+    /// the EC connector or remote prefill KV.
     pub(crate) fn into_prepared(self) -> Result<MmFeatures, ApiError> {
         let Self {
             mm_hashes,
@@ -217,7 +205,7 @@ impl MultiModalFeatures {
                             Some("features"),
                         )
                     })?;
-                features.push(MmFeatureSpec {
+                let mut feature = MmFeatureSpec {
                     data: Some(data),
                     modality,
                     // Like Python, the hash also identifies the item.
@@ -228,7 +216,10 @@ impl MultiModalFeatures {
                         length: placeholder.length,
                         is_embed,
                     },
-                });
+                    is_metadata_only: false,
+                };
+                feature.is_metadata_only = !feature.has_encoder_input();
+                features.push(feature);
             }
         }
         features.sort_by_key(|feature| feature.mm_position.offset);
@@ -340,6 +331,7 @@ mod tests {
                 length,
                 is_embed: is_embed.map(|mask| WireTensor::from_bool(vec![length], mask).unwrap()),
             },
+            is_metadata_only: false,
         }
     }
 
@@ -459,13 +451,13 @@ mod tests {
         let features =
             MultiModalFeatures::from_prepared(prepared.clone(), MmPayload::Metadata).unwrap();
         assert_eq!(features.kwargs_data, None);
-        assert!(features.has_metadata_only_items());
 
         let decoded: MultiModalFeatures =
             serde_json::from_value(serde_json::to_value(&features).unwrap()).unwrap();
         let rebuilt = decoded.into_prepared().unwrap();
         let mut expected = prepared;
         expected[0].data.as_mut().unwrap().remove("pixel_values");
+        expected[0].is_metadata_only = true;
         assert_eq!(rebuilt, expected);
     }
 
@@ -475,7 +467,6 @@ mod tests {
         let features =
             MultiModalFeatures::from_prepared(prepared.clone(), MmPayload::Tensors).unwrap();
         assert!(features.mm_metadata.is_some());
-        assert!(!features.has_metadata_only_items());
         assert_eq!(features.into_prepared().unwrap(), prepared);
     }
 
@@ -498,9 +489,10 @@ mod tests {
         assert!(data.contains_key("pixel_values"));
     }
 
-    /// Like Python, a full item does not let another item skip the EC
-    /// requirement, while an item with neither kwargs nor metadata is not
-    /// metadata-only.
+    /// Like Python's `metadata_only_indices`, only the item without kwargs is
+    /// metadata-only, so a full item does not let another item skip the
+    /// transfer requirement; an item with neither kwargs nor metadata is not
+    /// metadata-only but cache-only, which is rejected.
     #[test]
     fn metadata_only_items_are_checked_per_item() {
         let mixed = |second_has_metadata: bool| {
@@ -515,11 +507,20 @@ mod tests {
                 features.mm_metadata.as_mut().unwrap().get_mut(&MmModality::Image).unwrap()[1] =
                     None;
             }
-            features.has_metadata_only_items()
+            features.into_prepared()
         };
 
-        assert!(mixed(true));
-        assert!(!mixed(false));
+        let flags = mixed(true)
+            .unwrap()
+            .iter()
+            .map(|feature| feature.is_metadata_only)
+            .collect::<Vec<_>>();
+        assert_eq!(flags, [false, true]);
+        let error = mixed(false).unwrap_err();
+        assert!(
+            error.to_error_response().error.message.contains("cache-only"),
+            "{error:?}"
+        );
     }
 
     /// A tensor reference is rejected rather than ignored, which would turn
