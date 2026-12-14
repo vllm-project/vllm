@@ -69,6 +69,7 @@ def admit_sync_external_hit(scheduler: Scheduler, request, num_tokens: int) -> N
     scheduler.connector.request_finished.return_value = (False, None)
     scheduler.connector.take_events.return_value = ()
     scheduler.connector.get_external_cache_hit_sources.return_value = None
+    scheduler.connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = ()
 
 
 def _structured_report(scheduler, r1, failed_block_idx=96, **overrides):
@@ -240,6 +241,7 @@ def test_report_for_async_transfer_takes_the_failure_promotion():
     scheduler.connector.request_finished.return_value = (False, None)
     scheduler.connector.take_events.return_value = ()
     scheduler.connector.get_external_cache_hit_sources.return_value = None
+    scheduler.connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = ()
     scheduler.connector.get_loaded_kv_cache_group_ids.return_value = ()
     out1 = scheduler.schedule()
     assert r1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
