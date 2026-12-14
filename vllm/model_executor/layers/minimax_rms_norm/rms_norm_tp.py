@@ -57,7 +57,7 @@ def _minimax_qk_var_kernel(
     `var[:, 1]` the k variance; both are the local-shard means, ready for
     the all-reduce that follows.
     """
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     base = qkv_ptr + token * row_stride
 
     q_acc = 0.0
@@ -101,7 +101,7 @@ def _minimax_rms_apply_kernel(
     mean-of-squares is folded into the `rsqrt` here rather than run as a
     separate elementwise pass over the `[num_tokens, 2]` variance tensor.
     """
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     base = qkv_ptr + token * row_stride
 
     q_inv = tl.rsqrt(tl.load(var_ptr + token * 2 + 0) / tp_world + eps)
