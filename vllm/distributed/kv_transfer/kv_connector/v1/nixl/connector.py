@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.config import KVTransferConfig, VllmConfig
+from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
@@ -178,6 +179,14 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         # Push producers keep the decoder's KV cache registration across its sleep.
         return False
+
+    @classmethod
+    def get_peer_hisparse_config(cls, vllm_config: VllmConfig) -> HiSparseConfig | None:
+        assert vllm_config.kv_transfer_config is not None
+        config = vllm_config.kv_transfer_config.get_from_extra_config(
+            "decoder_hisparse_config", None
+        )
+        return None if config is None else HiSparseConfig(**config)
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig):
