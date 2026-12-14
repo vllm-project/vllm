@@ -88,14 +88,16 @@ class _FusedLayers:
     def __init__(self, views: list[_LayerView], columns: list[int]) -> None:
         self.views = views
         self.aligned = all(view.pieces.data_ptr() % 16 == 0 for view in views)
+        # XPU addresses may exceed INT64_MAX. Preserve their bits while exposing
+        # the signed table expected by the kernel.
         self.layers = torch.tensor(
             [
                 [view.pieces.data_ptr(), view.first_slice, column]
                 for view, column in zip(views, columns)
             ],
-            dtype=torch.int64,
+            dtype=torch.uint64,
             device=views[0].pieces.device,
-        )
+        ).view(torch.int64)
 
     def accumulate(
         self,
