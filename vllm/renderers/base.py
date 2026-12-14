@@ -68,7 +68,7 @@ from .inputs import (
 )
 from .inputs.preprocess import extract_target_prompt
 from .params import ChatParams, TokenizeParams, merge_kwargs
-from .types import MultiModalRequestPolicy
+from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -76,7 +76,6 @@ if TYPE_CHECKING:
         ChatCompletionMessageParam,
         ConversationMessage,
     )
-    from vllm.renderers.types import ChatTemplateConfig
 
 logger = init_logger(__name__)
 
@@ -136,7 +135,7 @@ class BaseRenderer(ABC, Generic[_T]):
             tokenizer = copy.copy(tokenizer)
             self._prepare_tokenizer(tokenizer)
         self.tokenizer = tokenizer
-        self.chat_template_config: ChatTemplateConfig | None = None
+        self.chat_template_config = ChatTemplateConfig()
         self.mm_request_policy = MultiModalRequestPolicy()
 
         # Background multimodal warmup task (a future returned by
@@ -245,9 +244,9 @@ class BaseRenderer(ABC, Generic[_T]):
         if isinstance(self.tokenizer, HfTokenizer):
             maybe_make_thread_pool(self.tokenizer, pool_workers + 1)
 
-    def set_chat_template_config(self, config: "ChatTemplateConfig | None") -> None:
-        """Replace startup template defaults, or clear them with None."""
-        self.chat_template_config = config
+    def set_chat_template_config(self, config: ChatTemplateConfig | None) -> None:
+        """Replace startup template defaults, or reset them with None."""
+        self.chat_template_config = config or ChatTemplateConfig()
 
     def set_mm_request_policy(self, policy: MultiModalRequestPolicy) -> None:
         self.mm_request_policy = policy
@@ -577,6 +576,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
+            max_output_tokens=None if model_config.runner_type == "generate" else 0,
             do_lower_case=encoder_config.get("do_lower_case", False),
             add_special_tokens=True,
         )
@@ -592,6 +592,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
+            max_output_tokens=None if model_config.runner_type == "generate" else 0,
             do_lower_case=encoder_config.get("do_lower_case", False),
             add_special_tokens=False,
         )
@@ -1186,6 +1187,9 @@ class BaseRenderer(ABC, Generic[_T]):
 
         with set_default_torch_num_threads():
             mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
+
+        if skip_mm_cache:
+            mm_inputs["skip_mm_cache"] = True
 
         self.update_mm_cache_stats()
 
