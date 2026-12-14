@@ -43,6 +43,7 @@ from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
 )
+from vllm.v1.kv_offload.tiering.p2p import data as data_module
 from vllm.v1.kv_offload.tiering.p2p import manager as manager_module
 from vllm.v1.kv_offload.tiering.p2p.manager import (
     _RECONNECT_MAX_BACKOFF_S,
@@ -207,7 +208,7 @@ def _init_offloading_spec() -> SimpleNamespace:
 
 class TestInitHashSeed:
     def _build(self, monkeypatch) -> P2PSecondaryTierManager:
-        monkeypatch.setattr(manager_module, "NixlTransport", lambda *a, **k: object())
+        monkeypatch.setattr(data_module, "NixlTransport", lambda *a, **k: object())
         monkeypatch.setattr(manager_module, "ZmqTransport", lambda *a, **k: object())
         monkeypatch.setattr(
             manager_module.FileMapper,
@@ -251,7 +252,7 @@ class TestInitHashSeed:
 
 class TestBackpressureRejected:
     def _patch_transports(self, monkeypatch) -> None:
-        monkeypatch.setattr(manager_module, "NixlTransport", lambda *a, **k: object())
+        monkeypatch.setattr(data_module, "NixlTransport", lambda *a, **k: object())
         monkeypatch.setattr(manager_module, "ZmqTransport", lambda *a, **k: object())
         monkeypatch.setattr(
             manager_module.FileMapper,
@@ -2627,7 +2628,7 @@ class TestBindHostPortDefaults:
         )
         recorded: dict = {} if calls is None else calls
         monkeypatch.setattr(
-            manager_module,
+            data_module,
             "NixlTransport",
             lambda agent_name, *a, **k: (
                 recorded.update(nixl_name=agent_name) or SimpleNamespace()
@@ -3649,9 +3650,7 @@ def drain_peers(monkeypatch, drain_transports):
         manager_module, "ZmqTransport", lambda local_id, *_: controls[local_id]
     )
     transports = iter(drain_transports)
-    monkeypatch.setattr(
-        manager_module, "NixlTransport", lambda *_, **__: next(transports)
-    )
+    monkeypatch.setattr(data_module, "NixlTransport", lambda *_, **__: next(transports))
     spec = CPUOffloadingSpec(make_offloading_config())
     peers = [
         P2PSecondaryTierManager(

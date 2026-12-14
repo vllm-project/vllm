@@ -121,8 +121,10 @@ source paths alone do not establish that a child event reaches the publisher.
 | Filesystem / object-store offload tier | Optional `instance` or `shared` tier configuration |
 | Resource without an explicit declaration | Unknown; key omitted |
 
-With a `p2p` secondary tier, peers can fetch chunks from the publishing
-instance's primary CPU cache. Peer lookups determine which chunks can be fetched.
+P2P peers can fetch chunks from the publishing instance's primary CPU cache.
+The primary CPU scope is also omitted when a registered alias or `module_path`
+loads `P2PSecondaryTierManager` or a subclass. Peer lookups determine which
+chunks can be fetched.
 
 Resource declarations are retained internally in either publication mode. A
 filesystem path, bucket name, `CPU`/`STORAGE` medium, or `LOCAL`/`REMOTE` locality

@@ -83,6 +83,7 @@ from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
 )
+from vllm.v1.kv_offload.tiering.p2p.manager import P2PSecondaryTierManager
 
 logger = init_logger(__name__)
 
@@ -429,11 +430,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 )
                 self._scheduler_mmap = scheduler_mmap
 
-                # P2P peers can fetch chunks from the primary CPU cache.
-                has_p2p_tier = any(
-                    tier_config.get("type") == "p2p"
-                    for tier_config in self.secondary_tier_configs
-                )
                 primary_tier = CPUPrimaryTierOffloadingManager(
                     num_chunks=self.num_chunks,
                     cache_policy=self.eviction_policy,
@@ -441,7 +437,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     enable_events=self.kv_events_config.enable_kv_cache_events,
                     mmap_region=scheduler_mmap,
                     info=self.cpu_info,
-                    sharing_scope=None if has_p2p_tier else "instance",
                 )
 
                 # Create secondary tiers
@@ -456,6 +451,13 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                         i,
                         tier.tier_type,
                     )
+
+                # P2P peers can fetch chunks from the primary CPU cache.
+                if any(
+                    isinstance(tier, P2PSecondaryTierManager)
+                    for tier in secondary_tiers
+                ):
+                    primary_tier.sharing_scope = None
 
                 # Create TieringOffloadingManager. GPU↔CPU transfers use the inherited
                 # get_worker(). Secondary tier transfers are handled by the

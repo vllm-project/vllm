@@ -33,6 +33,7 @@ from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.tiering.manager import CPUPrimaryTierOffloadingManager
 from vllm.v1.kv_offload.tiering.p2p.data import nixl
+from vllm.v1.kv_offload.tiering.p2p.manager import P2PSecondaryTierManager
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 
@@ -346,12 +347,29 @@ def test_tiering_spec_passes_the_cpu_facts_to_the_primary_tier():
         manager.shutdown()
 
 
+class CustomP2PTier(P2PSecondaryTierManager):
+    pass
+
+
 @pytest.mark.parametrize(
     ("secondary_tiers", "expected_scope"),
     [
         pytest.param([], "instance", id="cpu-only"),
         pytest.param([{"type": "example"}], "instance", id="non-p2p"),
         pytest.param([{"type": "p2p", "host": "127.0.0.1", "port": 0}], None, id="p2p"),
+        pytest.param(
+            [
+                {"type": "example"},
+                {
+                    "type": CustomP2PTier.__name__,
+                    "module_path": __name__,
+                    "host": "127.0.0.1",
+                    "port": 0,
+                },
+            ],
+            None,
+            id="p2p-subclass-via-module-path",
+        ),
     ],
 )
 def test_primary_cpu_event_scope_with_secondary_tiers(

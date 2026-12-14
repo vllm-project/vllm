@@ -35,7 +35,6 @@ from vllm.v1.kv_offload.tiering.base import (
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.p2p.control import ControlTransport, ZmqTransport
-from vllm.v1.kv_offload.tiering.p2p.data import DataTransport, NixlTransport
 from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
 from vllm.v1.kv_offload.tiering.p2p.session.protocol import TYPE_KEY, DisconnectMsg
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -318,6 +317,9 @@ class P2PSecondaryTierManager(SecondaryTierManager):
                 number, or anything convertible to one.
 
         """
+        # Keep NIXL optional when the tiering spec only checks the manager type.
+        from vllm.v1.kv_offload.tiering.p2p.data import DataTransport, NixlTransport
+
         backpressure_detector = kwargs.pop("backpressure_detector", None)
         if backpressure_detector is not None:
             # The generic (store-latency) detector is unreliable for P2P: in
