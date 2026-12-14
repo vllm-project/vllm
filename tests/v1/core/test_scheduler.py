@@ -10922,6 +10922,25 @@ def test_diffusion_read_deferral_keeps_a_longer_pp_wait():
     assert read.next_decode_eligible_step == 7
 
 
+def test_defer_decode_skips_a_running_request_without_preempting_it():
+    scheduler = create_scheduler()
+    a, b = create_requests(num_requests=2, num_tokens=8, req_ids=["a", "b"])
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    output = scheduler.schedule()
+    _model_output(scheduler, output, [[1], [1]])
+    blocks = scheduler.kv_cache_manager.get_block_ids("a")
+
+    scheduler.defer_decode(a, 2)
+    for _ in range(2):
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {"b": 1}
+        _model_output(scheduler, output, [[1]])
+    assert scheduler.running == [a, b]
+    assert scheduler.kv_cache_manager.get_block_ids("a") == blocks
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 1, "b": 1}
+
+
 def _skip_drafts_per_step(
     num_requests: int, num_tokens: int, max_tokens: int, num_steps: int = 2
 ) -> list[bool]:

@@ -3733,6 +3733,15 @@ class Scheduler(SchedulerInterface):
         num_running, num_waiting = self.get_request_counts()
         return len(self.requests) > (num_running + num_waiting)
 
+    def defer_decode(self, request: Request, num_steps: int = 1) -> None:
+        """Skip decoding a running request in the next `num_steps` calls to
+        schedule(), keeping its KV blocks and its place in `self.running`.
+        Never shortens an existing wait, such as the PP decode cadence."""
+        # schedule() advances current_step before it checks eligibility.
+        request.next_decode_eligible_step = max(
+            request.next_decode_eligible_step, self.current_step + 1 + num_steps
+        )
+
     def _needs_no_more_steps(self, request: Request) -> bool:
         return (
             request.num_output_placeholders > 0
