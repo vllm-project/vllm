@@ -671,7 +671,9 @@ def _replace_tool_call_argument_embeds(
             )
         parser = tracker.create_parser()
         # Number markers in argument order, the order templates render them in.
-        for key in [key for key in values if key in embeds]:
+        for key in values:
+            if key not in embeds:
+                continue
             data = embeds[key]
             if not data or not isinstance(data, str):
                 raise VLLMValidationError(
