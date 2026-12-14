@@ -39,6 +39,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     make_offload_key,
 )
+from vllm.v1.kv_offload.region import KVRegion, RowSegment
 from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
     ClaimResult,
@@ -224,6 +225,7 @@ def _make_tier(
     control_ports: list[int] | None = None,
     data_parallel_rank_local: int | None = None,
     backpressure: dict[str, Any] | None = None,
+    extra_kv_regions: tuple[KVRegion, ...] = (),
 ) -> KVCRSecondaryTierManager:
     def make_control(_bind_host, bind_port, advertise_host):
         return _StubControlChannel(f"tcp://{advertise_host}:{int(bind_port)}")
@@ -267,7 +269,7 @@ def _make_tier(
                     data_parallel_rank_local=data_parallel_rank_local,
                 )
             ),
-            extra_kv_regions=(),
+            extra_kv_regions=extra_kv_regions,
             kv_events_config=SimpleNamespace(
                 enable_kv_cache_events=enable_kv_cache_events,
                 self_describing_kv_events=self_describing_kv_events,
@@ -763,3 +765,51 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, expected):
     tier.drain_jobs()
 
     assert list(tier.get_finished_jobs()) == [expected]
+
+
+def test_kvcr_tier_moves_layer_split_rows_as_labelled_pieces(monkeypatch):
+    """A HiSparse host pool row is one key whose pieces, one per layer, live in
+    separate slabs: each piece is registered and referenced under its own
+    label, in pools of its own size, next to the CPU primary tier's pool."""
+    kvcr = RecordingKVCR()
+    num_host_rows, page = 3, 8
+    host = np.zeros(2 * num_host_rows * page, dtype=np.uint8)
+    host_region = KVRegion(
+        memoryview(host),
+        num_host_rows,
+        (RowSegment(0, page, page), RowSegment(num_host_rows * page, page, page)),
+    )
+    tier = _make_tier(
+        monkeypatch, kvcr, secondary_g2_slots=2, extra_kv_regions=(host_region,)
+    )
+    host_pool = f"r1_{page}"
+
+    assert kvcr.config is not None
+    assert kvcr.config.pool_layouts == [("r0", 16), (host_pool, page)]
+    assert [
+        (r.label, r.addr - host.ctypes.data, r.stride, r.size, r.count)
+        for r in kvcr.backend_configs.framework_regions[1:]
+    ] == [
+        (f"{host_pool}:0", 0, page, page, num_host_rows),
+        (f"{host_pool}:1", num_host_rows * page, page, page, num_host_rows),
+    ]
+    local_dram = kvcr.backend_configs.local_dram
+    assert local_dram is not None
+    assert [(name, size) for name, _, size in local_dram.pools] == [
+        ("r0", 2 * 16),
+        (host_pool, 2 * 2 * page),
+    ]
+
+    # Rows 0-3 are the CPU primary tier's; row 5 is host row 1.
+    key = OffloadKey(b"host")
+    tier.submit_store(_store_job(1, ReqContext(req_id="req"), key, chunk_id=5))
+    _, stored = kvcr.deposit_calls[0]
+    agent = kvcr.nixl_agent_name
+    assert stored[key] == [
+        MemoryRef(end_point_name=agent, label=f"{host_pool}:0", element_index=1),
+        MemoryRef(end_point_name=agent, label=f"{host_pool}:1", element_index=1),
+    ]
+    tier.submit_load(_job(2, ReqContext(req_id="req"), key=key, chunk_id=2))
+    _, loaded, _ = kvcr.deliver_calls[0]
+    assert loaded[key] == [MemoryRef(end_point_name=agent, label="r0", element_index=2)]
+    tier.shutdown()

@@ -299,7 +299,9 @@ pool is the primary tier of the sparse-attention group's keys; the
 `OffloadingConnector` CPU tier stays the primary tier of the indexer. The host
 pool's `BlockPool` remains the only allocator and eviction policy of its
 pages, and the tiers address them in place through the host region, so no
-second CPU copy is made.
+second CPU copy is made. The `fs`, `obj`, `p2p` and `kvcr` tiers move a host
+block's per-layer pages as one chunk; KVCR registers each layer slab as a
+labelled piece of its own pool.
 
 - **Store.** Every host-page publication is written to the tiers, including
   the final pages a finished request publishes once their copies land (as a
