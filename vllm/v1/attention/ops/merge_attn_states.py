@@ -111,18 +111,52 @@ def merge_attn_states(
             When provided, output must be FP8 dtype.
 
     """
+    if output.ndim != 3 or prefix_output.ndim != 3 or suffix_output.ndim != 3:
+        raise ValueError(
+            "output, prefix_output, and suffix_output must be 3D tensors, "
+            f"got shapes {tuple(output.shape)}, {tuple(prefix_output.shape)}, "
+            f"and {tuple(suffix_output.shape)}"
+        )
+    if prefix_output.shape != output.shape or suffix_output.shape != output.shape:
+        raise ValueError(
+            "output, prefix_output, and suffix_output must have matching shapes, "
+            f"got {tuple(output.shape)}, {tuple(prefix_output.shape)}, "
+            f"and {tuple(suffix_output.shape)}"
+        )
+    if suffix_output.dtype != prefix_output.dtype:
+        raise ValueError(
+            f"suffix_output dtype ({suffix_output.dtype}) must match "
+            f"prefix_output dtype ({prefix_output.dtype})"
+        )
+
     # NOTE(DefTruth): Currently, custom merge_attn_states CUDA kernel
     # does not support FP8 dtype for inputs, fallback to use Triton kernel.
     # However, when output_scale is provided, the inputs are still BF16/FP16
     # and the output is FP8 — both CUDA and Triton support this.
     # FP8 output requires output_scale to be set.
-    if output.dtype not in (torch.float32, torch.half, torch.bfloat16):
-        assert output_scale is not None, (
-            f"output_scale is required when output is {output.dtype}"
+    if output_scale is None:
+        if output.dtype not in (torch.float32, torch.half, torch.bfloat16):
+            raise ValueError(f"output_scale is required when output is {output.dtype}")
+        if output.dtype != prefix_output.dtype:
+            raise ValueError(
+                f"output dtype ({output.dtype}) must match prefix_output dtype "
+                f"({prefix_output.dtype}) when output_scale is not set"
+            )
+    elif output.dtype not in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+        raise ValueError(
+            f"output must be FP8 when output_scale is provided, got {output.dtype}"
         )
 
-    def supported_dtypes(prefix: torch.Tensor) -> bool:
-        return prefix.dtype in [torch.float32, torch.half, torch.bfloat16]
+    def supported_dtypes(
+        out: torch.Tensor, prefix: torch.Tensor, suffix: torch.Tensor
+    ) -> bool:
+        if prefix.dtype not in (torch.float32, torch.half, torch.bfloat16):
+            return False
+        if suffix.dtype != prefix.dtype:
+            return False
+        if output_scale is not None:
+            return out.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        return out.dtype == prefix.dtype
 
     # NOTE(DefTruth): Currently, custom merge_attn_states CUDA
     # kernel load/store 128b(16 bytes) per memory issue within
@@ -162,7 +196,7 @@ def merge_attn_states(
 
     if (
         supported_platform()
-        and supported_dtypes(prefix_output)
+        and supported_dtypes(output, prefix_output, suffix_output)
         and supported_headdim_and_strides(output, prefix_output, suffix_output)
     ):
         from vllm._custom_ops import merge_attn_states

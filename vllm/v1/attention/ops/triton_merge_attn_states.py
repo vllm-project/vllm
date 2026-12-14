@@ -21,19 +21,48 @@ def merge_attn_states(
     prefill_tokens_with_context: int | None = None,
     output_scale: torch.Tensor | None = None,
 ) -> None:
+    if output.ndim != 3 or prefix_output.ndim != 3 or suffix_output.ndim != 3:
+        raise ValueError(
+            "output, prefix_output, and suffix_output must be 3D tensors, "
+            f"got shapes {tuple(output.shape)}, {tuple(prefix_output.shape)}, "
+            f"and {tuple(suffix_output.shape)}"
+        )
+    if prefix_output.shape != output.shape or suffix_output.shape != output.shape:
+        raise ValueError(
+            "output, prefix_output, and suffix_output must have matching shapes, "
+            f"got {tuple(output.shape)}, {tuple(prefix_output.shape)}, "
+            f"and {tuple(suffix_output.shape)}"
+        )
+    if suffix_output.dtype != prefix_output.dtype:
+        raise ValueError(
+            f"suffix_output dtype ({suffix_output.dtype}) must match "
+            f"prefix_output dtype ({prefix_output.dtype})"
+        )
+    if output_scale is None:
+        if output.dtype != prefix_output.dtype:
+            raise ValueError(
+                f"output dtype ({output.dtype}) must match prefix_output dtype "
+                f"({prefix_output.dtype}) when output_scale is not set"
+            )
+    elif output.dtype not in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+        raise ValueError(
+            f"output must be FP8 when output_scale is provided, got {output.dtype}"
+        )
+    if (
+        output.stride(2) != 1
+        or prefix_output.stride(2) != 1
+        or suffix_output.stride(2) != 1
+    ):
+        raise ValueError(
+            "merge_attn_states requires contiguous last dimension (stride(2) == 1), "
+            f"got output={output.stride(2)}, prefix={prefix_output.stride(2)}, "
+            f"suffix={suffix_output.stride(2)}"
+        )
+
     num_tokens = output.shape[0]
     num_query_heads = output.shape[1]
     head_size = output.shape[2]
     padded_head_size = triton.next_power_of_2(head_size)
-    assert (
-        output.stride(2) == 1
-        and prefix_output.stride(2) == 1
-        and suffix_output.stride(2) == 1
-    ), (
-        "merge_attn_states requires contiguous last dimension (stride(2) == 1), "
-        f"got output={output.stride(2)}, prefix={prefix_output.stride(2)}, "
-        f"suffix={suffix_output.stride(2)}"
-    )
     # Use actual token and head strides for output, prefix_output, and
     # suffix_output so non-contiguous views (e.g. head-sliced, token-sliced,
     # padded, or transposed buffers) are indexed safely without overwriting

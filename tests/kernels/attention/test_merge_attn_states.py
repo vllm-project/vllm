@@ -12,6 +12,9 @@ from vllm._custom_ops import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.ops.merge_attn_states import _merge_attn_states_torch
+from vllm.v1.attention.ops.merge_attn_states import (
+    merge_attn_states as merge_attn_states_dispatch,
+)
 from vllm.v1.attention.ops.triton_merge_attn_states import (
     merge_attn_states as merge_attn_states_triton,
 )
@@ -218,6 +221,55 @@ def test_merge_attn_states_strided_views(merge_fn, layout, output_dtype) -> None
         assert torch.all(sibling_guard == 7.0), (
             "merge_attn_states corrupted adjacent elements outside the target view"
         )
+
+
+@pytest.mark.parametrize(
+    "merge_fn",
+    [merge_attn_states_dispatch, merge_attn_states_native, merge_attn_states_triton],
+)
+@pytest.mark.parametrize(
+    "invalid_case",
+    [
+        "suffix_dtype_mismatch",
+        "output_dtype_mismatch",
+        "shape_mismatch",
+        "non_unit_last_stride",
+    ],
+)
+def test_merge_attn_states_invalid_inputs(merge_fn, invalid_case) -> None:
+    """Verify dtype, shape, and last-dimension stride mismatches are rejected."""
+    if merge_fn is merge_attn_states_native and not current_platform.is_cuda_alike():
+        pytest.skip("Native CUDA/ROCm validation checks require CUDA or ROCm.")
+
+    num_tokens, num_heads, head_size = 4, 2, 64
+    prefix_output = torch.randn(
+        num_tokens, num_heads, head_size, device=DEVICE, dtype=torch.bfloat16
+    )
+    suffix_output = torch.randn(
+        num_tokens, num_heads, head_size, device=DEVICE, dtype=torch.bfloat16
+    )
+    output = torch.empty(
+        num_tokens, num_heads, head_size, device=DEVICE, dtype=torch.bfloat16
+    )
+    prefix_lse = torch.randn(num_heads, num_tokens, device=DEVICE, dtype=torch.float32)
+    suffix_lse = torch.randn(num_heads, num_tokens, device=DEVICE, dtype=torch.float32)
+
+    if invalid_case == "suffix_dtype_mismatch":
+        suffix_output = suffix_output.to(torch.float16)
+    elif invalid_case == "output_dtype_mismatch":
+        output = output.to(torch.float16)
+    elif invalid_case == "shape_mismatch":
+        suffix_output = torch.randn(
+            num_tokens, num_heads + 1, head_size, device=DEVICE, dtype=torch.bfloat16
+        )
+    elif invalid_case == "non_unit_last_stride":
+        prefix_output = torch.randn(
+            num_tokens, num_heads, head_size * 2, device=DEVICE, dtype=torch.bfloat16
+        )[..., ::2]
+
+    expected_exc = RuntimeError if merge_fn is merge_attn_states_native else ValueError
+    with pytest.raises(expected_exc):
+        merge_fn(output, prefix_output, prefix_lse, suffix_output, suffix_lse)
 
 
 def generate_markdown_table():

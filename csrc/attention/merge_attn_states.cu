@@ -373,6 +373,21 @@ void merge_attn_states(
     const torch::stable::Tensor& suffix_lse,
     const std::optional<int64_t> prefill_tokens_with_context,
     const std::optional<torch::stable::Tensor>& output_scale) {
+  STD_TORCH_CHECK(
+      output.dim() == 3 && prefix_output.dim() == 3 && suffix_output.dim() == 3,
+      "output, prefix_output, and suffix_output must be 3D tensors");
+  STD_TORCH_CHECK(prefix_output.size(0) == output.size(0) &&
+                      prefix_output.size(1) == output.size(1) &&
+                      prefix_output.size(2) == output.size(2) &&
+                      suffix_output.size(0) == output.size(0) &&
+                      suffix_output.size(1) == output.size(1) &&
+                      suffix_output.size(2) == output.size(2),
+                  "output, prefix_output, and suffix_output must have matching "
+                  "shapes");
+  STD_TORCH_CHECK(suffix_output.scalar_type() == prefix_output.scalar_type(),
+                  "suffix_output dtype (", suffix_output.scalar_type(),
+                  ") must match prefix_output dtype (",
+                  prefix_output.scalar_type(), ")");
   if (output_scale.has_value()) {
     STD_TORCH_CHECK(
         output.scalar_type() == torch::headeronly::ScalarType::Float8_e4m3fn ||
