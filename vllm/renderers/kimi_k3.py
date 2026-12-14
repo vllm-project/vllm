@@ -92,10 +92,10 @@ def _k3_text_parts(content: list[Any]) -> list[dict[str, str]] | None:
 
 
 def _drop_k3_tool_nulls(tools: list[Any]) -> list[Any]:
-    """Drop ``None`` fields of each tool and of its function.
+    """Drop `None` fields of each tool and of its function.
 
-    ``model_dump()`` keeps them, and the encoder would render a missing
-    description as ``"description": null``. ``parameters`` is left as sent.
+    `model_dump()` keeps them, and the encoder would render a missing
+    description as `"description": null`. `parameters` is left as sent.
     """
     cleaned = []
     for tool in tools:
