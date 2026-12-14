@@ -374,15 +374,15 @@ def block_scales(packed: torch.Tensor, n: int, k: int) -> torch.Tensor:
 def uses_ue8m0_activation(projection) -> bool:
     """Match the stock FP8 linear kernel at the small batches these GEMVs use."""
     from vllm import envs
-    from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
-        FlashInferFp8BlockScaledMMKernel,
-        FlashInferFp8DeepGEMMDynamicBlockScaledKernel,
+    from vllm.model_executor.kernels.linear.fp8.flashinfer import (
+        FlashInferFp8BlockLinearKernel,
+        FlashInferFp8DeepGemmDynamicBlockLinearKernel,
     )
     from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
 
     kernel = getattr(projection.quant_method, "fp8_linear", None)
-    if isinstance(kernel, FlashInferFp8BlockScaledMMKernel) or (
-        isinstance(kernel, FlashInferFp8DeepGEMMDynamicBlockScaledKernel)
+    if isinstance(kernel, FlashInferFp8BlockLinearKernel) or (
+        isinstance(kernel, FlashInferFp8DeepGemmDynamicBlockLinearKernel)
         and not envs.VLLM_BATCH_INVARIANT
     ):
         return False

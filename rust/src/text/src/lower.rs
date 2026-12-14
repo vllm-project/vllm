@@ -19,7 +19,7 @@ use vllm_engine_core_client::protocol::sampling::{
 use vllm_engine_core_client::protocol::structured_outputs::{
     EngineCoreStructuredOutputsParams, StructuredOutputBackend,
 };
-use vllm_llm::GenerateRequest;
+use vllm_llm::{GenerateRequest, StopStrings};
 use vllm_tokenizer::Tokenizer;
 
 use crate::backend::{DefaultMaxTokens, SamplingHints, SamplingLimits};
@@ -109,6 +109,15 @@ pub fn lower_text_request(
         lora_request: request.lora_request.clone(),
         arrival_time: request.arrival_time,
         trace_headers: None,
+        stop_strings: request
+            .decode_options
+            .stop_strings
+            .clone()
+            .filter(|strings| !strings.is_empty())
+            .map(|strings| StopStrings {
+                strings,
+                skip_special_tokens: request.decode_options.skip_special_tokens,
+            }),
     };
 
     Ok(PreparedTextRequest {

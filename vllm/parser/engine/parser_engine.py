@@ -478,13 +478,14 @@ class ParserEngine(Parser):
                 streamable.add(key)
         return streamable
 
-    def _fix_arg_types(self, args_json: str, func_name: str) -> str:
+    def _fix_arg_types(self, args_json: str, func_name: str, streamed: str = "") -> str:
         """Correct parameter types using the tool schema.
 
         String values are coerced via `coerce_to_schema_type`.
         Nested objects and arrays are recursed into when the schema
         defines `properties` or `items`.  Without a schema, values
-        stay as strings.
+        stay as strings.  *args_json* is kept when the corrected JSON would
+        rewrite `streamed`, the JSON already sent for this call.
         """
         if not self._tools or not func_name:
             return args_json
@@ -502,7 +503,9 @@ class ParserEngine(Parser):
         _, changed = self._coerce_dict(args, properties)
 
         if changed:
-            return json.dumps(args, ensure_ascii=False)
+            fixed = json.dumps(args, ensure_ascii=False)
+            if fixed.startswith(streamed):
+                return fixed
         return args_json
 
     def _is_valid_tool_name(self, name: str) -> bool:
@@ -1174,7 +1177,9 @@ class ParserEngine(Parser):
             return None
 
         if slot.name:
-            current_json = self._fix_arg_types(current_json, slot.name)
+            current_json = self._fix_arg_types(
+                current_json, slot.name, slot.streamed_json
+            )
 
         prev = slot.streamed_json
         safe_json, value_streams = self._safe_arg_prefix(current_json, slot.string_keys)
@@ -1210,7 +1215,7 @@ class ParserEngine(Parser):
             return None
 
         if final_json:
-            final_json = self._fix_arg_types(final_json, slot.name)
+            final_json = self._fix_arg_types(final_json, slot.name, slot.streamed_json)
 
         prev = slot.streamed_json
         if final_json and len(final_json) > len(prev):

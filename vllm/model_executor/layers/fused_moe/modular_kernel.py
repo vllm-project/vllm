@@ -161,6 +161,8 @@ class ExpertTokensMetadata:
     # local->global expert-id offset, set when globalization is deferred to the
     # experts' fused align kernel.
     rank_expert_offset: int | None = None
+    expert_input_alignment: int | None = None
+    """Alignment of input rows already grouped by expert, including padding."""
 
     @staticmethod
     def make_from_list(
@@ -232,6 +234,17 @@ PrepareMonolithicResultType = tuple[
 ]
 
 ReceiverType = Callable[[], PrepareResultType]
+
+# (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias) returned by
+# `prepare_mxfp4_weights`. Triton backends return `PrecisionConfig` scales.
+Mxfp4MoEWeights = tuple[
+    torch.Tensor,
+    torch.Tensor,
+    Any,
+    Any,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]
 
 ################################################################################
 # Prepare/Finalize
@@ -611,6 +624,10 @@ class FusedMoEExperts(ABC):
     # `prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, w13_input_scale,
     # w2_input_scale) -> (w13, w2, w13_scale, w2_scale)` as a static method.
     # It is optional: without it, the loaded weights are used as is.
+    # Experts that run MXFP4 weights must define `prepare_mxfp4_weights(layer,
+    # w13, w2, w13_scale, w2_scale, w13_bias, w2_bias, activation_key) ->
+    # Mxfp4MoEWeights`. `activation_key` is the activation the experts run.
+    # Anything else they need comes from `layer.moe_config`.
 
     # Tensors this object allocates that its kernels read.
     kept_constants: tuple[str, ...] = ()
@@ -709,6 +726,18 @@ class FusedMoEExperts(ABC):
             return False, _make_reason("hash routing")
         elif moe_config.require_decomposed_backend and cls.is_monolithic():
             return False, _make_reason("routes adjusted after routing")
+        elif (
+            moe_config.require_partial_expert_execution
+            and cls.is_monolithic()
+            and not cls.supports_partial_expert_execution(moe_config)
+        ):
+            return False, _make_reason("partial expert execution")
+        elif (
+            moe_config.require_routing_replay_capture
+            and cls.is_monolithic()
+            and not cls.supports_routing_replay_capture()
+        ):
+            return False, _make_reason("routing replay capture")
         elif not cls._supports_routing_method(
             moe_config.routing_method, weight_key, executed_key
         ):
@@ -735,6 +764,26 @@ class FusedMoEExperts(ABC):
         ):
             return False, reason
         return True, None
+
+    @staticmethod
+    def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
+        """Whether monolithic routing can execute only a local expert range.
+
+        Route over `global_num_experts`, but access weights/scales only for
+        the configured local range. Selected experts outside that range add
+        zero without changing the original routing weights. An entirely
+        nonlocal selection must produce zero output, without dummy weights.
+        """
+        return False
+
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
+        """Whether the kernel can capture its selected logical expert IDs.
+
+        Monolithic kernels exposing `routing_replay_out` should override.
+        Captured IDs must include selections outside the local expert range.
+        """
+        return False
 
     @staticmethod
     @abstractmethod
@@ -1165,14 +1214,6 @@ class FusedMoEExpertsMonolithic(FusedMoEExperts):
     def is_monolithic() -> bool:
         return True
 
-    def supports_routing_replay_capture(self) -> bool:
-        """Whether this expert supports routing replay capture.
-
-        Subclasses backed by a kernel that exposes routed expert IDs
-        (e.g. FlashInfer's `routing_replay_out`) should override.
-        """
-        return False
-
     def supports_precomputed_routing(self) -> bool:
         """Whether `apply_precomputed_routing` is implemented."""
         return False
@@ -1253,22 +1294,30 @@ class FusedMoEKernelModularImpl:
 
         # The naive DP dispatch may send MXFP4 rows quantized before its
         # all-gather to AITER's fused MoE when it quantizes its input to MXFP4
-        # itself; other experts get the BF16 rows.
-        if current_platform.is_rocm() and hasattr(
-            prepare_finalize, "mxfp4_dispatch_tokens"
+        # itself, for models that allow it; other experts and models get the
+        # BF16 rows.
+        from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
+            MoEPrepareAndFinalizeNaiveDPEPModular,
+        )
+
+        if current_platform.is_rocm() and isinstance(
+            prepare_finalize, MoEPrepareAndFinalizeNaiveDPEPModular
         ):
             from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
                 AiterExperts,
                 mxfp4_dispatch_token_window,
             )
 
-            prepare_finalize.mxfp4_dispatch_tokens = (
+            window = (
                 mxfp4_dispatch_token_window(
                     fused_experts.quant_config, fused_experts.moe_config
                 )
                 if isinstance(fused_experts, AiterExperts)
+                and fused_experts.moe_config.allow_mxfp4_dispatch
                 else None
             )
+            prepare_finalize.mxfp4_dispatch = window is not None
+            prepare_finalize.mxfp4_dispatch_tokens = window
 
         self.shared_experts: SharedExperts | None = None
         moe_parallel_config = fused_experts.moe_config.moe_parallel_config

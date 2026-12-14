@@ -97,6 +97,10 @@ class KVConnectorTransferResults:
     finished_sending: set[str] = field(default_factory=set)
     finished_recving: set[str] = field(default_factory=set)
     failed_recving: set[str] = field(default_factory=set)
+    kv_checksums: dict[str, bytes] = field(default_factory=dict)
+    """Producer KV checksums of loads, reported once on receipt (before or
+    with the load's `finished_recving`), by connectors that carry them in
+    their own messages (see `SchedulerOutput.kv_checksums_to_send`)."""
 
 
 class SupportsHMA(ABC):
@@ -414,7 +418,10 @@ class KVConnectorBase_V1(ABC):
 
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata):
         """Handle preempted requests or evicted blocks BEFORE they are overwritten.
-        Needed for connectors which use async saves (e.g., OffloadingConnector)
+
+        The model runner calls this before updating request state, including
+        steps with no scheduled tokens. Connectors with asynchronous saves must
+        ensure their reads complete before page reuse.
         """
         return
 
@@ -493,11 +500,14 @@ class KVConnectorBase_V1(ABC):
         to track which workers are done.
 
         Returns:
-            ids of requests that have finished asynchronous transfer
-            (requests that previously returned True from request_finished()),
-            tuple of (sending/saving ids, recving/loading ids).
-            The finished saves/sends req ids must belong to a set provided in a
-            call to this method (this call or a prior one).
+            ids of requests that have finished asynchronous transfer,
+            tuple of (sending/saving ids, recving/loading ids). Report each
+            completed send only once per worker. Normally these requests
+            previously returned True from request_finished() and their ids were
+            provided in this call or a prior one. A connector reporting sends
+            earlier must defer their release in update_connector_output() until
+            request_finished() and discard completions for requests whose blocks
+            have already been freed.
 
         """
         return None, None

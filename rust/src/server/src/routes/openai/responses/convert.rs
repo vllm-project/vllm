@@ -41,7 +41,7 @@ use crate::routes::openai::utils::types::{
 };
 use crate::utils::{
     ResolvedRequestContext, convert_logit_bias, merge_ec_transfer_params, merge_kv_transfer_params,
-    resolve_session_id,
+    resolve_session_id, strip_system_billing_headers,
 };
 
 /// Response payload metadata echoed back on the final response object and
@@ -408,7 +408,9 @@ fn convert_input(
     if let Some(instructions) = instructions
         && !instructions.is_empty()
     {
-        messages.push(ChatMessage::system(instructions.clone()));
+        let mut instructions = ChatContent::Text(instructions.clone());
+        strip_system_billing_headers(&mut instructions);
+        messages.push(ChatMessage::system(instructions));
     }
 
     let items = match input {
@@ -429,9 +431,12 @@ fn convert_input(
                 | ResponseInputRole::Developer
                 | ResponseInputRole::User) => {
                     assistant.flush(&mut messages);
-                    let content = convert_content_parts(message.content)?;
+                    let mut content = convert_content_parts(message.content)?;
                     messages.push(match role {
-                        ResponseInputRole::System => ChatMessage::system(content),
+                        ResponseInputRole::System => {
+                            strip_system_billing_headers(&mut content);
+                            ChatMessage::system(content)
+                        }
                         ResponseInputRole::Developer => ChatMessage::developer(content, None),
                         _ => ChatMessage::user(content),
                     });

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
 
 from openai.types.responses import ResponseFunctionToolCall
 
@@ -11,6 +12,9 @@ from vllm.entrypoints.openai.responses.protocol import (
     ResponsesRequest,
 )
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
+
+if TYPE_CHECKING:
+    from vllm.parser.engine.parser_engine_config import ArgValueExtender
 
 
 def count_tool_calls(tool_calls: object) -> int:
@@ -148,3 +152,65 @@ def extract_json_member_object(raw: str, key: str) -> str | None:
         elif ch in "}]":
             depth -= 1
     return None
+
+
+def json_member_value_extender(raw_args: str, key: str) -> "ArgValueExtender | None":
+    """Extend the open trailing value of the `key` object until it closes.
+
+    For an `arg_converter` that returns the verbatim span of `key` from
+    `extract_json_member_object`: while the last member value is open every
+    delta appends to the converted JSON as is, so a string streams it and other
+    values are held by the engine without re-running the converter. Returns
+    None before the value starts, so the converter decides whether a string
+    value may stream.
+    """
+    span = extract_json_member_object(raw_args, key)
+    if span is None:
+        return None
+    depth = 0
+    in_string = escape = in_value = False
+    for ch in span:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        elif depth == 1 and ch in ":,":
+            in_value = ch == ":"
+    if depth < 1 or not in_value or span[-1] in ": \t\r\n":
+        return None
+    is_string = in_string and depth == 1
+
+    def extend(delta: str) -> str | None:
+        nonlocal depth, in_string, escape
+        for ch in delta:
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                    if is_string:
+                        return None
+            elif ch == '"':
+                in_string = True
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth <= 1:
+                    return None
+            elif depth == 1 and ch in ", \t\r\n":
+                return None
+        return delta
+
+    return extend

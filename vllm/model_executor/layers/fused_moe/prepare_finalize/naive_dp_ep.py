@@ -136,8 +136,10 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         self._lora_context = None
         # Set by the modular kernel when the experts are AITER's fused MoE and
         # quantize their input to MXFP4, the only experts that take MXFP4 rows
-        # quantized before the all-gather: the dispatched token counts
-        # (exclusive min, inclusive max) for which they do.
+        # quantized before the all-gather, and the model allows it: whether
+        # they do, and the dispatched token counts (exclusive min, inclusive
+        # max) for which they do.
+        self.mxfp4_dispatch = False
         self.mxfp4_dispatch_tokens: tuple[int, int] | None = None
 
     def set_lora_context(self, ctx) -> None:
@@ -232,7 +234,8 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
 
         mxfp4_dtypes: tuple[torch.dtype, torch.dtype] | None = None
         if (
-            self.mxfp4_dispatch_tokens is not None
+            self.mxfp4_dispatch
+            and self.mxfp4_dispatch_tokens is not None
             and self._lora_context is None
             and _use_mxfp4_dispatch(a1, defer_input_quant, self.mxfp4_dispatch_tokens)
         ):

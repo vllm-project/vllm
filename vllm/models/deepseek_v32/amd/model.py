@@ -94,6 +94,12 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
                 prefix=f"{prefix}.mlp",
             )
             moe_cfg = self.mlp.experts.moe_config
+            # The MXFP4 naive DP dispatch is validated on GLM-5.x only. Checks
+            # the target model, as the MTP draft config is renamed to
+            # deepseek_mtp.
+            moe_cfg.allow_mxfp4_dispatch = (
+                vllm_config.model_config.hf_config.model_type == "glm_moe_dsa"
+            )
             pc = moe_cfg.moe_parallel_config
             # Validated on MoRI only. DeepEP, pplx and the other combines
             # keep the previous always-skip behavior.
@@ -308,6 +314,7 @@ class DeepseekV32Model(torch.nn.Module):
                     continue
                 param = params_dict[name]
                 param.weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(name)
                 break
             else:
                 is_expert_weight = False
@@ -370,10 +377,7 @@ class DeepseekV32Model(torch.nn.Module):
                             return_success=True,
                         )
                         if success:
-                            if not is_fusion_moe_shared_experts_layer:
-                                name = name_mapped
-                            else:
-                                loaded_params.add(name_mapped)
+                            loaded_params.add(name_mapped)
                             break
                     else:
                         if is_expert_weight:
@@ -388,8 +392,7 @@ class DeepseekV32Model(torch.nn.Module):
                         param = params_dict[name]
                         loader = getattr(param, "weight_loader", default_weight_loader)
                         loader(param, loaded_weight)
-            if name is not None and not is_fusion_moe_shared_experts_layer:
-                loaded_params.add(name)
+                        loaded_params.add(name)
         return loaded_params
 
 

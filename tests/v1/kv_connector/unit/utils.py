@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from itertools import count
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import MagicMock, Mock, patch
 
@@ -34,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorWorkerMetadata,
+    SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (  # noqa
     ExampleConnector,
@@ -43,6 +45,7 @@ from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.platforms import current_platform
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -64,6 +67,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     ManagerConfig,
     MultiComponentSpec,
+    group_kernel_blocks,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -434,6 +438,99 @@ class ExportsKVCacheTestConnector(ExampleConnector):
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
         return KVCacheAccess.EXPORTS_FD
+
+
+@dataclass
+class DeferredReadMetadata(KVConnectorMetadata):
+    snapshot_blocks: list[int]
+    reads_to_finish: list[int]
+    checks_page_zeroing: bool
+
+
+class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
+    """Test storage that reads released KV only when its blocks are reused."""
+
+    def __init__(self, vllm_config, role, kv_cache_config):
+        super().__init__(vllm_config, role, kv_cache_config)
+        assert kv_cache_config.needs_kv_cache_zeroing
+        self.group_id, group = next(
+            (i, group)
+            for i, group in enumerate(kv_cache_config.kv_cache_groups)
+            if group.manager_cls is FullAttentionManager
+        )
+        self.layer_name = group.layer_names[0]
+        self.result_path = Path(
+            self._kv_transfer_config.kv_connector_extra_config["result_path"]
+        )
+        self.snapshots: dict[int, torch.Tensor] = {}
+        self.pending_reads: set[int] = set()
+
+    def register_kv_caches(self, kv_caches):
+        self.cache = group_kernel_blocks(
+            kv_caches[self.layer_name], self._kv_cache_config.num_blocks
+        )
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        return 0, False
+
+    def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        pass
+
+    def request_finished_all_groups(self, request, block_ids):
+        self.pending_reads.update(block_ids[self.group_id])
+        return False, None
+
+    def build_connector_meta(self, scheduler_output):
+        new_requests = scheduler_output.scheduled_new_reqs
+        # Any cache group can be the next owner of a released physical block.
+        reused = self.pending_reads.intersection(
+            block_id
+            for request in new_requests
+            for group_blocks in request.block_ids
+            for block_id in group_blocks
+        )
+        self.pending_reads.difference_update(reused)
+        return DeferredReadMetadata(
+            snapshot_blocks=[
+                block_id
+                for request in new_requests
+                for block_id in request.block_ids[self.group_id]
+            ],
+            reads_to_finish=sorted(reused),
+            checks_page_zeroing=not reused.isdisjoint(
+                scheduler_output.new_block_ids_to_zero or ()
+            ),
+        )
+
+    def start_load_kv(self, forward_context, **kwargs):
+        pass
+
+    def wait_for_layer_load(self, layer_name):
+        pass
+
+    def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
+        pass
+
+    def wait_for_save(self):
+        metadata = self._get_connector_metadata()
+        assert isinstance(metadata, DeferredReadMetadata)
+        with gpu_sync_allowed():
+            for block_id in metadata.snapshot_blocks:
+                # The reference is an oracle, not the deferred read's source.
+                self.snapshots[block_id] = (
+                    self.cache[block_id].contiguous().view(torch.uint8).cpu().clone()
+                )
+
+    def handle_preemptions(self, kv_connector_metadata):
+        assert isinstance(kv_connector_metadata, DeferredReadMetadata)
+        with gpu_sync_allowed():
+            for block_id in kv_connector_metadata.reads_to_finish:
+                expected = self.snapshots.pop(block_id)
+                actual = self.cache[block_id].contiguous().view(torch.uint8).cpu()
+                assert expected.any(), "the reference must contain computed KV"
+                assert torch.equal(actual, expected), "pending KV read corrupted"
+        if kv_connector_metadata.checks_page_zeroing:
+            self.result_path.touch()
 
 
 class TestExampleConnector(ExampleConnector):
