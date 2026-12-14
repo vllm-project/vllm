@@ -65,7 +65,7 @@ class _Renderer:
 class _VllmConfig:
     watermark_config = WatermarkConfig(key=42)
     speculative_config = None
-    model_config = SimpleNamespace(is_diffusion=False)
+    model_config = SimpleNamespace(is_diffusion=False, logprobs_mode="raw_logprobs")
 
     def _check_supports_watermarking(self, params: BeamSearchParams) -> bool:
         return VllmConfig._check_supports_watermarking(cast(VllmConfig, self), params)
@@ -745,6 +745,7 @@ def test_beam_allowlist_rejects_unsupported_requests(case):
         speculative_config=object() if case == "spec" else None,
         model_config=SimpleNamespace(
             is_diffusion=case == "diffusion",
+            logprobs_mode="raw_logprobs",
             max_logprobs=20,
             get_vocab_size=lambda: 256,
         ),
