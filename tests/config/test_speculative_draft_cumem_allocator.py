@@ -14,6 +14,7 @@ from vllm.config import (
     SpeculativeConfig,
     VllmConfig,
 )
+from vllm.platforms import current_platform
 
 AR_MODEL = "vllm/llama-68m"  # public; only config/tokenizer files are fetched
 
@@ -21,6 +22,10 @@ AR_MODEL = "vllm/llama-68m"  # public; only config/tokenizer files are fetched
 @pytest.mark.cpu_test
 def test_draft_vllm_config_keeps_cumem_allocator(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    # CPU builds do not ship the cumem extension; only config logic is tested.
+    monkeypatch.setattr(
+        type(current_platform), "is_cumem_allocator_available", lambda self: True
+    )
     model_config = ModelConfig(AR_MODEL, enable_cumem_allocator=True)
     speculative_config = SpeculativeConfig(
         target_model_config=model_config,
