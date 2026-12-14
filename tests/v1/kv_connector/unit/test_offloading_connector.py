@@ -11,7 +11,6 @@ import zmq
 from tqdm import tqdm
 from transformers import Qwen3MoeConfig
 
-from tests.utils import fork_new_process_for_each_test
 from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch
@@ -427,7 +426,6 @@ def _offload_bytes(llm: LLM, name: str) -> int:
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 @pytest.mark.parametrize("prompt_start", [0, 1024])
-@fork_new_process_for_each_test
 def test_cpu_offloading_restores_original_routing_records(
     prompt_start, tmp_path, monkeypatch
 ):
@@ -477,35 +475,38 @@ def test_cpu_offloading_restores_original_routing_records(
             kv_connector_extra_config={"cpu_bytes_to_use": 128 << 20},
         ),
     )
-    params = SamplingParams(
-        temperature=0, max_tokens=8, ignore_eos=True, detokenize=False
-    )
-    prompt = TokensPrompt(prompt_token_ids=[16 + i % 32 for i in range(1025)])
-    original = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
-    assert original.routed_experts is not None
-    assert original.routed_experts.shape == (1032, 2, 2)
-    # Four unrelated prefixes exceed the 96 GPU blocks but fit in the CPU tier.
-    pressure = [
-        TokensPrompt(prompt_token_ids=[48 + j * 32 + i % 32 for i in range(1025)])
-        for j in range(4)
-    ]
-    llm.generate(pressure, params, use_tqdm=False)
+    try:
+        params = SamplingParams(
+            temperature=0, max_tokens=8, ignore_eos=True, detokenize=False
+        )
+        prompt = TokensPrompt(prompt_token_ids=[16 + i % 32 for i in range(1025)])
+        original = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
+        assert original.routed_experts is not None
+        assert original.routed_experts.shape == (1032, 2, 2)
+        # Four unrelated prefixes exceed the 96 GPU blocks but fit in the CPU tier.
+        pressure = [
+            TokensPrompt(prompt_token_ids=[48 + j * 32 + i % 32 for i in range(1025)])
+            for j in range(4)
+        ]
+        llm.generate(pressure, params, use_tqdm=False)
 
-    loaded = _offload_bytes(llm, "vllm:kv_offload_load_bytes")
-    params = SamplingParams(
-        temperature=0,
-        max_tokens=8,
-        ignore_eos=True,
-        detokenize=False,
-        routed_experts_prompt_start=prompt_start,
-    )
-    restored = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
-    assert _offload_bytes(llm, "vllm:kv_offload_load_bytes") > loaded
-    assert restored.routed_experts is not None
-    assert (
-        restored.routed_experts[: 1024 - prompt_start].tobytes()
-        == original.routed_experts[prompt_start:1024].tobytes()
-    )
+        loaded = _offload_bytes(llm, "vllm:kv_offload_load_bytes")
+        params = SamplingParams(
+            temperature=0,
+            max_tokens=8,
+            ignore_eos=True,
+            detokenize=False,
+            routed_experts_prompt_start=prompt_start,
+        )
+        restored = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
+        assert _offload_bytes(llm, "vllm:kv_offload_load_bytes") > loaded
+        assert restored.routed_experts is not None
+        assert (
+            restored.routed_experts[: 1024 - prompt_start].tobytes()
+            == original.routed_experts[prompt_start:1024].tobytes()
+        )
+    finally:
+        llm.llm_engine.engine_core.shutdown()
 
 
 class _OlderMetricSpec(CPUOffloadingSpec):
