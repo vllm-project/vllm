@@ -8,6 +8,7 @@ import functools
 
 import torch
 
+from vllm import envs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.models.qwen4_exp.nvidia.ops.qsa import _qsa_merge_splitk_kernel
 from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
@@ -261,16 +262,17 @@ _SPLIT_MAX_REGISTERS = 168
 def _launch_config(
     num_rows: int, num_kv_heads: int, selection_width: int
 ) -> tuple[int, int]:
-    """(BLOCK_N, NUM_SPLITS): power-of-two splits, up to 64 and one per tile,
-    until the grid fills one wave."""
+    """Target one wave of tiles, or use a fixed split limit for batch invariance."""
     # SM120 (GDDR7) is faster with 32-token tiles, GB10 (LPDDR5X) with 16. SM11x
     # (LPDDR5X) is untuned; 32-token tiles spill there.
     BLOCK_N = 32 if current_platform.is_device_capability(120) else 16
+    num_tiles = cdiv(selection_width, BLOCK_N)
+    if envs.VLLM_BATCH_INVARIANT:
+        # Keep the attention reduction order independent of the batch size.
+        return BLOCK_N, min(16, num_tiles)
     num_sms = current_platform.num_compute_units()
     target = max(_CTAS_PER_SM * num_sms // (num_rows * num_kv_heads), 1)
-    return BLOCK_N, min(
-        1 << (target.bit_length() - 1), 64, cdiv(selection_width, BLOCK_N)
-    )
+    return BLOCK_N, min(1 << (target.bit_length() - 1), 64, num_tiles)
 
 
 def _launch(

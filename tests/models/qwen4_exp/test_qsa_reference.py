@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm import envs
 from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
@@ -694,10 +695,20 @@ def test_qsa_nvfp4_readers_match_reference_and_graph(is_prefill, nvfp4_reader_in
 
 @requires_qsa_kernels
 @requires_triton_nvfp4
-@pytest.mark.parametrize("num_rows", [1, 8, 64, 256])
-def test_qsa_nvfp4_triton_correctness(num_rows):
-    """The Triton NVFP4 kernel matches dense attention over the dequantized
-    cache, split-K and single-split, with padded selections."""
+@pytest.mark.parametrize(
+    "num_rows,batch_invariant",
+    [
+        (1, False),
+        (8, False),
+        (64, False),
+        (256, False),
+        pytest.param(256, True, id="batch-invariant"),
+    ],
+)
+def test_qsa_nvfp4_triton_correctness(num_rows, batch_invariant, monkeypatch):
+    """Check padded NVFP4 attention against the dense reference and, in
+    batch-invariant mode, compare the same query alone and batched bitwise."""
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
     gen = torch.Generator(device="cuda").manual_seed(29)
     num_pages, block_topk = 64, 64
     backing = torch.empty(num_pages, 2, 16, 288, device="cuda", dtype=torch.uint8)
@@ -719,8 +730,24 @@ def test_qsa_nvfp4_triton_correctness(num_rows):
     q, gate = torch.randn(
         2, num_rows, 16, 256, device="cuda", dtype=torch.bfloat16, generator=gen
     )
-    out = torch.empty_like(q)
-    qsa_nvfp4_triton(q, k, v, blocks, table, token_to_req, positions, 4, out, gate)
+
+    def attend(n):
+        out = torch.empty_like(q[:n])
+        qsa_nvfp4_triton(
+            q[:n],
+            k,
+            v,
+            blocks[:n],
+            table,
+            token_to_req[:n],
+            positions[:n],
+            4,
+            out,
+            gate[:n],
+        )
+        return out
+
+    out = attend(num_rows)
     logical = _expand_qsa_indices_reference(
         blocks, positions, positions + 1, 4, 4 * block_topk
     )
@@ -735,6 +762,10 @@ def test_qsa_nvfp4_triton_correctness(num_rows):
     )
     expected = (expected.float() * torch.sigmoid(gate.float())).to(expected.dtype)
     torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+    if batch_invariant:
+        torch.testing.assert_close(
+            attend(1).view(torch.int16), out[:1].view(torch.int16), atol=0, rtol=0
+        )
 
 
 def _make_nvfp4_mtp(tmp_path, share_topk):
