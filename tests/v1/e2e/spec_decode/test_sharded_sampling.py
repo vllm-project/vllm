@@ -238,9 +238,12 @@ def test_vocab_sharded_verification_equivalence(
     monkeypatch: pytest.MonkeyPatch, draft_sample_method: str
 ):
     """Vocab-sharded verification must match gathered verification for greedy
-    and top-k requests (also with top-p and min_p) up to near-tie noise, and
-    requests it does not cover (repetition penalty, logprobs) must keep their
-    gathered-path outputs, also when they share steps with covered requests."""
+    and top-k requests (also with top-p and min_p, and with min_tokens) up to
+    near-tie noise, and requests it does not cover (repetition penalty, logit
+    bias, logprobs) must keep their gathered-path outputs, also when they share
+    steps with covered requests."""
+    from transformers import AutoTokenizer
+
     tp_size = 2
     _skip_if_insufficient_gpus_for_tp(tp_size)
     model_name = "Qwen/Qwen3-0.6B"
@@ -249,13 +252,34 @@ def test_vocab_sharded_verification_equivalence(
     penalty = SamplingParams(
         temperature=1.0, top_k=20, repetition_penalty=1.3, seed=33, max_tokens=32
     )
+    # Frequent tokens as stop tokens: min_tokens masks them for the first
+    # min_tokens tokens only, and they then end most requests.
+    min_tokens = 8
+    stop = AutoTokenizer.from_pretrained(model_name).encode(
+        ", the.", add_special_tokens=False
+    )
     sampling = {
         "greedy": greedy_sampling(),
         "top_k": top_k,
         "top_p_min_p": SamplingParams(
             temperature=1.0, top_k=20, top_p=0.8, min_p=0.05, seed=33, max_tokens=32
         ),
+        "min_tokens": SamplingParams(
+            temperature=1.0,
+            top_k=20,
+            min_tokens=min_tokens,
+            stop_token_ids=stop,
+            seed=33,
+            max_tokens=32,
+        ),
         "penalty": penalty,
+        "logit_bias": SamplingParams(
+            temperature=1.0,
+            top_k=20,
+            logit_bias={token: 4.0 for token in stop},
+            seed=33,
+            max_tokens=32,
+        ),
         # Covered and uncovered requests in the same steps.
         "mixed": [penalty if i % 2 else top_k for i in range(len(test_prompts))],
         "logprobs": SamplingParams(temperature=0, logprobs=5, max_tokens=16),
@@ -312,13 +336,18 @@ def test_vocab_sharded_verification_equivalence(
         ref = run(enabled=False)
         out = run(enabled=True)
 
-    # The comparison is not vacuous: covered batches ran on the verifier, and
-    # batches with an uncovered request fell back to the gathered path.
-    for name in ("greedy", "top_k", "top_p_min_p"):
-        assert verifier_steps[name]["taken"] > 0, (name, verifier_steps)
-    for name in ("penalty", "mixed", "logprobs"):
-        assert verifier_steps[name]["skipped"] > 0, (name, verifier_steps)
-    for name in ("greedy", "top_k", "top_p_min_p", "penalty", "mixed"):
+    # The stop tokens are masked below min_tokens and end requests after it.
+    lengths = [len(r.outputs[0].token_ids) for r in ref["min_tokens"]]
+    assert min(lengths) >= min_tokens and min(lengths) < 32, lengths
+    for name in (
+        "greedy",
+        "top_k",
+        "top_p_min_p",
+        "min_tokens",
+        "penalty",
+        "logit_bias",
+        "mixed",
+    ):
         divergent = [
             i
             for i, (r, o) in enumerate(zip(ref[name], out[name]))
@@ -340,3 +369,9 @@ def test_vocab_sharded_verification_equivalence(
         name_0="gathered",
         name_1="vocab_sharded",
     )
+    # The comparison is not vacuous: covered batches ran on the verifier, and
+    # batches with an uncovered request fell back to the gathered path.
+    for name in ("greedy", "top_k", "top_p_min_p", "min_tokens"):
+        assert verifier_steps[name]["taken"] > 0, (name, verifier_steps)
+    for name in ("penalty", "logit_bias", "mixed", "logprobs"):
+        assert verifier_steps[name]["skipped"] > 0, (name, verifier_steps)

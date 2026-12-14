@@ -937,6 +937,22 @@ class VocabShardedVerifier:
             return "logprobs"
         if np.any(sampler.uses_logits_processors[idx]):
             return "logits processors"
+        bias = sampler.logit_bias_state
+        if np.any(bias.num_allowed_token_ids.np[idx] > 0) or np.any(
+            bias.num_logit_bias.np[idx] > 0
+        ):
+            return "logit bias or allowed token ids"
+        min_lens = np.where(
+            bias.num_stop_token_ids.np[idx] > 0, bias.min_lens.np[idx], 0
+        )
+        # Stop tokens stay masked at positions below min_len - 1. The
+        # scheduler may still count the previous step's drafts as computed.
+        first_pos = (
+            input_batch.num_computed_tokens_np
+            - self.rejection_sampler.num_speculative_steps
+        )
+        if np.any(min_lens > first_pos + 1):
+            return "min_tokens"
         sampled = states.temperature.np[idx] != 0.0
         if np.any(states.top_k.np[idx][sampled] > MAX_TOP_K):
             return f"top-k off or above {MAX_TOP_K}"
