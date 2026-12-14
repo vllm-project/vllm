@@ -86,7 +86,8 @@ class KVStoreConnector(ABC):
     ) -> None:
         """Start finding the keys `keys()` builds for a request that has just
         arrived, so the answer can be ready when the request is first
-        scheduled. Call `keys()` only to start a lookup."""
+        scheduled. Call `keys()` at most once, on the calling thread before
+        returning, and only to start a lookup; do not keep it."""
 
     @abstractmethod
     def prepare_load(
@@ -102,6 +103,7 @@ class KVStoreConnector(ABC):
         securing them. A key not kept is gone, and core plans without it.
         """
 
-    def release(self, request_id: str) -> None:  # noqa: B027
-        """Drop what the store keeps for the request's lookups: its load is
-        planned, or it finished or was preempted."""
+    def discard_lookup(self, request_id: str) -> None:  # noqa: B027
+        """Drop the request's lookup state: its load is planned, or it
+        finished or was preempted. Keys that `prepare_load` kept stay kept.
+        Repeated calls are safe."""

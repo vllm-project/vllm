@@ -240,7 +240,7 @@ class StoreLoadPlanner:
         if lookup is None:
             return
         # The lookup is consumed: a later attempt looks up again.
-        self.store.release(request.request_id)
+        self.store.discard_lookup(request.request_id)
         if lookup.plan is None or num_external_tokens == 0:
             return
         num_planned_tokens, planned_keys = lookup.plan
@@ -288,7 +288,7 @@ class StoreLoadPlanner:
 
     def _forget(self, request_id: str) -> None:
         self._lookups.pop(request_id, None)
-        self.store.release(request_id)
+        self.store.discard_lookup(request_id)
 
     def _lookup(self, request: "Request") -> _Lookup:
         """The request's lookup, built again if the request changed."""

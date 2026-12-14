@@ -27,7 +27,9 @@ class MooncakeKVStore(KVStoreConnector):
 
     A lookup leases every key it finds (`batch_is_exist`). With
     `VLLM_MOONCAKE_STORE_SELECTIVE_LEASE`, lookups probe without a lease and
-    `prepare_load` leases only the keys a load reads.
+    `prepare_load` leases only the keys a load reads. Without `lookup_async`
+    (the default), `lookup` and a selective `prepare_load` wait for rank 0's
+    answer for up to `lookup_timeout_s`.
     """
 
     def __init__(self, vllm_config: VllmConfig, client: LookupKeyClient):
@@ -78,5 +80,5 @@ class MooncakeKVStore(KVStoreConnector):
             request_id, keys, block_hashes, non_block=self._non_block
         )
 
-    def release(self, request_id: str) -> None:
+    def discard_lookup(self, request_id: str) -> None:
         self._client.discard(request_id)

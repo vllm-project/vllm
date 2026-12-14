@@ -342,16 +342,16 @@ def test_load_not_chosen_by_the_scheduler_is_dropped():
     assert planner.take_load_jobs() == []
 
 
-def test_store_releases_a_lookup_once_its_load_is_planned():
+def test_store_discards_a_lookup_once_its_load_is_planned():
     store = HeldKeysStore({(0, 16), (0, 32)})
     planner = _planner(store, make_kv_cache_config(16))
     request = create_request(num_tokens=48, block_size=16)
     assert planner.get_num_new_matched_tokens(request, 0) == (32, True)
-    assert store.released == []
+    assert store.discarded == []
 
     _load_keys(planner, request, _blocks([1, 2, 3]), num_tokens=32)
 
-    assert store.released == [request.request_id]
+    assert store.discarded == [request.request_id]
 
 
 def test_request_readmitted_with_its_preemption_keeps_its_new_load():

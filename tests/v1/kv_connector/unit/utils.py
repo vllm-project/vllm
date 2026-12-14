@@ -771,7 +771,7 @@ class HeldKeysStore(KVStoreConnector):
         self.evicted_on_prepare: set[tuple[int, int]] = set()
         # The keys of the last lookup, as (group id, start, end).
         self.asked: list[tuple[int, int, int]] = []
-        self.released: list[str] = []
+        self.discarded: list[str] = []
 
     def lookup(self, request_id, keys, block_hashes):
         self.asked = [(key.group_id, key.start, key.end) for key in keys]
@@ -790,8 +790,8 @@ class HeldKeysStore(KVStoreConnector):
         self.evicted_on_prepare -= evicted
         return [(key.group_id, key.end) not in evicted for key in keys]
 
-    def release(self, request_id):
-        self.released.append(request_id)
+    def discard_lookup(self, request_id):
+        self.discarded.append(request_id)
 
 
 def make_store_load_planner(
