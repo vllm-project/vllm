@@ -1090,6 +1090,61 @@ def test_free_kv_cache_block_queue_reset_cached_head():
     assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3]
 
 
+def test_free_kv_cache_block_queue_insert_unpinned_tiering():
+    """Queue orders [uncached -> deprioritized -> unpinned -> cached] cleanly."""
+    blocks = [KVCacheBlock(block_id=i) for i in range(9)]
+    queue = FreeKVCacheBlockQueue([blocks[0]])
+
+    def queue_ids() -> list[int]:
+        return [b.block_id for b in queue.get_all_free_blocks()]
+
+    # Removing the sole unpinned block hits fake_tail -> None without setting cached.
+    queue.insert_unpinned([blocks[1]])
+    queue.remove(blocks[1])
+    assert queue.unpinned_head is None
+
+    queue.insert_unpinned([blocks[1], blocks[2]])
+    queue.insert_before_cached([blocks[3]])
+    queue.append_n([blocks[4], blocks[5]])
+    queue.insert_unpinned([blocks[6]])
+    queue.insert_before_cached([blocks[7]])
+    queue.prepend_n([blocks[8]])
+    assert queue_ids() == [8, 0, 3, 7, 1, 2, 6, 4, 5]
+
+    # remove and popleft_n(n>1) advance _unpinned_head; removing last hits _cached_head.
+    queue.remove(blocks[1])
+    assert [b.block_id for b in queue.popleft_n(5)] == [8, 0, 3, 7, 2]
+    assert queue.unpinned_head is blocks[6]
+    queue.remove(blocks[6])
+    assert queue.unpinned_head is None
+    queue.insert_before_cached([blocks[0]])
+    assert queue_ids() == [0, 4, 5]
+
+    # popleft_n(n>1) stopping at _cached_head clears _unpinned_head, keeps _cached_head.
+    queue.insert_unpinned([blocks[1]])
+    assert [b.block_id for b in queue.popleft_n(2)] == [0, 1]
+    assert queue.unpinned_head is None
+    queue.insert_before_cached([blocks[2]])
+    assert queue_ids() == [2, 4, 5]
+
+    # popleft, popleft_n(1), popleft_n(n>1) past both cursors, and reset.
+    queue.insert_unpinned([blocks[0], blocks[1]])
+    assert queue.popleft() is blocks[2]
+    assert queue.popleft() is blocks[0]
+    assert queue.popleft_n(1) == [blocks[1]]
+    assert queue.unpinned_head is None
+    queue.insert_unpinned([blocks[2]])
+    assert [b.block_id for b in queue.popleft_n(2)] == [2, 4]
+    queue.insert_unpinned([blocks[1]])
+    queue.insert_before_cached([blocks[0]])
+    assert queue_ids() == [0, 1, 5]
+
+    queue.reset_cached_head()
+    queue.insert_before_cached([blocks[3]])
+    queue.append(blocks[4])
+    assert queue_ids() == [0, 1, 5, 3, 4]
+
+
 def test_block_pool_free_and_deprioritize_blocks_ordering():
     """free_blocks + deprioritize_blocks keeps [uncached, deprioritized, LRU]."""
     from vllm.v1.core.block_pool import BlockPool
