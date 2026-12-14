@@ -114,6 +114,9 @@ class PoolerNormalize(PoolerActivation):
             x = pooled_data.float()
             norm = (x.square().mean(dim=-1, keepdim=True) * x.shape[-1]).sqrt()
             return (x / norm.clamp_min(1e-12)).to(pooled_data.dtype)
+        if pooled_data.dtype == torch.float16:
+            # The default eps underflows in FP16 and large norms can overflow.
+            return F.normalize(pooled_data.float(), p=2, dim=-1).to(pooled_data.dtype)
         return F.normalize(pooled_data, p=2, dim=-1)
 
 
