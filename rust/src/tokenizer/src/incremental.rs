@@ -17,7 +17,8 @@ pub trait IncrementalDecoder: Send {
     fn push_token(&mut self, token_id: u32) -> Result<usize>;
 
     /// Return the text that pushing `token_id` now would release, without
-    /// pushing it.
+    /// pushing it. A special token the output skips gives its spelling
+    /// instead, like Python's `convert_ids_list_to_tokens`.
     ///
     /// Every candidate at one position is previewed on the same history of
     /// pushed tokens. May finish lazy prompt seeding, which never changes the
@@ -344,6 +345,9 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
     }
 
     fn preview_token(&mut self, token_id: u32) -> Result<String> {
+        if self.skip_special_tokens && self.tokenizer.is_special_id(token_id) {
+            return self.tokenizer.decode(&[token_id], false);
+        }
         self.ensure_seeded()?;
 
         self.ids.push(token_id);

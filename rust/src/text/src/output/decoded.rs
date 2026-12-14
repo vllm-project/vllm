@@ -311,11 +311,7 @@ pub async fn decoded_text_event_stream(
         for (tok_idx, &token_id) in decodable_token_ids.iter().enumerate() {
             // Candidates are previewed on the history before this token.
             if let Some(position) = raw_positions.and_then(|positions| positions.get(tok_idx)) {
-                positions.push(decode_position_logprobs(
-                    text_tokenizer,
-                    &mut **decoder,
-                    position,
-                )?);
+                positions.push(decode_position_logprobs(&mut **decoder, position)?);
             }
             let new_bytes = decoder.push_token(token_id)?;
             if output_token_count + tok_idx + 1 > decode_options.min_tokens as usize
@@ -338,11 +334,7 @@ pub async fn decoded_text_event_stream(
         // previewed on the final history.
         if !stop_str_matched && let Some(raw_positions) = raw_positions {
             for position in &raw_positions[positions.len()..] {
-                positions.push(decode_position_logprobs(
-                    text_tokenizer,
-                    &mut **decoder,
-                    position,
-                )?);
+                positions.push(decode_position_logprobs(&mut **decoder, position)?);
             }
         }
 
@@ -995,9 +987,10 @@ mod tests {
         .assert_eq(&(results.join("\n") + "\n"));
     }
 
-    /// `skip_special_tokens` applies to the output text only: sampled,
-    /// candidate and prompt logprob tokens keep special tokens' spelling either
-    /// way, like Python's `convert_ids_list_to_tokens`.
+    /// `skip_special_tokens` applies to the output text: logprob tokens of
+    /// skipped special tokens keep their spelling, like Python's
+    /// `convert_ids_list_to_tokens`, while shown ones also carry the text they
+    /// release, such as a character they cut short.
     #[tokio::test]
     async fn logprob_tokens_keep_special_token_spelling() {
         const BOS: u32 = 300;
@@ -1024,7 +1017,7 @@ mod tests {
             );
             let mut output = GenerateOutput::for_test(
                 Some(Arc::from([BOS, b'h' as u32])),
-                vec![b'a' as u32, SEP, b'b' as u32, EOS],
+                vec![b'a' as u32, 0xe4, SEP, b'b' as u32, EOS],
                 Some(FinishReason::Stop(Some(StopReason::TokenId(EOS)))),
             );
             output.prompt_info.as_mut().unwrap().prompt_logprobs = Some(Logprobs {
@@ -1033,6 +1026,7 @@ mod tests {
             output.logprobs = Some(Logprobs {
                 positions: vec![
                     entries(&[b'a' as u32, EOS]),
+                    entries(&[0xe4]),
                     entries(&[SEP]),
                     entries(&[b'b' as u32]),
                     entries(&[EOS]),
@@ -1074,13 +1068,13 @@ mod tests {
             [
                 (
                     true,
-                    "ab",
-                    "<s> h <s> a </s> <sep> b </s>",
+                    "a�b",
+                    "<s> h <s> a </s>  <sep> �b </s>",
                 ),
                 (
                     false,
-                    "a<sep>b",
-                    "<s> h <s> a </s> <sep> b </s>",
+                    "a�<sep>b",
+                    "<s> h <s> a </s>  �<sep> b </s>",
                 ),
             ]
         "#]]

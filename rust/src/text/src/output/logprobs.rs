@@ -50,8 +50,8 @@ pub struct DecodedPromptLogprobs {
     pub first_token: String,
     /// Scored prompt positions after the first prompt token.
     ///
-    /// `scored_positions[i]` corresponds to the prompt token at position `i +
-    /// 1`.
+    /// They are the prompt's last positions: `scored_positions[i]` corresponds
+    /// to the prompt token at position `i + 1 + prompt_logprob_start`.
     pub scored_positions: Vec<DecodedPositionLogprobs>,
 }
 
@@ -60,14 +60,12 @@ pub struct DecodedPromptLogprobs {
 ///
 /// Each candidate's string is the text that pushing it there would release, so
 /// a token completing a character split across tokens carries the whole
-/// character, a token still waiting for more bytes carries none, and the
-/// strings of the pushed tokens concatenate to the decoded text. Special tokens
-/// keep their spelling whatever the request's `skip_special_tokens`, which
-/// only applies to the output text, like Python's `convert_ids_list_to_tokens`.
-/// Without a tokenizer the request outputs no text, so the token strings stay
-/// empty.
-pub(super) fn decode_position_logprobs<T: Tokenizer + ?Sized>(
-    tokenizer: Option<&T>,
+/// character and a token still waiting for more bytes carries none. The strings
+/// of the pushed tokens concatenate to the decoded text, except for an
+/// incomplete character the output ends with. Special tokens the output skips
+/// keep their spelling. Without a tokenizer the request outputs no text, so the
+/// token strings stay empty.
+pub(super) fn decode_position_logprobs(
     decoder: &mut dyn IncrementalDecoder,
     position: &PositionLogprobs,
 ) -> Result<DecodedPositionLogprobs, Error> {
@@ -76,16 +74,9 @@ pub(super) fn decode_position_logprobs<T: Tokenizer + ?Sized>(
             .entries
             .iter()
             .map(|entry| {
-                let token = match tokenizer {
-                    None => String::new(),
-                    Some(tokenizer) if tokenizer.is_special_id(entry.token_id) => {
-                        tokenizer.decode(&[entry.token_id], false)?
-                    }
-                    Some(_) => decoder.preview_token(entry.token_id)?,
-                };
                 Ok::<_, Error>(DecodedTokenLogprob {
                     token_id: entry.token_id,
-                    token,
+                    token: decoder.preview_token(entry.token_id)?,
                     logprob: entry.logprob,
                     rank: entry.rank,
                 })
@@ -100,7 +91,8 @@ pub(super) fn decode_position_logprobs<T: Tokenizer + ?Sized>(
 /// The returned payload stores the first prompt token separately and decodes
 /// the remaining scored prompt positions into `scored_positions`, matching
 /// vLLM's prompt-logprobs semantics. Each scored position's candidates are
-/// decoded on the prompt before it, as generated positions are on the output.
+/// decoded on the prompt before it, as generated positions are on the output,
+/// and the first token on an empty history.
 pub(super) fn decode_prompt_logprobs<T: Tokenizer + ?Sized>(
     tokenizer: Option<&T>,
     prompt_token_ids: &[u32],
@@ -110,22 +102,26 @@ pub(super) fn decode_prompt_logprobs<T: Tokenizer + ?Sized>(
         .first()
         .copied()
         .expect("prompt logprobs require at least one prompt token");
-    // The first prompt token starts the sequence, so plain decoding rightly drops
-    // a SentencePiece dummy-prefix space. Python echoes it with `decode` as well,
-    // which keeps the echoed prompt's `text_offset` aligned.
-    let first_token = tokenizer.map_or(Ok(String::new()), |tokenizer| {
-        tokenizer.decode(&[first_token_id], false)
-    })?;
-    let mut decoder: Box<dyn IncrementalDecoder + '_> = match tokenizer {
-        Some(tokenizer) => tokenizer.create_decode_stream(&prompt_token_ids[..1], false, 0),
-        None => Box::new(TokenOnlyDecoder),
+    let new_decoder = |context: &[u32]| -> Box<dyn IncrementalDecoder + '_> {
+        match tokenizer {
+            Some(tokenizer) => tokenizer.create_decode_stream(context, false, 0),
+            None => Box::new(TokenOnlyDecoder),
+        }
     };
+    // Like Python, which echoes it with `decode`, this drops a SentencePiece
+    // dummy-prefix space, keeping the echoed prompt's `text_offset` aligned.
+    let first_token = new_decoder(&[]).preview_token(first_token_id)?;
+
+    // Rows before `prompt_logprob_start` are not scored, so the rows are the
+    // prompt's last positions.
+    let scored_from = prompt_token_ids.len() - logprobs.positions.len();
+    let mut decoder = new_decoder(&prompt_token_ids[..scored_from]);
     let scored_positions = logprobs
         .positions
         .iter()
-        .zip(&prompt_token_ids[1..])
+        .zip(&prompt_token_ids[scored_from..])
         .map(|(position, &token_id)| {
-            let decoded = decode_position_logprobs(tokenizer, &mut *decoder, position)?;
+            let decoded = decode_position_logprobs(&mut *decoder, position)?;
             decoder.push_token(token_id)?;
             Ok::<_, Error>(decoded)
         })
@@ -167,7 +163,7 @@ mod tests {
         };
 
         assert_eq!(
-            decode_position_logprobs(Some(&tokenizer), &mut *decoder, &position).unwrap(),
+            decode_position_logprobs(&mut *decoder, &position).unwrap(),
             DecodedPositionLogprobs {
                 entries: vec![
                     DecodedTokenLogprob {
@@ -264,8 +260,7 @@ mod tests {
             assert_eq!(tokenizer.decode(&[3], false).unwrap(), "");
 
             let mut decoder = tokenizer.create_decode_stream(&[1], false, 0);
-            let sample =
-                decode_position_logprobs(Some(&tokenizer), &mut *decoder, &position).unwrap();
+            let sample = decode_position_logprobs(&mut *decoder, &position).unwrap();
             let prompt = decode_prompt_logprobs(
                 Some(&tokenizer),
                 &[1, 1],
@@ -285,32 +280,38 @@ mod tests {
     }
 
     /// A prompt character split across tokens belongs to the token that
-    /// completes it, as in generated output.
+    /// completes it, as in generated output, also when it starts the prompt and
+    /// when the rows before `prompt_logprob_start` are not scored.
     #[test]
     fn prompt_logprob_tokens_carry_the_text_they_release() {
         let tokenizer = TestTokenizer::new();
         // 你 = E4 BD A0, one byte per token.
-        let prompt = [b'a' as u32, 0xe4, 0xbd, 0xa0];
-        let logprobs = Logprobs {
-            positions: prompt[1..]
-                .iter()
-                .map(|&token_id| PositionLogprobs {
-                    entries: vec![TokenLogprob {
-                        token_id,
-                        logprob: -0.1,
-                        rank: 1,
-                    }],
-                })
-                .collect(),
-        };
+        let prompt = [0xe4, 0xbd, 0xa0, b'!' as u32];
+        let mut results = Vec::new();
+        for prompt_logprob_start in [0, 1] {
+            let logprobs = Logprobs {
+                positions: prompt[1 + prompt_logprob_start..]
+                    .iter()
+                    .map(|&token_id| PositionLogprobs {
+                        entries: vec![TokenLogprob {
+                            token_id,
+                            logprob: -0.1,
+                            rank: 1,
+                        }],
+                    })
+                    .collect(),
+            };
 
-        let decoded = decode_prompt_logprobs(Some(&tokenizer), &prompt, &logprobs).unwrap();
-        let tokens = decoded
-            .scored_positions
-            .iter()
-            .map(|position| position.entries[0].token.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(tokens, ["", "", "你"]);
+            let decoded = decode_prompt_logprobs(Some(&tokenizer), &prompt, &logprobs).unwrap();
+            let scored = decoded
+                .scored_positions
+                .iter()
+                .map(|position| position.entries[0].token.clone())
+                .collect::<Vec<_>>();
+            results.push((decoded.first_token, scored));
+        }
+        expect_test::expect![[r#"[("", ["", "你", "!"]), ("", ["你", "!"])]"#]]
+            .assert_eq(&format!("{results:?}"));
     }
 
     #[test]
