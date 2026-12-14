@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 import uuid
 from abc import ABC, abstractmethod
 from collections import OrderedDict, defaultdict
@@ -96,7 +97,90 @@ def retained_objects(
     num_blocks = kv_cache_config.num_blocks
     if vllm_config.kv_transfer_config is not None:
         num_blocks *= 2
-    return num_blocks * (block_size // hash_block_size), hash_block_size
+    num_tokens = num_blocks * block_size + _cpu_tier_tokens(
+        vllm_config, kv_cache_config, block_size
+    )
+    return num_tokens // hash_block_size, hash_block_size
+
+
+def _cpu_tier_tokens(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+    block_size: int,
+    transfer: Any | None = None,
+) -> int:
+    """Tokens held by a local CPU KV offload tier, or 0 for remote/disk tiers."""
+    if transfer is None:
+        transfer = vllm_config.kv_transfer_config
+    if transfer is None:
+        return 0
+    connector = getattr(transfer, "kv_connector", None)
+    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+
+    if connector == "MultiConnector":
+        from vllm.config.kv_transfer import KVTransferConfig
+
+        engine_id = getattr(transfer, "engine_id", None)
+        total = 0
+        for child in extra.get("connectors", ()):
+            total += _cpu_tier_tokens(
+                vllm_config,
+                kv_cache_config,
+                block_size,
+                KVTransferConfig(engine_id=engine_id, **child),
+            )
+        return total
+
+    if connector == "OffloadingConnector":
+        if not extra.get("cpu_bytes_to_use"):
+            return 0
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+            build_offloading_config,
+        )
+        from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+        from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+
+        spec_cls = OffloadingSpecFactory.get_spec_cls(extra)
+        if not issubclass(spec_cls, CPUOffloadingSpec):
+            return 0
+        cfg_view = vllm_config
+        if transfer is not vllm_config.kv_transfer_config:
+            cfg_view = copy.copy(vllm_config)
+            cfg_view.kv_transfer_config = transfer
+        spec = spec_cls(build_offloading_config(cfg_view, kv_cache_config))
+        return (
+            spec.num_chunks
+            * spec.blocks_per_chunk
+            * max(spec.tokens_per_block, default=0)
+        )
+
+    if connector == "SimpleCPUOffloadConnector":
+        if (
+            not vllm_config.cache_config.enable_prefix_caching
+            or extra.get("kv_offload_backend", "cpu") != "cpu"
+        ):
+            return 0
+        num_cpu_blocks = extra.get("num_cpu_blocks")
+        if num_cpu_blocks is None:
+            from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (  # noqa: E501
+                DEFAULT_CPU_CAPACITY_BYTES,
+            )
+            from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
+
+            per_rank = (
+                int(extra["cpu_bytes_to_use_per_rank"])
+                if "cpu_bytes_to_use_per_rank" in extra
+                else int(extra.get("cpu_bytes_to_use", DEFAULT_CPU_CAPACITY_BYTES))
+                // vllm_config.parallel_config.world_size
+            )
+            if per_rank <= 0:
+                return 0
+            num_cpu_blocks = num_offload_blocks(kv_cache_config, per_rank)
+        elif type(num_cpu_blocks) is not int or num_cpu_blocks <= 0:
+            return 0
+        return num_cpu_blocks * block_size
+
+    return 0
 
 
 def create_aux_output_scheduler_connector(
