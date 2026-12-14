@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -704,19 +705,77 @@ def test_admission_retry_holds_one_image_and_recomputes_the_other(indexed_schedu
     assert primary.alloc("pressure", primary._region.num_blocks) is not None
 
 
+def _wait_for_admission(scheduler, request):
+    deadline = time.monotonic() + 10
+    while not scheduler.ensure_cache_available(request, 0):
+        if time.monotonic() >= deadline:
+            pytest.fail(f"Cache admission timed out for request {request.request_id!r}")
+        time.sleep(0.001)
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["stored", "write-in-flight"])
+def test_reset_prevents_promotion_of_old_writes(indexed_scheduler, pending):
+    scheduler = indexed_scheduler
+    manager = scheduler._tiering_manager
+    primary = scheduler._primary
+
+    def save(value):
+        entry = primary.alloc("saved", 2, (2, 32))
+        for view in primary.block_views(entry.block_ids):
+            view[:] = bytes([value]) * len(view)
+        primary.mark_ready("saved")
+        manager.register_cpu_save("saved", "image", 2)
+        manager.on_cpu_save_completed("saved")
+
+    old_key = build_ec_cache_key(manager._namespace_digest, "saved", "image", 2, 128)
+    save(1)
+    if not pending:
+        scheduler._filesystem.drain()
+        manager.poll()
+    scheduler.reset()
+    scheduler._filesystem.drain()
+    manager.poll()
+
+    request = image_request("saved")
+    scheduler.on_new_request(request)
+    _wait_for_admission(scheduler, request)
+    assert scheduler._filesystem.contains(old_key)
+    assert not scheduler.has_cache_item("saved")
+    scheduler.request_finished(request)
+
+    # A new save under the same identifier must still survive CPU eviction.
+    save(2)
+    scheduler._filesystem.drain()
+    manager.poll()
+    scheduler._cache.reset()
+    request = image_request("saved")
+    scheduler.on_new_request(request)
+    _wait_for_admission(scheduler, request)
+    assert scheduler.has_cache_item("saved")
+    entry = primary.get("saved")
+    assert b"".join(primary.block_views(entry.block_ids)) == bytes([2]) * 128
+    scheduler.request_finished(request)
+
+
+@pytest.mark.parametrize(
+    "completed", [False, True], ids=["read-in-flight", "prefetched"]
+)
 def test_cache_reset_during_filesystem_read_keeps_admission_working(
-    indexed_scheduler,
+    indexed_scheduler, completed
 ):
     scheduler = indexed_scheduler
     primary = scheduler._primary
     request = image_request("A")
     scheduler.on_new_request(request)
     assert scheduler._tiering_manager._pending_reads
+    if completed:
+        scheduler._filesystem.drain()
+        scheduler._tiering_manager.poll()
+        assert scheduler.has_cache_item("A")
     scheduler.reset()
     scheduler._filesystem.drain()
-    scheduler.ensure_cache_available(request, 0, set())
-    scheduler._filesystem.drain()
-    assert scheduler.ensure_cache_available(request, 0, set())
+    _wait_for_admission(scheduler, request)
+    assert primary.get("A") is None
     scheduler.request_finished(request)
     assert primary.alloc("pressure", primary._region.num_blocks) is not None
 
