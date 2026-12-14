@@ -1,13 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for FSOffloadingWorker._submit_io block_indices handling."""
+"""Tests for the file offsets of FSOffloadingWorker._submit_io."""
 
 from unittest.mock import MagicMock
 
 import numpy as np
+import torch
 
-from vllm.v1.kv_offload.base import DevicePointers, make_offload_key
+from vllm.v1.kv_offload.base import (
+    CanonicalKVCacheRef,
+    CanonicalKVCaches,
+    CanonicalKVCacheTensor,
+    DevicePointers,
+    make_offload_key,
+)
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.worker import FileOp, FSOffloadingWorker
 
 
@@ -28,7 +36,7 @@ class _DoneCompletion:
 class RecordingFSWorker(FSOffloadingWorker):
     """Concrete FSOffloadingWorker that records I/O ops instead of doing I/O."""
 
-    def __init__(self, blocks_per_file: int):
+    def __init__(self, blocks_per_file: int, pages=((64, 64),)):
         mapper = FileMapper(
             root_dir="/tmp/test",
             model_name="test",
@@ -41,12 +49,34 @@ class RecordingFSWorker(FSOffloadingWorker):
             rank=0,
             dtype="float16",
         )
-        super().__init__(file_mapper=mapper, blocks_per_file=blocks_per_file)
+        # One group with a ref per (tensor page size, ref page size) pair
+        kv_caches = CanonicalKVCaches(
+            tensors=[CanonicalKVCacheTensor(torch.empty(0), page) for page, _ in pages],
+            group_data_refs=[
+                [CanonicalKVCacheRef(i, size) for i, (_, size) in enumerate(pages)]
+            ],
+        )
+        super().__init__(
+            file_mapper=mapper, blocks_per_file=blocks_per_file, kv_caches=kv_caches
+        )
         self.recorded: list[tuple[str, list[FileOp]]] = []
 
     def submit_io(self, file_ops, is_store, ready_event):
         self.recorded.extend(file_ops)
         return [_DoneCompletion() for _ in file_ops]
+
+
+def test_store_writes_padded_pages(monkeypatch):
+    """Direct files share names with FS secondary tier files, which hold CPU
+    rows: each tensor's padded pages, one tensor after another."""
+    monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
+    # Each ref fills 64 bytes of its tensor's 96-byte (padded) page
+    worker = RecordingFSWorker(blocks_per_file=2, pages=((96, 64), (96, 64)))
+    ptrs = _make_device_ptrs(2, 2, 64, (0,))
+    worker.submit_store(1, ptrs, FSLoadStoreSpec(_keys(1)))
+
+    [(_, ops)] = worker.recorded
+    assert [op.file_offset for op in ops] == [0, 96, 192, 288]
 
 
 def _make_device_ptrs(
