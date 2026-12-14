@@ -1,48 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-r"""Tune attention with graph replay and export device-specific JSON configs.
+"""Tune unified attention offline and export device-specific JSON configs.
 
-Generate attention workloads from model configuration and requested batches.
-Measure candidates over shuffled rounds using graph replay. Replay counts adapt
-to measured latency, with fewer calls captured per graph for slow candidates.
-
-Select one config for workloads sharing a selection key. Minimize the largest
-slowdown relative to each workload's best measured config, then prefer the
-lowest geometric-mean latency ratio among candidates within the tolerance.
-
-Run from this script's directory::
-
-    python tune_unified_attention.py --model mistralai/Mixtral-8x7B-Instruct-v0.1 \
-      --tp-size 2 --tune --save-dir configs
-
-The script reads model configuration without loading weights and generates
-synthetic attention tensors. Without explicit batch/length options or a workload
-file, it uses ten batches: decode at batch sizes 1/8/32 and KV lengths 1024/8192,
-single-sequence prefills of 2048/8192 tokens, one mixed decode/prefill batch, and
-an eight-sequence verification batch with four query tokens and KV length 8192.
-Each model window is tuned separately. Use `--batch-size`, `--query-len` and
-`--kv-len` for uniform workload ranges. Model inputs default to QKV-sliced queries
-and interleaved KV; use `--q-layout contiguous --kv-layout contiguous` for
-separate contiguous tensors. Omit `--tune` to benchmark existing configs
-from `--save-dir`. Control timing with `--num-rounds`, `--warmup-ms` and
-`--rep-ms` (defaults: 3 rounds, 10 ms graph warmup and 50 ms measurement).
-
-For variable-length batches, pass `--workloads workloads.json` with a JSON list::
-
-    [
-      [[1, 2048], [128, 1024], [512, 4096]],
-      [[1, 512], [1, 8192]]
-    ]
-
-Each pair is [Q, KV]. The file replaces the sequence/batch range options;
-model properties still come from `--model`. No file is needed for CLI inputs.
-
-Use `--num-blocks 2048 32768` to repeat each workload with fixed KV-cache
-pool sizes; the default sizes the pool from each batch's KV lengths.
-
-Set `VLLM_TRITON_USE_TD=0` for pointer loads or `1` for tensor descriptors.
-The default follows serving: tensor descriptors on XPU and pointer loads on
-CUDA/HIP. Each run tunes one mode, with separate configs for TD and pointer loads.
+Uses synthetic inputs derived from model configuration; weights are not required.
+See vllm/v1/attention/ops/configs/unified_attention/README.md for usage.
 """
 
 from __future__ import annotations
