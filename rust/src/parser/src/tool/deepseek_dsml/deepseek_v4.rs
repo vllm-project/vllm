@@ -3,10 +3,11 @@
 
 use vllm_tokenizer::{DecodedText, Tokenizer};
 
-use super::{DeepSeekDsmlToolParser, DsmlTokens};
+use super::{DeepSeekDsmlToolParser, DsmlTokens, dsml_marker, dsml_token};
 use crate::tool::{
     Result, StructuralTagBuilder, Tool, ToolParser, ToolParserContext, ToolParserOutput,
 };
+use crate::utils::Marker;
 
 /// Tool parser for DeepSeek V4 models.
 ///
@@ -51,6 +52,15 @@ impl DeepSeekV4ToolParser {
 
     pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
         Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer.as_ref())))
+    }
+
+    /// The tool-calls opener as this parser matches it. The DeepSeek V4
+    /// reasoning parser ends reasoning there.
+    pub(crate) fn tool_calls_start(tokenizer: &dyn Tokenizer) -> Marker {
+        dsml_marker(
+            dsml_token(tokenizer).as_ref(),
+            DsmlTokens::V4.tool_calls_start,
+        )
     }
 }
 

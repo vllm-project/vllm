@@ -1329,7 +1329,9 @@ def test_scheduler_implicit_transfer_id_abort_and_missing_handshake_guards():
     p_config = create_vllm_config(
         kv_connector="MooncakeConnector", kv_role="kv_producer"
     )
-    p_sched = create_scheduler(p_config).get_kv_connector().connector_scheduler
+    p_connector = create_scheduler(p_config).get_kv_connector()
+    assert isinstance(p_connector, MooncakeConnector)
+    p_sched = p_connector.connector_scheduler
     assert p_sched is not None
 
     # No handshake metadata registered + implicit transfer_id -> never strand
@@ -1353,7 +1355,9 @@ def test_scheduler_implicit_transfer_id_abort_and_missing_handshake_guards():
     d_config = create_vllm_config(
         kv_connector="MooncakeConnector", kv_role="kv_consumer"
     )
-    d_sched = create_scheduler(d_config).get_kv_connector().connector_scheduler
+    d_connector = create_scheduler(d_config).get_kv_connector()
+    assert isinstance(d_connector, MooncakeConnector)
+    d_sched = d_connector.connector_scheduler
     assert d_sched is not None
 
     aborted_d = create_request(request_id=11)
