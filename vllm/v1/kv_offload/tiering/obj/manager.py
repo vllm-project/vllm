@@ -76,6 +76,7 @@ class TransferEntry(NamedTuple):
     xfer_handle: "nixl_xfer_handle"
     files_desc: object
     obj_handle: "nixl_prepped_dlist_handle"
+    submission_failed: bool = False
 
 
 def _build_primary_dram_descriptors(
@@ -338,8 +339,26 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
                 raise RuntimeError("transfer returned ERR")
         except Exception as exc:
             logger.warning("NIXL %s submission failed for job %d: %s", op, job_id, exc)
+            if xfer_handle:
+                try:
+                    self._agent.release_xfer_handle(xfer_handle)
+                except Exception as cleanup_exc:
+                    # The transfer may still access primary-tier memory, so
+                    # keep it until release succeeds. Publishing now would
+                    # allow the primary tier to reuse those blocks.
+                    logger.warning(
+                        "release_xfer_handle failed for job %d: %s",
+                        job_id,
+                        cleanup_exc,
+                    )
+                    self._transfers[job_id] = TransferEntry(
+                        xfer_handle=xfer_handle,
+                        files_desc=files_desc,
+                        obj_handle=obj_handle,
+                        submission_failed=True,
+                    )
+                    return
             for method, handle in (
-                ("release_xfer_handle", xfer_handle),
                 ("release_dlist_handle", obj_handle),
                 ("deregister_memory", files_desc),
             ):
@@ -408,19 +427,24 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         """Poll all in-flight transfers once; move newly-completed (success or
         failure) into `_pending_results` and release their NIXL handles."""
         for job_id, entry in list(self._transfers.items()):
-            try:
-                state = self._agent.check_xfer_state(entry.xfer_handle)
-            except Exception as exc:
+            if entry.submission_failed:
                 success = False
-                logger.warning("check_xfer_state raised for job %d: %s", job_id, exc)
             else:
-                if state == NIXL_PROC:
-                    continue
-                if state == NIXL_DONE:
-                    success = True
-                else:
+                try:
+                    state = self._agent.check_xfer_state(entry.xfer_handle)
+                except Exception as exc:
                     success = False
-                    logger.warning("transfer failed job=%d state=%s", job_id, state)
+                    logger.warning(
+                        "check_xfer_state raised for job %d: %s", job_id, exc
+                    )
+                else:
+                    if state == NIXL_PROC:
+                        continue
+                    if state == NIXL_DONE:
+                        success = True
+                    else:
+                        success = False
+                        logger.warning("transfer failed job=%d state=%s", job_id, state)
 
             transfer_time = None
             if success:

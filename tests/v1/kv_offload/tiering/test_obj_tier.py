@@ -661,7 +661,8 @@ class TestMockObjTierFailures:
 
         cleanup = MagicMock()
         if failed_step == "transfer" and raises:
-            cleanup.release_xfer_handle.side_effect = RuntimeError("release failed")
+            # Best-effort once the transfer handle is released. A failed
+            # xfer-handle release keeps the job pending instead.
             cleanup.release_dlist_handle.side_effect = RuntimeError("release failed")
             cleanup.deregister_memory.side_effect = RuntimeError("deregister failed")
         with patch.multiple(
@@ -686,6 +687,49 @@ class TestMockObjTierFailures:
             call.release_xfer_handle(xfer_handle),
         ]
         assert cleanup.mock_calls == expected_cleanup[:acquired][::-1]
+
+    def test_submission_xfer_release_failure_reports_after_retry(
+        self, monkeypatch, make_tier
+    ):
+        # release_xfer_handle failing means the transfer may still touch
+        # primary memory. The job stays pending across a failed retry and is
+        # reported only after a later poll releases the handle.
+        tier, agent = make_tier(num_blocks=4)
+        release_xfer = MagicMock(
+            side_effect=[
+                RuntimeError("transfer is still active"),
+                RuntimeError("transfer is still active"),
+                None,
+            ]
+        )
+        release_dlist = MagicMock()
+        deregister = MagicMock()
+        monkeypatch.setattr(agent, "release_xfer_handle", release_xfer)
+        monkeypatch.setattr(agent, "release_dlist_handle", release_dlist)
+        monkeypatch.setattr(agent, "deregister_memory", deregister)
+        monkeypatch.setattr(
+            agent, "transfer", MagicMock(side_effect=RuntimeError("backend error"))
+        )
+        agent.check_xfer_state = MagicMock(side_effect=RuntimeError("must not poll"))
+
+        tier.submit_store(make_job(1, [key(1)], [0]))
+
+        assert tier._pending_results == []
+        assert list(tier.get_finished_jobs()) == []
+        assert tier._transfers[1].submission_failed
+        assert 1 in tier._store_jobs
+        assert release_dlist.call_count == 0
+        assert deregister.call_count == 0
+
+        results = list(tier.get_finished_jobs())
+        assert results == [JobResult(job_id=1, success=False)]
+        assert not tier._transfers
+        assert tier._store_jobs == {}
+        assert release_xfer.call_count == 3
+        assert release_dlist.call_count == 1
+        assert deregister.call_count == 1
+        assert agent.check_xfer_state.call_count == 0
+        assert list(tier.get_finished_jobs()) == []
 
     def test_failure_and_success_both_returned_by_get_finished(self, make_tier):
         # One job fails at submission, another succeeds in flight.
