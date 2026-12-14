@@ -3,9 +3,19 @@
 
 from __future__ import annotations
 
+import multiprocessing
+import os
 from dataclasses import dataclass
+from pathlib import Path
 
-from benchmarks.cuda_graph_compatibility.collector import CompatibilityCollector
+import pytest
+
+from benchmarks.cuda_graph_compatibility.collector import (
+    OUTPUT_ENV,
+    CompatibilityCollector,
+    ProcessLocalCollector,
+    install_from_env,
+)
 from benchmarks.cuda_graph_compatibility.summarize import (
     read_events,
     summarize_files,
@@ -82,6 +92,44 @@ class _Graph:
 
 def _captures(path):
     return [event for event in read_events(path) if event["event"] == "capture"]
+
+
+def _observe_in_child(collector: ProcessLocalCollector) -> None:
+    collector.observe(_Graph(2))
+    collector.close()
+
+
+def test_fork_creates_independent_process_collector(tmp_path) -> None:
+    output = tmp_path / "evidence-{pid}.jsonl"
+    collector = ProcessLocalCollector(
+        lambda pid: CompatibilityCollector(
+            _Runtime(),
+            Path(str(output).replace("{pid}", str(pid))),
+            metadata_factory=lambda: {"owner": "test"},
+        )
+    )
+    parent_pid = os.getpid()
+
+    child = multiprocessing.get_context("fork").Process(
+        target=_observe_in_child, args=(collector,)
+    )
+    child.start()
+    child.join()
+    collector.observe(_Graph(1))
+    collector.close()
+
+    assert child.exitcode == 0
+    parent_capture = _captures(tmp_path / f"evidence-{parent_pid}.jsonl")
+    child_capture = _captures(tmp_path / f"evidence-{child.pid}.jsonl")
+    assert [event["capture_id"] for event in parent_capture] == [0]
+    assert [event["capture_id"] for event in child_capture] == [0]
+
+
+def test_install_requires_per_process_output(monkeypatch) -> None:
+    monkeypatch.setenv(OUTPUT_ENV, "/tmp/evidence.jsonl")
+
+    with pytest.raises(ValueError, match=r"\{pid\} placeholder"):
+        install_from_env()
 
 
 def test_groups_only_bidirectionally_compatible_captures(tmp_path) -> None:

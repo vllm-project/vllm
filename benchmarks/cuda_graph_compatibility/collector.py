@@ -224,22 +224,58 @@ class CompatibilityCollector:
             self._output.close()
 
 
-def install_from_env() -> CompatibilityCollector | None:
+class ProcessLocalCollector:
+    """Create independent compatibility collectors after a process fork."""
+
+    def __init__(self, factory: Callable[[int], CompatibilityCollector]) -> None:
+        self._factory = factory
+        self._pid = os.getpid()
+        self._lock = threading.Lock()
+        self._collector: CompatibilityCollector | None = factory(self._pid)
+        os.register_at_fork(after_in_child=self._reset_after_fork)
+
+    def _reset_after_fork(self) -> None:
+        self._pid = os.getpid()
+        self._lock = threading.Lock()
+        self._collector = None
+
+    def _get_collector(self) -> CompatibilityCollector:
+        pid = os.getpid()
+        if pid != self._pid:
+            self._reset_after_fork()
+        with self._lock:
+            if self._collector is None:
+                self._collector = self._factory(pid)
+            return self._collector
+
+    def observe(self, graph: Any) -> None:
+        self._get_collector().observe(graph)
+
+    def close(self) -> None:
+        if os.getpid() == self._pid and self._collector is not None:
+            self._collector.close()
+
+
+def install_from_env() -> ProcessLocalCollector | None:
     output = os.environ.get(OUTPUT_ENV)
     if not output:
         return None
+    if "{pid}" not in output:
+        raise ValueError(f"{OUTPUT_ENV} must contain the {{pid}} placeholder")
 
     import torch
     from cuda.bindings import runtime as cuda_runtime
 
-    output_path = Path(output.replace("{pid}", str(os.getpid())))
-    collector = CompatibilityCollector(
-        cuda_runtime,
-        output_path,
-        environment={
-            "torch_version": torch.__version__,
-            "torch_cuda_version": torch.version.cuda,
-        },
+    environment = {
+        "torch_version": torch.__version__,
+        "torch_cuda_version": torch.version.cuda,
+    }
+    collector = ProcessLocalCollector(
+        lambda pid: CompatibilityCollector(
+            cuda_runtime,
+            Path(output.replace("{pid}", str(pid))),
+            environment=environment,
+        )
     )
     torch.cuda.graphs.register_graph_capture_end_hook(collector.observe)
     atexit.register(collector.close)

@@ -16,9 +16,9 @@ export VLLM_CUDAGRAPH_COMPATIBILITY_OUTPUT=/tmp/vllm-cg-compat-{pid}.jsonl
 vllm serve <model> <arguments>
 ```
 
-The `{pid}` placeholder prevents API and engine processes from overwriting one
-another. Files with no captures belong to processes that did not initialize a
-CUDA model runner.
+The required `{pid}` placeholder prevents API, engine, and forked worker
+processes from overwriting one another. Files with no captures belong to
+processes that did not initialize a CUDA model runner.
 
 Summarize the per-process event streams after the server exits:
 
