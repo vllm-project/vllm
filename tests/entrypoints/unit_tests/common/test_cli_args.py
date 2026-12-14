@@ -77,6 +77,17 @@ def test_config_arg_parsing(serve_parser, cli_config_file):
     assert args.port == 9000
 
 
+@pytest.mark.parametrize("key", ["enable-prefix-caching", "enable_prefix_caching"])
+def test_config_false_turns_off_serve_flag(vllm_parser, tmp_path, key):
+    """`false` in a `vllm serve --config` file works like `--no-<flag>`."""
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(f"model: Qwen/Qwen3-0.6B\n{key}: false\n")
+
+    args = vllm_parser.parse_args(["serve", "--config", str(config_file)])
+
+    assert args.enable_prefix_caching is False
+
+
 def test_logging_config_cli_args(serve_parser):
     args = serve_parser.parse_args(
         [
