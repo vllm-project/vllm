@@ -89,7 +89,6 @@ from vllm.model_executor.utils import refill_derived, replace_parameter
 from vllm.models.muse_spark.common.moe import (  # noqa: F401 re-exported
     MuseSparkConsolidatedRoutedExperts,
     MuseSparkRouter,
-    configure_expert_lora,
     needs_pre_norm_all_reduce,
 )
 from vllm.models.muse_spark.common.moe import (
@@ -815,44 +814,6 @@ class MuseSparkUnquantizedFusedMoE(UnquantizedFusedMoEMethod):
             FusedMoEMethodBase.__init__(self, moe)
             self.unquantized_backend = UnquantizedMoeBackend.TRITON
             self.experts_cls = TritonExperts
-            cfg = get_current_vllm_config_or_none()
-            lora = cfg.lora_config if cfg is not None else None
-            if (
-                moe.is_lora_enabled
-                and cfg is not None
-                and lora is not None
-                and lora.lora_dtype == torch.float32
-            ):
-                from vllm.models.muse_spark.nvidia.merge_order_experts import (
-                    MuseSparkMergeOrderExperts,
-                )
-
-                if moe.in_dtype != torch.bfloat16:
-                    raise ValueError(
-                        "Muse Spark FP32 expert LoRA requires BF16 base activations."
-                    )
-                if lora.enable_mixed_moe_lora_format:
-                    raise ValueError(
-                        "Muse Spark FP32 expert LoRA requires the native 3D adapter "
-                        "format; disable enable_mixed_moe_lora_format."
-                    )
-                if (
-                    lora.max_lora_rank != 8
-                    or lora.max_loras != 1
-                    or lora.fully_sharded_loras
-                    or lora.enable_moe_shared_loras
-                    or cfg.parallel_config.tensor_parallel_size not in (1, 2)
-                    or not cfg.model_config.enforce_eager
-                ):
-                    raise ValueError(
-                        "Muse Spark FP32 expert LoRA requires eager mode, TP 1 or 2, "
-                        "one expert-only adapter slot, and max_lora_rank=8."
-                    )
-                if moe.num_experts % moe.moe_parallel_config.ep_size:
-                    raise ValueError(
-                        "Muse Spark FP32 expert LoRA requires equally sized EP shards."
-                    )
-                self.experts_cls = MuseSparkMergeOrderExperts
             return
         super().__init__(moe)
         modular = uses_modular_all2all(moe)
@@ -958,7 +919,6 @@ class MuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts):
         quant_config: QuantizationConfig | None,
         moe_config: FusedMoEConfig,
     ) -> FusedMoEMethodBase:
-        configure_expert_lora(moe_config, prefix)
         if isinstance(quant_config, OnlineQuantizationConfig) and (
             resolved := quant_config.resolve_quant_method_cls(type(self), prefix)
         ):

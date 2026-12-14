@@ -83,9 +83,7 @@ def _write_nvfp4_experts(path, model):
     config.write_text(json.dumps(body))
 
 
-def _save_checkpoints(
-    tmp_path, *, bf16_experts=False, nvfp4=False, target=None, num_experts=16
-):
+def _save_checkpoints(tmp_path, *, bf16_experts=False, nvfp4=False):
     from peft import LoraConfig, get_peft_model
     from transformers import MuseSparkConfig, MuseSparkForConditionalGeneration
 
@@ -101,7 +99,7 @@ def _save_checkpoints(
             num_attention_heads=4,
             num_key_value_heads=2,
             intermediate_size=512,
-            num_local_experts=num_experts,
+            num_local_experts=16,
             moe_hidden_size=128,
             moe_intermediate_size=128,
             num_shared_experts=0,
@@ -148,12 +146,9 @@ def _save_checkpoints(
             model,
             LoraConfig(
                 r=8,
-                lora_alpha=4 if target else 8,
-                alpha_pattern={target: 8} if target else {},
+                lora_alpha=8,
                 target_modules=[],
-                target_parameters=[target]
-                if target
-                else ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"],
+                target_parameters=["mlp.experts.gate_up_proj", "mlp.experts.down_proj"],
             ),
         )
         with torch.no_grad():
@@ -170,37 +165,21 @@ def _save_checkpoints(
     reason="These Muse Spark expert LoRA backends run on Hopper",
 )
 @pytest.mark.parametrize(
-    "tp_size, factor_dtype, use_ep, nvfp4, target",
+    "tp_size, use_ep, nvfp4",
     [
-        (1, torch.bfloat16, False, False, None),
-        (1, torch.bfloat16, False, False, "mlp.experts.gate_up_proj"),
-        (1, torch.float32, False, False, "mlp.experts.gate_up_proj"),
-        (1, torch.float32, False, False, "mlp.experts.down_proj"),
-        (1, torch.bfloat16, False, True, None),
-        pytest.param(
-            2, torch.bfloat16, True, False, None, marks=multi_gpu_marks(num_gpus=2)
-        ),
-        pytest.param(
-            2, torch.bfloat16, True, True, None, marks=multi_gpu_marks(num_gpus=2)
-        ),
-        pytest.param(
-            2, torch.float32, False, False, None, marks=multi_gpu_marks(num_gpus=2)
-        ),
-        pytest.param(
-            2, torch.float32, True, False, None, marks=multi_gpu_marks(num_gpus=2)
-        ),
+        (1, False, False),
+        (1, False, True),
+        pytest.param(2, True, False, marks=multi_gpu_marks(num_gpus=2)),
+        pytest.param(2, True, True, marks=multi_gpu_marks(num_gpus=2)),
     ],
 )
 def test_expert_lora_matches_merged_weights(
-    vllm_runner, tmp_path, tp_size, factor_dtype, use_ep, nvfp4, target
+    vllm_runner, tmp_path, tp_size, use_ep, nvfp4
 ):
-    merge_order = factor_dtype == torch.float32
     _save_checkpoints(
         tmp_path,
-        bf16_experts=merge_order or nvfp4,
+        bf16_experts=nvfp4,
         nvfp4=nvfp4,
-        target=target,
-        num_experts=15 if use_ep and not merge_order and not nvfp4 else 16,
     )
     options = dict(
         dtype="bfloat16",
@@ -229,14 +208,10 @@ def test_expert_lora_matches_merged_weights(
     with vllm_runner(str(tmp_path / "merged"), **options) as runner:
         merged = probabilities(runner.llm)
     base = tmp_path / "base"
-    mixed_format = target is not None and factor_dtype == torch.bfloat16
-    adapter = LoRARequest(
-        "experts", 1, str(tmp_path / "adapter"), is_3d_lora_weight=mixed_format
-    )
+    adapter = LoRARequest("experts", 1, str(tmp_path / "adapter"))
     lora_options = dict(
         enable_lora=True,
-        lora_dtype=factor_dtype,
-        enable_mixed_moe_lora_format=mixed_format,
+        lora_dtype=torch.bfloat16,
         max_lora_rank=8,
         lora_target_modules=["experts"],
         **options,
@@ -271,74 +246,7 @@ def test_expert_lora_matches_merged_weights(
 
     # Total variation over the entire vocabulary, at identical prefixes.
     assert ((active - merged).abs().sum(dim=1) / 2 < 0.01).all()
-    if merge_order:
-        assert torch.equal(active.argmax(dim=1), merged.argmax(dim=1))
-        torch.testing.assert_close(active, merged, atol=0.0001, rtol=0)
     assert ((inactive - merged).abs().sum(dim=1) / 2 > 0.05).all()
-
-
-@pytest.mark.skipif(
-    not current_platform.is_cuda()
-    or not current_platform.is_device_capability_family(90),
-    reason="Muse Spark BF16 expert LoRA uses Hopper",
-)
-@pytest.mark.parametrize("input_group", [1, 2])
-@pytest.mark.parametrize("use_ep", [False, True])
-def test_merge_order_projection_mixed_routes(input_group, use_ep):
-    from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
-        moe_align_block_size,
-    )
-    from vllm.models.muse_spark.nvidia.merge_order_experts import _muse_tile_projection
-
-    # One-hot activations expose the actual rounded weight column in the output.
-    # Odd dimensions also exercise the last tile's load and store masks.
-    experts, outputs, inputs, rank = 3, 35, 37, 8
-    rng = torch.Generator().manual_seed(970094)
-    base = torch.randn(experts, outputs, inputs, generator=rng).bfloat16()
-    a = torch.randn(1, experts, rank, inputs, generator=rng)
-    b = torch.randn(1, experts, outputs, rank, generator=rng)
-    merged = base + torch.bmm(b[0], a[0]).bfloat16()
-    ids = torch.tensor([[0, 2], [1, 0], [2, 1], [0, 1], [1, 2]], dtype=torch.int32)
-    active = torch.tensor([True, False, False, True, True])
-    # On EP rank 1, some rows belong to rank 0 and must never read or write
-    # local expert tensors. Both active and inactive slots contain remote routes.
-    if use_ep:
-        expert_map = torch.tensor([-1, -1, -1, 0, 1, 2], device="cuda")
-        local = torch.tensor([[1, 0], [1, 1], [0, 1], [0, 1], [0, 0]]).bool()
-        global_ids = ids + experts * local
-    else:
-        expert_map = None
-        local = torch.ones_like(ids, dtype=torch.bool)
-        global_ids = ids
-    global_experts = experts if expert_map is None else expert_map.numel()
-    groups = global_ids + active.int()[:, None] * global_experts
-    schedule = moe_align_block_size(groups.cuda(), 16, 2 * global_experts)
-    rows = torch.arange(ids.numel())
-    columns = (rows // input_group * 7) % inputs
-    x = torch.nn.functional.one_hot(columns[::input_group], inputs).bfloat16().cuda()
-    result = torch.full(
-        (ids.numel(), outputs), torch.nan, dtype=torch.bfloat16, device="cuda"
-    )
-    _muse_tile_projection(
-        x,
-        base.cuda(),
-        (a.cuda(),),
-        (b.cuda(),),
-        result,
-        schedule,
-        ids.numel(),
-        input_group,
-        expert_map,
-    )
-    expected = torch.where(
-        active[rows // ids.size(1), None],
-        merged[ids.flatten().long(), :, columns],
-        base[ids.flatten().long(), :, columns],
-    )
-    result = result.cpu()
-    local = local.flatten()
-    torch.testing.assert_close(result[local], expected[local], rtol=0, atol=0)
-    assert result[~local].isnan().all()
 
 
 @pytest.mark.skipif(

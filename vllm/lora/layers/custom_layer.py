@@ -19,6 +19,7 @@ from .base_linear import BaseLinearLayerWithLoRA
 from .column_parallel_linear import (
     ColumnParallelLinearWithLoRA,
     ColumnParallelLinearWithShardedLoRA,
+    MergedColumnParallelLinearVariableSliceWithLoRA,
     MergedColumnParallelLinearWithLoRA,
     MergedColumnParallelLinearWithShardedLoRA,
 )
@@ -291,7 +292,7 @@ class Glm5NextIndexerWkWeightsWithLoRA(MergedColumnParallelLinearWithLoRA):
         )
 
 
-class MuseSparkQKVOGateWithLoRA(MergedColumnParallelLinearWithLoRA):
+class MuseSparkQKVOGateWithLoRA(MergedColumnParallelLinearVariableSliceWithLoRA):
     """LoRA on Muse Spark's packed Q, K, V and O-gate projection."""
 
     @classmethod
@@ -303,13 +304,10 @@ class MuseSparkQKVOGateWithLoRA(MergedColumnParallelLinearWithLoRA):
         model_config=None,
         decorate: bool = True,
     ) -> bool:
-        return (
-            type(source_layer).__name__ == "MuseSparkQKVOGateParallelLinear"
-            and (
-                not decorate
-                or issubclass(cls, MergedColumnParallelLinearWithShardedLoRA)
-                == lora_config.fully_sharded_loras
-            )
+        return type(source_layer).__name__ == "MuseSparkQKVOGateParallelLinear" and (
+            not decorate
+            or issubclass(cls, MergedColumnParallelLinearWithShardedLoRA)
+            == lora_config.fully_sharded_loras
         )
 
     def set_lora(
@@ -318,12 +316,7 @@ class MuseSparkQKVOGateWithLoRA(MergedColumnParallelLinearWithLoRA):
         lora_a: torch.Tensor | list[torch.Tensor | None],
         lora_b: torch.Tensor | list[torch.Tensor | None],
     ) -> None:
-        if isinstance(lora_b, torch.Tensor):
-            # A checkpoint targeting the packed runtime layer already uses its
-            # row order; split each part before TP takes its local heads.
-            lora_a = [lora_a] * self.n_slices
-            lora_b = list(lora_b.split(self.output_sizes))
-        else:
+        if not isinstance(lora_b, torch.Tensor):
             # Separate HF Q/K projections store even then odd rows per head.
             # The base loader interleaves them before executing attention.
             head_dim = self.base_layer.head_size

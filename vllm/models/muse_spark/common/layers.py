@@ -344,8 +344,6 @@ class MuseSparkQKVOGateParallelLinear(ColumnParallelLinear):
     head group. KV-head padding is not supported.
     """
 
-    lora_packed_modules = ["q_proj", "k_proj", "v_proj", "gate_proj"]
-
     def __init__(
         self,
         hidden_size: int,
