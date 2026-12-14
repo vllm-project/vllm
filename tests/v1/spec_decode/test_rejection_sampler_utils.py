@@ -1431,6 +1431,7 @@ def test_greedy_drafts_are_verified_against_the_watermarked_sample(monkeypatch):
         temperature=SimpleNamespace(
             np=np.array(temperatures, dtype=np.float32), gpu=inputs["temperature"]
         ),
+        draft_temperature=SimpleNamespace(gpu=inputs["temperature"]),
         seeds=SimpleNamespace(gpu=inputs["seed"]),
     )
     sampler.req_states = SimpleNamespace(

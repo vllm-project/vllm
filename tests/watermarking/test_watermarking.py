@@ -1181,10 +1181,12 @@ def _pin_sampler(watermarking, temperatures, contexts, scope="none"):
     sampler.watermarking = SimpleNamespace(
         np=np.array(watermarking), gpu=torch.tensor(watermarking)
     )
+    temperature_state = SimpleNamespace(
+        np=np.array(temperatures), gpu=torch.tensor(temperatures)
+    )
     sampler.sampling_states = SimpleNamespace(
-        temperature=SimpleNamespace(
-            np=np.array(temperatures), gpu=torch.tensor(temperatures)
-        ),
+        temperature=temperature_state,
+        draft_temperature=temperature_state,
         seeds=SimpleNamespace(gpu=torch.zeros(len(temperatures), dtype=torch.int64)),
     )
     sampler.use_fp64_gumbel = False
