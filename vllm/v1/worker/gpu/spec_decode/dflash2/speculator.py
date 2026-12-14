@@ -80,6 +80,152 @@ def _selector_walk_kernel(
 
 
 @triton.jit
+def _fused_score_walk_kernel(
+    predecessor_ptr,
+    successor_ptr,
+    candidate_ptr,
+    unary_ptr,
+    hidden_ptr,
+    anchor_ptr,
+    sample_pos_ptr,
+    req_state_ptr,
+    temperature_ptr,
+    seeds_ptr,
+    tokens_ptr,
+    realized_scores_ptr,
+    anchor_stride,
+    vocab_size,
+    NUM_STEPS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    RANK: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+    SAMPLE_PROBABILISTIC: tl.constexpr,
+    USE_FP64: tl.constexpr,
+):
+    """Fuse DFlash2 edge scoring and sequential walk without materializing
+    the [B, K, TOP_K, TOP_K] edge matrix."""
+    row = tl.program_id(0)
+    k = tl.arange(0, BLOCK_K)
+    k_mask = k < TOP_K
+
+    req_state = tl.load(req_state_ptr + row * NUM_STEPS)
+    valid = req_state >= 0
+    temperature = tl.load(temperature_ptr + req_state, mask=valid, other=0.0)
+    seed = tl.load(seeds_ptr + req_state, mask=valid, other=0)
+
+    prev_token = tl.load(anchor_ptr + row * anchor_stride, mask=valid, other=0).to(
+        tl.int64
+    )
+    prev_token = tl.minimum(tl.maximum(0, prev_token), vocab_size - 1)
+
+    if SINGLE_TILE:
+        r = tl.arange(0, BLOCK_R)
+        r_mask = r < RANK
+        flat0 = row * NUM_STEPS
+        cand = tl.load(
+            candidate_ptr + flat0 * TOP_K + k,
+            mask=k_mask & valid,
+            other=0,
+        ).to(tl.int64)
+        succ = tl.load(
+            successor_ptr + cand[:, None] * RANK + r[None, :],
+            mask=k_mask[:, None] & r_mask[None, :] & valid,
+            other=0.0,
+        )
+
+    for step in tl.static_range(NUM_STEPS):
+        flat = row * NUM_STEPS + step
+        cand_base = flat * TOP_K
+        unary = tl.load(
+            unary_ptr + cand_base + k,
+            mask=k_mask & valid,
+            other=0.0,
+        ).to(tl.float32)
+
+        if SINGLE_TILE:
+            hidden = tl.load(
+                hidden_ptr + flat * RANK + r,
+                mask=r_mask & valid,
+                other=0.0,
+            )
+            pred = tl.load(
+                predecessor_ptr + prev_token * RANK + r,
+                mask=r_mask & valid,
+                other=0.0,
+            )
+            ctx = pred.to(tl.float32) * hidden.to(tl.float32)
+            edges = tl.sum(ctx[None, :] * succ.to(tl.float32), axis=1)
+            if step + 1 < NUM_STEPS:
+                next_cand = tl.load(
+                    candidate_ptr + (flat + 1) * TOP_K + k,
+                    mask=k_mask & valid,
+                    other=0,
+                ).to(tl.int64)
+                next_succ = tl.load(
+                    successor_ptr + next_cand[:, None] * RANK + r[None, :],
+                    mask=k_mask[:, None] & r_mask[None, :] & valid,
+                    other=0.0,
+                )
+        else:
+            cand = tl.load(
+                candidate_ptr + cand_base + k,
+                mask=k_mask & valid,
+                other=0,
+            ).to(tl.int64)
+            edges = tl.zeros((BLOCK_K,), dtype=tl.float32)
+            for r_start in tl.static_range(0, RANK, BLOCK_R):
+                r_tile = r_start + tl.arange(0, BLOCK_R)
+                r_tile_mask = r_tile < RANK
+                hidden = tl.load(
+                    hidden_ptr + flat * RANK + r_tile,
+                    mask=r_tile_mask & valid,
+                    other=0.0,
+                )
+                pred = tl.load(
+                    predecessor_ptr + prev_token * RANK + r_tile,
+                    mask=r_tile_mask & valid,
+                    other=0.0,
+                )
+                ctx = pred.to(tl.float32) * hidden.to(tl.float32)
+                succ_tile = tl.load(
+                    successor_ptr + cand[:, None] * RANK + r_tile[None, :],
+                    mask=k_mask[:, None] & r_tile_mask[None, :] & valid,
+                    other=0.0,
+                )
+                edges += tl.sum(ctx[None, :] * succ_tile.to(tl.float32), axis=1)
+
+        scores_f32 = tl.where(k_mask & valid, unary + edges, float("-inf"))
+        scores_sample = scores_f32.to(tl.float64 if USE_FP64 else tl.float32)
+
+        sample_pos = tl.load(sample_pos_ptr + flat, mask=valid, other=0) - 1
+        _, index = gumbel_noised_argmax(
+            scores_sample,
+            cand,
+            k_mask & valid,
+            spec_step_seed(seed, step),
+            sample_pos,
+            temperature if SAMPLE_PROBABILISTIC else 0.0,
+            IS_DRAFTING=True,
+            USE_FP64=USE_FP64,
+        )
+        tl.store(
+            realized_scores_ptr + cand_base + k,
+            scores_f32,
+            mask=k_mask & valid,
+        )
+        token = tl.sum(tl.where(k == index, cand, tl.zeros_like(cand)), axis=0)
+        tl.store(tokens_ptr + flat, token, mask=valid)
+        prev_token = tl.minimum(tl.maximum(0, token), vocab_size - 1)
+
+        if SINGLE_TILE:
+            if step + 1 < NUM_STEPS:
+                cand = next_cand
+                succ = next_succ
+
+
+@triton.jit
 def _cache_draft_logits_kernel(
     draft_logits_ptr,
     cached_candidate_ptr,
@@ -169,6 +315,69 @@ class CandidateSampler:
                 draft_logits,
             )
 
+    def sample_fused(
+        self,
+        predecessor_table: torch.Tensor,
+        successor_table: torch.Tensor,
+        candidate_ids: torch.Tensor,
+        unary_logits: torch.Tensor,
+        projected_hidden: torch.Tensor,
+        anchor_token_ids: torch.Tensor,
+        num_reqs: int,
+        sample_pos: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        draft_tokens: torch.Tensor,
+        draft_logits: DraftLogitsCache | None,
+        use_fp64: bool,
+    ) -> None:
+        if num_reqs == 0 or self.num_steps == 0:
+            return
+        predecessor_table = predecessor_table.contiguous()
+        successor_table = successor_table.contiguous()
+        candidate_ids = candidate_ids.contiguous()
+        unary_logits = unary_logits.contiguous()
+        projected_hidden = projected_hidden.contiguous()
+        sample_pos = sample_pos.contiguous()
+        idx_mapping = idx_mapping.contiguous()
+        vocab_size, rank = predecessor_table.shape
+        block_k = triton.next_power_of_2(self.top_k)
+        block_r = min(256, max(16, triton.next_power_of_2(rank)))
+        _fused_score_walk_kernel[(num_reqs,)](
+            predecessor_table,
+            successor_table,
+            candidate_ids,
+            unary_logits,
+            projected_hidden,
+            anchor_token_ids,
+            sample_pos,
+            idx_mapping,
+            temperature,
+            seeds,
+            draft_tokens,
+            self.scores,
+            anchor_token_ids.stride(0),
+            vocab_size,
+            NUM_STEPS=self.num_steps,
+            TOP_K=self.top_k,
+            RANK=rank,
+            BLOCK_K=block_k,
+            BLOCK_R=block_r,
+            SINGLE_TILE=rank <= block_r,
+            SAMPLE_PROBABILISTIC=draft_logits is not None,
+            USE_FP64=use_fp64,
+            num_warps=4,
+        )
+
+        if draft_logits is not None:
+            self._cache_draft_logits(
+                candidate_ids,
+                num_reqs * self.num_steps,
+                idx_mapping,
+                draft_logits,
+            )
+
     def _cache_draft_logits(
         self,
         candidate_ids: torch.Tensor,
@@ -204,12 +413,49 @@ class DFlash2Speculator(DFlashSpeculator):
         self.candidate_sampler = CandidateSampler(
             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
         )
+        # Keep the two-stage (B*K,) grid for small batches where it fills more SMs.
+        self._fused_walk_min_reqs = max(32, 4 * self.num_speculative_steps)
+
+    def _get_fused_selector(self, num_reqs: int):
+        if (
+            type(self) is not DFlash2Speculator
+            or self.draft_tokens.device.type != "cuda"
+            or num_reqs < self._fused_walk_min_reqs
+        ):
+            return None
+        inner = getattr(self.model, "model", None)
+        selector = getattr(inner, "candidate_selector", None)
+        if selector is None or not all(
+            hasattr(selector, attr)
+            for attr in (
+                "predecessor_codebook",
+                "successor_codebook",
+                "hidden_projection",
+            )
+        ):
+            return None
+        return selector
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         # fp32 so the walk and the rejection that checks it read the same
         # distribution; -inf because the cache kernel writes only the K
         # candidates.
         return torch.float32, -float("inf")
+
+    def _extract_candidates(
+        self, model_output: torch.Tensor, num_reqs: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        num_sample = num_reqs * self.num_speculative_steps
+        hidden_states = model_output[self.sample_indices[:num_sample]].view(
+            num_reqs, self.num_speculative_steps, -1
+        )
+        candidate_ids, unary_logits = self.model.compute_candidates(
+            self.to_head_dtype(hidden_states.flatten(0, 1))
+        )
+        candidate_ids = candidate_ids.view(
+            num_reqs, self.num_speculative_steps, self.top_k
+        )
+        return candidate_ids, unary_logits.view_as(candidate_ids), hidden_states
 
     def _generate_draft(
         self,
@@ -227,19 +473,44 @@ class DFlash2Speculator(DFlashSpeculator):
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
-        candidate_ids, scores = self._prepare_candidates(model_output, num_reqs)
-        self.candidate_sampler.sample(
-            candidate_ids,
-            scores,
-            num_reqs,
-            self.sample_pos,
-            self.sample_idx_mapping,
-            self.temperature,
-            self.seeds,
-            self.draft_tokens,
-            self.draft_logits,
-            self.use_fp64_gumbel,
-        )
+        selector = self._get_fused_selector(num_reqs)
+        if selector is not None:
+            candidate_ids, unary_logits, hidden_states = self._extract_candidates(
+                model_output, num_reqs
+            )
+            anchor_token_ids = self.input_buffers.input_ids[
+                : num_reqs * self.num_query_per_req : self.num_query_per_req
+            ]
+            self.candidate_sampler.sample_fused(
+                selector.predecessor_codebook,
+                selector.successor_codebook,
+                candidate_ids,
+                unary_logits,
+                selector.hidden_projection(hidden_states),
+                anchor_token_ids,
+                num_reqs,
+                self.sample_pos,
+                self.sample_idx_mapping,
+                self.temperature,
+                self.seeds,
+                self.draft_tokens,
+                self.draft_logits,
+                self.use_fp64_gumbel,
+            )
+        else:
+            candidate_ids, scores = self._prepare_candidates(model_output, num_reqs)
+            self.candidate_sampler.sample(
+                candidate_ids,
+                scores,
+                num_reqs,
+                self.sample_pos,
+                self.sample_idx_mapping,
+                self.temperature,
+                self.seeds,
+                self.draft_tokens,
+                self.draft_logits,
+                self.use_fp64_gumbel,
+            )
         if self.enable_adaptive_verification:
             num_sample = num_reqs * self.num_speculative_steps
             self._maybe_predict_acceptance(
@@ -249,19 +520,10 @@ class DFlash2Speculator(DFlashSpeculator):
             )
 
     def _prepare_candidates(self, model_output, num_reqs):
-        num_sample = num_reqs * self.num_speculative_steps
-        hidden_states = model_output[self.sample_indices[:num_sample]].view(
-            num_reqs, self.num_speculative_steps, -1
+        candidate_ids, unary_logits, hidden_states = self._extract_candidates(
+            model_output, num_reqs
         )
-        candidate_ids, unary_logits = self.model.compute_candidates(
-            self.to_head_dtype(hidden_states.flatten(0, 1))
-        )
-        candidate_ids = candidate_ids.view(
-            num_reqs, self.num_speculative_steps, self.top_k
-        )
-        scores = self._score_candidates(
-            candidate_ids, unary_logits.view_as(candidate_ids), hidden_states
-        )
+        scores = self._score_candidates(candidate_ids, unary_logits, hidden_states)
         return candidate_ids, scores
 
     def _score_candidates(
