@@ -48,6 +48,7 @@ class Ling3Parser(Glm47MoeParser):
         parser_config = replace(
             glm47_moe_config(thinking=self.thinking_enabled),
             name="ling3",
+            stream_json_arg_values=False,
         )
         kwargs.setdefault(
             "parser_engine_config",
