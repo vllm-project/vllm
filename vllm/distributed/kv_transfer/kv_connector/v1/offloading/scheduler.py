@@ -59,7 +59,6 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
-    SchedulerView,
     StepEndContext,
     StepResult,
     StoreTrigger,
@@ -345,7 +344,7 @@ class _StoreJobSink:
         )
 
 
-class OffloadingConnectorScheduler(SchedulerView):
+class OffloadingConnectorScheduler:
     """Implementation of Scheduler side methods"""
 
     _offloading_enabled = True
@@ -481,9 +480,6 @@ class OffloadingConnectorScheduler(SchedulerView):
             handler_cls.trigger: handler_cls(self.config, self._events_tracker)
             for handler_cls in handler_classes
         }
-
-        with self.manager.lock:
-            self.manager.bind_scheduler_view(self)
 
     # Read by has_pending_push_work(). Declared on the class so an instance
     # built without __init__ still reads False rather than raising.
@@ -864,15 +860,33 @@ class OffloadingConnectorScheduler(SchedulerView):
             return None, full_attention_hit_boundary
 
         # Possibly delay the request if any hit chunk is already being loaded.
-        if self._chunks_being_loaded and any(
-            key in self._chunks_being_loaded
-            for key in self._load_keys(req_status, num_computed_tokens + num_hit_tokens)
-        ):
-            logger.debug(
-                "Delaying request %s since some of its chunks are already being loaded",
-                req_status.req.request_id,
-            )
-            return None, full_attention_hit_boundary
+        if self._chunks_being_loaded:
+            for group_config, group_state in zip(
+                self.config.kv_group_configs, req_status.group_states
+            ):
+                tokens_per_chunk = group_config.tokens_per_chunk
+                sliding_window_size_in_chunks = group_config.load_window_size_in_chunks(
+                    num_computed_tokens + num_hit_tokens
+                )
+                offload_keys = group_state.offload_keys
+                num_chunks = cdiv(
+                    num_computed_tokens + num_hit_tokens, tokens_per_chunk
+                )
+                start_chunk_idx = num_computed_tokens // tokens_per_chunk
+                if sliding_window_size_in_chunks is not None:
+                    # Not offload_keys[-window:]: a chunked-local window can be 0.
+                    start_chunk_idx = max(
+                        start_chunk_idx, num_chunks - sliding_window_size_in_chunks
+                    )
+                offload_keys = offload_keys[start_chunk_idx:num_chunks]
+                if any(key in self._chunks_being_loaded for key in offload_keys):
+                    # Hit chunks are being loaded, so delay the request.
+                    logger.debug(
+                        "Delaying request %s since some of its"
+                        " chunks are already being loaded",
+                        req_status.req.request_id,
+                    )
+                    return None, full_attention_hit_boundary
 
         logger.debug(
             "Request %s hit %s offloaded tokens after %s GPU hit tokens",
@@ -882,48 +896,6 @@ class OffloadingConnectorScheduler(SchedulerView):
         )
 
         return num_hit_tokens, full_attention_hit_boundary
-
-    def _load_keys(
-        self,
-        req_status: RequestOffloadState,
-        num_cached_tokens: int,
-        partial_tail_boundary: int | None = None,
-    ) -> list[OffloadKey]:
-        """Keys a load ending at `num_cached_tokens` reads, in group order."""
-        num_computed_tokens = req_status.num_locally_computed_tokens
-        keys: list[OffloadKey] = []
-        for group_config, group_state in zip(
-            self.config.kv_group_configs, req_status.group_states
-        ):
-            tokens_per_chunk = group_config.tokens_per_chunk
-            num_chunks = cdiv(num_cached_tokens, tokens_per_chunk)
-            start_chunk_idx = num_computed_tokens // tokens_per_chunk
-            window = group_config.load_window_size_in_chunks(num_cached_tokens)
-            if window is not None:
-                start_chunk_idx = max(start_chunk_idx, num_chunks - window)
-            if partial_tail_boundary is None:
-                keys.extend(group_state.offload_keys[start_chunk_idx:num_chunks])
-                continue
-            keys.extend(group_state.offload_keys[start_chunk_idx : num_chunks - 1])
-            keys.append(
-                req_status.register_boundary_key(
-                    group_config.group_idx, partial_tail_boundary
-                )
-            )
-        return keys
-
-    def lookup_request(self, req_context: ReqContext) -> list[OffloadKey] | None:
-        req_status = self._req_status[req_context.req_id]
-        num_hit_tokens = self._lookup(
-            req_status, req_status.max_num_new_tokens, probe=_LookupProbe()
-        )
-        if num_hit_tokens is None:
-            req_status.load_end = None
-            return None
-        req_status.load_end = req_status.num_locally_computed_tokens + num_hit_tokens
-        return self._load_keys(
-            req_status, req_status.load_end, req_status.partial_tail_boundary
-        )
 
     def _lookup(
         self,
@@ -1195,7 +1167,6 @@ class OffloadingConnectorScheduler(SchedulerView):
             return None, False
 
         req_status.num_locally_computed_tokens = num_computed_tokens
-        req_status.max_num_new_tokens = max_num_new_tokens
 
         num_hit_tokens: int | None
         probe = _LookupProbe()

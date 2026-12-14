@@ -345,10 +345,6 @@ class RequestOffloadState:
     max_offload_tokens: int | None = None
     # number of hits in the GPU cache
     num_locally_computed_tokens: int = 0
-    # Load cap from the connector's non-offloaded groups at the last lookup.
-    max_num_new_tokens: int | None = None
-    # End of the hit found by the last lookup_request(); None if deferred.
-    load_end: int | None = None
     # In-flight job IDs. Per the connector's invariant, at any given time
     # this contains either a single load job, or one or more store jobs.
     transfer_jobs: set[int] = field(default_factory=set)
