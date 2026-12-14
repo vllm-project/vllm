@@ -44,7 +44,7 @@ DECODE_SPEC_CONFIG="{\"method\":\"${SD_METHOD}\",\"model\":\"${SD_MODEL}\",\"num
 
 # ── Test matrix ──────────────────────────────────────────────────────────
 
-KV_BUFFER_DEVICES="${KV_BUFFER_DEVICES:-cuda cpu}"
+KV_BUFFER_DEVICES="${KV_BUFFER_DEVICES:-}"
 
 # ── Cluster layout ───────────────────────────────────────────────────────
 
@@ -52,32 +52,44 @@ NUM_PREFILL_INSTANCES=${NUM_PREFILL_INSTANCES:-1}
 NUM_DECODE_INSTANCES=${NUM_DECODE_INSTANCES:-1}
 PREFILLER_TP_SIZE=${PREFILLER_TP_SIZE:-1}
 DECODER_TP_SIZE=${DECODER_TP_SIZE:-1}
-GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.7}
+GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-}
 KV_CACHE_MEMORY_BYTES=${KV_CACHE_MEMORY_BYTES:-}
 BLOCK_SIZE=${BLOCK_SIZE:-16}
 SERVER_HOST="${SERVER_HOST:-127.0.0.1}"
 NIXL_SIDE_CHANNEL_HOST="${NIXL_SIDE_CHANNEL_HOST:-$SERVER_HOST}"
 
-if [[ -n "$KV_CACHE_MEMORY_BYTES" ]]; then
-  KV_CACHE_ARGS=(--kv-cache-memory-bytes "$KV_CACHE_MEMORY_BYTES")
-else
-  KV_CACHE_ARGS=(--gpu-memory-utilization "$GPU_MEMORY_UTILIZATION")
-fi
-
 # Resolve the repository root from the script location instead of `.git`.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
 
-SMI_BIN=$(command -v nvidia-smi || command -v rocm-smi || command -v amd-smi || echo "")
+SMI_BIN=$(command -v nvidia-smi || command -v rocm-smi || command -v amd-smi || command -v xpu-smi || echo "")
 
-# ── Detect platform (NVIDIA vs ROCm) ────────────────────────────────────
+# ── Detect platform (NVIDIA vs ROCm vs XPU) ─────────────────────────────
 
 if [[ "$SMI_BIN" == *rocm-smi || "$SMI_BIN" == *amd-smi ]]; then
   GPU_PLATFORM="rocm"
   GPU_DEVICE_VAR="HIP_VISIBLE_DEVICES"
+  KV_BUFFER_DEVICES="${KV_BUFFER_DEVICES:-cuda cpu}"
+  GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.7}"
+elif [[ "$SMI_BIN" == *xpu-smi ]]; then
+  GPU_PLATFORM="xpu"
+  GPU_DEVICE_VAR="ZE_AFFINITY_MASK"
+  # Per-instance ZE_AFFINITY_MASK is incompatible with ze_ipc (see nixl_connector_usage.md).
+  export UCX_TLS="${UCX_TLS:-^ze_ipc}"
+  KV_BUFFER_DEVICES="${KV_BUFFER_DEVICES:-xpu cpu}"
+  # 24 GiB XPU cards (e.g. Arc Pro B60) need >0.7 for Llama-3.1-8B + EAGLE3.
+  GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.9}"
 else
   GPU_PLATFORM="nvidia"
   GPU_DEVICE_VAR="CUDA_VISIBLE_DEVICES"
+  KV_BUFFER_DEVICES="${KV_BUFFER_DEVICES:-cuda cpu}"
+  GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.7}"
+fi
+
+if [[ -n "$KV_CACHE_MEMORY_BYTES" ]]; then
+  KV_CACHE_ARGS=(--kv-cache-memory-bytes "$KV_CACHE_MEMORY_BYTES")
+else
+  KV_CACHE_ARGS=(--gpu-memory-utilization "$GPU_MEMORY_UTILIZATION")
 fi
 echo "Detected GPU platform: ${GPU_PLATFORM} (using ${GPU_DEVICE_VAR})"
 
@@ -174,8 +186,8 @@ wait_for_nixl_side_channel() {
 
 # ── Resolve GPU list ─────────────────────────────────────────────────────
 
-# Accept either CUDA_VISIBLE_DEVICES or HIP_VISIBLE_DEVICES
-VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-${HIP_VISIBLE_DEVICES:-}}"
+# Accept CUDA_VISIBLE_DEVICES, HIP_VISIBLE_DEVICES, or ZE_AFFINITY_MASK
+VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-${HIP_VISIBLE_DEVICES:-${ZE_AFFINITY_MASK:-}}}"
 
 if [[ -n "${VISIBLE_DEVICES}" ]]; then
   IFS=',' read -ra ALL_GPUS <<< "$VISIBLE_DEVICES"
@@ -185,6 +197,7 @@ else
     nvidia-smi) num=$($SMI_BIN --query-gpu=name --format=csv,noheader | wc -l) ;;
     rocm-smi)   num=$($SMI_BIN -l | grep -c GPU) ;;
     amd-smi)    num=$($SMI_BIN list | grep -c "^GPU") ;;
+    xpu-smi)    num=$($SMI_BIN discovery | grep -c "Device Name:") ;;
     *)          num=1 ;;
   esac
   for (( g=0; g<num; g++ )); do ALL_GPUS+=("$g"); done

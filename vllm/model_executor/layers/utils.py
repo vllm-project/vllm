@@ -387,7 +387,10 @@ _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES = 256 * 1024 * 1024
 
 
 def _amd_l3_cache_bytes(cache_info: list | None = None) -> int | None:
-    """The GPU's L3 (memory-side) cache size in bytes, or None.
+    """The GPU's L3 (memory-side) cache size in bytes.
+
+    Returns 0 when the hardware has no level-3 data cache, and None when
+    the cache information cannot be read.
 
     The skinny-GEMM weight cap tracks this cache: past it a weight cannot
     stay resident, and the skinny kernel's cost at n activation rows (~n
@@ -414,17 +417,18 @@ def _amd_l3_cache_bytes(cache_info: list | None = None) -> int | None:
             "cache_properties", []
         ):
             return cache["cache_size"] * 1024  # amdsmi reports KB
-    return None
+    return 0
 
 
 @functools.lru_cache(maxsize=1)
-def _skinny_gemm_max_weight_bytes() -> int:
+def _skinny_gemm_max_weight_bytes() -> int | None:
     """Effective skinny-GEMM weight cap in bytes, evaluated once.
 
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES > 0 overrides; 0 (the default)
     derives the cap from the hardware L3 (memory-side) cache size,
     falling back to _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES where that cannot
-    be read. lmhead_skinny_guard_permits runs per decode step, so this is
+    be read. Hardware without a memory-side cache has no cache-derived
+    cap. lmhead_skinny_guard_permits runs per decode step, so this is
     computed on the first call only (env access in hot paths: #17067).
     Tests that change the env var or mock the hardware read must call
     cache_clear().
@@ -432,7 +436,10 @@ def _skinny_gemm_max_weight_bytes() -> int:
     env_bytes = envs.VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES
     if env_bytes > 0:
         return env_bytes
-    return _amd_l3_cache_bytes() or _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES
+    cache_bytes = _amd_l3_cache_bytes()
+    if cache_bytes == 0:
+        return None
+    return cache_bytes or _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES
 
 
 def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
@@ -446,20 +453,21 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     size, read from the hardware once at first use, 256 MiB on MI355X;
     see envs.py for what the cap controls and how to tune it) therefore
     skip the skinny path at 1 < n <= 5 and fall through to the generic
-    GEMM.
+    GEMM. Hardware without a memory-side cache has no cache-derived cap.
 
     n == 1 always keeps wvSplitK: the n=1 kernel variant shows no
     pathology on large weights, and its fall-through would be a numerics
     change with no speed win, so single-row calls stay on the stock path.
 
-    Returns True (keep wvSplitK) when n <= 1 or the weight is under the
-    cap; otherwise returns False after emitting a census WARNING (once per
-    (shape, n) per process) naming the redirected site.
+    Returns True (keep wvSplitK) when n <= 1, no automatic cap applies, or
+    the weight is under the cap; otherwise returns False after emitting a
+    census WARNING (once per (shape, n) per process) naming the redirected
+    site.
     """
     if n <= 1:
         return True
     max_bytes = _skinny_gemm_max_weight_bytes()
-    if weight.nbytes <= max_bytes:
+    if max_bytes is None or weight.nbytes <= max_bytes:
         return True
     key = (tuple(weight.shape), n)
     if key not in _skinny_guard_warned:
