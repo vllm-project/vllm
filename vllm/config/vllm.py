@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Iterable
 from contextlib import contextmanager
-from dataclasses import is_dataclass
+from dataclasses import fields, is_dataclass
 from datetime import datetime
 from enum import IntEnum
 from functools import lru_cache
@@ -28,7 +28,7 @@ from vllm.utils.math_utils import cdiv
 
 from .attention import AttentionConfig, HiSparseConfig
 from .aux_output import AuxOutputConfig
-from .cache import CacheConfig
+from .cache import QUANTIZED_MAMBA_SSM_DTYPES, CacheConfig
 from .compilation import (
     CompilationConfig,
     CompilationMode,
@@ -49,11 +49,17 @@ from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
 from .load import LoadConfig
 from .logging import LoggingConfig
 from .lora import LoRAConfig
-from .mamba import MambaBackendEnum, MambaConfig
+from .mamba import (
+    MambaBackendEnum,
+    MambaConfig,
+    decode_backend_ssm_dtypes,
+    prefill_backend_ssm_dtypes,
+)
 from .model import ModelConfig
+from .model_share import ModelShareConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ParallelConfig
+from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -62,8 +68,10 @@ from .structured_outputs import StructuredOutputsConfig
 from .utils import (
     CompileFactors,
     SupportsCompileFactors,
+    assert_runtime_defaults_resolved,
     config,
     get_field,
+    is_runtime_default,
     replace,
 )
 from .watchdog_config import WatchdogConfig
@@ -158,7 +166,7 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         # recipe can start.
         # HYV4 also runs without torch.compile, preserving runtime-shape
         # kernel selection during graph capture.
-        # Qwen3.5 runs the eager vllm/models/qwen3_5/amd model.
+        # Qwen3.5 and Qwen4Exp run eager models under vllm/models/*/amd.
         # GLM DSA benefits from breakable CUDA graphs on ROCm.
         return (
             frozenset(
@@ -169,6 +177,10 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
                     "HYV4MTPModel",
                     "GlmMoeDsaForCausalLM",
                     "DeepseekV32MTPModel",
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
+                    "Qwen4MoeForConditionalGeneration",
+                    "Qwen4ExpMTP",
                 }
             )
             | _QWEN3_5_ARCHITECTURES
@@ -551,6 +563,9 @@ class VllmConfig:
     'throughput' favors aggregate tokens/sec at high concurrency (larger CUDA
     graphs, more aggressive batching, throughput-oriented kernels)."""
 
+    model_share_config: ModelShareConfig | None = None
+    """Configuration for copying weights from live peer vLLM engines."""
+
     weight_transfer_config: WeightTransferConfig | None = None
     """The configurations for weight transfer during RL training."""
 
@@ -909,8 +924,11 @@ class VllmConfig:
 
     def _uses_breakable_cudagraph_for_batch_invariance(self) -> bool:
         """Avoid freezing runtime-M tile lookup in compiled forward (#54243).
-        Breakable graphs look up tuned bf16, unquantized qkv/o/gate_up/down tiles
-        at capture; lm_head runs outside compiled forward and does not benefit.
+
+        Breakable graphs look up bf16, unquantized qkv/o/gate_up/down tiles by
+        runtime M at capture: tuned tiles on every family, and on Hopper also the
+        generic fallback, so every eligible Hopper model can use it. lm_head runs
+        outside compiled forward and does not benefit.
         gpt-oss MXFP4 quantizes only MoE experts; its dense Linear layers stay
         bf16. Plain "mxfp4" is excluded: as an online shorthand it also
         quantizes Linear layers. An online quantization_config that quantizes
@@ -941,6 +959,8 @@ class VllmConfig:
         if family is None or family not in bi._BATCH_INVARIANT_MATMUL_TUNED_CONFIGS:
             return False
         table = bi._BATCH_INVARIANT_MATMUL_TUNED_CONFIGS[family]
+        if family == "hopper":
+            return True
         parallel = self.parallel_config
         tp = parallel.tensor_parallel_size
         hidden = model.get_hidden_size()
@@ -1138,7 +1158,7 @@ class VllmConfig:
             value: Default value (static or callable).
 
         """
-        if getattr(config_obj, key) is None:
+        if is_runtime_default(getattr(config_obj, key)):
             # Some config values are known before initialization and are
             # hard coded.
             # Other values depend on the user given configuration, so they are
@@ -1326,6 +1346,74 @@ class VllmConfig:
 
         # This is the same for all backends
         self.kv_transfer_config.kv_role = "kv_both"
+
+    def _build_hisparse_kv_transfer_config(self) -> None:
+        """Add HiSparse's connectors for `hisparse_config.auto_total_host_mem_gib`, with
+        an indexer offload tier sharing the budget under prefix caching, next
+        to any other connector (e.g. P/D) the user configured."""
+        hisparse_config = self.attention_config.hisparse_config
+        if hisparse_config is None or hisparse_config.auto_total_host_mem_gib is None:
+            return
+        if self.cache_config.kv_offloading_size is not None:
+            raise ValueError(
+                "hisparse_config.auto_total_host_mem_gib cannot be combined with "
+                "--kv-offloading-size."
+            )
+        kv_transfer_config = self.kv_transfer_config
+        if (
+            hisparse_host_pool_gib(kv_transfer_config)
+            == hisparse_config.auto_total_host_mem_gib
+        ):
+            return
+        if kv_transfer_config is not None and any(
+            kv_transfer_config.has_connector(name)
+            for name in (
+                "HiSparseConnector",
+                "OffloadingConnector",
+                "MooncakeStoreConnector",
+            )
+        ):
+            raise ValueError(
+                "hisparse_config.auto_total_host_mem_gib adds HiSparse's connectors "
+                "itself; remove HiSparseConnector and KV offloading connectors "
+                "from --kv-transfer-config, or configure them there without "
+                "hisparse_config.auto_total_host_mem_gib."
+            )
+        connectors: list[dict[str, Any]] = [
+            {
+                "kv_connector": "HiSparseConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {
+                    "host_pool_gib": hisparse_config.auto_total_host_mem_gib
+                },
+            }
+        ]
+        if self.cache_config.enable_prefix_caching:
+            connectors.append(
+                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
+            )
+        if kv_transfer_config is None:
+            self.kv_transfer_config = KVTransferConfig(
+                kv_connector="MultiConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={"connectors": connectors},
+            )
+            return
+        if kv_transfer_config.kv_connector == "MultiConnector":
+            kv_transfer_config.kv_connector_extra_config["connectors"].extend(
+                connectors
+            )
+            return
+        user_connector = {
+            f.name: getattr(kv_transfer_config, f.name)
+            for f in fields(kv_transfer_config)
+            if f.name != "engine_id"
+        }
+        kv_transfer_config.kv_connector = "MultiConnector"
+        kv_transfer_config.kv_connector_module_path = None
+        kv_transfer_config.kv_connector_extra_config = {
+            "connectors": [user_connector, *connectors]
+        }
 
     def _verify_aux_output_compatibility(self) -> None:
         """Reject configurations unsupported by enabled auxiliary outputs."""
@@ -1684,6 +1772,7 @@ class VllmConfig:
         if (
             cache_dtype == "float16"
             and model_dtype == "bfloat16"
+            and current_platform.is_cuda()
             and current_platform.is_device_capability_family(120)
             and getattr(self.model_config, "architecture", None)
             in (
@@ -1719,6 +1808,14 @@ class VllmConfig:
 
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
+
+        if (
+            self.model_share_config is not None
+            and self.model_share_config.peers
+            and self.load_config.load_format == "auto"
+        ):
+            logger.info("Model share peers set; using load_format='model_share'.")
+            self.load_config.load_format = "model_share"
 
         if self.is_mm_encoder_only and self.cache_config.enable_prefix_caching:
             # Such an instance publishes encoder embeddings and runs no language
@@ -1805,14 +1902,14 @@ class VllmConfig:
                     self.speculative_config, self.scheduler_config
                 )
 
-        if (
-            self.mamba_config.enable_stochastic_rounding
-            and self.cache_config.mamba_ssm_cache_dtype != "float16"
+        if self.mamba_config.enable_stochastic_rounding and (
+            self.cache_config.mamba_ssm_cache_dtype
+            not in ("float16", *QUANTIZED_MAMBA_SSM_DTYPES)
         ):
             raise ValueError(
                 "Stochastic rounding for Mamba cache requires "
-                "the SSM cache to be float16. Please set it explicitly, "
-                "by specifying `--mamba-ssm-cache-dtype float16`, or disable "
+                "the SSM cache to be float16, int8 or fp8. Please set it "
+                "explicitly, e.g. `--mamba-ssm-cache-dtype float16`, or disable "
                 "stochastic rounding by not specifying "
                 "`--enable-mamba-cache-stochastic-rounding`."
             )
@@ -2007,7 +2104,7 @@ class VllmConfig:
         if not breakable_cudagraph_enabled and (
             self.compilation_config.backend == "eager"
             or (
-                self.compilation_config.mode is not None
+                not is_runtime_default(self.compilation_config.mode)
                 and self.compilation_config.mode != CompilationMode.VLLM_COMPILE
             )
         ):
@@ -2034,14 +2131,14 @@ class VllmConfig:
 
         current_platform.apply_config_platform_defaults(self)
 
-        if self.compilation_config.mode is None:
+        if is_runtime_default(self.compilation_config.mode):
             if self.optimization_level > OptimizationLevel.O0:
                 self.compilation_config.mode = CompilationMode.VLLM_COMPILE
             else:
                 self.compilation_config.mode = CompilationMode.NONE
 
         # By default, enable torch wrapping only when using custom Inductor lowering
-        if self.compilation_config.ir_enable_torch_wrap is None:
+        if is_runtime_default(self.compilation_config.ir_enable_torch_wrap):
             self.compilation_config.ir_enable_torch_wrap = (
                 self.compilation_config.mode == CompilationMode.VLLM_COMPILE
                 and self.compilation_config.backend == "inductor"
@@ -2077,11 +2174,6 @@ class VllmConfig:
             # CompilationConfig only covers an explicit flag; this covers the
             # optimization-level default.
             cc.custom_ops.append("+rotary_embedding")
-        if self.kernel_config.enable_flashinfer_autotune is None:
-            raise ValueError(
-                "KernelConfig.enable_flashinfer_autotune must be set after applying "
-                "optimization level defaults."
-            )
 
         self._maybe_disable_dynamic_sd_for_data_parallel()
 
@@ -2095,6 +2187,7 @@ class VllmConfig:
                 5 if self.model_config.max_model_len <= 256 * 1024 else 2
             )
 
+        self._build_hisparse_kv_transfer_config()
         if (
             self.attention_config.hisparse_config is None
             and self.kv_transfer_config is not None
@@ -2275,6 +2368,10 @@ class VllmConfig:
             )
         current_platform.check_and_update_config(self)
 
+        # Model and platform hooks can disable chunked prefill or change its budget.
+        if self.model_config is not None:
+            self.resolve_unchunked_prefill()
+
         # After the platform hook, which has the last word on async scheduling.
         if (
             self.diffusion_config is not None
@@ -2305,10 +2402,22 @@ class VllmConfig:
         self._validate_profiler_config()
         self._validate_batch_sharded_sampling()
         self._validate_adaptive_verification()
+        self._validate_kv_checksum()
 
         # Re-compute compile ranges after platform-specific config updates
         # (e.g., XPU may lower max_num_batched_tokens when MLA is enabled)
         self._set_compile_ranges()
+
+        if (
+            self.parallel_config.all2all_timeout_seconds is not None
+            and self.parallel_config.all2all_backend not in ALL2ALL_TIMEOUT_BACKENDS
+        ):
+            raise ValueError(
+                "--all2all-timeout-seconds needs an all2all backend with a "
+                "configurable GPU timeout "
+                f"({', '.join(ALL2ALL_TIMEOUT_BACKENDS)}), but the backend in use is"
+                f" {self.parallel_config.all2all_backend!r}."
+            )
 
         if self.parallel_config.all2all_backend == "moonep":
             if (
@@ -2436,9 +2545,25 @@ class VllmConfig:
             and hisparse_host_pool_gib(self.kv_transfer_config) is None
         ):
             raise ValueError(
-                "HiSparse requires a KV transfer config with HiSparseConnector "
-                "and host_pool_gib; to combine it with another connector, nest "
-                "both in MultiConnector instead of using --kv-offloading-size."
+                "HiSparse requires hisparse_config.auto_total_host_mem_gib, or a KV "
+                "transfer config with HiSparseConnector and host_pool_gib; to "
+                "combine it with another connector, nest both in MultiConnector "
+                "instead of using --kv-offloading-size."
+            )
+        if (
+            self.attention_config.hisparse_config is not None
+            and self.cache_config.enable_prefix_caching
+            and self.kv_transfer_config is not None
+            and not self.kv_transfer_config.has_connector("OffloadingConnector")
+            and not self.kv_transfer_config.has_connector("MooncakeStoreConnector")
+        ):
+            logger.warning(
+                "HiSparse is running with prefix caching but nothing offloads "
+                "its indexer cache. A prefix hit needs the indexer cache too, "
+                "and it is evicted from the GPU long before the host pool "
+                "fills. Add an OffloadingConnector, or set "
+                "hisparse_config.auto_total_host_mem_gib instead of configuring "
+                "HiSparseConnector in --kv-transfer-config."
             )
         if (
             self.speculative_config is not None
@@ -2555,6 +2680,8 @@ class VllmConfig:
         # Log the custom passes that are enabled
         self.compilation_config.pass_config.log_enabled_passes()
         self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
+        # Must stay last, after every RuntimeDefault field has been resolved.
+        assert_runtime_defaults_resolved(self)
 
     def _set_max_num_scheduled_tokens(self):
         """In most cases, the scheduler may schedule a batch with as many tokens as the
@@ -3041,6 +3168,11 @@ class VllmConfig:
 
         # The upper bound of the compile ranges is the max_num_batched_tokens.
         compile_range_end = self.scheduler_config.max_num_batched_tokens
+        if compile_range_end is not None and self.speculative_config is not None:
+            speculator = self.speculative_config.speculator_config
+            compile_range_end = speculator.max_num_target_forward_tokens(
+                compile_range_end, self.scheduler_config.max_num_seqs
+            )
         if compile_range_end is not None:
             computed_compile_ranges_endpoints.append(compile_range_end)
 
@@ -3515,8 +3647,8 @@ class VllmConfig:
             else self.kv_transfer_config.kv_cache_access()
         )
         unsupported = None
-        if not current_platform.is_cuda_alike():
-            unsupported = "it is only supported on CUDA and ROCm"
+        if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+            unsupported = "it is only supported on CUDA, ROCm and XPU"
         elif cache_config.kv_cache_memory_bytes is not None:
             unsupported = (
                 "it sizes the KV cache from measured memory, which "
@@ -3545,13 +3677,16 @@ class VllmConfig:
                 "custom_mem_pool allocates the KV cache from a connector's "
                 "memory pool, which a driver-mapped cache cannot use"
             )
-        elif current_platform.is_rocm() and KVCacheAccess.REGISTERS in kv_cache_access:
-            # TODO: drop once UCX handles HSA_EXT_POINTER_TYPE_HSA_VMEM and
-            # hsa_amd_portable_export_dmabuf accepts VMM ranges.
+        elif (
+            current_platform.is_rocm() or current_platform.is_xpu()
+        ) and KVCacheAccess.REGISTERS in kv_cache_access:
+            # TODO: drop for ROCm once UCX handles HSA_EXT_POINTER_TYPE_HSA_VMEM
+            # and hsa_amd_portable_export_dmabuf accepts VMM ranges.
+            platform_name = "ROCm" if current_platform.is_rocm() else "XPU"
             unsupported = (
-                "on ROCm, UCX and RDMA cannot yet register driver-mapped memory, "
-                "which connectors that register the KV cache (e.g. NIXL, Mooncake, "
-                "MoRIIO, UMBP) require"
+                f"on {platform_name}, UCX and RDMA cannot yet register "
+                "driver-mapped memory, which connectors that register the KV "
+                "cache (e.g. NIXL, Mooncake, MoRIIO, UMBP) require"
             )
         exports_fd = KVCacheAccess.EXPORTS_FD in kv_cache_access
         if exports_fd and (requested is False or unsupported is not None):
@@ -3621,6 +3756,30 @@ class VllmConfig:
             raise ValueError(
                 "Adaptive verification is not currently compatible "
                 "with pipeline parallelism"
+            )
+
+    def _validate_kv_checksum(self) -> None:
+        """Validate `kv_transfer_config.enable_kv_checksum` against the platform
+        and parallel setup."""
+        if (
+            self.kv_transfer_config is None
+            or not self.kv_transfer_config.enable_kv_checksum
+        ):
+            return
+        from vllm.distributed.kv_transfer.kv_checksum.checksum import (
+            kv_checksum_platform_supported,
+        )
+
+        if not kv_checksum_platform_supported():
+            raise ValueError(
+                "KV checksums (enable_kv_checksum) need Triton on CUDA, ROCm or XPU."
+            )
+        if (
+            self.parallel_config.decode_context_parallel_size > 1
+            or self.parallel_config.prefill_context_parallel_size > 1
+        ):
+            raise ValueError(
+                "KV checksums (enable_kv_checksum) do not support context parallelism."
             )
 
     def _validate_batch_sharded_sampling(self) -> None:
@@ -3780,6 +3939,48 @@ class VllmConfig:
                     f"{', '.join(unsupported)}"
                 )
 
+    def resolve_unchunked_prefill(self, *, no_kv_cache: bool = False) -> None:
+        """Validate the step budget, or fit the context after KV cache discovery."""
+        scheduler = self.scheduler_config
+        if no_kv_cache:
+            if scheduler.enable_chunked_prefill:
+                logger.warning("Disabling chunked prefill for model without KV cache")
+                scheduler.enable_chunked_prefill = False
+            if self.cache_config.enable_prefix_caching:
+                logger.warning(
+                    "Disabling prefix caching for model without KV cache: "
+                    "there are no blocks to share (see vllm-project/vllm#55049)."
+                )
+                self.cache_config.enable_prefix_caching = False
+
+        limit = scheduler.max_unchunked_prompt_len(
+            self.speculative_config, self.is_mm_encoder_only
+        )
+        if limit is None:
+            return
+        # Generation (including draft models) admits at most max_model_len - 1
+        # input tokens.
+        model = self.model_config
+        output_slots = 1 if model.runner_type in ("generate", "draft") else 0
+        if limit >= model.max_model_len - output_slots:
+            return
+        if not no_kv_cache or limit <= 0:
+            raise ValueError(
+                f"Chunked prefill is disabled, but one step fits only {limit} "
+                "prompt tokens with the configured budget and draft slots. "
+                "Increase max_num_batched_tokens (and max_num_scheduled_tokens, "
+                f"if set), or decrease max_model_len ({model.max_model_len})."
+            )
+        # Workers are already sized, so fit the context to the step budget.
+        logger.warning(
+            "Lowering max_model_len from %d to %d for a model without KV "
+            "cache. Increase --max-num-batched-tokens (and "
+            "--max-num-scheduled-tokens, if set) to accept longer prompts.",
+            model.max_model_len,
+            limit + output_slots,
+        )
+        model.max_model_len = limit + output_slots
+
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
     ) -> None:
@@ -3906,6 +4107,46 @@ class VllmConfig:
         if mamba_block_size_is_set and not self.cache_config.enable_prefix_caching:
             raise ValueError(
                 "--mamba-block-size can only be set with --enable-prefix-caching"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_mamba_ssm_cache_dtype(self) -> "VllmConfig":
+        """Check the SSM state dtype against what the Mamba backends declare."""
+        ssm_dtype = self.cache_config.mamba_ssm_cache_dtype
+        if ssm_dtype not in QUANTIZED_MAMBA_SSM_DTYPES:
+            return self
+        use_replayssm = self.cache_config.use_replayssm
+        for kind, backend, supported in (
+            (
+                "decode",
+                self.mamba_config.backend,
+                decode_backend_ssm_dtypes(self.mamba_config.backend, use_replayssm),
+            ),
+            (
+                "prefill",
+                self.mamba_config.prefill_backend,
+                prefill_backend_ssm_dtypes(self.mamba_config.prefill_backend),
+            ),
+        ):
+            if ssm_dtype not in supported:
+                name = backend.value + (
+                    " ReplaySSM" if kind == "decode" and use_replayssm else ""
+                )
+                raise ValueError(
+                    f"--mamba-ssm-cache-dtype {ssm_dtype} is not supported by "
+                    f"the {name} Mamba {kind} backend (supported: "
+                    f"{', '.join(supported)})"
+                )
+        # Limits of the FlashInfer ReplaySSM scaled-state kernel.
+        if self.mamba_config.ssu_algorithm not in (None, "auto"):
+            raise ValueError(
+                f"--mamba-ssm-cache-dtype {ssm_dtype} requires the automatic "
+                "SSU algorithm"
+            )
+        if self.model_config is not None and self.model_config.dtype != torch.bfloat16:
+            raise ValueError(
+                f"--mamba-ssm-cache-dtype {ssm_dtype} requires BF16 activations"
             )
         return self
 

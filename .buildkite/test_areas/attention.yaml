@@ -32,6 +32,10 @@ steps:
       automatic_shard: true
       device: mi300_1
       timeout_in_minutes: 125
+      # Earlier tests can initialize HIP outside torch, which a forked
+      # engine process can't use.
+      env:
+        VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -101,6 +105,10 @@ steps:
       automatic_shard: true
       device: mi355_dpx
       timeout_in_minutes: 125
+      # Earlier tests can initialize HIP outside torch, which a forked
+      # engine process can't use.
+      env:
+        VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       depends_on:
       - image-build-amd
       source_file_dependencies:

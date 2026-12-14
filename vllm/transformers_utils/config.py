@@ -185,6 +185,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     bailing_moe_v3_vl="BailingMoeV3VLConfig",
     beam="BeamConfig",
     chatglm="ChatGLMConfig",
+    cohere_asr_v2="CohereAsrV2Config",
     ultravbert="ColUltraVBertConfig",
     colqwen3="ColQwen3Config",
     ops_colqwen3="OpsColQwen3Config",
