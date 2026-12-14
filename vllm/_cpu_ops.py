@@ -1068,6 +1068,16 @@ def ultraquant_store(
     )
 
 
+def ultraquant_dequant(
+    kv_cache: torch.Tensor, block_ids: torch.Tensor, num_tokens: int, head_dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    shape = (num_tokens, kv_cache.size(1), head_dim)
+    key = torch.empty(shape, dtype=torch.bfloat16)
+    value = torch.empty(shape, dtype=torch.bfloat16)
+    torch.ops._C.ultraquant_dequant(kv_cache, block_ids, key, value)
+    return key, value
+
+
 def ultraquant_decode_attention(
     query: torch.Tensor,
     kv_cache: torch.Tensor,

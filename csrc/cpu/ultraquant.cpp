@@ -11,6 +11,8 @@
 #include <limits>
 #include <vector>
 
+#include <c10/util/Float8_e4m3fn.h>
+
 #include "cpu_arch_macros.h"
 #include "cpu_types.hpp"
 
@@ -96,6 +98,12 @@ inline void decode_group(const uint8_t* __restrict__ codes, uint8_t byte,
 // Codes come out of the permute already in bf16 and every FP4 level times a
 // power-of-two scale is exact there, so the QK dot uses them directly. The
 // format casts Q through FP8 E4M3, whose 3 mantissa bits also survive bf16.
+// Lane order back to element order: element e is in lane e/2 when even and in
+// lane 16 + e/2 when odd. See nibble_indices.
+alignas(64) constexpr uint16_t kLaneToElem[32] = {
+    0, 16, 1, 17, 2,  18, 3,  19, 4,  20, 5,  21, 6,  22, 7,  23,
+    8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31};
+
 inline __m512i decode_group_bf16(const uint8_t* __restrict__ codes,
                                  uint8_t byte) {
   if (byte == 0) return _mm512_setzero_si512();
@@ -106,6 +114,32 @@ inline __m512i decode_group_bf16(const uint8_t* __restrict__ codes,
       static_cast<int16_t>((static_cast<int>(byte) - kUE8M0Bias) << 7);
   const __mmask32 nz = _mm512_test_epi16_mask(v, _mm512_set1_epi16(0x7FFF));
   return _mm512_mask_add_epi16(v, nz, v, _mm512_set1_epi16(bump));
+}
+
+// In-place Walsh-Hadamard transform in Sylvester order, normalised so it
+// equals `x @ hadamard_matrix(n)`, the rotation the store applied to K.
+inline void fwht(float* __restrict__ x, int64_t n) {
+  for (int64_t h = 1; h < n; h *= 2) {
+    for (int64_t i = 0; i < n; i += 2 * h) {
+      for (int64_t j = i; j < i + h; ++j) {
+        const float a = x[j];
+        const float b = x[j + h];
+        x[j] = a + b;
+        x[j + h] = a - b;
+      }
+    }
+  }
+  const float norm = 1.0f / std::sqrt(static_cast<float>(n));
+  for (int64_t j = 0; j < n; ++j) x[j] *= norm;
+}
+
+// Rounds through FP8 E4M3 with torch's own conversion. The result has 3
+// mantissa bits, so truncating it to bf16 is exact.
+inline uint16_t e4m3_as_bf16(float x) {
+  const float r = static_cast<float>(c10::Float8_e4m3fn(x));
+  uint32_t bits;
+  std::memcpy(&bits, &r, sizeof(bits));
+  return static_cast<uint16_t>(bits >> 16);
 }
 
 // The lane count is a template parameter throughout: with a runtime trip count
@@ -464,6 +498,11 @@ void ultraquant_store(const torch::Tensor&, const torch::Tensor&,
   TORCH_CHECK(false, kNoKernel);
 }
 
+void ultraquant_dequant(const torch::Tensor&, const torch::Tensor&,
+                        torch::Tensor&, torch::Tensor&) {
+  TORCH_CHECK(false, kNoKernel);
+}
+
 void ultraquant_decode_attention(const torch::Tensor&, const torch::Tensor&,
                                  const torch::Tensor&, const torch::Tensor&,
                                  torch::Tensor&, const double,
@@ -539,14 +578,75 @@ void ultraquant_store(const torch::Tensor& key,    // [num_tokens, Hk, D]
   }
 }
 
+void ultraquant_dequant(
+    // Logical [blocks, Hk, block_size, slot_size] u8, as in decode.
+    const torch::Tensor& kv_cache,
+    const torch::Tensor& block_ids,  // one request's blocks, in order
+    torch::Tensor& key_out,          // [len, Hk, D] bf16, rotated basis
+    torch::Tensor& value_out) {      // [len, Hk, D] bf16
+  TORCH_CHECK_EQ(kv_cache.dim(), 4);
+  TORCH_CHECK(kv_cache.scalar_type() == at::ScalarType::Byte,
+              "kv_cache must be uint8 for the UltraQuant path");
+  TORCH_CHECK(key_out.scalar_type() == at::ScalarType::BFloat16 &&
+                  value_out.scalar_type() == at::ScalarType::BFloat16,
+              "key_out and value_out must be bf16");
+  TORCH_CHECK(key_out.is_contiguous() && value_out.is_contiguous());
+  TORCH_CHECK(key_out.sizes() == value_out.sizes());
+  TORCH_CHECK_EQ(key_out.dim(), 3);
+
+  const int64_t len = key_out.size(0);
+  const int64_t num_kv_heads = key_out.size(1);
+  const int64_t head_dim = key_out.size(2);
+  TORCH_CHECK_EQ(kv_cache.size(1), num_kv_heads);
+  TORCH_CHECK(head_dim % kGroupSize == 0);
+  const int64_t num_groups = head_dim / kGroupSize;
+  const int64_t codes_bytes = head_dim / 2;
+  TORCH_CHECK_EQ(kv_cache.size(3), 2 * (codes_bytes + num_groups));
+
+  const int64_t block_size = kv_cache.size(2);
+  const torch::Tensor ids = block_ids.to(at::kLong).contiguous();
+  TORCH_CHECK_GE(ids.numel() * block_size, len);
+
+  const int64_t block_stride = kv_cache.stride(0);
+  const int64_t head_stride = kv_cache.stride(1);
+  const int64_t bsz_stride = kv_cache.stride(2);
+  const uint8_t* __restrict__ cache = kv_cache.data_ptr<uint8_t>();
+  const int64_t* __restrict__ idp = ids.data_ptr<int64_t>();
+  auto* __restrict__ kp = reinterpret_cast<uint16_t*>(key_out.data_ptr());
+  auto* __restrict__ vp = reinterpret_cast<uint16_t*>(value_out.data_ptr());
+  const __m512i to_elem = _mm512_load_si512(kLaneToElem);
+  const int64_t v_codes = codes_bytes + num_groups;
+  const int64_t v_scales = 2 * codes_bytes + num_groups;
+
+  #pragma omp parallel for collapse(2) schedule(static)
+  for (int64_t t = 0; t < len; ++t) {
+    for (int64_t h = 0; h < num_kv_heads; ++h) {
+      const uint8_t* slot = cache + idp[t / block_size] * block_stride +
+                            h * head_stride + (t % block_size) * bsz_stride;
+      const int64_t dst = (t * num_kv_heads + h) * head_dim;
+      for (int64_t g = 0; g < num_groups; ++g) {
+        const int64_t gb = g * kGroupSize;
+        const __m512i k = decode_group_bf16(slot + g * (kGroupSize / 2),
+                                            slot[codes_bytes + g]);
+        const __m512i v = decode_group_bf16(
+            slot + v_codes + g * (kGroupSize / 2), slot[v_scales + g]);
+        _mm512_storeu_si512(kp + dst + gb,
+                            _mm512_permutexvar_epi16(to_elem, k));
+        _mm512_storeu_si512(vp + dst + gb,
+                            _mm512_permutexvar_epi16(to_elem, v));
+      }
+    }
+  }
+}
+
 void ultraquant_decode_attention(
-    const torch::Tensor& query,  // [num_seqs, Hq, D] fp32, pre-rotated
+    const torch::Tensor& query,  // [num_seqs, Hq, D] fp32/bf16, unrotated
     // Logical [blocks, Hk, block_size, slot_size] u8, as the KV cache views
     // are shaped; the physical order is carried by the strides.
     const torch::Tensor& kv_cache,
     const torch::Tensor& block_table,  // [num_seqs, max_blocks] int32
     const torch::Tensor& seq_lens,     // [num_seqs] int32
-    torch::Tensor& out,                // [num_seqs, Hq, D] fp32
+    torch::Tensor& out,                // [num_seqs, Hq, D] fp32/bf16
     const double scale, const std::optional<torch::Tensor>& sinks) {
   TORCH_CHECK_EQ(query.dim(), 3);
   TORCH_CHECK_EQ(kv_cache.dim(), 4);
@@ -555,7 +655,12 @@ void ultraquant_decode_attention(
   const bool q_is_bf16 = query.scalar_type() == at::ScalarType::BFloat16;
   TORCH_CHECK(q_is_bf16 || query.scalar_type() == at::ScalarType::Float,
               "query must be fp32 or bf16");
-  TORCH_CHECK(out.scalar_type() == at::ScalarType::Float, "out must be fp32");
+  TORCH_CHECK_EQ(query.stride(2), 1);
+  const bool out_is_bf16 = out.scalar_type() == at::ScalarType::BFloat16;
+  TORCH_CHECK(out_is_bf16 || out.scalar_type() == at::ScalarType::Float,
+              "out must be fp32 or bf16");
+  TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
+  TORCH_CHECK(out.sizes() == query.sizes(), "out must match query's shape");
 
   const int64_t num_seqs = query.size(0);
   const int64_t num_q_heads = query.size(1);
@@ -575,21 +680,25 @@ void ultraquant_decode_attention(
   const int64_t head_stride = kv_cache.stride(1);
   const int64_t bsz_stride = kv_cache.stride(2);
 
-  const torch::Tensor q = query.contiguous();
   const torch::Tensor bt = block_table.to(at::kInt).contiguous();
   const torch::Tensor sl = seq_lens.to(at::kInt).contiguous();
   const int64_t bt_stride = bt.stride(0);
 
-  // A bf16 query needs no conversion at all: the dots run in bf16, so the
-  // kernel reads the caller's rows where it would otherwise round its own.
-  const float* __restrict__ qp = q_is_bf16 ? nullptr : q.data_ptr<float>();
+  // Read through the strides: the query is usually a view into the fused QKV
+  // projection, and a copy would cost more than the rotation.
+  const int64_t q_seq_stride = query.stride(0);
+  const int64_t q_head_stride = query.stride(1);
+  const float* __restrict__ qp = q_is_bf16 ? nullptr : query.data_ptr<float>();
   const uint16_t* __restrict__ qbf =
-      q_is_bf16 ? reinterpret_cast<const uint16_t*>(q.data_ptr<c10::BFloat16>())
-                : nullptr;
+      q_is_bf16
+          ? reinterpret_cast<const uint16_t*>(query.data_ptr<c10::BFloat16>())
+          : nullptr;
   const uint8_t* __restrict__ cache = kv_cache.data_ptr<uint8_t>();
   const int32_t* __restrict__ btp = bt.data_ptr<int32_t>();
   const int32_t* __restrict__ slp = sl.data_ptr<int32_t>();
-  float* __restrict__ outp = out.data_ptr<float>();
+  float* __restrict__ outp = out_is_bf16 ? nullptr : out.data_ptr<float>();
+  c10::BFloat16* __restrict__ outb =
+      out_is_bf16 ? out.data_ptr<c10::BFloat16>() : nullptr;
   // Named, because to()/contiguous() may allocate and the pointer has to
   // outlive the statement.
   const torch::Tensor sinks_f =
@@ -602,6 +711,7 @@ void ultraquant_decode_attention(
   {
     const float neg_inf = -std::numeric_limits<float>::infinity();
     std::vector<float> acc(q_per_kv * head_dim);
+    std::vector<float> qrow(head_dim);
     std::vector<uint16_t> qbf16(q_per_kv * head_dim);
     std::vector<float> logits(q_per_kv * block_size);
     std::vector<float> prob(q_per_kv * block_size);
@@ -614,28 +724,34 @@ void ultraquant_decode_attention(
       for (int64_t kvh = 0; kvh < num_kv_heads; ++kvh) {
         const int64_t ctx = slp[s];
         const int64_t h0 = kvh * q_per_kv;
-        float* dst = outp + (s * num_q_heads + h0) * head_dim;
+        const int64_t out_off = (s * num_q_heads + h0) * head_dim;
         if (ctx <= 0) {
-          std::fill(dst, dst + q_per_kv * head_dim, 0.0f);
+          for (int64_t d = 0; d < q_per_kv * head_dim; ++d) {
+            if (out_is_bf16)
+              outb[out_off + d] = c10::BFloat16(0.0f);
+            else
+              outp[out_off + d] = 0.0f;
+          }
           continue;
         }
 
-        // Lay Q out in the order the dequant emits, once per KV head. fp32
-        // rounds to bf16 on the way; the format feeds Q through FP8 E4M3, so
-        // that conversion is lossless.
-        const int64_t qoff = (s * num_q_heads + h0) * head_dim;
-        for (int64_t r = 0; r < q_per_kv * num_groups; ++r) {
-          const int64_t gb = r * kGroupSize;
-          for (int64_t i = 0; i < kGroupSize; ++i) {
-            const int64_t src = qoff + gb + perm_elem(i);
+        // The format's query treatment, once per KV head: the K rotation,
+        // then FP8 E4M3, laid out in the order the dequant emits.
+        for (int64_t j = 0; j < q_per_kv; ++j) {
+          const int64_t src = s * q_seq_stride + (h0 + j) * q_head_stride;
+          for (int64_t d = 0; d < head_dim; ++d) {
             if (q_is_bf16) {
-              qbf16[gb + i] = qbf[src];
+              const uint32_t bits = static_cast<uint32_t>(qbf[src + d]) << 16;
+              std::memcpy(&qrow[d], &bits, sizeof(bits));
             } else {
-              uint32_t bits;
-              std::memcpy(&bits, &qp[src], sizeof(bits));
-              qbf16[gb + i] = static_cast<uint16_t>(
-                  (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16);
+              qrow[d] = qp[src + d];
             }
+          }
+          fwht(qrow.data(), head_dim);
+          for (int64_t gb = 0; gb < head_dim; gb += kGroupSize) {
+            for (int64_t i = 0; i < kGroupSize; ++i)
+              qbf16[j * head_dim + gb + i] =
+                  e4m3_as_bf16(qrow[gb + perm_elem(i)]);
           }
         }
         const uint16_t* qbase = qbf16.data();
@@ -672,11 +788,16 @@ void ultraquant_decode_attention(
             l[j] = l[j] * corr + std::exp(sinkp[h0 + j] - m_new);
           }
           const float inv = l[j] > 0.0f ? 1.0f / l[j] : 0.0f;
-          float* o = dst + j * head_dim;
+          const int64_t o = out_off + j * head_dim;
           for (int64_t g = 0; g < num_groups; ++g) {
             const int64_t gb = g * kGroupSize;
-            for (int64_t i = 0; i < kGroupSize; ++i)
-              o[gb + perm_elem(i)] = a[gb + i] * inv;
+            for (int64_t i = 0; i < kGroupSize; ++i) {
+              const float v = a[gb + i] * inv;
+              if (out_is_bf16)
+                outb[o + gb + perm_elem(i)] = c10::BFloat16(v);
+              else
+                outp[o + gb + perm_elem(i)] = v;
+            }
           }
         }
       }

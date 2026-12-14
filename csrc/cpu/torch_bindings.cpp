@@ -437,6 +437,10 @@ void ultraquant_store(const torch::Tensor& key, const torch::Tensor& value,
                       const torch::Tensor& slot_mapping,
                       const torch::Tensor& rotation, const double constant_c);
 
+void ultraquant_dequant(const torch::Tensor& kv_cache,
+                        const torch::Tensor& block_ids, torch::Tensor& key_out,
+                        torch::Tensor& value_out);
+
 void ultraquant_decode_attention(const torch::Tensor& query,
                                  const torch::Tensor& kv_cache,
                                  const torch::Tensor& block_table,
@@ -675,8 +679,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor slot_mapping, Tensor rotation, float constant_c) -> ()");
   ops.impl("ultraquant_store", torch::kCPU, &ultraquant_store);
 
-  // Decode attention over the UltraQuant slots. Query arrives Hadamard-rotated
-  // and already rounded through FP8 E4M3, matching the reference launcher.
+  // One request's cached K/V back to bf16, K left in the rotated basis.
+  ops.def(
+      "ultraquant_dequant(Tensor kv_cache, Tensor block_ids, "
+      "Tensor(a2!) key_out, Tensor(a3!) value_out) -> ()");
+  ops.impl("ultraquant_dequant", torch::kCPU, &ultraquant_dequant);
+
+  // Decode attention over the UltraQuant slots. The kernel gives the raw query
+  // the K rotation and the FP8 E4M3 rounding, as the reference launcher does.
   ops.def(
       "ultraquant_decode_attention(Tensor query, Tensor kv_cache, "
       "Tensor block_table, Tensor seq_lens, Tensor(a4!) out, float scale, "

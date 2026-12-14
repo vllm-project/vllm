@@ -4,10 +4,10 @@
 
 The kernel is checked against `reference_ultraquant_attention` over a cache
 the CPU store wrote, so store and decode are held to one shared definition of
-the format. K/V are fp32 here, which is the store's bit-exact path, and Q is
-rotated in fp32, so what is left is the vectorised `fast_exp` the online
-softmax shares with `cpu_attn.cpp`. A separate case covers the bf16
-rotations the backend actually runs.
+the format. K/V are fp32 here, which is the store's bit-exact path, and the
+kernel rotates Q in fp32 as the reference does, so what is left is the
+vectorised `fast_exp` the online softmax shares with `cpu_attn.cpp`. A
+separate case covers the bf16 K rotation the backend's store runs.
 """
 
 from __future__ import annotations
@@ -64,19 +64,10 @@ def _build_paged_cache(key, value, block_size):
     return kv_cache, block_table
 
 
-def _decode(query, kv_cache, block_table, seq_lens, scale, sinks=None, rot_dtype=None):
-    """Rotate and FP8-round Q as the backend does, then run the op.
-
-    `rot_dtype` picks the rotation's precision: bf16 is what the backend
-    uses, fp32 isolates the kernel from that choice.
-    """
-    head_dim = query.shape[-1]
-    rot_dtype = rot_dtype or torch.float32
-    rot_t = hadamard_matrix(head_dim, query.device, rot_dtype).T.contiguous()
-    q = (query.to(rot_dtype) @ rot_t).to(torch.float8_e4m3fn).to(torch.bfloat16)
+def _decode(query, kv_cache, block_table, seq_lens, scale, sinks=None):
     out = torch.empty(query.shape, dtype=torch.float32)
     ops.ultraquant_decode_attention(
-        q, kv_cache, block_table, seq_lens, out, scale, sinks
+        query, kv_cache, block_table, seq_lens, out, scale, sinks
     )
     return out
 
@@ -93,7 +84,6 @@ def _check_against_reference(
     query_group_size: int,
     head_dim: int,
     kv_dtype: torch.dtype = torch.float32,
-    rot_dtype: torch.dtype | None = None,
     with_sinks: bool = False,
     tol: float = _FAST_EXP_TOL,
 ) -> None:
@@ -122,7 +112,6 @@ def _check_against_reference(
         torch.tensor(lens, dtype=torch.int32),
         scale,
         sinks,
-        rot_dtype,
     )
 
     for b, n in enumerate(lens):
@@ -171,8 +160,8 @@ def test_decode_applies_sinks():
 
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_decode_in_backend_precision(head_dim):
-    """End to end on the precision the backend ships: both the store's K
-    rotation and the query's run in bf16, on top of the FP4 cache itself."""
+    """End to end on the precision the backend ships: the store rotates K in
+    bf16, on top of the FP4 cache itself."""
     set_random_seed(0xB16)
     _check_against_reference(
         lens=[512, 512],
@@ -180,6 +169,23 @@ def test_decode_in_backend_precision(head_dim):
         query_group_size=3,
         head_dim=head_dim,
         kv_dtype=torch.bfloat16,
-        rot_dtype=torch.bfloat16,
         tol=5e-2,
     )
+
+
+def test_decode_reads_strided_query_and_writes_bf16():
+    """The backend hands over a view into the fused QKV projection and its
+    own bf16 output; neither may change the result beyond bf16 rounding."""
+    set_random_seed(0x57)
+    num_kv_heads, group, head_dim, seq_len = 2, 3, 128, 200
+    num_q_heads = num_kv_heads * group
+    qkv = torch.randn(2, num_q_heads + 2 * num_kv_heads, head_dim).bfloat16()
+    query = qkv[:, :num_q_heads]
+    key = torch.randn(2, seq_len, num_kv_heads, head_dim)
+    kv_cache, block_table = _build_paged_cache(key, torch.randn_like(key), 32)
+    lens = torch.full((2,), seq_len, dtype=torch.int32)
+
+    want = _decode(query.contiguous(), kv_cache, block_table, lens, 0.1)
+    got = torch.empty(query.shape, dtype=torch.bfloat16)
+    ops.ultraquant_decode_attention(query, kv_cache, block_table, lens, got, 0.1, None)
+    torch.testing.assert_close(got.float(), want, atol=0, rtol=2**-8)

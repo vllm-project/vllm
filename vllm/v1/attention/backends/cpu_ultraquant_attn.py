@@ -27,16 +27,8 @@ from vllm.v1.attention.backends.cpu_attn import (
     CPUAttentionMetadata,
     CPUAttentionMetadataBuilder,
 )
-from vllm.v1.attention.ops.ultraquant.format import (
-    DEFAULT_CONSTANT_C,
-    GROUP_SIZE,
-    slot_size,
-)
-from vllm.v1.attention.ops.ultraquant.reference import (
-    UltraQuantEncoded,
-    hadamard_matrix,
-    ultraquant_dequant,
-)
+from vllm.v1.attention.ops.ultraquant.format import DEFAULT_CONSTANT_C, slot_size
+from vllm.v1.attention.ops.ultraquant.reference import hadamard_matrix
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 
 # Reading the cache in place re-reads it once per query row, so it beats
@@ -315,16 +307,6 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
             )
         cpu = torch.device("cpu")
         self.rotation = hadamard_matrix(self.head_size, cpu, torch.float32)
-        # The query wants the transpose, but a Sylvester Hadamard is symmetric,
-        # so this is also the matrix the store's bf16 path rotates K with.
-        self.rotation_t = hadamard_matrix(self.head_size, cpu, torch.bfloat16)
-        # Every FP8 E4M3 bit pattern as bf16. Torch's own conversion is scalar
-        # and costs more than the rotation it follows; a gather is identical.
-        self.fp8_widen = (
-            torch.arange(256, dtype=torch.uint8)
-            .view(torch.float8_e4m3fn)
-            .to(torch.bfloat16)
-        )
 
     def do_kv_cache_update(
         self,
@@ -430,7 +412,7 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
             tok = torch.tensor([qsl[r] for r in decode_rows], dtype=torch.int64)
             out = torch.empty(
                 (len(decode_rows), self.num_heads, self.head_size),
-                dtype=torch.float32,
+                dtype=output.dtype,
             )
             self._decode(
                 query.index_select(0, tok),
@@ -439,7 +421,7 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
                 attn_metadata.seq_lens.index_select(0, idx),
                 out,
             )
-            output.index_copy_(0, tok, out.to(output.dtype))
+            output.index_copy_(0, tok, out)
         return output
 
     @staticmethod
@@ -526,25 +508,6 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
             dynamic_causal=None,
         )
 
-    def _dequant_prefix(
-        self, kv_cache: torch.Tensor, block_ids: torch.Tensor, prefix_len: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """One request's cached K/V as bf16; K stays in the rotated basis."""
-        d = self.head_size
-        g = d // GROUP_SIZE
-        slots = (
-            kv_cache.index_select(0, block_ids)
-            .permute(0, 2, 1, 3)
-            .reshape(-1, self.num_kv_heads, kv_cache.size(3))[:prefix_len]
-        )
-        k = ultraquant_dequant(
-            UltraQuantEncoded(slots[..., : d // 2], slots[..., d // 2 : d // 2 + g]), d
-        )
-        v = ultraquant_dequant(
-            UltraQuantEncoded(slots[..., d // 2 + g : d + g], slots[..., d + g :]), d
-        )
-        return k.to(torch.bfloat16), v.to(torch.bfloat16)
-
     def _continuation(
         self,
         layer: AttentionLayer,
@@ -579,24 +542,24 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
         block_size = kv_cache.size(2)
         prefix_len = ctx_len - q_len
         pre_blocks = (prefix_len + block_size - 1) // block_size
-        k_pre, v_pre = self._dequant_prefix(
-            kv_cache, block_table[:pre_blocks].to(torch.int64), prefix_len
+        k_pre, v_pre = ops.ultraquant_dequant(
+            kv_cache, block_table[:pre_blocks], prefix_len, self.head_size
         )
-
-        rot = self._rotation_like(key)
-        k_all = torch.cat([k_pre.to(key.dtype), key @ rot])
-        v_all = torch.cat([v_pre.to(value.dtype), value])
 
         scratch = scratch[: (ctx_len + block_size - 1) // block_size]
         kc, vc = self._split_scratch(scratch)
-        ops.cpu_attn_reshape_and_cache(
-            k_all,
-            v_all,
-            kc,
-            vc,
-            torch.arange(ctx_len, dtype=torch.int64),
-            layer.isa,  # type: ignore
-        )
+        for k, v, lo, hi in (
+            (k_pre.to(key.dtype), v_pre.to(value.dtype), 0, prefix_len),
+            (key @ self._rotation_like(key), value, prefix_len, ctx_len),
+        ):
+            ops.cpu_attn_reshape_and_cache(
+                k,
+                v,
+                kc,
+                vc,
+                torch.arange(lo, hi, dtype=torch.int64),
+                layer.isa,  # type: ignore
+            )
         self._attend(
             layer,
             query @ self._rotation_like(query),
@@ -616,14 +579,6 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
         seq_lens: torch.Tensor,
         output: torch.Tensor,
     ) -> None:
-        # The format feeds Q through the rotation and FP8 E4M3 before the dot.
-        # In bf16 rather than fp32: the kernel dots in bf16 anyway, and E4M3
-        # keeps only 3 mantissa bits regardless.
-        q = (query @ self.rotation_t).to(torch.float8_e4m3fn)
-        q = self.fp8_widen[q.view(torch.uint8).int()]
-
-        out = torch.empty(q.shape, dtype=torch.float32)
         ops.ultraquant_decode_attention(
-            q, kv_cache, block_table, seq_lens, out, self.scale, self.sinks
+            query, kv_cache, block_table, seq_lens, output, self.scale, self.sinks
         )
-        output.copy_(out)

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for the AVX-512 UltraQuant store kernel on CPU.
+"""Tests for the AVX-512 UltraQuant store and dequant kernels on CPU.
 
 Same contract as the Triton kernel in `test_store_vs_reference.py` -- codes
 and scale bytes match `reference.ultraquant_encode` bit for bit -- except
@@ -171,6 +171,42 @@ def test_store_bf16_rotation_costs_little_accuracy(head_dim):
     assert rel(got) <= rel(want) * 1.02, (
         f"bf16 rotation cost {rel(got) / rel(want):.4f}x the reference's error"
     )
+
+
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("magnitude", [1.0, 1e-6, 1e4])
+def test_dequant_matches_reference(head_dim, magnitude):
+    """The continuation route's dequant follows a scattered block table and
+    stops mid-block; every value matches the reference decode of the bytes."""
+    set_random_seed(0xDE)
+    num_kv_heads, block_size, num_tokens = 4, 32, 77
+    block_ids = torch.tensor([5, 0, 3], dtype=torch.int32)
+    slot_mapping = (
+        block_ids.long().repeat_interleave(block_size) * block_size
+        + torch.arange(block_size).repeat(len(block_ids))
+    )[:num_tokens]
+
+    key = torch.randn(num_tokens, num_kv_heads, head_dim) * magnitude
+    value = torch.randn_like(key) * magnitude
+    kv_cache = torch.zeros(
+        6, num_kv_heads, block_size, slot_size(head_dim), dtype=torch.uint8
+    )
+    ops.ultraquant_store(
+        key,
+        value,
+        kv_cache,
+        slot_mapping,
+        hadamard_matrix(head_dim, key.device, torch.float32),
+        DEFAULT_CONSTANT_C,
+    )
+
+    k, v = ops.ultraquant_dequant(kv_cache, block_ids, num_tokens, head_dim)
+    k_codes, k_scales, v_codes, v_scales = _read_codes_and_scales(
+        kv_cache, slot_mapping, num_kv_heads, head_dim
+    )
+    for got, codes, scales in ((k, k_codes, k_scales), (v, v_codes, v_scales)):
+        want = ultraquant_dequant(UltraQuantEncoded(codes, scales), head_dim)
+        assert torch.equal(got, want.bfloat16())
 
 
 @pytest.mark.parametrize("magnitude", [0.0, 1e-6, 1e4])
