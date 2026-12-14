@@ -16,6 +16,7 @@ import pytest
 import torch
 import torch.nn as nn
 import transformers
+from packaging.version import Version
 from safetensors.torch import load_file, save_file
 from transformers import (
     AutoConfig,
@@ -28,6 +29,7 @@ from transformers import (
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
 from transformers.utils.generic import is_flash_attention_requested
 
+from vllm.assets.image import ImageAsset
 from vllm.config import (
     ModelConfig,
     ParallelConfig,
@@ -82,6 +84,8 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
     RowvLLMParameter,
 )
+from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.utils import group_and_batch_mm_items
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from ...conftest import HfRunner, VllmRunner
@@ -315,6 +319,40 @@ def test_eagle3_mm(vllm_runner: type[VllmRunner], tmp_path) -> None:
         },
     ) as llm:
         llm.generate_greedy(["Hello"], max_tokens=8)
+
+
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.27.0"),
+    reason="Granite Docling's processor takes `fine_route` from Transformers 5.27",
+)
+def test_processor_kwarg_reaches_the_image_encoder() -> None:
+    """Granite Docling's `fine_route` processor kwarg gives each tile four times as
+    many image tokens, so Transformers' image encoder has to take it too."""
+    model_id = "ibm-granite/granite-docling-v2-500m"
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(
+        ModelConfig(model=model_id, model_impl="transformers")
+    )
+    result = mm_processor(
+        prompt="<image>",
+        mm_items=mm_processor.info.parse_mm_data(
+            {"image": ImageAsset("stop_sign").pil_image}
+        ),
+        hf_processor_mm_kwargs={"fine_route": True},
+    )
+    _, kwargs = next(group_and_batch_mm_items(result["mm_kwargs"]["image"]))
+
+    with torch.device("meta"):
+        model = AutoModel.from_config(AutoConfig.from_pretrained(model_id))
+    encoder = MultiModalMixin._get_modality_embeddings(
+        SimpleNamespace(model=model), "image"
+    )
+    encoder_kwargs: dict[str, Any] = {}
+    stub = SimpleNamespace(
+        _get_modality_embeddings=lambda modality: encoder,
+        _process_vision_input=lambda *args, **kwargs: encoder_kwargs.update(kwargs),
+    )
+    MultiModalMixin._process_image_input(stub, **kwargs)
+    assert encoder_kwargs.get("fine_route") is True
 
 
 def test_infer_dynamic_arg_dims():

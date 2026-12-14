@@ -17,6 +17,7 @@
 """Transformers modeling backend mixin for multi-modal models."""
 
 import copy
+import inspect
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -79,6 +80,8 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _MODALITY_TO_TOKEN_TYPE_ID = {"image": 1, "video": 2, "audio": 3}
+# Prefixes the HF processor's own kwargs that are carried along with the images
+_PROCESSOR_KWARG_PREFIX = "hf_processor_kwarg_"
 _MODALITY_SIZE_KEYS = {
     "audio": "num_audio_tokens",
     "image": "num_image_patches",
@@ -131,6 +134,15 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
     @cached_property
     def _is_audio_model(self) -> bool:
         return self._get_audio_processor() is not None
+
+    @cached_property
+    def _own_processor_kwargs(self) -> frozenset[str]:
+        """Kwargs the HF processor takes for itself rather than for one of its
+        sub-processors, such as Granite Docling's `fine_route`."""
+        base = transformers.processing_utils.ProcessingKwargs
+        valid = self.get_hf_processor().valid_processor_kwargs
+        keys = valid.__required_keys__ | valid.__optional_keys__
+        return keys - base.__required_keys__ - base.__optional_keys__
 
     @cached_property
     def _is_image_model(self) -> bool:
@@ -759,6 +771,10 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             "audio_feature_lengths",
             "use_audio_in_video",
         }
+        processor_kwargs = [
+            key for key in hf_inputs if key.startswith(_PROCESSOR_KWARG_PREFIX)
+        ]
+        own_keys |= set(processor_kwargs)
         keys = [key for key in hf_inputs if key not in own_keys]
         owned = self._partition_keys_by_modality(keys, modalities)
 
@@ -800,6 +816,11 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             mm_fields["num_image_tokens"] = MultiModalFieldConfig.batched(
                 "image", keep_on_cpu=True
             )
+            for key in processor_kwargs:
+                # One value for all the images of a request, so batches split on it
+                mm_fields[key] = MultiModalFieldConfig.shared(
+                    "image", len(sizes["image"]), keep_on_cpu=True
+                )
         if "video" in modalities:
             mm_fields["video_grid_thw"] = MultiModalFieldConfig.batched(
                 "video", keep_on_cpu=True
@@ -1162,6 +1183,14 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
 
         self._unpad_images(hf_inputs)
         self._unpad_audios(hf_inputs, hf_data, unfused_kwargs)
+
+        # The HF processor's own kwargs can change how many tokens an image takes,
+        # as Granite Docling's `fine_route` does, so its model takes them too
+        if hf_data.get("images"):
+            merged_kwargs = self.info.ctx.get_merged_mm_kwargs(request_kwargs)
+            for key in self.info._own_processor_kwargs & merged_kwargs.keys():
+                if isinstance(value := merged_kwargs[key], bool | int | float):
+                    hf_inputs[_PROCESSOR_KWARG_PREFIX + key] = torch.tensor(value)
 
         feature_attention_mask = hf_inputs.get("feature_attention_mask")
         # Qwen-Omni's `get_rope_index` takes these lengths as `audio_seqlens`
@@ -1611,8 +1640,18 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         crops = kwargs.get("pixel_values_local")
         if crops is not None and len(crops) == 0:
             del kwargs["pixel_values_local"]
+        num_image_tokens = kwargs.pop("num_image_tokens")
+        # Pass on those of the HF processor's own kwargs that the encoder takes
+        if keys := [key for key in kwargs if key.startswith(_PROCESSOR_KWARG_PREFIX)]:
+            encoder = self._get_modality_embeddings("image")
+            params = inspect.signature(encoder).parameters
+            for key in keys:
+                value = kwargs.pop(key)
+                name = key.removeprefix(_PROCESSOR_KWARG_PREFIX)
+                if name in params:
+                    kwargs[name] = value.item()
         return self._process_vision_input(
-            "image", pixel_values, kwargs.pop("num_image_tokens"), **kwargs
+            "image", pixel_values, num_image_tokens, **kwargs
         )
 
     def _process_video_input(self, **kwargs) -> list[torch.Tensor] | None:
@@ -1781,8 +1820,6 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
         # `get_rope_index` doesn't always accept arbitrary `kwargs`
         if not hasattr(self, "_get_rope_index_kwarg_names"):
-            import inspect
-
             params = inspect.signature(self.model.get_rope_index).parameters
             self._get_rope_index_kwarg_names = (
                 None
