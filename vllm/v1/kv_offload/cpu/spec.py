@@ -53,6 +53,15 @@ def _all_workers_barrier() -> None:
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
+    extra_config_keys = OffloadingSpec.extra_config_keys | {
+        "async_init",
+        "async_init_pin_pace",
+        "cache_policy_module_path",
+        "cpu_bytes_to_use",
+        "eviction_policy",
+        "max_tracker_size",
+        "store_threshold",
+    }
 
     @classmethod
     def build_metric_definitions(
