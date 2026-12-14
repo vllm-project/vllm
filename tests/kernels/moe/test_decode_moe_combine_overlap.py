@@ -33,6 +33,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
+    _gemm2_in_column_blocks,
     column_blocks,
     rearrange_column_blocks_,
 )
@@ -288,6 +289,56 @@ def test_gemm2_by_column_blocks_matches_aiter(aiter_moe_env, num_blocks, num_tok
     # GEMM2 sums the top-k with atomics: the two differ by summation order.
     diff = (out.float() - ref.float()).norm() / ref.float().norm()
     assert diff < 5e-3, diff
+
+
+@pytest.mark.parametrize("change", [None, "arity", "w2", "moe_out", "w2_scale"])
+def test_gemm2_by_column_blocks_checks_stage2_args(change):
+    """GEMM2 by column blocks runs AITER's stage 2 once per block with the
+    block's w2, scale, output slice and width; stage 2 arguments laid out
+    otherwise (AITER's `_stage2_override` is private) raise a clear error
+    before anything runs."""
+    num_experts, rows, num_blocks = 8, 4, 2
+    width = HIDDEN // num_blocks
+    output = torch.zeros(rows, HIDDEN)
+    w2 = torch.zeros(num_experts, HIDDEN, 4, dtype=torch.uint8)
+    args = [None, None, w2, None, None, None, torch.empty(rows, HIDDEN), TOPK]
+    kwargs = {"w2_scale": torch.zeros(num_experts * HIDDEN, 8, dtype=torch.uint8)}
+    if change == "arity":
+        args.append(None)
+    elif change == "w2":
+        args[2] = w2.view(num_experts, 4, HIDDEN)
+    elif change == "moe_out":
+        args[6] = torch.empty(rows + 1, HIDDEN)
+    elif change == "w2_scale":
+        del kwargs["w2_scale"]
+    calls: list = []
+
+    def stage2(
+        a2, w1, w2_block, ids, expert_ids, num_valid, out, topk, *, w2_scale, model_dim
+    ):
+        out.fill_(len(calls))
+        calls.append((tuple(w2_block.shape), tuple(w2_scale.shape), model_dim))
+
+    run = partial(
+        _gemm2_in_column_blocks,
+        stage2,
+        tuple(args),
+        kwargs,
+        num_blocks=num_blocks,
+        output=output,
+        combine=None,
+        stream=None,
+    )
+    if change is not None:
+        with pytest.raises(RuntimeError, match="does not support this AITER"):
+            run()
+        assert not calls
+        return
+    assert run() is output
+    blocks = ((num_experts, width, 4), (num_experts * width, 8), width)
+    assert calls == [blocks] * num_blocks
+    for i in range(num_blocks):
+        assert (output[:, i * width : (i + 1) * width] == i).all()
 
 
 def test_off_by_default(monkeypatch):

@@ -598,6 +598,37 @@ def _takes_model_dim(func: Callable) -> bool:
         return True
 
 
+def _checked_stage2_args(
+    stage2_args: tuple, stage2_kwargs: dict, output: torch.Tensor
+) -> tuple:
+    """AITER's positional stage 2 arguments (a2, w1, w2, sorted_ids,
+    sorted_expert_ids, num_valid_ids, moe_out, topk), if they are what
+    `_gemm2_in_column_blocks` takes them for: AITER's `_stage2_override` is
+    private and may change."""
+    if not (
+        len(stage2_args) == 8
+        and isinstance(w2 := stage2_args[2], torch.Tensor)
+        and w2.dim() == 3
+        and w2.shape[1] == output.shape[1]
+        and isinstance(moe_out := stage2_args[6], torch.Tensor)
+        and moe_out.shape == output.shape
+        and moe_out.is_contiguous()
+        and stage2_kwargs.get("w2_scale") is not None
+    ):
+        got = [
+            tuple(arg.shape) if isinstance(arg, torch.Tensor) else type(arg).__name__
+            for arg in stage2_args
+        ]
+        raise RuntimeError(
+            "GEMM2 by column blocks (VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS) "
+            "does not support this AITER's _stage2_override: it expects (a2, w1, "
+            f"w2 [E, {output.shape[1]}, *], sorted_ids, sorted_expert_ids, "
+            f"num_valid_ids, moe_out {tuple(output.shape)}, topk) and a w2_scale, "
+            f"got {got} and {sorted(stage2_kwargs)}."
+        )
+    return stage2_args
+
+
 def _gemm2_in_column_blocks(
     ordinary_stage2: Callable,
     stage2_args: tuple,
@@ -615,9 +646,9 @@ def _gemm2_in_column_blocks(
     without `combine` the blocks are copied into `output` [M, H]. Returns
     `output`."""
     a2, w1, w2, sorted_ids, sorted_expert_ids, num_valid_ids, moe_out, topk = (
-        stage2_args
+        _checked_stage2_args(stage2_args, stage2_kwargs, output)
     )
-    assert moe_out.is_contiguous() and stage2_kwargs.get("bias2") is None
+    assert stage2_kwargs.get("bias2") is None
     num_rows, hidden = moe_out.shape
     width = hidden // num_blocks
     blocks = moe_out.view(num_blocks, num_rows, width)
