@@ -3,21 +3,24 @@
 """Small-M per-tensor FP8 GEMM on SM12x: skinny kernel vs. FlashInfer and CUTLASS.
 
 Times ``ops.fp8_skinny_mm`` against ``flashinfer_scaled_fp8_mm`` (the path it
-replaces for M <= 16) and ``cutlass_scaled_mm`` on the same FP8 activation, so
-activation quantization is excluded from every column. CUPTI timing, CUDA
-graph, cold L2.
+replaces for small M) and ``cutlass_scaled_mm`` on the same FP8 activation, so
+activation quantization is excluded from every column. Like a decode step,
+each kernel runs over the weights of 32 layers back to back in one CUDA graph
+(the weights do not fit in L2); FlashInfer is autotuned for each (M, N, K)
+first, as vLLM does at startup. ``used`` marks the batch sizes that
+``SkinnyFp8LinearKernel`` sends to the skinny kernel.
 
     python benchmarks/kernels/benchmark_fp8_skinny_mm.py
     python benchmarks/kernels/benchmark_fp8_skinny_mm.py --shapes 4096x14336
 """
 
 import argparse
-import statistics
 
 import torch
-from flashinfer.testing import bench_gpu_time_with_cupti
+from flashinfer.autotuner import autotune
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.kernels.linear.fp8.skinny import _max_skinny_tokens
 from vllm.utils.flashinfer import flashinfer_scaled_fp8_mm
 
 # (N, K) of the FP8 linears of Qwen4-35B-A3B (GDN in_proj_qkvz, attention qkv,
@@ -34,17 +37,6 @@ DEFAULT_SHAPES = [
 DEFAULT_M = [1, 2, 4, 8, 12, 16]
 
 
-def time_us(fn, args: tuple, repeat: int) -> float:
-    times = bench_gpu_time_with_cupti(
-        fn,
-        input_args=args,
-        use_cuda_graph=True,
-        cold_l2_cache=True,
-        repeat_iters=repeat,
-    )
-    return statistics.median(times) * 1000
-
-
 def skinny(a, b, a_scale, b_scale):
     return ops.fp8_skinny_mm(a, b, a_scale, b_scale)
 
@@ -57,43 +49,75 @@ def cutlass(a, b, a_scale, b_scale):
     return ops.cutlass_scaled_mm(a, b.t(), a_scale, b_scale, torch.bfloat16)
 
 
-def bench_shape(n: int, k: int, m: int, repeat: int) -> dict[str, float]:
-    torch.manual_seed(0)
-    a = (torch.randn(m, k, device="cuda") * 8).to(torch.float8_e4m3fn)
-    b = (torch.randn(n, k, device="cuda") * 64).to(torch.float8_e4m3fn)
-    a_scale = torch.tensor([0.05], device="cuda")
-    b_scale = torch.tensor([0.01], device="cuda")
-    args = (a, b, a_scale, b_scale)
+def time_us(fn, a, weights, a_scale, b_scale, iters: int) -> float:
+    """Median time per GEMM of one graph replay over all weights."""
 
-    ref = (a.float() @ b.float().t()) * (a_scale * b_scale)
-    torch.testing.assert_close(skinny(*args).float(), ref, atol=1e-3, rtol=2**-7)
-    return {
-        fn.__name__: time_us(fn, args, repeat) for fn in (skinny, flashinfer, cutlass)
-    }
+    def step():
+        for b in weights:
+            fn(a, b, a_scale, b_scale)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        step()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+    graph.replay()
+    times = []
+    for _ in range(5):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        for _ in range(iters):
+            graph.replay()
+        end.record()
+        torch.accelerator.synchronize()
+        times.append(start.elapsed_time(end) * 1000 / iters / len(weights))
+    return sorted(times)[len(times) // 2]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--shapes", nargs="+", help="NxK, e.g. 12288x2048")
     parser.add_argument("--m", type=int, nargs="+", default=DEFAULT_M)
-    parser.add_argument("--repeat", type=int, default=100)
+    parser.add_argument("--layers", type=int, default=32)
+    parser.add_argument("--iters", type=int, default=30)
     args = parser.parse_args()
     shapes = (
         [tuple(int(v) for v in s.split("x")) for s in args.shapes]
         if args.shapes
         else DEFAULT_SHAPES
     )
-    print(f"{torch.cuda.get_device_name()}, latency in us, weight GB/s for skinny")
+    a_scale = torch.tensor([0.05], device="cuda")
+    b_scale = torch.tensor([0.01], device="cuda")
+    print(f"{torch.cuda.get_device_name()}, us per GEMM over {args.layers} layers")
     cols = ("N", 6), ("K", 6), ("M", 3), ("skinny", 8), ("flashinfer", 10)
-    print(" ".join(f"{c:>{w}}" for c, w in (*cols, ("cutlass", 8), ("GB/s", 6))))
+    print(" ".join(f"{c:>{w}}" for c, w in (*cols, ("cutlass", 8), ("used", 5))))
     for n, k in shapes:
+        torch.manual_seed(0)
+        weights = [
+            (torch.randn(n, k, device="cuda") * 64).to(torch.float8_e4m3fn)
+            for _ in range(args.layers)
+        ]
         for m in args.m:
-            r = bench_shape(n, k, m, args.repeat)
-            gbs = (n * k + m * k + 2 * m * n) / r["skinny"] / 1e3
+            a = (torch.randn(m, k, device="cuda") * 8).to(torch.float8_e4m3fn)
+            ref = (a.float() @ weights[0].float().t()) * (a_scale * b_scale)
+            out = skinny(a, weights[0], a_scale, b_scale).float()
+            torch.testing.assert_close(out, ref, atol=1e-3, rtol=2**-7)
+            with torch.inference_mode(), autotune(True):
+                flashinfer(a, weights[0], a_scale, b_scale)
+            r = {
+                fn.__name__: time_us(fn, a, weights, a_scale, b_scale, args.iters)
+                for fn in (skinny, flashinfer, cutlass)
+            }
+            used = "yes" if m <= _max_skinny_tokens(n, k) else "no"
             print(
                 f"{n:>6} {k:>6} {m:>3} {r['skinny']:>8.2f} {r['flashinfer']:>10.2f} "
-                f"{r['cutlass']:>8.2f} {gbs:>6.0f}"
+                f"{r['cutlass']:>8.2f} {used:>5}"
             )
+        del weights
 
 
 if __name__ == "__main__":

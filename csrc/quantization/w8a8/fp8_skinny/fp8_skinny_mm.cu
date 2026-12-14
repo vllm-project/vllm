@@ -12,22 +12,27 @@ struct Config {
   int ks, nt, ncw;
 };
 
-// Tile per shape class, measured on RTX PRO 6000 Blackwell (SM120). A shape
-// the tile does not divide runs one n8 tile and one chunk per warp step.
+// Tile per shape class, measured on RTX PRO 6000 Blackwell (SM120) with 32
+// layers' weights run back to back. A shape the tile does not divide runs one
+// n8 tile and one chunk per warp step.
 Config pick_config(int M, int N, int K) {
   Config c;
   if (K <= 512)
     c = {8, 2, 1};
-  else if (M <= 8)
-    c = N <= 2048 || N >= 16384 ? Config{16, 1, 2} : Config{8, 1, 4};
   else if (N <= 1024)
-    c = K >= 4096 ? Config{16, 1, 2} : Config{16, 2, 1};
-  else if (N >= 16384)
-    c = {16, 1, 1};
-  else if (N <= 4096 && K <= 4096)
-    c = {16, 2, 1};
+    c = M <= 8 || K >= 4096 ? Config{16, 1, 2} : Config{16, 2, 1};
+  else if (N <= 2048)
+    c = M <= 8      ? Config{16, 1, 2}
+        : K >= 4096 ? Config{8, 1, 4}
+                    : Config{16, 2, 1};
+  else if (M <= 8)
+    c = K >= 4096 && N >= 12288  ? Config{16, 1, 1}
+        : K <= 2048 && N >= 9216 ? Config{4, 1, 4}
+                                 : Config{8, 1, 4};
+  else if (K >= 8192 || (N <= 4096 && K >= 4096) || (N > 4096 && K <= 2048))
+    c = {8, 2, 4};
   else
-    c = K <= 4096 ? Config{8, 1, 4} : Config{8, 2, 4};
+    c = {8, 1, 4};
   if (N % (8 * c.nt) || K % (kChunk * c.ks * c.ncw)) {
     c = {8, 1, 1};
     while (K % (kChunk * c.ks)) c.ks /= 2;
@@ -51,6 +56,7 @@ cudaError_t dispatch(Config c, const uint8_t* a, const uint8_t* b,
   FP8_SKINNY_CASE(8, 2, 1)
   FP8_SKINNY_CASE(8, 1, 4)
   FP8_SKINNY_CASE(8, 1, 1)
+  FP8_SKINNY_CASE(4, 1, 4)
   FP8_SKINNY_CASE(4, 1, 1)
   FP8_SKINNY_CASE(2, 1, 1)
   FP8_SKINNY_CASE(1, 1, 1)
