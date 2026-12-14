@@ -16,12 +16,12 @@ from tests.kernels.quant_utils import (
 )
 from tests.kernels.utils import _assert_deterministic
 from vllm.model_executor.kernels.linear import init_fp8_linear_kernel
-from vllm.model_executor.kernels.linear.scaled_mm.pytorch import (
-    PerTensorTorchFP8ScaledMMLinearKernel,
-    RowWiseTorchFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8.pytorch import (
+    PerTensorTorchFp8LinearKernel,
+    RowWiseTorchFp8LinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.rocm import (
-    ROCmFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8.rocm import (
+    ROCmFp8LinearKernel,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTensorSym,
@@ -66,8 +66,8 @@ def _reload_envs():
 def _restore_rocm_env_state():
     """Restore global env + AITER flag state after every test.
 
-    Tests here reload ``vllm.envs`` (a module singleton) and refresh the
-    cached ``rocm_aiter_ops`` env flags. Restoring in a fixture teardown
+    Tests here reload `vllm.envs` (a module singleton) and refresh the
+    cached `rocm_aiter_ops` env flags. Restoring in a fixture teardown
     guarantees cleanup even when an assertion fails mid-test, preventing
     state from leaking into other tests in the same worker.
     """
@@ -376,21 +376,21 @@ K_PADDING_CASES = [
     [
         # Pads an unaligned K: falls back to torch._scaled_mm.
         pytest.param(
-            ROCmFP8ScaledMMLinearKernel,
+            ROCmFp8LinearKernel,
             kFp8DynamicTensorSym,
             kFp8StaticTensorSym,
             id="ROCm",
         ),
         # Pads an unaligned K: calls torch._scaled_mm.
         pytest.param(
-            PerTensorTorchFP8ScaledMMLinearKernel,
+            PerTensorTorchFp8LinearKernel,
             kFp8DynamicTensorSym,
             kFp8StaticTensorSym,
             id="PerTensorTorch",
         ),
         # Pads an unaligned K: calls torch._scaled_mm.
         pytest.param(
-            RowWiseTorchFP8ScaledMMLinearKernel,
+            RowWiseTorchFp8LinearKernel,
             kFp8DynamicTokenSym,
             kFp8StaticChannelSym,
             id="RowWiseTorch",
@@ -522,7 +522,7 @@ def test_aiter_fp8_kv_attention_matches_bf16_reference():
         cu_seqlens_k=cu_seq_lens,
         max_seqlen_q=query_len,
         max_seqlen_k=kv_len,
-        min_seqlen_q=1,
+        min_seqlen_q=0,
         dropout_p=0.0,
         softmax_scale=scale,
         causal=True,

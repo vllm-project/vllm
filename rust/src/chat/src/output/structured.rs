@@ -10,17 +10,14 @@
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{StreamExt as _, pin_mut};
-use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
-use vllm_llm::RequestTimestamps;
 use vllm_text::DecodedLogprobs;
 
 use super::{AssistantEvent, AssistantEventStream};
+use crate::Result;
 use crate::error::Error;
 use crate::event::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessage, AssistantToolCall, ChatEvent,
-    ChatTokenUsage,
 };
-use crate::{FinishReason, Result};
 
 /// One currently open assistant text-like block being assembled from streamed
 /// deltas.
@@ -148,29 +145,12 @@ impl StructuredEventState {
         Ok(events)
     }
 
-    /// Close any open block and emit the terminal `Done` event.
-    fn finish(
-        &mut self,
-        usage: ChatTokenUsage,
-        timestamps: RequestTimestamps,
-        spec_decode_metrics: Option<RequestSpecDecodeMetrics>,
-        finish_reason: FinishReason,
-        kv_transfer_params: Option<Box<serde_json::Value>>,
-        ec_transfer_params: Option<Box<serde_json::Value>>,
-    ) -> Result<Vec<ChatEvent>> {
+    /// Close any open block before the terminal `Done` event.
+    fn close_open_blocks(&mut self) -> Vec<ChatEvent> {
         let mut events = Vec::new();
         self.close_open_text_block(&mut events);
         self.close_open_tool_call(&mut events);
-        events.push(ChatEvent::Done {
-            message: self.message.clone(),
-            usage,
-            timestamps,
-            spec_decode_metrics,
-            finish_reason,
-            kv_transfer_params,
-            ec_transfer_params,
-        });
-        Ok(events)
+        events
     }
 
     /// Append one semantic text delta to the current block, or open a new block
@@ -282,10 +262,12 @@ pub(crate) async fn structured_chat_event_stream(
         match event {
             AssistantEvent::Start {
                 prompt_token_ids,
+                prompt_cache_usage,
                 prompt_logprobs,
             } => {
                 y.yield_ok(ChatEvent::Start {
                     prompt_token_ids,
+                    prompt_cache_usage,
                     prompt_logprobs,
                 })
                 .await;
@@ -320,21 +302,30 @@ pub(crate) async fn structured_chat_event_stream(
             AssistantEvent::Done {
                 usage,
                 timestamps,
+                first_content_token_ts,
                 spec_decode_metrics,
                 finish_reason,
                 kv_transfer_params,
                 ec_transfer_params,
+                weight_versions,
+                routed_experts,
             } => {
-                for next in state.finish(
+                for next in state.close_open_blocks() {
+                    y.yield_ok(next).await;
+                }
+                y.yield_ok(ChatEvent::Done {
+                    message: state.message.clone(),
                     usage,
                     timestamps,
+                    first_content_token_ts,
                     spec_decode_metrics,
                     finish_reason,
                     kv_transfer_params,
                     ec_transfer_params,
-                )? {
-                    y.yield_ok(next).await;
-                }
+                    weight_versions,
+                    routed_experts,
+                })
+                .await;
             }
         }
     }
@@ -368,10 +359,13 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
@@ -425,10 +419,13 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
@@ -480,10 +477,13 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
@@ -535,10 +535,13 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
@@ -605,10 +608,13 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
@@ -641,6 +647,7 @@ mod tests {
         let events = stream::iter(vec![
             Ok(AssistantEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(AssistantEvent::TextDelta {
@@ -658,10 +665,13 @@ mod tests {
                     reasoning_tokens: 3,
                 },
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 

@@ -23,7 +23,7 @@ def _apply_qk_norm_rope(
     positions: torch.Tensor,
     q_norm: RMSNorm,
     k_norm: RMSNorm,
-    rope: RotaryEmbedding,
+    rope: RotaryEmbedding | None,
     num_heads_q: int,
     num_heads_kv: int,
     head_dim: int,
@@ -43,7 +43,8 @@ def _apply_qk_norm_rope(
     assert isinstance(k_by_head, torch.Tensor)
     k = k_by_head.view(k.shape)
 
-    q, k = rope.forward_native(positions, q, k)
+    if rope is not None:
+        q, k = rope.forward_native(positions, q, k)
     return torch.cat([q, k, v], dim=-1)
 
 
@@ -56,7 +57,10 @@ def _apply_qk_norm_rope(
 @pytest.mark.parametrize("is_neox", IS_NEOX)
 @pytest.mark.parametrize("eps", EPS_VALUES)
 @pytest.mark.parametrize("seed", SEEDS)
-@pytest.mark.parametrize("rotary_ratio", [1.0, 0.5, 0.25])
+# rotary_ratio 0 is a NoPE layer: no cache or positions, norm only.
+@pytest.mark.parametrize("rotary_ratio", [1.0, 0.5, 0.375, 0.25, 0.0])
+@pytest.mark.parametrize("token_heads_per_warp", [1, 4])
+@pytest.mark.parametrize("weight_fp32", [False, True])
 @torch.inference_mode()
 def test_fused_qk_norm_rope_matches_reference(
     default_vllm_config,
@@ -66,6 +70,8 @@ def test_fused_qk_norm_rope_matches_reference(
     eps: float,
     seed: int,
     rotary_ratio: float,
+    token_heads_per_warp: int,
+    weight_fp32: bool,
 ):
     torch.set_default_device(device)
     set_random_seed(seed)
@@ -77,21 +83,28 @@ def test_fused_qk_norm_rope_matches_reference(
     qkv_fused = qkv_base.clone()
     positions = torch.arange(num_tokens, dtype=torch.long, device=device)
 
-    q_norm = RMSNorm(head_dim, eps=eps).to(device=device, dtype=dtype)
-    k_norm = RMSNorm(head_dim, eps=eps).to(device=device, dtype=dtype)
+    weight_dtype = torch.float32 if weight_fp32 else dtype
+    q_norm = RMSNorm(head_dim, eps=eps).to(device=device, dtype=weight_dtype)
+    k_norm = RMSNorm(head_dim, eps=eps).to(device=device, dtype=weight_dtype)
     q_norm.weight.data.normal_(mean=1.0, std=0.1)
     k_norm.weight.data.normal_(mean=1.0, std=0.1)
     q_weight = q_norm.weight.data
     k_weight = k_norm.weight.data
     rotary_dim = int(head_dim * rotary_ratio)
-    rope = RotaryEmbedding(
-        head_size=head_dim,
-        rotary_dim=rotary_dim,
-        max_position_embeddings=4096,
-        base=10000.0,
-        is_neox_style=is_neox,
-        dtype=dtype,
-    ).to(device)
+    rope = (
+        RotaryEmbedding(
+            head_size=head_dim,
+            rotary_dim=rotary_dim,
+            max_position_embeddings=4096,
+            base=10000.0,
+            is_neox_style=is_neox,
+            dtype=dtype,
+        ).to(device)
+        if rotary_dim
+        else None
+    )
+    cos_sin_cache = None if rope is None else rope.cos_sin_cache
+    op_positions = None if rope is None else positions
 
     ref_result = _apply_qk_norm_rope(
         qkv=qkv_base,
@@ -115,9 +128,9 @@ def test_fused_qk_norm_rope_matches_reference(
             eps,
             q_weight,
             k_weight,
-            rope.cos_sin_cache,
+            cos_sin_cache,
             is_neox,
-            positions.view(-1),
+            op_positions,
         ),
     )
 
@@ -130,9 +143,10 @@ def test_fused_qk_norm_rope_matches_reference(
         eps,
         q_weight,
         k_weight,
-        rope.cos_sin_cache,
+        cos_sin_cache,
         is_neox,
-        positions.view(-1),
+        op_positions,
+        token_heads_per_warp,
     )
 
     if dtype == torch.float16:
@@ -146,3 +160,44 @@ def test_fused_qk_norm_rope_matches_reference(
         atol=ATOL,
         rtol=RTOL,
     )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="fused_qk_norm_rope custom op requires cuda and rocm platform",
+)
+@pytest.mark.parametrize("token_heads_per_warp", [1, 8])
+@torch.inference_mode()
+def test_fused_qk_norm_rope_large_num_tokens(token_heads_per_warp: int):
+    # 48 heads x 64 dims per row: token 699,051 starts past INT_MAX elements.
+    num_heads, head_dim, num_tokens = 16, 64, 700_000
+    if torch.accelerator.get_memory_info()[0] < 12 * 1024**3:
+        pytest.skip("needs 12 GiB of free GPU memory")
+    torch.set_default_device("cuda:0")
+    set_random_seed(13)
+    qkv = torch.randn(num_tokens, 3 * num_heads * head_dim, dtype=torch.bfloat16)
+    weight = torch.rand(head_dim, dtype=torch.bfloat16) + 0.5
+    cos_sin_cache = torch.randn(4096, head_dim)
+    positions = torch.arange(num_tokens) % 4096
+
+    def run(x, pos):
+        torch.ops._C.fused_qk_norm_rope(
+            x,
+            num_heads,
+            num_heads,
+            num_heads,
+            head_dim,
+            1e-6,
+            weight,
+            weight,
+            cos_sin_cache,
+            True,
+            pos,
+            token_heads_per_warp,
+        )
+
+    rows = torch.tensor([0, 699_049, 699_050, 699_051, num_tokens - 1])
+    expected = qkv[rows]
+    run(expected, positions[rows])
+    run(qkv, positions)
+    torch.testing.assert_close(qkv[rows], expected, atol=0, rtol=0)
