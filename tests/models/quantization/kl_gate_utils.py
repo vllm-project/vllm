@@ -7,8 +7,15 @@ and their log-probabilities. A candidate is scored at exactly those ids plus
 the true next token (`prompt_logprob_token_ids`), so the per-row KL is
 computed over the reference top-k plus one tail bucket holding the remaining
 probability mass on each side.
+
+The candidate is only scored at the reference top-k ids, so its full-vocabulary
+top-1 is not known. `top1_flip_within_ref_topk` therefore counts a flip only
+when the candidate reorders the reference top-k so that a different reference
+id comes first; a candidate whose top-1 lies outside the reference top-k shows
+up in the tail term of the KL instead.
 """
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +23,7 @@ import numpy as np
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
 
-SIGNALS = ("kl", "dnll", "top1_flip", "kl_p99")
+SIGNALS = ("kl", "dnll", "top1_flip_within_ref_topk", "kl_p99")
 _EPS = 1e-9
 
 
@@ -86,7 +93,11 @@ def score_candidate(
 def row_metrics(
     ref: dict[str, np.ndarray], cand: np.ndarray, k: int | None = None
 ) -> dict[str, np.ndarray]:
-    """Per-row KL(ref || cand) over top-k + tail, dNLL and top-1 flips."""
+    """Per-row KL(ref || cand) over top-k + tail, dNLL and top-1 flips.
+
+    A top-1 flip is measured within the reference top-k only (see the module
+    docstring).
+    """
     k = ref["topk_ids"].shape[1] if k is None else k
     q_lp = ref["topk_logprobs"][:, :k].astype(np.float64)
     p_lp = cand[:, :k].astype(np.float64)
@@ -96,8 +107,22 @@ def row_metrics(
     return {
         "kl": kl,
         "dnll": ref["target_logprobs"].astype(np.float64) - cand[:, -1],
-        "top1_flip": (p_lp.argmax(1) != 0).astype(np.float64),
+        "top1_flip_within_ref_topk": (p_lp.argmax(1) != 0).astype(np.float64),
     }
+
+
+def gate_failures(got: dict, band: dict) -> dict[str, tuple[float, float, float]]:
+    """Signals outside their band, as (got, expected, band).
+
+    Compares the unrounded values. A non-finite signal always fails: NaN
+    compares false against any band, so it would otherwise pass silently.
+    """
+    failed = {}
+    for s in SIGNALS:
+        exp, thr = band["expected"][s], band["threshold"][s]
+        if not math.isfinite(got[s]) or abs(got[s] - exp) > thr:
+            failed[s] = (got[s], exp, thr)
+    return failed
 
 
 def summarize(rows: dict[str, np.ndarray], chunk_rows: np.ndarray) -> dict:
@@ -123,7 +148,7 @@ def paired_delta(
     rng = np.random.default_rng(seed)
     idx = rng.integers(0, n, size=(n_boot, n))
     out = {}
-    for s in ("kl", "dnll", "top1_flip"):
+    for s in ("kl", "dnll", "top1_flip_within_ref_topk"):
         d = np.array([x.mean() for x in np.split(a_rows[s] - b_rows[s], ends)])
         w = chunk_rows.astype(np.float64)
         delta = float((d * w).sum() / w.sum())
