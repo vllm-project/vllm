@@ -30,7 +30,9 @@ ARG INSTALL_RUBIN_PRERELEASE=false
 # This version is used for CUDA 12+ builds to keep the DeepEP build and
 # runtime NCCL versions compatible.
 # DeepEPv2 GDA over EFA requires NCCL 2.31.x or later.
-ARG NCCL_VERSION=2.31.2
+# NCCL >= 2.32.3 fixes P2P IPC registration reuse across multi-segment VMM
+# allocations under expandable_segments (NVIDIA/nccl#2362).
+ARG NCCL_VERSION=2.32.3
 # cuBLAS bug 6854729: under concurrent GPU load, some GEMMs with beta != 0 can
 # return wrong results on Blackwell, Blackwell Ultra and Rubin (introduced in
 # 12.8.3, fixed in 13.6.3 and 13.8.2). torch pins an older nvidia-cublas as a
