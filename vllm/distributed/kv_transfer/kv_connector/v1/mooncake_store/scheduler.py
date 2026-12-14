@@ -160,7 +160,7 @@ class MooncakeStoreScheduler:
             and kv_cache_config.prefix_cache_retention_interval == 0
         ):
             # Decode checkpoints become reusable Store boundaries.
-            kv_cache_config.prefix_cache_retention_interval = self._block_size
+            kv_cache_config.prefix_cache_retention_interval = None
 
         # Mirrors MooncakeStoreConnector._capacity_only.
         self._capacity_only = (
@@ -233,7 +233,11 @@ class MooncakeStoreScheduler:
         Returns `(None, False)` when an async lookup is still in flight,
         signaling the scheduler to retry this request on a later step.
         """
-        if not self.enable_lookup or request.request_id in self._load_failed_req_ids:
+        if (
+            not self.enable_lookup
+            or request.skip_reading_external_kv
+            or request.request_id in self._load_failed_req_ids
+        ):
             return 0, False
 
         if request.num_tokens < self._lookup_align():

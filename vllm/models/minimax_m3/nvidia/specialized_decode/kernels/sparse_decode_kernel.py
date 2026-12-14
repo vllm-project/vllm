@@ -362,13 +362,6 @@ def _st_async_v2(addr, a, b, bar, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _st_async_f32(addr, a, bar, *, loc=None, ip=None):
-    _asm(None, [I32(addr), F32(a), I32(bar)],
-         "st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [$0], $1, [$2];", "r,f,r,~{memory}",
-         loc=loc, ip=ip)  # fmt: skip
-
-
-@dsl_user_op
 def _try_wait_cluster(bar, *, loc=None, ip=None):
     return I32(_asm(_i32t(), [I32(bar)],
                     "{\n\t.reg .pred p;\n\tmbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [$1], 0;\n\t"
