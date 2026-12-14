@@ -230,6 +230,7 @@ def test_humming_mxfp4_moe_honors_qat_activation_key(
 
     mxfp4.convert_weight_to_mxfp4_moe_kernel_format(
         method.mxfp4_backend,
+        method.experts_cls,
         layer,
         weights["w13_weight"],
         weights["w2_weight"],
