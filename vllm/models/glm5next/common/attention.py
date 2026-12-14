@@ -599,7 +599,9 @@ class Glm5NextMLAAttention(nn.Module):
                 f"{prefix}.indexer",
             )
             if current_platform.is_rocm():
-                self.indexer.indexer_op.enable_shardq(scores_split=shardq_eligible)
+                self.indexer.indexer_op.enable_query_parallel(
+                    scores_split=shardq_eligible
+                )
 
         else:
             self.indexer_rope_emb = None

@@ -70,7 +70,7 @@ from vllm.v1.attention.backends.mla.sparse_swa import (
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     build_prefill_topk_ragged_indices,
     build_ragged_indices_from_dense,
-    indexer_shardq_enabled,
+    query_parallel_indexer_enabled,
     rocm_inv_rope_einsum,
     rocm_inverse_rope_mxfp8_rows,
     rocm_inverse_rope_rows_,
@@ -798,7 +798,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         self._plain_fp8_kv = self.kv_cache_torch_dtype == torch.float8_e4m3fn
         if self._plain_fp8_kv:
             _register_plain_fp8_kv_scales(self, self._use_aiter_sparse_mla)
-        if self.indexer is not None and indexer_shardq_enabled(vllm_config):
+        if self.indexer is not None and query_parallel_indexer_enabled(vllm_config):
             # The indexer scores this rank's ShardQ tokens, then gathers the
             # top-k back into token order: attention stays head-sharded.
             k_cache = self.indexer.k_cache

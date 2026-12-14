@@ -480,7 +480,7 @@ steps:
     pytest tests/models/transformers/test_backend.py -v -s -m 'distributed(num_gpus=2)' &&
     pytest tests/models/language -v -s -m 'distributed(num_gpus=2)' &&
     VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'distributed(num_gpus=2)' &&
-    pytest -v -s tests/models/glm5next/test_amd_indexer_shardq.py -m 'distributed(num_gpus=2)' &&
+    pytest -v -s tests/models/glm5next/test_amd_query_parallel_indexer.py -m 'distributed(num_gpus=2)' &&
     pytest -v -s tests/models/test_mimo_v2_attention_backend.py &&
     pytest -v -s tests/models/multimodal/test_mimo_v2_omni.py ;;
     2)

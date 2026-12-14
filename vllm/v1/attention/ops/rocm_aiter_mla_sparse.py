@@ -1474,7 +1474,7 @@ class Gfx942FlyDslDecodeTopKKernel(
 _GFX942_FLYDSL_DECODE_TOP_K_KERNEL = Gfx942FlyDslDecodeTopKKernel()
 
 
-def indexer_shardq_enabled(vllm_config: VllmConfig) -> bool:
+def query_parallel_indexer_enabled(vllm_config: VllmConfig) -> bool:
     """Whether an indexer may score only this rank's ShardQ rows and gather the
     top-k back; the exchange runs on PyNCCL, outside DCP."""
     return (
