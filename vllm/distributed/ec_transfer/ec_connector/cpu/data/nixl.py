@@ -8,7 +8,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
     DataTransport,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
-    build_block_descs,
+    build_block_descs_array,
     deserialize_region_layout,
     serialize_region_layout,
 )
@@ -76,7 +76,7 @@ class NixlDataTransport(DataTransport):
         # Peers rebuild this dlist from the layout alone (add_remote_peer), so
         # the local dlist must come from the same layout.
         layout = (base_ptr, num_blocks, block_size_bytes, _NIXL_DRAM_DEVICE_ID)
-        block_descs = build_block_descs(*layout)
+        block_descs = build_block_descs_array(*layout)
         self._reg_descs = self._nixl.get_reg_descs(
             [(base_ptr, total_size_bytes, _NIXL_DRAM_DEVICE_ID, "")], _NIXL_DRAM
         )
@@ -104,7 +104,9 @@ class NixlDataTransport(DataTransport):
         Returns agent_name for use in post_read() and remove_remote_peer().
         """
         agent_name = self._nixl.add_remote_agent(metadata)
-        remote_blocks = build_block_descs(*deserialize_region_layout(mem_descriptor))
+        remote_blocks = build_block_descs_array(
+            *deserialize_region_layout(mem_descriptor)
+        )
         remote_xfer_descs = self._nixl.get_xfer_descs(remote_blocks, _NIXL_DRAM)
         self._peer_handles[agent_name] = self._nixl.prep_xfer_dlist(
             agent_name, remote_xfer_descs

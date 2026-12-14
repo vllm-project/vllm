@@ -14,7 +14,12 @@ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.worker.gpu import cp_utils
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
-from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_context
+from vllm.v1.worker.gpu.input_batch import (
+    InputBatch,
+    InputBuffers,
+    get_num_sampled_and_rejected,
+    set_dummy_context,
+)
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 DEVICE = current_platform.device_type
@@ -27,7 +32,14 @@ def test_dummy_profile_context_preserves_padded_rows():
     batch = InputBatch.make_dummy(8, 8, buffers, uniform_token_count=3)
     blocks = BlockTables([16], 8, 8, [4], device)
     tables = blocks.get_dummy_block_tables(batch.num_reqs_after_padding)
-    set_dummy_context(batch, blocks, 16, 64, 64, input_block_tables=tables)
+    set_dummy_context(
+        batch,
+        blocks,
+        context_len=16,
+        num_kv_blocks_per_group=[64],
+        max_model_len=64,
+        input_block_tables=tables,
+    )
     assert batch.seq_lens.tolist() == [19, 19, 0, 0, 0, 0, 0, 0]
     assert batch.seq_lens_cpu_upper_bound.tolist() == [19, 19, 0, 0, 0, 0, 0, 0]
     assert batch.positions.tolist() == [16, 17, 18, 16, 17, 18, 0, 0]
@@ -230,3 +242,28 @@ def test_prepare_dcp_local_seq_lens_matches_reference(
         )
         assert batch.dcp_local_seq_lens is not None
         assert torch.equal(batch.dcp_local_seq_lens.cpu(), expected.to(torch.int32))
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="triton kernel needs CUDA or XPU",
+)
+def test_single_token_sampled_counts_ignore_stale_buffer():
+    """single_token=True writes 1 (0 mid-prefill) per row without reading the
+    buffer, so uninitialized (`new_empty`) memory is safe."""
+    kw = dict(dtype=torch.int32, device=DEVICE)
+    seq_lens = torch.tensor([5, 2, 7, 4], **kw)
+    idx_mapping = torch.arange(3, -1, -1, **kw)  # Reversed to test indirection.
+    prefill_len = torch.tensor([9, 4, 5, 5], **kw)
+    args = (seq_lens, torch.arange(5, **kw), idx_mapping, prefill_len, True)
+    buf = torch.full((6,), 7, **kw)
+
+    sampled, rejected = get_num_sampled_and_rejected(buf[:4], *args)
+    assert sampled.tolist() == [1, 0, 1, 0]
+    assert rejected.tolist() == [0, 0, 0, 0]
+    assert buf[4:].tolist() == [7, 7]
+
+    # Chunked-prefill rows reach their final chunk: stale 0s must flip to 1.
+    seq_lens.copy_(torch.tensor([6, 5, 8, 9]))
+    sampled, _ = get_num_sampled_and_rejected(buf[:4], *args)
+    assert sampled.tolist() == [1, 1, 1, 1]
