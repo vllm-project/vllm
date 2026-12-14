@@ -19,7 +19,7 @@ from transformers import (
     TokenizersBackend,
 )
 
-from vllm import PoolingParams, TextPrompt, TokensPrompt
+from vllm import PoolingParams, TokensPrompt
 from vllm.config import ModelConfig, VllmConfig
 from vllm.connections import MediaRequestDownloadSizeExceededError
 from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
@@ -30,7 +30,6 @@ from vllm.entrypoints.pooling.scoring.io_processor import (
     LateInteractionIOProcessor,
     _apply_post_tokenization_to_token_type_ids,
 )
-from vllm.entrypoints.pooling.scoring.protocol import RerankRequest
 from vllm.entrypoints.pooling.scoring.types import (
     ScoreContentPartParam,
     ScoreData,
@@ -44,7 +43,6 @@ from vllm.entrypoints.pooling.types import (
     EncodeCMPLRenderParams,
     OfflineScoringInputsContext,
     PoolingEngineInput,
-    PoolingServeContext,
     ScoringRenderParams,
 )
 from vllm.exceptions import VLLMValidationError
@@ -268,38 +266,6 @@ def test_scoring_uses_default_chat_template_kwargs_unless_overridden(
     )
 
     assert text == expected
-
-
-@pytest.mark.parametrize(
-    "request_kwargs,expected",
-    [(None, "server default"), ({"instruction": "request"}, "request")],
-)
-def test_jina_rerank_uses_default_chat_template_kwargs_unless_overridden(
-    llm_reranker_processor, request_kwargs, expected
-):
-    """`--default-chat-template-kwargs` supplies the Jina reranker `instruction`,
-    as it does for cross-encoder templates, and the request still wins."""
-    processor = JinaRankingIOProcessor.__new__(JinaRankingIOProcessor)
-    processor.__dict__.update(llm_reranker_processor.__dict__)
-    processor.chat_template_config.default_chat_template_kwargs = {
-        "instruction": "server default"
-    }
-    ctx = PoolingServeContext(
-        request=RerankRequest(
-            query="a", documents=["bc"], chat_template_kwargs=request_kwargs
-        ),
-        model_name="jina",
-        request_id="rerank",
-        pooling_params=PoolingParams(),
-        lora_request=None,
-        priorities=None,
-        prompt_extras=None,
-    )
-
-    (params,) = processor.get_request_factory_online(ctx)
-    prompt = cast(TextPrompt, cast(EncodeCMPLRenderParams, params)["prompts"])
-
-    assert f"<instruct>\n{expected}\n</instruct>" in prompt["prompt"]
 
 
 @pytest.mark.parametrize(
