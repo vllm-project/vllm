@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-#include <torch/all.h>
 #include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/all.h>
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -15,8 +15,7 @@
 #include <string>
 
 #include "core/cuda_compat.h"
-#include "dispatch_utils.h"
-#include "quantization/w8a8/fp8/common.cuh"
+#include "quantization/w8a8/fp8/amd/quant_utils.cuh"
 
 namespace {
 
@@ -920,10 +919,8 @@ void wvSplitKQBlockScale(const at::Tensor& weight, const at::Tensor& activation,
 
   const auto config =
       prepare_default_launch_config(weight, activation, CuCount);
-  VLLM_DISPATCH_FP8_TYPES(activation.scalar_type(), "wvSplitKQBlockScale", [&] {
-    dispatch_wvsplitk_blockscale_gfx1151<fp8_t>(
-        config, weight, activation, activation_scale, weight_scale, out);
-  });
+  dispatch_wvsplitk_blockscale_gfx1151<c10::Float8_e4m3fn>(
+      config, weight, activation, activation_scale, weight_scale, out);
 }
 
 void wvSplitKQBlockScaleConfigured(
@@ -1002,9 +999,6 @@ void wvSplitKQBlockScaleConfigured(
   const auto config = prepare_configured_launch_config(
       weight, activation, CuCount, waves, y_tile, k_waves, grid_size,
       staging_code, pipeline);
-  VLLM_DISPATCH_FP8_TYPES(
-      activation.scalar_type(), "wvSplitKQBlockScaleConfigured", [&] {
-        dispatch_wvsplitk_blockscale_gfx1151<fp8_t>(
-            config, weight, activation, activation_scale, weight_scale, out);
-      });
+  dispatch_wvsplitk_blockscale_gfx1151<c10::Float8_e4m3fn>(
+      config, weight, activation, activation_scale, weight_scale, out);
 }

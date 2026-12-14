@@ -49,7 +49,7 @@ from vllm.outputs import RequestError
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
-from vllm.utils import numa_utils, random_uuid
+from vllm.utils import numa_utils
 from vllm.utils.gc_utils import (
     freeze_gc_heap,
     maybe_attach_gc_debug_callback,
@@ -63,14 +63,12 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
-    get_kv_cache_configs,
-    get_pipeline_stages,
+    plan_kv_cache,
     resolve_mamba_block_size,
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     frontend_block_hashes,
-    generate_scheduler_kv_cache_config,
     get_request_block_hasher,
     init_none_hash,
     resolve_cache_hit_alignment_tokens,
@@ -101,6 +99,7 @@ from vllm.v1.engine import (
     ReconfigureRankType,
     UtilityOutput,
     UtilityResult,
+    checkpoint_resources,
 )
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
@@ -149,6 +148,7 @@ class EngineCore:
         # Process checkpoint lifecycle (prepare/restore).
         self._checkpoint_state = CheckpointState.RUNNING
         self._checkpoint_error: str | None = None
+        self._checkpoint_release_weights = False
         # Whether the workers' extensible KV cache holds nothing to keep.
         self._kv_cache_reclaimable = False
 
@@ -196,13 +196,6 @@ class EngineCore:
 
         # Setup scheduler.
         Scheduler = vllm_config.scheduler_config.get_scheduler_cls()
-
-        if len(kv_cache_config.kv_cache_groups) == 0:  # noqa: SIM102
-            # Encoder models without KV cache don't support
-            # chunked prefill. But do SSM models?
-            if vllm_config.scheduler_config.enable_chunked_prefill:
-                logger.warning("Disabling chunked prefill for model without KVCache")
-                vllm_config.scheduler_config.enable_chunked_prefill = False
 
         scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
             kv_cache_config, vllm_config
@@ -356,20 +349,17 @@ class EngineCore:
         # Track max_model_len before KV cache config to detect auto-fit changes
         max_model_len_before = vllm_config.model_config.max_model_len
 
-        kv_cache_configs = get_kv_cache_configs(
+        scheduler_kv_cache_config, worker_configs = plan_kv_cache(
             vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
         )
-        for kv_cache_config in kv_cache_configs:
-            kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
+        if not scheduler_kv_cache_config.kv_cache_groups:
+            vllm_config.resolve_unchunked_prefill(no_kv_cache=True)
 
-        # If auto-fit reduced max_model_len, sync the new value to workers.
-        # This is needed because workers were spawned before memory profiling
-        # and have the original (larger) max_model_len cached.
+        # Workers were started before memory profiling and cache discovery.
         max_model_len_after = vllm_config.model_config.max_model_len
         if max_model_len_after != max_model_len_before:
             self.collective_rpc("update_max_model_len", args=(max_model_len_after,))
 
-        scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
         vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
         kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
         if kv_cache_groups:
@@ -402,25 +392,17 @@ class EngineCore:
             scheduler_block_size,
             hash_block_size,
         )
-        pipeline_stages = get_pipeline_stages(vllm_config, kv_cache_configs)
-        # The scheduler's config is a deep copy taken before these are resolved,
-        # so set them there too: the KV connector's scheduler side reads the same
-        # fields as its workers.
-        for kv_cache_config in (*kv_cache_configs, scheduler_kv_cache_config):
-            kv_cache_config.hash_block_size = hash_block_size
-            kv_cache_config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
-            kv_cache_config.pipeline_stages = pipeline_stages
+        for config in (scheduler_kv_cache_config, *worker_configs):
+            config.hash_block_size = hash_block_size
+            config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
 
-        self.model_executor.initialize_from_config(kv_cache_configs)
+        self.model_executor.initialize_from_config(worker_configs)
         compilation_times = []
         if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
             compilation_times = self.model_executor.compile_or_warm_up_model()
         if extensible:
             num_blocks = finalize_extensible_kv_cache(
-                vllm_config,
-                kv_cache_configs,
-                scheduler_kv_cache_config,
-                compilation_times,
+                vllm_config, scheduler_kv_cache_config, compilation_times
             )
             max_model_len = vllm_config.model_config.max_model_len
             if max_model_len != max_model_len_after:
@@ -553,7 +535,7 @@ class EngineCore:
             KVCacheGroupMetadata(
                 group_idx=group_idx,
                 kind=get_kv_cache_kind(
-                    group.manager_config, group.distinct_specs
+                    group.manager_config, group.kv_cache_specs.values()
                 ).value,
                 block_size=manager.block_size,
                 sliding_window=getattr(
@@ -1053,12 +1035,7 @@ class EngineCore:
                 if (metadata := aux_connector.flush_metadata()) is not None:
                     self.collective_rpc("flush_aux_output", args=(metadata,))
             if preparing:
-                self.release_kv_cache_memory()
-                # The scheduler-side connector stops first and restarts last.
-                if (kv_connector := self.scheduler.get_kv_connector()) is not None:
-                    kv_connector.checkpoint_prepare()
-                self.collective_rpc("checkpoint_prepare")
-                self.collective_rpc("synchronize_device")
+                checkpoint_resources.prepare(self, self._checkpoint_release_weights)
                 self._checkpoint_state = CheckpointState.PREPARED
         except Exception as e:
             if not preparing:
@@ -2030,6 +2007,8 @@ class EngineCoreProc(EngineCore):
                     )
 
             self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+            if (ec_connector := self.scheduler.get_ec_connector()) is not None:
+                ec_connector.request_shutdown()
 
         # Exit when no work remaining
         if not self.has_work():
@@ -2297,6 +2276,10 @@ class EngineCoreProc(EngineCore):
                 self.vllm_config.kv_transfer_config is not None
                 and self.vllm_config.kv_transfer_config.is_kv_consumer
             ),
+            writes_aux_objects=(
+                self.vllm_config.aux_output_config.enabled
+                and self.vllm_config.aux_output_config.object_key_prefix is not None
+            ),
             max_mm_embeds_per_request=getattr(
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
@@ -2319,8 +2302,13 @@ class EngineCoreProc(EngineCore):
     ):
         """Input socket IO thread."""
         # Msgpack serialization decoding with optional tensor IPC receiver.
+        # An in-process worker reads prompt embeddings from pinned memory.
+        config = self.vllm_config
         add_request_decoder = MsgpackDecoder(
-            EngineCoreRequest, oob_tensor_provider=self.tensor_ipc_receiver
+            EngineCoreRequest,
+            share_mem=not config.model_config.enable_prompt_embeds
+            or config.parallel_config.distributed_executor_backend != "uni",
+            oob_tensor_provider=self.tensor_ipc_receiver,
         )
         generic_decoder = MsgpackDecoder(oob_tensor_provider=self.tensor_ipc_receiver)
 
@@ -2350,6 +2338,11 @@ class EngineCoreProc(EngineCore):
 
             # Register sockets with poller.
             poller = zmq.Poller()
+            if coord_socket is not None:
+                # Wait for coordinator READY before registering on front-end sockets.
+                assert coord_socket.recv() == b"READY"
+                poller.register(coord_socket, zmq.POLLIN)
+
             ready_response = self._make_ready_response()
             ready_payload = msgspec.msgpack.encode(ready_response)
             for input_socket in input_sockets:
@@ -2358,11 +2351,6 @@ class EngineCoreProc(EngineCore):
                 # back to us.
                 input_socket.send(ready_payload)
                 poller.register(input_socket, zmq.POLLIN)
-
-            if coord_socket is not None:
-                # Wait for ready message from coordinator.
-                assert coord_socket.recv() == b"READY"
-                poller.register(coord_socket, zmq.POLLIN)
 
             ready_event.set()
             del ready_event
@@ -2623,10 +2611,14 @@ class EngineCoreProc(EngineCore):
         super().resume_scheduler()
         self.reject_new_requests = False
 
-    def checkpoint_prepare(self, mode: PauseMode = "wait") -> str | None:
-        """Drain with `mode`, then release the KV cache and what a process
-        checkpoint must not contain, such as communicator state. The state
-        becomes PREPARED once the drain completes. Repeating is a no-op.
+    def checkpoint_prepare(
+        self, mode: PauseMode = "wait", release_weights: bool = False
+    ) -> str | None:
+        """Drain with `mode`, then release the KV cache (and model weights
+        when `release_weights` is True) and what a process checkpoint must not
+        contain, such as communicator state. The state becomes PREPARED once
+        the drain completes. Repeating with the same `release_weights` is a
+        no-op.
 
         Returns:
             Why the engine cannot prepare, with nothing changed, or None.
@@ -2634,6 +2626,12 @@ class EngineCoreProc(EngineCore):
         """
         state = self._checkpoint_state
         if state in (CheckpointState.PREPARING, CheckpointState.PREPARED):
+            if release_weights != self._checkpoint_release_weights:
+                return (
+                    f"Cannot prepare with release_weights={release_weights} "
+                    f"while checkpoint is {state} with "
+                    f"release_weights={self._checkpoint_release_weights}"
+                )
             return None
         if state != CheckpointState.RUNNING:
             return f"Cannot prepare while the checkpoint state is {state}"
@@ -2649,17 +2647,21 @@ class EngineCoreProc(EngineCore):
                 f"{type(kv_connector).__name__} does not support process "
                 "checkpoints with this configuration"
             )
+        if release_weights and any(self.collective_rpc("has_incomplete_weight_update")):
+            return "Preparing for a checkpoint requires completed weight updates"
         self._checkpoint_state = CheckpointState.PREPARING
+        self._checkpoint_release_weights = release_weights
         try:
             self.pause_generation(mode=mode, clear_cache=False)
         except Exception:
             # Raised for an invalid mode, before anything is paused.
             self._checkpoint_state = CheckpointState.RUNNING
+            self._checkpoint_release_weights = False
             raise
         return None
 
     def checkpoint_restore(self) -> None:
-        """Bring back what preparing released, wake the KV cache and resume
+        """Bring back what preparing released, wake memory and resume
         scheduling. Repeating is a no-op."""
         state = self._checkpoint_state
         if state.is_restored:
@@ -2669,16 +2671,12 @@ class EngineCoreProc(EngineCore):
         logger.info("Restoring from a process checkpoint")
         self._checkpoint_state = CheckpointState.RESTORING
         try:
-            args: tuple[str, ...] = ()
-            if (kv_transfer_config := self.vllm_config.kv_transfer_config) is not None:
-                # New KV engine to avoid caching on peers
-                engine_id = f"{self._startup_kv_engine_id}_{random_uuid()}"
-                kv_transfer_config.engine_id = engine_id
-                args = (engine_id,)
-            self.collective_rpc("checkpoint_restore", args=args)
-            if (kv_connector := self.scheduler.get_kv_connector()) is not None:
-                kv_connector.checkpoint_restore()
-            self.wake_up(["kv_cache"])
+            checkpoint_resources.restore(
+                self,
+                self._checkpoint_release_weights,
+                self._startup_kv_engine_id,
+            )
+            self._checkpoint_release_weights = False
         except Exception as e:
             self._fail_checkpoint(e)
             raise
@@ -2951,6 +2949,10 @@ class DPEngineCoreProc(EngineCoreProc):
                     self.process_input_queue_block = True
 
             executed = self._process_engine_step()
+            # Submit deferred sampling before a dummy forward can overwrite
+            # the worker's pending execution state.
+            while self.deferred_step is not None:
+                executed |= self._process_engine_step()
             self._maybe_publish_request_counts()
 
             local_unfinished_reqs = self.scheduler.has_unfinished_requests()

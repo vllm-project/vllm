@@ -605,43 +605,6 @@ if hasattr(torch.ops._C, "awq_gemm"):
 
 
 # gptq
-def gptq_gemm(
-    a: torch.Tensor,
-    b_q_weight: torch.Tensor,
-    b_gptq_qzeros: torch.Tensor,
-    b_gptq_scales: torch.Tensor,
-    use_exllama: bool,
-    use_v2_format: bool,
-    bit: int,
-) -> torch.Tensor:
-    return torch.ops._C.gptq_gemm(
-        a,
-        b_q_weight,
-        b_gptq_qzeros,
-        b_gptq_scales,
-        use_exllama,
-        use_v2_format,
-        bit,
-    )
-
-
-if hasattr(torch.ops._C, "gptq_gemm"):
-
-    @register_fake("_C::gptq_gemm")
-    def _gptq_gemm_fake(
-        a: torch.Tensor,
-        b_q_weight: torch.Tensor,
-        b_gptq_qzeros: torch.Tensor,
-        b_gptq_scales: torch.Tensor,
-        use_exllama: bool,
-        use_v2_format: bool,
-        bit: int,
-    ) -> torch.Tensor:
-        return torch.empty(
-            (a.size(0), b_q_weight.size(1)), dtype=a.dtype, device=a.device
-        )
-
-
 def gptq_shuffle(q_weight: torch.Tensor, bit: int) -> None:
     torch.ops._C.gptq_shuffle(q_weight, bit)
 

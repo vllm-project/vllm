@@ -2,37 +2,7 @@
 
 #include <torch/all.h>
 
-torch::Tensor LLMM1(at::Tensor& in_a, at::Tensor& in_b,
-                    const int64_t rows_per_block);
-
-torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
-                       const std::optional<at::Tensor>& in_bias,
-                       const int64_t CuCount);
-
-torch::Tensor wvSplitK_int4_g(const at::Tensor& in_a, const at::Tensor& in_b,
-                              const at::Tensor& in_scale,
-                              const std::optional<at::Tensor>& in_zero_points,
-                              const std::optional<at::Tensor>& in_bias,
-                              const int64_t CuCount, const int64_t group_size);
-
-torch::Tensor wvSplitK_int8(const at::Tensor& in_a, const at::Tensor& in_b,
-                            const at::Tensor& in_scale,
-                            const std::optional<at::Tensor>& in_bias,
-                            const int64_t CuCount);
-
-torch::Tensor wvSplitKrc(const at::Tensor& in_a, const at::Tensor& in_b,
-                         const std::optional<at::Tensor>& in_bias,
-                         const int64_t CuCount);
-
-torch::Tensor swmmacGEMM(const at::Tensor& in_a, const at::Tensor& in_b,
-                         const std::optional<at::Tensor>& in_bias,
-                         const int64_t logical_M, const int64_t CuCount);
-
-void wvSplitKQ(const at::Tensor& in_a, const at::Tensor& in_b,
-               const std::optional<at::Tensor>& in_bias, at::Tensor& out_c,
-               const at::Tensor& scale_a, const at::Tensor& scale_b,
-               const int64_t CuCount);
-
+#ifdef VLLM_ROCM_FP8_BLOCKSCALE
 // gfx1151-only FP8 blockscale skinny GEMM. Native AITER uses unshuffled
 // weights with per-128x128 weight scales and per-1x128 activation scales:
 // weight [N,K] may have padded row strides (e.g. [4352,1] for K=4096),
@@ -50,6 +20,7 @@ void wvSplitKQBlockScaleConfigured(
     at::Tensor& out, const int64_t CuCount, const int64_t waves,
     const int64_t y_tile, const int64_t k_waves, const int64_t grid_size,
     const int64_t staging_code, const bool pipeline);
+#endif
 
 torch::Tensor mxfp4_w4a8_gemv_rdna3(const at::Tensor& a, const at::Tensor& b_q,
                                     const at::Tensor& b_scale);

@@ -632,10 +632,7 @@ _EMBEDDING_EXAMPLE_MODELS = {
         trust_remote_code=True,
         hf_overrides={"model_type": "deepseek_v3", "auto_map": None},
     ),
-    "EmbeddingGemma2Model": _HfExamplesInfo(
-        "google/embeddinggemma-2",
-        is_available_online=False,
-    ),
+    "EmbeddingGemma2Model": _HfExamplesInfo("google/embeddinggemma-2"),
     "Gemma2Model": _HfExamplesInfo("BAAI/bge-multilingual-gemma2"),
     "Gemma3TextModel": _HfExamplesInfo("google/embeddinggemma-300m"),
     "GteModel": _HfExamplesInfo("Snowflake/snowflake-arctic-embed-m-v2.0"),
@@ -644,6 +641,7 @@ _EMBEDDING_EXAMPLE_MODELS = {
         trust_remote_code=True,
         hf_overrides={"architectures": ["GteNewModel"]},
     ),
+    "JinaEmbeddingsV3Model": _HfExamplesInfo("jinaai/jina-embeddings-v3-hf"),
     "Lfm2BidirectionalModel": _HfExamplesInfo(
         "LiquidAI/LFM2.5-Embedding-350M",
     ),
@@ -663,6 +661,11 @@ _EMBEDDING_EXAMPLE_MODELS = {
     "XLMRobertaModel": _HfExamplesInfo("vllm/multilingual-e5-small"),
     # [Multimodal]
     "CLIPModel": _HfExamplesInfo("openai/clip-vit-base-patch32"),
+    "KananaVDecideModel": _HfExamplesInfo(
+        "kakaocorp/kanana-2-v-decide-3b-2611",
+        revision="12820d654ed9789a0f7f48daeee1703c3483c464",
+        trust_remote_code=True,
+    ),
     "LlamaNemotronVLModel": _HfExamplesInfo(
         "nvidia/llama-nemotron-embed-vl-1b-v2", trust_remote_code=True
     ),
@@ -944,9 +947,9 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         is_available_online=False,
     ),
     "GraniteDoclingForConditionalGeneration": _HfExamplesInfo(
-        "ibm-granite/granite-for-docling-2b",
+        "ibm-granite/granite-docling-v2-500m",
+        extras={"2b": "ibm-granite/granite-docling-v2-2b"},
         min_transformers_version="5.23.0",
-        is_available_online=False,
     ),
     "GraniteVision": _HfExamplesInfo("ibm-granite/granite-vision-3.3-2b"),
     "GraniteSpeechForConditionalGeneration": _HfExamplesInfo(
@@ -1226,6 +1229,11 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         trust_remote_code=True,
         # required by current PrefixLM implementation
         max_num_batched_tokens=31872,
+    ),
+    "Molmo3ForConditionalGeneration": _HfExamplesInfo(
+        "allenai/Molmo3-4B",
+        # required by current PrefixLM implementation
+        max_num_batched_tokens=16384,
     ),
     "MuseGlimmerForConditionalGeneration": _HfExamplesInfo(
         "meta-models/Muse-Glimmer-30B",
@@ -1511,6 +1519,10 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "HybridAsrForConditionalGeneration": _HfExamplesInfo(
         "AI71ai/Sirocco-ASR-v1",
+    ),
+    "CohereAsrV2ForConditionalGeneration": _HfExamplesInfo(
+        "CohereLabs/cohere-transcribe-2.0-nano-vllm",
+        is_available_online=False,
     ),
     "NemotronParseForConditionalGeneration": _HfExamplesInfo(
         "nvidia/NVIDIA-Nemotron-Parse-v1.2",
