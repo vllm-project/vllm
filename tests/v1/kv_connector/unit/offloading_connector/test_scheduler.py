@@ -2356,6 +2356,8 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
         cpu_page_size=page,
         populate=False,
         mmap_path=str(tmp_path / "primary.mmap"),
+        # Caller-owned path: success does not unlink it.
+        unlink_owner=False,
     )
     primary = CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=region)
     manager = TieringOffloadingManager(
