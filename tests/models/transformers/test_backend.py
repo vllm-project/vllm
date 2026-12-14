@@ -738,7 +738,7 @@ def test_recursive_replace_linear_keeps_parent_and_replaces_child(tp_init):
     assert isinstance(projection.out_proj, ReplicatedLinear)
 
 
-def test_custom_forward_linear_stays_unquantized(caplog_vllm):
+def test_custom_forward_linear_stays_unquantized(caplog_vllm, disable_log_dedup):
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
     linear = DeepseekV4GroupedLinear(4, 8, 2)
