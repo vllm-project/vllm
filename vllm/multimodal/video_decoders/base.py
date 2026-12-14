@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Literal, NamedTuple
@@ -64,7 +64,7 @@ _sampled_frames_charge: ContextVar[SampledFramesCharge | None] = ContextVar(
 
 
 @contextmanager
-def charging_sampled_frames(charge: SampledFramesCharge | None) -> Iterator[None]:
+def charging_sampled_frames(charge: SampledFramesCharge | None) -> Generator[None]:
     """Route `charge_sampled_frames` calls made in this context to `charge`."""
     token = _sampled_frames_charge.set(charge)
     try:
