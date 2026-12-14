@@ -115,7 +115,8 @@ def test_router(b, layout):
     assert int(fused.ticket.item()) == 0
 
 
-@pytest.mark.parametrize("m", [1, 8, 9, 16])
+# 1, 2, 4, 6 and 8 column tiles (8 rows each; 6 pipeline stages above 5).
+@pytest.mark.parametrize("m", [1, 8, 9, 16, 27, 45, 64])
 @pytest.mark.parametrize("kind", ["bf16", "fp8"])
 @pytest.mark.parametrize("use_rope", [True, False])
 def test_qkv_front(m, kind, use_rope):
@@ -140,6 +141,8 @@ def test_qkv_front(m, kind, use_rope):
     slots = torch.randperm(pages * page, device=dev)[:m]
     if m > 2:
         slots[m // 2] = -1
+    if m > 16:
+        slots[1] = slots[-1] = -1
     qkv = x @ w.t()
     ops.fused_qk_norm_rope(
         qkv, hq, hkv, hkv, d, eps, qw, kw, cos_sin, False,
@@ -172,42 +175,53 @@ def _fp32_decode_attn_ref(q, k, v, seq_len, scale, window):
     return out.reshape(m, 1024)
 
 
+@pytest.mark.parametrize("requests", [1, 7])
 @pytest.mark.parametrize("m", [1, 9, 16])
 @pytest.mark.parametrize("page", [16, 64])
-@pytest.mark.parametrize("seq_len", [16, 519, 520, 521, 1024])
-def test_swa_attention(m, page, seq_len):
-    """SWA kernel vs FP32 across M, page sizes and the window edges. Cache
-    slots past seq_len hold NaN, which must not reach the output (unwritten
-    tail V, unused pages, ranks without pages)."""
+def test_swa_attention(requests, m, page):
+    """Packed requests vs FP32, including odd-row tails and an empty request.
+    Cache slots past each seq_len hold NaN, which must not reach the output."""
     from vllm.models.ergo.nvidia.specialized_decode import swa_attention as swa
 
     dev = torch.device("cuda")
-    gen = torch.Generator(device=dev).manual_seed(m * 1000 + page * 10 + seq_len)
+    gen = torch.Generator(device=dev).manual_seed(requests * 10000 + m * 100 + page)
     window, scale = 512, 128.0**-0.5
-    pages = (seq_len + page - 1) // page + 1
-    kv_seq = torch.randn(pages * page, 256, device=dev, generator=gen) * 0.25
-    kv_seq[seq_len:] = float("nan")
-    perm = torch.randperm(pages, dtype=torch.int32, device=dev, generator=gen)
-    kv = torch.empty(pages, 1, page, 256, dtype=torch.bfloat16, device=dev)
-    kv[perm] = kv_seq.bfloat16().view(pages, 1, page, 256)
-    q = torch.randn(m, 1024, device=dev, generator=gen).bfloat16() * 0.25
-    q_pad = torch.zeros(swa.padded_tokens(m), 1024, dtype=q.dtype, device=dev)
-    q_pad[:m] = q
+    # The window edges, then an empty (padding) request.
+    seq_lens = [519, 16, 520, 521, 1024, 10000, 0][:requests]
+    max_len = max(seq_lens)
+    pages = (max_len + page - 1) // page + 1
+    kv_seq = torch.randn(requests, pages * page, 256, device=dev, generator=gen) * 0.25
+    block_tables = []
+    kv = torch.empty(requests * pages, 1, page, 256, dtype=torch.bfloat16, device=dev)
+    for r, seq_len in enumerate(seq_lens):
+        kv_seq[r, seq_len:] = float("nan")
+        perm = torch.randperm(pages, dtype=torch.int32, device=dev, generator=gen)
+        kv[perm + r * pages] = kv_seq[r].bfloat16().view(pages, 1, page, 256)
+        block_tables.append(perm + r * pages)
+    block_table = torch.stack(block_tables).contiguous()
+    q = torch.randn(requests * m, 1024, device=dev, generator=gen).bfloat16() * 0.25
     out = swa.ergo_swa(
-        q_pad,
+        q,
         kv,
-        perm[None].contiguous(),
-        torch.tensor([seq_len], dtype=torch.int32, device=dev),
-        torch.full_like(q_pad, float("nan")),
+        block_table,
+        torch.tensor(seq_lens, dtype=torch.int32, device=dev),
+        torch.full_like(q, float("nan")),
         scale,
         window,
         m,
     )
-    assert not out.isnan().any()
-    k, v = kv_seq.bfloat16().split(128, dim=-1)
-    ref = _fp32_decode_attn_ref(q, k, v, seq_len, scale, window)
-    rel = (out.float() - ref).norm() / ref.norm()
-    assert rel.item() < 5e-3, f"rel_err={rel.item():.5f}"
+    assert out.shape == q.shape and out.isfinite().all()
+    for r, seq_len in enumerate(seq_lens):
+        rows = out[r * m : (r + 1) * m]
+        if seq_len == 0:
+            assert torch.equal(rows, torch.zeros_like(rows))
+            continue
+        k, v = kv_seq[r].bfloat16().split(128, dim=-1)
+        ref = _fp32_decode_attn_ref(
+            q[r * m : (r + 1) * m], k, v, seq_len, scale, window
+        )
+        rel = (rows.float() - ref).norm() / ref.norm()
+        assert rel.item() < 5e-3, f"request={r} rel_err={rel.item():.5f}"
 
 
 def _global_case(m, seq_len, seed):
@@ -265,16 +279,59 @@ def _check_global(out, ref, seq_len):
     assert not out[: max(0, out.shape[0] - seq_len)].any()
 
 
+def _run_requests(m, seq_lens, num_ctas=None):
+    """Two launches back to back, the second with the lengths reversed, each
+    request against its FP32 reference; empty requests give zeros."""
+    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
+
+    scale, k_scale, v_scale = 128.0**-0.5, 0.5, 0.25
+    cases, launches = [], []
+    for i, lens in enumerate((seq_lens, seq_lens[::-1])):
+        # One _global_case per request, its pages offset into one cache.
+        reqs = [_global_case(m, max(n, 1), 100 * i + r) for r, n in enumerate(lens)]
+        bt = torch.zeros(len(lens), max(r[2].shape[1] for r in reqs), dtype=torch.int32)
+        base = 0
+        for r, (_, kv_r, bt_r, kv_seq) in enumerate(reqs):
+            _write_kv(kv_r, bt_r, kv_seq[: lens[r]])
+            bt[r, : bt_r.shape[1]] = bt_r[0].cpu() + base
+            base += kv_r.shape[0]
+        q = torch.cat([r[0] for r in reqs])
+        kv = torch.cat([r[1] for r in reqs])
+        lens_t = torch.tensor(lens, dtype=torch.int32)
+        out = torch.full_like(q, float("nan"))
+        launches.append((q, kv, bt.cuda(), lens_t.cuda(), out))
+        cases.append((lens, reqs, out))
+    # Inputs first, so the second main kernel directly follows the first merge.
+    for q, kv, bt, lens_t, out in launches:
+        ga.ergo_global_attn(q, kv, bt, lens_t, out, scale, k_scale, v_scale, num_ctas)
+    for lens, reqs, out in cases:
+        for r, (n, (q_r, _, _, kv_seq)) in enumerate(zip(lens, reqs)):
+            rows = out[r * m : (r + 1) * m]
+            if n == 0:
+                assert not rows.any()
+            else:
+                ref = _global_ref(q_r, kv_seq, n, scale, k_scale, v_scale)
+                _check_global(rows, ref, n)
+
+
 # 1, 2 and 3 softmax warps (10 = MAX_QT).
 @pytest.mark.parametrize("m", [1, 5, 10])
 def test_global_attention(m):
     """Global kernel vs FP32 at seq_len below M, two tiles (two CTAs), and
     every CTA with leftover tiles. Only the first seq_len rows are written each
-    time, so the FP8 NaN past them must not reach the output."""
+    time, so the FP8 NaN past them must not reach the output. Then several
+    requests: uneven, empty (padding) ones, and the last lane's."""
     q, kv, bt, kv_seq = _global_case(m, 32768, m)
     for seq_len in (1, 129, 32768):
         _write_kv(kv, bt, kv_seq[:seq_len])
         _run_global(q, kv, bt, kv_seq, seq_len)
+    for seq_lens in (
+        (9, 0, 129, 2048),
+        (32768, 1, 4096, 300, 9, 0, 640),
+        (0,) * 31 + (300,),
+        (0, 0),
+    ):
+        _run_requests(m, seq_lens)
 
 
 def test_global_attention_edge_cases():
@@ -300,6 +357,9 @@ def test_global_attention_edge_cases():
     q, kv, bt, kv_seq = _global_case(10, 131073, 0)
     _write_kv(kv, bt, kv_seq)
     _run_global(q, kv, bt, kv_seq, 131073, num_ctas=8)
+
+    # Several requests on 5 CTAs, more tiles than CTAs.
+    _run_requests(9, (1000, 0, 129, 2048), num_ctas=5)
 
     backing = torch.empty(
         8, 1, 128, 256, dtype=torch.float8_e4m3fn, device=torch.device("cuda")
