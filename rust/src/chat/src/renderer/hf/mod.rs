@@ -236,7 +236,7 @@ impl HfChatRenderer {
             .map(|template| self.compile_template(template.clone(), self.request_template_fuel))
             .transpose()
             .map_err(request_template_error)?;
-        let model_template = if request.tools().is_empty() {
+        let model_template = if request.listed_tools().is_empty() {
             None
         } else {
             self.tool_use_template.as_ref()
@@ -276,7 +276,8 @@ impl HfChatRenderer {
             None
         };
 
-        let tools = (!request.tools().is_empty()).then(|| to_template_tools(request.tools()));
+        let tools =
+            (!request.listed_tools().is_empty()).then(|| to_template_tools(request.listed_tools()));
         trace!(
             message_count = messages.len(),
             ?content_format,
@@ -578,7 +579,7 @@ fn to_template_tool_content(
     renders_tool_references: bool,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<TemplateContent> {
-    let listed = |name: &str| tool_context.tools().iter().any(|tool| tool.name == name);
+    let listed = |name: &str| tool_context.listed_tools().iter().any(|tool| tool.name == name);
     let content = if renders_tool_references && content.tool_references().all(listed) {
         Cow::Borrowed(content)
     } else {
@@ -845,7 +846,7 @@ mod tests {
 
         assert_eq!(rendered, "2:developer:lookup:lookup");
         assert_eq!(request.tool_choice(), &ChatToolChoice::Auto);
-        assert_eq!(request.tools().len(), 1);
+        assert_eq!(request.listed_tools().len(), 1);
     }
 
     fn render(template: Option<&str>, request: &ChatRequest) -> Result<String> {

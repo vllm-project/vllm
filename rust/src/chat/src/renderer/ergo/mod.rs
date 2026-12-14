@@ -117,7 +117,7 @@ impl ErgoChatRenderer {
         let continuing = request.chat_options.continue_final_message();
 
         let tool_definitions =
-            request.tools().iter().map(tool_definition).collect::<Result<Vec<_>>>()?;
+            request.listed_tools().iter().map(tool_definition).collect::<Result<Vec<_>>>()?;
         let mut tool_block = if tool_definitions.is_empty() {
             None
         } else {

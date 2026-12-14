@@ -301,7 +301,7 @@ fn tool_references_expand_like_existing_hf_renderer() {
     let mut request = tool_request(1);
     request.messages[3] =
         ChatMessage::tool_response(vec![ChatContentPart::tool_reference("lookup")], "call_0");
-    let mut tools = request.tools().to_vec();
+    let mut tools = request.listed_tools().to_vec();
     tools[0].defer_loading = Some(true);
     request.tool_context = ResolvedToolContext::new(&request.messages, tools, None, true).unwrap();
     for (name, template) in CHECKPOINT_TEMPLATES {

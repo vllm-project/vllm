@@ -856,7 +856,7 @@ mod tests {
         .expect("prepare tool defaults");
 
         assert_eq!(
-            prepared.chat_request.tools(),
+            prepared.chat_request.listed_tools(),
             &[VllmChatTool {
                 name: "lookup".to_string(),
                 description: None,
@@ -892,7 +892,7 @@ mod tests {
 
         let defer_loading = prepared
             .chat_request
-            .tools()
+            .listed_tools()
             .iter()
             .map(|tool| (tool.name.as_str(), tool.defer_loading))
             .collect::<Vec<_>>();

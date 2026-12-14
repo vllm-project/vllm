@@ -313,7 +313,7 @@ fn inkling2_declared_tools(request: &ChatRequest) -> Vec<&ChatTool> {
             .collect(),
         ChatToolChoice::Function { name } => request.tool(name).into_iter().collect(),
         ChatToolChoice::Auto | ChatToolChoice::Required | ChatToolChoice::AllowedTools { .. } => {
-            request.tools().iter().collect()
+            request.listed_tools().iter().collect()
         }
     }
 }

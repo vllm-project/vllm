@@ -1442,7 +1442,7 @@ mod tests {
                 let echoed = serde_json::to_value(&prepared.meta.tools).unwrap();
                 format!(
                     "{name}: listed [{}], loaded [{}], echoed {echoed}",
-                    names(request.tools()),
+                    names(request.listed_tools()),
                     names(request.loaded_tools()),
                 )
             })

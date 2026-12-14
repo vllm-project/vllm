@@ -715,7 +715,7 @@ impl ResolvedToolContext {
 
     /// Return the tools listed in the prompt: request-level, then
     /// message-scoped ones.
-    pub fn tools(&self) -> &[ChatTool] {
+    pub fn listed_tools(&self) -> &[ChatTool] {
         &self.tools[..self.listed_len]
     }
 
@@ -889,8 +889,8 @@ impl ChatRequest {
 
     /// Return the tools listed in the prompt: request-level, then
     /// message-scoped ones.
-    pub fn tools(&self) -> &[ChatTool] {
-        self.tool_context.tools()
+    pub fn listed_tools(&self) -> &[ChatTool] {
+        self.tool_context.listed_tools()
     }
 
     /// Return the callable tool with this name, as a tool reference names it.
@@ -900,7 +900,7 @@ impl ChatRequest {
 
     /// Return request-level tools before message-scoped declarations.
     ///
-    /// Renderers should use [`Self::tools`] unless their prompt format places
+    /// Renderers should use [`Self::listed_tools`] unless their prompt format places
     /// initial and message-scoped declarations differently.
     pub fn initial_tools(&self) -> &[ChatTool] {
         self.tool_context.initial_tools()
@@ -1135,7 +1135,7 @@ mod tests {
         let context = ResolvedToolContext::new(&messages, Vec::new(), None, false).unwrap();
 
         assert!(context.initial_tools().is_empty());
-        assert_eq!(context.tools(), [chat_tool("lookup")]);
+        assert_eq!(context.listed_tools(), [chat_tool("lookup")]);
         assert_eq!(context.tool_choice, ChatToolChoice::Auto);
         assert!(!context.parallel_tool_calls);
         assert!(context.parsing_enabled());
@@ -1157,7 +1157,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            context.tools().iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(),
+            context.listed_tools().iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(),
             vec!["first", "middle", "last"]
         );
         assert_eq!(context.tool_choice, ChatToolChoice::Required);
@@ -1257,7 +1257,7 @@ mod tests {
         "#]]
         .assert_debug_eq(&(
             summary(context.initial_tools()),
-            summary(context.tools()),
+            summary(context.listed_tools()),
             summary(context.loaded_tools()),
         ));
         assert_eq!(context.tool("found"), Some(&described("found", "v2")));
@@ -1282,7 +1282,7 @@ mod tests {
         };
         assert_eq!(resolve(Some(found.clone())).unwrap(), found);
         let context = ResolvedToolContext::new(&messages, Vec::new(), None, true).unwrap();
-        assert!(context.tools().is_empty());
+        assert!(context.listed_tools().is_empty());
         assert!(context.parsing_enabled());
     }
 
@@ -1368,7 +1368,10 @@ mod tests {
 
         let names = |tools: &[ChatTool]| tools.iter().map(|tool| tool.name.clone()).collect_vec();
         assert_eq!(names(context.initial_tools()), ["lookup", "search"]);
-        assert_eq!(names(context.tools()), ["lookup", "search", "scoped"]);
+        assert_eq!(
+            names(context.listed_tools()),
+            ["lookup", "search", "scoped"]
+        );
         assert_eq!(
             xgrammar_structural_tag::ToolChoice::from(&context.tool_choice),
             xgrammar_structural_tag::ToolChoice::allowed_tools(
