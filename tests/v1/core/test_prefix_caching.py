@@ -1099,15 +1099,15 @@ def test_hisparse_release_must_fund_full_sequence(shared_pages, admitted):
         shared_pages
     )
 
-    required = manager.coordinator.estimate_required_slabs(
+    plan = manager.coordinator.plan_step(
         request,
         ([],) * manager.num_kv_cache_groups,
         total_computed_tokens=request.num_computed_tokens,
         num_local_computed_tokens=request.num_computed_tokens,
         num_tokens_main_model=8 * HISPARSE_BLOCK_SIZE,
         num_tokens=8 * HISPARSE_BLOCK_SIZE,
-        full_num_tokens=request.num_tokens,
     )
+    required = manager.coordinator.estimate_full_slabs(plan, request.num_tokens)
     assert (required <= manager.slab_pool.get_num_free_slabs()) == admitted
     assert not any(
         hot.has_hot_buffer(request.request_id) for hot in coordinator.hot_managers
@@ -1603,15 +1603,15 @@ def test_hisparse_import_capacity_includes_hits_and_cow(
         host_pool.free_blocks([hit])
     assert host_pool.get_num_free_blocks() == free_blocks
     request = make_request("waiting", list(range(32)), HISPARSE_BLOCK_SIZE, sha256)
-    required = manager.coordinator.estimate_required_slabs(
+    plan = manager.coordinator.plan_step(
         request,
         ([hit], [], [], []),
         total_computed_tokens=32,
         num_local_computed_tokens=local_tokens,
         num_tokens_main_model=32,
         num_tokens=32,
-        full_num_tokens=32,
     )
+    required = manager.coordinator.estimate_full_slabs(plan, 32)
     assert (required <= manager.slab_pool.get_num_free_slabs()) == admitted
     assert coordinator.reserved_import_pages == 0
     assert manager.get_block_ids(request.request_id) == ([], [], [], [])
@@ -1763,16 +1763,15 @@ def test_hisparse_capacity_query_does_not_require_hot_blocks():
         "query-only", [1] * HISPARSE_BLOCK_SIZE, HISPARSE_BLOCK_SIZE, sha256
     )
     size = HISPARSE_BLOCK_SIZE
-    manager.coordinator.select_blocks(
+    plan = manager.coordinator.plan_step(
         request,
         computed,
-        watermark=0,
-        reserve=0,
         total_computed_tokens=size,
         num_local_computed_tokens=size,
         num_tokens_main_model=size,
         num_tokens=size,
     )
+    manager.coordinator.estimate_full_slabs(plan, size)
 
     assert all(
         "query-only" not in hot_manager.hot_buffer_requests
@@ -7836,20 +7835,17 @@ def test_block_candidates_follow_cache_and_watcher_changes(
     pool.free_blocks([clean])
     pool.evict_blocks({clean.block_id})
 
-    expected = [clean.block_id] + [block.block_id for block in release_order]
-    for _ in range(2):
-        selected, slabs = pool.select_blocks(3, None, (), set())
-        assert selected == expected and not slabs
-        assert not reused
-        assert all(pool.blocks[i].ref_cnt == 0 for i in selected)
-    pool.claim(selected)
-    assert reused == [watched.block_id]
-    assert all(pool.blocks[i].ref_cnt == 1 for i in selected)
+    expected = [clean] + release_order
+    assert not reused
+    allocated, num_slabs = pool.allocate(3, None, 0, 0)
+    assert [b.block_id for b in allocated] == [b.block_id for b in expected]
+    assert num_slabs == 0 and reused == [watched.block_id]
+    assert all(block.ref_cnt == 1 for block in expected)
 
 
-def test_exclusive_continues_own_slab_and_keeps_free_slabs():
+def test_exclusive_continues_own_slab_then_prefers_slabs():
     """Exclusive sharing evicts a cached successor before taking a slab, and takes
-    free blocks of held slabs before the last `keep_free` free slabs."""
+    free slabs before free blocks of held slabs only while it prefers them."""
     manager = make_slab_kv_cache_manager(4)
     pool = manager.block_pool
     source = make_request("source", list(range(64)), 16, sha256)
@@ -7858,18 +7854,20 @@ def test_exclusive_continues_own_slab_and_keeps_free_slabs():
     blocks = allocated.blocks[0]
     manager.free(source)
     pool.touch(blocks[:2])
-    successor, tail = blocks[2].block_id, blocks[3].block_id
-    pool.evict_blocks({tail})
+    successor, tail = blocks[2], blocks[3]
+    pool.evict_blocks({tail.block_id})
 
-    assert pool.select_blocks(1, blocks[1], (), set()) == ([successor], set())
-    # Two slabs are free: one is spare above `keep_free=1`, none above 2.
-    assert pool.select_blocks(1, None, (), set(), keep_free=1) == ([8], {2})
-    assert pool.select_blocks(1, None, (), set(), keep_free=2) == ([tail], set())
+    def allocate(last, preferred_new_slabs):
+        blocks, num_slabs = pool.allocate(1, last, 1, preferred_new_slabs)
+        return [b.block_id for b in blocks], num_slabs
+
+    assert allocate(blocks[1], 1) == ([successor.block_id], 0)
+    assert allocate(None, 0) == ([tail.block_id], 0)
+    assert allocate(None, 1) == ([8], 1)
 
 
-@pytest.mark.parametrize("claim_hit", [False, True])
 @pytest.mark.parametrize("hit_slab_older", [False, True])
-def test_prefix_hit_preserves_sibling_eviction_age(claim_hit, hit_slab_older):
+def test_prefix_hit_preserves_sibling_eviction_age(hit_slab_older):
     """A hit must not make its unused siblings newer than other cached holes."""
     manager = make_slab_kv_cache_manager(3, "shared")
     pool = manager.block_pool
@@ -7883,18 +7881,63 @@ def test_prefix_hit_preserves_sibling_eviction_age(claim_hit, hit_slab_older):
     for request in (source, other) if hit_slab_older else (other, source):
         manager.free(request)
 
-    hits = hit_blocks[:1]
-    if claim_hit:
-        pool.touch(hits)
-        hits = []
-    hit_ids, slab_ids = pool.protect_hits(hits)
-    selected, _ = pool.select_blocks(1, None, hit_ids, slab_ids, slab_ids)
+    pool.touch(hit_blocks[:1])
     expected = (hit_blocks if hit_slab_older else held_blocks)[-1]
-    assert selected == [expected.block_id]
     assert expected.ref_cnt == 0 and expected.block_hash is not None
-    pool.claim(selected, hits)
+    allocated, num_slabs = pool.allocate(1, None, 0, 0)
+    assert [b.block_id for b in allocated] == [expected.block_id]
+    assert num_slabs == 0
     assert expected.ref_cnt == 1 and expected.block_hash is None
     assert hit_blocks[0].ref_cnt == 1
+
+
+def test_group_order_cannot_fail_an_allocation_that_fits():
+    """A group takes whole slabs beyond its minimum only from the spare ones, so
+    an earlier group cannot take the slab a later one needs."""
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group([f"layer{k}"], spec, blocks_per_slab=k) for k in (4, 2)
+        ],
+    )
+    manager = make_kv_cache_manager(
+        config, max_model_len=256, enable_caching=True, hash_block_size=16
+    )
+    held = make_request("held", list(range(16)), 16, sha256)
+    assert manager.allocate_slots(held, 16) is not None
+    # Group 0 has three free blocks in its slab, group 1 one; one slab is free.
+    assert manager.slab_pool.get_num_free_slabs() == 1
+
+    request = make_request("request", list(range(100, 148)), 16, sha256)
+    assert manager.allocate_slots(request, 48) is not None
+    assert manager.slab_pool.get_num_free_slabs() == 0
+
+
+def test_full_sequence_estimate_counts_free_blocks_of_reopened_slabs():
+    """The blocks hits leave free in the slabs they reopen count toward the step,
+    so a request that fits the whole pool is admitted."""
+    manager = make_slab_kv_cache_manager(3)
+    prompt = list(range(96))
+    warm = make_request("warm", prompt, 16, sha256)
+    assert manager.allocate_slots(warm, 96) is not None
+    manager.free(warm)
+
+    request = make_request("request", prompt + list(range(1000, 1031)), 16, sha256)
+    hits, num_hit_tokens = manager.get_computed_blocks(request)[:2]
+    assert num_hit_tokens == 96
+    blocks = manager.allocate_slots(
+        request,
+        31,
+        num_new_computed_tokens=num_hit_tokens,
+        new_computed_blocks=hits,
+        full_sequence_must_fit=True,
+    )
+    assert blocks is not None
+    assert manager.slab_pool.get_num_free_slabs() == 0
 
 
 @pytest.mark.parametrize(

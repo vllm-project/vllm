@@ -594,12 +594,9 @@ def allocate_step(
         num_tokens=num_tokens,
     )
     pool = manager.block_pool
-    hit_ids, slab_ids = pool.protect_hits(kept_hits)
     last = manager.last_block(request.request_id, kept_hits)
-    block_ids, _ = pool.select_blocks(count, last, hit_ids, slab_ids, slab_ids)
-    assert len(block_ids) == count
-    pool.claim(block_ids, kept_hits)
-    blocks = [pool.blocks[i] for i in block_ids]
+    pool.touch(kept_hits)
+    blocks = pool.get_new_blocks(count, last)
     manager.process_partial_hits(
         request,
         kept_hits,

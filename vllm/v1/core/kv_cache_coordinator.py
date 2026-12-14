@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
 
 from vllm.distributed.kv_events import AllBlocksCleared
 from vllm.utils.math_utils import cdiv, round_down
@@ -15,6 +17,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
+    SingleTypeKVCacheManager,
     SlidingWindowManager,
     create_single_type_manager,
 )
@@ -25,14 +28,57 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 
-# A group's kept hits and selected writable block IDs.
-BlockSelection = tuple[Sequence[KVCacheBlock], list[int]]
+# A group's kept hits and newly claimed writable blocks.
+BlockSelection = tuple[Sequence[KVCacheBlock], list[KVCacheBlock]]
 
 # Tokens each held prefix-cached Mamba state may grow by, for which admission
 # keeps free slabs: such a state takes a whole slab each Mamba block, and none
-# left forces a preemption. "exclusive" slab sharing keeps a quarter of them
-# free, so running requests use the rest before sharing slabs.
+# left forces a preemption. Allocations prefer whole slabs only while a quarter
+# of them stays free.
 MAMBA_STATE_HEADROOM_TOKENS = 16
+
+
+@dataclass(slots=True)
+class GroupStep:
+    """A group's share of an allocation step, counted before anything changes."""
+
+    manager: SingleTypeKVCacheManager
+    hits: Sequence[KVCacheBlock]
+    num_blocks: int
+    last: KVCacheBlock | None
+    # Free blocks of the group's slabs once its hits are held.
+    num_free_blocks: int
+    # Free slabs the hits reopen.
+    reopened_slabs: set[int]
+    # Free blocks right after the request's last block, in its slab.
+    num_successors: int
+
+    def num_new_slabs(self, num_blocks: int, preferred: bool = False) -> int:
+        """Free slabs `num_blocks` new blocks need beyond the reopened ones, at
+        least or where the group's sharing preference puts them."""
+        pool = self.manager.block_pool
+        room = self.num_free_blocks
+        if preferred and pool.slab_sharing_preference == "exclusive":
+            room = self.num_successors
+        return cdiv(max(0, num_blocks - room), pool.blocks_per_slab)
+
+
+@dataclass(slots=True)
+class StepPlan:
+    """A request's allocation step counted per device group."""
+
+    request: Request
+    hits: tuple[Sequence[KVCacheBlock], ...]
+    # Token counts the groups were counted for.
+    counts: dict[str, Any]
+    groups: list[GroupStep]
+
+    def num_slabs(self, preferred: bool = False) -> int:
+        """Free slabs the step takes, at least or where the groups prefer."""
+        return sum(
+            len(g.reopened_slabs) + g.num_new_slabs(g.num_blocks, preferred)
+            for g in self.groups
+        )
 
 
 def _validate_prefix_cache_retention_interval(
@@ -199,123 +245,98 @@ class KVCacheCoordinator(ABC):
             for m in self.device_managers
         )
 
-    def estimate_required_slabs(
+    def plan_group(
         self,
+        manager: SingleTypeKVCacheManager,
         request: Request,
-        hits: tuple[Sequence[KVCacheBlock], ...],
-        *,
-        total_computed_tokens: int,
-        num_local_computed_tokens: int,
-        num_tokens_main_model: int,
-        num_tokens: int,
-        full_num_tokens: int,
-        num_encoder_tokens: int = 0,
-        delay_cache_blocks: bool = False,
-    ) -> int:
-        """Bound full-sequence demand without selecting or claiming blocks."""
-        required = 0
-        for m in self.device_managers:
-            group_hits = m.keep_hits(
-                request.request_id, hits[m.kv_cache_group_id], total_computed_tokens
-            )
-            pool = m.block_pool
-            hit_ids, reopened_slabs = pool.protect_hits(group_hits)
-            count = m.get_num_blocks_to_allocate(
-                request,
-                group_hits,
-                total_computed_tokens=total_computed_tokens,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_tokens_main_model=num_tokens_main_model,
-                num_tokens=num_tokens,
-                num_encoder_tokens=num_encoder_tokens,
-                delay_cache_blocks=delay_cache_blocks,
-            )
-            full_count = m.get_num_blocks_to_reserve(
-                request,
-                group_hits,
-                total_computed_tokens=total_computed_tokens,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_tokens_main_model=full_num_tokens,
-                num_tokens=full_num_tokens,
-                num_encoder_tokens=num_encoder_tokens,
-                delay_cache_blocks=delay_cache_blocks,
-            )
-            k = pool.blocks_per_slab
-            # Bound this step with fresh slabs; only credit known group capacity
-            # toward future demand, including slabs its hits will reopen.
-            required += len(reopened_slabs) + max(
-                cdiv(count, k),
-                pool.slabs_to_cover(
-                    full_count + len(hit_ids) - len(reopened_slabs) * k
-                ),
-            )
-        return required
-
-    def select_blocks(
-        self,
-        request: Request,
-        hits: tuple[Sequence[KVCacheBlock], ...],
-        watermark: int,
-        reserve: int,
-        *,
-        total_computed_tokens: int,
-        num_local_computed_tokens: int,
-        num_tokens_main_model: int,
-        num_tokens: int,
-        num_encoder_tokens: int = 0,
-        delay_cache_blocks: bool = False,
-    ) -> list[BlockSelection] | None:
-        """Select each device group's new blocks, or None if the slabs don't fit."""
-        managers = self.device_managers
-        kept_hits = [
-            m.keep_hits(
-                request.request_id, hits[m.kv_cache_group_id], total_computed_tokens
-            )
-            for m in managers
-        ]
-        group_protected_hits = []
-        selected_slabs_by_group = {}
-        for m, group_hits in zip(managers, kept_hits):
-            hit_ids, slab_ids = m.block_pool.protect_hits(group_hits)
-            group_protected_hits.append((m, group_hits, hit_ids))
-            selected_slabs_by_group[m.kv_cache_group_id] = slab_ids
-        global_selected_slab_ids: set[int] = set().union(
-            *selected_slabs_by_group.values()
+        hits: Sequence[KVCacheBlock],
+        counts: dict[str, Any],
+    ) -> GroupStep:
+        """Count one group's share of the step."""
+        group_hits = manager.keep_hits(
+            request.request_id, hits, counts["total_computed_tokens"]
         )
-        selections = []
-        for m, group_hits, hit_ids in group_protected_hits:
-            count = m.get_num_blocks_to_allocate(
-                request,
-                group_hits,
-                total_computed_tokens=total_computed_tokens,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_tokens_main_model=num_tokens_main_model,
-                num_tokens=num_tokens,
-                num_encoder_tokens=num_encoder_tokens,
-                delay_cache_blocks=delay_cache_blocks,
+        num_blocks = manager.get_num_blocks_to_allocate(request, group_hits, **counts)
+        last = (
+            manager.last_block(request.request_id, group_hits) if num_blocks else None
+        )
+        return GroupStep(
+            manager,
+            group_hits,
+            num_blocks,
+            last,
+            *manager.block_pool.get_hit_capacity(group_hits, last),
+        )
+
+    def plan_step(
+        self,
+        request: Request,
+        hits: tuple[Sequence[KVCacheBlock], ...],
+        **counts: Any,
+    ) -> StepPlan:
+        """Count each device group's hits, new blocks and capacity."""
+        groups = [
+            self.plan_group(m, request, hits[m.kv_cache_group_id], counts)
+            for m in self.device_managers
+        ]
+        return StepPlan(request, hits, counts, groups)
+
+    def estimate_full_slabs(self, plan: StepPlan, full_num_tokens: int) -> int:
+        """Bound the free slabs the whole sequence takes, which also covers
+        this step's peak."""
+        counts: dict[str, Any] = {
+            **plan.counts,
+            "num_tokens_main_model": full_num_tokens,
+            "num_tokens": full_num_tokens,
+        }
+        return sum(
+            len(g.reopened_slabs)
+            + g.num_new_slabs(
+                max(
+                    g.num_blocks,
+                    g.manager.get_num_blocks_to_reserve(plan.request, g.hits, **counts),
+                )
             )
-            if not count:
-                selections.append((group_hits, []))
-                continue
-            last = m.last_block(request.request_id, group_hits)
-            block_ids, slab_ids = m.block_pool.select_blocks(
-                count,
-                last,
-                hit_ids,
-                global_selected_slab_ids,
-                selected_slabs_by_group[m.kv_cache_group_id],
-                keep_free=self.get_num_state_headroom_slabs(
-                    request.request_id, MAMBA_STATE_HEADROOM_TOKENS // 4
-                ),
-            )
-            if len(block_ids) < count:
-                return None
-            selections.append((group_hits, block_ids))
-            global_selected_slab_ids |= slab_ids
-            selected_slabs_by_group[m.kv_cache_group_id] |= slab_ids
-        needed = watermark + len(global_selected_slab_ids) + reserve
-        if needed > self.block_pool.slab_pool.get_num_free_slabs():
+            for g in plan.groups
+        )
+
+    def allocate(self, plan: StepPlan, keep_free: int) -> list[BlockSelection] | None:
+        """Claim the planned blocks if the free slabs cover them and `keep_free`
+        more, or return None and change nothing.
+
+        Every group gets the slabs it needs at least; whole slabs beyond those
+        come from the spare ones in group order. Groups prefer them over free
+        blocks of held slabs only while the prefix-cached Mamba states of other
+        requests keep room to grow.
+        """
+        spare = self.block_pool.slab_pool.get_num_free_slabs()
+        spare -= keep_free + plan.num_slabs()
+        if spare < 0:
             return None
+        preferred = spare
+        if spare and any(g.num_blocks for g in plan.groups):
+            headroom = self.get_num_state_headroom_slabs(
+                plan.request.request_id, MAMBA_STATE_HEADROOM_TOKENS // 4
+            )
+            preferred -= max(0, headroom - keep_free)
+        # Hold every hit first: no group may claim a slab another group reopens.
+        for g in plan.groups:
+            if g.hits:
+                g.manager.block_pool.touch(g.hits)
+        selections: list[BlockSelection] = []
+        for g in plan.groups:
+            blocks: list[KVCacheBlock] = []
+            if g.num_blocks:
+                min_slabs = g.num_new_slabs(g.num_blocks)
+                blocks, num_slabs = g.manager.block_pool.allocate(
+                    g.num_blocks,
+                    g.last,
+                    min_slabs + spare,
+                    min_slabs + max(0, preferred),
+                )
+                spare -= num_slabs - min_slabs
+                preferred -= num_slabs - min_slabs
+            selections.append((g.hits, blocks))
         return selections
 
     def get_num_state_headroom_slabs(self, request_id: str, num_tokens: int) -> int:
@@ -334,15 +355,6 @@ class KVCacheCoordinator(ABC):
             if isinstance(m, MambaManager) and m.prefix_caching
         )
 
-    def claim(self, selections: list[BlockSelection]) -> None:
-        """Acquire exactly the selected physical blocks and retain their hits."""
-        assert len(selections) == len(self.single_type_managers)
-        for manager, (kept_hits, block_ids) in zip(
-            self.single_type_managers, selections
-        ):
-            if block_ids or kept_hits:
-                manager.block_pool.claim(block_ids, kept_hits)
-
     def post_process_allocation(
         self,
         request: Request,
@@ -357,8 +369,7 @@ class KVCacheCoordinator(ABC):
         """Install claimed blocks and queue the step's copy and cache work."""
         new_blocks = []
         for i, (m, selection) in enumerate(zip(self.single_type_managers, selections)):
-            kept_hits, block_ids = selection
-            blocks = [m.block_pool.blocks[block_id] for block_id in block_ids]
+            kept_hits, blocks = selection
             # A step with neither hits nor new blocks only extends the table.
             changed = bool(kept_hits or blocks)
             if changed:

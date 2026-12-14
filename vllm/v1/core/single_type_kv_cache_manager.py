@@ -3160,11 +3160,10 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
     def request_hot_buffer(self, request_id: str) -> None:
         self.hot_buffer_requests.add(request_id)
 
-    def preallocate(self, request_id: str, selected_ids: list[int]) -> None:
-        """Claim Hot ahead of the step's allocation, which then reports it."""
+    def preallocate(self, request_id: str, blocks: list[KVCacheBlock]) -> None:
+        """Hold Hot blocks claimed ahead of the step's allocation, which then
+        reports them."""
         self.request_hot_buffer(request_id)
-        self.block_pool.claim(selected_ids)
-        blocks = [self.block_pool.blocks[i] for i in selected_ids]
         self.req_to_blocks[request_id].extend(blocks)
         self.preallocated[request_id] = blocks
 

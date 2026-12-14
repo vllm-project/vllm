@@ -16,6 +16,7 @@ from vllm.v1.core.kv_cache_coordinator import (
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
+from vllm.v1.core.sched.admission import AdmissionPolicy, SlabDemand
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
@@ -224,7 +225,7 @@ class KVCacheManager:
         # Watermark: minimum number of KV cache slabs to keep free when
         # admitting waiting/preempted requests, to avoid frequent preemptions.
         assert watermark >= 0.0, "watermark must be non-negative"
-        self.watermark_slabs = int(watermark * kv_cache_config.num_blocks)
+        self.admission = AdmissionPolicy(int(watermark * kv_cache_config.num_blocks))
         self.kv_cache_event_metadata = tuple(
             (
                 get_kv_cache_kind(group.manager_config, group.distinct_specs).value,
@@ -579,19 +580,6 @@ class KVCacheManager:
             self.max_model_len,
         )
 
-        watermark_slabs = 0
-        # The watermark is applied to waiting/preempted requests only, and only
-        # when there's at least one request already scheduled.
-        if has_scheduled_reqs and request.status in (
-            RequestStatus.WAITING,
-            RequestStatus.PREEMPTED,
-        ):
-            watermark_slabs = self.watermark_slabs + (
-                self.coordinator.get_num_state_headroom_slabs(
-                    request.request_id, MAMBA_STATE_HEADROOM_TOKENS
-                )
-            )
-
         num_tokens_main_model = total_computed_tokens + num_new_tokens
         num_tokens_need_slot = min(
             num_tokens_main_model + num_lookahead_tokens, self.max_model_len
@@ -611,30 +599,9 @@ class KVCacheManager:
             num_scheduled_tokens=total_computed_tokens,
         )
 
-        if full_sequence_must_fit:
-            # This estimate is currently conservative. An optimistic estimate
-            # could admit more requests, but exact accounting is more expensive
-            # because it depends on block placement.
-            required_slabs = self.coordinator.estimate_required_slabs(
-                request,
-                new_computed_block_list,
-                total_computed_tokens=num_local_computed_tokens
-                + num_external_computed_tokens,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_tokens_main_model=num_tokens_main_model,
-                num_tokens=num_tokens_need_slot,
-                full_num_tokens=min(request.num_tokens, self.max_model_len),
-                num_encoder_tokens=num_encoder_tokens,
-                delay_cache_blocks=delay_cache_blocks,
-            )
-            if required_slabs + watermark_slabs > self.slab_pool.get_num_free_slabs():
-                return None
-
-        selections = self.coordinator.select_blocks(
+        plan = self.coordinator.plan_step(
             request,
             new_computed_block_list,
-            watermark_slabs,
-            reserved_slabs,
             total_computed_tokens=num_local_computed_tokens
             + num_external_computed_tokens,
             num_local_computed_tokens=num_local_computed_tokens,
@@ -643,9 +610,29 @@ class KVCacheManager:
             num_encoder_tokens=num_encoder_tokens,
             delay_cache_blocks=delay_cache_blocks,
         )
+        keep_free = reserved_slabs
+        if request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+            demand = SlabDemand(
+                step=plan.num_slabs(preferred=True) + reserved_slabs,
+                full=self.coordinator.estimate_full_slabs(
+                    plan, min(request.num_tokens, self.max_model_len)
+                )
+                if full_sequence_must_fit
+                else None,
+                headroom=self.coordinator.get_num_state_headroom_slabs(
+                    request.request_id, MAMBA_STATE_HEADROOM_TOKENS
+                ),
+            )
+            margin = self.admission.admit(
+                demand, self.slab_pool.get_num_free_slabs(), has_scheduled_reqs
+            )
+            if margin is None:
+                return None
+            keep_free += margin
+
+        selections = self.coordinator.allocate(plan, keep_free)
         if selections is None:  # Allocation Failed
             return None
-        self.coordinator.claim(selections)
         new_blocks = self.coordinator.post_process_allocation(
             request,
             selections,

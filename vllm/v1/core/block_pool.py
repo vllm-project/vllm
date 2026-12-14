@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import partial
 from itertools import count
 from typing import Any
@@ -136,22 +136,17 @@ class SlabPool:
     def get_num_free_slabs(self) -> int:
         return self.free_slab_queue.num_free_slabs
 
-    def peek_free_slab(
-        self, excluding: Set[int], *, allow_eviction: bool = True
-    ) -> KVCacheBlock | None:
-        """Find the first unselected free slab without claiming it."""
-        for slab in self.free_slab_queue:
-            if slab.block_id not in excluding:
-                if not allow_eviction and (
-                    self.cached_counts[slab.block_id]
-                    or any(
-                        pool.has_pending_readers(slab.block_id)
-                        for pool in self.block_pools
-                    )
-                ):
-                    return None
-                return slab
-        return None
+    def peek_free_slab(self, *, allow_eviction: bool = True) -> KVCacheBlock | None:
+        """The next free slab to claim, unless claiming it would evict."""
+        slab = next(iter(self.free_slab_queue), None)
+        if slab is None or allow_eviction:
+            return slab
+        slab_id = slab.block_id
+        if self.cached_counts[slab_id] or any(
+            pool.has_pending_readers(slab_id) for pool in self.block_pools
+        ):
+            return None
+        return slab
 
     def get_num_uncached_free_slabs(self, limit: int) -> int:
         """Count up to `limit` slabs that can be claimed without eviction."""
@@ -867,161 +862,124 @@ class BlockPool:
     ) -> list[KVCacheBlock]:
         """Prefer the next contiguous free block, then apply the sharing policy."""
         assert req_last_block is None or req_last_block.pool is self._weak_self
-        block_ids, _ = self.select_blocks(num_blocks, req_last_block, {}, set())
-        if len(block_ids) < num_blocks:
+        num_free_slabs = self.slab_pool.get_num_free_slabs()
+        if self.slabs_to_cover(num_blocks) > num_free_slabs:
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
-        self.claim(block_ids)
-        return [self.blocks[i] for i in block_ids]
+        return self.allocate(
+            num_blocks, req_last_block, num_free_slabs, num_free_slabs
+        )[0]
 
-    def protect_hits(
-        self, hits: Sequence[KVCacheBlock]
-    ) -> tuple[dict[int, None], set[int]]:
-        """Return the free hit IDs in first-touch order and the idle slabs they
-        reopen."""
-        protected_hit_ids = dict.fromkeys(
-            block.block_id for block in hits if not (block.ref_cnt or block.is_null)
-        )
+    def get_hit_capacity(
+        self, hits: Sequence[KVCacheBlock], last: KVCacheBlock | None
+    ) -> tuple[int, set[int], int]:
+        """Count a request's room in this pool once its `hits` are held: the free
+        blocks of the pool's slabs, the free slabs the hits reopen, and the free
+        blocks right after `last` in its slab."""
+        hit_ids = {b.block_id for b in hits if not (b.ref_cnt or b.is_null)}
         k = self.blocks_per_slab
-        slab_ids = {
-            i // k for i in protected_hit_ids if not self.slab_pool.ref_counts[i // k]
-        }
-        return protected_hit_ids, slab_ids
+        reopened = {i // k for i in hit_ids if not self.slab_pool.ref_counts[i // k]}
+        num_successors = 0
+        if last is not None:
+            for i in range(last.block_id + 1, (last.block_id // k + 1) * k):
+                if self.blocks[i].ref_cnt or i in hit_ids:
+                    break
+                num_successors += 1
+        num_free_blocks = len(self._candidates) + k * len(reopened) - len(hit_ids)
+        return num_free_blocks, reopened, num_successors
 
-    def select_blocks(
+    def allocate(
         self,
-        count: int,
+        num_blocks: int,
         last: KVCacheBlock | None,
-        protected_hit_ids: Collection[int],
-        selected_slab_ids: Set[int],
-        group_selected_slab_ids: Set[int] = frozenset(),
-        keep_free: int = 0,
-    ) -> tuple[list[int], set[int]]:
-        """Select writable IDs using this group's hit slabs and unreserved slabs.
-        "exclusive" uses free blocks of held slabs before the last `keep_free`
-        free slabs.
+        max_new_slabs: int,
+        preferred_new_slabs: int,
+    ) -> tuple[list[KVCacheBlock], int]:
+        """Claim `num_blocks` blocks taking at most `max_new_slabs` free slabs, and
+        return them with the number of slabs taken.
 
-        Return the IDs and newly selected slabs. Fewer IDs mean capacity ran out.
+        The caller holds the step's hits first and checks that the blocks fit:
+        `slabs_to_cover(num_blocks) <= max_new_slabs <= ` the free slabs. Both
+        preferences continue the request's slab first. "exclusive" then takes
+        free slabs before the free blocks of held slabs while it has taken fewer
+        than `preferred_new_slabs`; "shared" takes free blocks of held slabs
+        first. Either takes a free slab instead of evicting a newer cached block
+        while `max_new_slabs` allows.
         """
-        if not count:
-            return [], set()
         k = self.blocks_per_slab
-        candidates = self._candidates
-        if protected_hit_ids:
-            candidates = candidates.copy()
-            self._enqueue_candidates(
-                (
-                    (i, age)
-                    for slab_id in dict.fromkeys(i // k for i in protected_hit_ids)
-                    if slab_id in group_selected_slab_ids
-                    for i, age in self._idle_block_order[slab_id].items()
-                ),
-                candidates=candidates,
-            )
-            for i in protected_hit_ids:
-                candidates.pop(i, None)
-        selected_block_ids: set[int] = set()
-        block_ids: list[int] = []
-        already_selected_slabs = set(selected_slab_ids)
+        slab_pool, candidates = self.slab_pool, self._candidates
+        blocks: list[KVCacheBlock] = []
+        num_new_slabs = 0
 
         def take_block(
             i: int | None = None,
             *,
             allow_eviction: bool = False,
             if_oldest: bool = True,
-        ) -> Sequence[int] | None:
+        ) -> list[KVCacheBlock] | None:
             if i is None:
-                i = next((i for i in candidates if i not in selected_block_ids), None)
-            if i is None or i not in candidates or i in selected_block_ids:
+                i = next(iter(candidates), None)
+            if i is None or i not in candidates:
                 return None
             evict, age = candidates[i]
             if evict:
                 if not allow_eviction:
                     return None
-                slab = self.slab_pool.peek_free_slab(excluding=already_selected_slabs)
+                slab = slab_pool.peek_free_slab()
                 if (
                     if_oldest
                     and slab is not None
-                    and age >= self.slab_pool.last_release[slab.block_id]
+                    and num_new_slabs < max_new_slabs
+                    and age >= slab_pool.last_release[slab.block_id]
                 ):
                     return None
-            return (i,)
+            return [self._claim_block(self.blocks[i])]
 
-        def take_successor(**kwargs) -> Sequence[int] | None:
-            if last is None or (last.block_id + 1) % k == 0:
+        def take_successor(**kwargs) -> list[KVCacheBlock] | None:
+            prev = blocks[-1] if blocks else last
+            if prev is None or (prev.block_id + 1) % k == 0:
                 return None
-            return take_block(last.block_id + 1, **kwargs)
+            return take_block(prev.block_id + 1, **kwargs)
 
-        def take_slab(*, allow_eviction: bool = False) -> Sequence[int] | None:
-            slab = self.slab_pool.peek_free_slab(
-                excluding=already_selected_slabs, allow_eviction=allow_eviction
-            )
+        def take_slab(
+            *, allow_eviction: bool = False, limit: int = max_new_slabs
+        ) -> list[KVCacheBlock] | None:
+            nonlocal num_new_slabs
+            if num_new_slabs >= limit:
+                return None
+            slab = slab_pool.peek_free_slab(allow_eviction=allow_eviction)
             if slab is None:
                 return None
-            already_selected_slabs.add(slab.block_id)
-            start = slab.block_id * k
-            return range(start, start + min(k, count - len(block_ids)))
+            num_new_slabs += 1
+            return self._claim_slab(num_blocks - len(blocks), slab)
 
-        def take_spare_slab(*, allow_eviction: bool = False) -> Sequence[int] | None:
-            num_free = self.slab_pool.get_num_free_slabs() - len(already_selected_slabs)
-            if num_free <= keep_free:
-                return None
-            return take_slab(allow_eviction=allow_eviction)
-
-        successor = take_successor
         evict_block = partial(take_block, allow_eviction=True)
         evict_slab = partial(take_slab, allow_eviction=True)
         if self.slab_sharing_preference == "exclusive":
-            # Free blocks of slabs other requests hold come after spare slabs:
-            # sharing a slab keeps it from being freed whole, which slab-sized
-            # groups need. The request's own slab is continued first.
+            # Free blocks of slabs other requests hold come after preferred free
+            # slabs: sharing a slab keeps it from being freed whole, which
+            # slab-sized groups need.
+            preferred_slab = partial(take_slab, limit=preferred_new_slabs)
             policy = [
-                successor,
+                take_successor,
                 partial(take_successor, allow_eviction=True, if_oldest=False),
-                take_spare_slab,
-                partial(take_spare_slab, allow_eviction=True),
+                preferred_slab,
+                partial(preferred_slab, allow_eviction=True),
                 take_block,
                 evict_block,
                 take_slab,
                 evict_slab,
             ]
         else:
-            policy = [successor, take_block, take_slab, evict_block, evict_slab]
+            policy = [take_successor, take_block, take_slab, evict_block, evict_slab]
 
-        while len(block_ids) < count:
+        while len(blocks) < num_blocks:
             for attempt in policy:
-                selected = attempt()
-                if selected is None:
-                    continue
-                block_ids.extend(selected)
-                selected_block_ids.update(selected)
-                last = self.blocks[selected[-1]]
-                break
+                if taken := attempt():
+                    blocks.extend(taken)
+                    break
             else:
-                break
-        return block_ids, already_selected_slabs - selected_slab_ids
-
-    def claim(
-        self, block_ids: Sequence[int], hits: Sequence[KVCacheBlock] = ()
-    ) -> None:
-        """Touch `hits`, then claim the selected `block_ids`. Hits go first: the
-        selection may reuse free blocks of the idle slabs they reopen."""
-        self.touch(hits)
-        blocks = [self.blocks[i] for i in block_ids]
-        k = self.blocks_per_slab
-        i = 0
-        while i < len(blocks):
-            slab_id = blocks[i].block_id // k
-            if self.slab_pool.ref_counts[slab_id]:
-                self._claim_block(blocks[i])
-                i += 1
-            else:
-                num_refs = min(len(blocks) - i, k)
-                assert all(
-                    blocks[i + j].block_id == slab_id * k + j for j in range(num_refs)
-                ), "Selected blocks must match the fresh slab prefix"
-                slab = self.slab_pool.slabs[slab_id]
-                self._claim_slab(num_refs, slab)
-                i += num_refs
+                raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
+        return blocks, num_new_slabs
 
     def _claim_block(self, block: KVCacheBlock) -> KVCacheBlock:
         assert block.ref_cnt == 0 and not block.is_null, "Selected block is not free"
@@ -1086,14 +1044,8 @@ class BlockPool:
             range(slab_id * k, (slab_id + 1) * k)
         )
 
-    def _enqueue_candidates(
-        self,
-        entries: Iterable[tuple[int, int]],
-        *,
-        candidates: OrderedDict[int, tuple[bool, int]] | None = None,
-    ) -> None:
-        if candidates is None:
-            candidates = self._candidates
+    def _enqueue_candidates(self, entries: Iterable[tuple[int, int]]) -> None:
+        candidates = self._candidates
         last = next(reversed(candidates.values()), (False, 0))
         reorder = False
         clean = []

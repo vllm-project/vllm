@@ -73,10 +73,8 @@ def _recycle(pool: BlockPool, *block_ids: int) -> BlockPool:
     """Allocate and free the slabs of `block_ids`, as earlier requests would
     have, so a test can pin those blocks by ID."""
     k = pool.blocks_per_slab
-    slab_ids = dict.fromkeys(i // k for i in block_ids)
-    ids = [i for s in slab_ids for i in range(s * k, (s + 1) * k)]
-    pool.claim(ids)
-    pool.free_blocks(pool.blocks[i] for i in ids)
+    slabs = [pool.slab_pool.slabs[s] for s in dict.fromkeys(i // k for i in block_ids)]
+    pool.free_blocks([block for slab in slabs for block in pool._claim_slab(k, slab)])
     return pool
 
 

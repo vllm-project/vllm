@@ -1101,19 +1101,15 @@ def test_rswa_remove_skipped_blocks_gap_range():
     assert [b.block_id for b in block_table] == expected
 
 
-def selected_slab_count(pool, count, hits=(), last=None):
-    """Measure the selected slab IDs before claiming the blocks."""
-    hit_ids, reopened_slab_ids = pool.protect_hits(hits)
-    block_ids, slab_ids = pool.select_blocks(
-        count, last, hit_ids, reopened_slab_ids, reopened_slab_ids
-    )
-    num_unselected_slabs = cdiv(count - len(block_ids), pool.blocks_per_slab)
-    return len(reopened_slab_ids) + len(slab_ids) + num_unselected_slabs
+def selected_slab_count(pool, count, hits=()):
+    """Count the free slabs `count` new blocks and `hits` take at least."""
+    num_free_blocks, reopened, _ = pool.get_hit_capacity(hits, None)
+    return len(reopened) + cdiv(max(0, count - num_free_blocks), pool.blocks_per_slab)
 
 
 @pytest.mark.parametrize("sharing", ["exclusive", "shared"])
 @pytest.mark.parametrize("width", [1, 4])
-def test_select_blocks_preserves_hits_until_claimed(sharing, width):
+def test_allocate_reuses_held_hit_slab(sharing, width):
     pool = BlockPool(
         6, True, 16, blocks_per_slab=width, slab_sharing_preference=sharing
     )
@@ -1121,19 +1117,18 @@ def test_select_blocks_preserves_hits_until_claimed(sharing, width):
     pool.free_blocks(blocks)
     hit = blocks[0]
     hits = [hit, pool.null_block, hit]
-    hit_ids, reopened_slab_ids = pool.protect_hits(hits)
-    assert list(hit_ids) == [hit.block_id]
-    assert reopened_slab_ids == {hit.block_id // width}
     available = pool.get_num_free_blocks()
-    args = (width + 1, hit, hit_ids, reopened_slab_ids, reopened_slab_ids)
-    block_ids, slab_ids = pool.select_blocks(*args)
-    assert (block_ids, slab_ids) == pool.select_blocks(*args)
-    assert reopened_slab_ids == {hit.block_id // width}
-    assert reopened_slab_ids.isdisjoint(slab_ids)
+    # Counting changes nothing.
+    # The hit's slab is reopened, with the hit's successors free.
+    reopened = {hit.block_id // width}
+    assert pool.get_hit_capacity(hits, hit) == (width - 1, reopened, width - 1)
     assert pool.get_num_free_blocks() == available and hit.ref_cnt == 0
-    assert hit.block_id not in block_ids
-    pool.claim(block_ids, hits)
-    assert all(pool.blocks[i].ref_cnt == 1 for i in block_ids)
+
+    pool.touch(hits)
+    new, num_slabs = pool.allocate(width + 1, hit, available - 1, available - 1)
+    # The hit's slab gives `width - 1` blocks; the rest take new slabs.
+    assert num_slabs == cdiv(2, width)
+    assert hit not in new and all(block.ref_cnt == 1 for block in new)
     assert hit.ref_cnt == 2
 
 

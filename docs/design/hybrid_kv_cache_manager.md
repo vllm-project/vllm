@@ -84,9 +84,13 @@ For example, Qwen3-Next-80B-A3B-Instruct-FP8 on one GPU with a bfloat16 KV cache
 
 ### Allocating blocks
 
-When a request needs new blocks in a group, the block pool first tries the block right after the request's last block: if it is free and in the same slab, the request's blocks stay contiguous. After that, `--slab-sharing-preference` decides where the remaining blocks come from:
+A request's step is counted before anything changes. Each group's manager says how many new blocks the group needs, and its block pool counts the free blocks of the slabs the group holds once the request's prefix-cache hits are held, plus the free slabs those hits reopen. A group needs at least `ceil(max(0, new blocks - free blocks) / blocks_per_slab)` free slabs, and the step needs these and the reopened slabs. If the free slabs cover the step, every group gets its blocks whatever order the groups allocate in; otherwise nothing changes.
 
-- `exclusive` (the default) prefers whole slabs, so that a slab is freed whole when its request finishes. It continues the request's own slab, evicting a cached block if needed, then takes free slabs, and only then uses free blocks in slabs that other requests of the group hold. Because Mamba states take a whole slab each, it stops taking free slabs early: once the free slabs are down to what the running requests' prefix-cached Mamba states need to grow by a few tokens, it uses free blocks in held slabs first.
+The step then holds every hit and claims new blocks group by group. A group takes whole slabs beyond its minimum only from the spare slabs, those left after every group's minimum and the slabs admission keeps free. It prefers them over free blocks of held slabs only while room for the running requests' prefix-cached Mamba states to grow by a few tokens stays free.
+
+Within that budget, the block pool first tries the block right after the request's last block: if it is free and in the same slab, the request's blocks stay contiguous. After that, `--slab-sharing-preference` decides where the remaining blocks come from:
+
+- `exclusive` (the default) prefers whole slabs, so that a slab is freed whole when its request finishes. It continues the request's own slab, evicting a cached block if needed, then takes free slabs while it prefers them, and only then uses free blocks in slabs that other requests of the group hold.
 - `shared` prefers individual blocks: it uses uncached free blocks in slabs the group holds before it takes a free slab.
 
 Packed groups always allocate in the `shared` order, so a new request's ring takes a free block of a slab another ring already uses.
@@ -94,7 +98,7 @@ Packed groups always allocate in the `shared` order, so a new request's ring tak
 ![Allocation policy](../assets/design/hybrid_kv_cache_manager/allocation_policy-light.svg#only-light)
 ![Allocation policy](../assets/design/hybrid_kv_cache_manager/allocation_policy-dark.svg#only-dark)
 
-When either policy has to evict, it compares a cached free block in a held slab with the next free slab, and evicts the one that was released first.
+When either policy has to evict and the spare slabs allow, it compares a cached free block in a held slab with the next free slab, and evicts the one that was released first.
 
 ### Eviction
 
@@ -110,7 +114,7 @@ A prefix-cache hit on a block of a free slab takes the slab out of the free slab
 
 ### Admission
 
-A request is scheduled only if every group can select its new blocks, and the free slabs cover the slabs it takes plus a watermark. The slabs it takes include free slabs that its prefix-cache hits take out of the free slab queue. The watermark applies to waiting and preempted requests while other requests are running, and it includes headroom for the running requests' prefix-cached Mamba states to grow. With `scheduler_reserve_full_isl` (the default), a new request must also fit a conservative bound on the slabs of its full prompt.
+Admission decides whether a waiting or preempted request starts now, and it sees only slab counts, never which blocks a step would take. While other requests are running, it keeps a watermark of free slabs for them, which includes headroom for their prefix-cached Mamba states to grow. The request then starts only once its step fits beside the watermark where its groups prefer to put the blocks, so it does not squeeze into slabs other requests hold and evict their cached blocks. With `scheduler_reserve_full_isl` (the default), the request must also fit a bound on the slabs of its full sequence, counted from the same free blocks and reopened slabs as the step.
 
 ## Prefix caching
 

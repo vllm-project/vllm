@@ -14,6 +14,7 @@ from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     KVCacheCoordinator,
     KVCacheCoordinatorNoPrefixCache,
+    StepPlan,
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHashWithGroupId,
@@ -569,19 +570,20 @@ class HiSparseCoordinator:
         shortfall += upfront - fulfilled
         if self.get_num_releasable_slabs(request_id) < shortfall:
             return False
-        selected_slab_ids: set[int] = set()
-        selected_block_ids = []
-        for manager in self.hot_managers:
-            count = manager.get_num_required_blocks(request_id)
-            block_ids, slab_ids = manager.block_pool.select_blocks(
-                count, manager.last_block(request_id), {}, selected_slab_ids
+        counts = [m.get_num_required_blocks(request_id) for m in self.hot_managers]
+        min_slabs = [
+            m.block_pool.slabs_to_cover(count)
+            for m, count in zip(self.hot_managers, counts)
+        ]
+        spare = self.gpu_pool.slab_pool.get_num_free_slabs() - sum(min_slabs)
+        if spare < 0:
+            return False
+        for manager, count, num_min in zip(self.hot_managers, counts, min_slabs):
+            blocks, num_slabs = manager.block_pool.allocate(
+                count, manager.last_block(request_id), num_min + spare, num_min + spare
             )
-            if len(block_ids) < count:
-                return False
-            selected_block_ids.append(block_ids)
-            selected_slab_ids |= slab_ids
-        for manager, block_ids in zip(self.hot_managers, selected_block_ids):
-            manager.preallocate(request_id, block_ids)
+            spare -= num_slabs - num_min
+            manager.preallocate(request_id, blocks)
         self.update_residency(request_id)
         return True
 
@@ -1226,179 +1228,91 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
             return hisparse.gpu_pool.num_gpu_blocks + 1
         return super().remaining_slabs(request, num_tokens, main_end)
 
-    def estimate_required_slabs(
-        self,
-        request: Request,
-        hits: tuple[Sequence[KVCacheBlock], ...],
-        *,
-        total_computed_tokens: int,
-        num_local_computed_tokens: int,
-        num_tokens_main_model: int,
-        num_tokens: int,
-        full_num_tokens: int,
-        num_encoder_tokens: int = 0,
-        delay_cache_blocks: bool = False,
-    ) -> int:
+    def estimate_full_slabs(self, plan: StepPlan, full_num_tokens: int) -> int:
         hisparse = self.hisparse
         host, host_id = hisparse.host_manager, hisparse.host_group_id
         assert host is not None and host_id is not None
-        pool = host.block_pool
-        host_hits = host.keep_hits(
-            request.request_id, hits[host_id], total_computed_tokens
-        )
-        hit_ids, _ = pool.protect_hits(host_hits)
-        importing = total_computed_tokens > num_local_computed_tokens
+        request, counts = plan.request, plan.counts
+        total = counts["total_computed_tokens"]
+        local = counts["num_local_computed_tokens"]
+        host_hits = host.keep_hits(request.request_id, plan.hits[host_id], total)
+        num_free_blocks, reopened, _ = host.block_pool.get_hit_capacity(host_hits, None)
+        importing = total > local
         import_end = full_num_tokens + importing * hisparse.import_step_tokens
         full_count = host.get_num_blocks_to_reserve(
             request,
             host_hits,
-            total_computed_tokens=total_computed_tokens,
-            num_local_computed_tokens=num_local_computed_tokens,
-            num_tokens_main_model=import_end,
-            num_tokens=import_end,
-            num_encoder_tokens=num_encoder_tokens,
-            delay_cache_blocks=delay_cache_blocks,
+            **{**counts, "num_tokens_main_model": import_end, "num_tokens": import_end},
         )
         full_count += importing * hisparse.reserved_import_pages
-        if full_count + len(hit_ids) > pool.get_num_free_blocks():
+        num_host_slabs = len(reopened) + cdiv(
+            max(0, full_count - num_free_blocks), host.block_pool.blocks_per_slab
+        )
+        if num_host_slabs > host.block_pool.slab_pool.get_num_free_slabs():
             # Host exhaustion makes admission impossible regardless of GPU space.
             return len(self.block_pool.slab_pool.slabs) + 1
-        required = super().estimate_required_slabs(
-            request,
-            hits,
-            total_computed_tokens=total_computed_tokens,
-            num_local_computed_tokens=num_local_computed_tokens,
-            num_tokens_main_model=num_tokens_main_model,
-            num_tokens=num_tokens,
-            full_num_tokens=full_num_tokens,
-            num_encoder_tokens=num_encoder_tokens,
-            delay_cache_blocks=delay_cache_blocks,
-        )
-        if hisparse.device_managers and not any(hits):
+        required = super().estimate_full_slabs(plan, full_num_tokens)
+        if hisparse.device_managers and not any(plan.hits):
             upfront, fulfilled = hisparse.hot_transition_slabs(
-                request.request_id, total_computed_tokens, num_local_computed_tokens
+                request.request_id, total, local
             )
-            if upfront:
-                step_slabs = sum(
-                    m.block_pool.slabs_to_cover(
-                        m.get_num_blocks_to_allocate(
-                            request,
-                            (),
-                            total_computed_tokens=total_computed_tokens,
-                            num_local_computed_tokens=num_local_computed_tokens,
-                            num_tokens_main_model=num_tokens_main_model,
-                            num_tokens=num_tokens,
-                            num_encoder_tokens=num_encoder_tokens,
-                            delay_cache_blocks=delay_cache_blocks,
-                        )
-                    )
-                    for m in self.device_managers
+            # Only credit releasable slabs when this step must release them.
+            # Otherwise allocation could consume the hot buffer's space.
+            if (
+                upfront
+                and plan.num_slabs() > self.block_pool.slab_pool.get_num_free_slabs()
+            ):
+                releasable = hisparse.get_num_releasable_slabs(request.request_id)
+                required = min(
+                    required,
+                    max(upfront, required + upfront - fulfilled - releasable),
                 )
-                # Only credit releasable slabs when this step must release them.
-                # Otherwise allocation could consume the hot buffer's space.
-                if step_slabs > self.block_pool.slab_pool.get_num_free_slabs():
-                    releasable = hisparse.get_num_releasable_slabs(request.request_id)
-                    required = min(
-                        required,
-                        max(upfront, required + upfront - fulfilled - releasable),
-                    )
         return required
 
-    def select_blocks(
-        self,
-        request: Request,
-        hits: tuple[Sequence[KVCacheBlock], ...],
-        watermark: int,
-        reserve: int,
-        *,
-        total_computed_tokens: int,
-        num_local_computed_tokens: int,
-        num_tokens_main_model: int,
-        num_tokens: int,
-        num_encoder_tokens: int = 0,
-        delay_cache_blocks: bool = False,
-    ) -> list[BlockSelection] | None:
-        """Select host blocks, then device blocks, releasing pages for the hot
+    def allocate(self, plan: StepPlan, keep_free: int) -> list[BlockSelection] | None:
+        """Allocate host blocks and device blocks, releasing pages for the hot
         buffer if short."""
         hisparse = self.hisparse
         host, host_id = hisparse.host_manager, hisparse.host_group_id
         assert host is not None and host_id is not None
-        pool = host.block_pool
-        host_hits = host.keep_hits(
-            request.request_id, hits[host_id], total_computed_tokens
+        request, counts = plan.request, plan.counts
+        host_step = self.plan_group(host, request, plan.hits[host_id], counts)
+        host_pool = host.block_pool
+        num_host_slabs = len(host_step.reopened_slabs) + host_step.num_new_slabs(
+            host_step.num_blocks
         )
-        hit_ids, slab_ids = pool.protect_hits(host_hits)
-        count = host.get_num_blocks_to_allocate(
-            request,
-            host_hits,
-            total_computed_tokens=total_computed_tokens,
-            num_local_computed_tokens=num_local_computed_tokens,
-            num_tokens_main_model=num_tokens_main_model,
-            num_tokens=num_tokens,
-            num_encoder_tokens=num_encoder_tokens,
-            delay_cache_blocks=delay_cache_blocks,
-        )
-        last = host.last_block(request.request_id, host_hits)
-        host_block_ids, _ = pool.select_blocks(count, last, hit_ids, slab_ids, slab_ids)
-        if len(host_block_ids) < count:
+        if num_host_slabs > host_pool.slab_pool.get_num_free_slabs():
             return None
-        selections = super().select_blocks(
-            request,
-            hits,
-            watermark,
-            reserve,
-            total_computed_tokens=total_computed_tokens,
-            num_local_computed_tokens=num_local_computed_tokens,
-            num_tokens_main_model=num_tokens_main_model,
-            num_tokens=num_tokens,
-            num_encoder_tokens=num_encoder_tokens,
-            delay_cache_blocks=delay_cache_blocks,
-        )
+        selections = super().allocate(plan, keep_free)
         # Allocating the hot buffer could evict a prefix hit before it is claimed.
-        if selections is None and hisparse.device_managers and not any(hits):
+        if selections is None and hisparse.device_managers and not any(plan.hits):
             # Bound the shortfall as if no free block of a held slab is reused.
-            new_slabs = 0
-            for m in self.device_managers:
-                k = m.block_pool.blocks_per_slab
-                num_slabs = cdiv(
-                    m.get_num_blocks_to_allocate(
-                        request,
-                        (),
-                        total_computed_tokens=total_computed_tokens,
-                        num_local_computed_tokens=num_local_computed_tokens,
-                        num_tokens_main_model=num_tokens_main_model,
-                        num_tokens=num_tokens,
-                        num_encoder_tokens=num_encoder_tokens,
-                        delay_cache_blocks=delay_cache_blocks,
-                    ),
-                    k,
-                )
-                new_slabs += num_slabs
+            new_slabs = sum(
+                cdiv(g.num_blocks, g.manager.block_pool.blocks_per_slab)
+                for g in plan.groups
+            )
             available = hisparse.gpu_pool.slab_pool.get_num_free_slabs()
             if hisparse.try_preallocate_hot(
                 request.request_id,
-                watermark + new_slabs + reserve - available,
-                available - watermark - reserve,
-                total_computed_tokens,
-                num_local_computed_tokens,
+                keep_free + new_slabs - available,
+                available - keep_free,
+                counts["total_computed_tokens"],
+                counts["num_local_computed_tokens"],
             ):
-                selections = super().select_blocks(
-                    request,
-                    hits,
-                    watermark,
-                    reserve,
-                    total_computed_tokens=total_computed_tokens,
-                    num_local_computed_tokens=num_local_computed_tokens,
-                    num_tokens_main_model=num_tokens_main_model,
-                    num_tokens=num_tokens,
-                    num_encoder_tokens=num_encoder_tokens,
-                    delay_cache_blocks=delay_cache_blocks,
-                )
+                plan = self.plan_step(request, plan.hits, **counts)
+                selections = super().allocate(plan, keep_free)
         if selections is None:
             return None
-        host_selection = (host_hits, host_block_ids)
-        selections.insert(host_id, host_selection)
-        if total_computed_tokens > num_local_computed_tokens:
+        host_pool.touch(host_step.hits)
+        num_free_host_slabs = host_pool.slab_pool.get_num_free_slabs()
+        host_blocks, _ = host_pool.allocate(
+            host_step.num_blocks,
+            host_step.last,
+            num_free_host_slabs,
+            num_free_host_slabs,
+        )
+        selections.insert(host_id, (host_step.hits, host_blocks))
+        if counts["total_computed_tokens"] > counts["num_local_computed_tokens"]:
             import_end = (
                 min(request.num_tokens, hisparse.max_model_len)
                 + hisparse.import_step_tokens
