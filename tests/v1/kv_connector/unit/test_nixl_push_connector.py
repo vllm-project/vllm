@@ -456,6 +456,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._physical_blocks_per_group = [1]
         w._remote_physical_blocks_per_group = {}
         w._remote_block_splits = {}
+        w._block_units = {}
         w._push_senders = defaultdict(dict)
         w._expired_send_reqs = set()
         w.consumer_notification_counts_by_req = defaultdict(int)
@@ -1739,7 +1740,8 @@ class TestPushPipelineParallel:
         w.block_len_per_layer = [block_len, block_len]  # 2 local layers
         w.region_group_ids = [0, 0]
         w.kv_cache_config = MagicMock(
-            transfer_group_index_by_layer={f"L{i}": 0 for i in range(4)}
+            transfer_group_index_by_layer={f"L{i}": 0 for i in range(4)},
+            transfer_groups=[MagicMock(block_size=16)],
         )
         w._set_region_layers([["L2"], ["L3"]])
         w.nixl_wrapper = MagicMock()
@@ -2052,7 +2054,8 @@ def _prep_whole_blocks(worker, metadata, pairs, base_addresses) -> list[np.ndarr
 
     worker.nixl_wrapper = MagicMock()
     worker.nixl_wrapper.prep_xfer_dlist.side_effect = prep_xfer_dlist
-    worker._prep_descs(metadata, 0, "remote-agent", 1, stage)
+    worker._block_units = {metadata.engine_id: [(1, 1)] * len(worker._group_spec_types)}
+    worker._prep_descs(metadata, 0, "remote-agent", stage)
     return lists
 
 

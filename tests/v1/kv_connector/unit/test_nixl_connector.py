@@ -2540,6 +2540,7 @@ def test_mixed_memory_local_descriptors_split_by_memory_type():
     stage.byte_ranges = [{0: [(0, 0, 10)]}] * 2
     stage.region_num_blocks = [2, 2]
     worker._remote_block_splits = {}
+    worker._block_units = {"P": [(1, 1)] * len(worker._group_spec_types)}
     worker._local_desc_lists = {}
     worker.nixl_wrapper = MagicMock()
     worker.nixl_wrapper.prep_xfer_dlist.side_effect = [11, 22, 33]
@@ -2552,7 +2553,7 @@ def test_mixed_memory_local_descriptors_split_by_memory_type():
         device_id=0,
     )
 
-    worker._prep_descs(remote, 0, "P-agent", 1, stage)
+    worker._prep_descs(remote, 0, "P-agent", stage)
 
     descs = stage.local_descs
     assert descs is not None
@@ -2598,6 +2599,7 @@ def test_mixed_memory_hybrid_ssm_reads_each_group_own_region():
     stage.byte_ranges = [{0: [(0, 0, 16)]}, {0: [(0, 0, 32)]}]
     stage.region_num_blocks = [host_blocks, device_blocks]
     worker._remote_block_splits = {}
+    worker._block_units = {"P": [(1, 1)] * len(worker._group_spec_types)}
     worker._local_desc_lists = {}
     worker.nixl_wrapper = MagicMock()
     worker.nixl_wrapper.prep_xfer_dlist.side_effect = [11, 22, 33]
@@ -2611,7 +2613,7 @@ def test_mixed_memory_hybrid_ssm_reads_each_group_own_region():
         device_id=0,
     )
 
-    worker._prep_descs(remote, 0, "P-agent", 1, stage)
+    worker._prep_descs(remote, 0, "P-agent", stage)
 
     descs = stage.local_descs
     assert descs is not None
@@ -2645,6 +2647,7 @@ def recv_worker():
     )
     worker._physical_blocks_per_logical_kv_block = 1
     worker._physical_blocks_per_group = [1]
+    worker._block_units = defaultdict(lambda: [(1, 16)])
     worker._recving_metadata = {"request": MagicMock(local_block_ids=([1, 2, 3],))}
     worker._engine_clock_offset = {}
     worker._remote_leases = {}

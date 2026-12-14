@@ -57,7 +57,6 @@ from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.config.attention import HiSparseConfig
     from vllm.config.kv_transfer import KVTransferConfig
     from vllm.distributed.kv_events import KVCacheEvent, KVConnectorKVEvents
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -896,15 +895,6 @@ class KVConnectorBase_V1(ABC):
                 "get_required_kvcache_layout should not be called "
                 "on the abstract base class"
             )
-        return None
-
-    @classmethod
-    def get_peer_hisparse_config(
-        cls, vllm_config: "VllmConfig"
-    ) -> "HiSparseConfig | None":
-        """The HiSparse config of a decoder this engine feeds, whose KV cache
-        layout it plans so their KV caches pair block by block. None if it
-        feeds no HiSparse decoder."""
         return None
 
     @classmethod

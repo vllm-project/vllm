@@ -234,6 +234,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             self.block_size != remote_info.remote_block_size
             or remote_info.remote_physical_blocks_per_logical
             != self._physical_blocks_per_logical_kv_block
+            or max(r for r, _ in self._block_units[engine_id]) > 1
         )
         local_block_ids = meta.local_physical_block_ids
         num_groups = len(meta.local_block_ids)

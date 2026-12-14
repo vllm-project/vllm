@@ -228,7 +228,8 @@ class NixlBaseConnectorWorker:
     kv_cache_config: "KVCacheConfig"
     region_members: list[list[str]]
     _layer_specs: dict[str, KVCacheSpec]
-    _remote_block_splits: dict[EngineId, int]
+    _remote_block_splits: dict[EngineId, dict[int, int]]
+    _block_units: dict[EngineId, list[tuple[int, int]]]
     _physical_blocks_per_logical_kv_block: int
     _logical_num_blocks: int
 
@@ -553,15 +554,6 @@ class NixlBaseConnectorWorker:
             raise RuntimeError(
                 f"Engine {engine_id} does not hold the KV layers "
                 f"{sorted(missing, key=_region_sort_key)}."
-            )
-        if self._has_mamba and any(
-            group != remote_group
-            for group, remote_group in remote_group_by_group.items()
-        ):
-            raise NotImplementedError(
-                f"Engine {engine_id} puts Mamba/SSM hybrid KV layers in other "
-                "cache groups than this worker; use the same KV cache plan on P "
-                "and D."
             )
         return list(pairs), remote_group_by_group
 
@@ -889,9 +881,13 @@ class NixlBaseConnectorWorker:
         # a single stage 0.
         self._remote_stages: dict[EngineId, dict[int, _RemoteStage]] = {}
         # Engine -> physical blocks per logical block of each of its cache
-        # groups, and how many smaller blocks each of its token blocks moves as.
+        # groups.
         self._remote_physical_blocks_per_group: dict[EngineId, list[int]] = {}
-        self._remote_block_splits: dict[EngineId, int] = {}
+        # Engine -> how many units each of its cache groups' blocks move as,
+        # and per local cache group, how many of those its blocks hold and
+        # their tokens.
+        self._remote_block_splits: dict[EngineId, dict[int, int]] = {}
+        self._block_units: dict[EngineId, list[tuple[int, int]]] = {}
         self._registered_descs: list[Any] = []
         # Memory type -> (address, length, device, "") ranges to register.
         self._registration_ranges: dict[str, list[tuple[int, int, int, str]]] = {}
@@ -1719,6 +1715,7 @@ class NixlBaseConnectorWorker:
             block_size=self.block_size,
             attn_backend_name=self.backend_name,
             physical_blocks_per_group=self._physical_blocks_per_group,
+            group_block_tokens=self._group_block_tokens(),
             region_num_blocks=self.region_num_blocks,
             region_group_ids=self.region_group_ids,
             region_mem_types=self.region_mem_types,
@@ -1813,7 +1810,6 @@ class NixlBaseConnectorWorker:
         nixl_agent_meta: NixlAgentMetadata,
         remote_tp_rank: int,
         remote_agent_name: str,
-        block_size_ratio: int,
         stage: _RemoteStage,
     ) -> None:
         """Prepare the local and remote desc lists moving each region pair's
@@ -1822,7 +1818,9 @@ class NixlBaseConnectorWorker:
         desc (e.g. adjacent TP shards, or layers laid out back to back in a
         block)."""
         pairs = stage.pairs
-        remote_split = self._remote_block_splits.get(nixl_agent_meta.engine_id, 1)
+        engine_id = nixl_agent_meta.engine_id
+        remote_splits = self._remote_block_splits.get(engine_id, {})
+        block_units = self._block_units[engine_id]
         local_regions = list(
             zip(
                 self.kv_caches_base_addr[self.engine_id][self.tp_rank],
@@ -1850,7 +1848,17 @@ class NixlBaseConnectorWorker:
         moved: dict[tuple, list[tuple]] = defaultdict(list)
         for (remote, local, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
             ssm = _is_ssm_spec(self._group_spec_types[group])
-            units = (1, 1) if ssm else (block_size_ratio, remote_split)
+            units = (1, 1)
+            if not ssm:
+                remote_split = 1
+                if remote_splits:
+                    remote_split = remote_splits.get(
+                        self._remote_layer_group(
+                            nixl_agent_meta, self.region_members[local][0]
+                        ),
+                        1,
+                    )
+                units = (block_units[group][0], remote_split)
             addr, _, *blocks = local_regions[local]
             remote_addr, _, *remote_blocks = remote_regions[remote]
             mem_types = self.region_mem_types[local], remote_mem_types[remote]
@@ -1948,75 +1956,142 @@ class NixlBaseConnectorWorker:
             )
             stage.xfer_side_handles[remote_tp_rank] = handle
 
-    def _split_remote_blocks(self, meta: NixlAgentMetadata) -> None:
-        """View remote blocks as gcd-sized kernel blocks when the local block
-        size is not a multiple of the remote one.
+    def _remote_layer_group(self, meta: NixlAgentMetadata, layer_name: str) -> int:
+        """The remote cache group of a layer, as `_pair_regions` finds it."""
+        group = meta.layer_group_ids.get(layer_name)
+        if group is not None:
+            return group
+        if meta.region_group_ids:
+            region = next(
+                r for r, names in enumerate(meta.region_members) if layer_name in names
+            )
+            return meta.region_group_ids[region]
+        return self.kv_cache_config.transfer_group_index_by_layer[layer_name]
 
-        Hybrid blocks are sized to cover the TP-sharded SSM page, so P and D
-        differ with TP. Backends that accept any kernel block size keep them
-        whole, and non-multiples cannot otherwise be paired.
-        """
-        if self.block_size % meta.block_size == 0:
-            return
-        unit = math.gcd(self.block_size, meta.block_size)
-        split = meta.block_size // unit
-        if max(split, self.block_size // unit) > _MAX_HYBRID_BLOCK_SPLIT:
-            logger.warning(
-                "Not pairing remote %d-token blocks with local %d-token blocks: "
-                "their %d-token common unit would split each block into more "
-                "than %d transfers.",
-                meta.block_size,
-                self.block_size,
-                unit,
-                _MAX_HYBRID_BLOCK_SPLIT,
+    def _group_block_tokens(self) -> list[int]:
+        """Tokens of each transfer block of each cache group."""
+        return [
+            group.block_size // physical
+            for group, physical in zip(
+                self.kv_cache_config.transfer_groups, self._physical_blocks_per_group
             )
-            return
-        # Only token blocks split; recurrent state blocks move whole.
-        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
-        if any(
-            block_len % split
-            for block_len, names in zip(meta.block_lens, meta.region_members)
-            if not all(
-                _is_ssm_spec(self._group_spec_types[group_by_layer[n]]) for n in names
-            )
-        ):
-            logger.warning(
-                "Not pairing remote %d-token blocks with local %d-token blocks: "
-                "the remote KV layout cannot be split into %d-token units.",
-                meta.block_size,
-                self.block_size,
-                unit,
-            )
-            return
-        logger.info_once(
-            "Transferring remote %d-token blocks as %d-token kernel blocks to "
-            "pair them with local %d-token blocks.",
-            meta.block_size,
-            unit,
-            self.block_size,
-        )
-        meta.block_size //= split
-        meta.num_blocks *= split
-        meta.physical_blocks_per_group = [
-            num * (1 if _is_ssm_spec(self._group_spec_types[group]) else split)
-            for group, num in enumerate(meta.physical_blocks_per_group)
         ]
-        # An MLA block has one head, so a cut in its tokens is contiguous.
-        for name, views in meta.layer_meta_tensors.items():
-            if not isinstance(self._layer_specs.get(name), MambaSpec):
+
+    def _group_page_tokens(self, group: int) -> int:
+        """Tokens that every kernel page a layer of the cache group may use
+        divides: a cut at a multiple of it is a page boundary on both sides,
+        whose pages may lay out their tokens' bytes apart (e.g. an indexer's
+        values, then their scales)."""
+        names = self.kv_cache_config.transfer_groups[group].layer_names
+        layer_type = cast(type[Any], AttentionLayerBase)
+        sizes = [
+            getattr(size, "base", size)
+            for name, layer in get_layers_from_vllm_config(
+                self.vllm_config, layer_type, names
+            ).items()
+            for size in layer.get_attn_backend().get_supported_kernel_block_sizes(
+                self._layer_specs.get(name)
+            )
+        ]
+        return math.lcm(*sizes)
+
+    def _pair_block_units(
+        self, meta: NixlAgentMetadata, remote_groups: dict[int, int], split: bool
+    ) -> None:
+        """Pair each local cache group's blocks with its peer group's in
+        units of tokens both hold whole numbers of. A peer group's blocks
+        move as `split` units each, the largest that the blocks of every
+        local group pairing with it hold whole: e.g. 4352-token blocks pair
+        with local blocks of 256 and of 11776 tokens as 17 units of 256
+        tokens, 1 and 46 to a local block. Without `split`, a peer's blocks
+        must be whole units of ours. Recurrent state blocks move whole.
+        """
+        local_tokens = self._group_block_tokens()
+
+        def remote_block_tokens(group: int) -> int:
+            if meta.group_block_tokens is None:
+                return meta.block_size
+            return meta.group_block_tokens[group]
+
+        token_groups = {
+            group: remote_group
+            for group, remote_group in remote_groups.items()
+            if not _is_ssm_spec(self._group_spec_types[group])
+        }
+        splits: dict[int, int] = {}
+        for group, remote_group in token_groups.items():
+            tokens, remote = local_tokens[group], remote_block_tokens(remote_group)
+            splits[remote_group] = math.lcm(
+                splits.get(remote_group, 1), remote // math.gcd(tokens, remote)
+            )
+        splits = {group: n for group, n in splits.items() if n > 1}
+        if splits and not split:
+            raise NotImplementedError(
+                f"Local blocks of {local_tokens} tokens are not whole numbers of "
+                f"the blocks of engine {meta.engine_id}."
+            )
+        if splits and max(splits.values()) > _MAX_HYBRID_BLOCK_SPLIT:
+            raise NotImplementedError(
+                f"Pairing the KV blocks of engine {meta.engine_id} would split "
+                f"them into more than {_MAX_HYBRID_BLOCK_SPLIT} transfers each."
+            )
+        units = [(1, 1)] * len(self._group_spec_types)
+        for group, remote_group in token_groups.items():
+            split = splits.get(remote_group, 1)
+            unit = remote_block_tokens(remote_group) // split
+            if split > 1 and unit % (page := self._group_page_tokens(group)):
+                raise NotImplementedError(
+                    f"Pairing the KV blocks of engine {meta.engine_id} would cut "
+                    f"the {page}-token kernel pages of local cache group {group} "
+                    f"into {unit}-token units."
+                )
+            units[group] = (local_tokens[group] // unit, unit)
+        self._block_units[meta.engine_id] = units
+        if not splits:
+            return
+        self._remote_block_splits[meta.engine_id] = splits
+        for region, names in enumerate(meta.region_members):
+            n = splits.get(self._remote_layer_group(meta, names[0]), 1)
+            if n == 1:
+                continue
+            block_len = meta.block_lens[region]
+            for name in names:
+                views = meta.layer_meta_tensors.get(name)
+                # A token-major block of one head cuts into contiguous units.
+                if block_len % n or any(
+                    heads != 1 or tokens % n
+                    for _, (_, heads, tokens, _), _ in (views or {}).values()
+                ):
+                    raise NotImplementedError(
+                        f"The KV blocks of {name!r} on engine {meta.engine_id} "
+                        f"cannot be split into {n} units to pair with ours."
+                    )
+                if views is None:
+                    continue
                 meta.layer_meta_tensors[name] = {
                     component: (
-                        offset // split,
-                        (blocks, heads, tokens // split, channels),
-                        (stride // split, *strides),
+                        offset // n,
+                        (blocks, heads, tokens // n, channels),
+                        (block_len // n, *strides),
                     )
                     for component, (
                         offset,
                         (blocks, heads, tokens, channels),
-                        (stride, *strides),
+                        (_, *strides),
                     ) in views.items()
                 }
-        self._remote_block_splits[meta.engine_id] = split
+        meta.physical_blocks_per_group = [
+            num * splits.get(group, 1)
+            for group, num in enumerate(meta.physical_blocks_per_group)
+        ]
+        # The engine's token blocks, in units of its split ones.
+        meta.block_size //= math.gcd(meta.block_size, max(splits.values()))
+        logger.info(
+            "Transferring the blocks of cache groups of engine %s as units to "
+            "pair them with local blocks (group: units): %s.",
+            meta.engine_id,
+            splits,
+        )
 
     def add_remote_agent(
         self,
@@ -2117,8 +2192,11 @@ class NixlBaseConnectorWorker:
                 "KV cache groups on both sides."
             )
         # The push WRITE path is not validated with split remote blocks.
-        if self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
-            self._split_remote_blocks(nixl_agent_meta)
+        self._pair_block_units(
+            nixl_agent_meta,
+            remote_groups,
+            split=self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull",
+        )
         stage = self._add_remote_stage(
             nixl_agent_meta, pairs, remote_pp_rank, remote_pp_size
         )
@@ -2173,7 +2251,6 @@ class NixlBaseConnectorWorker:
         # remote:               | 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|
         # local origin:|          0|          1|          8|         12|
         # local mapped:| 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|13|14|15|
-        block_size_ratio = transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
         if not stage.byte_ranges:
             stage.byte_ranges = self._tp_byte_ranges(
                 nixl_agent_meta,
@@ -2192,7 +2269,6 @@ class NixlBaseConnectorWorker:
             nixl_agent_meta,
             remote_tp_rank,
             remote_agent_name,
-            block_size_ratio,
             stage,
         )
         return remote_agent_name
@@ -2393,23 +2469,36 @@ class NixlBaseConnectorWorker:
                             cache, indices, block_size_ratio
                         )
 
-            if sub_blocks_in_last:
-                last_block_id = block_ids[covered_blocks]
-                for cache in attn_caches:
-                    # Attention caches are [B, H, N, C]: tokens on dim 2.
-                    sub_block_tokens = cache.shape[2] // block_size_ratio
-                    zero_from = sub_blocks_in_last * sub_block_tokens
-                    cache[last_block_id, :, zero_from:].zero_()
-            if sub_blocks_in_head:
-                for cache in attn_caches:
-                    sub_block_tokens = cache.shape[2] // block_size_ratio
-                    zero_to = sub_blocks_in_head * sub_block_tokens
-                    cache[block_ids[head_blocks], :, :zero_to].zero_()
+            if sub_blocks_in_last or sub_blocks_in_head:
+                layer_names = self.kv_cache_config.transfer_groups[group].layer_names
+                for name, cache in zip(layer_names, attn_caches):
+                    units = self._received_units(name, cache, block_size_ratio)
+                    if sub_blocks_in_last:
+                        units[block_ids[covered_blocks], sub_blocks_in_last:].zero_()
+                    if sub_blocks_in_head:
+                        units[block_ids[head_blocks], :sub_blocks_in_head].zero_()
             if has_stale:
                 assert indices is not None
                 stale_ids = torch.cat((indices[:head_blocks], indices[first_stale:]))
                 for cache in attn_caches:
                     cache.index_fill_(0, stale_ids, 0)
+
+    def _received_units(
+        self, layer_name: str, cache: torch.Tensor, ratio: int
+    ) -> torch.Tensor:
+        """`[B, ratio, U]` bytes of each of the `ratio` units a block of the
+        layer receives as: the remote's (split) blocks, which may sit apart
+        in padded pages. A unit of several heads is not one run of bytes:
+        its tokens on dim 2 of `[B, H, N, C]`."""
+        if cache.ndim != 4 or cache.shape[1] != 1:
+            return cache.unflatten(2, (ratio, -1)).movedim(2, 1)
+        block = cache.view(torch.int8)
+        unit_len = self.block_len_per_layer[self._region_by_layer[layer_name]] // ratio
+        return block.as_strided(
+            (block.shape[0], ratio, unit_len),
+            (block.stride(0), unit_len, 1),
+            block.storage_offset(),
+        )
 
     def post_process_device_kv_on_receive_heterogeneous_attn(
         self, block_ids: list[int]
@@ -2535,18 +2624,17 @@ class NixlBaseConnectorWorker:
             # transfer clipped. _pair_blocks records the covered
             # sub-block range per request in meta.covered_sub_blocks.
             remote_info = self.transfer_topo.get_engine_info(meta.remote.engine_id)
-            block_size_ratio = self.transfer_topo.block_size_ratio(
-                remote_info.remote_block_size
-            )
+            ratios = [r for r, _ in self._block_units[meta.remote.engine_id]]
             hetero_ppl = (
                 remote_info.remote_physical_blocks_per_logical
                 != self._physical_blocks_per_logical_kv_block
             )
-            if block_size_ratio > 1 or self.enable_permute_local_kv or hetero_ppl:
+            if max(ratios) > 1 or self.enable_permute_local_kv or hetero_ppl:
                 remote_group_ids = self.remote_group_ids[meta.remote.engine_id]
                 for g, local_group in enumerate(meta.local_physical_block_ids):
                     if not local_group or _is_ssm_spec(self._group_spec_types[g]):
                         continue
+                    block_size_ratio = ratios[g]
                     # Range of remote-sized sub-blocks the transfer covered;
                     # everything outside it was clipped and must be zeroed.
                     covered_sub_blocks = (
@@ -2902,7 +2990,7 @@ class NixlBaseConnectorWorker:
         """
         assert self.transfer_topo is not None
         remote_info = self.transfer_topo.get_engine_info(engine_id)
-        ratio = self.transfer_topo.block_size_ratio(remote_info.remote_block_size)
+        ratio, unit_tokens = self._block_units[engine_id][group]
         per_block = self._physical_blocks_per_group[group] * ratio
         remote_per_block = self._remote_physical_blocks_per_group[engine_id][
             remote_group
@@ -2911,7 +2999,7 @@ class NixlBaseConnectorWorker:
         remote = np.asarray(remote_block_ids, dtype=np.int64)
         end = None
         if num_tokens is not None:
-            end = cdiv(num_tokens, remote_info.remote_block_size)
+            end = cdiv(num_tokens, unit_tokens)
         if num_computed_blocks is None:
             remote_dcp_size, remote_dcp_rank = 1, 0
             positions = np.arange(-len(local), 0) + round_up(end or 0, per_block)
@@ -3283,6 +3371,7 @@ class NixlBaseConnectorWorker:
         self.remote_group_ids.pop(engine_id, None)
         self._remote_physical_blocks_per_group.pop(engine_id, None)
         self._remote_block_splits.pop(engine_id, None)
+        self._block_units.pop(engine_id, None)
         self._push_senders.pop(engine_id, None)
         if self.transfer_topo is not None:
             self.transfer_topo.unregister_remote_engine(engine_id)

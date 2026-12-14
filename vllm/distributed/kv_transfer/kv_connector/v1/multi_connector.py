@@ -42,7 +42,6 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
-    from vllm.config.attention import HiSparseConfig
     from vllm.distributed.kv_events import KVCacheEvent
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
@@ -1151,22 +1150,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 f"All connectors must use the same layout."
             )
         return next(iter(layouts), None)
-
-    @classmethod
-    def get_peer_hisparse_config(
-        cls, vllm_config: "VllmConfig"
-    ) -> "HiSparseConfig | None":
-        configs = [
-            config
-            for connector_cls, temp_config in cls._get_connector_classes_and_configs(
-                vllm_config
-            )
-            if (config := connector_cls.get_peer_hisparse_config(temp_config))
-            is not None
-        ]
-        if len(configs) > 1:
-            raise ValueError("Only one connector may set decoder_hisparse_config.")
-        return next(iter(configs), None)
 
     @classmethod
     def build_kv_connector_stats(

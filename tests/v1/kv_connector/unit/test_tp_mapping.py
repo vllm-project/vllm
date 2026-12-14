@@ -125,6 +125,7 @@ def _worker(
     )
     worker.source_ranks = {}
     worker._remote_block_splits = {}
+    worker._block_units = {_ENGINE: [(1, 4)] * len(layers)}
     worker.kv_cache_layout = "LBHNC"
     worker.use_host_buffer = False
     worker._layer_views = {}
@@ -388,7 +389,7 @@ def _prep(worker: NixlConnectorWorker, remote_tp_size: int) -> _DescLists:
     stage.region_num_blocks = [8] * num_layers
     meta = _remote_meta(worker, remote_tp_size)
     for rank in range(remote_tp_size):
-        worker._prep_descs(meta, rank, "remote-agent", 1, stage)
+        worker._prep_descs(meta, rank, "remote-agent", stage)
     return worker.nixl_wrapper
 
 
