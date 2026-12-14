@@ -1518,12 +1518,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "False").lower()
         in ("true", "1")
     ),
-    # Naive DP dispatch to AITER's MXFP4 W4A4 fused MoE (gfx950): quantize each
-    # rank's hidden states to MXFP4 before the all-gather instead of letting
-    # the kernel quantize the gathered BF16 rows, so the gather moves about a
-    # quarter of the bytes. Same per-1x32 quantization, applied per row.
-    # Only for models that allow it (`FusedMoEConfig.allow_mxfp4_dispatch`,
-    # GLM-5.x). By default is disabled.
+    # Naive DP dispatch to AITER fused MoE that quantizes its activations to
+    # MXFP4 itself (gfx950: MXFP4 W4A4, or the DeepSeek-V4.1 a4w4 experts of
+    # VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4): quantize each rank's hidden states to
+    # MXFP4 before the all-gather instead of letting the kernel quantize the
+    # gathered BF16 rows, so the gather moves about a quarter of the bytes.
+    # Same per-1x32 quantization, applied per row. Only where the kernel takes
+    # MXFP4 input, by the gathered token count summed over the DP ranks:
+    # 129-2048 for W4A4, 513-131071 for the tuned DeepSeek-V4.1 a4w4 shapes.
+    # Only for models that allow it (`FusedMoEConfig.allow_mxfp4_dispatch`:
+    # GLM-5.x, DeepSeek-V4.1). By default is disabled.
     "VLLM_ROCM_USE_AITER_MOE_FP4_DISPATCH": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_MOE_FP4_DISPATCH", "False").lower()
         in ("true", "1")
