@@ -224,7 +224,7 @@ fn format_token(entry: &DecodedTokenLogprob, as_token_id: bool) -> String {
 fn position_top_logprobs_map(
     position: &DecodedPositionLogprobs,
     return_tokens_as_token_ids: bool,
-) -> IndexMap<String, f32> {
+) -> IndexMap<String, f64> {
     let mut map = IndexMap::with_capacity(position.entries.len());
     for entry in &position.entries {
         let logprob = clamp_logprob(entry.logprob);
@@ -280,8 +280,8 @@ fn token_bytes(token: &str) -> Vec<u8> {
     token.as_bytes().to_vec()
 }
 
-pub fn clamp_logprob(logprob: f32) -> f32 {
-    logprob.max(-9999.0)
+pub fn clamp_logprob(logprob: f32) -> f64 {
+    f64::from(logprob.max(-9999.0))
 }
 
 #[cfg(test)]
@@ -289,7 +289,7 @@ mod tests {
     use vllm_text::{DecodedLogprobs, DecodedPositionLogprobs, DecodedTokenLogprob};
 
     use super::{
-        decoded_logprobs_to_openai, decoded_logprobs_to_openai_chat,
+        clamp_logprob, decoded_logprobs_to_openai, decoded_logprobs_to_openai_chat,
         decoded_prompt_logprobs_to_openai, prompt_logprobs_to_maps,
     };
 
@@ -376,9 +376,12 @@ mod tests {
             let logprobs = decoded_logprobs_to_openai(&logprobs, 0, as_token_ids).unwrap();
             serde_json::to_string(&logprobs.top_logprobs).unwrap()
         };
-        expect_test::expect![[r#"[{"C":-2.0,"A":-0.1,"B":-1.0}]"#]].assert_eq(&top_logprobs(false));
-        expect_test::expect![[r#"[{"token_id:3":-2.0,"token_id:1":-0.1,"token_id:2":-1.0}]"#]]
-            .assert_eq(&top_logprobs(true));
+        expect_test::expect![[r#"[{"C":-2.0,"A":-0.10000000149011612,"B":-1.0}]"#]]
+            .assert_eq(&top_logprobs(false));
+        expect_test::expect![[
+            r#"[{"token_id:3":-2.0,"token_id:1":-0.10000000149011612,"token_id:2":-1.0}]"#
+        ]]
+        .assert_eq(&top_logprobs(true));
     }
 
     /// Byte fragments: sampled `C` (rank 3), `A` and `B` all decode to the same
@@ -407,11 +410,10 @@ mod tests {
             let logprobs = decoded_logprobs_to_openai(&logprobs, 0, as_token_ids).unwrap();
             serde_json::to_string(&logprobs.top_logprobs).unwrap()
         };
-        expect_test::expect![[r#"[{"":-0.1,"D":-3.0}]"#]].assert_eq(&top_logprobs(false));
+        expect_test::expect![[r#"[{"":-0.10000000149011612,"D":-3.0}]"#]]
+            .assert_eq(&top_logprobs(false));
         // Token IDs keep the candidates apart.
-        expect_test::expect![[
-            r#"[{"token_id:3":-2.0,"token_id:1":-0.1,"token_id:2":-1.0,"token_id:4":-3.0}]"#
-        ]]
+        expect_test::expect![[r#"[{"token_id:3":-2.0,"token_id:1":-0.10000000149011612,"token_id:2":-1.0,"token_id:4":-3.0}]"#]]
         .assert_eq(&top_logprobs(true));
     }
 
@@ -432,7 +434,7 @@ mod tests {
             logprobs.top_logprobs[0].as_ref().unwrap()[""],
             logprobs.token_logprobs[0].unwrap()
         );
-        expect_test::expect![[r#"[{"":-0.1,"C":-2.0}]"#]]
+        expect_test::expect![[r#"[{"":-0.10000000149011612,"C":-2.0}]"#]]
             .assert_eq(&serde_json::to_string(&logprobs.top_logprobs).unwrap());
     }
 
@@ -445,7 +447,7 @@ mod tests {
         };
 
         let logprobs = decoded_prompt_logprobs_to_openai(&prompt_logprobs, 0, false).unwrap();
-        expect_test::expect![[r#"[null,{"":-0.1,"D":-3.0}]"#]]
+        expect_test::expect![[r#"[null,{"":-0.10000000149011612,"D":-3.0}]"#]]
             .assert_eq(&serde_json::to_string(&logprobs.top_logprobs).unwrap());
     }
 
@@ -528,5 +530,25 @@ mod tests {
               ]
             }"#]]
         .assert_eq(&json);
+    }
+
+    /// Python reads fp32 logprobs into Python floats and writes those
+    /// (pydantic and `json.dumps` agree on the digits); the shortest fp32
+    /// decimals would read back as other float64s.
+    #[test]
+    fn clamped_logprobs_serialize_as_python_writes_them() {
+        for (logprob, python) in [
+            (-1.155_732_9_f32, "-1.1557328701019287"),
+            (-0.000_160_323_65, "-0.00016032364510465413"),
+            (-2.384_185_5e-7, "-2.3841855067985307e-7"),
+            (-12.947_056, "-12.94705581665039"),
+            (0.0, "0.0"),
+            (f32::NEG_INFINITY, "-9999.0"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&clamp_logprob(logprob)).unwrap(),
+                python
+            );
+        }
     }
 }

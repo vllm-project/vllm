@@ -33,36 +33,6 @@ async fn call_messages(app: &axum::Router, body: serde_json::Value) -> Response 
         .unwrap()
 }
 
-async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
-    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
-    fs::write(
-        dir.path().join("tokenizer_config.json"),
-        json!({
-            "chat_template": chat_template
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
-        .await
-        .unwrap();
-    Arc::new(
-        vllm_chat::HfChatBackend::from_resolved_model_files(
-            files,
-            "test-model".into(),
-            vllm_chat::LoadModelBackendsOptions {
-                language_model_only: true,
-                ..Default::default()
-            },
-            Arc::new(fake_chat_tokenizer()),
-            &crate::builtin_registry(),
-        )
-        .unwrap(),
-    )
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn invalid_requests_use_the_messages_error_envelope() {
@@ -472,15 +442,6 @@ async fn assistant_prefix_is_counted_without_echoing_it_in_the_response() {
     );
 }
 
-const REASONING_TEMPLATE: &str = concat!(
-    "{{ prompt_prefix | default('') }}",
-    "{{ reasoning_effort | default('unset') }}|",
-    "{% if enable_thinking is defined %}{{ enable_thinking | tojson }}{% else %}unset{% endif %}|",
-    "{% for message in messages %}{{ message.role }}:{{ message.reasoning or '' }}:{{ message.content }};",
-    "{% for call in message.tool_calls %}{{ call.function.name }}({{ call.id }});{% endfor %}",
-    "{% if message.tool_call_id %}{{ message.tool_call_id }};{% endif %}{% endfor %}",
-);
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn count_and_generation_render_the_same_reasoning_and_tool_history() {
@@ -571,6 +532,81 @@ async fn messages_render_matches_the_prompt_messages_prefills() {
     let (status, response) = post_json(&mut app, "/v1/messages", served_body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     engine_task.finish().await;
+}
+
+/// A final assistant turn that calls a tool is closed history, so its calls stay
+/// in the prompt; only a turn with text alone is continued as a prefill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_render_keeps_tool_calls_of_a_final_assistant_turn() {
+    let backend = hf_chat_backend(REASONING_TEMPLATE).await;
+    let mut render_app = build_render_router(Arc::new(RenderState {
+        model: "backend-model".to_string(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
+        max_model_len: None,
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        chat: ChatRequestProcessor::new(backend, None, None),
+        lora_modules: Vec::new(),
+    }));
+    for (assistant, expected) in [
+        (
+            json!([{"type": "text", "text": "Checking."},
+                {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}}]),
+            "unset|unset|user::Weather?;assistant::Checking.;get_weather(call_1);",
+        ),
+        (
+            json!([{"type": "text", "text": "Checking."}]),
+            "unset|unset|user::Weather?;assistant::Checking.",
+        ),
+    ] {
+        let body = json!({"model": "render-model", "max_tokens": 64,
+            "tools": [weather_tool()], "tool_choice": {"type": "none"},
+            "messages": [{"role": "user", "content": "Weather?"},
+                {"role": "assistant", "content": assistant}]});
+        let (status, rendered) = post_json(&mut render_app, "/v1/messages/render", body).await;
+        assert_eq!(status, StatusCode::OK, "{rendered}");
+        let rendered_ids: Vec<u32> = serde_json::from_value(rendered["token_ids"].clone()).unwrap();
+        assert_eq!(rendered_ids, token_ids(expected), "{expected}");
+    }
+}
+
+#[tokio::test]
+async fn messages_render_forwards_stop_sequences() {
+    let mut render_app = test_render_app();
+
+    let (status, rendered) = post_json(
+        &mut render_app,
+        "/v1/messages/render",
+        json!({
+            "model": "render-model",
+            "max_tokens": 64,
+            "stop_sequences": ["END", "STOP"],
+            "messages": [{"role": "user", "content": "Hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    assert_eq!(rendered["sampling_params"]["stop"], json!(["END", "STOP"]));
+
+    let (status, empty_rendered) = post_json(
+        &mut render_app,
+        "/v1/messages/render",
+        json!({
+            "model": "render-model",
+            "max_tokens": 64,
+            "stop_sequences": [],
+            "messages": [{"role": "user", "content": "Hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty_rendered}");
+    assert!(
+        empty_rendered["sampling_params"]
+            .as_object()
+            .expect("sampling_params object")
+            .get("stop")
+            .is_none()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -877,6 +913,70 @@ async fn truncated_tool_calls_preserve_ids_and_stop_reason() {
             );
         }
     }
+}
+
+const KIMI_OUTPUT_WITH_TWO_TOOL_CALLS: &str = concat!(
+    "<|tool_calls_section_begin|>",
+    "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>",
+    r#"{"city":"Paris"}"#,
+    "<|tool_call_end|>",
+    "<|tool_call_begin|>functions.get_weather:1<|tool_call_argument_begin|>",
+    r#"{"city":"Rome"}"#,
+    "<|tool_call_end|>",
+    "<|tool_calls_section_end|>",
+);
+
+/// Like Python, which declares `disable_parallel_tool_use` as `bool | None`,
+/// an explicit `null` means the same as omitting it: parallel tool calls stay
+/// allowed. Only `true` limits the response to one tool call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_treat_null_disable_parallel_tool_use_as_omitted() {
+    for (disable_parallel_tool_use, expected_tool_calls) in [
+        (None, 2),
+        (Some(json!(null)), 2),
+        (Some(json!(false)), 2),
+        (Some(json!(true)), 1),
+    ] {
+        let (mut app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("moonshotai/Kimi-K2.5")),
+            vec![(
+                token_ids(KIMI_OUTPUT_WITH_TWO_TOOL_CALLS),
+                Some(EngineCoreFinishReason::Stop),
+            )],
+        )
+        .await;
+        let mut body = messages_request();
+        body["tools"] = json!([weather_tool()]);
+        body["tool_choice"] = json!({"type": "auto"});
+        if let Some(value) = disable_parallel_tool_use.clone() {
+            body["tool_choice"]["disable_parallel_tool_use"] = value;
+        }
+        let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{disable_parallel_tool_use:?}: {response}"
+        );
+        engine_task.await.unwrap();
+        let tool_calls = response["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|block| block["type"] == "tool_use")
+            .count();
+        assert_eq!(
+            tool_calls, expected_tool_calls,
+            "{disable_parallel_tool_use:?}: {response}"
+        );
+    }
+
+    let (mut app, _engine_task) = test_app().await;
+    let mut body = messages_request();
+    body["tools"] = json!([weather_tool()]);
+    body["tool_choice"] = json!({"type": "auto", "disable_parallel_tool_use": null});
+    let (status, response) = post_json(&mut app, "/v1/messages/count_tokens", body).await;
+    assert_eq!(status, StatusCode::OK, "count_tokens null: {response}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

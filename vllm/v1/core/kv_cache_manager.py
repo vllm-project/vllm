@@ -220,7 +220,9 @@ class KVCacheManager:
         self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
         self.kv_cache_event_metadata = tuple(
             (
-                get_kv_cache_kind(group.manager_config, group.distinct_specs).value,
+                get_kv_cache_kind(
+                    group.manager_config, group.kv_cache_specs.values()
+                ).value,
                 getattr(group.manager_config.params, "sliding_window", None),
             )
             for group in kv_cache_config.kv_cache_groups
@@ -577,6 +579,10 @@ class KVCacheManager:
         num_local_computed_tokens = (
             request.num_computed_tokens + num_new_computed_tokens
         )
+        if num_new_computed_tokens > 0 and self.coordinator.has_unmaterialized_hit(
+            new_computed_block_list, num_local_computed_tokens
+        ):
+            return None
         total_computed_tokens = min(
             num_local_computed_tokens + num_external_computed_tokens,
             self.max_model_len,
@@ -860,7 +866,8 @@ class KVCacheManager:
         clipped_block_ids: list[list[int]] = []
         for group, ids in zip(self.kv_cache_config.kv_cache_groups, block_ids):
             is_attention = all(
-                isinstance(spec, AttentionSpec) for spec in group.distinct_specs
+                isinstance(spec, AttentionSpec)
+                for spec in group.kv_cache_specs.values()
             )
             if not is_attention or issubclass(group.manager_cls, CrossAttentionManager):
                 clipped_block_ids.append(ids)
@@ -1066,3 +1073,7 @@ class KVCacheManager:
     def new_step_starts(self) -> None:
         """Notify the coordinator that a new step is starting."""
         self.coordinator.new_step_starts()
+
+    def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
+        """Whether any group must wait a step to take this prefix-cache hit."""
+        return self.coordinator.defers_hit(new_computed_blocks.blocks)

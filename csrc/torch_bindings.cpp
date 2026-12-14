@@ -542,8 +542,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "int head_dim, float eps, Tensor? cos_sin_cache, int rotary_dim, "
       "Tensor? slot_mapping, Tensor!? kv_cache, int block_size, "
       "str kv_cache_dtype, Tensor? k_scale=None, Tensor? v_scale=None, "
-      "Tensor!? q_fp8_out=None, Tensor? q_scale=None) "
-      "-> ()");
+      "Tensor!? q_fp8_out=None, Tensor? q_scale=None, "
+      "Tensor? q_weight=None, Tensor? k_weight=None) -> ()");
 
   // Horizontally-fused MiniMax-M3 QK-norm + partial NeoX RoPE + KV-insert.
   ops.def(
@@ -809,15 +809,6 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor! scale, Tensor? scale_ub) -> "
       "()");
 
-  // Quantized GEMM for GPTQ.
-  // Note: even though the C++ inferred schema is correct for this op, it seems
-  // to prevent the meta function registry.
-  ops.def(
-      "gptq_gemm(Tensor a, Tensor b_q_weight, Tensor b_gptq_qzeros, "
-      "Tensor b_gptq_scales, bool use_exllama, bool "
-      "use_v2_format, int bit) "
-      "-> Tensor");
-
   // Post processing for GPTQ.
   ops.def("gptq_shuffle(Tensor! q_weight, int bit) -> ()");
 
@@ -1031,7 +1022,6 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
            TORCH_BOX(&dynamic_per_token_scaled_fp8_quant));
 
   // GPTQ kernels
-  ops.impl("gptq_gemm", TORCH_BOX(&gptq_gemm));
   ops.impl("gptq_shuffle", TORCH_BOX(&gptq_shuffle));
 #ifndef USE_ROCM
   ops.impl("gdn_prefill_conv", TORCH_BOX(&gdn_prefill_conv));
@@ -1133,20 +1123,20 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                 Tensor! device_global_indices,"
       "                 Tensor! lru_slots,"
       "                 Tensor? request_state_indices,"
-      "                 int region_stride,"
+      "                 int hot_buffer_stride,"
       "                 int max_union_rows,"
       "                 Tensor(a!)? stats=None,"
       "                 Tensor(b!)? attention_indices=None,"
       "                 int attention_block_stride=0,"
       "                 Tensor? request_ids=None,"
-      "                 Tensor? source_block_table=None,"
-      "                 int source_block_size=0,"
+      "                 Tensor? host_block_table=None,"
+      "                 int host_block_size=0,"
       "                 Tensor(c!)? valid_counts=None,"
       "                 Tensor(d!)? swap_host_physical_rows=None,"
       "                 Tensor(e!)? swap_device_physical_rows=None,"
       "                 Tensor(f!)? swap_counts=None,"
-      "                 Tensor? resident_block_table=None,"
-      "                 int resident_block_size=0,"
+      "                 Tensor? device_block_table=None,"
+      "                 int device_block_size=0,"
       "                 Tensor? num_valid_rows=None) -> ()");
 
   ops.def(
@@ -1155,7 +1145,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                                   Tensor req_id_per_token,"
       "                                   Tensor written_slots,"
       "                                   int num_state_rows,"
-      "                                   int region_stride) -> ()");
+      "                                   int hot_buffer_stride) -> ()");
 
   ops.def(
       "hisparse_gather_plan(Tensor host_cache,"
