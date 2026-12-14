@@ -577,6 +577,19 @@ adapt both stacked expert weights. Use BF16 adapter factors with the Hopper Marl
 Both the Triton and Marlin backends apply the updates
 before the per-expert RMSNorm and subsequent router-weighted sum.
 
+For BF16 Muse Spark on Hopper, the Python API also provides an experimental
+merge-order path for FP32 expert adapters. Set `lora_dtype=torch.float32`,
+`lora_target_modules=["experts"]`, `max_loras=1`, `max_lora_rank=8`, and
+`enforce_eager=True` with tensor parallel size 1 or 2. To distribute the
+experts at TP2, set `enable_expert_parallel=True` with linear placement
+and an even number of experts. Use the native 3D adapter format
+(leave `enable_mixed_moe_lora_format=False`). Each rank reads weights and adapter factors
+for its own experts. Each weight tile computes the FP32 low-rank update, rounds it to
+BF16, adds it to the base weight in BF16, and then computes the projection.
+This preserves per-request adapter selection without storing a merged copy
+of every expert. Numerical comparisons used a rank-8 adapter with unit
+scaling. Latency depends on the expert dimensions and batch shape.
+
 Hopper also supports BF16 adapters on Muse Spark routed experts quantized
 online with `quantization="online"` and
 `quantization_config={"moe": "fp8_per_channel"}`. This uses Triton W8A8

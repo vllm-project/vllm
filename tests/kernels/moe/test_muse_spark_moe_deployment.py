@@ -14,6 +14,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.models.muse_spark.nvidia.muse_moe_runner import (
     MuseSparkMoEConfig,
+    MuseSparkUnquantizedFusedMoE,
     _validate_quantized_route_major_deployment,
     _validate_route_major_deployment,
     needs_pre_norm_all_reduce,
@@ -149,3 +150,31 @@ def test_quantized_expert_lora_dtype(factor_dtype, monkeypatch):
         else:
             with pytest.raises(NotImplementedError, match="requires BF16 adapters"):
                 _validate_quantized_route_major_deployment(moe)
+
+
+@pytest.mark.parametrize(
+    ("base_dtype", "mixed", "reason"),
+    [
+        (torch.float16, False, "BF16 base activations"),
+        (torch.bfloat16, True, "native 3D"),
+    ],
+)
+def test_fp32_expert_lora_rejects_unsupported_backend_inputs(
+    base_dtype, mixed, reason, monkeypatch
+):
+    from vllm.platforms import current_platform
+
+    config = VllmConfig()
+    config.lora_config = LoRAConfig(
+        lora_dtype=torch.float32,
+        target_modules=["experts"],
+        enable_mixed_moe_lora_format=mixed,
+    )
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda cap: cap == 90
+    )
+    with set_current_vllm_config(config):
+        moe = _moe_config(is_lora_enabled=True)
+        moe.in_dtype = base_dtype
+        with pytest.raises(ValueError, match=reason):
+            MuseSparkUnquantizedFusedMoE(moe)
