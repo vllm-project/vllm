@@ -5,7 +5,7 @@ meta:
   provider: "Qwen"
   description: "Qwen4 multimodal MoE (35B with 3B active, plus 20B N-gram embeddings and 2B MTP) with a native NVFP4 KV cache, built-in MTP and a 1M-token context window"
   date_added: 2026-12-04
-  date_updated: 2026-12-08
+  date_updated: 2026-12-10
   tasks:
     - multimodal
     - text
@@ -16,6 +16,7 @@ meta:
     mi355x: bf16
     m890: bf16
     810e: bf16
+    bw1100: w8a8
   hardware:
     b300: verified
     b200: verified
@@ -28,6 +29,7 @@ meta:
     mi355x: verified
     m890: verified
     810e: verified
+    bw1100: verified
   related_recipes:
     - "Qwen/Qwen3.8-Flash-Next"
     - "Qwen/Qwen3.6-35B-A3B"
@@ -86,6 +88,10 @@ features:
         args:
           - "--speculative-config"
           - '{"method":"mtp","num_speculative_tokens":3}'
+      bw1100:
+        args:
+          - "--speculative-config"
+          - '{"method":"mtp","num_speculative_tokens":2,"index_share_for_mtp_iteration":true}'
   text_only:
     description: "Skip the vision encoder for text-only workloads and leave more memory for KV cache"
     args:
@@ -154,6 +160,54 @@ variants:
           pip: false
           docker:
             vllm_version: "0.34.0"
+  w8a8:
+    model_id: "hygon/Qwen4-35B-A3B-channel-w8a8-slimquant"
+    hub: modelscope
+    precision: int8
+    label: "W8A8 (HYGON)"
+    # GPU tensors: 59,828,309,496 - 21,120,473,088 host bytes; x 1.2, rounded up.
+    vram_minimum_gb: 47
+    description: "Hygon SlimQuant W8A8 checkpoint on ModelScope with host-resident INT8 N-gram tables"
+    supported_hardware: [bw1100]
+    supported_frontends: [python]
+    tp: 1
+    hardware_overrides:
+      bw1100:
+        docker_image: "harbor.sourcefind.cn:5443/hcu/admin/base/custom:vllm0.33.0-dtk2610-qwen4-35b-a3b-channel-w8a8-slimquant-1210"
+        docker_entrypoint: vllm
+        docker_serve_command: serve
+        docker_run:
+          detach: true
+        install:
+          pip: false
+          docker:
+            vllm_version: "0.33.0"
+            note: "Official HCU/DTK 2610 release image with vLLM 0.33.0 and the HCU plugin."
+        extra_args:
+          - "--tokenizer-mode"
+          - "qwen4"
+          - "--worker-extension-cls"
+          - "hcu_vllm_das.qwen4.worker_quant_audit.QuantizationAuditWorker"
+          - "--gpu-memory-utilization"
+          - "0.85"
+          - "--max-num-batched-tokens"
+          - "8192"
+          - "--max-num-seqs"
+          - "128"
+          - "--safetensors-load-strategy"
+          - "eager"
+          - "--kv-cache-dtype"
+          - "fp8_e4m3"
+          - "--attention-config.indexer_kv_dtype"
+          - "fp8"
+          - "--attention-backend"
+          - "FLASH_ATTN"
+          - "--moe-backend"
+          - "aiter"
+        extra_env:
+          GPU_MAX_HW_QUEUES: "4"
+          PYTORCH_ALLOC_CONF: "pinned_max_round_threshold_mb:1024"
+
 default_strategy: single_node_tp
 
 compatible_strategies:
@@ -200,6 +254,17 @@ hardware_overrides:
       - "--monokernel"
     extra_env:
       VLLM_ROCM_USE_AITER: "1"
+
+notes:
+  - title: "BW1100 device and host memory"
+    when: { hardware: [bw1100], variants: [w8a8] }
+    body: |
+      The profile has 96 GB VRAM with a GPU memory utilization target of
+      0.85. INT8 N-gram weights require a 19.07 GiB pinned host allocation,
+      approximately 0.60 GiB of scales, and additional loading/runtime
+      headroom. Unlimited memlock and the pinned allocator setting are
+      included in the Docker command. The 47 GB weight-size hint does not
+      include KV cache, graphs or runtime workspaces.
 
 troubleshooting:
   - title: "engine input registration timed out after 600s"
@@ -252,15 +317,16 @@ guide: |
   ## Prerequisites
 
   - **Hardware:** one NVIDIA GPU, such as H200 or datacenter Blackwell (B200,
-    B300, GB200, GB300), one AMD MI350X or MI355X, one Zhenwu M890 PPU, or two Zhenwu
-    810E PPUs (TP2 with expert parallelism); H100 and DGX Spark (GB10) fit
+    B300, GB200, GB300), one AMD MI350X or MI355X, one Hygon BW1100 HCU
+    (96 GB, W8A8), one Zhenwu M890 PPU, or two Zhenwu 810E PPUs
+    (TP2 with expert parallelism); H100 and DGX Spark (GB10) fit
     the FP8 checkpoint.
     GPU-resident weights take 39.7 GB (FP8) or 72.7 GB (BF16).
   - **Host memory:** 20.5 GB (FP8) or 41 GB (BF16) for the N-gram table, which
     is offloaded to host RAM by default, plus runtime headroom.
   - **vLLM:** the `vllm/vllm-openai:qwen4` Docker image or a nightly wheel
-    on NVIDIA, `vllm/vllm-openai-rocm:qwen4` on AMD MI350X and MI355X, and
-    the Zhenwu PPU image on M890 and 810E.
+    on NVIDIA, `vllm/vllm-openai-rocm:qwen4` on AMD MI350X and MI355X,
+    the Hygon HCU image on BW1100, and the Zhenwu PPU image on M890 and 810E.
 
   ## Serving notes
 
@@ -268,8 +334,8 @@ guide: |
     cache allows and otherwise lowers it to fit (logged at startup); pass an
     explicit `--max-model-len` to pin a limit.
   - **Features:** tool calling and reasoning use the `qwen4` parsers on both
-    the Rust and Python frontends; MTP drafts 3 tokens; enable **Text only**
-    to skip the vision encoder for text-only workloads.
+    the Rust and Python frontends; MTP supports 3 draft tokens; enable
+    **Text only** to skip the vision encoder for text-only workloads.
   - **Startup speed:** on NVIDIA, `--disable-flashinfer-autotune` speeds up
     startup; remove it for the best prefill speed.
   - **DGX Spark (GB10):** the NVFP4 K/V cache needs a nightly build, so the
@@ -290,6 +356,7 @@ guide: |
     path, so it stays on for every workload.
   - **Zhenwu:** M890 (TP1) serves BF16 and FP8 on the Zhenwu PPU image.
     810E (TP2 with expert parallelism) offers BF16 only.
+  - **Hygon:** BW1100 (TP1) serves W8A8 on the HCU/DTK image.
 
   ## Client usage
 
@@ -321,3 +388,5 @@ guide: |
 
   - [Qwen4-35B-A3B model card](https://huggingface.co/Qwen/Qwen4-35B-A3B)
   - [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)
+  - [Hygon SlimQuant W8A8 checkpoint (ModelScope)](https://www.modelscope.cn/models/hygon/Qwen4-35B-A3B-channel-w8a8-slimquant)
+  - [HCU plugin source](https://github.com/guanyu1998/vllm-plugin-das)
