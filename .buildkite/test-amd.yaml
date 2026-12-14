@@ -1082,7 +1082,10 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - csrc/
+  - tests/evals/gsm8k/
   - vllm/model_executor/layers/quantization
+  - vllm/model_executor/kernels/linear/
+  - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/models/
   - vllm/model_executor/model_loader/
   - vllm/v1/attention/backends/
