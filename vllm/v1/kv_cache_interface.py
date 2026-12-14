@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import IntEnum, StrEnum, unique
@@ -11,6 +12,7 @@ from fractions import Fraction
 from functools import cached_property
 from itertools import product
 from math import prod
+from operator import attrgetter
 from typing import TYPE_CHECKING, NamedTuple, Self
 
 import torch
@@ -1151,9 +1153,9 @@ class KVCachePlacement:
     allocations, by the block IDs the scheduler allocates."""
 
     segments: tuple[KVCacheRegion, ...]
-    """The allocations as runs of whole block slots (`length == block_stride`),
-    by pool and offset. A segment holds every block of its pool once, and each
-    layer region lies in one segment's slots."""
+    """The allocations as disjoint runs of whole block slots
+    (`length == block_stride`), by pool and offset. A segment holds every block
+    of its pool once, and each layer region lies in one segment's slots."""
 
     layers: dict[str, tuple[KVCacheRegion, ...]]
     """Each layer's page, as one region per gapless byte run: one unless the
@@ -1162,13 +1164,9 @@ class KVCachePlacement:
 
     def segment_of(self, region: KVCacheRegion) -> KVCacheRegion:
         """The segment whose block slots hold `region`."""
-        return next(
-            segment
-            for segment in self.segments
-            if segment.pool == region.pool
-            and segment.block_stride == region.block_stride
-            and 0 <= region.offset - segment.offset < segment.block_stride
-        )
+        pool_offset = attrgetter("pool", "offset")
+        i = bisect_right(self.segments, pool_offset(region), key=pool_offset)
+        return self.segments[i - 1]
 
 
 def get_kv_cache_placement(
