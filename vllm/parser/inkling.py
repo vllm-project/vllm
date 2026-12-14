@@ -248,6 +248,7 @@ def inkling_config() -> ParserEngineConfig:
         transitions=transitions,
         arg_converter=_inkling_arg_converter,
         arg_value_extender=_inkling_arg_value_extender,
+        arg_member_key="args",
         stream_arg_deltas=True,
         tool_args_json=True,
         strip_trailing_reasoning_whitespace=True,
