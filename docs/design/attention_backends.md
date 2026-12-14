@@ -186,6 +186,22 @@ GPUs. b12x ships with FlashInfer (`flashinfer-python>=0.7.2`). Select it with:
 vllm serve <model> --attention-backend b12x
 ```
 
+### ROCM_AITER_UNIFIED_ATTN long prefill
+
+On gfx950, the ROCm AITER unified backend can run causal long prefill with
+AITER FlashAttention on full-attention layers with head size 128 and per-tensor
+E4M3 FP8 KV. The threshold is **8,192 query tokens per request in the current
+step** for one local KV head, or **6,144** for two or more. Long requests must
+form a suffix of the batch. Shorter requests in the same batch use paged
+unified attention.
+
+With `--attention-config '{"disable_flashinfer_q_quantization":true}'`, this
+backend preserves BF16 queries for BF16 models. Long prefills gather each
+request's KV pages up to its available CPU length bound and dequantize them
+for BF16 FlashAttention. FP8 queries use AITER's per-tensor FP8 FlashAttention.
+Sliding-window layers, adaptive verification and full graph replay use paged
+unified attention.
+
 ### ROCM_AITER_FA GQA decode kernel
 
 On ROCm gfx950 (MI355X), `ROCM_AITER_FA` runs decode and speculative-decode verify

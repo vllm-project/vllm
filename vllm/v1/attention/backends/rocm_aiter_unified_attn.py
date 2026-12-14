@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with PagedAttention and Triton prefix prefill."""
 
+from dataclasses import dataclass
 from typing import ClassVar
 
 import torch
@@ -15,7 +16,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8StaticTensorSym,
 )
-from vllm.platforms.rocm import on_gfx1250
+from vllm.platforms.rocm import on_gfx950, on_gfx1250
 from vllm.v1.attention.backend import (
     AttentionLayer,
     AttentionType,
@@ -48,9 +49,73 @@ def _kv_connector_enabled() -> bool:
     return kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance
 
 
+@dataclass(kw_only=True)
+class RocmAiterUnifiedAttentionMetadata(RocmAttentionMetadata):
+    long_prefill_first_req: int
+    long_prefill_starts: list[int]
+    head_max_query_len: int
+    long_prefill_kv_upper_bounds: list[int]
+
+
 class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
     # Step-dependent fields reference persistent input buffers directly.
     supports_draft_decode_metadata_update = True
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> RocmAttentionMetadata:
+        meta = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        if meta.max_query_len < 6144 or fast_build:
+            return meta
+        # Adaptive verification redistributes query boundaries on device.
+        speculative = self.vllm_config.speculative_config
+        if speculative is not None and speculative.enable_adaptive_verification:
+            return meta
+        spec = self.kv_cache_spec
+        if (
+            meta.causal is not True
+            or not on_gfx950()
+            or not isinstance(spec, AttentionSpec)
+            or spec.kv_quant_mode != KVQuantMode.FP8_PER_TENSOR
+            or spec.head_size != 128
+            or spec.head_size_v != spec.head_size
+            or common_attn_metadata.dcp_local_seq_lens is not None
+        ):
+            return meta
+        threshold = 6144 if spec.num_kv_heads >= 2 else 8192
+        if meta.max_query_len < threshold:
+            return meta
+
+        num_reqs = common_attn_metadata.num_reqs
+        starts = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1].tolist()
+        if starts[-1] != meta.num_actual_tokens:
+            return meta
+        lengths = [end - start for start, end in zip(starts, starts[1:])]
+        first = num_reqs
+        while first and lengths[first - 1] >= threshold:
+            first -= 1
+        head_max = max(lengths[:first], default=0)
+        if first == num_reqs or head_max >= threshold:
+            return meta
+        # Only active pages in each block-table row are initialized. The CPU
+        # sequence-length bound is exact for prefill rows.
+        bounds = common_attn_metadata.seq_lens_cpu_upper_bound
+        if bounds is None or not bounds.is_cpu or len(bounds) < num_reqs:
+            return meta
+        kv_lens = bounds[first:num_reqs].tolist()
+        max_kv = min(meta.max_seq_len, meta.block_table.shape[1] * self.block_size)
+        if any(not q <= kv <= max_kv for q, kv in zip(lengths[first:], kv_lens)):
+            return meta
+        return RocmAiterUnifiedAttentionMetadata(
+            **vars(meta),
+            long_prefill_first_req=first,
+            long_prefill_starts=starts[first:],
+            head_max_query_len=head_max,
+            long_prefill_kv_upper_bounds=kv_lens,
+        )
 
     def update_draft_decode_metadata(self, _metadata: RocmAttentionMetadata) -> None:
         pass
@@ -58,7 +123,8 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
     ) -> RocmAttentionMetadata:
-        attn_metadata = self.build(0, common_attn_metadata)
+        # The long-prefill slices depend on host lengths that change at replay.
+        attn_metadata = super().build(0, common_attn_metadata)
         # Avoid capturing the real maximum sequence length while preserving
         # query_start_loc, which unified attention consumes during replay.
         attn_metadata.seq_lens.fill_(1)
@@ -202,8 +268,11 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         from vllm.platforms.rocm import on_gfx11
 
         self.unified_attention = unified_attention
-        # RDNA3 has no low precision MMA, preserve query precision
-        self.supports_quant_query_input = not on_gfx11()
+        config = get_current_vllm_config_or_none()
+        self.supports_quant_query_input = not on_gfx11() and not (
+            config is not None
+            and config.attention_config.disable_flashinfer_q_quantization
+        )
 
         # Layout flag: must mirror get_kv_cache_shape, which is attn_type
         # agnostic because the allocation is shared across layers.
@@ -213,6 +282,17 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         # Kernel flag: the shuffled reader/writer is causal decoder only.
         self._use_shuffle_kv = (
             self._shuffle_kv_layout and self.attn_type != AttentionType.ENCODER_DECODER
+        )
+        self._use_long_prefill = (
+            on_gfx950()
+            and attn_type == AttentionType.DECODER
+            and head_size == 128
+            and kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and self.sliding_window == (-1, -1)
+            and sinks is None
+            and alibi_slopes is None
+            and not logits_soft_cap
+            and not self._shuffle_kv_layout
         )
 
     def _split_kv_cache(
@@ -232,6 +312,60 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         kc = key_cache.reshape(nb, nkv, hd // x, bs, x)
         vc = value_cache.reshape(nb, nkv, bs // x, hd, x)
         return kc, vc
+
+    def _flash_long_prefills(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        meta: RocmAiterUnifiedAttentionMetadata,
+    ) -> None:
+        from aiter import flash_attn_varlen_fp8_pertensor_func, flash_attn_varlen_func
+
+        starts = meta.long_prefill_starts
+        block_size = key_cache.shape[1]
+        fp8_q = query.dtype == self.fp8_dtype
+        for i, (start, end) in enumerate(zip(starts, starts[1:])):
+            req = meta.long_prefill_first_req + i
+            kv_len = meta.long_prefill_kv_upper_bounds[i]
+            num_blocks = (kv_len + block_size - 1) // block_size
+            blocks = meta.block_table[req, :num_blocks].long()
+            k = key_cache.index_select(0, blocks).flatten(0, 1)
+            v = value_cache.index_select(0, blocks).flatten(0, 1)
+            cu_q = meta.query_start_loc[req : req + 2] - start
+            cu_k = torch.nn.functional.pad(meta.seq_lens[req : req + 1], (1, 0))
+            if fp8_q:
+                result = flash_attn_varlen_fp8_pertensor_func(
+                    query[start:end],
+                    k,
+                    v,
+                    layer._q_scale.reshape(1),
+                    layer._k_scale.reshape(1),
+                    layer._v_scale.reshape(1),
+                    cu_q,
+                    cu_k,
+                    end - start,
+                    meta.max_seq_len,
+                    causal=True,
+                    softmax_scale=self.scale,
+                )
+            else:
+                k = k.to(torch.bfloat16).mul_(layer._k_scale.to(torch.bfloat16))
+                v = v.to(torch.bfloat16).mul_(layer._v_scale.to(torch.bfloat16))
+                result = flash_attn_varlen_func(
+                    query[start:end],
+                    k,
+                    v,
+                    cu_q,
+                    cu_k,
+                    end - start,
+                    meta.max_seq_len,
+                    causal=True,
+                    softmax_scale=self.scale,
+                )
+            output[start:end].copy_(result)
 
     def forward(
         self,
@@ -313,6 +447,27 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         max_seqlen_q = attn_metadata.max_query_len
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
+
+        if (
+            isinstance(attn_metadata, RocmAiterUnifiedAttentionMetadata)
+            and self._use_long_prefill
+            and output_scale is None
+            and output.dtype == torch.bfloat16
+            and output.shape[-1] == self.head_size
+            and query.dtype in (torch.bfloat16, self.fp8_dtype)
+        ):
+            self._flash_long_prefills(
+                layer, query, key_cache, value_cache, output, attn_metadata
+            )
+            first = attn_metadata.long_prefill_first_req
+            if first == 0:
+                return output
+            # The short prefix of a mixed batch still uses paged unified attention.
+            num_actual_tokens = attn_metadata.long_prefill_starts[0]
+            cu_seqlens_q = cu_seqlens_q[: first + 1]
+            seqused_k = seqused_k[:first]
+            max_seqlen_q = attn_metadata.head_max_query_len
+            block_table = block_table[:first]
 
         if attn_metadata.causal:
             self.unified_attention(

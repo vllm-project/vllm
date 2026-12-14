@@ -341,3 +341,136 @@ def test_aiter_unified_attn_fp8(
     )
     atol, rtol = FP8_TOL_BY_VARIANT[variant]
     _assert_matches_reference(case, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize(
+    "num_kv_heads,threshold,fp8_q", [(1, 8192, False), (2, 6144, True)]
+)
+@torch.inference_mode()
+def test_long_prefill_gather_matches_paged_attention(
+    tmp_path, monkeypatch, num_kv_heads, threshold, fp8_q
+):
+    from dataclasses import replace
+
+    from transformers import LlamaConfig
+
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_vllm_config,
+    )
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.attention.attention import set_default_quant_scales
+    from vllm.platforms.rocm import on_gfx950
+    from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
+        RocmAiterUnifiedAttentionImpl,
+        RocmAiterUnifiedAttentionMetadataBuilder,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+
+    if not on_gfx950():
+        pytest.skip("AITER long-prefill kernels require gfx950")
+    _require_aiter()
+    import aiter
+
+    set_random_seed(0)
+    device = torch.device("cuda")
+    block_size = 64
+    # The decode and just-below-threshold prefill stay on paged attention.
+    query_lens = [1, threshold - 1, threshold, threshold + 1]
+    kv_lens = [131, threshold + 2, threshold + 3, threshold + 197]
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        num_hidden_layers=1,
+        num_attention_heads=NUM_Q_HEADS,
+        num_key_value_heads=num_kv_heads,
+        hidden_size=NUM_Q_HEADS * 128,
+        max_position_embeddings=32768,
+    ).save_pretrained(tmp_path)
+    config = create_vllm_config(
+        model_name=str(tmp_path),
+        dtype=torch.bfloat16,
+        max_model_len=32768,
+        max_num_batched_tokens=sum(query_lens),
+        max_num_seqs=len(query_lens),
+        block_size=block_size,
+    )
+    config.cache_config.cache_dtype = "fp8"
+    config.attention_config.disable_flashinfer_q_quantization = not fp8_q
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=128,
+        dtype=FP8_DTYPE,
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+    )
+    with set_current_vllm_config(config):
+        builder = RocmAiterUnifiedAttentionMetadataBuilder(spec, [], config, device)
+        impl = RocmAiterUnifiedAttentionImpl(
+            NUM_Q_HEADS, 128, 128**-0.5, num_kv_heads, None, None, "fp8"
+        )
+    case = _make_case(
+        seq_lens=list(zip(query_lens, kv_lens)),
+        head_size=128,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+        kv_cache_dtype=FP8_DTYPE,
+        q_dtype=FP8_DTYPE if fp8_q else None,
+        num_blocks=137,
+    )
+    common = create_common_attn_metadata(
+        BatchSpec(kv_lens, query_lens), block_size, device, max_block_idx=137
+    )
+    # A scheduler upper bound can exceed the device's true sequence length.
+    assert common.seq_lens_cpu_upper_bound is not None
+    common.seq_lens_cpu_upper_bound[2] += block_size
+    metadata = builder.build(0, common)
+    captured = builder.build_for_cudagraph_capture(
+        replace(common, seq_lens=common.seq_lens.clone())
+    )
+    captured.seq_lens.copy_(common.seq_lens)
+    layer = torch.nn.Module()
+    set_default_quant_scales(layer, register_buffer=True)
+    layer._q_scale.fill_(Q_SCALE)
+    layer._k_scale.fill_(K_SCALE)
+    layer._v_scale.fill_(V_SCALE)
+    k = case["key_cache"][:, :, :num_kv_heads]
+    v = case["value_cache"][:, :, :num_kv_heads]
+    kv_cache = torch.cat((k, v), dim=-1).transpose(1, 2).contiguous()
+    q = case["kernel_query"]
+    key = value = q[:, :num_kv_heads]  # Decoder forward reads the paged cache.
+
+    name = "flash_attn_varlen_fp8_pertensor_func" if fp8_q else "flash_attn_varlen_func"
+    flash = getattr(aiter, name)
+    gathered = []
+
+    def observe(q, k, v, *args, **kwargs):
+        gathered.append((len(q), len(k), len(v)))
+        return flash(q, k, v, *args, **kwargs)
+
+    monkeypatch.setattr(aiter, name, observe)
+
+    def forward(md):
+        out = torch.empty_like(case["query"])
+        return impl.forward(layer, q, key, value, kv_cache, md, out)
+
+    ref = forward(captured)
+    assert not gathered
+    output = forward(metadata)
+    longest = threshold + 4 * block_size
+    shorter = threshold + 2 * block_size
+    assert gathered == [
+        (threshold, shorter, shorter),
+        (threshold + 1, longest, longest),
+    ]
+    assert impl.supports_quant_query_input == fp8_q
+    # Both flash and paged kernels consume the same already-quantized inputs.
+    atol, rtol = FP8_TOL_BY_VARIANT["fp8_kv"]
+    torch.testing.assert_close(output, ref, atol=atol, rtol=rtol)
+    gathered.clear()
+    bounds = common.seq_lens_cpu_upper_bound.clone()
+    bounds[2] = threshold - 1
+    for unusable in (None, bounds):
+        fallback = builder.build(0, replace(common, seq_lens_cpu_upper_bound=unusable))
+        torch.testing.assert_close(forward(fallback), ref, atol=0, rtol=0)
+        assert not gathered
