@@ -115,6 +115,36 @@ def test_split_k_segment_rows_cover_verify_queries(
     assert metadata.num_par_softmax_segments == segments
 
 
+# On SM89 (L40S, 142 SMs), 64 segments are used while the 16-segment grid has
+# fewer than ~2 programs per SM (num_seqs * num_kv_heads * 16 < 2 * 142) and
+# the 64-segment scratch holds every query token.
+@pytest.mark.parametrize("builder_cls", BUILDERS)
+@pytest.mark.parametrize(
+    "num_kv_heads,num_seqs,query_len,segments",
+    [
+        (2, 1, 1, 64),
+        (2, 8, 1, 64),
+        (2, 9, 1, 16),
+        (4, 4, 1, 64),
+        (4, 5, 1, 16),
+        (2, 8, 2, 64),
+        (2, 9, 2, 16),
+    ],
+)
+def test_split_k_segments_follow_sm_occupancy_sm89(
+    monkeypatch, builder_cls, num_kv_heads, num_seqs, query_len, segments
+):
+    builder, metadata = _build(
+        monkeypatch,
+        builder_cls,
+        (8, 9),
+        num_kv_heads,
+        [query_len] * num_seqs,
+    )
+    assert metadata.num_par_softmax_segments == segments
+    assert builder.softmax_segm_max.shape[2] == 64
+
+
 # Without SM12.0 64-segment reuse, the scratch holds exactly
 # min(seq_threshold_3D, max_num_seqs) * query_len rows for split-K query_lens.
 @pytest.mark.parametrize(
