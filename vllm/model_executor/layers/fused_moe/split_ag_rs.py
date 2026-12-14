@@ -22,8 +22,11 @@ from vllm.v1.worker.workspace import WorkspaceManager, current_workspace_manager
 
 
 @cache
-def _make_comm_stream(device: torch.device) -> torch.cuda.ExternalStream:
-    """Keep one worker-lifetime HIP queue per device with the compute CU mask."""
+def _make_comm_stream(device: torch.device) -> torch.cuda.Stream:
+    """Keep one worker-lifetime stream per device for the slices' collectives.
+    Only a compute stream restricted to part of the CUs gets a queue created
+    with its CU mask: with all CUs, such a queue made the split steps slower
+    than a plain stream."""
     from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 
     runtime = CudaRTLibrary()
@@ -32,17 +35,18 @@ def _make_comm_stream(device: torch.device) -> torch.cuda.ExternalStream:
     words = ctypes.POINTER(ctypes.c_uint32)
     get_mask = lib.hipExtStreamGetCUMask
     get_mask.argtypes = [pointer, ctypes.c_uint32, words]
-    create = lib.hipExtStreamCreateWithCUMask
-    create.argtypes = [ctypes.POINTER(pointer), ctypes.c_uint32, words]
-    destroy = lib.hipStreamDestroy
-    destroy.argtypes = [pointer]
     with torch.accelerator.device_index(device.index):
         compute = torch.cuda.current_stream(device)
-        count = (
-            torch.cuda.get_device_properties(device).multi_processor_count + 31
-        ) // 32
+        num_cus = torch.cuda.get_device_properties(device).multi_processor_count
+        count = (num_cus + 31) // 32
         mask = (ctypes.c_uint32 * count)()
         runtime.CUDART_CHECK(get_mask(compute.cuda_stream, count, mask))
+        if sum(bin(word).count("1") for word in mask) >= num_cus:
+            return torch.cuda.Stream(device=device)
+        create = lib.hipExtStreamCreateWithCUMask
+        create.argtypes = [ctypes.POINTER(pointer), ctypes.c_uint32, words]
+        destroy = lib.hipStreamDestroy
+        destroy.argtypes = [pointer]
         handle = pointer()
         runtime.CUDART_CHECK(create(ctypes.byref(handle), count, mask))
         try:
