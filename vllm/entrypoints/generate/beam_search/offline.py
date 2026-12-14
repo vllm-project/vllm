@@ -321,14 +321,20 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
 
         for (start, end), instance in zip(instance_start_and_end, instances_batch):
             instance_output = output[start:end]
-            if any(
-                result is not None and result.outputs[0].finish_reason == "abort"
+            finish_reasons = {
+                result.outputs[0].finish_reason
                 for result in instance_output
-            ):
+                if result is not None
+            }
+            if finish_reasons & {"abort", "error"}:
                 for beam, result in zip(all_beams[start:end], instance_output):
                     if result is not None:
                         beam.finish_reason = "abort"
                         instance.completed.append(beam)
+                if "error" in finish_reasons:
+                    # Finished beams can outrank the failed ones, so mark them too.
+                    for beam in instance.completed:
+                        beam.finish_reason = "error"
                 instance.beams = []
                 continue
 
