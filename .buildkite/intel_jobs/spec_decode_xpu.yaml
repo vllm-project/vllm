@@ -99,7 +99,7 @@ steps:
 - label: ':nvidia: (B200) [Nightly] Spec Decode Eagle'
   key: spec-decode-eagle-nightly-b200
   device: intel_gpu
-  timeout_in_minutes: 50
+  timeout_in_minutes: 350
   optional: true
   working_dir: "."
   no_plugin: true
@@ -110,7 +110,7 @@ steps:
   agent_tags:
     label: production
     gpu: 1+
-    mem: 16+
+    mem: 24+
   automatic_shard: true
   _raw_old_commands:
   - pytest -v -s tests/v1/e2e/spec_decode/eagle/
