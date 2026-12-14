@@ -518,6 +518,24 @@ void beam_allreduce(torch::stable::Tensor const& input,
                     int64_t world, int64_t rank);
 #endif
 
+#ifdef VLLM_ENABLE_ERGO_KERNELS
+void ergo_allreduce_norm(
+    torch::stable::Tensor const& branch,
+    std::optional<torch::stable::Tensor> shared,
+    std::optional<torch::stable::Tensor> shared_scale,
+    torch::stable::Tensor const& post_weight,
+    torch::stable::Tensor const& branch_coef,
+    torch::stable::Tensor const& residual_coef,
+    torch::stable::Tensor const& residual,
+    torch::stable::Tensor const& next_weight, double eps,
+    torch::stable::Tensor& residual_out, torch::stable::Tensor& next_input,
+    std::optional<torch::stable::Tensor> next_q,
+    std::optional<torch::stable::Tensor> next_scale,
+    std::optional<torch::stable::Tensor> next_scale_swizzled,
+    int64_t buffer_ptrs, torch::stable::Tensor& flags, int64_t multicast_ptr,
+    int64_t local_ptr, int64_t world, int64_t rank, bool one_shot);
+#endif
+
 #ifdef VLLM_ENABLE_INKLING2_KERNELS
 void inkling2_allreduce_conv_mix(
     std::optional<torch::stable::Tensor> x,
@@ -751,13 +769,6 @@ void dynamic_per_token_scaled_fp8_quant(
     std::optional<torch::stable::Tensor> const& scale_ub);
 
 // GPTQ kernels (shared CUDA/ROCm)
-torch::stable::Tensor gptq_gemm(torch::stable::Tensor a,
-                                torch::stable::Tensor b_q_weight,
-                                torch::stable::Tensor b_gptq_qzeros,
-                                torch::stable::Tensor b_gptq_scales,
-                                bool use_exllama, bool use_v2_format,
-                                int64_t bit);
-
 void gptq_shuffle(torch::stable::Tensor q_weight, int64_t bit);
 
 // Cache ops (shared CUDA/ROCm)
