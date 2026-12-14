@@ -6,21 +6,26 @@ Supports both NIXL PD-disaggregated (`mode: "pd"`, e.g. 3P1D / 2P2D) and
 co-located multi-instance (`mode: "standalone"`) topologies behind a single
 OpenAI-compatible `/v1/chat/completions` and `/v1/completions` gateway:
 
-1. O(1) Prefix-Affinity + Bounded-Load Least-Active Balancing:
-   - Unseen prefixes route to the least-(active, total_requests) backend and
-     record `(prefix_key -> backend_id)` in a bounded LRU table.
+1. Prompt-Order & Tools-Aware O(1) Prefix-Affinity + Bounded-Load Balancing:
+   - Hashes leading `system`/`developer` instructions + `tools` schema
+     signatures in chat-template render order so even short first-turn agent
+     prompts hit warm 20K-30K tool-schema KV caches, while 256K RAG prompts
+     hash leading message blocks.
    - Seen prefixes route back to the warm backend holding their cached KV
      blocks whenever `active <= min_active + max_affinity_skew`.
 2. In-Memory Atomic Config Hot-Reload:
    - Watches `--config` file `mtime` and atomically swaps active backend pools
+     and gateway policies (`thinking_policy`, `stream_usage_policy`) in 0.25s
      without restarting the router process or dropping in-flight streams.
-3. Public-Network Long-Context Acceleration:
+3. Public-Network Long-Context & Agentic Gateway Policies:
    - Transparent `Content-Encoding: gzip / x-gzip / deflate` request-body
-     decompression with strict `max_request_bytes` bomb protection (shrinking
-     256K JSON payloads by 7x-140x over public WAN uplinks).
+     decompression with strict `max_request_bytes` bomb protection.
    - Binary fast-path JSON decoding and upstream serialization via `msgspec`
-     (or `orjson`, with stdlib `json` fallback) plus extended Keep-Alive (75s)
+     (or `orjson`, with stdlib `json` fallback), extended Keep-Alive (75s),
      and POSIX `SO_REUSEPORT` listener support.
+   - Optional `thinking_policy` (`passthrough` | `default_off` | `force_off`)
+     and `stream_usage_policy` (`passthrough` | `default_on` | `force_on`) so
+     streaming proxies receive final `usage` chunks without client changes.
 """
 
 from __future__ import annotations
@@ -85,6 +90,94 @@ INTERNAL_REQUEST_FIELDS = frozenset({
     "rid",
 })
 SUPPORTED_ENCODINGS = ("identity", "gzip", "x-gzip", "deflate")
+VALID_THINKING_POLICIES = ("passthrough", "default_off", "force_off")
+VALID_STREAM_USAGE_POLICIES = ("passthrough", "default_on", "force_on")
+
+
+def apply_thinking_policy(
+    payload: dict,
+    headers,
+    policy: str,
+) -> tuple[object, bool | None]:
+    """Apply gateway thinking policy on `/v1/chat/completions` requests."""
+    caller_effort = payload.get("reasoning_effort")
+    ctk_orig = payload.get("chat_template_kwargs")
+    caller_ctk = dict(ctk_orig) if isinstance(ctk_orig, dict) else {}
+    caller_explicit_think = (
+        (caller_effort is not None and caller_effort != "none")
+        or caller_ctk.get("thinking") is True
+        or caller_ctk.get("enable_thinking") is True
+        or caller_ctk.get("reasoning_effort") not in (None, "none")
+    )
+    hdr_on = headers.get("X-Enable-Thinking", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    hdr_off = headers.get("X-Disable-Thinking", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+    should_disable = False
+    if hdr_off:
+        should_disable = True
+    elif hdr_on or policy == "passthrough":
+        should_disable = False
+    elif policy == "force_off":
+        should_disable = True
+    elif policy == "default_off":
+        should_disable = not caller_explicit_think
+
+    if should_disable:
+        payload["reasoning_effort"] = "none"
+        caller_ctk["thinking"] = False
+        caller_ctk["enable_thinking"] = False
+        caller_ctk.pop("reasoning_effort", None)
+        payload["chat_template_kwargs"] = caller_ctk
+        return caller_effort, False
+    return caller_effort, (True if caller_explicit_think else None)
+
+
+def apply_stream_usage_policy(payload: dict, headers, policy: str) -> bool:
+    """Auto-inject `stream_options.include_usage=True` on streaming requests."""
+    if payload.get("stream") is not True:
+        return False
+    hdr_off = headers.get("X-Disable-Stream-Usage", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    hdr_on = headers.get("X-Enable-Stream-Usage", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if hdr_off:
+        return False
+
+    so_orig = payload.get("stream_options")
+    if so_orig is not None and not isinstance(so_orig, dict):
+        return False
+    caller_so = dict(so_orig) if isinstance(so_orig, dict) else {}
+    caller_inc = caller_so.get("include_usage")
+
+    should_inject = False
+    if hdr_on or policy == "force_on":
+        should_inject = caller_inc is not True
+    elif policy == "default_on":
+        should_inject = caller_inc is None
+
+    if should_inject:
+        caller_so["include_usage"] = True
+        payload["stream_options"] = caller_so
+        return True
+    return False
 
 
 class PayloadTooLargeError(ValueError):
@@ -149,8 +242,35 @@ def decode_request_body(
     raise UnsupportedEncodingError(f"Unsupported Content-Encoding: {enc}")
 
 
+def _extract_tools_signature(tools: object) -> str:
+    """Fast O(1) structural fingerprint of OpenAI `tools` definitions."""
+    if not isinstance(tools, list) or not tools:
+        return ""
+    parts: list[str] = [f"n={len(tools)}"]
+    for item in tools[:48]:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function")
+        if isinstance(fn, dict):
+            name = fn.get("name", "")
+            desc = fn.get("description", "")
+            params = fn.get("parameters")
+            p_len = (
+                len(params.get("properties", {}))
+                if isinstance(params, dict)
+                and isinstance(params.get("properties"), dict)
+                else 0
+            )
+            if isinstance(name, str):
+                d_str = desc if isinstance(desc, str) else ""
+                parts.append(f"{name}:{len(d_str)}:{p_len}:{d_str[:48]}")
+        elif isinstance(item.get("name"), str):
+            parts.append(str(item["name"]))
+    return "|".join(parts) if len(parts) > 1 else ""
+
+
 def extract_prefix_affinity_key(payload: dict, headers) -> str | None:
-    """Compute an O(1) SHA-256 fingerprint of the request's leading prefix."""
+    """Compute an O(1) SHA-256 fingerprint of the request's leading KV blocks."""
     sess = headers.get("X-Session-Id", "").strip()
     if sess and len(sess) <= 256:
         digest = hashlib.sha256(sess.encode("utf-8", "replace")).hexdigest()[:24]
@@ -165,11 +285,47 @@ def extract_prefix_affinity_key(payload: dict, headers) -> str | None:
             raw = pr[:2048].encode("utf-8", "replace")
             return "str:" + hashlib.sha256(raw).hexdigest()[:24]
 
+    tool_sig = _extract_tools_signature(payload.get("tools"))
     msgs = payload.get("messages")
     if isinstance(msgs, list) and msgs:
-        acc: list[str] = []
-        total_chars = 0
-        for msg in msgs[:4]:
+        sys_acc: list[str] = []
+        sys_chars = 0
+        idx = 0
+        while idx < len(msgs) and idx < 4:
+            msg = msgs[idx]
+            if not isinstance(msg, dict) or msg.get("role") not in (
+                "system",
+                "developer",
+            ):
+                break
+            content = msg.get("content")
+            if isinstance(content, str) and sys_chars < 2048:
+                chunk = content[: 2048 - sys_chars]
+                sys_acc.append(chunk)
+                sys_chars += len(chunk)
+            elif isinstance(content, list):
+                for part in content:
+                    if (
+                        isinstance(part, dict)
+                        and isinstance(part.get("text"), str)
+                        and sys_chars < 2048
+                    ):
+                        chunk = part["text"][: 2048 - sys_chars]
+                        sys_acc.append(chunk)
+                        sys_chars += len(chunk)
+            idx += 1
+
+        if tool_sig:
+            sys_head = "".join(sys_acc)
+            combined = f"{sys_head}\x00{tool_sig}"
+            digest = hashlib.sha256(
+                combined.encode("utf-8", "replace")
+            ).hexdigest()[:24]
+            return f"tool:{digest}"
+
+        acc = list(sys_acc)
+        total_chars = sys_chars
+        for msg in msgs[idx:4]:
             if not isinstance(msg, dict):
                 continue
             content = msg.get("content")
@@ -189,6 +345,9 @@ def extract_prefix_affinity_key(payload: dict, headers) -> str | None:
         if len(joined) >= 512:
             raw = joined[:2048].encode("utf-8", "replace")
             return "msg:" + hashlib.sha256(raw).hexdigest()[:24]
+    elif tool_sig:
+        digest = hashlib.sha256(tool_sig.encode("utf-8", "replace")).hexdigest()[:24]
+        return f"tool:{digest}"
     return None
 
 
@@ -231,6 +390,14 @@ def validate_config(config: dict) -> str:
         raise ValueError("model must be a nonempty string.")
     if not 1 <= float(config.get("request_timeout_s", 600)) <= 14400:
         raise ValueError("request_timeout_s must be within 1..14400.")
+    tp = str(config.get("thinking_policy", "passthrough"))
+    if tp not in VALID_THINKING_POLICIES:
+        raise ValueError(f"thinking_policy must be one of {VALID_THINKING_POLICIES}")
+    sup = str(config.get("stream_usage_policy", "default_on"))
+    if sup not in VALID_STREAM_USAGE_POLICIES:
+        raise ValueError(
+            f"stream_usage_policy must be one of {VALID_STREAM_USAGE_POLICIES}"
+        )
 
     mode = str(
         config.get("mode")
@@ -290,6 +457,10 @@ class PrefixAffinityRouter:
         self._last_mtime_ns = self._stat_mtime_ns()
         self.reload_count = 0
         self.max_request_bytes = int(config.get("max_request_bytes", 32 * 1024 * 1024))
+        self.thinking_policy = str(config.get("thinking_policy", "passthrough"))
+        self.thinking_disabled_requests = 0
+        self.stream_usage_policy = str(config.get("stream_usage_policy", "default_on"))
+        self.stream_usage_injected_requests = 0
         self.prefix_affinity = bool(config.get("prefix_affinity", True))
         self.max_affinity_skew = int(config.get("max_affinity_skew", 220))
         self.affinity_cache_size = int(config.get("affinity_cache_size", 4096))
@@ -353,6 +524,10 @@ class PrefixAffinityRouter:
         self.config = new_cfg
         self.mode = new_mode
         self.max_request_bytes = int(new_cfg.get("max_request_bytes", 32 * 1024 * 1024))
+        self.thinking_policy = str(new_cfg.get("thinking_policy", "passthrough"))
+        self.stream_usage_policy = str(
+            new_cfg.get("stream_usage_policy", "default_on")
+        )
         self.prefix_affinity = bool(new_cfg.get("prefix_affinity", True))
         self.max_affinity_skew = int(new_cfg.get("max_affinity_skew", 220))
         self.affinity_cache_size = int(new_cfg.get("affinity_cache_size", 4096))
@@ -406,7 +581,7 @@ class PrefixAffinityRouter:
         if self.prefix_affinity and prefix_key is not None:
             entry = self.seen_prefixes.get(prefix_key)
             if entry and role in entry:
-                cand_id = entry["prefill" if role == "prefill" else role]
+                cand_id = entry[role]
                 cand = next((b for b in pool if b["id"] == cand_id), None)
                 if (
                     cand is not None
@@ -478,6 +653,10 @@ class PrefixAffinityRouter:
             "json_backend": JSON_BACKEND,
             "supported_request_encodings": list(SUPPORTED_ENCODINGS),
             "compressed_requests": self.compressed_requests,
+            "thinking_policy": self.thinking_policy,
+            "thinking_disabled_requests": self.thinking_disabled_requests,
+            "stream_usage_policy": self.stream_usage_policy,
+            "stream_usage_injected_requests": self.stream_usage_injected_requests,
             "reload_count": self.reload_count,
             "active_pools": active_pools,
             "prefix_affinity": self.prefix_affinity,
@@ -533,6 +712,23 @@ class PrefixAffinityRouter:
             return web.json_response({"error": "invalid_request"}, status=400)
 
         prefix_key = extract_prefix_affinity_key(payload, request.headers)
+
+        async with self.lock:
+            self._maybe_reload_config_locked()
+            cur_thinking_policy = self.thinking_policy
+            cur_stream_usage_policy = self.stream_usage_policy
+
+        if request.path.endswith("/chat/completions"):
+            _, eff_thinking = apply_thinking_policy(
+                payload, request.headers, cur_thinking_policy
+            )
+            if eff_thinking is False:
+                self.thinking_disabled_requests += 1
+
+        if apply_stream_usage_policy(
+            payload, request.headers, cur_stream_usage_policy
+        ):
+            self.stream_usage_injected_requests += 1
 
         for key in INTERNAL_REQUEST_FIELDS:
             payload.pop(key, None)
