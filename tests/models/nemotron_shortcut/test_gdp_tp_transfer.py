@@ -4,6 +4,7 @@
 prefill and decode engines of different TP sizes hands each decode rank its own
 channels of every part."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -222,3 +223,30 @@ def test_plain_and_replay_pages_do_not_pair():
 
     with pytest.raises(NotImplementedError):
         transfer_kv(plain, [page(plain)], 1, replay, page(replay), 2, 0)
+
+
+@pytest.mark.parametrize(
+    "replay,conv_layout", [(False, "SD"), (False, "DS"), (True, "SD")]
+)
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_declaring_the_parts_does_not_move_the_layers_states(
+    replay, conv_layout, tp_size
+):
+    """The layer binds its states from the same page whether or not it declares
+    their parts: every state keeps its address, shape and dtype."""
+    declared = _layer_spec(3, tp_size, conv_layout, 1, replay=replay)
+    undeclared = replace(declared, component_specs=())
+    assert declared.page_size_bytes == undeclared.page_size_bytes
+    page = torch.arange(NUM_BLOCKS * declared.page_size_bytes, dtype=torch.int64)
+    page = page.to(torch.uint8).view(NUM_BLOCKS, 1, 1, -1)
+    for with_parts, without in zip(
+        declared.split_states(page), undeclared.split_states(page), strict=True
+    ):
+        assert with_parts.shape == without.shape
+        assert with_parts.dtype == without.dtype
+        assert with_parts.data_ptr() == without.data_ptr()
+        assert with_parts.stride() == without.stride()
+        assert torch.equal(
+            with_parts.contiguous().view(torch.uint8),
+            without.contiguous().view(torch.uint8),
+        )
