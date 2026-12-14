@@ -58,6 +58,18 @@ def reset_default_device():
     torch.set_default_device(original_device)
 
 
+def test_disabled_top_p_preserves_underflowed_logits():
+    # The first row's second token survives top-k but has zero FP32 probability.
+    logits = torch.tensor([[0.0, -120.0, -130.0], [0.0, -1.0, -2.0]])
+    k = torch.tensor([2, 3])
+    p = torch.tensor([1.0, 0.8])
+
+    result = apply_top_k_top_p_pytorch(logits, k, p)
+
+    expected = torch.tensor([[0.0, -120.0, -torch.inf], [0.0, -1.0, -torch.inf]])
+    assert torch.equal(result, expected)
+
+
 def test_topk_impl_equivalence():
     torch.set_default_device(DEVICE_TYPE)
     generator = Generator(device=DEVICE_TYPE).manual_seed(33)
