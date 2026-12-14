@@ -2108,6 +2108,14 @@ void indexer_k_quant_and_cache(
       kv_cache.stride(2) == 1 &&
           (kv_cache.size(1) <= 1 || kv_cache.stride(1) == kv_cache.size(2)),
       "kv_cache must be contiguous within each block");
+  STD_TORCH_CHECK(
+      reinterpret_cast<std::uintptr_t>(kv_cache.data_ptr()) % alignof(float) ==
+              0 &&
+          (kv_cache.size(0) <= 1 ||
+           (kv_cache.stride(0) * kv_cache.element_size()) %
+                   static_cast<int64_t>(alignof(float)) ==
+               0),
+      "kv_cache data pointer and page stride must be 4-byte aligned");
   STD_TORCH_CHECK(k.size(0) >= slot_mapping.size(0),
                   "k.size(0) must be >= slot_mapping.size(0)");
 
@@ -2130,7 +2138,11 @@ void indexer_k_quant_and_cache(
                   "k and kv_cache must be on the same device");
   STD_TORCH_CHECK(k.device() == slot_mapping.device(),
                   "k and slot_mapping must be on the same device");
-  STD_TORCH_CHECK(quant_block_size > 0 && head_dim % quant_block_size == 0,
+  // Each 32-lane warp reduces 32 * VEC_SIZE (4) = 128 elements per scale.
+  STD_TORCH_CHECK(
+      quant_block_size == 128,
+      "indexer_k_quant_and_cache only supports quant_block_size == 128");
+  STD_TORCH_CHECK(head_dim % quant_block_size == 0,
                   "head_dim must be divisible by quant_block_size");
 
   if (num_tokens == 0 || head_dim == 0) {

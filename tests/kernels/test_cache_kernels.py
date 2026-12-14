@@ -334,6 +334,63 @@ def test_indexer_k_quant_and_cache_padded_k_and_validation():
             "ue8m0",
         )
 
+    # Multi-page kv_cache page stride must be 4-byte aligned because scale
+    # stores index kv_cache as 4-byte words (dst_scale_idx / 4).
+    k_24 = torch.randn(24, head_dim, device="cuda", dtype=torch.bfloat16)
+    slots_24 = torch.arange(24, device="cuda", dtype=torch.int64)
+    kv_24_ref = torch.zeros(3, 8, cache_stride, device="cuda", dtype=torch.uint8)
+    ops.indexer_k_quant_and_cache(k_24, kv_24_ref, slots_24, quant_block_size, "ue8m0")
+
+    # 1060-byte page stride (4-byte aligned, +4-byte inter-page gap) succeeds.
+    backing_1060 = torch.full((3 * 1060,), 0x5A, device="cuda", dtype=torch.uint8)
+    kv_1060 = torch.as_strided(
+        backing_1060, size=(3, 8, cache_stride), stride=(1060, cache_stride, 1)
+    )
+    kv_1060.zero_()
+    ops.indexer_k_quant_and_cache(k_24, kv_1060, slots_24, quant_block_size, "ue8m0")
+    torch.accelerator.synchronize()
+    assert torch.equal(kv_24_ref, kv_1060)
+    for page_idx in range(3):
+        gap_start = page_idx * 1060 + 8 * cache_stride
+        gap = backing_1060[gap_start : (page_idx + 1) * 1060]
+        assert (gap == 0x5A).all()
+
+    # 1057-byte page stride (not 4-byte aligned) must be rejected.
+    backing_1057 = torch.zeros(3 * 1057, device="cuda", dtype=torch.uint8)
+    kv_1057 = torch.as_strided(
+        backing_1057, size=(3, 8, cache_stride), stride=(1057, cache_stride, 1)
+    )
+    for bad_fmt in ("ue8m0", "mxfp8"):
+        with pytest.raises(RuntimeError, match="4-byte aligned"):
+            ops.indexer_k_quant_and_cache(
+                k_24, kv_1057, slots_24, quant_block_size, bad_fmt
+            )
+
+    # Unaligned kv_cache base pointer (offset 1 byte) must be rejected.
+    backing_unaligned = torch.zeros(3 * 1056 + 4, device="cuda", dtype=torch.uint8)
+    kv_unaligned_ptr = torch.as_strided(
+        backing_unaligned[1:], size=(3, 8, cache_stride), stride=(1056, cache_stride, 1)
+    )
+    with pytest.raises(RuntimeError, match="4-byte aligned"):
+        ops.indexer_k_quant_and_cache(
+            k_24, kv_unaligned_ptr, slots_24, quant_block_size, "ue8m0"
+        )
+
+    # Only quant_block_size == 128 is supported (32-lane warp x VEC_SIZE=4).
+    kv_q64 = torch.zeros(
+        2, 16, head_dim + head_dim * 4 // 64, device="cuda", dtype=torch.uint8
+    )
+    with pytest.raises(RuntimeError, match="quant_block_size == 128"):
+        ops.indexer_k_quant_and_cache(k_padded[:16], kv_q64, slots_16, 64, "ue8m0")
+    with pytest.raises(RuntimeError, match="quant_block_size == 128"):
+        ops.indexer_k_quant_and_cache(
+            torch.randn(16, 256, device="cuda", dtype=torch.bfloat16),
+            torch.zeros(2, 16, 256 + 4, device="cuda", dtype=torch.uint8),
+            slots_16,
+            256,
+            "ue8m0",
+        )
+
 
 if __name__ == "__main__":
     pytest.main([__file__])
