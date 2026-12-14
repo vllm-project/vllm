@@ -104,6 +104,8 @@ _QWEN3_5_ARCHITECTURES = frozenset(
     }
 )
 
+_DYNAMIC_CHUNK_MODEL_TYPES: frozenset[str] = frozenset()
+
 DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "AliceAIForCausalLM",
@@ -2385,6 +2387,27 @@ class VllmConfig:
             self.scheduler_config.scheduler_cls = (
                 f"vllm.v1.core.sched.diffusion_scheduler.{scheduler_name}"
             )
+
+        if (
+            self.model_config is not None
+            and getattr(self.model_config.hf_config, "model_type", None)
+            in _DYNAMIC_CHUNK_MODEL_TYPES
+        ):
+            if self.scheduler_config.scheduler_cls is None:
+                scheduler_name = (
+                    "DynamicChunkAsyncScheduler"
+                    if self.scheduler_config.async_scheduling
+                    else "DynamicChunkScheduler"
+                )
+                self.scheduler_config.scheduler_cls = (
+                    f"vllm.v1.core.sched.dynamic_chunk_scheduler.{scheduler_name}"
+                )
+            if self.cache_config.enable_prefix_caching:
+                logger.info(
+                    "Disabling prefix caching for dynamic-chunking model '%s'.",
+                    self.model_config.hf_config.model_type,
+                )
+                self.cache_config.enable_prefix_caching = False
 
         self._normalize_piecewise_cudagraph_mode(
             breakable_cudagraph_enabled=breakable_cudagraph_enabled

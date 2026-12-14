@@ -323,6 +323,9 @@ class SchedulerOutput:
     # synchronously during this step (load_async=False).
     has_sync_kv_loads: bool = False
 
+    # Per-request KV block-table overwrites after excess chunk-block trimming.
+    block_table_overwrites: dict[str, tuple[list[int], ...]] | None = None
+
     # Whether async KV loads or sends are in flight, so workers should poll
     # the connector for finished transfers between steps.
     has_pending_kv_transfers: bool = False

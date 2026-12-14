@@ -1406,6 +1406,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     req_index, req_new_block_ids, overwrite=False
                 )
 
+        if scheduler_output.block_table_overwrites:
+            for (
+                req_id,
+                overwrite_ids,
+            ) in scheduler_output.block_table_overwrites.items():
+                req_idx = self.req_states.req_id_to_index.get(req_id)
+                if req_idx is not None:
+                    self.block_tables.append_block_ids(
+                        req_idx, overwrite_ids, overwrite=True
+                    )
+
         # Update CPU num_computed_prefill_tokens.
         np.minimum(
             self.req_states.num_computed_tokens_np,
@@ -2417,6 +2428,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self._get_num_drafted_and_verified(input_batch)
         )
         # Start async output copy here so that it can overlap with speculator proposal.
+        committed_gpu = getattr(self.model_state, "step_committed_chunks", None)
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
             sampler_output=sampler_output,
@@ -2428,6 +2440,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            committed_chunks_per_req=(
+                committed_gpu[: input_batch.num_reqs]
+                if committed_gpu is not None
+                else None
+            ),
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.

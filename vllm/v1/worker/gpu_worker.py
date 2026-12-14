@@ -1102,6 +1102,11 @@ class Worker(WorkerBase):
         """Commit the final size of an extensible KV cache."""
         extend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
         self.cache_config.num_gpu_blocks = num_blocks
+        on_kv_extended = getattr(
+            self.model_runner.model_state, "on_kv_cache_extended", None
+        )
+        if on_kv_extended is not None:
+            on_kv_extended()
         if getattr(self.model_runner, "adaptive_verification", None) is not None:
             # Capture profiled step costs with only a block or two committed,
             # so their KV reads hit L2; profile again against the final cache.
