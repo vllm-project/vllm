@@ -1449,6 +1449,11 @@ class EplbState:
                 tile_m=ms.moe_tile_m,
             )
             ms.last_expert_load = load_sum.to(ms.last_expert_load.device)
+            load_duplication = (
+                1
+                if self.parallel_config.use_sequence_parallel_moe
+                else self.parallel_config.tensor_parallel_size
+            )
             stats = CovarianceEplbStats(
                 global_expert_load_window=load_sum,
                 expert_load_gram=load_gram,
@@ -1457,6 +1462,8 @@ class EplbState:
                 num_groups=ms.model.num_expert_groups,
                 num_nodes=num_nodes,
                 num_gpus=num_gpus,
+                step_interval=self.expert_rearrangement_step_interval,
+                load_duplication=load_duplication,
             )
             new_p2l = self.policy.rebalance_experts(stats, old_p2l)
             assert ms.communicator is not None

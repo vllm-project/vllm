@@ -225,6 +225,12 @@ def run_rebalance_experts(
             cpu_group=get_eplb_group().cpu_group,
             tile_m=model_state.moe_tile_m,
         )
+        parallel_config = eplb_state.parallel_config
+        load_duplication = (
+            1
+            if parallel_config.use_sequence_parallel_moe
+            else parallel_config.tensor_parallel_size
+        )
         model_state.eplb_stats = CovarianceEplbStats(
             global_expert_load_window=load_sum,
             expert_load_gram=load_gram,
@@ -233,6 +239,8 @@ def run_rebalance_experts(
             num_groups=num_groups,
             num_nodes=num_nodes,
             num_gpus=num_gpus,
+            step_interval=eplb_state.expert_rearrangement_step_interval,
+            load_duplication=load_duplication,
         )
 
     assert model_state.eplb_stats is not None
