@@ -14,6 +14,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
+    biased_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -40,19 +41,19 @@ class Int4EmulationTritonExperts(TritonExperts):
         moe_config: FusedMoEConfig,
         quant_config: FusedMoEQuantConfig,
     ):
-        super().__init__(moe_config, quant_config)
+        # Triton runs with the weights already dequantized to BF16.
+        execution_config = biased_moe_quant_config(
+            w1_bias=quant_config.w1_bias,
+            w2_bias=quant_config.w2_bias,
+            gemm1_alpha=quant_config.gemm1_alpha,
+            gemm1_beta=quant_config.gemm1_beta,
+            gemm1_clamp_limit=quant_config.gemm1_clamp_limit,
+        )
+        super().__init__(moe_config, execution_config)
         logger.warning_once(
             "Using Int4EmulationTritonExperts MoE backend. Int4 weights are "
             "dequantized to BF16 at load time "
         )
-        # Weights are dequantized to BF16 before apply() is called, so
-        # TritonExperts must see them as plain float — clear the int4 dtype
-        # and scales so the hidden-size assertion and kernel dispatch treat
-        # them as unquantized.
-        self.quant_config._w1.dtype = None
-        self.quant_config._w2.dtype = None
-        self.quant_config._w1.scale = None
-        self.quant_config._w2.scale = None
 
     @staticmethod
     def _supports_current_device() -> bool:

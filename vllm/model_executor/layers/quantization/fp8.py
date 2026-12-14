@@ -812,12 +812,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         a1_scale = layer.w13_input_scale
         a2_scale = layer.w2_input_scale
 
-        quant_config = make_fp8_moe_quant_config(
+        w1_bias = getattr(layer, "w13_bias", None) if self.moe.has_bias else None
+        w2_bias = getattr(layer, "w2_bias", None) if self.moe.has_bias else None
+        return make_fp8_moe_quant_config(
             fp8_backend=self.fp8_backend,
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             a1_scale=a1_scale,
             a2_scale=a2_scale,
+            w1_bias=w1_bias,
+            w2_bias=w2_bias,
             block_shape=self.moe_block_shape,
             per_act_token_quant=self.per_act_token_quant,
             # Weight scales are per-tensor or block-wise, never per-channel, even
@@ -828,18 +832,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             gemm1_beta=getattr(layer, "swiglu_beta", None),
             layer=layer,
         )
-
-        # Inject biases into the quant config if the model has them
-        # (e.g. GPT-OSS biased MoE)
-        if quant_config is not None and self.moe.has_bias:
-            w13_bias = getattr(layer, "w13_bias", None)
-            w2_bias = getattr(layer, "w2_bias", None)
-            if w13_bias is not None:
-                quant_config._w1.bias = w13_bias
-            if w2_bias is not None:
-                quant_config._w2.bias = w2_bias
-
-        return quant_config
 
     @property
     def supports_eplb(self) -> bool:

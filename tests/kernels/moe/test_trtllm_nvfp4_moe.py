@@ -226,8 +226,8 @@ def test_trtllm_fp4_moe_no_graph(
             # scales — its numel-based vec_size check requires numel == M*K/16.
             # Match what oracle/nvfp4.py does for this backend.
             is_scale_swizzled=False,
+            gemm1_clamp_limit=swiglu_limit,
         )
-        quant_config.gemm1_clamp_limit = swiglu_limit
         if swiglu_limit is not None:
             assert quant_config.g1_alphas is not None
             assert quant_config.a2_gscale is not None
@@ -601,9 +601,9 @@ def test_trtllm_fp4_moe_reprocess_does_not_refold_swiglu_params():
             block_shape=None,
             per_act_token_quant=False,
             is_scale_swizzled=False,
+            gemm1_beta=beta,
+            gemm1_clamp_limit=clamp,
         )
-        quant_config.gemm1_clamp_limit = clamp
-        quant_config.gemm1_beta = beta
         moe_config = FusedMoEConfig(
             num_experts=e,
             experts_per_token=2,

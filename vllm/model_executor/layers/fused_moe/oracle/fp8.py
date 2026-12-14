@@ -28,6 +28,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     create_fp8_quant_key,
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
 )
 from vllm.model_executor.utils import (
@@ -607,7 +608,10 @@ def make_fp8_moe_quant_config(
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             a1_scale=a1_scale,
+            w1_bias=w1_bias,
+            w2_bias=w2_bias,
             block_shape=block_shape,
+            activation_keys=(kFp8DynamicTokenSym, None),
         )
 
     # MARLIN and CPU (W8A16) are mixed precision W8A16 configs.
@@ -621,6 +625,9 @@ def make_fp8_moe_quant_config(
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
+            checkpoint_per_out_ch_quant=(
+                per_out_ch_quant if fp8_backend == Fp8MoeBackend.MARLIN else None
+            ),
         )
     elif fp8_backend == Fp8MoeBackend.HUMMING:
         from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -686,7 +693,6 @@ def make_fp8_moe_quant_config(
             gemm1_clamp_limit=swiglu_limit,
         )
 
-    # All other backends use normal config.
     return fp8_w8a8_moe_quant_config(
         w1_scale=w1_scale,
         w2_scale=w2_scale,
@@ -705,6 +711,12 @@ def make_fp8_moe_quant_config(
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=swiglu_limit,
+        # DeepGEMM may pack the FP32 scales into int32 for execution.
+        weight_key=(
+            kFp8Static128BlockSym
+            if fp8_backend in (Fp8MoeBackend.DEEPGEMM, Fp8MoeBackend.BATCHED_DEEPGEMM)
+            else None
+        ),
     )
 
 

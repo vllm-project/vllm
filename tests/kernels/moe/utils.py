@@ -460,6 +460,9 @@ def make_test_quant_config(
     block_shape: list[int] | None = None,
     make_gate: bool = True,
     is_scale_swizzled: bool = True,
+    *,
+    gemm1_beta: float | None = None,
+    gemm1_clamp_limit: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, FusedMoEQuantConfig]:
     (_, w1, w1_s, w1_gs), (_, w2, w2_s, w2_gs) = make_test_weights(
         e,
@@ -502,6 +505,8 @@ def make_test_quant_config(
             g1_alphas=(1 / w1_gs) if w1_gs is not None else None,
             g2_alphas=(1 / w2_gs) if w2_gs is not None else None,
             is_scale_swizzled=is_scale_swizzled,
+            gemm1_beta=gemm1_beta,
+            gemm1_clamp_limit=gemm1_clamp_limit,
         ),
     )
 

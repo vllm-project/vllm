@@ -11,14 +11,15 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
-    FusedMoEQuantDesc,
+)
+from vllm.model_executor.layers.fused_moe.config import (
+    make_w4a8_int8_moe_quant_config as make_w4a8_int8_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    GroupShape,
     QuantKey,
 )
 from vllm.platforms import current_platform
@@ -128,37 +129,6 @@ def select_w4a8_int8_moe_backend(
 
     raise NotImplementedError(
         "No W4A8 Int8 MoE backend supports the deployment configuration."
-    )
-
-
-def make_w4a8_int8_moe_quant_config(
-    block_shape: tuple[int, int] | None = None,
-) -> FusedMoEQuantConfig:
-    """Create FusedMoEQuantConfig for W4A8 Int8 MoE.
-
-    Args:
-        block_shape: Quantization block shape (row, col).
-                    For channel-wise: (-1, 1) or None
-                    For group-wise: (1, group_size)
-
-    Returns:
-        FusedMoEQuantConfig with appropriate settings for W4A8 Int8
-
-    """
-    # W4A8 Int8 uses static weight quantization, dynamic activation quantization
-    # Weights are 4-bit (stored as int8, packed to uint8),
-    # activations are dynamically quantized to 8-bit in kernel
-
-    group_shape = GroupShape(*block_shape) if block_shape is not None else None
-
-    return FusedMoEQuantConfig(
-        # Activations: unquantized (FP/BF16), dynamically quantized in kernel
-        _a1=FusedMoEQuantDesc(shape=group_shape),
-        _a2=FusedMoEQuantDesc(shape=group_shape),
-        # Weights: INT8 (4-bit values), pre-packed with scales
-        # dtype=None means already quantized/packed
-        _w1=FusedMoEQuantDesc(dtype=None, shape=group_shape),
-        _w2=FusedMoEQuantDesc(dtype=None, shape=group_shape),
     )
 
 
