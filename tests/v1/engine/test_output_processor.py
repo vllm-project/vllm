@@ -1823,6 +1823,60 @@ def _add_streaming_request_with_queued_chunk(
     return queue
 
 
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize(
+    "first_interval, second_interval, engine_interval, expected_sizes",
+    [
+        (16, 1, 1, [1] * 11),
+        (16, None, 1, [1] * 11),
+        (1, 4, 1, [4, 4, 3]),
+        (16, 1, 3, [3, 3, 3, 2]),
+    ],
+)
+def test_streaming_input_updates_stream_interval(
+    queued, first_interval, second_interval, engine_interval, expected_sizes
+):
+    request_id = "stream-req"
+    proc = OutputProcessor(None, collect_stats=False, stream_interval=engine_interval)
+    first = _make_streaming_input_request(request_id, [1, 2, 3])
+    second = _make_streaming_input_request(request_id, [7, 8])
+    first.sampling_params.stream_interval = first_interval
+    second.sampling_params.stream_interval = second_interval
+
+    proc.add_request(first, None)
+    if queued:
+        proc.add_request(second, None)
+
+    outputs = proc.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id=request_id,
+                new_token_ids=[1],
+                finish_reason=FinishReason.LENGTH,
+            )
+        ]
+    ).request_outputs
+    assert [out.outputs[0].token_ids for out in outputs] == [[1]]
+    if not queued:
+        proc.add_request(second, None)
+
+    emitted = []
+    for token in range(2, 13):
+        outputs = proc.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id=request_id,
+                    new_token_ids=[token],
+                    finish_reason=FinishReason.LENGTH if token == 12 else None,
+                )
+            ]
+        ).request_outputs
+        emitted.extend(out.outputs[0].token_ids for out in outputs)
+
+    assert [len(ids) for ids in emitted] == expected_sizes
+    assert [token for ids in emitted for token in ids] == list(range(2, 13))
+
+
 def test_streaming_input_stop_is_chunk_boundary():
     """STOP is a per-chunk boundary: finished is forced False, the queued
     chunk is applied, and the request state stays alive."""

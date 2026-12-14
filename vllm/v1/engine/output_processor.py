@@ -180,6 +180,7 @@ class StreamingUpdate:
     prompt_token_ids: list[int] | None
     arrival_time: float
     final: bool = False
+    stream_interval: int = 1
 
 
 class RequestState:
@@ -261,6 +262,7 @@ class RequestState:
     def apply_streaming_update(self, update: StreamingUpdate) -> None:
         # Apply the update to the request state.
         self.streaming_input = not update.final
+        self.stream_interval = update.stream_interval
         # TODO also include relevant output tokens in new prompt here
         #     (match scheduler behavior).
         if update.prompt:
@@ -424,7 +426,10 @@ class RequestState:
                 new_token_ids = self.detokenizer.output_token_ids[
                     self.sent_tokens_offset :
                 ]
-                self.sent_tokens_offset = self.detokenizer.num_output_tokens()
+        if self.output_kind == RequestOutputKind.DELTA:
+            # Keep the offset current when a later input raises the interval.
+            assert self.detokenizer is not None
+            self.sent_tokens_offset = self.detokenizer.num_output_tokens()
 
         external_req_id = self.external_req_id
         num_cached_tokens = self.num_cached_tokens
@@ -749,10 +754,15 @@ class OutputProcessor:
                 req_state.streaming_input = False
             return
 
+        assert request.sampling_params is not None
         update = StreamingUpdate(
             prompt=prompt,
             prompt_token_ids=request.prompt_token_ids,
             arrival_time=request.arrival_time,
+            stream_interval=max(
+                request.sampling_params.stream_interval or self.stream_interval,
+                self.stream_interval,
+            ),
         )
 
         # Apply request updates now if the last input already completed.
