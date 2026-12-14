@@ -354,6 +354,8 @@ class Attention(nn.Module, AttentionLayerBase):
                 sliding_window,
             )
 
+        if kv_cache_dtype == "fp8_k_nvfp4_v" and head_size_v not in (None, head_size):
+            raise ValueError("fp8_k_nvfp4_v requires matching K/V head sizes")
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
             kv_cache_dtype, vllm_config.model_config
         )
@@ -567,8 +569,10 @@ class Attention(nn.Module, AttentionLayerBase):
             # which reduces overheads during decoding.
             # Otherwise queries are quantized using custom ops
             # which causes decoding overheads
-            assert self.kv_cache_dtype in {"fp8", "fp8_e4m3"} or (
-                self.kv_cache_dtype.startswith("nvfp4")
+            assert (
+                self.kv_cache_dtype in {"fp8", "fp8_e4m3"}
+                or (self.kv_cache_dtype.startswith("nvfp4"))
+                or self.kv_cache_dtype == "fp8_k_nvfp4_v"
             )
 
             # check if query quantization is supported

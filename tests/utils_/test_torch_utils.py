@@ -11,6 +11,7 @@ from vllm.utils.torch_utils import (
     available_cpu_count,
     common_broadcastable_dtype,
     current_stream,
+    fp8_k_nvfp4_v_cache_split_views,
     get_kv_cache_torch_dtype,
     is_lossless_cast,
     set_default_torch_dtype,
@@ -72,6 +73,68 @@ def test_set_default_torch_dtype_restores_dtype_after_exception() -> None:
         raise RuntimeError("expected failure")
 
     assert torch.get_default_dtype() == original_dtype
+
+
+def test_fp8_k_nvfp4_v_cache_dtype() -> None:
+    from vllm.config.cache import CacheConfig
+    from vllm.v1.kv_cache_interface import (
+        KVQuantMode,
+        get_kv_quant_mode,
+        is_quantized_kv_cache,
+    )
+
+    cache_config = CacheConfig(cache_dtype="fp8_k_nvfp4_v")
+
+    assert get_kv_cache_torch_dtype(cache_config.cache_dtype) == torch.uint8
+    assert is_quantized_kv_cache(cache_config.cache_dtype)
+    assert get_kv_quant_mode(cache_config.cache_dtype) == KVQuantMode.FP8_K_NVFP4_V
+
+
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+@pytest.mark.parametrize("head_size", [64, 128, 256])
+@pytest.mark.parametrize("num_heads", [1, 2, 4, 8])
+@pytest.mark.parametrize("padding", [0, 16])
+def test_fp8_k_nvfp4_v_cache_split_views(
+    layout: str, head_size: int, num_heads: int, padding: int
+) -> None:
+    num_pages, block_size = 2, 64
+    value_dim = head_size // 2
+    scale_dim = head_size // 16
+    total_dim = head_size + value_dim + scale_dim
+
+    items_per_page = block_size * num_heads
+    widths = [items_per_page * d for d in (head_size, value_dim, scale_dim)]
+    # Model a layer view into a wider row with other data on both sides.
+    page_end = padding + sum(widths)
+    rows = torch.zeros(num_pages, page_end + padding, dtype=torch.uint8)
+    payload = rows[:, padding:page_end]
+    inner = (block_size, num_heads) if layout == "NHD" else (num_heads, block_size)
+    physical = payload.view(num_pages, *inner, total_dim)
+
+    key, value, value_scale = fp8_k_nvfp4_v_cache_split_views(physical, head_size)
+    assert key.shape == (*physical.shape[:3], head_size)
+    assert value.shape == (*physical.shape[:3], value_dim)
+    assert value_scale.shape == (*physical.shape[:3], scale_dim)
+    assert key.dtype == torch.float8_e4m3fn
+    assert value.dtype == torch.uint8
+    assert value_scale.dtype == torch.float8_e4m3fn
+
+    assert all(t.stride(0) == rows.stride(0) for t in (key, value, value_scale))
+    for marker, view in enumerate((key, value, value_scale), 1):
+        view[1].view(torch.uint8).fill_(marker)
+    for marker, region in enumerate(payload[1].split(widths), 1):
+        assert (region == marker).all()
+    assert not rows[0].any()
+    assert not rows[1, :padding].any() and not rows[1, page_end:].any()
+
+
+def test_fp8_k_nvfp4_v_cache_split_views_rejects_invalid_input() -> None:
+    with pytest.raises(ValueError, match="4D uint8"):
+        fp8_k_nvfp4_v_cache_split_views(torch.empty(2, 64, 4, 200), 128)
+    with pytest.raises(ValueError, match="Invalid"):
+        fp8_k_nvfp4_v_cache_split_views(
+            torch.empty(2, 64, 4, 201, dtype=torch.uint8), 128
+        )
 
 
 @pytest.mark.parametrize(
