@@ -16,7 +16,7 @@ TP_SIZE = 2
 HIDDEN = 16
 
 INT4_PAIR = (sp.sp_all_gather_int4, sp.sp_reduce_scatter_int4)
-COMMON_PAIR = (common_sp.sp_all_gather, sp.sp_reduce_scatter)
+COMMON_PAIR = (common_sp.sp_all_gather, common_sp.sp_reduce_scatter)
 
 
 class _Router:
