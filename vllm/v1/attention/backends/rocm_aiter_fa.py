@@ -20,7 +20,6 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.platforms.rocm import get_cdna_version
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
@@ -1019,14 +1018,15 @@ class AiterFlashAttentionMetadataBuilder(
                 cu_seq_lens_cpu[:, -1].max().item() if num_chunks > 0 else 0
             )
 
-            range_idx = torch.arange(max_cum_tokens, dtype=torch.int32, device="cpu")[
-                None, None, :
-            ]
-            idx_to_batch_tensor = range_idx == cu_seq_lens_cpu[:, 1:][:, :, None]
-            idx_to_batch_tensor = idx_to_batch_tensor.sum(
-                dim=1
-            )  # [num_chunks, max_cum_tokens]
-            token_to_batch_tensor = torch.cumsum(idx_to_batch_tensor, dim=1)
+            # A token's row is the number of rows that end at or before it.
+            positions = torch.arange(
+                max_cum_tokens, dtype=torch.int32, device="cpu"
+            ).expand(num_chunks, -1)
+            token_to_batch_tensor = torch.searchsorted(
+                cu_seq_lens_cpu[:, 1:].contiguous(),
+                positions.contiguous(),
+                right=True,
+            )
 
             chunk_context_metadata = AiterChunkContextMetadata(
                 workspace=self.extend_workspace,
@@ -1243,6 +1243,8 @@ class AiterFlashAttentionImpl(AttentionImpl):
             sinks,
             self.logits_soft_cap,
         )
+        from vllm.platforms.rocm import get_cdna_version
+
         # Prefill over the paged FP8 cache as one FP8 x FP8 unified_attention
         # call instead of CK on the new tokens plus, for extends, the per-chunk
         # gather/dequantize -> CK -> merge loop. Sliding-window layers keep the
