@@ -50,7 +50,8 @@ use vllm_server::{
     DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
     DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
     FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath, OutputLogConfig, OutputLogging,
-    ParserSelection, ReasoningEffort, RenderConfig, RendererSelection, Server, ServerConfig,
+    ParserSelection, ReasoningEffort, RenderConfig, RenderFingerprintCheck,
+    RenderFingerprintCompare, RenderFingerprintMismatch, RendererSelection, Server, ServerConfig,
 };
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel};
@@ -739,6 +740,29 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub enable_scale_out: Option<bool>,
 
+    /// How the `x-render-fingerprint` metadata of a `vllm.Inference` request is
+    /// compared with this server's render fingerprint. `inputs` compares the
+    /// manifest digest and the renderer name, and ignores the implementation,
+    /// its version and the tokenizer library. `full` compares the whole
+    /// string, so only the same renderer build matches.
+    #[arg(long, value_enum, default_value_t)]
+    #[serde(default)]
+    pub render_fingerprint_compare: RenderFingerprintCompareArg,
+
+    /// What to do when the caller's render fingerprint does not match.
+    /// `reject` fails the request with `FAILED_PRECONDITION` before generation
+    /// starts. `warn` accepts the request, logs the pair and counts it.
+    #[arg(long, value_enum, default_value_t)]
+    #[serde(default)]
+    pub on_render_fingerprint_mismatch: RenderFingerprintMismatchArg,
+
+    /// Reject `vllm.Inference` requests without `x-render-fingerprint`
+    /// metadata. The server then computes its fingerprint without
+    /// `--enable-scale-out`, and does not start if it has none.
+    #[arg(long, default_missing_value = "true", num_args = 0..=1)]
+    #[serde(default)]
+    pub require_render_fingerprint: Option<bool>,
+
     /// If set to True, only enable the Tokens In<>Out endpoint.
     /// This is intended for use in a Disaggregated Everything setup.
     ///
@@ -1282,6 +1306,17 @@ impl SharedRuntimeArgs {
             log_error_stack: self.log_error_stack.unwrap_or(self.server_dev_mode),
             enable_scale_out: self.tokens_only
                 || self.enable_scale_out.unwrap_or(self.server_dev_mode),
+            render_fingerprint_check: RenderFingerprintCheck {
+                compare: match self.render_fingerprint_compare {
+                    RenderFingerprintCompareArg::Inputs => RenderFingerprintCompare::Inputs,
+                    RenderFingerprintCompareArg::Full => RenderFingerprintCompare::Full,
+                },
+                on_mismatch: match self.on_render_fingerprint_mismatch {
+                    RenderFingerprintMismatchArg::Reject => RenderFingerprintMismatch::Reject,
+                    RenderFingerprintMismatchArg::Warn => RenderFingerprintMismatch::Warn,
+                },
+                require: self.require_render_fingerprint.unwrap_or(false),
+            },
             skip_model_name_validation: self.skip_model_name_validation,
             server_dev_mode: self.server_dev_mode,
             allow_runtime_lora_updating: self.allow_runtime_lora_updating,
@@ -1359,6 +1394,24 @@ impl From<DecisionsReadStrategyArg> for DecisionsReadStrategy {
             DecisionsReadStrategyArg::NextToken => Self::NextToken,
         }
     }
+}
+
+/// `--render-fingerprint-compare` values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RenderFingerprintCompareArg {
+    #[default]
+    Inputs,
+    Full,
+}
+
+/// `--on-render-fingerprint-mismatch` values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RenderFingerprintMismatchArg {
+    #[default]
+    Reject,
+    Warn,
 }
 
 /// `--fingerprint-mode` values.

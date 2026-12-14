@@ -54,6 +54,16 @@ pub struct SleepModeOperationLabels {
     pub operation: &'static str,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct RenderFingerprintCheckLabels {
+    pub result: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct RenderFingerprintLabels {
+    pub render_fingerprint: String,
+}
+
 pub(crate) type HttpRequestCounterFamily = Family<HttpRequestLabels, U64Counter>;
 pub(crate) type HttpHandlerHistogramFamily =
     Family<HttpHandlerLabels, Histogram, fn() -> Histogram>;
@@ -73,6 +83,8 @@ pub struct ApiServerMetrics {
     pub weight_operations_in_flight: WeightOperationGaugeFamily,
     pub sleep_mode_operation_duration_seconds: SleepModeOperationHistogramFamily,
     pub sleep_mode_operations_in_flight: SleepModeOperationGaugeFamily,
+    pub render_fingerprint_checks: Family<RenderFingerprintCheckLabels, U64Counter>,
+    pub render_fingerprint_info: Family<RenderFingerprintLabels, U64Gauge>,
 }
 
 impl ApiServerMetrics {
@@ -132,6 +144,21 @@ impl ApiServerMetrics {
             sleep_mode_operations_in_flight.clone(),
         );
 
+        let render_fingerprint_checks = Family::default();
+        registry.register(
+            "vllm:render_fingerprint_checks",
+            "Requests carrying prompt token IDs, by the outcome of the render fingerprint check.",
+            render_fingerprint_checks.clone(),
+        );
+
+        let render_fingerprint_info = Family::default();
+        registry.register(
+            "vllm:render_fingerprint_info",
+            "Render fingerprint of this server, as a label. Routers read it to send token IDs \
+             only to workers that match their renderer.",
+            render_fingerprint_info.clone(),
+        );
+
         Self {
             http_requests,
             http_request_duration_seconds,
@@ -140,6 +167,8 @@ impl ApiServerMetrics {
             weight_operations_in_flight,
             sleep_mode_operation_duration_seconds,
             sleep_mode_operations_in_flight,
+            render_fingerprint_checks,
+            render_fingerprint_info,
         }
     }
 

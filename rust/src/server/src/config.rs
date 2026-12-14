@@ -71,6 +71,37 @@ pub enum CoordinatorMode {
     External { address: String },
 }
 
+/// How a caller's render fingerprint is compared with the server's
+/// (`--render-fingerprint-compare`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum RenderFingerprintCompare {
+    /// The layout, the manifest digest and the renderer name.
+    #[default]
+    Inputs,
+    /// The whole string, so only the same build matches.
+    Full,
+}
+
+/// What a mismatched render fingerprint does
+/// (`--on-render-fingerprint-mismatch`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum RenderFingerprintMismatch {
+    /// Fail the request before generation starts.
+    #[default]
+    Reject,
+    /// Accept the request, log the pair and count it.
+    Warn,
+}
+
+/// The render fingerprint check of requests that carry prompt token IDs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct RenderFingerprintCheck {
+    pub compare: RenderFingerprintCompare,
+    pub on_mismatch: RenderFingerprintMismatch,
+    /// Reject a request without a fingerprint (`--require-render-fingerprint`).
+    pub require: bool,
+}
+
 /// HTTP/API-server behavior switches that affect route-layer responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Educe)]
 #[educe(Default)]
@@ -97,6 +128,8 @@ pub struct ApiServerOptions {
     pub log_error_stack: bool,
     /// When `true`, register the scale-out `/inference/v1/generate` route.
     pub enable_scale_out: bool,
+    /// How the caller's render fingerprint is checked on `vllm.Inference`.
+    pub render_fingerprint_check: RenderFingerprintCheck,
     /// Accept any requested model name, served by the base model unless it
     /// names a loaded LoRA adapter (`VLLM_SKIP_MODEL_NAME_VALIDATION`).
     pub skip_model_name_validation: bool,

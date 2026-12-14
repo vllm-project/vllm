@@ -20,6 +20,7 @@ use vllm_text::{
 
 use super::convert::{self, ResponseOpts};
 use super::{InferenceServer, pb};
+use crate::render_fingerprint_check;
 use crate::state::AppState;
 use crate::utils::InstrumentStreamExt as _;
 
@@ -153,6 +154,32 @@ impl InferenceServiceImpl {
     }
 }
 
+impl InferenceServiceImpl {
+    /// Fail a request whose renderer is configured differently from this
+    /// server, before any work is done for it.
+    fn check_render_fingerprint(
+        &self,
+        request: &Request<pb::GenerateRequest>,
+    ) -> Result<(), Status> {
+        render_fingerprint_check::check(
+            self.state.render_fingerprint.as_deref(),
+            request.metadata(),
+            self.state.api_server_options.render_fingerprint_check,
+        )
+    }
+
+    /// A response that reports this server's render fingerprint to the caller.
+    fn respond<T>(&self, message: T) -> Response<T> {
+        let mut response = Response::new(message);
+        if let Some(own) =
+            render_fingerprint_check::response_metadata(self.state.render_fingerprint.as_deref())
+        {
+            response.metadata_mut().insert(render_fingerprint_check::METADATA_KEY, own);
+        }
+        response
+    }
+}
+
 fn data_parallel_rank_from_metadata(
     request: &Request<pb::GenerateRequest>,
 ) -> Result<Option<u32>, Status> {
@@ -177,6 +204,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         &self,
         request: Request<pb::GenerateRequest>,
     ) -> Result<Response<pb::GenerateResponse>, Status> {
+        self.check_render_fingerprint(&request)?;
         let data_parallel_rank = data_parallel_rank_from_metadata(&request)?;
         let proto_req = request.into_inner();
         let response_opts = ResponseOpts::from_proto(proto_req.response.as_ref());
@@ -246,7 +274,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             "gRPC inference request completed"
         );
 
-        Ok(Response::new(pb::GenerateResponse {
+        Ok(self.respond(pb::GenerateResponse {
             prompt_info: Some(prompt_info),
             outputs: Some(outputs),
         }))
@@ -257,6 +285,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         &self,
         request: Request<pb::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStreamStream>, Status> {
+        self.check_render_fingerprint(&request)?;
         let data_parallel_rank = data_parallel_rank_from_metadata(&request)?;
         let proto_req = request.into_inner();
         let response_opts = ResponseOpts::from_proto(proto_req.response.as_ref());
@@ -294,7 +323,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             started_at,
         )
         .instrument_stream(request_span);
-        Ok(Response::new(Box::pin(response_stream)))
+        Ok(self.respond(Box::pin(response_stream) as Self::GenerateStreamStream))
     }
 }
 

@@ -14,6 +14,7 @@ mod mm_wire;
 mod model_names;
 mod render;
 mod render_fingerprint;
+mod render_fingerprint_check;
 mod routes;
 mod runtime;
 #[cfg(test)]
@@ -36,7 +37,8 @@ pub use config::{
     AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT,
     DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
     DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
-    HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging, ServerConfig, TlsConfig,
+    HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging, RenderFingerprintCheck,
+    RenderFingerprintCompare, RenderFingerprintMismatch, ServerConfig, TlsConfig,
 };
 pub use fingerprint::FingerprintMode;
 use hyper::body::Incoming;
@@ -229,21 +231,30 @@ async fn build_state(
             (llm, None)
         }
     };
-    let render_fingerprint = if config.api_server_options.enable_scale_out {
-        render_fingerprint::log_failure_and_omit(
-            render_fingerprint::for_server(
-                config,
-                renderer,
-                tokenizer_library.as_deref(),
-                u64::from(llm.info().max_model_len),
-                multimodal,
-                &resolved_model_files,
+    // Requiring the caller's fingerprint needs one to compare it with.
+    let require_render_fingerprint = config.api_server_options.render_fingerprint_check.require;
+    let render_fingerprint =
+        if config.api_server_options.enable_scale_out || require_render_fingerprint {
+            render_fingerprint::log_failure_and_omit(
+                render_fingerprint::for_server(
+                    config,
+                    renderer,
+                    tokenizer_library.as_deref(),
+                    u64::from(llm.info().max_model_len),
+                    multimodal,
+                    &resolved_model_files,
+                )
+                .await,
             )
-            .await,
-        )
-    } else {
-        None
-    };
+        } else {
+            None
+        };
+    if require_render_fingerprint && render_fingerprint.is_none() {
+        bail!(
+            "--require-render-fingerprint is set, but this server has no render fingerprint to \
+             compare with; see the warning above"
+        );
+    }
     let system_fingerprint = config.fingerprint_mode.fingerprint(llm.info().fingerprint.as_ref());
     let text = TextLlm::from_boxed(llm, text_backend)
         .with_served_model_name(metrics_model_name)
@@ -279,6 +290,11 @@ async fn build_state(
         .with_system_fingerprint(system_fingerprint)
         .with_decisions(decisions);
     if let Some(render_fingerprint) = render_fingerprint {
+        (vllm_metrics::METRICS.api_server.render_fingerprint_info)
+            .get_or_create(&vllm_metrics::RenderFingerprintLabels {
+                render_fingerprint: render_fingerprint.clone(),
+            })
+            .set(1);
         state = state.with_render_fingerprint(render_fingerprint);
     }
     if let Some((engine_core, server_info)) = &engine_core {
