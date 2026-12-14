@@ -81,6 +81,32 @@ First-Served (FCFS) and priority-based scheduling (where requests are processed
 based on assigned priority, with FCFS as a tie-breaker), configurable via the
 `--scheduling-policy` argument.
 
+### GPU-cache-aware remaining-prefill ordering
+
+To order unstarted waiting requests by the tokens not already cached on the GPU,
+select the optional asynchronous scheduler:
+
+```bash
+vllm serve <model> \
+    --async-scheduling \
+    --enable-prefix-caching \
+    --scheduler-cls vllm.v1.core.sched.remaining_prefill.RemainingPrefillAsyncScheduler
+```
+
+The scheduler ranks eligible requests by `max(1, num_tokens - gpu_cached_tokens)`,
+then arrival time and current queue position. Blocked and partially computed
+requests keep their queue slots. Running requests, allocation, chunking and
+connector operations use the native asynchronous scheduler unchanged. Without
+prefix caching, the ordering reduces to request length.
+
+This scheduler requires `--scheduling-policy fcfs` and
+`--cache-aware-admission-window 0` (both defaults). It probes the GPU prefix cache
+on each scheduling step; it does not credit CPU or external-store hits or start
+prefetches. There is no aging bound: a sustained arrival stream of requests with
+less remaining work can starve longer requests. Each step scans the waiting
+queue and sorts its eligible entries. Use FCFS or priority scheduling when those
+tradeoffs are unsuitable. The default scheduler is unchanged.
+
 ### Hardware
 
 | Hardware      | Status          |

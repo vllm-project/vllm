@@ -545,3 +545,37 @@ def _get_count(before: list[Metric], after: list[Metric], name: str) -> int:
     assert isinstance(before_metric, Counter)
     assert isinstance(after_metric, Counter)
     return after_metric.value - before_metric.value
+
+
+@single_gpu_only
+def test_remaining_prefill_preserves_greedy_outputs(
+    vllm_runner: type[VllmRunner], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    warm = "The quick brown fox jumps over the lazy dog. " * 12
+    prompts = ["Explain the solar system. " * 40, "What is 2 + 2?", warm]
+    results = []
+    for scheduler_cls in (
+        "vllm.v1.core.sched.async_scheduler.AsyncScheduler",
+        "vllm.v1.core.sched.remaining_prefill.RemainingPrefillAsyncScheduler",
+    ):
+        with vllm_runner(
+            MODEL,
+            scheduler_cls=scheduler_cls,
+            async_scheduling=True,
+            enable_prefix_caching=True,
+            enable_chunked_prefill=True,
+            max_num_seqs=2,
+            max_num_batched_tokens=64,
+            max_model_len=512,
+            dtype="float32",
+            enforce_eager=True,
+            attention_config={"backend": "FLEX_ATTENTION"},
+        ) as model:
+            model.generate_greedy([warm], max_tokens=1)
+            outputs = model.llm.generate(
+                prompts, SamplingParams(temperature=0, max_tokens=8)
+            )
+            assert outputs[2].num_cached_tokens > 0
+            results.append([list(r.outputs[0].token_ids) for r in outputs])
+    assert results[0] == results[1]
