@@ -124,7 +124,7 @@ def _make_backend() -> tuple[DmaCopyBackend, torch.Tensor, torch.Tensor]:
             (NUM_BLOCKS, BLOCK_BYTES), dtype=torch.int8, device="cpu", pin_memory=True
         )
     }
-    low_pri = torch.cuda.Stream.priority_range()[0]
+    low_pri = min(torch.cuda.Stream.priority_range()[0], 0)
     backend = DmaCopyBackend()
     backend.init(
         gpu,
