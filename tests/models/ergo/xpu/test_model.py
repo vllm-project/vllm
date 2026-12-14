@@ -66,10 +66,9 @@ def test_xpu_dispatch_imports_no_cuda_code():
 # Longer than the 33-token window and than one 256-token prefill chunk.
 PROMPT_LEN = 298
 DECODE_STEPS = 16
-# Measured for every case below: prefill mean 0.011-0.013 / max <= 0.052,
-# decode mean <= 0.010 / max <= 0.029. The bounds leave about 2x headroom and
-# stay 5x below the smallest error of a reference with one architectural
-# detail wrong (sliding window off by one: mean 0.16).
+# About 2x the measured errors, and 5x below the smallest error of a
+# reference with one architectural detail wrong (sliding window off by one:
+# mean 0.16).
 MEAN_BOUND, MAX_BOUND = 0.03, 0.1
 
 
@@ -111,6 +110,31 @@ def _eplb_maps(model) -> list[list[list[int]]]:
         for m in model.modules()
         if getattr(getattr(m, "eplb_state", None), "logical_to_physical_map", None)
         is not None
+    ]
+
+
+def _count_hook_calls(model) -> None:
+    """Counts the Python calls of every layer's `post_gemm2_hook`. A replayed
+    graph runs the captured kernels without calling it."""
+    for m in model.modules():
+        kernel = getattr(getattr(m, "quant_method", None), "moe_kernel", None)
+        if kernel is None:
+            continue
+        fused, hook = kernel.fused_experts, kernel.fused_experts.post_gemm2_hook
+
+        def counted(*args, _fused=fused, _hook=hook):
+            _fused.hook_calls += 1
+            _hook(*args)
+
+        fused.hook_calls = 0
+        fused.post_gemm2_hook = counted
+
+
+def _hook_calls(model) -> list[int]:
+    return [
+        m.quant_method.moe_kernel.fused_experts.hook_calls
+        for m in model.modules()
+        if getattr(getattr(m, "quant_method", None), "moe_kernel", None) is not None
     ]
 
 
@@ -162,6 +186,7 @@ def test_tiny_model_matches_torch_reference(
             # Every rank holds remote experts, which its hook must skip.
             assert all(m is not None and -1 in m for r in maps for m in r), maps
         placement = vllm.llm.apply_model(_eplb_maps)
+        vllm.llm.apply_model(_count_hook_calls)
         out = vllm.llm.generate(
             [{"prompt_token_ids": prompt}],
             SamplingParams(
@@ -172,6 +197,13 @@ def test_tiny_model_matches_torch_reference(
                 prompt_logprobs=0,
             ),
         )[0]
+        calls = [c for r in vllm.llm.apply_model(_hook_calls) for c in r]
+        # Eager runs the hook in every forward (2 prefill chunks, 15 decode
+        # steps); in graph mode the replayed decode steps skip it.
+        graphs = not kwargs["enforce_eager"]
+        assert all(c < DECODE_STEPS if graphs else c >= DECODE_STEPS for c in calls), (
+            calls
+        )
         if extra.get("enable_eplb"):
             # The decode steps after a rearrangement ran on moved experts.
             assert vllm.llm.apply_model(_eplb_maps) != placement

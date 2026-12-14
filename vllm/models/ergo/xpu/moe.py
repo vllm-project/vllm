@@ -247,20 +247,26 @@ class ErgoMoE(nn.Module):
         quant_method = self.experts.routed_experts.quant_method
         moe_kernel = getattr(quant_method, "moe_kernel", None)
         experts = None if moe_kernel is None else moe_kernel.fused_experts
-        if not isinstance(experts, (TritonExperts, XPUExperts)):
+        # TritonExperts subclasses (the emulation experts) may renumber
+        # topk_ids, which the hook uses to index the per-expert norm scales.
+        if not (type(experts) is TritonExperts or isinstance(experts, XPUExperts)):
             raise NotImplementedError(
                 "Ergo normalizes every route before the top-k sum, which needs "
-                "Triton or XPU experts on XPU; got "
+                "TritonExperts or XPU experts on XPU; got "
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
-        if experts.quant_dtype is not None and not experts.expects_unquantized_inputs:
-            # The vllm-xpu-kernels MoE hooks reject quantized activations.
+        impl = experts.fused_moe_impl if isinstance(experts, XPUExperts) else None
+        if impl is not None and (
+            impl._use_ref
+            or impl.recipe == "mxfp4_fp8"
+            or (impl.recipe != "bf16" and not impl._uses_xe2)
+        ):
             raise NotImplementedError(
                 "Ergo's per-route norm runs as a vllm-xpu-kernels MoE hook, "
-                "which needs unquantized activations; "
-                f"{type(experts).__name__} quantizes them to "
-                f"{experts.quant_dtype} on this GPU (it keeps them unquantized "
-                "on Xe2 and Xe3 GPUs only)."
+                "which needs the kernel path with unquantized activations; on "
+                f"this GPU and environment {type(experts).__name__} takes the "
+                f"reference path or quantizes the activations (recipe "
+                f"{impl.recipe!r})."
             )
         experts.post_gemm2_hook = self._finalize_routes
 

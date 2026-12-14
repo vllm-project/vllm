@@ -5,8 +5,11 @@ renormalized, scaled weights, ReLU² experts, each route RMS-normalized with
 its expert's scale by the experts' `post_gemm2_hook`, and the shared expert)
 against an fp32 torch reference, for both XPU experts kernels: `XPUExperts`
 (the default; its hook runs through the vllm-xpu-kernels `output_hook`) and
-`TritonExperts` (`moe_backend="triton"`), and for MXFP4 experts
-(`XPUExpertsMxFp4`, whose GEMM1 input is rounded to MXFP8 as in training)."""
+`TritonExperts` (`moe_backend="triton"`), and for MXFP4 and MXFP8 experts
+(`XPUExpertsMxFp4`, `XPUExpertsMxFp8`, whose GEMM1 input is rounded to MXFP8
+as in training)."""
+
+from contextlib import contextmanager
 
 import pytest
 import torch
@@ -82,27 +85,33 @@ def _weights(num_experts, inter, gen):
     }
 
 
-@pytest.mark.parametrize(
-    "moe_backend,quant", [("auto", None), ("triton", None), ("auto", "mxfp4")]
-)
-@pytest.mark.parametrize("num_experts,inter", [(256, 512), (64, 1024)])
-@pytest.mark.parametrize("tokens", [1, 200])
-def test_moe_block_matches_torch(
-    tmp_path, moe_backend, quant, num_experts, inter, tokens
-):
+def _mxfp8(num_experts, rows, cols, exponent, gen):
+    """Random `[E, rows, cols]` e4m3 values and `[E, rows, cols / 32]` e8m0
+    block scales around `2^exponent` (checkpoint layout `[E, out, in]`), and
+    their fp32 values transposed to the reference's `[E, in, out]`."""
+    codes = (2 * torch.randn(num_experts, rows, cols, generator=gen)).to(
+        torch.float8_e4m3fn
+    )
+    scales = torch.randint(-1, 2, (num_experts, rows, cols // 32), generator=gen)
+    scales = (scales + 127 + exponent).to(torch.uint8)
+    values = codes.float() * torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
+    return codes, scales, values.transpose(1, 2)
+
+
+_QUANT = {"mxfp4": _mxfp4, "mxfp8": _mxfp8}
+
+
+@contextmanager
+def _ergo_moe(tmp_path, moe_backend, quant, num_experts, inter, gen):
+    """An `ErgoMoE` on one rank, loaded through `load_weights` with
+    checkpoint-layout tensors and post-processed by its quant method; yields
+    the config, the block, its reference weights and its config dict.
+    `ErgoMoE.process_weights_after_loading` (the hook setup) is left to the
+    caller."""
     from vllm.distributed import (
         cleanup_dist_env_and_memory,
         init_distributed_environment,
         initialize_model_parallel,
-    )
-    from vllm.forward_context import set_forward_context
-    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
-    from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
-        XPUExperts,
-        XPUExpertsMxFp4,
-    )
-    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
-        mxfp8_e4m3_quant_dequant,
     )
     from vllm.models.ergo.xpu.moe import ErgoMoE
     from vllm.utils.torch_utils import set_default_torch_dtype
@@ -127,20 +136,19 @@ def test_moe_block_matches_torch(
         ),
         kernel_config=KernelConfig(moe_backend=moe_backend),
     )
-    gen = torch.Generator().manual_seed(num_experts * 1000 + tokens)
     w = _weights(num_experts, inter, gen)
     experts = [("up_proj", w["up_proj"]), ("down_proj", w["down_proj"])]
     if quant:
-        up, up_scale, w["up_proj"] = _mxfp4(num_experts, inter, HIDDEN, -8, gen)
-        down, down_scale, w["down_proj"] = _mxfp4(num_experts, HIDDEN, inter, -6, gen)
+        up, up_scale, w["up_proj"] = _QUANT[quant](num_experts, inter, HIDDEN, -8, gen)
+        down, down_scale, w["down_proj"] = _QUANT[quant](
+            num_experts, HIDDEN, inter, -6, gen
+        )
         experts = [
             ("up_proj", up),
             ("up_proj_scale", up_scale),
             ("down_proj", down),
             ("down_proj_scale", down_scale),
         ]
-    f = "layers.1.feed_forward."
-    ref_w = {f + k: v for k, v in w.items()}
     try:
         with set_current_vllm_config(config), set_default_torch_dtype(torch.bfloat16):
             init_distributed_environment(
@@ -179,40 +187,95 @@ def test_moe_block_matches_torch(
                     method = getattr(layer, "quant_method", None)
                     if method is not None:
                         method.process_weights_after_loading(layer)
-                block.process_weights_after_loading()
-                kernel = block.experts.routed_experts.quant_method.moe_kernel
-                assert kernel is not None
-                expected = {
-                    ("auto", None): XPUExperts,
-                    ("triton", None): TritonExperts,
-                    ("auto", "mxfp4"): XPUExpertsMxFp4,
-                }[moe_backend, quant]
-                assert isinstance(kernel.fused_experts, expected)
-                assert kernel.fused_experts.post_gemm2_hook is not None
-            ids = _route(tokens, num_experts, gen)
-            x = _inputs(w["gate_kernel"], ids, gen)
-            with set_forward_context(None, config), torch.inference_mode():
-                routed, shared = block(x.to(DEVICE))
-            # The shared expert and the router see `x`; MXFP4 experts see its
-            # MXFP8 values.
-            x8 = mxfp8_e4m3_quant_dequant(x.to(DEVICE)).cpu() if quant else x
-            ref_routed, ref_shared, ref_ids = ref_moe(
-                x.float(), ref_w, f, cfg, expert_x=x8.float()
-            )
-            assert (ref_ids.sort(-1).values == ids.sort(-1).values).all()
-            for name, out, ref in (
-                ("routed", routed, ref_routed),
-                ("shared", shared, ref_shared),
-            ):
-                err = (out.float().cpu() - ref).norm() / ref.norm()
-                # bf16 roundings (activations, routes, output) in fp32
-                # accumulation: a few 2^-9 relative.
-                assert err < 1e-2, f"{name} rel-L2 {err:.2e}"
-            if isinstance(kernel.fused_experts, XPUExperts):
-                _check_hook_rows(block, kernel.fused_experts, x.to(DEVICE), config)
+            yield config, block, w, cfg
     finally:
         reset_workspace_manager()
         cleanup_dist_env_and_memory()
+
+
+@pytest.mark.parametrize(
+    "moe_backend,quant",
+    [("auto", None), ("triton", None), ("auto", "mxfp4"), ("auto", "mxfp8")],
+)
+@pytest.mark.parametrize("num_experts,inter", [(256, 512), (64, 1024)])
+@pytest.mark.parametrize("tokens", [1, 200])
+def test_moe_block_matches_torch(
+    tmp_path, moe_backend, quant, num_experts, inter, tokens
+):
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+    from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
+        XPUExperts,
+        XPUExpertsMxFp4,
+        XPUExpertsMxFp8,
+    )
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quant_dequant,
+    )
+
+    gen = torch.Generator().manual_seed(num_experts * 1000 + tokens)
+    with _ergo_moe(tmp_path, moe_backend, quant, num_experts, inter, gen) as (
+        config,
+        block,
+        w,
+        cfg,
+    ):
+        block.process_weights_after_loading()
+        kernel = block.experts.routed_experts.quant_method.moe_kernel
+        assert kernel is not None
+        expected = {
+            ("auto", None): XPUExperts,
+            ("triton", None): TritonExperts,
+            ("auto", "mxfp4"): XPUExpertsMxFp4,
+            ("auto", "mxfp8"): XPUExpertsMxFp8,
+        }[moe_backend, quant]
+        assert isinstance(kernel.fused_experts, expected)
+        assert kernel.fused_experts.post_gemm2_hook is not None
+        ids = _route(tokens, num_experts, gen)
+        x = _inputs(w["gate_kernel"], ids, gen)
+        with set_forward_context(None, config), torch.inference_mode():
+            routed, shared = block(x.to(DEVICE))
+        # The shared expert and the router see `x`; MX experts see its MXFP8
+        # values.
+        x8 = mxfp8_e4m3_quant_dequant(x.to(DEVICE)).cpu() if quant else x
+        f = "layers.1.feed_forward."
+        ref_routed, ref_shared, ref_ids = ref_moe(
+            x.float(), {f + k: v for k, v in w.items()}, f, cfg, expert_x=x8.float()
+        )
+        assert (ref_ids.sort(-1).values == ids.sort(-1).values).all()
+        for name, out, ref in (
+            ("routed", routed, ref_routed),
+            ("shared", shared, ref_shared),
+        ):
+            err = (out.float().cpu() - ref).norm() / ref.norm()
+            # bf16 roundings (activations, routes, output) in fp32
+            # accumulation: a few 2^-9 relative.
+            assert err < 1e-2, f"{name} rel-L2 {err:.2e}"
+        if isinstance(kernel.fused_experts, XPUExperts):
+            _check_hook_rows(block, kernel.fused_experts, x.to(DEVICE), config)
+
+
+@pytest.mark.parametrize(
+    "env,quant",
+    [
+        ("VLLM_XPU_FUSED_MOE_USE_REF", None),
+        ("FORCE_XE3P_KERNEL", "mxfp4"),
+        ("VLLM_XPU_FUSED_MOE_USE_MXFP4_FP8", "mxfp4"),
+    ],
+)
+def test_moe_block_rejects_kernel_paths_without_hooks(
+    tmp_path, monkeypatch, env, quant
+):
+    """The vllm-xpu-kernels reference path and its quantized-activation
+    recipes do not run Ergo's hook; loading fails instead of the first
+    forward."""
+    monkeypatch.setenv(env, "1")
+    gen = torch.Generator().manual_seed(0)
+    with (
+        _ergo_moe(tmp_path, "auto", quant, 64, 512, gen) as (_, block, _, _),
+        pytest.raises(NotImplementedError, match="MoE hook"),
+    ):
+        block.process_weights_after_loading()
 
 
 def _check_hook_rows(block, fused, x, config):

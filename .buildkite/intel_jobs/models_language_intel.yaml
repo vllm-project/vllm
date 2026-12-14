@@ -87,6 +87,7 @@ steps:
   - vllm/models/ergo/configs.py
   - vllm/models/ergo/strict_thinking.py
   - vllm/models/ergo/xpu/
+  - vllm/model_executor/layers/activation.py
   - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/layers/attention/
   - vllm/model_executor/layers/layernorm.py
@@ -97,7 +98,11 @@ steps:
   - vllm/model_executor/layers/quantization/modelopt.py
   - vllm/model_executor/layers/quantization/mxfp4.py
   - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
+  - vllm/model_executor/layers/quantization/utils/quant_utils.py
   - vllm/model_executor/model_loader/weight_utils.py
+  - vllm/model_executor/utils.py
+  - vllm/config/kernel.py
+  - vllm/forward_context.py
   - vllm/distributed/communication_op.py
   - vllm/distributed/eplb/
   - vllm/tokenizers/ergo.py
@@ -105,15 +110,19 @@ steps:
   - vllm/utils/torch_utils.py
   - vllm/platforms/xpu.py
   - vllm/v1/worker/xpu_model_runner.py
+  - vllm/v1/worker/xpu_worker.py
+  - vllm/v1/worker/workspace.py
   - vllm/v1/worker/gpu/sample/logits_processor/
   - vllm/compilation/
   - requirements/xpu.txt
   - tests/models/ergo/xpu/
   - tests/models/ergo/test_strict_thinking.py
   - tests/models/test_initialization.py
+  - tests/model_executor/model_loader/test_reload.py
   commands:
     - >-
       pytest -v -s
       tests/models/ergo/xpu
       tests/models/ergo/test_strict_thinking.py
       'tests/models/test_initialization.py::test_can_initialize_large_subset[ErgoForCausalLM]'
+      tests/model_executor/model_loader/test_reload.py::test_ergo_residual_coefficients_keep_addresses_after_reload
