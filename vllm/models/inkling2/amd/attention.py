@@ -50,6 +50,7 @@ from ..configs import Inkling2ModelConfig
 from .ops.attention import (
     FAR_MIN_QUERY_LEN,
     far_band_supported,
+    far_route,
     gate_sink,
     gated_rel_attention,
     max_split_query_len,
@@ -88,9 +89,10 @@ class Inkling2AttentionMetadataBuilder(FlashAttentionMetadataBuilder):
         )
         # Host-side shape of the prefill requests (after the decodes), for
         # the far/band split of full layers (`far_band_attention`): the
-        # longest query and the key lengths.
+        # longest query, the key lengths and the query starts.
         md.prefill_max_query_len = 0
         md.prefill_seq_lens_cpu = None
+        md.prefill_query_start_cpu = None
         seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
         if md.num_prefill_reqs and seq_lens_cpu is not None:
             first = md.num_decode_reqs
@@ -98,6 +100,7 @@ class Inkling2AttentionMetadataBuilder(FlashAttentionMetadataBuilder):
             qsl = common_attn_metadata.query_start_loc_cpu[first : num_reqs + 1]
             md.prefill_max_query_len = int((qsl[1:] - qsl[:-1]).max())
             md.prefill_seq_lens_cpu = seq_lens_cpu[first:num_reqs]
+            md.prefill_query_start_cpu = qsl - qsl[0]
         return md
 
 
@@ -474,18 +477,26 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         cu_seqlens_q = md.query_start_loc[num_decodes:]
         if num_decodes:
             cu_seqlens_q = cu_seqlens_q - num_decode_tokens
-        # Long chunks run as far and band parts (`far_band_attention`), when
-        # the batch's decodes were split off above (the host-side shape
-        # covers the prefills only).
+        # Long chunks, and short ones over many far keys (`far_route`), run
+        # as far and band parts (`far_band_attention`), when the batch's
+        # decodes were split off above (the host-side shape covers the
+        # prefills only).
         far_keys = 0
+        far_lens_cpu = None
         if (
             self.far_band
             and num_decodes == md.num_decode_reqs
-            and getattr(md, "prefill_max_query_len", 0) >= FAR_MIN_QUERY_LEN
             and md.prefill_seq_lens_cpu is not None
         ):
-            far = md.prefill_seq_lens_cpu - self.rel_extent
-            far_keys = int(far.clamp(min=0).sum())
+            lens = (md.prefill_seq_lens_cpu - self.rel_extent).clamp(min=0)
+            qs = getattr(md, "prefill_query_start_cpu", None)
+            if (
+                getattr(md, "prefill_max_query_len", 0) >= FAR_MIN_QUERY_LEN
+                if qs is None
+                else far_route((qs[1:] - qs[:-1]).tolist(), lens.tolist())
+            ):
+                far_lens_cpu = lens
+                far_keys = int(far_lens_cpu.sum())
         gated_rel_attention(
             clipped_q[num_decode_tokens:],
             key_cache,
@@ -504,4 +515,6 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             max_seqlen_k=md.max_seq_len if self.split_prefill else 0,
             max_split_tokens=2 * self.max_num_batched_tokens - clipped_q.shape[0],
             far_keys=far_keys,
+            far_lens_cpu=far_lens_cpu,
+            query_start_cpu=getattr(md, "prefill_query_start_cpu", None),
         )

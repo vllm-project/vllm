@@ -11,6 +11,7 @@ programs (split-KV) and merge the partial outputs in a second launch.
 """
 
 import functools
+import heapq
 import math
 
 import torch
@@ -559,6 +560,8 @@ def gated_rel_attention(
     max_seqlen_k: int = 0,
     max_split_tokens: int = 0,
     far_keys: int = 0,
+    far_lens_cpu: torch.Tensor | None = None,
+    query_start_cpu: torch.Tensor | None = None,
 ) -> None:
     """Write the gated bf16 `(T, H * D)` attention output (`gate_sink` of
     `rel_attention`) to `result`. Tokens after the last request's are
@@ -567,7 +570,9 @@ def gated_rel_attention(
     Full layers given the longest request `max_seqlen_k` split each query
     tile's keys (`plan_prefill_splits`) into fp32 partials of at most
     `max_split_tokens` rows in all, merged with the gate and sink. With
-    `far_keys` (see `far_band_attention`) they run as far and band parts."""
+    `far_keys` (see `far_band_attention`) they run as far and band parts,
+    given the prefills' host-side far lengths and query starts with key
+    splits."""
     num_tokens, num_heads = q.shape[:2]
     nt = num_actual_tokens
     if window < 0 and far_keys > 0 and nt > 0:
@@ -588,6 +593,8 @@ def gated_rel_attention(
             num_actual_tokens=nt,
             softmax_scale=softmax_scale,
             extent=sheared_bias.shape[2] - 256,
+            far_lens_cpu=far_lens_cpu,
+            query_start_cpu=query_start_cpu,
         )
         return
     num_splits = 1
@@ -717,9 +724,208 @@ def plan_prefill_splits(
 # sink. Queries less than `extent` into their request have no far keys: the
 # asm kernel writes them 0 with LSE -inf, which the merge weighs 0. Without
 # key splits the asm kernel fills the GPU only from about
-# `FAR_MIN_QUERY_LEN` query tokens of one request.
+# `FAR_MIN_QUERY_LEN` query tokens of one request; with them shorter chunks
+# take the route too (`far_route`).
 FAR_MIN_QUERY_LEN = 3584
 _FAR_GATHER_KEYS = 16
+# Key splits of the far part. The asm kernel runs one workgroup of
+# `_FAR_TILE` query rows (causal: a head and a tail tile) per head, request
+# and tile on one compute unit at a time, so a 4,096-token chunk fills 192 of
+# 304 MI300X compute units and a short chunk over many keys a few dozen,
+# which walk all its keys. A request's far keys `[0, F)` split instead into
+# a rectangle `[0, F - q)` that every query sees (no mask) and the causal
+# q x q triangle after it: the rectangle runs in near-equal key slices on
+# the non-causal kernel (`fwd_hd128_bf16_rtna_group`, the request's query
+# rows replicated per slice), the triangles in one causal call, and
+# `_far_band_combine_kernel` merges the slices by LSE with the band. The
+# slice count per request comes from a list-scheduling estimate of both
+# launches (`_far_run`) over a few target workgroup counts; requests
+# with less than `_FAR_MIN_SLICE` rectangle keys run whole in the causal
+# call. The replicated query rows and the slices' outputs take at most the
+# memory of `_FAR_SPLIT_MAX_KEYS` gathered far keys with the gather itself.
+_FAR_SPLIT_MAX_KEYS = 1 << 19
+_FAR_TILE = 256
+_FAR_MIN_SLICE = 1024
+_FAR_MAX_SLICES = 16
+_FAR_WAVE_TARGETS = (2, 3, 4, 5, 6, 8)
+# Fixed cost of a workgroup in keys of its walk (its Q tile and epilogue),
+# and of a split (the second launch, the query replicas, the slices' merge),
+# fitted on 128 MI300X shapes (6 wrong choices, 137 us of 187 ms left).
+_FAR_WG_KEYS = 512
+_FAR_SPLIT_KEYS = 2048
+_FAR_BALANCED = 1.25
+# Steps whose chunks are all under `FAR_MIN_QUERY_LEN` take the far/band
+# route with key splits when they hold `_FAR_ROUTE_MIN_PAIRS` far
+# query-key pairs, `_FAR_ROUTE_SHARE` of them in requests of at least
+# `_FAR_ROUTE_MIN_QUERY` query tokens: shorter chunks waste most of the asm
+# kernel's 256-row tiles, and fewer pairs its fixed costs (1.03-1.53x over
+# the key-split Triton path on such steps, 0.43-0.99x outside the rule).
+_FAR_ROUTE_MIN_QUERY = 768
+_FAR_ROUTE_MIN_PAIRS = 12 << 20
+_FAR_ROUTE_SHARE = 0.8
+
+
+def far_route(query_lens: list[int], far_lens: list[int]) -> bool:
+    """Whether the full layers run a prefill batch with these query lengths
+    and far key counts (`max(seq_len - extent, 0)`) as far and band parts."""
+    if max(query_lens, default=0) >= FAR_MIN_QUERY_LEN:
+        return True
+    # Half the split's key budget leaves room for its query replicas
+    # (`far_band_attention`).
+    if sum(far_lens) > _FAR_SPLIT_MAX_KEYS // 2:
+        return False
+    total = long = 0
+    for ql, fl in zip(query_lens, far_lens):
+        # Bottom-right causal pairs of `ql` queries over `fl` far keys.
+        pairs = ql * (fl - ql) + ql * (ql + 1) // 2 if fl >= ql else fl * (fl + 1) // 2
+        total += pairs
+        long += pairs if ql >= _FAR_ROUTE_MIN_QUERY else 0
+    return total >= _FAR_ROUTE_MIN_PAIRS and long >= _FAR_ROUTE_SHARE * total
+
+
+def _far_run(wgs: list[float], slots: int) -> float:
+    """Makespan of workgroups taken in order by the first free of `slots`
+    compute units."""
+    heap = [0.0] * min(slots, len(wgs))
+    for w in wgs:
+        heapq.heappush(heap, heapq.heappop(heap) + w)
+    return max(heap, default=0.0)
+
+
+def _far_causal_wgs(
+    qlens: tuple[int, ...], keys: list[int], num_heads: int
+) -> list[float]:
+    """The workgroups (keys of their walk) of a causal (bottom-right) group
+    launch of `keys[r]` keys per request in dispatch order: one per head,
+    request and pair of a head and a tail query tile, head first, then
+    request, then tile pair."""
+    tiles = [-(-ql // _FAR_TILE) for ql in qlens]
+    wgs = []
+    for z in range((max(tiles) + 1) // 2):
+        for ql, nt, k in zip(qlens, tiles, keys):
+            if z >= (nt + 1) // 2:
+                continue
+            pair = (z,) if nt - 1 - z == z else (z, nt - 1 - z)
+            walk = sum(min(k, max(0, k - ql + (i + 1) * _FAR_TILE)) for i in pair)
+            wgs += [walk + _FAR_WG_KEYS] * num_heads
+    return wgs
+
+
+def _far_rect_makespan(
+    qlens: tuple[int, ...],
+    rect: list[int],
+    counts: list[int],
+    num_heads: int,
+    slots: int,
+) -> float:
+    """Estimated length in keys of the non-causal launch of the rectangle
+    slices: a workgroup per head, slice and query tile, dispatched head
+    first, then slice, then tile."""
+    ents = []
+    for ql, r_keys, n in zip(qlens, rect, counts):
+        ents += [
+            (-(-ql // _FAR_TILE), r_keys * (j + 1) // n - r_keys * j // n)
+            for j in range(n)
+        ]
+    wgs = [
+        keys + _FAR_WG_KEYS
+        for z in range(max((t for t, _ in ents), default=0))
+        for t, keys in ents
+        if z < t
+    ]
+    return _far_run([w for w in wgs for _ in range(num_heads)], slots)
+
+
+@functools.lru_cache(maxsize=16)
+def _far_split_plan(
+    qlens: tuple[int, ...], flens: tuple[int, ...], num_heads: int, max_rows: int
+) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    """`(slices per request, causal keys per request)` of the far part's key
+    split (see `_FAR_SPLIT_MAX_KEYS`), or None to run it in one causal call: no
+    request has `_FAR_MIN_SLICE` rectangle keys, no plan replicates at most
+    `max_rows` query rows, or none is estimated faster than one call."""
+    rect = [F - ql if F - ql >= _FAR_MIN_SLICE else 0 for ql, F in zip(qlens, flens)]
+    work = sum(-(-ql // _FAR_TILE) * r for ql, r in zip(qlens, rect)) * num_heads
+    if not work:
+        return None
+    tail_k = [F - r for F, r in zip(flens, rect)]
+    slots = num_compute_units()
+    whole = _far_causal_wgs(qlens, list(flens), num_heads)
+    # Two resident workgroups per compute unit hide each other's latency:
+    # a single call of at least that many near-equal walks runs at 70-75% of
+    # the BF16 peak (three or four 4,096-token chunks at equal context),
+    # which no split beat on MI300X (0.94-1.00x).
+    mean = sum(whole) / len(whole)
+    if len(whole) >= 2 * slots and max(whole) <= _FAR_BALANCED * mean:
+        return None
+    causal = _far_run(_far_causal_wgs(qlens, tail_k, num_heads), slots)
+    best = (_far_run(whole, slots), None)
+    for waves in _FAR_WAVE_TARGETS:
+        length = max(work / (waves * slots), _FAR_MIN_SLICE)
+        counts = [
+            min(_FAR_MAX_SLICES, max(1, round(r / length))) if r else 0 for r in rect
+        ]
+        if sum(n * ql for n, ql in zip(counts, qlens)) > max_rows:
+            continue
+        cost = causal + _far_rect_makespan(qlens, rect, counts, num_heads, slots)
+        if cost + _FAR_SPLIT_KEYS < best[0]:
+            best = (cost + _FAR_SPLIT_KEYS, tuple(counts))
+    return None if best[1] is None else (best[1], tuple(tail_k))
+
+
+@functools.lru_cache(maxsize=16)
+def _far_split_meta(
+    qlens: tuple[int, ...],
+    flens: tuple[int, ...],
+    counts: tuple[int, ...],
+    tail_k: tuple[int, ...],
+    device: torch.device,
+) -> dict:
+    """Device metadata of a key-split plan (one pinned upload per step; the
+    full layers reuse it)."""
+    qs = [0]
+    fs = [0]
+    for ql, F in zip(qlens, flens):
+        qs.append(qs[-1] + ql)
+        fs.append(fs[-1] + F)
+    rect_q, rect_k, rect_kp, base, row = [0], [0], [], [], 0
+    for r, (ql, F, n, tk) in enumerate(zip(qlens, flens, counts, tail_k)):
+        base.append(row)
+        r_keys = F - tk
+        for j in range(n):
+            lo, hi = r_keys * j // n, r_keys * (j + 1) // n
+            rect_q.append(rect_q[-1] + ql)
+            rect_k.append(rect_k[-1] + hi - lo)
+            rect_kp.append(fs[r] + lo)
+        row += n * ql
+    rect_kp.append(fs[-1])
+    tail_c, tail_kp = [0], []
+    for r, tk in enumerate(tail_k):
+        tail_c.append(tail_c[-1] + tk)
+        tail_kp.append(fs[r + 1] - tk)
+    tail_kp.append(fs[-1])
+    parts = [rect_q, rect_k, rect_kp, tail_c, tail_kp, base, list(counts)]
+    flat = torch.tensor([x for p in parts for x in p], dtype=torch.int32).pin_memory()
+    flat = flat.to(device, non_blocking=True)
+    views, off = [], 0
+    for p in parts:
+        views.append(flat[off : off + len(p)])
+        off += len(p)
+    return dict(
+        rect_cu_q=views[0],
+        rect_cu_k=views[1],
+        rect_cu_kp=views[2],
+        tail_cu_k=views[3],
+        tail_cu_kp=views[4],
+        rect_base=views[5],
+        rect_n=views[6],
+        rows=row,
+        counts=counts,
+        base=base,
+        max_rect_k=max(b - a for a, b in zip(rect_k, rect_k[1:])),
+        max_tail_k=max(tail_k),
+        qs=qs,
+    )
 
 
 @functools.cache
@@ -803,7 +1009,7 @@ def _gather_far_kv_kernel(
 
 
 # Not specialized: the LSE head strides (the launch's token count).
-@triton.jit(do_not_specialize=["num_reqs", "stride_lf", "stride_lb"])
+@triton.jit(do_not_specialize=["num_reqs", "stride_lf", "stride_lb", "stride_lr"])
 def _far_band_combine_kernel(
     OFar,
     LseFar,
@@ -818,13 +1024,22 @@ def _far_band_combine_kernel(
     stride_lb,
     stride_gate,
     stride_sink,
+    ORect,
+    LseRect,
+    RectBase,
+    RectN,
+    stride_lr,
     H: tl.constexpr,
     D: tl.constexpr,
+    RECT: tl.constexpr = False,
+    RB: tl.constexpr = 16,
 ):
     """Merge the far part (bf16 output, natural-log LSE, -inf without keys)
     and the band part (fp32, natural-log LSE; it always has the diagonal
     key) of one token and head, then apply the output gate and attention
-    sink."""
+    sink. With `RECT` the far part of a request is its causal part `OFar`
+    and `RectN[req]` key slices at rows `RectBase[req] + j * query_len` of
+    `ORect` (see `_FAR_SPLIT_MAX_KEYS`)."""
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     offs_d = tl.arange(0, D)
@@ -834,11 +1049,28 @@ def _far_band_combine_kernel(
         tl.store(y_ptrs, tl.zeros([D], Y.dtype.element_ty))
         return
     lf = tl.load(LseFar + head * stride_lf + row)
+    of = tl.load(OFar + (row * H + head) * D + offs_d).to(tl.float32)
+    if RECT:
+        offs_r = tl.arange(0, RB)
+        ends = tl.load(CuSeqlensQ + 1 + offs_r, offs_r < num_reqs, other=2**31 - 1)
+        req = tl.sum((ends <= row).to(tl.int32))
+        t0 = tl.load(CuSeqlensQ + req)
+        ql = tl.load(CuSeqlensQ + req + 1) - t0
+        r = tl.load(RectBase + req).to(tl.int64) + row - t0
+        for _ in range(tl.load(RectN + req)):
+            # Every query of a split request sees its slices' keys.
+            lj = tl.load(LseRect + head * stride_lr + r)
+            oj = tl.load(ORect + (r * H + head) * D + offs_d).to(tl.float32)
+            mj = tl.maximum(lf, lj)
+            wf = tl.math.exp2((lf - mj) * 1.4426950408889634)
+            wj = tl.math.exp2((lj - mj) * 1.4426950408889634)
+            of = (of * wf + oj * wj) / (wf + wj)
+            lf = mj + tl.math.log2(wf + wj) * 0.6931471805599453
+            r += ql
     lb = tl.load(LseBand + head * stride_lb + row)
     m = tl.maximum(lf, lb)
     wf = tl.math.exp2((lf - m) * 1.4426950408889634)
     wb = tl.math.exp2((lb - m) * 1.4426950408889634)
-    of = tl.load(OFar + (row * H + head) * D + offs_d).to(tl.float32)
     ob = tl.load(OBand + (row * H + head) * D + offs_d)
     l_sum = wf + wb
     y = (of * wf + ob * wb) / l_sum
@@ -868,10 +1100,14 @@ def far_band_attention(
     num_actual_tokens: int,
     softmax_scale: float,
     extent: int,
+    far_lens_cpu: torch.Tensor | None = None,
+    query_start_cpu: torch.Tensor | None = None,
 ) -> None:
     """`gated_rel_attention` of a full layer as far and band parts (see
     `FAR_MIN_QUERY_LEN`): `far_keys` is the sum over the requests of
-    `max(seq_len - extent, 0)`, at least 1."""
+    `max(seq_len - extent, 0)`, at least 1. Given the requests' host-side
+    far lengths and query starts, the far part runs in key splits
+    (`_far_split_plan`)."""
     num_tokens, num_heads, head_dim = q.shape
     nt = num_actual_tokens
     page, num_kv_heads = key_cache.shape[1:3]
@@ -905,20 +1141,81 @@ def far_band_attention(
         BLOCK_N=_FAR_GATHER_KEYS,
         num_warps=4,
     )
-    out_far, lse_far = rocm_aiter_ops.flash_attn_varlen_func(
-        q[:nt],
-        k_far,
-        v_far,
-        cu_seqlens_q,
-        cu_far,
-        max_seqlen_q,
-        max_far,
-        min_seqlen_q=0,
-        softmax_scale=softmax_scale,
-        causal=True,
-        window_size=(-1, -1),
-        return_lse=True,
-    )[:2]
+    split = None
+    if far_lens_cpu is not None and query_start_cpu is not None:
+        qs = query_start_cpu.tolist()
+        qlens = tuple(b - a for a, b in zip(qs, qs[1:]))
+        flens = tuple(far_lens_cpu.tolist())
+        # The replicated query rows and slice outputs stay within the split's
+        # memory budget (bf16 Q and output rows against K/V keys).
+        kv_bytes = 4 * num_kv_heads * head_dim
+        max_rows = (
+            (_FAR_SPLIT_MAX_KEYS - far_keys)
+            * kv_bytes
+            // (4 * num_heads * (head_dim + 1))
+        )
+        plan = _far_split_plan(qlens, flens, num_heads, max_rows)
+        if plan is not None:
+            split = _far_split_meta(qlens, flens, *plan, q.device)
+    rect = None
+    if split is None:
+        out_far, lse_far = rocm_aiter_ops.flash_attn_varlen_func(
+            q[:nt],
+            k_far,
+            v_far,
+            cu_seqlens_q,
+            cu_far,
+            max_seqlen_q,
+            max_far,
+            min_seqlen_q=0,
+            softmax_scale=softmax_scale,
+            causal=True,
+            window_size=(-1, -1),
+            return_lse=True,
+        )[:2]
+    else:
+        # The slices and causal parts address the gathered keys through
+        # `cu_seqlens_k_padded` (their starts), their lengths through
+        # `cu_seqlens_k`.
+        out_far, lse_far = rocm_aiter_ops.flash_attn_varlen_func(
+            q[:nt],
+            k_far,
+            v_far,
+            cu_seqlens_q,
+            split["tail_cu_k"],
+            max_seqlen_q,
+            split["max_tail_k"],
+            min_seqlen_q=0,
+            softmax_scale=softmax_scale,
+            causal=True,
+            window_size=(-1, -1),
+            return_lse=True,
+            cu_seqlens_k_padded=split["tail_cu_kp"],
+        )[:2]
+        q_rep = q.new_empty((split["rows"], *q.shape[1:]))
+        qs = split["qs"]
+        for r, n in enumerate(split["counts"]):
+            if n:
+                ql = qs[r + 1] - qs[r]
+                base = split["base"][r]
+                q_rep[base : base + n * ql].view(n, ql, *q.shape[1:]).copy_(
+                    q[qs[r] : qs[r + 1]].unsqueeze(0).expand(n, -1, -1, -1)
+                )
+        rect = rocm_aiter_ops.flash_attn_varlen_func(
+            q_rep,
+            k_far,
+            v_far,
+            split["rect_cu_q"],
+            split["rect_cu_k"],
+            max_seqlen_q,
+            split["max_rect_k"],
+            min_seqlen_q=0,
+            softmax_scale=softmax_scale,
+            causal=False,
+            window_size=(-1, -1),
+            return_lse=True,
+            cu_seqlens_k_padded=split["rect_cu_kp"],
+        )[:2]
     out_band = q.new_empty((nt, num_heads, head_dim), dtype=torch.float32)
     lse_band = q.new_empty((num_heads, nt), dtype=torch.float32)
     _launch_prefill(
@@ -950,8 +1247,21 @@ def far_band_attention(
         lse_band.stride(0),
         gate.stride(0),
         sinks.stride(0),
+        *(
+            (lse_far, lse_far, lse_far, lse_far, 0)
+            if rect is None
+            else (
+                rect[0],
+                rect[1],
+                split["rect_base"],
+                split["rect_n"],
+                rect[1].stride(0),
+            )
+        ),
         H=num_heads,
         D=head_dim,
+        RECT=rect is not None,
+        RB=16 if rect is None else max(16, triton.next_power_of_2(num_reqs)),
         num_warps=1,
         enable_fp_fusion=False,
     )

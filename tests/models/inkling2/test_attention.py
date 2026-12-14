@@ -1113,6 +1113,148 @@ def test_inkling2_far_band_routing(
 
 
 @requires_rocm
+@pytest.mark.parametrize(
+    "seqs,split",
+    [
+        ([(300, 5000)], True),
+        ([(2000, 6000)], True),
+        ([(64, 64 + REL_EXTENT + 1100)], True),
+        ([(300, 300 + REL_EXTENT + 1000)], False),
+        ([(4096, 4096 + 3000), (166, 166 + 9000)], True),
+        ([(1000, 9000), (700, 8000), (500, 3000)], True),
+        ([(1000, 1000), (300, 5000), (40, 1100)], True),
+        ([(500, 500 + REL_EXTENT + 600), (300, 300 + 5000)], True),
+        ([(64, 3000)] * 17, True),
+    ],
+    ids=[
+        "chunk", "long-chunk", "min-slice", "under-min", "unequal",
+        "short-multi", "no-far-request", "under-min-request", "many-requests",
+    ],
+)  # fmt: skip
+@torch.inference_mode()
+def test_inkling2_prefill_far_split(monkeypatch, seqs, split):
+    """Given the host-side far lengths and query starts, a request's far keys
+    at least `_FAR_MIN_SLICE` before its chunk run in non-causal key slices
+    (its query rows replicated) and the rest in the causal call, merged by
+    LSE with the band: single and unequal requests, requests without far
+    keys or under the minimum next to split ones, padded rows, and more
+    requests than the merge's 16-request block. The split's fixed cost is
+    zeroed so that these small shapes split."""
+    from vllm.models.inkling2.amd.ops import attention as ops
+
+    _require_far_band()
+    monkeypatch.setattr(ops, "_FAR_SPLIT_KEYS", -(1 << 40))
+    ops._far_split_plan.cache_clear()
+    plans = []
+    split_meta = ops._far_split_meta
+
+    def record(*args, **kwargs):
+        plans.append(args[2])
+        return split_meta(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "_far_split_meta", record)
+    torch.manual_seed(0)
+    batch = _paged_batch(seqs, 24, 8, 16, num_padding=5)
+    seq_lens_cpu = batch.seq_lens.cpu()
+    far_lens_cpu = (seq_lens_cpu - REL_EXTENT).clamp(min=0)
+    out = torch.full_like(batch.gate, float("nan"))
+    try:
+        ops.gated_rel_attention(
+            batch.q,
+            batch.key_cache,
+            batch.value_cache,
+            shear_rel_logits(batch.rel_logits, seqs, 128, False),
+            batch.gate,
+            batch.sinks,
+            out,
+            block_table=batch.block_table,
+            cache_seqlens=batch.seq_lens,
+            cu_seqlens_q=batch.cu_seqlens_q,
+            max_seqlen_q=max(q_len for q_len, _ in seqs),
+            num_actual_tokens=batch.num_tokens,
+            softmax_scale=HEAD_DIM**-0.5,
+            window=-1,
+            max_seqlen_k=max(kv_len for _, kv_len in seqs),
+            max_split_tokens=1 << 30,
+            far_keys=int(far_lens_cpu.sum()),
+            far_lens_cpu=far_lens_cpu,
+            query_start_cpu=batch.cu_seqlens_q.cpu(),
+        )
+    finally:
+        ops._far_split_plan.cache_clear()
+    assert len(plans) == int(split)
+    if split:
+        rect = [max(kv - q_len - REL_EXTENT, 0) for q_len, kv in seqs]
+        assert all((n > 0) == (r >= ops._FAR_MIN_SLICE) for n, r in zip(plans[0], rect))
+    nt = batch.num_tokens
+    expected = _gated_reference(batch, seqs, None)
+    torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
+    assert (out[nt:] == 0).all()
+
+
+@requires_rocm
+def test_inkling2_far_split_plan():
+    """The key-split planner: no plan without a rectangle of `_FAR_MIN_SLICE`
+    keys or room for one query replica, more slices for a short request over
+    long keys, fewer under a smaller replica budget, and one causal call when
+    it already fills two workgroups per compute unit with near-equal walks."""
+    from vllm.models.inkling2.amd.ops import attention as ops
+
+    plan = ops._far_split_plan
+    plan.cache_clear()
+    try:
+        assert plan((4096,), (4096 + ops._FAR_MIN_SLICE - 1,), 24, 1 << 30) is None
+        assert plan((4096,), (90000,), 24, 4095) is None
+        counts, tail = plan((4096,), (90000,), 24, 1 << 30)
+        assert counts[0] >= 2 and tail == (4096,)
+        counts, tail = plan((4096, 166), (11264, 73254), 24, 1 << 30)
+        assert counts[1] > counts[0] and tail == (4096, 166)
+        counts, _ = plan((4096,), (90000,), 24, 2 * 4096)
+        assert counts[0] <= 2
+        if ops.num_compute_units() <= 304:
+            # 4 x 16 x 24 workgroups fill two per compute unit.
+            assert plan((4096,) * 4, (59000,) * 4, 24, 1 << 30) is None
+    finally:
+        plan.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "query_lens,far_lens,routed",
+    [
+        ([3584], [0], True),
+        ([1089], [49025], True),
+        ([1089], [4976], False),
+        ([500, 500], [29000, 29000], False),
+        ([2950, 1050, 477], [68976, 63976, 63845], True),
+        ([64, 64, 64], [79000, 59000, 39000], False),
+        ([2000, 2000], [200000, 200000], False),
+        ([1024, 1], [12799, 512], True),
+        ([1024, 1], [12799, 511], False),
+        ([768, 767], [13806, 3743], True),
+        ([768, 767], [13806, 3744], False),
+        ([767, 767], [13806, 3743], False),
+        ([2000, 2000], [131072, 131072], True),
+        ([2000, 2000], [131072, 131073], False),
+    ],
+    ids=[
+        "long", "short-far", "short-near", "short-queries", "multi-short",
+        "tiny-queries", "past-budget-half", "at-min-pairs", "under-min-pairs",
+        "at-share", "under-share", "under-min-query", "at-budget-half",
+        "over-budget-half",
+    ],
+)  # fmt: skip
+def test_inkling2_far_route(query_lens, far_lens, routed):
+    """Which prefill batches take the far/band route: any chunk of
+    `FAR_MIN_QUERY_LEN`, and shorter chunks holding `_FAR_ROUTE_MIN_PAIRS`
+    far pairs, `_FAR_ROUTE_SHARE` of them in requests of at least
+    `_FAR_ROUTE_MIN_QUERY` tokens, within half the split's key budget; on
+    both sides of each threshold."""
+    from vllm.models.inkling2.amd.ops import attention as ops
+
+    assert ops.far_route(query_lens, far_lens) == routed
+
+
+@requires_rocm
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize(
     "num_heads,num_kv_heads,verify_len,split",
