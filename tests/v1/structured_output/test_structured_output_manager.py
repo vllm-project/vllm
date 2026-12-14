@@ -432,8 +432,7 @@ def test_bitmask_rows_match_worker_mask_stride(tokenizer, skip_verification: boo
     req_id = request.request_id
     bitmask = manager.grammar_bitmask({req_id: request}, [req_id], {})
     assert bitmask is not None
-    decode_query_len = manager.vllm_config.num_spec_tokens_for_verification + 1
-    assert bitmask.shape[0] == decode_query_len
+    assert bitmask.shape[0] == (1 if skip_verification else 4)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
