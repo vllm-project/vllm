@@ -5,6 +5,8 @@ import regex as re
 
 from tests.utils import RemoteOpenAIServer
 
+pytestmark = pytest.mark.skip_rust_frontend("no hunyuan_a13b tool parser")
+
 MODEL = "unsloth/functiongemma-270m-it"
 TOOLS = [
     {
