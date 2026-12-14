@@ -3846,6 +3846,31 @@ def test_spec_decode_padding_resumed_request_without_running_requests():
     assert out.scheduled_spec_decode_tokens[resumed.request_id] == [-1] * num_spec
 
 
+def test_spec_decode_padding_skipped_for_fresh_one_token_prompt():
+    """A fresh 1-token prompt is not padded: with nothing computed yet, the
+    worker runs its row as a prefill, which would fold the placeholder drafts
+    into recurrent (Mamba/GDN) state.
+    """
+    num_spec = 2
+    scheduler = create_scheduler(num_speculative_tokens=num_spec)
+    (r_running,) = create_requests(num_requests=1, num_tokens=33, req_ids=["running"])
+    (r_fresh,) = create_requests(num_requests=1, num_tokens=1, req_ids=["fresh"])
+
+    # r_running prefills, then decodes with real drafts.
+    scheduler.add_request(r_running)
+    out = scheduler.schedule()
+    _model_output(scheduler, out, [[100]])
+    scheduler.update_draft_token_ids(DraftTokenIds([r_running.request_id], [[1, 2]]))
+
+    # r_fresh arrives while r_running decodes.
+    scheduler.add_request(r_fresh)
+    out = scheduler.schedule()
+
+    assert out.scheduled_spec_decode_tokens[r_running.request_id] == [1, 2]
+    assert out.num_scheduled_tokens[r_fresh.request_id] == 1
+    assert r_fresh.request_id not in out.scheduled_spec_decode_tokens
+
+
 def test_spec_decode_padding_skipped_for_diffusion():
     """Diffusion spec tokens are the fixed-size denoising canvas, not
     rejectable drafts: a first-decode-step request must keep its 1-token span

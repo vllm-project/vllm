@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from tests.models.utils import check_logprobs_close
 from tests.utils import single_gpu_only
 from vllm import SamplingParams, TokensPrompt
 from vllm.config import CompilationConfig, CUDAGraphMode
@@ -59,6 +60,57 @@ def test_mtp_prefill_only_single_token_prefix_hit(vllm_runner):
         (hit,) = runner.llm.generate([prompt], params)
         assert hit.num_cached_tokens == block_size
         assert hit.outputs[0].token_ids == cold.outputs[0].token_ids
+
+
+@single_gpu_only
+def test_mtp_one_token_prompt_behind_decode_matches_alone(vllm_runner):
+    """A 1-token prompt admitted while another request decodes must match its
+    output when run alone: placeholder drafts in its first (prefill) step would
+    be folded into the GDN state.
+    """
+    params = SamplingParams(temperature=0, max_tokens=16, logprobs=5)
+    with vllm_runner(
+        "Qwen/Qwen3.5-0.8B",
+        speculative_config={"method": "mtp", "num_speculative_tokens": 2},
+        max_model_len=256,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+        disable_log_stats=False,
+    ) as runner:
+        tokenizer = runner.llm.get_tokenizer()
+        prompt = TokensPrompt(prompt_token_ids=tokenizer.encode("My"))
+        assert len(prompt["prompt_token_ids"]) == 1
+        (alone,) = runner.llm.generate([prompt], params)
+
+        engine = runner.llm.llm_engine
+        long_ids = tokenizer.encode("Write a long story about a lighthouse keeper.")
+        engine.add_request(
+            "long",
+            TokensPrompt(prompt_token_ids=long_ids),
+            SamplingParams(temperature=0, max_tokens=64, ignore_eos=True),
+        )
+        num_decoded = 0
+        while num_decoded < 4:
+            for out in engine.step():
+                if out.request_id == "long":
+                    num_decoded = len(out.outputs[0].token_ids)
+        engine.add_request("short", prompt, params)
+        behind = None
+        while behind is None:
+            for out in engine.step():
+                if out.request_id == "short" and out.finished:
+                    behind = out
+        num_drafts = get_spec_decode_metric_value(
+            runner.llm.get_metrics(), "vllm:spec_decode_num_drafts"
+        )
+
+    assert num_drafts > 0, "MTP drafter did not run"
+    a, b = alone.outputs[0], behind.outputs[0]
+    check_logprobs_close(
+        outputs_0_lst=[(list(a.token_ids), a.text, a.logprobs)],
+        outputs_1_lst=[(list(b.token_ids), b.text, b.logprobs)],
+        name_0="alone",
+        name_1="behind_decode",
+    )
 
 
 @pytest.mark.parametrize(
