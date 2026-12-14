@@ -358,15 +358,12 @@ def _resolve_gdn_prefill_backend(
       - Hopper (SM90);
       - Blackwell (SM10.x) with `head_k_dim == 128`, `cuda_runtime >= 13`;
       - Blackwell (SM12.x) with `head_k_dim == 128`, `cuda_runtime >= 13`;
-      - SM8.x, only when "flashinfer" is requested; "auto" keeps Triton there.
+      - SM8.x.
 
     In-tree CuteDSL GDN prefill kernel is chosen when:
     * "cutedsl" is requested; (opt-in only)
     * Blackwell (SM10.x or SM11.x) with `head_k_dim == 128`,
       `cuda_runtime >= 13`;
-
-    A "flashinfer" or "cutedsl" request that the conditions above do not cover
-    raises ValueError instead of falling back to Triton.
 
     AITER FlyDSL GDN prefill kernels are chosen when:
     * "aiter_flydsl" is requested, or "auto" is requested on gfx942/gfx950;
@@ -389,8 +386,6 @@ def _resolve_gdn_prefill_backend(
 
     if backend == "sycl" and not current_platform.is_xpu():
         raise ValueError("GDN prefill backend 'sycl' is only supported on XPU.")
-    if backend in ("flashinfer", "cutedsl") and not current_platform.is_cuda():
-        raise ValueError(f"GDN prefill backend '{backend}' is only supported on CUDA.")
 
     if current_platform.is_xpu():
         if getattr(
@@ -492,69 +487,38 @@ def _resolve_gdn_prefill_backend(
             )
         return backend, "triton"
 
-    # Two different questions, and conflating them is what left the option
-    # unable to do its job. "Can it run here" decides whether a backend the
-    # caller named is honoured or refused; "is it the better default" decides
-    # what "auto" picks. A device can answer yes to the first and no to the
-    # second -- newly added architecture support is exactly that case, runnable
-    # before it has been measured against the fallback.
-    can_run_flashinfer = False
-    prefer_flashinfer = False
-    can_run_cutedsl = False
+    supports_flashinfer = False
+    supports_cutedsl = False
 
     if current_platform.is_device_capability(90):
-        can_run_flashinfer = head_k_dim == head_v_dim == 128
-        prefer_flashinfer = can_run_flashinfer
+        supports_flashinfer = head_k_dim == head_v_dim == 128
     elif (
         current_platform.is_device_capability_family(100)
         and head_k_dim == 128
         and current_platform.get_cuda_runtime_major() >= 13
     ):
-        can_run_flashinfer = head_v_dim == 128
-        prefer_flashinfer = can_run_flashinfer
-        can_run_cutedsl = True
+        supports_flashinfer = head_v_dim == 128
+        supports_cutedsl = True
     elif (
         current_platform.is_device_capability_family(110)
         and head_k_dim == 128
         and current_platform.get_cuda_runtime_major() >= 13
     ):
-        can_run_cutedsl = True
+        supports_cutedsl = True
     elif (
         current_platform.is_device_capability_family(120)
         and head_k_dim == 128
         and current_platform.get_cuda_runtime_major() >= 13
     ):
         # The in-tree CuteDSL kernel targets SM100/SM110 only, so it stays off here.
-        can_run_flashinfer = head_v_dim == 128
-        prefer_flashinfer = can_run_flashinfer
+        supports_flashinfer = head_v_dim == 128
     elif current_platform.is_device_capability_family(80) and head_k_dim == 128:
-        can_run_flashinfer = head_v_dim == 128
-        prefer_flashinfer = can_run_flashinfer
+        supports_flashinfer = head_v_dim == 128
 
-    if backend == "flashinfer":
-        if not can_run_flashinfer:
-            raise ValueError(
-                "GDN prefill backend 'flashinfer' was requested, but the "
-                "FlashInfer GDN prefill does not cover compute capability "
-                f"{current_platform.get_device_capability()} with "
-                f"head_k_dim={head_k_dim} and head_v_dim={head_v_dim}. Pass "
-                "--gdn-prefill-backend triton."
-            )
+    if backend in ["flashinfer", "auto"] and supports_flashinfer:
         return backend, "flashinfer"
-    if backend == "cutedsl":
-        if not can_run_cutedsl:
-            raise ValueError(
-                "GDN prefill backend 'cutedsl' was requested, but the in-tree "
-                "CuteDSL kernel targets SM100/SM110 with head_k_dim=128 and this is "
-                f"compute capability {current_platform.get_device_capability()} "
-                f"with head_k_dim={head_k_dim}. Pass --gdn-prefill-backend "
-                "triton or flashinfer."
-            )
+    if backend == "cutedsl" and supports_cutedsl:
         return backend, "cutedsl"
-    if backend == "triton":
-        return backend, "triton"
-    if prefer_flashinfer:
-        return backend, "flashinfer"
     return backend, "triton"
 
 
@@ -691,13 +655,13 @@ class ChunkGatedDeltaRule(CustomOp):
         vllm_config = get_current_vllm_config()
         backend, active_backend = _resolve_gdn_prefill_backend(vllm_config)
         self.gdn_prefill_backend = active_backend
-        # Kept so warmup can tell an explicit choice from what "auto" landed
-        # on: a kernel the caller named has to fail loudly, not be reported as
-        # a slow first inference.
-        self.gdn_prefill_backend_requested = backend
 
-        # An explicit FlashInfer or CuteDSL request now either runs or raises in
-        # the resolver, so there is no quiet substitution left to report here.
+        if backend in ("flashinfer", "cutedsl") and active_backend != backend:
+            logger.warning_once(
+                "GDN prefill backend '%s' is selected but cannot use this "
+                "kernel on the current platform. Falling back to Triton/FLA.",
+                backend,
+            )
         _log_gdn_backend_decision(vllm_config, backend, active_backend)
 
         # On XPU "sycl" bypasses this module entirely (fused whole-layer op),
@@ -1093,9 +1057,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         self.chunk_gated_delta_rule = ChunkGatedDeltaRule()
         self.gdn_prefill_backend = self.chunk_gated_delta_rule.gdn_prefill_backend
-        self.gdn_prefill_backend_requested = (
-            self.chunk_gated_delta_rule.gdn_prefill_backend_requested
-        )
         self.max_prefill_tokens = (
             get_current_vllm_config().scheduler_config.max_num_batched_tokens
         )
@@ -2003,31 +1964,34 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         num_k_heads = self.num_k_heads // self.tp_size
         state_dtype = self.get_state_dtype()[1]
 
-        dummy_mixed_qkv = torch.randn(
-            T, qkv_or_qkvz.shape[-1] - v_dim, device=device, dtype=dtype
-        )
-        q, k, v, g, beta = fused_post_conv_prep(
-            conv_output=dummy_mixed_qkv,
-            a=torch.randn(T, num_v_heads, device=device, dtype=dtype),
-            b=torch.randn(T, num_v_heads, device=device, dtype=dtype),
-            A_log=self.A_log,
-            dt_bias=self.dt_bias,
-            num_k_heads=num_k_heads,
-            head_k_dim=self.head_k_dim,
-            head_v_dim=self.head_v_dim,
-            apply_l2norm=True,
-            output_g_exp=False,
-            beta_scale=self.beta_scale,
-        )
-        state = torch.zeros(
-            1,
-            num_v_heads,
-            self.head_v_dim,
-            self.head_k_dim,
-            device=device,
-            dtype=state_dtype,
-        )
+        # The buffers are as long as a full prefill batch, so allocating them
+        # can fail too. That has to stay a warning: this warmup is an extra.
+        dummy_mixed_qkv = q = k = v = g = beta = state = None
         try:
+            dummy_mixed_qkv = torch.randn(
+                T, qkv_or_qkvz.shape[-1] - v_dim, device=device, dtype=dtype
+            )
+            q, k, v, g, beta = fused_post_conv_prep(
+                conv_output=dummy_mixed_qkv,
+                a=torch.randn(T, num_v_heads, device=device, dtype=dtype),
+                b=torch.randn(T, num_v_heads, device=device, dtype=dtype),
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                num_k_heads=num_k_heads,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+                apply_l2norm=True,
+                output_g_exp=False,
+                beta_scale=self.beta_scale,
+            )
+            state = torch.zeros(
+                1,
+                num_v_heads,
+                self.head_v_dim,
+                self.head_k_dim,
+                device=device,
+                dtype=state_dtype,
+            )
             self._warmup_flashinfer_prefill_variants(
                 q.unsqueeze(0),
                 k.unsqueeze(0),
@@ -2038,11 +2002,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 cp_only=True,
             )
         except Exception:
-            if self.gdn_prefill_backend_requested == self.gdn_prefill_backend:
-                raise
             logger.warning(
                 "GDN FlashInfer long-prefill warmup (T=%d) failed for layer "
-                "%s. The first long prefill will compile it instead.",
+                "%s. The first long prefill will compile it, and fails then if "
+                "the kernel does not build.",
                 T,
                 self.prefix,
                 exc_info=True,
@@ -2194,12 +2157,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     checkpoint_offsets=torch.zeros(1, device=device, dtype=torch.int32),
                 )
         except Exception:
-            if self.gdn_prefill_backend_requested == self.gdn_prefill_backend:
-                # The caller named this backend. A kernel that cannot compile
-                # is not a slow first inference, it is a broken configuration,
-                # and saying so here is the last chance to say it before a
-                # request depends on it.
-                raise
             logger.warning(
                 "GDN prefill kernel warmup (T=%d) failed for "
                 "layer %s. First inference may OOM due to "

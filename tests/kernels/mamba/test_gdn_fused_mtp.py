@@ -100,11 +100,8 @@ def _make_vllm_config():
         block_size=BLOCK_SIZE,
         hf_config_override={"linear_key_head_dim": K},
     )
-    # "auto" on CUDA, not a named backend. What this file compares is the fused
-    # path against the reference; naming a kernel the device cannot run is now
-    # a configuration error rather than something the selector substitutes away.
     config.additional_config = {
-        "gdn_prefill_backend": "triton" if current_platform.is_rocm() else "auto"
+        "gdn_prefill_backend": "triton" if current_platform.is_rocm() else "cutedsl"
     }
     config.cache_config.enable_prefix_caching = False
     config.speculative_config = SpeculativeConfig(
@@ -151,7 +148,6 @@ def _build_layer(
     for name in (
         "rearrange_mixed_qkv",
         "_forward_core",
-        "_forward_flashinfer_prefill",
         "_forward_core_decode_spec_post_conv_fused_norm",
         "_forward_core_decode_spec_fused_norm",
         "_can_use_fused_gdn_mtp_decode",
