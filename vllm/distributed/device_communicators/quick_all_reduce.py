@@ -508,7 +508,8 @@ class QuickAllReduce:
 
     def sp_collectives(self) -> Any:
         """AITER's INT4 sequence-parallel reduce-scatter and all-gather over this
-        object's FlyDSL engine, or None when it has no engine or AITER has none
+        object's FlyDSL INT4 mesh engine, or None when it has none (no engine,
+        or the PCIe ring route, which carries its own codecs) or AITER has none
         for this platform (or an AITER without them).
 
         Built on the first call, which is a collective: every rank calls it in
@@ -518,7 +519,7 @@ class QuickAllReduce:
         with its exact collective where it is not.
         """
         if not self._sp_collectives_built:
-            if self._flydsl_int4 is not None:
+            if self._flydsl_int4 is not None and not self._use_flydsl_pcie:
                 self._sp_collectives = rocm_aiter_ops.create_sp_collectives(
                     self._flydsl_int4
                 )

@@ -461,6 +461,18 @@ def test_flydsl_quick_reduce_availability_checks_cdna_version(
     assert aiter_ops.rocm_aiter_ops.is_flydsl_quick_reduce_available() is expected
 
 
+def test_sp_collectives_are_never_built_over_the_pcie_ring(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    quick_reduce = _make_flydsl_pcie_for_test()
+    quick_reduce._sp_collectives = None
+    quick_reduce._sp_collectives_built = False
+    engines = _stub_create_sp_collectives(monkeypatch, object())
+
+    assert quick_reduce.sp_collectives() is None
+    assert engines == []
+
+
 def test_should_quick_allreduce_uses_builtin_min_size_when_unset():
     quick_reduce = _make_quick_allreduce_for_test(min_size_mb=None)
 
