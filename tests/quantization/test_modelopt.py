@@ -2335,3 +2335,189 @@ def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
     else:
         assert requantized == [[2, 4]]
         assert layer.weight_scale.item() == 2.0
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("compressed", [False, True], ids=["modelopt", "ct"])
+@pytest.mark.parametrize("widths, reload", [([16, 16], False), ([32, 8, 8], True)])
+@override_parallel_groups(SingleRankGroup())
+def test_nvfp4_fused_shard_scales(
+    monkeypatch, default_vllm_config, compressed, widths, reload
+):
+    """Each projection uses its own scale, even after a reload, before bias."""
+    from vllm.config.weight_transfer import WeightTransferConfig
+    from vllm.model_executor.kernels.linear import (
+        _POSSIBLE_NVFP4_KERNELS,
+        EmulationNvFp4LinearKernel,
+    )
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+        CompressedTensorsConfig,
+    )
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        finalize_layerwise_reload,
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+
+    # Use the real packed-weight kernel without requiring a particular GPU.
+    monkeypatch.setitem(
+        _POSSIBLE_NVFP4_KERNELS, current_platform._enum, [EmulationNvFp4LinearKernel]
+    )
+    if compressed:
+        args = dict(
+            num_bits=4,
+            type="float",
+            strategy="tensor_group",
+            group_size=16,
+            symmetric=True,
+            dynamic=False,
+        )
+        group = dict(
+            targets=["Linear"],
+            weights=args,
+            input_activations=args | dict(dynamic="local"),
+        )
+        config = CompressedTensorsConfig.from_config(
+            dict(
+                format="nvfp4-pack-quantized",
+                config_groups=dict(group_0=group),
+                ignore=[],
+            )
+        )
+    else:
+        config = ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
+
+    if reload:
+        default_vllm_config.weight_transfer_config = WeightTransferConfig()
+    device = current_platform.device_type
+    with torch.device(device):
+        layer = MergedColumnParallelLinear(
+            16, widths, quant_config=config, prefix="model.proj", return_bias=False
+        )
+        if reload:
+            record_metadata_for_reloading(layer)
+
+    def load(scales):
+        for i, (width, scale) in enumerate(zip(widths, scales)):
+            # Two E2M1 ones per byte and the smallest normal E4M3 block scale.
+            # Folding a ratio of 1/32 into this block scale would round to zero.
+            weight = layer.weight_packed if compressed else layer.weight
+            global_scale = (
+                layer.weight_global_scale if compressed else layer.weight_scale_2
+            )
+            act_scale = layer.input_global_scale if compressed else layer.input_scale
+            for param, data in (
+                (weight, torch.full((width, 8), 0x22, dtype=torch.uint8)),
+                (
+                    layer.weight_scale,
+                    torch.full((width, 1), 2**-6, dtype=torch.float8_e4m3fn),
+                ),
+                (global_scale, torch.tensor(1 / scale if compressed else scale)),
+                (act_scale, torch.tensor(1.0)),
+                (layer.bias, torch.arange(width) / 64),
+            ):
+                param.weight_loader(param, data, i)
+
+    x = torch.eye(16, device=device) * 6  # exact with input scale 1
+    scales = [1 / 64, 1 / 2, 1 / 8][: len(widths)]
+    load([1.0] * len(widths) if reload else scales)
+    layer.quant_method.process_weights_after_loading(layer)
+    if reload:
+        addresses = {name: p.data_ptr() for name, p in layer.named_parameters()}
+        initialize_layerwise_reload(layer)
+        load(scales)
+        finalize_layerwise_reload(layer, model_config=None)
+        assert {name: p.data_ptr() for name, p in layer.named_parameters()} == addresses
+
+    expected = torch.cat(
+        [
+            6 * 2**-6 * s + torch.arange(n, device=device) / 64
+            for s, n in zip(scales, widths)
+        ]
+    )
+    torch.testing.assert_close(layer(x), expected.expand(16, -1), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(80),
+    reason="BF16 Marlin requires SM80 or newer",
+)
+def test_nvfp4_fused_qkv_marlin_bias(tmp_path, vllm_runner):
+    """Marlin must leave the bias in column order for addition after rescaling."""
+    from safetensors.torch import save_file
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    config = Qwen3Config(num_hidden_layers=1, attention_bias=True, **_TINY_MODEL_CONFIG)
+    config.architectures = ["Qwen3ForCausalLM"]
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        weights = Qwen3ForCausalLM(config).to(torch.bfloat16).state_dict()
+    config.quantization_config = {
+        "quant_method": "modelopt",
+        "quant_algo": "W4A16_NVFP4",
+        "group_size": 16,
+        "kv_cache_quant_algo": None,
+        "exclude_modules": ["lm_head", "mlp", "o_proj"],
+    }
+    scales = [0.25, 1.0, 0.5]
+    n = config.hidden_size
+    for proj, scale in zip("qkv", scales):
+        prefix = f"model.layers.0.self_attn.{proj}_proj"
+        weights[f"{prefix}.weight"] = torch.full((n, n // 2), 0x22, dtype=torch.uint8)
+        weights[f"{prefix}.weight_scale"] = torch.ones(
+            (n, n // 16), dtype=torch.float8_e4m3fn
+        )
+        weights[f"{prefix}.weight_scale_2"] = torch.tensor(scale)
+        weights[f"{prefix}.bias"] = torch.arange(n, dtype=torch.bfloat16) / n
+    config.save_pretrained(tmp_path)
+    save_file(weights, tmp_path / "model.safetensors", {"format": "pt"})
+
+    def check_model(model):
+        layer = model.model.layers[0].self_attn.qkv_proj
+        x = torch.eye(n, dtype=torch.bfloat16, device=layer.weight.device)
+        out, _ = layer(x)
+        bias = torch.arange(n, device=x.device, dtype=x.dtype) / n
+        expected = torch.cat([bias + scale for scale in scales])
+        torch.testing.assert_close(out, expected.expand_as(out), rtol=0, atol=0)
+
+    with vllm_runner(
+        str(tmp_path),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        enable_flashinfer_autotune=False,
+        max_model_len=32,
+        max_num_seqs=1,
+        kv_cache_memory_bytes=16 << 20,
+        kernel_config={"linear_backend_per_quant": {"nvfp4_w4a16": "marlin"}},
+    ) as llm:
+        llm.apply_model(check_model)
+
+
+def test_nvfp4_shared_scale_fast_path_rejects_incompatible_reload():
+    """A graph captured without an output multiply cannot add one on reload."""
+    from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+        process_nvfp4_global_scale,
+    )
+
+    layer = torch.nn.Module()
+    layer.logical_widths = [8, 4, 4]
+    process_nvfp4_global_scale(layer, torch.full((3,), 0.5), divisor=False)
+    assert layer.weight_global_scale.item() == 0.5
+    assert not hasattr(layer, "fused_global_scale_ratio")
+    with pytest.raises(ValueError, match="shared NVFP4 scales"):
+        process_nvfp4_global_scale(layer, torch.tensor([0.5, 0.25, 0.5]), divisor=False)
+
+
+def test_nvfp4_fused_ratio_rounds_once_in_place():
+    from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+        apply_fused_global_scale_ratio,
+    )
+
+    out = torch.arange(1, 25, dtype=torch.bfloat16).view(4, 6)
+    ratio = torch.tensor([0.3, 0.3, 0.3, 1.0, 1.0, 1.0])
+    expected = (out.float() * ratio).to(out.dtype)
+    result = apply_fused_global_scale_ratio(out, ratio, bias=None)
+    assert result.data_ptr() == out.data_ptr()
+    assert torch.equal(result, expected)

@@ -107,7 +107,9 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     CSF_SCALE_ENCODINGS,
+    apply_fused_global_scale_ratio,
     csf_weights_transform,
+    process_nvfp4_global_scale,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     FP4_DTYPE,
@@ -2687,16 +2689,7 @@ class KNvfp4Static(QuantKeyScheme):
                 "constructing this layer, or add it to the quantization "
                 "ignore list."
             )
-        if torch.unique(layer.weight_scale_2).numel() != 1:
-            logger.warning_once(
-                "In NVFP4 linear, the global weight scale differs across "
-                "parallel layers (e.g. q_proj, k_proj, v_proj). This will "
-                "likely reduce accuracy. Consider a checkpoint with the same "
-                "global NVFP4 scale for fused weights."
-            )
-        # Raw max, no reciprocation — Marlin/cutlass want ModelOpt's amax/2688.
-        weight_global_scale = layer.weight_scale_2.max().to(torch.float32)
-        replace_parameter(layer, "weight_global_scale", weight_global_scale)
+        process_nvfp4_global_scale(layer, layer.weight_scale_2, divisor=False)
         # Kernels read weight_global_scale; the loaded param keeps its data.
         retire_parameter(layer, "weight_scale_2")
 
@@ -3444,12 +3437,16 @@ class ModelOptLinearMethod(LinearMethodBase):
         )
 
     def apply(self, layer, x, bias=None):
-        return self.fmt.apply(
+        ratio = getattr(layer, "fused_global_scale_ratio", None)
+        out = self.fmt.apply(
             layer,
             x,
-            bias,
+            bias if ratio is None else None,
             lambda lyr, inp, b: self.kernel.apply_weights(layer=lyr, x=inp, bias=b),
         )
+        if ratio is None:
+            return out
+        return apply_fused_global_scale_ratio(out, ratio, bias)
 
 
 def resolve(algo: str, subcfg, prefix: str):
