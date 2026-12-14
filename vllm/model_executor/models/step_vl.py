@@ -48,8 +48,8 @@ def apply_rotary_emb(freqs, t, start_index=0, scale=1.0, seq_dim=-2):
     end_index = start_index + rot_dim
 
     assert rot_dim <= t.shape[-1], (
-        "feature dimension {} is not of sufficient size to rotate in all the "
-        "positions {}".format(t.shape[-1], rot_dim)
+        f"feature dimension {t.shape[-1]} is not of sufficient size to rotate in "
+        f"all the positions {rot_dim}"
     )
 
     t_left, t, t_right = (
@@ -71,8 +71,6 @@ class PerceptionEncoderRope2D(nn.Module):
         max_grid_width: int,
         use_cls_token: bool = False,
         theta=10000,
-        max_freq=10,
-        num_freqs=1,
         theta_rescale_factor=1.0,
     ):
         super().__init__()
@@ -81,8 +79,6 @@ class PerceptionEncoderRope2D(nn.Module):
         self.max_grid_width = max_grid_width
         self.use_cls_token = use_cls_token
         self.theta = theta * theta_rescale_factor ** (dim / (dim - 2))
-        self.max_freq = max_freq
-        self.num_freqs = num_freqs
         cache = self._compute_2d_freqs()
         self.register_buffer("freqs_cache", cache, persistent=False)
 
