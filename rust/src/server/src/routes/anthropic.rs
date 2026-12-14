@@ -9,12 +9,10 @@ mod validate;
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use tracing_futures::Instrument as _;
+use tracing::Instrument as _;
 use vllm_chat::ChatTokenUsage;
 
 use self::convert::prepare_chat_request;
@@ -30,16 +28,16 @@ use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::{LoggedOutput, assistant_output_text};
 use crate::state::AppState;
 use crate::utils::{
-    RenderMessagesReason, resolve_forwarded_prompt_token_ids, resolve_request_context,
-    sse_response, take_kv_prompt_token_ids,
+    InstrumentStreamExt as _, Json, RenderMessagesReason, resolve_forwarded_prompt_token_ids,
+    resolve_request_context, sse_response, take_kv_prompt_token_ids,
 };
 
 pub(super) async fn count_tokens(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<MessagesInput>, JsonRejection>,
+    body: Result<Json<MessagesInput>, ApiError>,
 ) -> Result<impl IntoResponse, AnthropicError> {
-    let Json(body) = body.map_err(ApiError::from)?;
+    let Json(body) = body?;
     let model_resolution = state.resolve_model_with_loras(Some(&body.model)).await;
     let ctx = resolve_request_context(&headers, "msg_", None)?;
     let request = prepare_chat_request(body, &model_resolution, ctx)?;
@@ -66,9 +64,9 @@ pub(super) async fn count_tokens(
 pub(super) async fn messages(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<MessagesRequest>, JsonRejection>,
+    body: Result<Json<MessagesRequest>, ApiError>,
 ) -> Result<Response, AnthropicError> {
-    let Json(mut body) = body.map_err(ApiError::from)?;
+    let Json(mut body) = body?;
     let model_resolution = state
         .resolve_model_with_default_mm_loras(Some(&body.input.model), body.media_modalities())
         .await;
@@ -99,7 +97,7 @@ pub(super) async fn messages(
     if stream_requested {
         return Ok(sse_response(
             stream::messages_stream(event_stream, request_id, response_model, options)
-                .instrument(span),
+                .instrument_stream(span),
             options.sse_keep_alive_interval,
         ));
     }

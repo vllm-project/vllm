@@ -63,7 +63,7 @@ impl ChatRenderer for Glm5NextChatRenderer {
         request.validate()?;
         let kwargs = self.template_kwargs(request)?;
         let messages = encoding::messages(&request.messages);
-        let tools = encoding::tools(request.tools());
+        let tools = encoding::tools(request.listed_tools(), request.loaded_tools());
         let mut out = PromptWriter::new(self.tokenizer.as_deref());
         let media_order = encoding::render_into(
             &mut out,
