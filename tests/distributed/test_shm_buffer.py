@@ -93,7 +93,7 @@ class TestSingleWriterShmRingBuffer(unittest.TestCase):
             print(self.ring_buffer.metadata)
             freed_ids = self.ring_buffer.free_buf(lambda *args: True)
             print(f"  Freed IDs: {freed_ids}")
-            self.assertEqual(freed_ids[0], i)
+            self.assertEqual(list(freed_ids)[0], i)
 
     def test_clear_buffer(self):
         """Test clearing the buffer."""
@@ -108,10 +108,10 @@ class TestSingleWriterShmRingBuffer(unittest.TestCase):
         # Clear the buffer
         self.ring_buffer.clear()
 
-        # Check that metadata is empty and IDs reset
+        # Check that metadata is empty and IDs keep increasing
         self.assertEqual(len(self.ring_buffer.metadata), 0)
-        self.assertEqual(self.ring_buffer.monotonic_id_start, 0)
-        self.assertEqual(self.ring_buffer.monotonic_id_end, 0)
+        self.assertEqual(self.ring_buffer.monotonic_id_start, 3)
+        self.assertEqual(self.ring_buffer.monotonic_id_end, 3)
         self.assertEqual(self.ring_buffer.data_buffer_start, 0)
         self.assertEqual(self.ring_buffer.data_buffer_end, 0)
 

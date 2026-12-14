@@ -48,8 +48,9 @@ inline size_t row_size(const Row& row) {
   return size;
 }
 
-// Runs readv/writev until the whole row has moved. Returns the number of
-// bytes moved, which is short of the row only at end of file; -1 sets errno.
+// Runs readv/writev until the whole row has moved, IOV_MAX pieces at a time.
+// Returns the number of bytes moved, short of the row once a call moves less
+// than it was given (end of file, or a full filesystem); -1 sets errno.
 using VectoredIo = ssize_t (*)(int, const struct iovec*, int);
 
 inline ssize_t transfer_row(int fd, Row row, VectoredIo vectored_io) {
@@ -58,6 +59,10 @@ inline ssize_t transfer_row(int fd, Row row, VectoredIo vectored_io) {
   while (first < row.size()) {
     const int count =
         static_cast<int>(std::min<size_t>(row.size() - first, IOV_MAX));
+    size_t requested = 0;
+    for (int i = 0; i < count; ++i) {
+      requested += row[first + i].iov_len;
+    }
     const ssize_t n = vectored_io(fd, row.data() + first, count);
     if (n < 0) {
       if (errno == EINTR) {
@@ -65,30 +70,31 @@ inline ssize_t transfer_row(int fd, Row row, VectoredIo vectored_io) {
       }
       return -1;
     }
-    if (n == 0) {
+    moved += static_cast<size_t>(n);
+    if (static_cast<size_t>(n) < requested) {
       break;
     }
-    moved += static_cast<size_t>(n);
-    size_t left = static_cast<size_t>(n);
-    while (first < row.size() && left >= row[first].iov_len) {
-      left -= row[first].iov_len;
-      ++first;
-    }
-    if (left > 0) {
-      row[first].iov_base = static_cast<char*>(row[first].iov_base) + left;
-      row[first].iov_len -= left;
-    }
+    first += count;
   }
   return static_cast<ssize_t>(moved);
 }
 
-// Core single-row store. Returns 0 on success, or the errno of the failing
-// step on failure -- captured before any subsequent cleanup call can
-// overwrite it. On failure, the temp file is removed.
+// Returned by _store_block when dest_path already exists and nothing is
+// written.
+constexpr int kAlreadyPresent = -1;
+
+// Returned by _store_block when writev(2) stored only part of a row. It is
+// not an errno: a short write sets none, so there is no real one to report.
+constexpr int kShortWrite = -2;
+
+// Core single-row store. Returns 0 on success, kAlreadyPresent if dest_path
+// exists, kShortWrite on a short write, or the errno of the failing step on
+// failure -- captured before any subsequent cleanup call can overwrite it.
+// On failure, the temp file is removed.
 inline int _store_block(const char* tmp_path, const char* dest_path,
                         const Row& row, bool use_o_direct) {
   if (access(dest_path, F_OK) == 0) {
-    return 0;  // Already present.
+    return kAlreadyPresent;
   }
   if (const int err = ensure_parent_dirs(dest_path); err != 0) {
     return err;
@@ -101,7 +107,7 @@ inline int _store_block(const char* tmp_path, const char* dest_path,
   }
   const ssize_t written = transfer_row(fd, row, writev);
   if (written < 0 || static_cast<size_t>(written) != row_size(row)) {
-    const int err = written < 0 ? errno : EIO;
+    const int err = written < 0 ? errno : kShortWrite;
     close(fd);  // Best-effort cleanup; the real error is already captured.
     unlink(tmp_path);
     return err;
@@ -114,7 +120,12 @@ inline int _store_block(const char* tmp_path, const char* dest_path,
   if (rename(tmp_path, dest_path) != 0) {
     const int err = errno;
     unlink(tmp_path);
-    return err;
+    // Another writer published this block after the access() above; some
+    // shared filesystems fail rename(2) with EEXIST instead of replacing.
+    // File names are content hashes, so the file already in place holds this
+    // block and the store is done. The bytes were written, so for bandwidth
+    // accounting the block still counts as transferred.
+    return err == EEXIST ? 0 : err;
   }
   return 0;
 }
@@ -269,6 +280,8 @@ static PyObject* batch_lookup(PyObject* /*self*/, PyObject* args) {
 /// @param use_o_direct bool – whether to open files with O_DIRECT
 ///                     (default True). Ignored where O_DIRECT is unsupported
 ///                     by the platform.
+/// @return int – number of blocks transferred; blocks already on disk at the
+///                pre-check are skipped.
 /// @note Releases the GIL for the entire batch. Raises on first error.
 static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
   PyObject* tmp_paths_obj = nullptr;
@@ -304,22 +317,35 @@ static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
 
   Py_ssize_t failed_index = -1;
   int failure_errno = 0;
+  Py_ssize_t num_written = 0;
 
   {
     Py_BEGIN_ALLOW_THREADS for (Py_ssize_t i = 0; i < n; i++) {
       const int err =
           _store_block(tmp_paths[i], dest_paths[i], rows[i], use_o_direct);
+      if (err == kAlreadyPresent) {
+        continue;
+      }
       if (err != 0) {
         failed_index = i;
         failure_errno = err;
         break;
       }
+      num_written++;
     }
     Py_END_ALLOW_THREADS
   }
 
   release_buffer_list(buffers);
 
+  if (failure_errno == kShortWrite) {
+    // Keep in sync with the message in fs/io.py.
+    return PyErr_Format(PyExc_OSError,
+                        "Encountered short-write error when writing %s. This "
+                        "could be a hardware error or the filesystem may be "
+                        "full (ENOSPC)",
+                        dest_paths[failed_index]);
+  }
   if (failed_index >= 0) {
     // PyErr_SetFromErrnoWithFilename() reads the errno to format exception.
     errno = failure_errno;
@@ -327,7 +353,7 @@ static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
                                           dest_paths[failed_index]);
   }
 
-  Py_RETURN_NONE;
+  return PyLong_FromSsize_t(num_written);
 }
 
 /// @brief Load a batch of rows from disk, one file per row.
@@ -413,11 +439,11 @@ static PyMethodDef fs_io_C_methods[] = {
     {"batch_store_block", batch_store_block, METH_VARARGS,
      "batch_store_block(tmp_paths: list[str], dest_paths: list[str],\n"
      "                  buffers: list[bytes-like | list[bytes-like]],\n"
-     "                  use_o_direct: bool = True) -> None\n"
+     "                  use_o_direct: bool = True) -> int\n"
      "\n"
      "Store a batch of rows, each one buffer or a list of pieces, to disk. "
-     "Raises on "
-     "first error."},
+     "Returns the number transferred; rows already on disk are skipped. "
+     "Raises on first error."},
     {"batch_load_block", batch_load_block, METH_VARARGS,
      "batch_load_block(source_paths: list[str],\n"
      "                 buffers: list[writable bytes-like | list[...]],\n"

@@ -5,7 +5,7 @@ from typing import Any
 
 from transformers import TokenizersBackend
 
-from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
+from vllm.renderers.chat_utils import ChatCompletionMessageParam
 
 from .deepseek_v4_encoding import encode_messages
 from .hf import HfTokenizer, get_cached_tokenizer
@@ -18,7 +18,7 @@ def get_deepseek_v4_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
 
     added_vocab = tokenizer.get_added_vocab()
 
-    class _DeepseekV4Tokenizer(tokenizer.__class__):  # type: ignore
+    class _DeepseekV4Tokenizer(tokenizer.__class__):
         def apply_chat_template(
             self,
             messages: list["ChatCompletionMessageParam"],
@@ -67,7 +67,7 @@ def get_deepseek_v4_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                 reasoning_effort=reasoning_effort,
             )
 
-            prompt_str = encode_messages(messages, **encode_config)  # type: ignore
+            prompt_str = encode_messages(messages, **encode_config)
 
             if kwargs.get("tokenize", True):
                 tokenizer_kwargs = {

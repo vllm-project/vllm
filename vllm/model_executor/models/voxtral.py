@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
 from typing import cast
 
@@ -22,7 +22,6 @@ from vllm.config import ModelConfig, SpeechToTextConfig, VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.inputs import MultiModalDataDict, PromptType, TokensPrompt
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models import SupportsPP
@@ -64,8 +63,6 @@ from vllm.transformers_utils.processors.voxtral import (
 
 from .interfaces import SupportsLoRA, SupportsMultiModal, SupportsTranscription
 from .utils import init_vllm_registered_model, maybe_prefix
-
-logger = init_logger(__name__)
 
 ISO639_1_SUPPORTED_LANGS = {
     "ar": "Arabic",
@@ -169,7 +166,7 @@ class VoxtralMultiModalProcessor(BaseMultiModalProcessor[VoxtralProcessingInfo])
             if mm_data is None
             else mm_data
         )
-        dummy_mm_items = self.info.parse_mm_data(dummy_mm_data)
+        dummy_mm_items = self.info.parse_mm_data(dummy_mm_data, validate=False)
         dummy_audios = (
             [] if "audio" not in dummy_mm_data else dummy_mm_items["audio"].get_all()
         )
@@ -197,6 +194,7 @@ class VoxtralMultiModalProcessor(BaseMultiModalProcessor[VoxtralProcessingInfo])
             # whixtral tokenizer adds padding to the audio
             # so we need to update the audio arrays
             {**dummy_mm_data, "audio": [a.audio_array for a in res.audios]},
+            validate=False,
         )
 
         return ProcessorInputs(prompt=dummy_tokens, mm_data_items=dummy_mm_items)
@@ -302,9 +300,6 @@ class VoxtralForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA, SupportsTranscription
 ):
     supported_languages = ISO639_1_SUPPORTED_LANGS
-    # transformers' currently has limited support for MistralCommon backend
-    # and cached_get_processor. Let's skip until fixed
-    skip_warmup_audio_preprocessing = True
 
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -317,7 +312,7 @@ class VoxtralForConditionalGeneration(
 
         # update quant config to so that ignored module and target module names
         # match the vLLM model names
-        if hasattr(vllm_config, "quant_config"):
+        if vllm_config.quant_config is not None:
             vllm_config.quant_config = self.maybe_update_quant_config(
                 vllm_config.quant_config
             )
@@ -447,6 +442,10 @@ class VoxtralForConditionalGeneration(
         cls,
         stt_params: SpeechToTextParams,
     ) -> PromptType:
+        if stt_params.task_type != "transcribe":
+            raise ValueError(
+                f'Voxtral only supports "transcribe", got {stt_params.task_type}'
+            )
         audio = stt_params.audio
         model_config = stt_params.model_config
         stt_config = stt_params.stt_config
@@ -455,7 +454,6 @@ class VoxtralForConditionalGeneration(
         tokenizer = cached_tokenizer_from_config(model_config)
         audio = Audio(audio, int(stt_config.sample_rate), format="wav")  # lossless
         req = TranscriptionRequest(
-            model=model_config.model,
             audio=audio.to_base64(audio.format),
             language=language,
         )
@@ -724,6 +722,7 @@ class VoxtralEncoderModel(nn.Module):
         self.config = cast(WhisperConfig, vllm_config.model_config.hf_config)
         self.dtype: torch.dtype = vllm_config.model_config.dtype
         self.is_causal = getattr(self.config, "is_causal", False)
+        WhisperEncoderCls: Callable[..., WhisperEncoder | WhisperCausalEncoder]
         if self.is_causal:
             WhisperEncoderCls = WhisperCausalEncoder
         else:
@@ -830,7 +829,7 @@ class VoxtralEncoderModel(nn.Module):
         return results
 
     def load_weight(self, weight: tuple[str, torch.Tensor]) -> str:
-        stacked_params_mapping = [
+        stacked_params_mapping: list[tuple[str, str, str | int]] = [
             # (param_name, shard_name, shard_id)
             ("qkv_proj", "q_proj", "q"),
             ("qkv_proj", "k_proj", "k"),

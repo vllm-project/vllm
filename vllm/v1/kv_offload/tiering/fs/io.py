@@ -5,8 +5,8 @@ import contextlib
 import logging
 import mmap
 import os
-import random
 import threading
+import uuid
 from collections.abc import Sequence
 
 from vllm.v1.kv_offload.region import KVRegion
@@ -37,16 +37,16 @@ def _get_tmp_suffix() -> str:
     try:
         return _thread_local.tmp_suffix
     except AttributeError:
-        _thread_local.tmp_suffix = f"_{random.randint(0, 2**63 - 1)}.tmp"
+        _thread_local.tmp_suffix = f"_{uuid.uuid4().hex}.tmp"
         return _thread_local.tmp_suffix
 
 
 def probe_o_direct(directory: str) -> bool:
-    """Return whether ``O_DIRECT`` I/O works in *directory*.
+    """Return whether `O_DIRECT` I/O works in *directory*.
 
-    ``O_DIRECT`` is unsupported on some filesystems (e.g. the overlayfs backing
-    a container ``/tmp``, older tmpfs, or some NFS mounts), where opening or
-    writing a file with it fails with ``EINVAL``. Probe once with an aligned
+    `O_DIRECT` is unsupported on some filesystems (e.g. the overlayfs backing
+    a container `/tmp`, older tmpfs, or some NFS mounts), where opening or
+    writing a file with it fails with `EINVAL`. Probe once with an aligned
     single-page write so callers can fall back to buffered I/O instead of
     failing on every block.
     """
@@ -97,45 +97,63 @@ def _c_row(row: Sequence[memoryview]) -> memoryview | Sequence[memoryview]:
     return row[0] if len(row) == 1 else row
 
 
-def _writev_all(fd: int, row: Sequence[memoryview]) -> None:
-    pieces = list(row)
-    while pieces:
-        written = os.writev(fd, pieces)
-        if written <= 0:
-            raise OSError(f"Short write: wrote {written} bytes")
-        while pieces and written >= len(pieces[0]):
-            written -= len(pieces[0])
-            pieces.pop(0)
-        if written:
-            pieces[0] = pieces[0][written:]
+_IOV_MAX = os.sysconf("SC_IOV_MAX")
+
+
+def _writev_all(fd: int, row: Sequence[memoryview], dest_path: str) -> None:
+    for first in range(0, len(row), _IOV_MAX):
+        pieces = row[first : first + _IOV_MAX]
+        if os.writev(fd, pieces) < sum(len(piece) for piece in pieces):
+            # writev(2) sets no errno on a short write, so name the likely
+            # cause. Keep in sync with the message in csrc/fs_io.cpp.
+            raise OSError(
+                f"Encountered short-write error when writing {dest_path}. "
+                "This could be a hardware error or the filesystem may be "
+                "full (ENOSPC)"
+            )
 
 
 def _store_block(
     dest_path: str,
     row: Sequence[memoryview],
     use_o_direct: bool = True,
-) -> None:
-    """Store callback: write to a temp file then atomically replace the target."""
+) -> bool:
+    """Write to a temp file then atomically replace the target.
+
+    Returns False, writing nothing, if the target already exists. A block
+    another writer publishes during the rename still returns True: its bytes
+    were written, so it counts for bandwidth accounting.
+    """
     # Check if block already exists to avoid redundant writes
     if os.path.exists(dest_path):
-        return
+        return False
 
     tmp_path = dest_path + _get_tmp_suffix()
     # Ensure parent directories exist
     _ensure_dirs(dest_path)
 
     o_direct = O_DIRECT if use_o_direct else 0
+    # Only clean up after acquiring our own temp file.
+    fd = os.open(
+        tmp_path,
+        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_TRUNC | o_direct,
+        0o644,
+    )
     try:
-        fd = os.open(
-            tmp_path,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_TRUNC | o_direct,
-            0o644,
-        )
         try:
-            _writev_all(fd, row)
+            _writev_all(fd, row, dest_path)
         finally:
             os.close(fd)
-        os.replace(tmp_path, dest_path)
+        try:
+            os.replace(tmp_path, dest_path)
+        except FileExistsError:
+            # Another writer published this block after the check above; some
+            # shared filesystems fail the rename with EEXIST instead of
+            # replacing. File names are content hashes, so the file already in
+            # place holds this block and the store is done.
+            with contextlib.suppress(OSError):
+                os.remove(tmp_path)
+        return True
     except Exception:
         try:
             os.remove(tmp_path)
@@ -158,7 +176,13 @@ def _load_block(
 
     try:
         fd = os.open(source_path, os.O_RDONLY | o_direct)
-        bytes_read = os.readv(fd, list(row))
+        bytes_read = 0
+        for first in range(0, len(row), _IOV_MAX):
+            pieces = row[first : first + _IOV_MAX]
+            n = os.readv(fd, pieces)
+            bytes_read += n
+            if n < sum(len(piece) for piece in pieces):
+                break
         if bytes_read < row_nbytes:
             # A failure to remove must not mask the short-read error below.
             try:
@@ -179,19 +203,24 @@ def batch_store_block(
     paths: list[str],
     rows: Sequence[Sequence[memoryview]],
     use_o_direct: bool = True,
-) -> None:
+) -> int:
     """Store a batch of KV rows to disk in one call.
 
     Row ``i`` (the concatenation of its pieces) is written atomically to
-    ``paths[i]`` via a temp-file rename. Raises on first error.
+    ``paths[i]`` via a temp-file rename. Rows whose file already exists are
+    skipped. Raises on first error.
+
+    Returns:
+        The number of rows transferred, including rows another writer
+        published during the call (written, then dropped).
+
     """
     if _HAS_FSIO_C:
         tmp_paths = [p + _get_tmp_suffix() for p in paths]
         return batch_store_block_C(
             tmp_paths, paths, [_c_row(row) for row in rows], use_o_direct
         )
-    for path, row in zip(paths, rows):
-        _store_block(path, row, use_o_direct)
+    return sum(_store_block(path, row, use_o_direct) for path, row in zip(paths, rows))
 
 
 def batch_load_block(

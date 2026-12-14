@@ -5,7 +5,6 @@
 import torch
 
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 
@@ -14,8 +13,6 @@ from .step3_vl import Step3VLForConditionalGeneration
 from .step_vl import PerceptionEncoder
 from .utils import WeightsMapper, init_vllm_registered_model, maybe_prefix
 from .vision import run_dp_sharded_vision_model
-
-logger = init_logger(__name__)
 
 
 class Step3p7ForConditionalGeneration(Step3VLForConditionalGeneration):
@@ -46,6 +43,7 @@ class Step3p7ForConditionalGeneration(Step3VLForConditionalGeneration):
         quant_config = vllm_config.quant_config
 
         self.config = config
+        self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
 

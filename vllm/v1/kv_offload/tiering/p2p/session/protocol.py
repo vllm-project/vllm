@@ -29,7 +29,7 @@ Block Transfer Flow (happy path)
    messages carry ROUND_SEQ so each round's supply, demand, and
    completion stay isolated. The terminal empty FetchMsg is the
    server-side "request finished" signal for the id: parked
-   LookupMsg batches are popped and ``cb.finish_request`` fires on
+   LookupMsg batches are popped and `cb.finish_request` fires on
    each.
 2. Server matches requested blocks against locally stored blocks:
    - Blocks already available are transferred immediately via RDMA.
@@ -67,8 +67,6 @@ The config_fingerprint field in ConnectMsg ensures peers have
 compatible model configurations (model, dtype, block sizes). Mismatches
 are rejected during the handshake.
 """
-
-from vllm.v1.kv_offload.tiering.p2p.data.base import RegionLayout
 
 TYPE_KEY = "type"
 
@@ -130,10 +128,6 @@ class ConnectMsg:
             if set, otherwise the built-in default). Block hashes chain from a
             seed derived from it, so peers with different values compute
             different hashes for identical content and must not exchange blocks.
-        EXTRA_REGIONS: Optional. The peer's extra regions, whose rows continue
-            the block index space: a list of ``[num_rows, [[addr, stride,
-            nbytes], ...]]``, one segment triple per piece of a row. Absent
-            means none. Piece sizes must match between peers.
     """
 
     TYPE = "connect"
@@ -144,7 +138,6 @@ class ConnectMsg:
     BLOCK_LEN = "block_len"
     CONFIG_FINGERPRINT = "config_fingerprint"
     HASH_SEED = "hash_seed"
-    EXTRA_REGIONS = "extra_regions"
 
     @staticmethod
     def validate(msg: dict) -> None:
@@ -155,26 +148,6 @@ class ConnectMsg:
         _require_pos_int(msg, ConnectMsg.NUM_BLOCKS)
         _require_pos_int(msg, ConnectMsg.BLOCK_LEN)
         _require(msg, ConnectMsg.HASH_SEED, str)
-        ConnectMsg.extra_regions(msg)
-
-    @staticmethod
-    def extra_regions(msg: dict) -> list[RegionLayout]:
-        """Parse EXTRA_REGIONS; raise ValueError if malformed."""
-        regions = msg.get(ConnectMsg.EXTRA_REGIONS, [])
-        if not isinstance(regions, list):
-            raise ValueError(f"{ConnectMsg.EXTRA_REGIONS}: expected list")
-        layouts = []
-        for region in regions:
-            try:
-                num_rows, segments = region
-                pieces = [(addr, stride, nbytes) for addr, stride, nbytes in segments]
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"{ConnectMsg.EXTRA_REGIONS}: bad region") from exc
-            values = [num_rows, *(v for piece in pieces for v in piece)]
-            if not pieces or not all(isinstance(v, int) and v >= 0 for v in values):
-                raise ValueError(f"{ConnectMsg.EXTRA_REGIONS}: bad region {region!r}")
-            layouts.append(RegionLayout(num_rows, pieces))
-        return layouts
 
 
 class ConnectAckMsg:
@@ -206,9 +179,9 @@ class FetchMsg:
     """Client → Server: request blocks for one lookup round.
 
     A non-empty fetch closes only its round. The terminal empty FetchMsg
-    (``KEYS`` and ``BLOCK_INDEXES`` both empty) is the "request
+    (`KEYS` and `BLOCK_INDEXES` both empty) is the "request
     finished" signal: the server pops parked LookupMsg batches, calls
-    ``cb.finish_request`` on each, and drains any leftover supply.
+    `cb.finish_request` on each, and drains any leftover supply.
 
     Fields:
         KV_REQUEST_ID: Identifies this block transfer request.

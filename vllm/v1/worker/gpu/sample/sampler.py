@@ -59,7 +59,9 @@ class Sampler:
         self.use_fp64_gumbel = use_fp64_gumbel
 
         self.req_states = req_states
-        self.sampling_states = SamplingStates(max_num_reqs, vocab_size)
+        self.sampling_states = SamplingStates(
+            max_num_reqs, vocab_size, vllm_config.speculative_config
+        )
 
         lp_req_state = LogitsProcRequestState.from_request_state(req_states)
         self.penalties_state = PenaltiesState(vllm_config, lp_req_state)
@@ -83,6 +85,9 @@ class Sampler:
             TraceReplayState(req_states) if enable_trace_replay else None
         )
         self.needs_logits_processing = np.zeros(max_num_reqs, dtype=bool)
+        # Whether processing may leave -inf in a request's logits (filters,
+        # forcing, logits processors) rather than only scale them.
+        self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -95,12 +100,12 @@ class Sampler:
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
-        needs_processing |= self.thinking_budget_state.add_request(
-            req_idx, sampling_params
-        )
+        may_mask = self.sampling_states.masks_logits(req_idx)
+        may_mask |= self.thinking_budget_state.add_request(req_idx, sampling_params)
         for processor in self.logits_processors:
-            needs_processing |= processor.add_request(req_idx, sampling_params)
-        self.needs_logits_processing[req_idx] = needs_processing
+            may_mask |= processor.add_request(req_idx, sampling_params)
+        self.needs_logits_processing[req_idx] = needs_processing or may_mask
+        self.may_mask_logits[req_idx] = may_mask
 
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:
@@ -115,17 +120,11 @@ class Sampler:
         if self.trace_replay_state is not None:
             self.trace_replay_state.apply_staged_writes()
 
-    def get_logprobs_dims(
-        self, idx_mapping_np: np.ndarray, include_token_ids: bool = True
-    ) -> tuple[int, int] | None:
+    def get_logprobs_dims(self, idx_mapping_np: np.ndarray) -> tuple[int, int] | None:
         """(num_logprobs, max_per_req_token_ids) for the given requests, or
         None when none of them want logprobs."""
         max_num_logprobs = self.sampling_states.max_num_logprobs(idx_mapping_np)
-        max_token_ids = (
-            self.logprob_token_ids_state.max_num_token_ids(idx_mapping_np)
-            if include_token_ids
-            else 0
-        )
+        max_token_ids = self.logprob_token_ids_state.max_num_token_ids(idx_mapping_np)
         if max_num_logprobs == NO_LOGPROBS and max_token_ids == 0:
             return None
         num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
@@ -191,11 +190,12 @@ class Sampler:
         # (seq_len < prefill_len) which aren't done prefilling and produce no
         # output token. num_rejected is always 0 here (one logit per request).
         num_sampled, num_rejected = get_num_sampled_and_rejected(
-            input_batch.seq_lens.new_ones(input_batch.num_reqs),
+            input_batch.seq_lens.new_empty(input_batch.num_reqs),
             input_batch.seq_lens,
             input_batch.cu_num_logits,
             input_batch.idx_mapping,
             self.req_states.prefill_len.gpu,
+            single_token=True,
         )
 
         sampling_mask_tensors = None
@@ -203,7 +203,10 @@ class Sampler:
             # Size by the validated top_k batch max; wider supports use the bitmask.
             max_num_kept = int(np.max(self.sampling_states.top_k.np[idx_mapping_np]))
             sampling_mask_tensors = SamplingMaskTensors.from_logits(
-                processed_logits, num_sampled, max_num_kept
+                processed_logits,
+                input_batch.cu_num_logits,
+                num_sampled,
+                max_num_kept,
             )
 
         # These are GPU tensors.
@@ -232,11 +235,22 @@ class Sampler:
         seq_lens_upper_bound_np: np.ndarray,
         skip_top_k_top_p: bool = False,
     ) -> torch.Tensor:
-        if not np.any(self.needs_logits_processing[idx_mapping_np]):
+        needs_processing = np.any(self.needs_logits_processing[idx_mapping_np])
+        if not needs_processing and not (
+            envs.VLLM_BATCH_INVARIANT and self.logprobs_mode in PROCESSED_LOGPROBS_MODES
+        ):
             return logits
 
-        # Copy logits to a new FP32 tensor.
-        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+        # Copy logits to a new FP32 tensor. It must be contiguous even for one
+        # row: Triton specializes the sampling kernels on the row stride. Under
+        # batch invariance, processed logprobs take this copy even when nothing
+        # is processed, since the logprob kernel sums FP32 and BF16 inputs in a
+        # different order.
+        logits = torch.empty_like(
+            logits, dtype=torch.float32, memory_format=torch.contiguous_format
+        ).copy_(logits)
+        if not needs_processing:
+            return logits
 
         ctx = LogitsContext(
             expanded_idx_mapping=expanded_idx_mapping,

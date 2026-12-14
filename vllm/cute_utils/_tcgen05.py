@@ -148,6 +148,11 @@ def mma_mxfp8(
     loc=None,
     ip=None,
 ) -> None:
+    # CuTe DSL 4.8 renamed the block-scale enum and keyword.
+    if hasattr(nvvm, "Tcgen05MMABlockScale"):
+        scale_kwargs = {"block_scale": nvvm.Tcgen05MMABlockScale.DEFAULT}
+    else:
+        scale_kwargs = {"scale_vec_size": nvvm.Tcgen05MMAScaleVecSize.X1}
     with cute.arch.elect_one():
         nvvm.tcgen05_mma_block_scale(
             nvvm.Tcgen05MMAKind.MXF8F6F4,
@@ -159,9 +164,9 @@ def mma_mxfp8(
             Boolean(enable_input_d).ir_value(loc=loc, ip=ip),
             _make_tmem_llvm_ptr(sfa_tmem, loc=loc, ip=ip),
             _make_tmem_llvm_ptr(sfb_tmem, loc=loc, ip=ip),
-            scale_vec_size=nvvm.Tcgen05MMAScaleVecSize.X1,
             loc=loc,
             ip=ip,
+            **scale_kwargs,
         )
 
 
@@ -237,6 +242,30 @@ def ld(row, col, shape: str, num: int, *, loc=None, ip=None):
         regs = nvvm.tcgen05_ld(vec_i32_ty, nvvm_shape, tmem_ptr, loc=loc, ip=ip)
         regs_f32 = llvm.bitcast(vec_f32_ty, regs, loc=loc, ip=ip)
         return cute.TensorSSA(regs_f32, (num_regs,), Float32)
+
+
+@dsl_user_op
+def ld_red_max(row, col, num: int, *, loc=None, ip=None):
+    """32x32b load of `num` f32 columns plus their max in one op (tcgen05.ld.red,
+    SM103 only; no NVVM op for it). Returns (list of Float32, Float32)."""
+    tmem = (Int32(row) << Int32(16)) | Int32(col)
+    f32 = Float32.mlir_type
+    regs = ", ".join(f"${i}" for i in range(num))
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([f32] * (num + 1)),
+        [tmem.ir_value(loc=loc, ip=ip)],
+        f"tcgen05.ld.red.sync.aligned.32x32b.x{num}.max.f32 "
+        f"{{{regs}}}, ${num}, [${num + 1}];",
+        ",".join(["=f"] * (num + 1)) + ",r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+    vals = [
+        Float32(llvm.extractvalue(f32, out, [i], loc=loc, ip=ip))
+        for i in range(num + 1)
+    ]
+    return vals[:num], vals[num]
 
 
 @dsl_user_op

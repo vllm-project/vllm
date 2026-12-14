@@ -4,6 +4,7 @@ import enum
 import io
 import json
 import logging
+import multiprocessing
 import os
 import sys
 import tempfile
@@ -15,19 +16,21 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
+import torch
 
 import vllm.logger as vllm_logger
 from vllm.config import LoggingConfig
 from vllm.logger import (
     _DATE_FORMAT,
     _FORMAT,
+    _JSON_FORMAT,
     _configure_vllm_root_logger,
     _use_color,
     configure_logging,
     enable_trace_function_call,
     init_logger,
 )
-from vllm.logging_utils import NewLineFormatter
+from vllm.logging_utils import NewLineFormatter, tensors_str_no_data
 from vllm.logging_utils.dump_input import prepare_object_to_dump
 from vllm.utils.system_utils import decorate_logs
 
@@ -202,6 +205,35 @@ def test_configure_logging_preserves_application_record_factory(
             assert formatter.format(record) == "request-123 Worker_DP0 probe"
     finally:
         logging.setLogRecordFactory(original_factory)
+
+
+def test_builtin_json_formatter(monkeypatch):
+    output = io.StringIO()
+
+    try:
+        with monkeypatch.context() as context:
+            context.setattr(sys, "stdout", output)
+            context.setattr(vllm_logger, "_vllm_process_info", None)
+            _configure_vllm_root_logger(LoggingConfig(formatter="json"))
+            decorate_logs("Worker_DP0")
+            init_logger("vllm.structured_log_probe").info("structured log probe")
+
+            log = json.loads(output.getvalue())
+            formatter = logging.getLogger("vllm").handlers[0].formatter
+    finally:
+        _configure_vllm_root_logger(LoggingConfig())
+
+    assert log == {
+        "asctime": log["asctime"],
+        "levelname": "INFO",
+        "name": "vllm.structured_log_probe",
+        "processName": multiprocessing.current_process().name,
+        "process": os.getpid(),
+        "message": "structured log probe",
+        "vllm_process_name": "Worker_DP0",
+    }
+    assert formatter is not None
+    assert formatter._fmt == _JSON_FORMAT
 
 
 def test_use_color_force_color(monkeypatch):
@@ -429,6 +461,17 @@ def test_prepare_object_to_dump():
 
     assert prepare_object_to_dump(CustomClass(1, "b")) == "CustomClass(a=1, b='b')"
 
+    @dataclass(slots=True)
+    class SlottedClass:
+        a: int
+        b: tuple[str, ...]
+
+    # Must recurse into the fields rather than falling through to repr(), which
+    # would dump values that the recursive path anonymizes.
+    assert prepare_object_to_dump(SlottedClass(1, ("x",))) == (
+        "SlottedClass(a=1, b=['x'])"
+    )
+
 
 # Add vllm prefix to make sure logs go through the vllm logger
 test_logger = init_logger("vllm.test_logger")
@@ -482,3 +525,22 @@ def test_caplog_mp_spawn(caplog_mp_spawn):
 
     assert "AAAA" in log_holder.text
     assert "BBBBB" in log_holder.text
+
+
+def test_tensors_str_no_data_omits_values():
+    args = (
+        torch.tensor(1234.5),
+        torch.tensor([1234]),
+        torch.full((3,), 1234, dtype=torch.int32),
+        [torch.full((2, 3), 1234.5)],
+        {"eps": 1e-6},
+    )
+    out = tensors_str_no_data(args)
+    assert "1234" not in out
+    assert out == (
+        "(Tensor(shape=(), dtype=torch.float32, device=cpu), "
+        "Tensor(shape=(1,), dtype=torch.int64, device=cpu), "
+        "Tensor(shape=(3,), dtype=torch.int32, device=cpu), "
+        "[Tensor(shape=(2, 3), dtype=torch.float32, device=cpu)], "
+        "{'eps': 1e-06})"
+    )

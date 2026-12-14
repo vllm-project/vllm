@@ -346,7 +346,6 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
             else head_size
         )
         self._val_data_bytes = math.ceil(head_size * cfg.effective_value_quant_bits / 8)
-        self._n_centroids = cfg.n_centroids if not cfg.key_fp8 else 1
 
         # Detect flash-attn version (FA2/3/4) for prefill paths.
         self.fa_version = get_flash_attn_version(head_size=head_size)
@@ -522,6 +521,11 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         kv_cache = kv_cache.transpose(1, 2)
         self._store_kv(k, v, kv_cache, slot_mapping, layer)
 
+    def _decode_slice_max_query_len(self, attn_metadata, num_decodes: int) -> int:
+        """TurboQuant scores one query per request on a mixed step."""
+        del attn_metadata, num_decodes
+        return 1
+
     def forward(
         self,
         layer: AttentionLayer,
@@ -600,13 +604,17 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
 
             # --- Decode portion (first num_decodes requests) ---
             # Use full-batch max_seq_len as safe upper bound (no GPU sync).
+            # TurboQuant returns width 1. UltraQuant returns the longest
+            # verify query in this slice, read from the CPU query lengths.
             decode_meta = TurboQuantMetadata(
                 seq_lens=attn_metadata.seq_lens[:num_decodes],
                 slot_mapping=attn_metadata.slot_mapping[:num_decode_tokens],
                 block_table=attn_metadata.block_table[:num_decodes],
                 query_start_loc=attn_metadata.query_start_loc[: num_decodes + 1],
                 num_actual_tokens=num_decode_tokens,
-                max_query_len=1,
+                max_query_len=self._decode_slice_max_query_len(
+                    attn_metadata, num_decodes
+                ),
                 max_seq_len=attn_metadata.max_seq_len,
                 is_prefill=False,
             )
@@ -1140,6 +1148,7 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
                 and self.tq_config.effective_value_quant_bits == 4
                 and self.head_size == 128
                 and flydsl_gqa_ok
+                and kv_cache.shape[1] in (16, 32)
                 and self.sinks is None
                 and not (self.sliding_window and self.sliding_window > 0)
             )
