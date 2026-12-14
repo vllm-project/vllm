@@ -277,13 +277,31 @@ def _gelu_tanh_mul_fp8_per_token_supported(
     )
 
 
+def _uses_custom_silu_and_mul(act_fn: torch.nn.Module) -> bool:
+    if not isinstance(act_fn, SiluAndMul):
+        return False
+    forward = act_fn._forward_method
+    if type(forward) is FunctionType:
+        try:
+            # Dynamo handles this direct attribute access when unwrapping a
+            # compiled bound method; getattr(..., default) loses that handling.
+            forward = forward._torchdynamo_inline  # type: ignore[attr-defined]
+        except AttributeError:
+            return False
+    return type(forward) is MethodType and forward.__func__ in (
+        type(act_fn).forward_cuda,
+        type(act_fn).forward_hip,
+    )
+
+
 def _silu_and_mul_fp8_dynamic_token_supported(
     act_fn: torch.nn.Module,
     x: torch.Tensor,
     linear: LinearBase,
 ) -> bool:
     return (
-        x.is_cuda
+        _uses_custom_silu_and_mul(act_fn)
+        and x.is_cuda
         and x.ndim in (2, 3)
         and x.dtype in (torch.bfloat16, torch.float16)
         and x.shape[-1] >= 2

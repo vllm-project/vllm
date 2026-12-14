@@ -18,7 +18,9 @@ _FP8_MIN, _FP8_MAX = get_fp8_min_max()
 # Match vLLM's dynamic per-token FP8 minimum scale floor (1 / (fp8_max * 512))
 # from csrc/quantization/utils.cuh and quantization/online/fp8.py.
 _MIN_SCALING_FACTOR = 1.0 / (_FP8_MAX * 512.0)
-_SINGLE_PASS_MAX_D = 4096
+_SINGLE_PASS_ALWAYS_MAX_D = 4096
+_SINGLE_PASS_DECODE_MAX_D = 16384
+_SINGLE_PASS_DECODE_MAX_M = 512
 
 
 @triton.jit
@@ -32,27 +34,37 @@ def _silu_and_mul_fp8_token_quant_single_pass_kernel(
     FP8_MIN: tl.constexpr,
     FP8_MAX: tl.constexpr,
     MIN_SCALE: tl.constexpr,
-    BLOCK_D: tl.constexpr,
+    B0: tl.constexpr,
+    B1: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    cols = tl.arange(0, BLOCK_D)
-    mask = cols < d
+    row = tl.program_id(0).to(tl.int64)
+    row_x_ptr = x_ptr + row * stride_x_row
+    row_out_ptr = out_ptr + row * stride_out_row
 
-    row_x_ptr = x_ptr + row.to(tl.int64) * stride_x_row
-    gate = tl.load(row_x_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    up = tl.load(row_x_ptr + d + cols, mask=mask, other=0.0).to(tl.float32)
+    cols0 = tl.arange(0, B0)
+    mask0 = cols0 < d
+    gate0 = tl.load(row_x_ptr + cols0, mask=mask0, other=0.0).to(tl.float32)
+    up0 = tl.load(row_x_ptr + d + cols0, mask=mask0, other=0.0).to(tl.float32)
+    act0 = (gate0 * tl.sigmoid(gate0)) * up0
+    amax = tl.max(tl.where(mask0, tl.abs(act0), 0.0), axis=0)
 
-    act = (gate * tl.sigmoid(gate)) * up
-    act_abs = tl.where(mask, tl.abs(act), 0.0)
-    amax = tl.max(act_abs, axis=0)
+    if B1 > 0:
+        cols1 = B0 + tl.arange(0, B1)
+        mask1 = cols1 < d
+        gate1 = tl.load(row_x_ptr + cols1, mask=mask1, other=0.0).to(tl.float32)
+        up1 = tl.load(row_x_ptr + d + cols1, mask=mask1, other=0.0).to(tl.float32)
+        act1 = (gate1 * tl.sigmoid(gate1)) * up1
+        amax = tl.maximum(amax, tl.max(tl.where(mask1, tl.abs(act1), 0.0), axis=0))
+
     scale = tl.maximum(amax / FP8_MAX, MIN_SCALE)
     inv_scale = 1.0 / scale
-
     tl.store(scale_ptr + row, scale)
 
-    quantized = tl.maximum(tl.minimum(act * inv_scale, FP8_MAX), FP8_MIN)
-    row_out_ptr = out_ptr + row.to(tl.int64) * stride_out_row
-    tl.store(row_out_ptr + cols, quantized.to(out_ptr.dtype.element_ty), mask=mask)
+    q0 = tl.maximum(tl.minimum(act0 * inv_scale, FP8_MAX), FP8_MIN)
+    tl.store(row_out_ptr + cols0, q0.to(out_ptr.dtype.element_ty), mask=mask0)
+    if B1 > 0:
+        q1 = tl.maximum(tl.minimum(act1 * inv_scale, FP8_MAX), FP8_MIN)
+        tl.store(row_out_ptr + cols1, q1.to(out_ptr.dtype.element_ty), mask=mask1)
 
 
 @triton.jit
@@ -68,9 +80,9 @@ def _silu_and_mul_fp8_token_quant_tiled_kernel(
     MIN_SCALE: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    row_x_ptr = x_ptr + row.to(tl.int64) * stride_x_row
-    row_out_ptr = out_ptr + row.to(tl.int64) * stride_out_row
+    row = tl.program_id(0).to(tl.int64)
+    row_x_ptr = x_ptr + row * stride_x_row
+    row_out_ptr = out_ptr + row * stride_out_row
 
     # Pass 1: find per-row amax across tiles of BLOCK_D
     amax = 0.0
@@ -128,9 +140,23 @@ def _silu_and_mul_fp8_dynamic_token_quant_impl(
 
     if num_tokens != 0 and d != 0:
         grid = (num_tokens,)
-        if d <= _SINGLE_PASS_MAX_D:
-            block_d = max(triton.next_power_of_2(d), 128)
-            num_warps = 4 if block_d <= 1024 else 8
+        use_single_pass = d <= _SINGLE_PASS_ALWAYS_MAX_D or (
+            d <= _SINGLE_PASS_DECODE_MAX_D and num_tokens <= _SINGLE_PASS_DECODE_MAX_M
+        )
+        if use_single_pass:
+            if d <= 128:
+                b0, b1 = 128, 0
+            else:
+                b0 = 1 << (d.bit_length() - 1)
+                rem = d - b0
+                b1 = max(triton.next_power_of_2(rem), 16) if rem > 0 else 0
+            total_lanes = b0 + b1
+            if total_lanes <= 1024:
+                num_warps = 4
+            elif total_lanes > 8192 and current_platform.is_cuda():
+                num_warps = 16
+            else:
+                num_warps = 8
             _silu_and_mul_fp8_token_quant_single_pass_kernel[grid](
                 x_2d,
                 out_2d,
@@ -141,7 +167,8 @@ def _silu_and_mul_fp8_dynamic_token_quant_impl(
                 FP8_MIN=_FP8_MIN,
                 FP8_MAX=_FP8_MAX,
                 MIN_SCALE=_MIN_SCALING_FACTOR,
-                BLOCK_D=block_d,
+                B0=b0,
+                B1=b1,
                 num_warps=num_warps,
             )
         else:

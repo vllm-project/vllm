@@ -532,13 +532,32 @@ def test_manual_fusion_fp8_dynamic_token_with_linear(
             g.replay()
             torch.accelerator.synchronize()
             torch.testing.assert_close(out_g, result_fused, atol=1e-3, rtol=1e-3)
+
+        # When custom_ops=["none"] (default torch.compile path), SiluAndMul uses
+        # forward_native and must not be replaced by the custom op.
+        native_cfg = VllmConfig(
+            compilation_config=CompilationConfig(custom_ops=["none"])
+        )
+        with set_current_vllm_config(native_cfg):
+            native_silu = SiluAndMul()
+            y_native_eager = maybe_fused_act_quant(native_silu, x, fp8_linear)
+            assert isinstance(y_native_eager, torch.Tensor)
+            compiled_check = torch.compile(
+                lambda t: maybe_fused_act_quant(native_silu, t, fp8_linear),
+                backend="eager",
+                fullgraph=True,
+            )
+            y_native_compiled = compiled_check(x)
+            assert isinstance(y_native_compiled, torch.Tensor)
     finally:
         if use_rocm_aiter:
             monkeypatch.undo()
             rocm_aiter_ops.refresh_env_variables()
 
 
-@pytest.mark.parametrize("shape", [(0, 1024), (1, 1024), (4, 8, 1024), (8, 10240)])
+@pytest.mark.parametrize(
+    "shape", [(0, 1024), (1, 1024), (4, 8, 1024), (8, 10240), (2, 34816)]
+)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.skipif(
     envs.VLLM_TARGET_DEVICE not in ["cuda", "rocm"], reason="Only test on CUDA and ROCm"
