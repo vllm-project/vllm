@@ -312,6 +312,43 @@ def test_builder_reuses_slot_mapping_storage():
     ]
 
 
+def test_builder_draft_decode_replay_refreshes_and_isolates():
+    """Captured draft decode metadata refreshes from live persistent buffers."""
+    ring_size = 8
+    builder = make_tail_builder(block_size=ring_size)
+    decode_cam = make_common_metadata([[0], [0], [0], [0]], [0, 0, 0, 0])
+    captured_meta = builder.build(0, decode_cam)
+    orig_ptr = captured_meta.slot_mapping.data_ptr()
+    assert captured_meta.slot_mapping[:4].tolist() == [-1, -1, -1, -1]
+
+    # Interleaved eager prefill overwrites builder.slot_mapping_buffer.
+    prefill_cam = make_common_metadata([[0, 1, 2, 3]], [11])
+    prefill_meta = builder.build(0, prefill_cam)
+    assert prefill_meta.slot_mapping[:4].tolist() == [88, 89, 90, 91]
+
+    # Mutate persistent decode buffers in place (2 active reqs + 2 padded slots).
+    decode_cam.block_table_tensor[:4, 0] = torch.tensor([5, 9, 0, 0], dtype=torch.int32)
+    decode_cam.query_start_loc.copy_(torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32))
+    assert decode_cam.positions is not None
+    decode_cam.positions[:4].copy_(torch.tensor([14, 15, 99, 100], dtype=torch.int64))
+
+    builder.update_draft_decode_metadata(captured_meta)
+    assert captured_meta.slot_mapping.data_ptr() == orig_ptr
+    assert captured_meta.slot_mapping[:4].tolist() == [46, 79, -1, -1]
+    fresh_meta = make_tail_builder(block_size=ring_size).build(0, decode_cam)
+    assert torch.equal(captured_meta.slot_mapping[:4], fresh_meta.slot_mapping[:4])
+
+    # Next draft step + null block sentinel, then empty decode no-op.
+    decode_cam.positions[:4].add_(1)
+    builder.update_draft_decode_metadata(captured_meta)
+    assert captured_meta.slot_mapping[:4].tolist() == [47, 72, -1, -1]
+
+    captured_meta.num_decode_tokens = 0
+    before = captured_meta.slot_mapping.clone()
+    builder.update_draft_decode_metadata(captured_meta)
+    assert torch.equal(captured_meta.slot_mapping, before)
+
+
 # ---------------------------------------------------------------------------
 # Index-level mirror of the tail kernels: seed / stash / pool completion
 # (addressing replicated from kpool_compress.py's Triton kernels).
