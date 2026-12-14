@@ -104,6 +104,9 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_evictable_cache_chunks: int = 0
         # Track chunks with an in-flight store (ref_cnt -1, not yet completed).
         self._num_write_pending_chunks: int = 0
+        # Chunks a fatal store may still write to. They are out of the pool and
+        # never reused; a cache reset must not recycle their ids.
+        self._quarantined_chunk_ids: set[int] = set()
 
         self.store_threshold: int = store_threshold
         self.max_tracker_size: int = max_tracker_size
@@ -707,6 +710,9 @@ class CPUOffloadingManager(OffloadingManager):
 
     @override
     def reset_cache(self) -> None:
+        assert not self._quarantined_chunk_ids, (
+            "reset_cache with quarantined chunks: a failed write may still touch them"
+        )
         # Clear ALL chunks unconditionally. The scheduler's _stale_job_threshold
         # guarantees that complete_load / complete_store are never called for
         # pre-reset jobs, so no lazy cleanup is needed. The scheduler also
@@ -722,9 +728,36 @@ class CPUOffloadingManager(OffloadingManager):
         self._free_list.clear()
         self._num_allocated_chunks = 0
 
+    def quarantine_store(self, keys: Collection[OffloadKey]) -> None:
+        """Fail pending writes without returning their chunks to the pool.
+
+        A fatal store may still land, so the keys leave the index (lookups miss)
+        and the chunks stay allocated until the process exits.
+        """
+        held: list[OffloadKey] = []
+        for key in keys:
+            chunk = self._policy.get(key)
+            if chunk is None or chunk.is_ready:
+                continue
+            self._policy.remove(key)
+            self._num_write_pending_chunks -= 1
+            self._quarantined_chunk_ids.add(chunk.chunk_id)
+            held.append(key)
+        if held and self.events is not None:
+            self.events.append(
+                OffloadingEvent(
+                    keys=held, medium=self.medium, removed=True, metadata_only=True
+                )
+            )
+
     @override
     def on_step_end(self, context: StepEndContext) -> StepResult:
         for transfer in context.transfers:
+            if transfer.fatal:
+                # A fatal load is terminal in the worker, so it never completes.
+                assert transfer.trigger is not None
+                self.quarantine_store(transfer.keys)
+                continue
             if transfer.trigger is None:
                 self.complete_load(transfer.keys, transfer.req_context)
             else:
