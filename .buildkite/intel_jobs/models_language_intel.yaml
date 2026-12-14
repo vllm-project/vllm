@@ -28,7 +28,7 @@ steps:
 
 - label: ":intel: (BMG) Language Models (Hybrid)"
   key: language-models-hybrid
-  timeout_in_minutes: 40
+  timeout_in_minutes: 60
   device: intel_gpu_k8s
   num_devices: 1
   resource_claim_template: b70-1
