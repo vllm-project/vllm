@@ -188,15 +188,20 @@ class ECTieringManager:
         self._secondary.release_request(request_id)
 
     def reset(self) -> None:
-        """Stop promoting encodings from before a weight update."""
-        # Rotate only the key digest, keeping the shared directory and its
-        # capacity accounting intact. Engines can reset to different weights,
-        # so a process-local counter would allow collisions.
+        """Stop promoting encodings from before a weight update.
+
+        Rotate the key digest independently for each engine so different
+        weights cannot share keys after reset. Keep the shared directory
+        and its capacity accounting intact.
+
+        Drop queued save descriptors and release prefetch holds before the
+        CPU cache resets. Submitted reads and writes still own CPU blocks,
+        so keep tracking them until `poll()` processes their completions.
+        """
         self._namespace_digest = secrets.token_hex(32)
         self._descriptors.clear()
         for request_id in tuple(self._prefetch_requests):
             self.request_finished(request_id)
-        # Keep pending reads and writes until poll() releases their CPU blocks.
 
     def _forget_prefetch(self, identifier: str) -> None:
         for request_id in tuple(self._prefetch_waiters.get(identifier, ())):

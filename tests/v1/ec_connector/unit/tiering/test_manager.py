@@ -708,8 +708,9 @@ def test_admission_retry_holds_one_image_and_recomputes_the_other(indexed_schedu
 def _wait_for_admission(scheduler, request):
     deadline = time.monotonic() + 10
     while not scheduler.ensure_cache_available(request, 0):
-        assert time.monotonic() < deadline, "filesystem lookup did not settle"
-        scheduler._filesystem.drain()
+        if time.monotonic() >= deadline:
+            pytest.fail(f"Cache admission timed out for request {request.request_id!r}")
+        time.sleep(0.001)
 
 
 @pytest.mark.parametrize("pending", [False, True], ids=["stored", "write-in-flight"])
