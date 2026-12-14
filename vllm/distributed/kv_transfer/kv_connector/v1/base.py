@@ -693,6 +693,20 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    def get_num_ready_matched_tokens(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+    ) -> int:
+        """Tokens beyond `num_computed_tokens` that could be loaded right now.
+
+        Used by cache-aware admission to rank waiting requests, so it must
+        have no side effects: no load is scheduled and no connector or cache
+        state changes. Count only tokens that are ready to read; anything that
+        would need a deferred lookup counts as 0. The default reports none.
+        """
+        return 0
+
     def get_external_cache_hit_sources(
         self,
         request: "Request",

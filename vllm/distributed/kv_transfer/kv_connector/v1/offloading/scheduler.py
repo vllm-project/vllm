@@ -82,6 +82,7 @@ from vllm.v1.kv_offload.base import (
     TierFilter,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
@@ -144,6 +145,27 @@ def _create_req_context(req: Request) -> ReqContext:
         num_prompt_tokens=req.num_prompt_tokens,
         num_tokens=req.num_tokens,
     )
+
+
+class _ReadyPrimaryHits:
+    """Stands in for the manager during a side-effect-free lookup: reports only
+    chunks ready in the primary (CPU) tier and never reaches a secondary tier,
+    whose lookup could start a promotion."""
+
+    def __init__(self, primary: CPUOffloadingManager):
+        self._primary = primary
+
+    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+        if self._primary.lookup(key, req_context) is LookupResult.HIT:
+            return LookupResult.HIT
+        return LookupResult.MISS
+
+
+class _NoLookupEvents:
+    """Drops the lookup events a side-effect-free lookup would record."""
+
+    def record_lookup(self, *args: Any, **kwargs: Any) -> None:
+        pass
 
 
 @dataclass(slots=True)
@@ -1234,6 +1256,50 @@ class OffloadingConnectorScheduler(OffloadingParent):
         batch = req_status.take_unreported_keys()
         if batch.keys:
             self.manager.on_request_keys(*batch, req_status.make_req_context())
+
+    def get_num_ready_matched_tokens(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        max_num_new_tokens: int | None = None,
+    ) -> int:
+        """Complete-chunk tokens beyond `num_computed_tokens` ready in the CPU
+        tier, under the same group rules as a real lookup.
+
+        Side-effect free: the walk sees only ready primary-tier chunks (one
+        dict get per key: no LRU touch, promotion, events or stats), and the
+        request fields the walk writes are restored.
+        """
+        req_status = self._req_status.get(request.request_id)
+        primary = getattr(self.manager, "primary_tier", self.manager)
+        if (
+            req_status is None
+            or not isinstance(primary, CPUOffloadingManager)
+            or req_status.transfer_jobs
+            or req_status.load_failed
+            or request.skip_reading_external_kv
+            or not self._offloading_enabled
+            or not self.access_mode.can_read
+        ):
+            return 0
+        # Opened like a real lookup; closed by build_connector_meta.
+        self._acquire_step()
+        saved_computed = req_status.num_locally_computed_tokens
+        saved_ends = [s.lookup_hit_end_chunk_idx for s in req_status.group_states]
+        manager, events = self.manager, self._events_tracker
+        self.manager = _ReadyPrimaryHits(primary)  # type: ignore[assignment]
+        self._events_tracker = _NoLookupEvents()  # type: ignore[assignment]
+        req_status.num_locally_computed_tokens = num_computed_tokens
+        try:
+            num_hit_tokens, _ = self._lookup_complete_chunks(
+                req_status, max_num_new_tokens, probe=_LookupProbe()
+            )
+        finally:
+            self.manager, self._events_tracker = manager, events
+            req_status.num_locally_computed_tokens = saved_computed
+            for state, end in zip(req_status.group_states, saved_ends):
+                state.lookup_hit_end_chunk_idx = end
+        return num_hit_tokens or 0
 
     def _release_plan(self, req_status: RequestOffloadState) -> None:
         """Release any prior committed load plan for this request."""

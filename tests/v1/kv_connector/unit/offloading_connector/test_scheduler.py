@@ -11380,3 +11380,55 @@ def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
     [(_, job)] = jobs.items()
     assert isinstance(job.src_spec, GPULoadStoreSpec)
     assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+def _cpu_tier_with_ready_prefix(complete: bool = True):
+    """A connector scheduler over a real CPU tier holding the first two chunks
+    (32 tokens) of a 48-token request; with `complete=False` the store is still
+    in flight."""
+    vllm_config = _make_vllm_config()
+    kv_cache_config = _make_kv_cache_config()
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    manager = spec.manager = CPUOffloadingManager(num_chunks=8)
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    request = create_request(num_tokens=48)
+    scheduler.on_new_request(request)
+    req_status = scheduler._req_status[request.request_id]
+    keys = list(req_status.group_states[0].offload_keys[:2])
+    ctx = req_status.make_req_context()
+    positions = [16, 32]  # end token of each chunk
+    stored = manager.prepare_store(
+        keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert stored is not None and stored.keys_to_store == keys
+    if complete:
+        manager.complete_store(keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE)
+    return scheduler, manager, request
+
+
+def test_ready_matched_tokens_is_side_effect_free():
+    scheduler, manager, request = _cpu_tier_with_ready_prefix()
+    req_status = scheduler._req_status[request.request_id]
+
+    def state():
+        policy = manager._policy
+        return (
+            {k: (c.ref_cnt, c.lease_cnt) for k, c in policy.chunks.items()},
+            dict(policy._ranks),
+            dict(policy._evictable),
+            policy._next_rank,
+            len(manager.events or ()),
+            req_status.num_locally_computed_tokens,
+            [g.lookup_hit_end_chunk_idx for g in req_status.group_states],
+            set(scheduler._current_batch_sync_loads),
+        )
+
+    before = state()
+    assert scheduler.get_num_ready_matched_tokens(request, 0) == 32
+    assert scheduler.get_num_ready_matched_tokens(request, 16) == 16
+    assert state() == before
+
+
+def test_ready_matched_tokens_skips_chunks_still_being_stored():
+    scheduler, _, request = _cpu_tier_with_ready_prefix(complete=False)
+    assert scheduler.get_num_ready_matched_tokens(request, 0) == 0
