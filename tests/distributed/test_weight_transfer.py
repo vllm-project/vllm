@@ -1561,8 +1561,8 @@ def test_sparse_nccl_load_plan_bit_equal_to_cold_start(
     monkeypatch.setattr(sparse_mod, "_WIRE_BATCH_BYTES", wire_batch_bytes)
     monkeypatch.setattr(plan_mod, "_SCATTER_CHUNK", 2)
     if device_type == "cpu":
-        monkeypatch.setattr(torch.cuda, "current_stream", lambda *_, **__: None)
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(torch.accelerator, "current_stream", lambda *_, **__: None)
+        monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
         monkeypatch.setattr(torch.accelerator, "device_index", lambda *_: nullcontext())
 
     gen = torch.Generator(device="cpu").manual_seed(17)
@@ -1633,6 +1633,7 @@ def test_sparse_nccl_load_plan_bit_equal_to_cold_start(
         ),
         client=client,  # type: ignore[arg-type]
     )
+    assert isinstance(sender, SparseNCCLTrainerWeightTransferEngine)
 
     def patch(name: str, indices: list[int], values: list[float]):
         t = base[name]
