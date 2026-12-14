@@ -339,7 +339,7 @@ class NCCLWeightTransferEngine(
                 dtype = getattr(torch, dtype_name)
                 weight = torch.empty(shape, dtype=dtype, device=self.device)
                 self.model_update_group.broadcast(
-                    weight, src=src, stream=torch.cuda.current_stream()
+                    weight, src=src, stream=torch.accelerator.current_stream()
                 )
                 load_weights([(name, weight)])
                 del weight
@@ -609,7 +609,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
                 num_buffers=self.packed_num_buffers,
             )
         else:
-            stream = torch.cuda.current_stream()
+            stream = torch.accelerator.current_stream()
             for _name, tensor in pairs:
                 # NCCL sends `numel` elements straight from `data_ptr()`, so a
                 # non-contiguous view would ship whatever follows its base
@@ -633,7 +633,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
                 device=device,
             )
         else:
-            stream = torch.cuda.current_stream()
+            stream = torch.accelerator.current_stream()
             for m in meta:
                 weight = torch.empty(m.shape, dtype=m.dtype, device=device)
                 self.model_update_group.broadcast(weight, src=src, stream=stream)
