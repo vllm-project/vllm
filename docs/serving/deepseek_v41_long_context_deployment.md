@@ -57,30 +57,30 @@ export VLLM_NIXL_SIDE_CHANNEL_PORT=19000
 export UCX_TLS=rc,cuda_copy,cuda_ipc,sm,self
 export UCX_IB_GPU_DIRECT_RDMA=yes
 
-vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
-  --served-model-name DeepSeek-V4.1-Flash \
-  --host 10.0.0.11 --port 8100 \
-  --tokenizer-mode deepseek_v41 \
-  --reasoning-parser deepseek_v41 \
-  --tool-call-parser deepseek_v41 \
-  --enable-auto-tool-choice \
-  --mm-encoder-tp-mode data \
-  --tensor-parallel-size 4 \
-  --data-parallel-size 2 \
-  --data-parallel-size-local 2 \
-  --data-parallel-coordinator-startup-timeout-seconds 600 \
-  --enable-expert-parallel \
-  --disable-custom-all-reduce \
-  --engram-config '{"cpu_offload": true, "embedding_across_dp": false}' \
-  --kv-cache-dtype fp8 \
-  --block-size 128 \
-  --max-model-len 524288 \
-  --enable-prefix-caching \
-  --max-num-seqs 256 \
-  --max-num-batched-tokens 4096 \
-  --gpu-memory-utilization 0.92 \
-  --speculative-config '{"method": "dspark", "model": "deepseek-ai/DeepSeek-V4.1-Flash", "num_speculative_tokens": 5, "draft_sample_method": "probabilistic", "enable_adaptive_verification": false}' \
-  --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_producer", "kv_load_failure_policy": "fail", "kv_connector_extra_config": {"backends": ["UCX"], "kv_lease_duration": 120}}' \
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash \\
+  --served-model-name DeepSeek-V4.1-Flash \\
+  --host 10.0.0.11 --port 8100 \\
+  --tokenizer-mode deepseek_v41 \\
+  --reasoning-parser deepseek_v41 \\
+  --tool-call-parser deepseek_v41 \\
+  --enable-auto-tool-choice \\
+  --mm-encoder-tp-mode data \\
+  --tensor-parallel-size 4 \\
+  --data-parallel-size 2 \\
+  --data-parallel-size-local 2 \\
+  --data-parallel-coordinator-startup-timeout-seconds 600 \\
+  --enable-expert-parallel \\
+  --disable-custom-all-reduce \\
+  --engram-config '{"cpu_offload": true, "embedding_across_dp": false}' \\
+  --kv-cache-dtype fp8 \\
+  --block-size 128 \\
+  --max-model-len 524288 \\
+  --enable-prefix-caching \\
+  --max-num-seqs 256 \\
+  --max-num-batched-tokens 4096 \\
+  --gpu-memory-utilization 0.92 \\
+  --speculative-config '{"method": "dspark", "model": "deepseek-ai/DeepSeek-V4.1-Flash", "num_speculative_tokens": 5, "draft_sample_method": "probabilistic", "enable_adaptive_verification": false}' \\
+  --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_producer", "kv_load_failure_policy": "fail", "kv_connector_extra_config": {"backends": ["UCX"], "kv_lease_duration": 120}}' \\
   --enforce-eager
 ```
 
@@ -93,27 +93,27 @@ export VLLM_NIXL_SIDE_CHANNEL_PORT=19000
 export UCX_TLS=rc,cuda_copy,cuda_ipc,sm,self
 export UCX_IB_GPU_DIRECT_RDMA=yes
 
-vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
-  --served-model-name DeepSeek-V4.1-Flash \
-  --host 10.0.0.14 --port 8100 \
-  --tokenizer-mode deepseek_v41 \
-  --reasoning-parser deepseek_v41 \
-  --tool-call-parser deepseek_v41 \
-  --enable-auto-tool-choice \
-  --mm-encoder-tp-mode data \
-  --tensor-parallel-size 8 \
-  --enable-expert-parallel \
-  --disable-custom-all-reduce \
-  --engram-config '{"cpu_offload": true, "embedding_across_dp": false}' \
-  --kv-cache-dtype fp8 \
-  --block-size 128 \
-  --max-model-len 524288 \
-  --enable-prefix-caching \
-  --max-num-seqs 256 \
-  --max-num-batched-tokens 8192 \
-  --gpu-memory-utilization 0.88 \
-  --speculative-config '{"method": "dspark", "model": "deepseek-ai/DeepSeek-V4.1-Flash", "num_speculative_tokens": 5, "draft_sample_method": "probabilistic", "enable_adaptive_verification": false}' \
-  --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_consumer", "kv_load_failure_policy": "fail", "kv_connector_extra_config": {"backends": ["UCX"], "kv_lease_duration": 120}}' \
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash \\
+  --served-model-name DeepSeek-V4.1-Flash \\
+  --host 10.0.0.14 --port 8100 \\
+  --tokenizer-mode deepseek_v41 \\
+  --reasoning-parser deepseek_v41 \\
+  --tool-call-parser deepseek_v41 \\
+  --enable-auto-tool-choice \\
+  --mm-encoder-tp-mode data \\
+  --tensor-parallel-size 8 \\
+  --enable-expert-parallel \\
+  --disable-custom-all-reduce \\
+  --engram-config '{"cpu_offload": true, "embedding_across_dp": false}' \\
+  --kv-cache-dtype fp8 \\
+  --block-size 128 \\
+  --max-model-len 524288 \\
+  --enable-prefix-caching \\
+  --max-num-seqs 256 \\
+  --max-num-batched-tokens 8192 \\
+  --gpu-memory-utilization 0.88 \\
+  --speculative-config '{"method": "dspark", "model": "deepseek-ai/DeepSeek-V4.1-Flash", "num_speculative_tokens": 5, "draft_sample_method": "probabilistic", "enable_adaptive_verification": false}' \\
+  --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_consumer", "kv_load_failure_policy": "fail", "kv_connector_extra_config": {"backends": ["UCX"], "kv_lease_duration": 120}}' \\
   --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 6, 24, 48, 96, 192, 384, 768, 1200, 1536]}'
 ```
 
@@ -143,7 +143,7 @@ Create `router_config.json`:
 Start the gateway (modifying `router_config.json` atomically hot-reloads active backend pools in memory without restarting the gateway or dropping in-flight streams):
 
 ```bash
-python examples/disaggregated/disaggregated_serving/prefix_affinity_pd_router.py \
+python examples/disaggregated/disaggregated_serving/prefix_affinity_pd_router.py \\
   --config router_config.json --host 0.0.0.0 --port 8000
 ```
 
@@ -179,3 +179,17 @@ When maximizing total cluster resident KV cache (`~43.1M` FP8 KV tokens across 4
 | **`c=8` Concurrent `256K` Sessions** | **`70.4 ms`** | **`882.0 ms`** | **`1,677.5 ms`** | **`804,583 tok/s`** | `2.60 s` total wall time for 8 sessions |
 | **`c=50` Concurrent `256K` Sessions** | **`258.3 ms`** | **`2,427.3 ms`** | **`6,131.3 ms`** | **`1,240,817 tok/s`** | `10.32 s` total wall time for 50 sessions |
 | **`c=200` Concurrent `256K` Sessions** | **`926.8 ms`** (`min 30.6 ms`) | **`5,845.3 ms`** (`min 280.6 ms`) | **`19,876.6 ms`** | **`1,629,622 tok/s`** | `52.3M` context tokens in `31.8 s` (`16.4%` Decode KV usage, `86.6x` baseline throughput) |
+
+---
+
+## 5. Public-Network WAN Call Optimization (`Content-Encoding: gzip` + `msgspec` Gateway)
+
+For `256K`-context requests, uncompressed JSON request bodies reach `0.9 MiB` to `1.53 MiB`, adding `250-600+ ms` of upload latency on `20-50 Mbps` external WAN uplinks (plus `~20 ms` of Python `stdlib json` GIL serialization per request inside the gateway).
+
+`examples/disaggregated/disaggregated_serving/prefix_affinity_pd_router.py` eliminates both bottlenecks without changing the OpenAI API schema:
+
+1. **`Content-Encoding: gzip` / `deflate` Request Decompression (with `32 MiB` Bomb Guard)**:
+   - Compressing `256K` natural-language chat JSON with `gzip (level=1)` reduces wire payload size by **`10x-140x`** (`918 KiB -> 6.4-80 KiB`), and token-ID arrays by **`6.8x`** (`1,532 KiB -> 224 KiB`), dropping public upload time to **`5.6 ms`** on Keep-Alive connections.
+   - Standard uncompressed HTTP clients continue to work identically.
+2. **Binary `msgspec.json` / `orjson` Fast-Path & `75s` Keep-Alive**:
+   - Bypasses `aiohttp`'s default `stdlib json.dumps` on both Prefill and Decode hops, cutting `1.57 MiB` gateway parse + dual-encode CPU overhead by **`2.1x`** and preventing event-loop queuing during `200`-user bursts.
