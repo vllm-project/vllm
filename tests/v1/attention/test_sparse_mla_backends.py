@@ -624,22 +624,23 @@ def test_masked_route_needs_layer_masked_mha(
         block_size=64,
         dtype="bfloat16",
     )
-    with set_current_vllm_config(vllm_config), torch.device(DEVICE_TYPE):
-        layer = mla_attention.MLAAttention(
-            num_heads=128,
-            scale=192**-0.5,
-            qk_nope_head_dim=128,
-            qk_rope_head_dim=64,
-            v_head_dim=128,
-            q_lora_rank=1536,
-            kv_lora_rank=512,
-            kv_b_proj=ColumnParallelLinear(512, 128 * 256, bias=False),
-            cache_config=CacheConfig(block_size=64, cache_dtype=cache_dtype),
-            prefix="placeholder",
-            attn_backend=FlashMLASparseBackend,
-            use_sparse=True,
-            topk_indices_buffer=torch.empty((4096, 2048), dtype=torch.int32),
-        )
+    with set_current_vllm_config(vllm_config):
+        with torch.device(DEVICE_TYPE):
+            layer = mla_attention.MLAAttention(
+                num_heads=128,
+                scale=192**-0.5,
+                qk_nope_head_dim=128,
+                qk_rope_head_dim=64,
+                v_head_dim=128,
+                q_lora_rank=1536,
+                kv_lora_rank=512,
+                kv_b_proj=ColumnParallelLinear(512, 128 * 256, bias=False),
+                cache_config=CacheConfig(block_size=64, cache_dtype=cache_dtype),
+                prefix="placeholder",
+                attn_backend=FlashMLASparseBackend,
+                use_sparse=True,
+                topk_indices_buffer=torch.empty((4096, 2048), dtype=torch.int32),
+            )
         builder = FlashMLASparseBackend.get_builder_cls()(
             layer.get_kv_cache_config(vllm_config).spec,
             ["placeholder"],
