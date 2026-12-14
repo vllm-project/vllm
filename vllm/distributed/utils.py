@@ -9,6 +9,7 @@ import dataclasses
 import functools
 import os
 import pickle
+import random
 import socket
 import struct
 import sys
@@ -268,6 +269,8 @@ def get_pp_indices(
 def wait_for_tcp_store(host: str, port: int, timeout: timedelta) -> None:
     """Wait for the listener before entering TCPStore's exponential backoff."""
     deadline = time.monotonic() + timeout.total_seconds()
+    # Desynchronize retries even when workers share the same model seed.
+    rng = random.SystemRandom()
     last_error = None
     while (remaining := deadline - time.monotonic()) > 0:
         try:
@@ -275,7 +278,8 @@ def wait_for_tcp_store(host: str, port: int, timeout: timedelta) -> None:
                 return
         except (ConnectionRefusedError, ConnectionResetError, TimeoutError) as error:
             last_error = error
-            time.sleep(max(0.0, min(0.25, deadline - time.monotonic())))
+            delay = rng.uniform(0.4, 0.6)
+            time.sleep(max(0.0, min(delay, deadline - time.monotonic())))
         except OSError:
             # Leave other errors to c10d's normal connection handling.
             return

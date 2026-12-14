@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import random
 import socket
 import time
 from datetime import timedelta
@@ -43,12 +44,16 @@ def test_wait_for_tcp_store_retries_only_until_deadline(monkeypatch):
     sleeps: list[float] = []
     monkeypatch.setattr(time, "monotonic", lambda: sum(sleeps))
     monkeypatch.setattr(time, "sleep", sleeps.append)
+    # Exercise both ends of the jitter range, then a deadline-limited retry.
+    monkeypatch.setattr(
+        random.SystemRandom, "uniform", lambda self, low, high: high if sleeps else low
+    )
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         host, port = reserved.getsockname()
         with pytest.raises(torch.distributed.DistNetworkError, match=f"{host}:{port}"):
-            wait_for_tcp_store(host, port, timedelta(milliseconds=550))
-    assert sleeps == pytest.approx([0.25, 0.25, 0.05])
+            wait_for_tcp_store(host, port, timedelta(milliseconds=1050))
+    assert sleeps == pytest.approx([0.4, 0.6, 0.05])
 
 
 def test_stateless_many_to_one_messages_keep_each_senders_rounds():
