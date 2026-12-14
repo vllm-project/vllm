@@ -127,13 +127,16 @@ def make_request(manager, request_id, token_ids):
 def prefill(manager, request):
     """Prefill a request after its prefix hit in CHUNK-token steps."""
     kv_cache_manager = manager.kv
+    kv_cache_manager.new_step_starts()
     computed, num_hit, request.shared_prefix_boundary = (
         kv_cache_manager.get_computed_blocks(request)
     )
+    assert not kv_cache_manager.defers_hit(computed)
     num_new = min(CHUNK, request.num_tokens - num_hit)
     assert kv_cache_manager.allocate_slots(request, num_new, num_hit, computed)
     request.num_computed_tokens = num_hit + num_new
     while request.num_computed_tokens < request.num_tokens:
+        kv_cache_manager.new_step_starts()
         num_new = min(CHUNK, request.num_tokens - request.num_computed_tokens)
         assert kv_cache_manager.allocate_slots(request, num_new)
         request.num_computed_tokens += num_new
@@ -248,3 +251,76 @@ def test_external_load_backs_the_conv_state_the_next_chunk_reads(manager):
     assert not [p for p in read if blocks[p // conv.block_size].is_null]
     kv.free(request)
     assert kv.block_pool.get_num_free_blocks() == kv.block_pool.num_gpu_blocks - 1
+
+
+@pytest.mark.parametrize("manager", PLANS, ids=plan_id, indirect=True)
+def test_same_step_hit_defers_until_next_step(manager):
+    """A short-conv prefix hit on blocks cached in the current step must wait
+    for the next step (`same_step_hits=False`)."""
+    kv = manager.kv
+    prompt = list(range(CHUNK))
+
+    kv.new_step_starts()
+    req_a = make_request(manager, "a", prompt)
+    computed_a, hit_a, _ = kv.get_computed_blocks(req_a)
+    assert hit_a == 0
+    assert kv.allocate_slots(req_a, CHUNK, hit_a, computed_a)
+
+    # Same step: req_b hits req_a's cached conv blocks and must defer.
+    req_b = make_request(manager, "b", prompt + [9999])
+    computed_b, hit_b, _ = kv.get_computed_blocks(req_b)
+    assert hit_b == CHUNK // manager.alignment * manager.alignment
+    assert kv.defers_hit(computed_b)
+    assert kv.allocate_slots(req_b, req_b.num_tokens - hit_b, hit_b, computed_b) is None
+
+    # Next step: req_a's conv blocks are materialized, so req_b can hit them.
+    kv.new_step_starts()
+    assert not kv.defers_hit(computed_b)
+    assert kv.allocate_slots(req_b, req_b.num_tokens - hit_b, hit_b, computed_b)
+
+    kv.free(req_a)
+    kv.free(req_b)
+    assert kv.block_pool.get_num_free_blocks() == kv.block_pool.num_gpu_blocks - 1
+
+
+def test_disable_hybrid_kv_cache_manager_rejects_conv_state(tmp_path, monkeypatch):
+    """`--disable-hybrid-kv-cache-manager` must fail closed instead of
+    promoting `Inkling2ConvState` (with `same_step_hits=False`) to full
+    attention."""
+    for module in (sconv_swa_attn, inkling2_sconv):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
+    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+            tokenizer_mode="hf",
+            max_model_len=4096,
+        )
+    )
+    config.cache_config.kv_cache_layout = "BLHNC"
+    config.scheduler_config.disable_hybrid_kv_cache_manager = True
+    text = TINY_CONFIG["text_config"]
+    num_kv_heads = text["num_key_value_heads"]
+    with set_current_vllm_config(config):
+        conv_state = inkling2_sconv.Inkling2ConvState(
+            num_kv_heads=num_kv_heads,
+            head_dim=text["head_dim"],
+            hidden_size=text["hidden_size"],
+            kernel_size=4,
+            prefix="layers.0.conv_state",
+        )
+        layers = {
+            "layers.0.attn": full_layer(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=num_kv_heads,
+                    head_size=text["head_dim"],
+                    dtype=torch.bfloat16,
+                )
+            ),
+            "layers.0.conv_state": conv_state.get_kv_cache_config(config),
+        }
+        with pytest.raises(ValueError, match="Failed to promote local KV cache specs"):
+            plan_kv_cache(config, [layers], [2**30])
