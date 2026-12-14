@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
+from vllm.config.utils import hash_factors
 from vllm.distributed.ec_transfer.ec_connector.tiering.filesystem import (
     ECReadResult,
     ECWriteResult,
@@ -102,6 +103,7 @@ class ECTieringManager:
     ) -> None:
         self._primary = primary
         self._secondary = secondary
+        self._base_namespace_digest = namespace_digest
         self._namespace_digest = namespace_digest
         self._descriptors: dict[str, _StoreDescriptor] = {}
         self._pending_writes: dict[str, str] = {}
@@ -187,18 +189,27 @@ class ECTieringManager:
         self.release_prefetch(request_id)
         self._secondary.release_request(request_id)
 
-    def reset(self) -> None:
+    def reset(self, weight_version: str | None = None) -> None:
         """Stop promoting encodings from before a weight update.
 
-        New lookups and stores use a fresh per-engine digest. The shared
-        directory and its capacity accounting stay intact.
+        Use a stable digest for a trusted checkpoint and a private one otherwise.
+        The shared directory and its capacity accounting stay intact.
 
         Drop queued save descriptors and release prefetch holds before the
         CPU cache resets. Do not clear or rekey `_pending_reads` or
         `_pending_writes`. `poll()` needs the pre-reset keys to match late
         completions and release the CPU blocks held by those transfers.
         """
-        self._namespace_digest = secrets.token_hex(32)
+        self._namespace_digest = (
+            hash_factors(
+                {
+                    "namespace": self._base_namespace_digest,
+                    "weight_version": weight_version,
+                }
+            )
+            if weight_version and weight_version.strip()
+            else secrets.token_hex(32)
+        )
         self._descriptors.clear()
         for request_id in tuple(self._prefetch_requests):
             self.request_finished(request_id)

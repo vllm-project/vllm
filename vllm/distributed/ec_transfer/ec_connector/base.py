@@ -109,6 +109,10 @@ class ECConnectorBase(ABC):
         """
         return None
 
+    def reset_for_weight_version(self, weight_version: str) -> None:
+        """Invalidate local state and select compatible persistent entries."""
+        self.reset()
+
     def reset(self) -> None:
         """Invalidate connector-side encoder cache bookkeeping.
 

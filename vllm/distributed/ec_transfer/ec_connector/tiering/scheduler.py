@@ -82,6 +82,10 @@ class ECTieringScheduler(ECCPUScheduler):
                 filesystem,
                 namespace_digest,
             )
+            ec_config = vllm_config.ec_transfer_config
+            assert ec_config is not None
+            if ec_config.initial_weight_version is not None:
+                self._tiering_manager.reset(ec_config.initial_weight_version)
             self._filesystem = filesystem
         except Exception:
             if filesystem is not None:
@@ -250,9 +254,9 @@ class ECTieringScheduler(ECCPUScheduler):
         )
         return secondary_pending or super().has_pending_push_work()
 
-    def reset(self) -> None:
+    def reset(self, weight_version: str | None = None) -> None:
         if self._tiering_manager is not None:
-            self._tiering_manager.reset()
+            self._tiering_manager.reset(weight_version)
         super().reset()
 
     def shutdown(self) -> None:

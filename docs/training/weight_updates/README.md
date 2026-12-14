@@ -228,6 +228,27 @@ When running vLLM as an HTTP server, the following endpoints are available for w
 
 The Rust frontend's optional gRPC `Control` service exposes the same pause, sleep, weight-transfer, and weight-version lifecycle for trusted sidecars. The `ServerInfo.rl_capabilities` response reports whether weight transfer and sleep mode were configured. Backend-specific `init_info` and `update_info` remain JSON metadata; model tensors continue to move over the configured NCCL, IPC, sparse-NCCL, or sharded-RDT transport.
 
+## Sharing filesystem encoder cache entries across weight updates
+
+With `ECTieringConnector` and a filesystem tier, set
+`initial_weight_version` in `--ec-transfer-config` to the checkpoint ID
+loaded at startup, for example `"run-a/41"`. This opts into versioned
+sharing and initializes the reported weight version. Only enable this
+when each ID identifies immutable weights across all engines and restarts
+using the directory. A step number alone can collide across training runs.
+
+Pause generation and complete the weight transfer before calling
+`finish_weight_update(weight_version="run-a/42")`. Resume only after it
+returns. Compatible engines that load that checkpoint at startup or finish
+an update with the same ID can reuse its files. Calling
+`update_weight_version()` alone changes reporting only.
+
+A manual `reset_encoder_cache()` immediately hides previous files from
+this engine, even with versioned sharing enabled. Other engines can still
+read them. An update without a version also selects private keys in this
+mode. Selecting the same checkpoint ID again can restore access to its
+files until eviction. Use a new ID if those files must remain invalid.
+
 ## Extending the System
 
 Every piece of the system is replaceable: the weights you send (`WeightSource`),

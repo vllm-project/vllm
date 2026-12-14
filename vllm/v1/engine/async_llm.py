@@ -1582,6 +1582,9 @@ class AsyncLLM(EngineClient):
     async def finish_weight_update(self, weight_version: str | None = None) -> None:
         """Finish the weight update and set its version if provided."""
         await self.collective_rpc("finish_weight_update")
+        ec_config = self.vllm_config.ec_transfer_config
+        if ec_config is not None and ec_config.initial_weight_version is not None:
+            await self.engine_core.reset_encoder_cache_async(weight_version)
         if weight_version is not None:
             await self.update_weight_version(weight_version)
 

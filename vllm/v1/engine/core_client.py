@@ -220,7 +220,7 @@ class EngineCoreClient(ABC):
     ) -> bool:
         raise NotImplementedError
 
-    def reset_encoder_cache(self) -> None:
+    def reset_encoder_cache(self, weight_version: str | None = None) -> None:
         raise NotImplementedError
 
     def sleep(
@@ -336,7 +336,9 @@ class EngineCoreClient(ABC):
     ) -> bool:
         raise NotImplementedError
 
-    async def reset_encoder_cache_async(self) -> None:
+    async def reset_encoder_cache_async(
+        self, weight_version: str | None = None
+    ) -> None:
         raise NotImplementedError
 
     async def sleep_async(
@@ -482,8 +484,8 @@ class InprocClient(EngineCoreClient):
             reset_running_requests, reset_connector
         )
 
-    def reset_encoder_cache(self) -> None:
-        self.engine_core.reset_encoder_cache()
+    def reset_encoder_cache(self, weight_version: str | None = None) -> None:
+        self.engine_core.reset_encoder_cache(weight_version)
 
     def sleep(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
@@ -1152,8 +1154,8 @@ class SyncMPClient(MPClient):
             "reset_prefix_cache", reset_running_requests, reset_connector
         )
 
-    def reset_encoder_cache(self) -> None:
-        self.call_utility("reset_encoder_cache")
+    def reset_encoder_cache(self, weight_version: str | None = None) -> None:
+        self.call_utility("reset_encoder_cache", weight_version)
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.call_utility("add_lora", lora_request)
@@ -1449,8 +1451,10 @@ class AsyncMPClient(MPClient):
             )
         )
 
-    async def reset_encoder_cache_async(self) -> None:
-        await self.call_utility_async("reset_encoder_cache")
+    async def reset_encoder_cache_async(
+        self, weight_version: str | None = None
+    ) -> None:
+        await self.call_utility_async("reset_encoder_cache", weight_version)
 
     async def sleep_async(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True

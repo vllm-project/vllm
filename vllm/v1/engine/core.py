@@ -167,7 +167,12 @@ class EngineCore:
 
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
-        self._weight_version = "default"
+        ec_config = vllm_config.ec_transfer_config
+        self._weight_version = (
+            ec_config.initial_weight_version
+            if ec_config is not None and ec_config.initial_weight_version is not None
+            else "default"
+        )
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -955,7 +960,7 @@ class EngineCore:
             reset_running_requests, reset_connector
         )
 
-    def reset_encoder_cache(self) -> None:
+    def reset_encoder_cache(self, weight_version: str | None = None) -> None:
         """Reset the encoder cache to invalidate all cached encoder outputs.
 
         This should be called when model weights are updated to ensure
@@ -971,7 +976,7 @@ class EngineCore:
             )
 
         # Reset the scheduler's encoder cache manager (logical state)
-        self.scheduler.reset_encoder_cache()
+        self.scheduler.reset_encoder_cache(weight_version)
         # Reset the GPU model runner's encoder cache (physical storage)
         self.model_executor.reset_encoder_cache()
 
