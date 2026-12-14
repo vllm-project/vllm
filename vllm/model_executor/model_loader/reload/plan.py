@@ -130,13 +130,12 @@ def plan_loads(
     Call between `start_reload` and `finish_reload`: the plan traces the
     real tensors in the layout `begin_direct_reload` applied. With
     `in_place=True` (sparse updates), trace the live tensors instead, which
-    `check_sparse_plannable` requires to hold checkpoint bytes. Then loaders'
-    constant writes (padding fills) run on the live, serving tensors. Incoming
-    tensors are data-free traces, so nothing is loaded. Loaders' constant
-    writes land, as on the `load_weights` path; so do writes into
-    non-checkpoint GPU tensors fed by a read of a checkpoint tensor (a
-    mirror), which are not restored: that name falls back and the update
-    rewrites them. Module, parameter and buffer state a loader sets stays,
+    `check_sparse_plannable` requires to hold checkpoint bytes. Incoming
+    tensors are data-free traces, so nothing is loaded, and loaders' writes
+    into checkpoint tensors (padding fills, `copy_(fn(param))`) are skipped.
+    Writes into non-checkpoint tensors fed by a read of a checkpoint tensor
+    (a mirror) land and are not restored: that name falls back and the
+    update rewrites them. Module, parameter and buffer state a loader sets stays,
     as it would after `load_weights`.
 
     Raises:
@@ -167,7 +166,7 @@ def plan_loads(
     # the trace loads nothing: keep it out of the update's completeness record
     loaded = model.__dict__.pop("_loaded_params", None)
     try:
-        traced = trace_loads(model, metas, targets, in_place=in_place)
+        traced = trace_loads(model, metas, targets)
     finally:
         if loaded is not None:
             model._loaded_params = loaded

@@ -147,9 +147,9 @@ def _registrations(model):
 def _plan(model, shapes, mirrors=()) -> LoadPlan:
     """`plan_loads` (after `start_reload`), checking that planning changed
     no registration, module attribute, address or layout, and no bytes but
-    those of checkpoint tensors (the bake runs loaders' constant writes and
-    reads of their destination for real) and of `mirrors`: other tensors a
-    fallback's loader writes from its destination."""
+    those of checkpoint tensors (the bake runs loaders' reads of their
+    destination for real) and of `mirrors`: other tensors a fallback's
+    loader writes from its destination."""
     state, registrations = _state(model), _registrations(model)
     plan = plan_loads(model, _metadata(shapes))
     assert _registrations(model) == registrations
@@ -512,8 +512,8 @@ def test_setitem_with_a_traced_index_falls_back():
 
 def test_noop_to_and_constant_fill_stay_direct():
     """A constant write into a checkpoint tensor (padding, as
-    `VocabParallelEmbedding` fills) runs while planning and stays out of
-    the plan: replays don't redo it."""
+    `VocabParallelEmbedding` fills) is skipped while planning and stays out
+    of the plan."""
 
     def loader(param, loaded):
         param[4:].fill_(1)
@@ -525,8 +525,7 @@ def test_noop_to_and_constant_fill_stay_direct():
     model.layer.weight.zero_()
     plan = _plan(model, shapes)
     assert plan.get_dest("layer.weight") is not None
-    assert model.layer.weight[4:].tolist() == [1, 1]  # ran for real
-    assert model.layer.weight[:4].tolist() == [0] * 4  # the trace wrote nothing
+    assert model.layer.weight.tolist() == [0] * 6  # nothing was written
 
 
 @pytest.mark.parametrize(
@@ -997,13 +996,23 @@ def test_check_sparse_plannable(case, refusal):
             check_sparse_plannable(model)
 
 
-def test_in_place_planning_preserves_unpatched_composed_parameter():
-    """Tracing a loader that transforms its destination in place (e.g.
-    `A.copy_(w); A.copy_(-exp(A))`) under `in_place=True` marks the name a
-    fallback without mutating the live parameter."""
-    make, shapes = _single(lambda p, w: (p.copy_(w), p.copy_(-torch.exp(p.float()))))
-    model = _cold_start(make, {"layer.weight": torch.zeros(4, dtype=BF16)})
-    assert model.layer.weight.tolist() == [-1.0] * 4
-    plan = plan_loads(model, _metadata(shapes), in_place=True)
-    assert plan.get_dest("layer.weight") is None
-    assert model.layer.weight.tolist() == [-1.0] * 4
+@pytest.mark.parametrize("in_place", [False, True])
+@pytest.mark.parametrize(
+    "loader,direct",
+    [
+        (lambda p, w: (p.copy_(w), p.copy_(-torch.exp(p.float()))), False),
+        (lambda p, w: (p.zero_(), p[:2].copy_(w[:2])), True),  # as InklingGate
+    ],
+    ids=["transform", "zero-then-copy"],
+)
+def test_planning_preserves_unpatched_parameter(loader, direct, in_place):
+    """Planning writes nothing into a checkpoint tensor: a loader that
+    transforms its destination falls back, and a constant fill is skipped."""
+    make, shapes = _single(loader)
+    model = _cold_start(make, {"layer.weight": torch.ones(4, dtype=BF16)})
+    if not in_place:
+        start_reload(model)
+    before = model.layer.weight.clone()
+    plan = plan_loads(model, _metadata(shapes), in_place=in_place)
+    assert (plan.get_dest("layer.weight") is not None) == direct
+    assert torch.equal(model.layer.weight, before)
