@@ -17,9 +17,8 @@ class ServerConfig(TypedDict, total=False):
     supports_parallel: bool | None
     supports_rocm: bool | None
     extended: bool | None  # tests do not run in CI automatically
-    # Why the Rust frontend skips this config's tests: one reason for all of
-    # them, or a reason per test name.
-    rust_frontend_skip: str | dict[str, str]
+    # Why the Rust frontend skips this config's tests.
+    rust_frontend_skip: str
 
 
 def patch_system_prompt(
@@ -153,16 +152,6 @@ CONFIGS: dict[str, ServerConfig] = {
         "without calling a tool. DO NOT CALL A TOOL THAT IS IRRELEVANT "
         "to the user's question - just respond to it normally.",
         "supports_parallel": True,
-        "rust_frontend_skip": {
-            name: "drops the [TOOL_CALLS] special token with a pre-v11 Mistral "
-            "tokenizer, so it parses no tool calls"
-            for name in (
-                "test_parallel_tool_calls",
-                "test_parallel_tool_calls_false",
-                "test_response_format_with_tool_choice_required",
-                "test_tool_call_and_choice",
-            )
-        },
     },
     "mistral-small-3.2": {
         "model": "mistralai/Mistral-Small-3.2-24B-Instruct-2506",
