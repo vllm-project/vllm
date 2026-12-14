@@ -818,6 +818,7 @@ class CudaPlatformBase(Platform):
 # the major benefit of using NVML is that it will not initialize CUDA
 class NvmlCudaPlatform(CudaPlatformBase):
     @classmethod
+    @cache
     @with_nvml_context
     def device_control_id_to_physical_device_id(cls, device_id: str) -> int:
         try:
@@ -868,12 +869,17 @@ class NvmlCudaPlatform(CudaPlatformBase):
         return pynvml.nvmlDeviceGetUUID(handle)
 
     @classmethod
+    @cache
     @with_nvml_context
+    def _get_physical_device_total_memory(cls, physical_device_id: int) -> int:
+        handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
+        return int(pynvml.nvmlDeviceGetMemoryInfo(handle).total)
+
+    @classmethod
     def get_device_total_memory(cls, device_id: int = 0) -> int:
         physical_device_id = cls.device_id_to_physical_device_id(device_id)
-        handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
         try:
-            return int(pynvml.nvmlDeviceGetMemoryInfo(handle).total)
+            return cls._get_physical_device_total_memory(physical_device_id)
         except pynvml.NVMLError:
             # Integrated parts (e.g. GB10 / DGX Spark) do not implement the
             # device-level NVML memory query - nvidia-smi reports [N/A] for

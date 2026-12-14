@@ -159,6 +159,30 @@ def _stub_nvml(monkeypatch) -> dict[str, int]:
     return calls
 
 
+def test_total_memory_cached_by_physical_device(monkeypatch):
+    import vllm.platforms.interface as platform_interface
+    from vllm.platforms.cuda import NvmlCudaPlatform, pynvml
+
+    calls = _stub_nvml(monkeypatch)
+    monkeypatch.setattr(
+        pynvml,
+        "nvmlDeviceGetMemoryInfo",
+        lambda handle: pynvml.c_nvmlMemory_t(
+            total={"handle-0": 24, "handle-1": 80}[handle]
+        ),
+    )
+    NvmlCudaPlatform._get_physical_device_total_memory.cache_clear()
+    try:
+        for device, expected in [(0, 24), (1, 80), (0, 24)]:
+            monkeypatch.setattr(
+                platform_interface, "_assigned_physical_gpu_ids", [device]
+            )
+            assert NvmlCudaPlatform.get_device_total_memory() == expected
+        assert calls == {"init": 2, "shutdown": 2}
+    finally:
+        NvmlCudaPlatform._get_physical_device_total_memory.cache_clear()
+
+
 def test_has_device_capability_does_not_reinit_nvml(monkeypatch):
     """Repeated capability checks must not re-enter an NVML context.
 
