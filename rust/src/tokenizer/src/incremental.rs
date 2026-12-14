@@ -366,9 +366,9 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
         &mut self,
         truncate_output_to: Option<usize>,
     ) -> Result<(Option<DecodedText>, DecodedText)> {
-        // If the prefix was never seeded (no push_token was called), `ids`
-        // holds only prompt context — decoding it would re-emit prompt text.
-        if self.prefix_seeded && !self.ids.is_empty() {
+        // Only pushed tokens leave text pending. Without them `ids` holds only
+        // prompt context, and decoding it would re-emit prompt text.
+        if self.pending_string.is_some() {
             let string = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
             let prefix_len = self.prefix.len();
             // Ensure we split at a utf-8 char boundary.
@@ -891,10 +891,16 @@ mod tests {
     fn flush_without_push_token_does_not_leak_undecodable_prompt_tail() {
         let backend = Utf8Backend;
         let prompt = vec![0xe4, 0xbd];
-        let mut decoder = backend.create_decode_stream(&prompt, false, 0);
+        // A preview seeds the prefix from the prompt but pushes nothing.
+        for preview in [false, true] {
+            let mut decoder = backend.create_decode_stream(&prompt, false, 0);
+            if preview {
+                decoder.preview_token(b'!' as u32).unwrap();
+            }
 
-        let (last_chunk, full) = decoder.flush(None).unwrap();
-        assert_eq!(last_chunk, None);
-        assert_eq!(full.text, "");
+            let (last_chunk, full) = decoder.flush(None).unwrap();
+            assert_eq!(last_chunk, None, "preview={preview}");
+            assert_eq!(full.text, "", "preview={preview}");
+        }
     }
 }
