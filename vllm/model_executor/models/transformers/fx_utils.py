@@ -112,7 +112,17 @@ class _MetaAttribute(_MetaProxy, fx.proxy.Attribute):
                 self.meta = getattr(root_meta, attr)
 
 
-class _AllLeafTracer(fx.Tracer):
+class _Tracer(fx.Tracer):
+    """Tracer that traces through modules outside the root, which fx can't record
+    (e.g. the `nn.Module` wrappers `kernels` makes of global functions)."""
+
+    def call_module(self, module, forward, args, kwargs):
+        if module not in self.submodule_paths:
+            return forward(*args, **kwargs)
+        return super().call_module(module, forward, args, kwargs)
+
+
+class _AllLeafTracer(_Tracer):
     """Tracer that treats every submodule as a leaf.
 
     Each child stays one `call_module` node, so matching sees the module's own
@@ -295,19 +305,12 @@ class _HeadTrace(nn.Module):
         return self.head(inputs_embeds=x).logits
 
 
-class _HeadTracer(fx.Tracer):
-    def call_module(self, module, forward, args, kwargs):
-        if module not in self.submodule_paths:
-            return forward(*args, **kwargs)
-        return super().call_module(module, forward, args, kwargs)
-
-
 def trace_tokenwise_head(
     model: nn.Module, projection: nn.Module
 ) -> tuple[fx.GraphModule, dict[str, str]]:
     root = _HeadTrace(model, projection)
     try:
-        graph = _HeadTracer().trace(root)
+        graph = _Tracer().trace(root)
     except Exception as e:
         raise ValueError("Could not trace the output head for LoRA") from e
 

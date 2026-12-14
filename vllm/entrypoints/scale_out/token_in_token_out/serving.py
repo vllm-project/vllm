@@ -51,13 +51,14 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import (
     GenerationError,
     PromptUpdateMismatchError,
-    RetryableRequestError,
     VLLMClientError,
     VLLMValidationError,
 )
 from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, mm_input
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
+from vllm.multimodal.azure_transport import AzureBlobMMReader
+from vllm.multimodal.cache.shm import ShmObjectStoreSenderCache
 from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     MultiModalKwargsItems,
@@ -65,8 +66,10 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.s3_transport import S3MMReader
 from vllm.multimodal.tensor_transport import (
     MMTensorMemoryBudget,
+    MMTensorReader,
     MMTensorReservation,
     MMTensorTransportError,
+    MultiStoreMMReader,
     ReleasingStream,
     run_in_read_slot,
     validate_mm_tensor_request_size,
@@ -75,7 +78,11 @@ from vllm.outputs import RequestOutput
 from vllm.renderers.chat_utils import AsyncMultiModalItemTracker
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm.sampling_params import (
+    STOP_STRINGS_REQUIRE_TOKENIZER_ERROR,
+    RequestOutputKind,
+    SamplingParams,
+)
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import as_list
 from vllm.utils.serial_utils import numpy2base64
@@ -128,7 +135,12 @@ class _MMTensorRefs:
 
     def __init__(self, config: MMTensorRefsConfig) -> None:
         self.config = config
-        self.reader = S3MMReader(config)
+        readers: dict[str, MMTensorReader] = {}
+        if config.s3_allowed_uri_prefix:
+            readers["s3"] = S3MMReader(config)
+        if config.azure_allowed_uri_prefix:
+            readers["az"] = AzureBlobMMReader(config)
+        self.reader: MMTensorReader = MultiStoreMMReader(readers)
         self.read_slots = asyncio.Semaphore(config.max_concurrent_reads)
         # Own threads, so slow reads don't hold the loop's default executor.
         self.read_executor = ThreadPoolExecutor(
@@ -348,12 +360,7 @@ class ServingTokens(GenerateBaseServing):
         if sampling_params.stop and not self.has_tokenizer:
             # Without a tokenizer (or with detokenization forced off) stop
             # strings would silently never be applied.
-            return self.create_error_response(
-                "stop strings require a tokenizer and detokenization, but "
-                "this server does not load one (--tokens-only or "
-                "--skip-tokenizer-init). Check stop strings on the "
-                "coordinator, or use stop_token_ids."
-            )
+            return self.create_error_response(STOP_STRINGS_REQUIRE_TOKENIZER_ERROR)
         if sampling_params.bad_words and not self.has_tokenizer:
             # bad_words are tokenized in the input processor, which skips
             # them without a tokenizer, so they would silently never apply.
@@ -642,29 +649,73 @@ class ServingTokens(GenerateBaseServing):
                         reservation,
                         tensor_refs.read_executor,
                     )
-                except (
-                    MMTensorTransportError,
-                    RetryableRequestError,
-                    ValueError,
-                ) as e:
-                    raise e
+                except ValueError as exc:
+                    raise VLLMValidationError(str(exc), parameter="features") from exc
             else:
-                mm_kwargs = mm_kwargs_from_features(features)
+                try:
+                    mm_kwargs = mm_kwargs_from_features(features)
+                except ValueError as exc:
+                    raise VLLMValidationError(str(exc), parameter="features") from exc
 
+            self._validate_mm_cache_handles(mm_kwargs, features.mm_hashes)
+            renderer = self.online_renderer.renderer
+            processor = renderer.mm_processor
+            if processor is None and any(mm_kwargs.values()):
+                raise VLLMValidationError(
+                    "This server does not accept preprocessed multimodal features",
+                    parameter="features",
+                )
+            allow_shm_handles = isinstance(
+                renderer.mm_processor_cache, ShmObjectStoreSenderCache
+            )
+            ec_config = renderer.config.ec_transfer_config
+            allow_ec_metadata = bool(
+                request.ec_transfer_params and ec_config and ec_config.is_ec_consumer
+            )
             kwargs_data = features.kwargs_data or {}
             kwargs_refs = features.kwargs_refs or {}
             for modality, items in mm_kwargs.items():
                 full_tensor_items = kwargs_data.get(modality, [None] * len(items))
                 tensor_references = kwargs_refs.get(modality, [None] * len(items))
-                for item, full_tensor_data, tensor_reference in zip(
-                    items, full_tensor_items, tensor_references, strict=True
+                kv_only_indices = kv_only_items.get(modality, ())
+                for i, (
+                    item,
+                    full_tensor_data,
+                    tensor_reference,
+                    placeholder,
+                ) in enumerate(
+                    zip(
+                        items,
+                        full_tensor_items,
+                        tensor_references,
+                        mm_placeholders[modality],
+                        strict=True,
+                    )
                 ):
-                    if full_tensor_data is None and tensor_reference is None:
+                    if item is None:
                         continue
-                    if item is not None:
+                    has_payload = (
+                        full_tensor_data is not None or tensor_reference is not None
+                    )
+                    if has_payload:
                         for elem in item.values():
                             elem.skip_mm_cache = True
-            self._validate_mm_cache_handles(mm_kwargs, features.mm_hashes)
+                    if processor is not None and not (
+                        allow_shm_handles and "address" in item
+                    ):
+                        try:
+                            processor.validate_preprocessed_item(
+                                modality,
+                                item,
+                                placeholder_length=placeholder.length,
+                                metadata_only=not has_payload,
+                                allow_metadata_only=allow_ec_metadata
+                                or i in kv_only_indices,
+                            )
+                        except ValueError as exc:
+                            raise VLLMValidationError(
+                                str(exc), parameter="features"
+                            ) from exc
 
             token_ids = request.token_ids
             mm_hashes = {m: list(h) for m, h in features.mm_hashes.items()}
@@ -779,6 +830,7 @@ class ServingTokens(GenerateBaseServing):
                 routed_experts=routed_experts_b64,
                 sampling_mask=sampling_mask,
                 weight_versions=output.weight_versions,
+                aux_objects=output.aux_objects,
             )
             if derender_mode:
                 derender_choice_fields.append(choice_fields)
@@ -1072,6 +1124,7 @@ class ServingTokens(GenerateBaseServing):
                         routed_experts=routed_experts_b64,
                         sampling_mask=sampling_mask,
                         weight_versions=output.weight_versions,
+                        aux_objects=output.aux_objects,
                     )
                     choice: GenerateStreamChoiceBase
                     if derender_mode:
