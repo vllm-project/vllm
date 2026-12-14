@@ -124,6 +124,7 @@ impl SchedulerStatsRecorder {
             stats.num_running_reqs,
             stats.num_waiting_reqs,
             stats.num_skipped_waiting_reqs,
+            &stats.num_deferred_reqs_by_reason,
             &stats.num_kv_fetch_reqs_by_stage,
             stats.kv_cache_usage,
             stats.num_preempted_reqs,

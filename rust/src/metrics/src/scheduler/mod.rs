@@ -53,8 +53,8 @@ pub use spec_decode::{
     EnginePositionLabels, SpecDecodeHandles, SpecDecodeMetrics, SpecDecodingStats,
 };
 pub use state::{
-    KvFetchReqsByStage, KvFetchStageLabels, SchedulerStateHandles, SchedulerStateMetrics,
-    WaitingReasonLabels,
+    DeferredReqsByReason, KvFetchReqsByStage, KvFetchStageLabels, SchedulerStateHandles,
+    SchedulerStateMetrics, WaitingReasonLabels,
 };
 
 /// What an engine reports at startup that decides which scheduler series
