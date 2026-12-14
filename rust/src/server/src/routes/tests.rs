@@ -8227,6 +8227,7 @@ async fn render_chat_bypasses_shm_processor_cache() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400() {
+    let metrics = vllm_metrics::Metrics::new();
     let (mut app, cache, engine_task) = test_shm_chat_app(|dealer, push| {
         boxed_test_future(async move {
             let mut first_data = None;
@@ -8256,6 +8257,7 @@ async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400
         })
     })
     .await;
+    cache.set_metrics(metrics.mm_cache.resolve("model", 0));
 
     let chat_req = |url: &str, uuid: &str| {
         json!({
@@ -8293,6 +8295,21 @@ async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400
             .unwrap_or_default()
             .contains("Cache miss for image at index 0 but data is not provided."),
         "{body}"
+    );
+    // One query per prepared image: the probe that lets a UUID-only request
+    // skip the fetch is not another one, nor is the rejected reference.
+    let rendered = metrics.render().unwrap();
+    assert_eq!(
+        metric_value(
+            &rendered,
+            "vllm:mm_cache_queries_total",
+            Some("engine=\"0\"")
+        ),
+        Some(2.0)
+    );
+    assert_eq!(
+        metric_value(&rendered, "vllm:mm_cache_hits_total", Some("engine=\"0\"")),
+        Some(1.0)
     );
 
     engine_task.await.expect("mock engine task");
