@@ -279,6 +279,15 @@ _BA_PROJ_OVERLAP_MAX_TOKENS = 256
 # FlashInfer's chunk-parallel (CP) route has a fixed ~175 us cost per call.
 # Up to ~4k tokens the regular route is 1.4-5.7x faster per call.
 _FI_GDN_PREFILL_CP_MIN_TOKENS = 8192
+
+
+def _flashinfer_picks_route_by_length() -> bool:
+    """Whether to give FlashInfer's GDN prefill the batch's longest sequence.
+    Only its SM80 CP and V32 rules choose a route from it; other GPUs size
+    from the whole batch, as they did before."""
+    return current_platform.is_device_capability(80)
+
+
 FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 # AITER's fused_gdn_decode_qkvz rejects FP16 state.
 AITER_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
@@ -1943,9 +1952,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         Serving offers FlashInfer its chunk-parallel route only from
         _FI_GDN_PREFILL_CP_MIN_TOKENS tokens and with fewer (sequence, head)
-        tiles than SMs (see _forward_flashinfer_prefill), and on SM80
-        FlashInfer also needs a long sequence before it takes that route,
-        so the single-chunk warmup does not reach it. This runs one sequence
+        tiles than SMs (see _forward_flashinfer_prefill), and SM80 FlashInfer
+        also needs a long sequence before it takes that route, so the
+        single-chunk warmup does not reach it. This runs one sequence
         at the width real prefills are batched to, on a state pool as serving
         does. The width is rounded down to the checkpoint alignment, because
         the warmup emits a checkpoint every T tokens when prefix caching is
@@ -2101,13 +2110,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         chunk_indices = None
         chunk_offsets = None
         aiter_prefill_metadata = None
-        # Only the FlashInfer path takes the batch's longest sequence.
         batch_maximum: dict[str, int | torch.Tensor] = {}
         if self.gdn_prefill_backend == "flashinfer":
-            batch_maximum = {
-                "max_seq_len": T,
-                "cu_seqlens_cpu": torch.tensor([0, T], dtype=torch.int32),
-            }
+            if _flashinfer_picks_route_by_length():
+                batch_maximum = {
+                    "max_seq_len": T,
+                    "cu_seqlens_cpu": torch.tensor([0, T], dtype=torch.int32),
+                }
         elif self.gdn_prefill_backend == "cutedsl":
             from vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl import (
                 prepare_metadata_cutedsl,
@@ -2171,10 +2180,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 T,
                 self.prefix,
             )
-            if self.gdn_prefill_backend == "flashinfer":
-                # One chunk only reaches the general path. FlashInfer picks its
-                # chunk-parallel specialization from the longest sequence, so a
-                # single-chunk warmup leaves that one to be compiled by the
+            if (
+                self.gdn_prefill_backend == "flashinfer"
+                and _flashinfer_picks_route_by_length()
+            ):
+                # One chunk only reaches the general path. SM80 FlashInfer picks
+                # its chunk-parallel specialization from the longest sequence,
+                # so a single-chunk warmup leaves that one to be compiled by the
                 # first request that is long enough -- inside a capture, or
                 # under a request's latency budget. Warm it at the width real
                 # prefills are batched to.
@@ -2232,7 +2244,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             checkpoint_configs += [(buffer, None), (buffer, slots)]
         T = q.shape[1]
         cu_seqlens = torch.tensor([0, T], device=q.device, dtype=torch.int32)
-        cu_seqlens_cpu = torch.tensor([0, T], dtype=torch.int32)
+        batch_maximum: dict[str, int | torch.Tensor] = {}
+        if _flashinfer_picks_route_by_length():
+            batch_maximum = {
+                "max_seq_len": T,
+                "cu_seqlens_cpu": torch.tensor([0, T], dtype=torch.int32),
+            }
         checkpoint_cu_starts = torch.tensor([0, 1], device=q.device)
         # A one-slot pool, indexed like serving's int32 block-table slots.
         state_indices = torch.zeros(1, device=q.device, dtype=torch.int32)
@@ -2264,8 +2281,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 checkpoint_state_indices=slots,
                 state_indices=state_indices,
                 output_state_indices=write_indices,
-                max_seq_len=T,
-                cu_seqlens_cpu=cu_seqlens_cpu,
+                **batch_maximum,
             )
 
     def _warm_flydsl_prefill(
