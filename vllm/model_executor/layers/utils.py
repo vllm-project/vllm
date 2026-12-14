@@ -385,6 +385,21 @@ _skinny_guard_warned: set[tuple[tuple[int, ...], int]] = set()
 # this guard was measured on (see envs.py for the cap).
 _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES = 256 * 1024 * 1024
 
+# Multiple of the memory-side cache that the default weight cap applies. The
+# cap has to separate the weights the skinny kernel wins on from the ones it
+# loses on, and the measurements put that boundary between 340 MiB and
+# 500 MiB: at n=2 and n=5 (K = 5120, MI355X) the skinny kernel is 15-21%
+# faster at 316-340 MiB (it is what makes Qwen3.8-27B's 340 MiB gate_up and a
+# 316 MiB draft lm_head shard worth routing) but 0.4-0.5% SLOWER in situ on a
+# 500 MiB weight (Qwen3-32B's gate_up), where hipBLASLt is efficient at that N.
+# 1.5x the cache is 384 MiB on MI355X and 192 MiB on MI300X-class parts: a
+# round multiple of the hardware constant that admits every measured win and
+# drops the only measured loss. The byte size is a proxy, not the mechanism --
+# what actually decides the winner is hipBLASLt's efficiency at the output
+# size N (the same 340 MiB class wins at N=34816 and the 2.4 GiB lm_head is a
+# tie at N=248320), so weights of 341-384 MiB are admitted but unmeasured.
+_SKINNY_GEMM_L3_CAP_MULTIPLE = 1.5
+
 
 def _amd_l3_cache_bytes(cache_info: list | None = None) -> int | None:
     """The GPU's L3 (memory-side) cache size in bytes, or None.
@@ -422,31 +437,35 @@ def _skinny_gemm_max_weight_bytes() -> int:
     """Effective skinny-GEMM weight cap in bytes, evaluated once.
 
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES > 0 overrides; 0 (the default)
-    derives the cap from the hardware L3 (memory-side) cache size,
-    falling back to _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES where that cannot
-    be read. lmhead_skinny_guard_permits runs per decode step, so this is
-    computed on the first call only (env access in hot paths: #17067).
-    Tests that change the env var or mock the hardware read must call
-    cache_clear().
+    derives the cap from the hardware L3 (memory-side) cache size times
+    _SKINNY_GEMM_L3_CAP_MULTIPLE, falling back to
+    _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES * _SKINNY_GEMM_L3_CAP_MULTIPLE
+    where that cannot be read. lmhead_skinny_guard_permits runs per
+    decode step, so this is computed on the first call only (env access
+    in hot paths: #17067). Tests that change the env var or mock the
+    hardware read must call cache_clear().
     """
     env_bytes = envs.VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES
     if env_bytes > 0:
         return env_bytes
-    return _amd_l3_cache_bytes() or _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES
+    l3_bytes = _amd_l3_cache_bytes() or _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES
+    return int(l3_bytes * _SKINNY_GEMM_L3_CAP_MULTIPLE)
 
 
 def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     """Should this weight still take the wvSplitK skinny path at n?
 
-    wvSplitK_hf_sml's cost at n activation rows scales as ~n passes over
-    the weight (MI355X measurements in the PR description), so past the
-    last-level (memory-side) cache its effective bandwidth collapses:
-    every pass beyond the first is an HBM round trip. Weights above
-    VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES (default: the memory-side cache
-    size, read from the hardware once at first use, 256 MiB on MI355X;
-    see envs.py for what the cap controls and how to tune it) therefore
-    skip the skinny path at 1 < n <= 5 and fall through to the generic
-    GEMM.
+    wvSplitK_hf_sml streams the weight once for the whole 16-row tile, so
+    its cost is nearly flat in the row count (MI355X: 64.4 us at n=2 and
+    66.8 us at n=5 on a 340 MiB weight, i.e. one HBM pass, not n). What
+    does collapse is the win over the generic GEMM as the weight grows:
+    hipBLASLt reaches HBM peak on the largest weights while wvSplitK
+    stays ahead only up to the crossover measured just under
+    VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES (default: 1.5x the memory-side
+    cache size, read from the hardware once at first use, 384 MiB on
+    MI355X; see envs.py for what the cap controls and how to tune it).
+    Weights above it therefore skip the skinny path at 1 < n <= 6 and
+    fall through to the generic GEMM.
 
     n == 1 always keeps wvSplitK: the n=1 kernel variant shows no
     pathology on large weights, and its fall-through would be a numerics
@@ -467,7 +486,8 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
         logger.warning(
             "lm_head skinny-GEMM guard engaged: weight %s (%d bytes) exceeds "
             "the weight cap %d (VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES, or the "
-            "hardware memory-side cache size when unset) at n=%d; skipping "
+            "hardware memory-side cache size times "
+            "_SKINNY_GEMM_L3_CAP_MULTIPLE when unset) at n=%d; skipping "
             "wvSplitK for the generic GEMM fall-through",
             tuple(weight.shape),
             weight.nbytes,
@@ -569,7 +589,7 @@ def rocm_unquantized_gemm_impl(
         and weight_ok_for_wvsplitk
         and (bias is None or bias.is_contiguous())
         and (m == 1 or m > 8)
-        and 0 < n <= 5
+        and 0 < n <= 6
         and lmhead_skinny_guard_permits(weight, n)
     )
 
