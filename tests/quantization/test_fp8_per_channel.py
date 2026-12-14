@@ -63,6 +63,35 @@ def test_fp8_per_channel_shorthand_registered() -> None:
     assert QUANT_KEY_NAMES["fp8_per_channel_static"] is kFp8StaticChannelSym
 
 
+def test_ptpc_weight_only_records_transposed_dims() -> None:
+    """The weight-only (`activation: null`) path hands the kernel a (K, N)
+    weight and must record that layout in `processed_weight_dims`; layout-aware
+    kernels (Humming, torch W8A16) read it and crash on the transposed view
+    otherwise.
+    """
+    n, k = 64, 32
+    seen = {}
+
+    def kernel_process_weights(layer) -> None:
+        seen["shape"] = tuple(layer.weight.shape)
+        seen["dims"] = getattr(layer, "processed_weight_dims", None)
+
+    method = object.__new__(Fp8PtpcOnlineLinearMethod)
+    method.requantization_source = None
+    method.requantization_source_parameters = {}
+    method.fp8_linear = SimpleNamespace(
+        process_weights_after_loading=kernel_process_weights,
+        input_quant_key=lambda: None,
+    )
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(torch.randn(n, k), requires_grad=False)
+    layer.tp_size = 1
+
+    method.process_weights_after_loading(layer)
+
+    assert seen == {"shape": (k, n), "dims": (0, 1)}
+
+
 @pytest.mark.skipif(
     not is_quant_method_supported("fp8"),
     reason="FP8 is not supported on this GPU type.",

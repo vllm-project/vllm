@@ -545,7 +545,9 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
         weight_scale = _fp8_channel_scale(amax)
         qweight = _fp8_quant_per_channel(weight, weight_scale)
 
+        # Transposed to (K, N); the param keeps its checkpoint dims.
         replace_parameter(layer, "weight", qweight.t())
+        layer.processed_weight_dims = (0, 1)
         replace_parameter(layer, "weight_scale", weight_scale)
 
         self.fp8_linear.process_weights_after_loading(layer)
