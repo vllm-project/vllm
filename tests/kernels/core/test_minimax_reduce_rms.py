@@ -319,3 +319,43 @@ def test_minimax_qk_norm_triton_fallback(
 
     torch.testing.assert_close(q_triton, q_ref, atol=3e-2, rtol=3e-2)
     torch.testing.assert_close(k_triton, k_ref, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu())
+    or not HAS_TRITON,
+    reason="CUDA, ROCm or XPU and Triton required",
+)
+def test_minimax_qk_norm_triton_fallback_int64_row_stride(monkeypatch):
+    """Rows past 2^31 elements of a strided qkv need int64 base offsets."""
+    q_size, kv_size = 128, 64
+    hidden = q_size + 2 * kv_size
+    row_stride = 1 << 30
+    num_tokens = 3
+    tp_world = 4
+    eps = 1e-6
+
+    need = (2 * row_stride + hidden) * 2
+    free, _ = current_platform.mem_get_info()
+    if free < need + (1 << 30):
+        pytest.skip("not enough free device memory")
+
+    monkeypatch.setattr(rms_norm_tp, "_all_reduce_variance", lambda v: v)
+
+    device = current_platform.device_type
+    torch.manual_seed(42)
+    buf = torch.empty(2 * row_stride + hidden, dtype=torch.bfloat16, device=device)
+    qkv = buf.as_strided((num_tokens, hidden), (row_stride, 1))
+    qkv.copy_(torch.randn(num_tokens, hidden, dtype=torch.bfloat16, device=device))
+    q_weight = torch.randn(q_size, dtype=torch.bfloat16, device=device)
+    k_weight = torch.randn(kv_size, dtype=torch.bfloat16, device=device)
+
+    q_triton, k_triton = rms_norm_tp._minimax_qk_norm_tp_fallback(
+        qkv, q_weight, k_weight, q_size, kv_size, 0, tp_world, eps
+    )
+    q_ref, k_ref = rms_norm_tp._minimax_qk_norm_tp_eager(
+        qkv, q_weight, k_weight, q_size, kv_size, tp_world, eps
+    )
+
+    torch.testing.assert_close(q_triton, q_ref, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(k_triton, k_ref, atol=3e-2, rtol=3e-2)
