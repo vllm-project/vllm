@@ -10,7 +10,7 @@ they serve with. The warmup makes that call over the batches the scheduler can
 build. Launches only compile, so no batch reads the cache.
 """
 
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -24,7 +24,7 @@ from vllm.v1.attention.backend import max_decode_query_len
 
 
 @contextmanager
-def _compile_only() -> Iterator[None]:
+def _compile_only() -> Generator[None]:
     """Make Triton and Gluon launches compile without running."""
     from triton.runtime.jit import JITFunction
 
