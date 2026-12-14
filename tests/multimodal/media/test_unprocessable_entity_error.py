@@ -183,7 +183,7 @@ class TestMediaConnectorErrorHandling:
                 )
 
             assert exc_info.value.parameter == "image_url"
-            assert "Could not resolve host" in str(exc_info.value)
+            assert "Could not connect to host" in str(exc_info.value)
             assert isinstance(exc_info.value.__cause__, aiohttp.ClientConnectorDNSError)
             mock_get.assert_awaited_once()
 
@@ -252,7 +252,7 @@ class TestMediaConnectorErrorHandling:
         assert mock_get.call_count == 1
         assert exc_info.value.__cause__ is dns_error
         sleep.assert_not_called()
-        assert "Could not resolve host" in str(exc_info.value)
+        assert "Could not connect to host" in str(exc_info.value)
 
     @pytest.mark.asyncio
     async def test_fetch_image_async_dns_error_not_retried(self, monkeypatch):
@@ -275,7 +275,7 @@ class TestMediaConnectorErrorHandling:
 
         assert mock_get.await_count == 1
         sleep.assert_not_awaited()
-        assert "Could not resolve host" in str(exc_info.value)
+        assert "Could not connect to host" in str(exc_info.value)
 
     def test_fetch_image_temporary_dns_error_retried_then_422(self, monkeypatch):
         """A temporary resolver failure keeps retrying and is still a 422."""
@@ -294,7 +294,7 @@ class TestMediaConnectorErrorHandling:
         assert mock_get.call_count == 3
         assert exc_info.value.__cause__ is dns_error
         assert sleep.call_count == 2
-        assert "Could not resolve host" in str(exc_info.value)
+        assert "Could not connect to host" in str(exc_info.value)
 
     @pytest.mark.asyncio
     async def test_fetch_image_async_temporary_dns_error_retried_then_422(
@@ -318,7 +318,7 @@ class TestMediaConnectorErrorHandling:
 
         assert mock_get.await_count == 3
         assert sleep.await_count == 2
-        assert "Could not resolve host" in str(exc_info.value)
+        assert "Could not connect to host" in str(exc_info.value)
 
     def test_fetch_image_download_size_limit_error(self):
         connector = MediaConnector()
