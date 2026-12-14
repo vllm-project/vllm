@@ -46,7 +46,7 @@ def _bounded(num_chunks=8, unit_chunks=1, **cfg) -> BoundedStoreAdmissionPolicy:
 def _ctx(req_id: str, n: int) -> ReqContext:
     ctx = ReqContext(req_id)
     for i, key in enumerate(to_keys(range(n))):
-        ctx.set_offload_key_position(key, (i + 1) * CHUNK_TOKENS)
+        ctx._offload_key_positions[key] = (i + 1) * CHUNK_TOKENS
     return ctx
 
 
@@ -131,7 +131,7 @@ def test_manager_everything_held_back_is_not_an_allocation_failure():
     assert out is not None and out.keys_to_store == to_keys(range(10, 14))
     c = ReqContext("c")
     for i, key in enumerate(to_keys(range(20, 24))):
-        c.set_offload_key_position(key, (i + 1) * CHUNK_TOKENS)
+        c._offload_key_positions[key] = (i + 1) * CHUNK_TOKENS
     manager.on_new_request(c)
     manager._read_starved_steps = 1  # a promotion was refused this step
     out = manager.prepare_store(to_keys(range(20, 24)), c, trigger=ON_COMPUTE)
@@ -160,7 +160,7 @@ def test_manager_stores_keep_room_for_loads_only_while_a_promotion_starved():
     assert not manager._store_capacity(other).reads_starved
 
 
-def test_manager_final_ignores_the_reserve_and_inflight_cap():
+def test_manager_drain_ignores_the_reserve_and_inflight_cap():
     manager, _ = _manager(
         store_batch_chunks=1, store_max_inflight_chunks=1, store_read_reserve_chunks=7
     )
@@ -193,7 +193,7 @@ def test_manager_staging_lasts_until_writes_cascades_and_readers_are_done(succes
 
     probe = ReqContext("p")
     for i, key in enumerate(to_keys(range(10, 14))):
-        probe.set_offload_key_position(key, (i + 1) * CHUNK_TOKENS)
+        probe._offload_key_positions[key] = (i + 1) * CHUNK_TOKENS
     manager.on_new_request(probe)
 
     assert manager.prepare_store(keys, ctx, trigger=ON_COMPUTE) is not None
