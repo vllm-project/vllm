@@ -117,7 +117,7 @@ class HiSparseConnectorScheduler:
         assert host_pool is not None
         stats = HiSparseKVConnectorStats()
         stats.record_host_usage(
-            host_pool.get_usage(), len(self.coordinator.pending_transfers)
+            host_pool.slab_pool.get_usage(), len(self.coordinator.pending_transfers)
         )
         if host_pool.metrics_collector is not None:
             stats.record_host_evictions(host_pool.metrics_collector.drain_events())

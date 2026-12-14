@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
@@ -41,8 +41,6 @@ from vllm.v1.worker.utils import (
     bind_kv_cache_to_layers,
     customize_layer_config,
     groups_with_metadata_builders,
-    map_kv_caches_to_kernel_blocks,
-    prepare_kernel_block_sizes,
 )
 
 if TYPE_CHECKING:
@@ -203,9 +201,8 @@ def init_attn_backend(
     device: torch.device,
     active_layer_names: set[str] | None = None,
     draft_layer_names: set[str] | None = None,
-    kernel_block_sizes: list[int] | None = None,
     no_attn_metadata_layer_names: Collection[str] = (),
-) -> tuple[list[list[AttentionGroup]], AttentionCGSupportInfo, list[int]]:
+) -> tuple[list[list[AttentionGroup]], AttentionCGSupportInfo]:
     # Phase 1: discover attention groups for each kv cache group.
     attn_groups: list[list[AttentionGroup]] = []
 
@@ -270,28 +267,18 @@ def init_attn_backend(
 
         attn_groups.append([group_map[key] for key in group_order])
 
-    # Phase 2: pick a kernel block size per kv cache group that is supported
-    # by all backends within that group.
-    if kernel_block_sizes is None:
-        kernel_block_sizes = prepare_kernel_block_sizes(kv_cache_config, attn_groups)
-
-    # Phase 3: create metadata builders and determine cudagraph support.
+    # Phase 2: create metadata builders and determine cudagraph support.
     attn_backend_workspace: torch.Tensor | None = None
     for kv_cache_group_id, groups in enumerate(attn_groups):
-        kernel_block_size: int | None = None
-        if kv_cache_group_id < len(kernel_block_sizes):
-            kernel_block_size = kernel_block_sizes[kv_cache_group_id]
         for group in groups:
             group.create_metadata_builders(
                 vllm_config=vllm_config,
                 device=device,
-                kernel_block_size=kernel_block_size,
                 kv_cache_group=kv_cache_config.kv_cache_groups[kv_cache_group_id],
                 # Microbatches build attention metadata concurrently, and some
                 # builders keep the prepared metadata on themselves (MLA stores
                 # it on the prefill backend), so each ubatch needs its own.
-                # Layers in no_attn_metadata_layer_names get none and keep their
-                # kernel-block layout.
+                # Layers in no_attn_metadata_layer_names get none.
                 num_metadata_builders=(
                     0
                     if set(group.layer_names).issubset(no_attn_metadata_layer_names)
@@ -308,7 +295,7 @@ def init_attn_backend(
                 elif hasattr(builder, "set_workspace_buffer"):
                     builder.set_workspace_buffer(attn_backend_workspace)
     attn_cg_support_info = get_attn_cg_support(attn_groups, vllm_config)
-    return attn_groups, attn_cg_support_info, kernel_block_sizes
+    return attn_groups, attn_cg_support_info
 
 
 def get_attn_cg_support(
@@ -398,12 +385,10 @@ def init_kv_cache(
     forward_context: dict[str, Any],
     kv_cache_config: KVCacheConfig,
     device: torch.device,
-    kernel_block_sizes: list[int],
     vllm_config: VllmConfig,
     kv_cache_allocation_context: AbstractContextManager | None = None,
     *,
     block_tables: "BlockTables | None" = None,
-    attn_groups: Iterable[AttentionGroup] = (),
     allocate: Callable[[int], torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     allocation_context = kv_cache_allocation_context or nullcontext()
@@ -413,7 +398,6 @@ def init_kv_cache(
             kv_caches = init_hisparse_kv_cache(
                 kv_cache_config,
                 device,
-                kernel_block_sizes,
                 vllm_config,
                 forward_context,
                 block_tables,
@@ -424,12 +408,9 @@ def init_kv_cache(
                 kv_cache_config,
                 device,
                 vllm_config.cache_config.get_resolved_kv_cache_layout(),
-                kernel_block_sizes,
                 allocate=allocate,
             )
-    return bind_kv_caches(
-        kv_caches, forward_context, kv_cache_config, vllm_config, attn_groups
-    )
+    return bind_kv_caches(kv_caches, forward_context, kv_cache_config, vllm_config)
 
 
 def bind_kv_caches(
@@ -437,16 +418,14 @@ def bind_kv_caches(
     forward_context: dict[str, Any],
     kv_cache_config: KVCacheConfig,
     vllm_config: VllmConfig,
-    attn_groups: Iterable[AttentionGroup] = (),
 ) -> dict[str, Any]:
     """Bind per-layer KV cache views to the attention layers."""
     for layer_name, target in get_shared_kv_cache_layers(vllm_config).items():
         kv_caches[layer_name] = kv_caches[target]
-    bindable_caches = map_kv_caches_to_kernel_blocks(
+    bind_kv_cache_to_layers(
         {name: cache for name, cache in kv_caches.items() if name in forward_context},
-        attn_groups,
+        forward_context,
     )
-    bind_kv_cache_to_layers(bindable_caches, forward_context)
     return kv_caches
 
 

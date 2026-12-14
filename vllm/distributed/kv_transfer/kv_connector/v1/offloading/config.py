@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Translate vLLM KV cache metadata for native offloading backends."""
 
+from itertools import zip_longest
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv, round_up
@@ -187,6 +188,7 @@ def build_offloading_config(
     groups = tuple(
         OffloadingGroupConfig(
             group_id=group_id,
+            worker_kv_bytes_per_block=group.page_size_bytes,
             tokens_per_block=tokens_per_block,
             layer_names=tuple(group.layer_names),
             sliding_window_size_in_chunks=get_sliding_window_size_in_chunks(
@@ -206,11 +208,22 @@ def build_offloading_config(
     ):
         # Scratch filtering must preserve the scheduler/worker allocation stride.
         # The scheduler and every worker size CPU chunks by the pipeline stage
-        # with the largest blocks, so their chunk counts and row layouts match.
+        # with the largest slabs, so their chunk counts and row layouts match.
         worker_kv_bytes_per_block = kv_cache_config.max_stage_bytes_per_block
     elif kv_cache_config.num_blocks > 0:
+        # A CPU row holds one group's chunk. Groups overlay each other layer by
+        # layer, so a row takes each layer's largest block over the groups.
         worker_kv_bytes_per_block = sum(
-            group.page_size_bytes for _, group in selected_groups
+            map(
+                max,
+                zip_longest(
+                    *(
+                        [spec.page_size_bytes for spec in group.kv_cache_specs.values()]
+                        for _, group in selected_groups
+                    ),
+                    fillvalue=0,
+                ),
+            )
         )
         kv_tp_replicas = kv_cache_groups_tp_replicas(
             [group for _, group in selected_groups],

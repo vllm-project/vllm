@@ -301,7 +301,7 @@ def _decode_metadata(dcp_size: int, interleave: int) -> MoRIIOAgentMetadata:
         engine_id="decode",
         agent_metadata=b"",
         kv_caches_base_addr=[],
-        num_blocks=NUM_BLOCKS,
+        num_blocks=dict.fromkeys(SPECS, NUM_BLOCKS),
         block_len=0,
         attn_backend_name="test",
         attention_block_sizes=dict.fromkeys(SPECS, BLOCK_SIZE),

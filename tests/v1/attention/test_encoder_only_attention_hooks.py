@@ -164,7 +164,9 @@ class _LimitBuilder(FlexAttentionMetadataBuilder):
         return _LimitMetadata(**kwargs, kv_limit=self.kv_limit)
 
 
-def _build(builder_cls, monkeypatch, configure=None):
+def _build(
+    builder_cls, monkeypatch, configure=None, attn_type=AttentionType.ENCODER_ONLY
+):
     # CPU test: build the block mask eagerly, without torch.compile.
     monkeypatch.setattr(
         flex_attention, "create_block_mask_compiled", flex_attention.create_block_mask
@@ -172,9 +174,7 @@ def _build(builder_cls, monkeypatch, configure=None):
     vllm_config = create_vllm_config(max_model_len=256, block_size=16)
     device = torch.device("cpu")
     layer_names = ["layer.0"]
-    with registered_attention_layers(
-        vllm_config, layer_names, AttentionType.ENCODER_ONLY, None
-    ):
+    with registered_attention_layers(vllm_config, layer_names, attn_type, None):
         builder = builder_cls(
             create_standard_kv_cache_spec(vllm_config),
             layer_names,
@@ -190,6 +190,9 @@ def _build(builder_cls, monkeypatch, configure=None):
                 16,
                 device,
                 arange_block_indices=True,
+            ).replace(
+                # Only the null block, as encoder-only layers have no KV cache.
+                block_table_tensor=torch.zeros(2, 1, dtype=torch.int32)
             ),
         )
 

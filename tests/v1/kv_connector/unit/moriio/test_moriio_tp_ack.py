@@ -463,7 +463,7 @@ def test_read_completion_waits_for_every_posted_read():
         "req": ("127.0.0.1", ("7000",), "tx-pending")
     }
     worker._recving_transfers_start = {"req": float("inf")}
-    worker._recving_local_blocks = {"req": [1, 2]}
+    worker._recving_local_blocks = {"req": [(0, 1), (0, 2)]}
     worker._invalid_block_ids = set()
 
     assert worker._pop_done_transfers() == set()
@@ -481,7 +481,7 @@ def test_failed_read_reports_blocks_only_for_one_group(
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker._has_mamba = has_mamba
     worker._single_kv_cache_group = single_group
-    worker._recving_local_blocks = {"req": [1, 2]}
+    worker._recving_local_blocks = {"req": [(0, 1), (0, 2)]}
     worker._invalid_block_ids = set()
     worker._unzeroed_read_block_ids = set()
     worker._failed_read_block_ids_to_zero = set()
@@ -640,7 +640,7 @@ def _worker_with_failed_and_pending_read(has_mamba, pending_b, monkeypatch):
         "b": ("127.0.0.1", ("7000",), "tx-b"),
     }
     worker._recving_transfers_start = {}
-    worker._recving_local_blocks = {"a": [1, 2], "b": [3, 4]}
+    worker._recving_local_blocks = {"a": [(0, 1), (0, 2)], "b": [(0, 3), (0, 4)]}
     worker._invalid_block_ids = set()
     worker._unzeroed_read_block_ids = set()
     worker._failed_read_block_ids_to_zero = set()
@@ -886,11 +886,11 @@ def _failed_read_worker_meta(stream_events, dst_block_ids, unzeroed_block_ids):
     worker = _consumer_worker(stream_events, MoRIIOMode.READ)
     worker._has_mamba = False
     worker._single_kv_cache_group = True
-    worker._recving_local_blocks = {"a": dst_block_ids}
+    worker._recving_local_blocks = {"a": [(0, b) for b in dst_block_ids]}
     worker._invalid_block_ids = set()
     worker._failed_read_block_ids_to_zero = set()
     metadata = _read_step_metadata(False, "a")
-    metadata.unzeroed_read_block_ids = unzeroed_block_ids
+    metadata.unzeroed_read_block_ids = {(0, b) for b in unzeroed_block_ids}
     connector = MoRIIOConnector.__new__(MoRIIOConnector)
     connector.connector_worker = worker
 
@@ -906,7 +906,7 @@ def test_failed_read_returns_its_unzeroed_destinations_once(stream_events):
 
     assert worker_meta is not None
     assert isinstance(worker_meta, moriio_common.MoRIIOConnectorWorkerMetadata)
-    assert worker_meta.blocks_to_zero == {2, 3}
+    assert worker_meta.blocks_to_zero == {(0, 2), (0, 3)}
     assert connector.build_connector_worker_meta() is None
 
 
@@ -917,7 +917,7 @@ def test_unzeroed_destinations_of_every_rank_are_merged(stream_events):
     assert first is not None and second is not None
     merged = first.aggregate(second)
     assert isinstance(merged, moriio_common.MoRIIOConnectorWorkerMetadata)
-    assert merged.blocks_to_zero == {1, 2, 3}
+    assert merged.blocks_to_zero == {(0, 1), (0, 2), (0, 3)}
 
 
 def test_requested_cudagraph_mode_is_never_overridden():

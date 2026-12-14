@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
 import random
+from collections import Counter
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -62,6 +63,7 @@ from vllm.outputs import RequestError
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -113,6 +115,7 @@ from .utils import (
     create_scheduler,
     mock_kv,
     new_kv_cache_group,
+    new_kv_cache_layer,
     new_sliding_window_layer,
 )
 
@@ -1823,6 +1826,38 @@ def test_short_conv_same_step_hit_waits_a_step(async_scheduling: bool):
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("window", [17, 18])
+def test_short_conv_same_step_hit_after_external_prefix(
+    async_scheduling: bool, window: int
+):
+    """An external block moves the window past the local hit unless the
+    convolution still needs the last token of the preceding block."""
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=16,
+        async_scheduling=async_scheduling,
+        use_kv_connector=mock_kv(matched_tokens=16, is_async=False),
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=window,
+            same_step_hits=False,
+        ),
+    )
+    for name, length in (("first", 53), ("copy", 69)):
+        (request,) = create_requests(1, num_tokens=length, req_ids=[name])
+        scheduler.add_request(request)
+
+    # Both load 16 external tokens. The copy hits 48 local tokens first.
+    output = scheduler.schedule()
+    expected = {"first": 37}
+    if window == 17:
+        expected["copy"] = 5
+    assert output.num_scheduled_tokens == expected
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
 def test_short_conv_same_step_hit_admits_independent_request(async_scheduling: bool):
     """A deferred same-step hit on a `same_step_hits=False` group skips only
     the copy: an independent request queued behind it joins the first step
@@ -2837,6 +2872,57 @@ def test_schedule_order(enable_chunked_prefill: bool):
         # and scheduling subsequent short requests in advance,
         # even though there is still token budgets remaining.
         assert len(scheduler_output1.scheduled_new_reqs) == 1
+
+
+@pytest.mark.parametrize("sharing", ["exclusive", "shared"])
+@pytest.mark.parametrize("enable_caching", [False, True])
+@pytest.mark.parametrize(("prompt", "mtp"), [(95, False), (79, False), (80, True)])
+def test_chunked_prefill_reuses_window_slab_to_finish(
+    sharing, enable_caching, prompt, mtp
+):
+    """A single request fits in six full-attention slabs and one SWA slab.
+    Crossing the window slab boundary must leave room for the final chunk."""
+    model = "Qwen/Qwen3-Next-80B-A3B-Instruct" if mtp else "facebook/opt-125m"
+    spec = None
+    if mtp:
+        spec = SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=1,
+            target_model_config=ModelConfig(
+                model=model, max_model_len=96, skip_tokenizer_init=True
+            ),
+            target_parallel_config=ParallelConfig(),
+        )
+    scheduler = create_scheduler(
+        model=model,
+        speculative_config=spec,
+        skip_tokenizer_init=True,
+        max_num_seqs=1,
+        max_num_batched_tokens=16,
+        max_model_len=96,
+        num_blocks=8,  # Seven usable slabs.
+        enable_prefix_caching=enable_caching,
+        kv_cache_layer_config=new_sliding_window_layer(32, num_kv_heads=1),
+        blocks_per_slab=4,
+        mamba_layer_config=new_kv_cache_layer(num_kv_heads=4),
+        slab_sharing_preference=sharing,
+    )
+    max_tokens = 1 if mtp else 96 - prompt
+    (req,) = create_requests(num_requests=1, num_tokens=prompt, max_tokens=max_tokens)
+    scheduler.add_request(req)
+    for _ in range(cdiv(prompt, 16) + max_tokens - 1):
+        output = scheduler.schedule()
+        assert req.request_id in output.num_scheduled_tokens
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=[req.request_id],
+                sampled_token_ids=[
+                    [7] if req.num_computed_tokens >= req.num_tokens else []
+                ],
+            ),
+        )
+    assert req.is_finished() and req.num_preemptions == 0
 
 
 def test_preempt_during_execution():
@@ -4063,7 +4149,7 @@ def _assert_right_kv_cache_manager(
     # Make sure we actually touched all the blocks.
     BLOCKS_PER_REQ = num_tokens / block_size
     assert (
-        scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+        scheduler.kv_cache_manager.get_num_free_slabs()
         == num_total_blocks - num_requests * BLOCKS_PER_REQ
     )
 
@@ -4391,7 +4477,7 @@ def test_kv_connector_basic(is_async: bool):
         ),
         block_size=BLOCK_SIZE,
     )
-    NUM_TOTAL_BLOCKS = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    NUM_TOTAL_BLOCKS = scheduler.kv_cache_manager.get_num_free_slabs()
 
     ######################################################
     # FIRST SET OF REQUESTS - External Hit Only
@@ -4438,9 +4524,7 @@ def test_kv_connector_basic(is_async: bool):
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
     _ = scheduler.schedule()
     # Confirm we clean up the memory properly.
-    assert (
-        scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_TOTAL_BLOCKS
-    )
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_TOTAL_BLOCKS
 
     ######################################################
     # SECOND SET OF REQUESTS - Local And External Hit
@@ -4491,9 +4575,7 @@ def test_kv_connector_basic(is_async: bool):
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
     _ = scheduler.schedule()
     # Confirm we clean up the memory properly.
-    assert (
-        scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_TOTAL_BLOCKS
-    )
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_TOTAL_BLOCKS
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -4664,7 +4746,7 @@ def test_kv_connector_unable_to_allocate(use_ec_connector, ec_role):
 
     # All memory should be freed, with one request waiting.
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_BLOCKS - 1
     assert len(scheduler.running) == 0
     assert len(scheduler.waiting) == 1
 
@@ -4680,7 +4762,7 @@ def test_kv_connector_unable_to_allocate(use_ec_connector, ec_role):
 
     # All memory should be freed, with no requests waiting / running.
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_BLOCKS - 1
     assert len(scheduler.running) == 0
     assert len(scheduler.waiting) == 0
 
@@ -4790,7 +4872,7 @@ def test_kv_connector_handles_preemption(is_async, use_ec_connector, ec_role):
     _ = scheduler.update_from_output(output, MODEL_RUNNER_OUTPUT)
     assert len(scheduler.running) == 0
     # All memory should be freed since nothing is running.
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_BLOCKS - 1
 
     # Restarts the preempted request - generate 3rd token.
     # This will have a local and remote cache hit.
@@ -4837,7 +4919,7 @@ def test_kv_connector_handles_preemption(is_async, use_ec_connector, ec_role):
     _ = scheduler.update_from_output(output, MODEL_RUNNER_OUTPUT)
     assert len(scheduler.running) == 0
     # All memory should be freed since nothing is running.
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_BLOCKS - 1
 
 
 def make_output(scheduler: Scheduler):
@@ -4877,9 +4959,7 @@ def assert_scheduler_empty(scheduler: Scheduler):
         )
         == 0
     )
-    num_free_blocks = (
-        scheduler.kv_cache_manager.block_pool.free_block_queue.num_free_blocks
-    )
+    num_free_blocks = scheduler.kv_cache_manager.get_num_free_slabs()
     assert num_free_blocks == (scheduler.kv_cache_manager.block_pool.num_gpu_blocks - 1)
 
     # NOTE(rob): just the ref count on blocks will be 0. The hash
@@ -5849,7 +5929,7 @@ def test_priority_scheduling_preemption_and_resumption_when_out_of_kv(
     # 2nd schedule
     output = scheduler.schedule()
     # KV cache should be full at this point
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == 0
     assert len(output.scheduled_new_reqs) == 1
     assert output.scheduled_cached_reqs.num_reqs == 1
     assert len(scheduler.waiting) == 0
@@ -6712,7 +6792,7 @@ def test_ec_connector_unable_to_allocate(use_kv_connector):
 
     # All memory should be freed, with one request waiting.
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_BLOCKS - 1
     assert len(scheduler.running) == 0
     assert len(scheduler.waiting) == 1
 
@@ -6731,7 +6811,7 @@ def test_ec_connector_unable_to_allocate(use_kv_connector):
 
     # All memory should be freed, with no requests waiting / running.
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_BLOCKS - 1
     assert len(scheduler.running) == 0
     assert len(scheduler.waiting) == 0
 
@@ -6830,7 +6910,7 @@ def test_priority_scheduling_ec_connector_preemption_and_resumption(
     output = scheduler.schedule()
 
     # KV cache should be full at this point
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == 0
     assert len(output.scheduled_new_reqs) == 1
     assert output.scheduled_cached_reqs.num_reqs == 1
     assert len(scheduler.waiting) == 0
@@ -9384,6 +9464,30 @@ def test_async_load_reservation_prevents_wedge_e2e():
     assert b.request_id not in req_to_blocks
 
 
+@pytest.mark.parametrize("sharing", ["exclusive", "shared"])
+def test_async_load_reservation_does_not_count_shared_free_blocks(sharing):
+    """A parked load reserves whole slabs: the free blocks of its slab serve every
+    request of the group, so another load's step could take them first."""
+    scheduler = create_scheduler(
+        num_blocks=2,  # one usable slab of four blocks
+        max_num_batched_tokens=64,
+        use_kv_connector=mock_kv(matched_tokens=16, is_async=True),
+        blocks_per_slab=4,
+        slab_sharing_preference=sharing,
+    )
+    [a] = create_requests(num_requests=1, num_tokens=64, req_ids=["a"])
+    [c] = create_requests(num_requests=1, num_tokens=32, req_ids=["c"])
+    scheduler.add_request(a)
+    scheduler.add_request(c)
+
+    # A loads its first block; its three remaining blocks are the slab's free
+    # blocks, which C's load must not take while A is parked.
+    scheduler.schedule()
+    assert a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert c.status == RequestStatus.WAITING
+    assert scheduler.kv_cache_manager.get_block_ids(c.request_id) == ([],)
+
+
 def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
     """Admitting an async KV load computes only its own reservation, not that of
     every load already parked, which made admissions quadratic in a burst."""
@@ -9403,7 +9507,9 @@ def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
 
     assert [call.args[0].request_id for call in remaining.call_args_list] == new_ids
     parked = scheduler._parked_reservations
-    assert scheduler._parked_reserved_blocks == sum(map(remaining, parked)) > 0
+    reserved = scheduler._parked_reserved_blocks
+    assert reserved == sum(map(remaining, parked), Counter())
+    assert reserved.total() > 0
 
 
 def test_failed_load_reservation_keeps_new_async_loads_out():
@@ -9431,7 +9537,8 @@ def test_failed_load_reservation_keeps_new_async_loads_out():
     assert failed.status == RequestStatus.WAITING
     assert failed.skip_reading_external_kv
     assert (
-        scheduler._parked_reserved_blocks == failed.num_tokens // scheduler.block_size
+        scheduler._parked_reserved_blocks.total()
+        == failed.num_tokens // scheduler.block_size
     )
     scheduler.add_request(new)
     scheduler.schedule()
@@ -9470,7 +9577,7 @@ def _run_async_load_events(spec, num_spec_tokens, seed, on_demand):
     def check_reservations():
         parked = s._parked_reservations
         assert parked == {r: s._request_remaining_blocks(r) for r in parked}
-        assert s._parked_reserved_blocks == sum(parked.values())
+        assert s._parked_reserved_blocks == sum(parked.values(), Counter())
         if any(r.status != RequestStatus.WAITING_FOR_REMOTE_KVS for r in parked):
             events.add("promoted_load_held")
         # The queues' tally follows every transition too.
@@ -9682,7 +9789,7 @@ def test_hybrid_per_group_hit_divergence_with_connector(
 
     # Evict the FA tail and the middle mamba states; block 0 (both groups)
     # and the deep mamba state at block 3 survive.
-    manager.block_pool.evict_blocks({fa_ids[2], fa_ids[3], mamba_ids[1], mamba_ids[2]})
+    manager.evict_blocks(({fa_ids[2], fa_ids[3]}, {mamba_ids[1], mamba_ids[2]}))
 
     # A replay of the prefix plus one extra block now sees diverged
     # per-group hits: FA stops at the evicted tail, while the mamba lookup
@@ -9716,7 +9823,7 @@ def test_hybrid_divergent_hit_fallback_is_capped_at_retained_auxiliary_outputs(
     scheduler = _create_hybrid_mamba_connector_scheduler(16)
     manager = scheduler.kv_cache_manager
     _, mamba_ids = _seed_hybrid_prefix(manager, 4, block_size)
-    manager.block_pool.evict_blocks({mamba_ids[1], mamba_ids[2], mamba_ids[3]})
+    manager.evict_blocks(((), {mamba_ids[1], mamba_ids[2], mamba_ids[3]}))
     connector = _aux_output_connector(scheduler)
     connector.max_cache_hit = Mock(  # type: ignore[method-assign]
         return_value=max_cache_hit
@@ -9773,7 +9880,7 @@ def test_hybrid_fa_deeper_hit_respects_connector_lookup_policy(
 
     # Keep all FA blocks; evict every mamba state but block 0. FA reaches 4
     # blocks, the mamba hit only reaches 1 -> diverged (FA > Mamba).
-    manager.block_pool.evict_blocks({mamba_ids[1], mamba_ids[2], mamba_ids[3]})
+    manager.evict_blocks(((), {mamba_ids[1], mamba_ids[2], mamba_ids[3]}))
 
     [replay] = create_requests(
         num_requests=1,

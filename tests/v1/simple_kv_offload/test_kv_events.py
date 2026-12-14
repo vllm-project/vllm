@@ -62,6 +62,7 @@ from vllm.v1.request import Request
 from vllm.v1.simple_kv_offload.manager import (
     SimpleCPUOffloadScheduler,
     StoreRequestState,
+    TransferMeta,
 )
 
 
@@ -195,7 +196,7 @@ def make_events_scheduler(
         hash_block_size=virtual_block_size,
         num_hash_lookahead_tokens=num_lookahead,
     )
-    sched.bind_gpu_block_pool(gpu_block_pool)
+    sched.bind_gpu_block_pools((gpu_block_pool,) * len(kv_cache_config.kv_cache_groups))
     return SchedulerFixture(
         scheduler=sched,
         gpu_block_pool=gpu_block_pool,
@@ -390,12 +391,9 @@ def test_finished_eager_store_emits_all_storage_events() -> None:
     assert meta.store_event >= 0
     simulate_store_completion(sched, meta.store_event)
 
-    primary_cpu_block = sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(
-        primary_hashes[0]
-    )
-    secondary_cpu_block = sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(
-        secondary_hash
-    )
+    cpu_cache = sched._cpu_block_pools[0].cached_block_hash_to_block
+    primary_cpu_block = cpu_cache.get_one_block(primary_hashes[0])
+    secondary_cpu_block = cpu_cache.get_one_block(secondary_hash)
     assert primary_cpu_block is not None
     assert secondary_cpu_block is primary_cpu_block
 
@@ -422,7 +420,7 @@ def test_finished_eager_store_emits_all_storage_events() -> None:
     assert secondary_event.token_ids == []
     assert secondary_event.parent_block_hash is None
 
-    sched.cpu_block_pool.evict_blocks({primary_cpu_block.block_id})
+    sched._cpu_block_pools[0].evict_blocks({primary_cpu_block.block_id})
     removed = [
         event for event in sched.take_events() if isinstance(event, BlockRemoved)
     ]
@@ -465,21 +463,16 @@ def test_secondary_hash_block_stored_metadata() -> None:
         num_stored_blocks=[0],
     )
 
-    gpu_block_ids, advanced_per_group, block_meta = sched._select_eager_blocks_to_store(
-        state,
-        ([gpu_block.block_id],),
+    transfer, advanced_per_group = sched._select_eager_blocks_to_store(
+        state, ([gpu_block.block_id],)
     )
-    assert gpu_block_ids == [gpu_block.block_id]
+    assert transfer.gpu_block_ids == [gpu_block.block_id]
+    assert transfer.group_ids == [0]
     assert advanced_per_group == [1]
-    assert block_meta is not None
-    assert set(block_meta[0]) == {primary_hash, secondary_hash}
+    assert transfer.block_meta is not None
+    assert set(transfer.block_meta[0]) == {primary_hash, secondary_hash}
 
-    cpu_block = sched.cpu_block_pool.get_new_blocks(1)[0]
-    sched._process_store_completion(
-        gpu_block_ids,
-        [cpu_block.block_id],
-        block_meta,
-    )
+    sched._process_store_completion(transfer)
 
     primary_event_hash = maybe_convert_block_hash(get_block_hash(primary_hash))
     secondary_event_hash = maybe_convert_block_hash(get_block_hash(secondary_hash))
@@ -495,12 +488,9 @@ def test_secondary_hash_block_stored_metadata() -> None:
         == req.prompt_token_ids[: BLOCK_SIZE // 2]
     )
 
-    primary_cpu_block = sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(
-        primary_hash
-    )
-    secondary_cpu_block = sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(
-        secondary_hash
-    )
+    cpu_cache = sched._cpu_block_pools[0].cached_block_hash_to_block
+    primary_cpu_block = cpu_cache.get_one_block(primary_hash)
+    secondary_cpu_block = cpu_cache.get_one_block(secondary_hash)
     assert primary_cpu_block is not None
     assert secondary_cpu_block is primary_cpu_block
 
@@ -643,7 +633,7 @@ def test_mamba_block_size_not_scaled() -> None:
     )
     sched = fix.scheduler
 
-    cpu_pool = sched.cpu_block_pool
+    cpu_pool = sched._cpu_block_pools[0]
     gpu_pool = fix.gpu_block_pool
 
     cpu_blk = cpu_pool.get_new_blocks(1)[0]
@@ -654,8 +644,7 @@ def test_mamba_block_size_not_scaled() -> None:
     gpu_blk.block_hash = mamba_hash
 
     sched._process_store_completion(
-        gpu_block_ids=[gpu_blk.block_id],
-        cpu_block_ids=[cpu_blk.block_id],
+        TransferMeta([gpu_blk.block_id], [cpu_blk.block_id], [1])
     )
 
     events = list(sched.take_events())
@@ -687,7 +676,7 @@ def test_multi_group_fa_block_stored_group_idx() -> None:
     )
     sched = fix.scheduler
 
-    cpu_pool = sched.cpu_block_pool
+    cpu_pool = sched._cpu_block_pools[0]
     gpu_pool = fix.gpu_block_pool
     raw_hash = make_request(num_blocks=1).block_hashes[0]
 
@@ -697,8 +686,7 @@ def test_multi_group_fa_block_stored_group_idx() -> None:
         gpu_blk = gpu_pool.get_new_blocks(1)[0]
         gpu_blk.block_hash = make_block_hash_with_group_id(raw_hash, group_id=gidx)
         sched._process_store_completion(
-            gpu_block_ids=[gpu_blk.block_id],
-            cpu_block_ids=[cpu_blk.block_id],
+            TransferMeta([gpu_blk.block_id], [cpu_blk.block_id], [gidx])
         )
 
     events = list(sched.take_events())

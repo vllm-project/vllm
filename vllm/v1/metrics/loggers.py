@@ -632,7 +632,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
 
         gauge_kv_cache_usage = self._gauge_cls(
             name="vllm:kv_cache_usage_perc",
-            documentation="KV-cache usage. 1 means 100 percent usage.",
+            documentation=(
+                "Fraction of GPU KV-cache slabs referenced by requests. "
+                "Referenced slabs may contain free block slots; 1 means 100 percent."
+            ),
             multiprocess_mode="mostrecent",
             labelnames=labelnames,
         )
@@ -1047,55 +1050,80 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         #
         # KV Cache residency metrics
         #
+        self.kv_cache_residency_histograms = {}
         if self.kv_cache_metrics_enabled:
-            kv_cache_residency_buckets = histogram_buckets(
-                "kv_cache_residency", overrides=custom_buckets
-            )
-
-            histogram_kv_block_lifetime = self._histogram_cls(
-                name="vllm:kv_block_lifetime_seconds",
-                documentation=(
-                    "Histogram of KV cache block lifetime from allocation to eviction. "
-                    "Sampled metrics (controlled by --kv-cache-metrics-sample)."
+            buckets = histogram_buckets("kv_cache_residency", overrides=custom_buckets)
+            histograms = {
+                "lifetime": (
+                    self._histogram_cls(
+                        name="vllm:kv_slab_lifetime_seconds",
+                        documentation=(
+                            "Slab lifetime from allocation to reclamation. Sampled "
+                            "using --kv-cache-metrics-sample."
+                        ),
+                        buckets=buckets,
+                        labelnames=labelnames,
+                    ),
+                    self._histogram_cls(
+                        name="vllm:kv_block_lifetime_seconds",
+                        documentation=(
+                            "DEPRECATED: use vllm:kv_slab_lifetime_seconds. Slab "
+                            "lifetime from allocation to reclamation. Sampled using "
+                            "--kv-cache-metrics-sample."
+                        ),
+                        buckets=buckets,
+                        labelnames=labelnames,
+                    ),
                 ),
-                buckets=kv_cache_residency_buckets,
-                labelnames=labelnames,
-            )
-            self.histogram_kv_block_lifetime = create_metric_per_engine(
-                histogram_kv_block_lifetime, per_engine_labelvalues
-            )
-
-            histogram_kv_block_idle_before_evict = self._histogram_cls(
-                name="vllm:kv_block_idle_before_evict_seconds",
-                documentation=(
-                    "Histogram of idle time before KV cache block eviction. "
-                    "Sampled metrics (controlled by --kv-cache-metrics-sample)."
+                "idle_before_evict": (
+                    self._histogram_cls(
+                        name="vllm:kv_slab_idle_before_evict_seconds",
+                        documentation=(
+                            "Idle time before slab reclamation. Sampled using "
+                            "--kv-cache-metrics-sample."
+                        ),
+                        buckets=buckets,
+                        labelnames=labelnames,
+                    ),
+                    self._histogram_cls(
+                        name="vllm:kv_block_idle_before_evict_seconds",
+                        documentation=(
+                            "DEPRECATED: use vllm:kv_slab_idle_before_evict_seconds. "
+                            "Idle time before slab reclamation. Sampled using "
+                            "--kv-cache-metrics-sample."
+                        ),
+                        buckets=buckets,
+                        labelnames=labelnames,
+                    ),
                 ),
-                buckets=kv_cache_residency_buckets,
-                labelnames=labelnames,
-            )
-            self.histogram_kv_block_idle_before_evict = create_metric_per_engine(
-                histogram_kv_block_idle_before_evict, per_engine_labelvalues
-            )
-
-            histogram_kv_block_reuse_gap = self._histogram_cls(
-                name="vllm:kv_block_reuse_gap_seconds",
-                documentation=(
-                    "Histogram of time gaps between consecutive KV cache block "
-                    "accesses. Only the most recent accesses are recorded "
-                    "(ring buffer). Sampled metrics (controlled by "
-                    "--kv-cache-metrics-sample)."
+                "reuse_gap": (
+                    self._histogram_cls(
+                        name="vllm:kv_slab_reuse_gap_seconds",
+                        documentation=(
+                            "Time between distinct slab accesses. Sampled using "
+                            "--kv-cache-metrics-sample."
+                        ),
+                        buckets=buckets,
+                        labelnames=labelnames,
+                    ),
+                    self._histogram_cls(
+                        name="vllm:kv_block_reuse_gap_seconds",
+                        documentation=(
+                            "DEPRECATED: use vllm:kv_slab_reuse_gap_seconds. Time "
+                            "between distinct slab accesses. Sampled using "
+                            "--kv-cache-metrics-sample."
+                        ),
+                        buckets=buckets,
+                        labelnames=labelnames,
+                    ),
                 ),
-                buckets=kv_cache_residency_buckets,
-                labelnames=labelnames,
-            )
-            self.histogram_kv_block_reuse_gap = create_metric_per_engine(
-                histogram_kv_block_reuse_gap, per_engine_labelvalues
-            )
-        else:
-            self.histogram_kv_block_lifetime = {}
-            self.histogram_kv_block_idle_before_evict = {}
-            self.histogram_kv_block_reuse_gap = {}
+            }
+            self.kv_cache_residency_histograms = {
+                suffix: [
+                    create_metric_per_engine(h, per_engine_labelvalues) for h in pair
+                ]
+                for suffix, pair in histograms.items()
+            }
 
         #
         # LoRA metrics
@@ -1132,7 +1160,11 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         name, documentation = None, None
         if type == "cache_config":
             name = "vllm:cache_config_info"
-            documentation = "Information of the LLMEngine CacheConfig"
+            documentation = (
+                "Information of the LLMEngine CacheConfig. num_gpu_blocks is a "
+                "deprecated alias for num_gpu_slabs; use kv_cache_size_tokens "
+                "for token capacity."
+            )
         assert name is not None, f"Unknown metrics info type {type}"
 
         # Info type metrics are syntactic sugar for a gauge permanently set to 1
@@ -1228,15 +1260,15 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 self.kv_cache_metrics_enabled
                 and scheduler_stats.kv_cache_eviction_events
             ):
-                lifetime_hist = self.histogram_kv_block_lifetime[engine_idx]
-                idle_hist = self.histogram_kv_block_idle_before_evict[engine_idx]
-                reuse_hist = self.histogram_kv_block_reuse_gap[engine_idx]
-
                 for event in scheduler_stats.kv_cache_eviction_events:
-                    lifetime_hist.observe(event.lifetime_seconds)
-                    idle_hist.observe(event.idle_seconds)
-                    for gap in event.reuse_gaps_seconds:
-                        reuse_hist.observe(gap)
+                    for suffix, values in (
+                        ("lifetime", (event.lifetime_seconds,)),
+                        ("idle_before_evict", (event.idle_seconds,)),
+                        ("reuse_gap", event.reuse_gaps_seconds),
+                    ):
+                        for histogram in self.kv_cache_residency_histograms[suffix]:
+                            for value in values:
+                                histogram[engine_idx].observe(value)
 
             if self.gauge_lora_info is not None:
                 running_lora_adapters = ",".join(

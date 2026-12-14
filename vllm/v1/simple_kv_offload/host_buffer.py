@@ -73,3 +73,18 @@ def alloc_host_buffer(nbytes: int, hugepage_size: int | None = None) -> torch.Te
             f"{e}. The container's memory or hugetlb limit is too small."
         ) from e
     return torch.frombuffer(buf, dtype=torch.int8)
+
+
+def host_block_views(
+    blocks: torch.Tensor, gpu_caches: dict[str, torch.Tensor], group_ids: list[int]
+) -> dict[str, torch.Tensor]:
+    """View `blocks`, one host block a row, as each GPU region `[num_blocks,
+    block]` of KV cache group `group_ids[i]`. A host block holds one block of
+    one group, its regions side by side."""
+    ends: dict[int, int] = {}
+    views = {}
+    for (name, cache), group_id in zip(gpu_caches.items(), group_ids):
+        start = ends.get(group_id, 0)
+        ends[group_id] = start + cache[0].nbytes
+        views[name] = blocks[:, start : ends[group_id]]
+    return views

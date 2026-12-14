@@ -78,7 +78,7 @@ def _event_scheduler(*, ranks=1, enabled=True, limit=16):
         BlockIdentityCodec(UMBPNamespace("event-residency")),
         RankTopology(tp_size=ranks),
     )
-    scheduler.bind_gpu_block_pool(BlockPool(8, True, 16))
+    scheduler.bind_gpu_block_pools((BlockPool(8, True, 16),))
     return scheduler, handle
 
 
@@ -260,11 +260,11 @@ def test_store_quorum_rechecks_eviction_from_an_earlier_step():
 
         complete_store(scheduler, metadata.store_event)
         assert scheduler.take_events() == []
-        assert scheduler._gpu_block_pool.blocks[1].ref_cnt == 1
+        assert scheduler._gpu_block_pools[0].blocks[1].ref_cnt == 1
         handle.hits[keys[0]] = False
         complete_store(scheduler, metadata.store_event)
 
-        assert scheduler._gpu_block_pool.blocks[1].ref_cnt == 0
+        assert scheduler._gpu_block_pools[0].blocks[1].ref_cnt == 0
         assert scheduler.take_events() + _finish_event_checks(scheduler) == []
         assert scheduler._event_objects == {}
     finally:
@@ -319,7 +319,7 @@ def test_failed_or_reset_residency_check_cannot_publish_block_stored(
         complete_store(scheduler, metadata.store_event, workers=ranks)
 
         # Transfer pins are released when the store completes, before residency.
-        assert scheduler._gpu_block_pool.blocks[1].ref_cnt == 0
+        assert scheduler._gpu_block_pools[0].blocks[1].ref_cnt == 0
         [future] = futures
         if failure == "exception":
             future.set_exception(RuntimeError("injected residency failure"))
@@ -339,7 +339,7 @@ def test_failed_or_reset_residency_check_cannot_publish_block_stored(
         assert scheduler._pending_event_objects == {}
         assert not scheduler.has_pending_push_work()
         assert len(futures) == 1
-        assert scheduler._gpu_block_pool.blocks[1].ref_cnt == 0
+        assert scheduler._gpu_block_pools[0].blocks[1].ref_cnt == 0
         if failure == "reset":
             # A store after reset publishes only from its own residency check.
             metadata = _schedule_store(scheduler)

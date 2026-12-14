@@ -3590,15 +3590,12 @@ def test_query_norm_matches_stock(batch):
     assert mismatched == 0
 
 
-def test_fused_indexer_reservation_bounds(monkeypatch):
+def test_fused_indexer_reservation_bounds():
     """The fused indexer's TP logits are reserved (at construction) only where the
     fused indexer can run every prepared shape as far as is known before the KV
     cache exists (static_unsupported: top-k, rows and q), sized by the longest
-    context the KV cache holds when its size is already known (kv_cache_blocks)."""
-    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa import (
-        indexer,
-        prepared,
-    )
+    context the indexer cache holds when known (blocks)."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa import indexer
     from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 
     if not mqa_logits_use_mx_scales():
@@ -3613,18 +3610,6 @@ def test_fused_indexer_reservation_bounds(monkeypatch):
         reason = indexer.static_unsupported(layer, 64, 1)
         assert reason is not None and "top-k" in reason
     layer.topk_tokens = 2048
-
-    import vllm.config
-
-    cache = SimpleNamespace(num_gpu_blocks=None, num_gpu_blocks_override=None)
-    cache.block_size = 2048
-    config = SimpleNamespace(cache_config=cache)
-    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
-    assert prepared.kv_cache_blocks() is None
-    cache.num_gpu_blocks_override = 10
-    assert prepared.kv_cache_blocks() == 10 * 2048 // 64
-    cache.num_gpu_blocks = 3
-    assert prepared.kv_cache_blocks() == 3 * 2048 // 64
 
     dev = torch.device("cuda", torch.accelerator.current_device_index())
     for blocks, context in ((None, 1 << 20), (96, 96 * 64)):

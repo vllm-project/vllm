@@ -747,14 +747,13 @@ def _metric(server: RemoteOpenAIServer, name: str) -> list[Any]:
     ]
 
 
-def _block_size(server: RemoteOpenAIServer) -> int:
-    # Hybrid models pad the attention block to the recurrent-state page, so the
-    # effective size is only known once the server has started.
+def _mamba_block_size(server: RemoteOpenAIServer) -> int:
+    # The engine sizes a hybrid model's recurrent-state blocks at startup.
     sizes = {
-        int(sample.labels["block_size"])
+        int(sample.labels["mamba_block_size"])
         for sample in _metric(server, "vllm:cache_config_info")
     }
-    assert len(sizes) == 1, f"expected one cache block size, got {sizes}"
+    assert len(sizes) == 1, f"expected one Mamba block size, got {sizes}"
     return sizes.pop()
 
 
@@ -762,7 +761,7 @@ def _prompt_lengths(arch: ArchCase, server: RemoteOpenAIServer) -> list[int]:
     # Hybrid chunks end on cache-block boundaries; attention-only chunks end on
     # the prefill budget, so the last token is computed on its own either way.
     if arch.hybrid:
-        unit, counts = _block_size(server), ALIGNED_BLOCKS
+        unit, counts = _mamba_block_size(server), ALIGNED_BLOCKS
     else:
         unit, counts = PREFILL_CHUNK, ALIGNED_CHUNKS
     aligned = [

@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
 
+from vllm.distributed.kv_events import AllBlocksCleared, KVCacheEvent
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockDemand, BlockPool, BlockSelection, SlabPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -12,7 +16,6 @@ from vllm.v1.core.kv_cache_utils import (
     partial_hash_hits_enabled,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
-    CrossAttentionManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -20,10 +23,21 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    PrefixLookupGroup,
     get_reusable_prefix_length,
-    prefix_lookup_groups,
 )
 from vllm.v1.request import Request
+
+
+@dataclass(slots=True)
+class StepPlan:
+    """A request's allocation step counted per device group."""
+
+    request: Request
+    hits: tuple[Sequence[KVCacheBlock], ...]
+    # Token counts the groups were counted for.
+    counts: dict[str, Any]
+    groups: dict[BlockPool, BlockDemand]
 
 
 def _validate_prefix_cache_retention_interval(
@@ -108,6 +122,7 @@ class KVCacheCoordinator(ABC):
         num_hash_lookahead_tokens: int = 0,
     ):
         self.kv_cache_config = kv_cache_config
+        self.max_model_len = max_model_len
         # The scheduling granularity (LCM of all group block sizes), must be a multiple
         # of the hash_block_size and the block size of each group.
         assert scheduler_block_size % hash_block_size == 0 and all(
@@ -124,21 +139,38 @@ class KVCacheCoordinator(ABC):
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
 
-        self.block_pool = BlockPool(
-            num_gpu_blocks=kv_cache_config.num_blocks,
-            enable_caching=enable_caching,
-            hash_block_size=hash_block_size,
-            enable_kv_cache_events=enable_kv_cache_events,
-            metrics_collector=metrics_collector,
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-        )
-
+        # hash_block_size: the block size used to compute block hashes.
+        # The actual block size usually equals hash_block_size, but in cases where
+        # different KV cache groups have different block sizes, the actual block size
+        # can be a multiple of hash_block_size.
+        self.hash_block_size = hash_block_size
+        self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
+        self.enable_kv_cache_events = enable_kv_cache_events
+        # Every group's block pool takes its slabs from, and publishes its events
+        # to, these.
+        self.slab_pool = SlabPool(kv_cache_config.num_blocks)
+        self.kv_event_queue: list[KVCacheEvent] = []
+        groups = kv_cache_config.kv_cache_groups
         self.single_type_managers = tuple(
             create_single_type_manager(
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
+                block_pool=BlockPool(
+                    kv_cache_config.num_blocks,
+                    enable_caching,
+                    hash_block_size,
+                    enable_kv_cache_events,
+                    metrics_collector,
+                    num_hash_lookahead_tokens,
+                    slab_pool=self.slab_pool,
+                    kv_event_queue=self.kv_event_queue,
+                    blocks_per_slab=kv_cache_group.blocks_per_slab,
+                    # Packed groups fill the free blocks of their slabs first.
+                    slab_sharing_preference="shared"
+                    if kv_cache_group.manager_cls.packs_slabs
+                    else kv_cache_config.slab_sharing_preference,
+                ),
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
@@ -146,188 +178,248 @@ class KVCacheCoordinator(ABC):
                 needs_kv_cache_zeroing=self.kv_cache_config.needs_kv_cache_zeroing,
                 retention_interval=self.retention_interval,
             )
-            for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
+            for i, kv_cache_group in enumerate(groups)
         )
+        self.device_managers = tuple(
+            m
+            for m, group in zip(self.single_type_managers, groups)
+            if not group.host_resident
+        )
+        # Held slabs can satisfy only their owner. Leave each other group
+        # enough capacity for one request before taking optional slabs.
+        if len(self.device_managers) > 1:
+            for m in self.device_managers:
+                peak = m.max_admission_blocks_per_request or cdiv(
+                    max_model_len, m.block_size
+                )
+                m.block_pool.slab_reserve = m.block_pool.slabs_to_cover(
+                    peak, free_blocks=0
+                )
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
 
-    def get_num_blocks_to_allocate(
+    def get_remaining_blocks(
+        self, request: Request, num_tokens: int, main_end: int
+    ) -> Counter[int]:
+        """Blocks per group id an admitted request still takes to hold
+        `num_tokens` tokens."""
+        computed = request.num_computed_tokens
+        return Counter(
+            {
+                m.kv_cache_group_id: m.get_num_blocks_to_reserve(
+                    request,
+                    (),
+                    total_computed_tokens=computed,
+                    num_local_computed_tokens=computed,
+                    num_tokens_main_model=main_end,
+                    num_tokens=num_tokens,
+                )
+                for m in self.device_managers
+            }
+        )
+
+    def get_num_slabs(self, blocks: Mapping[int, int]) -> int:
+        """Free slabs `blocks` more blocks per group id take beyond the free
+        blocks of held slabs."""
+        return sum(
+            m.block_pool.slabs_to_cover(blocks.get(m.kv_cache_group_id, 0))
+            for m in self.device_managers
+        )
+
+    def plan_step(
         self,
-        request_id: str,
-        num_tokens: int,
-        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
-        num_encoder_tokens: int,
+        request: Request,
+        hits: tuple[Sequence[KVCacheBlock], ...],
+        **counts: Any,
+    ) -> StepPlan | None:
+        """Plan each device group's allocation unless a hit must wait."""
+        groups = {}
+        for m in self.device_managers:
+            demand = m.get_block_demand(request, hits[m.kv_cache_group_id], counts)
+            if demand is None:
+                return None
+            groups[m.block_pool] = demand
+        return StepPlan(request, hits, counts, groups)
+
+    def get_full_blocks(
+        self, plan: StepPlan, full_num_tokens: int
+    ) -> dict[BlockPool, int]:
+        """Blocks needed for full-sequence admission, including this step's peak."""
+        step_end = plan.counts["num_tokens_main_model"]
+        lookahead = plan.counts["num_tokens"] - step_end
+        counts: dict[str, Any] = {
+            **plan.counts,
+            "step_end": step_end,
+            "num_tokens_main_model": full_num_tokens,
+            "num_tokens": min(full_num_tokens + lookahead, self.max_model_len),
+        }
+        full = {}
+        for m in self.device_managers:
+            demand = plan.groups[m.block_pool]
+            peak = m.get_num_blocks_to_reserve(plan.request, demand.hits, **counts)
+            full[m.block_pool] = max(peak, demand.num_blocks)
+        return full
+
+    def fits_alone(
+        self,
+        request: Request,
+        hits: tuple[Sequence[KVCacheBlock], ...],
+        num_hit_tokens: int,
+        num_lookahead_tokens: int = 0,
+    ) -> bool:
+        """Whether the request could hold its whole sequence from these hits
+        with the pool to itself. A cached block holds its whole slab, so a hit
+        spread over many slabs can take more than recomputing it."""
+        if self.defers_hit(request.request_id, hits, num_hit_tokens):
+            # The hit waits a step for its blocks rather than being shortened.
+            return True
+        counts: dict[str, Any] = {
+            "total_computed_tokens": num_hit_tokens,
+            "num_local_computed_tokens": num_hit_tokens,
+            "num_tokens_main_model": request.num_tokens,
+            "num_tokens": min(
+                request.num_tokens + num_lookahead_tokens, self.max_model_len
+            ),
+        }
+        groups = {}
+        for m in self.device_managers:
+            kept = m.keep_hits(
+                request.request_id, hits[m.kv_cache_group_id], num_hit_tokens
+            )
+            num_blocks = m.get_num_blocks_to_reserve(request, kept, **counts)
+            groups[m.block_pool] = BlockDemand(num_blocks, kept)
+        return self.slab_pool.fits(groups, alone=True)
+
+    def find_cache_hit(
+        self, request: Request, max_cache_hit_length: int, num_lookahead_tokens: int = 0
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        """The longest cache hit the request could start from with the pool to
+        itself, or the longest hit if none, not even recomputing, could."""
+
+        def find(max_length: int) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+            return self.find_longest_cache_hit(
+                request.block_hashes, max_length, request.num_tokens
+            )
+
+        hit = find(max_cache_hit_length)
+        if not hit[1] or self.fits_alone(request, *hit[:2], num_lookahead_tokens):
+            return hit
+        # Whole-block full-attention hits only add slabs as they grow. Other
+        # hits can drop slabs (e.g. a sliding window moves off a boundary),
+        # so try each shorter hit in descending order.
+        can_bisect = not self.enable_partial_hash_hits and all(
+            isinstance(m, FullAttentionManager) for m in self.device_managers
+        )
+        lo, hi = 0, hit[1] - 1
+        while lo <= hi:
+            bound = (lo + hi) // 2 if can_bisect else hi
+            probe = find(bound)
+            if self.fits_alone(request, *probe[:2], num_lookahead_tokens):
+                hit, lo = probe, bound + 1
+            else:
+                hi = probe[1] - 1
+        return hit
+
+    def allocate(
+        self,
+        plan: StepPlan,
+        keep_free: int,
+        reserved: Mapping[int, int],
+        full_num_tokens: int | None = None,
+    ) -> list[BlockSelection] | None:
+        by_pool = (
+            {
+                m.block_pool: reserved.get(m.kv_cache_group_id, 0)
+                for m in self.device_managers
+            }
+            if reserved
+            else None
+        )
+        full = (
+            self.get_full_blocks(plan, full_num_tokens)
+            if full_num_tokens is not None
+            else None
+        )
+        return self.slab_pool.try_allocate(
+            plan.groups, keep_free=keep_free, reserved=by_pool, full=full
+        )
+
+    def get_growth_blocks(self, num_tokens: int) -> Counter[int]:
+        """Blocks per group a speculative step takes beyond those already held."""
+        return Counter(
+            {
+                m.kv_cache_group_id: blocks
+                for m in self.device_managers
+                if (blocks := m.get_growth_blocks(num_tokens))
+            }
+        )
+
+    def get_num_state_headroom_slabs(self, request_id: str, num_tokens: int) -> int:
+        """Whole slabs for the states of other requests to grow."""
+        return sum(
+            m.block_pool.slabs_to_cover(blocks, free_blocks=0)
+            for m in self.device_managers
+            if (blocks := m.get_state_headroom_blocks(request_id, num_tokens))
+        )
+
+    def post_process_allocation(
+        self,
+        request: Request,
+        selections: list[BlockSelection],
+        skip_zeroing_group_ids: tuple[int, ...],
+        *,
         total_computed_tokens: int,
         num_local_computed_tokens: int,
         num_tokens_main_model: int,
-        apply_admission_cap: bool = False,
-        prefill_end: int = 0,
-        num_prompt_tokens: int | None = None,
-    ) -> int:
-        """Get the number of device blocks needed to be allocated for the request.
-
-        Args:
-            request_id: The request ID.
-            num_tokens: The total number of tokens that need a slot (including
-                tokens that are already allocated).
-            new_computed_blocks: The new computed blocks just hitting the
-                prefix caching.
-            num_encoder_tokens: The number of encoder tokens for allocating
-                blocks for cross-attention.
-            total_computed_tokens: Include both local and external tokens.
-            num_local_computed_tokens: The number of local prefix-cache computed
-                tokens.
-            num_tokens_main_model: The number of tokens for the main model (aka target
-                model in spec decode). w/o spec decode, it is num_tokens;
-                with spec decode, it is num_tokens - num_lookahead_tokens.
-            apply_admission_cap: If True, apply the recycling-aware
-                per-request admission cap (SWA / chunked-local). Set only by
-                the full-sequence admission gate; per-step allocation must
-                leave it False so the predictor matches `allocate_new_blocks`.
-            prefill_end: The token index the request's prefill ends at, the
-                same value the scheduler splits chunks against.
-            num_prompt_tokens: Prompt token count of the request, used by Mamba
-                to select reusable prefill checkpoints.
-
-        Returns:
-            The number of blocks to allocate.
-
-        """
-        num_blocks_to_allocate = 0
-        for i, manager in enumerate(self.single_type_managers):
-            if isinstance(manager, CrossAttentionManager):
-                # For cross-attention, we issue a single static allocation
-                # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_encoder_tokens,
-                    [],
-                    0,
-                    0,
-                    num_encoder_tokens,
-                    apply_admission_cap=apply_admission_cap,
-                )
-            elif isinstance(manager, MambaManager):
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_tokens,
-                    new_computed_blocks[i],
-                    total_computed_tokens,
-                    num_local_computed_tokens,
-                    num_tokens_main_model,
-                    apply_admission_cap=apply_admission_cap,
-                    prefill_end=prefill_end,
-                    num_prompt_tokens=num_prompt_tokens,
-                    retention_interval=self.retention_interval,
-                )
-            else:
-                if apply_admission_cap:
-                    reservation = manager.get_num_blocks_to_reserve(
-                        request_id, num_tokens
-                    )
-                    if reservation is not None:
-                        num_blocks_to_allocate += reservation
-                        continue
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_tokens,
-                    new_computed_blocks[i],
-                    total_computed_tokens,
-                    num_local_computed_tokens,
-                    num_tokens_main_model,
-                    apply_admission_cap=apply_admission_cap,
-                    prefill_end=prefill_end,
-                )
-        return num_blocks_to_allocate
-
-    def allocate_new_computed_blocks(
-        self,
-        request_id: str,
-        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
-        num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
-        num_tokens_main_model: int,
-        skip_zeroing_group_ids: tuple[int, ...] = (),
-    ) -> None:
-        """Add the new computed blocks to the request. Optionally allocate new
-            blocks for external computed tokens (if any).
-
-        Args:
-            request_id: The request ID.
-            new_computed_blocks: The new computed blocks just hitting the
-                prefix cache.
-            num_local_computed_tokens: The number of local computed tokens.
-            num_external_computed_tokens: The number of external computed tokens.
-            num_tokens_main_model: The target-token end of this step.
-            skip_zeroing_group_ids: Groups whose external-token blocks are
-                written by an async load and must not be zeroed.
-
-        """
-        # A running request is already tracked in num_cached_block and won't
-        # have new prefix-cache hits, so this is a no-op for it.
-        if any(
-            request_id in manager.num_cached_block
-            for manager in self.single_type_managers
+        delay_cache_blocks: bool = False,
+    ) -> tuple[list[KVCacheBlock], ...]:
+        """Install claimed blocks and queue the step's copy and cache work."""
+        new_blocks = []
+        for i, (m, selection) in enumerate(
+            zip(self.single_type_managers, selections, strict=True)
         ):
-            assert all(len(blocks) == 0 for blocks in new_computed_blocks)
-            return
-
-        # Two-phase allocation (issue #33775): first touch every group's local
-        # cache-hit blocks, then allocate external blocks for every group. This
-        # ensures an earlier group's external `get_new_blocks` cannot evict a
-        # later group's not-yet-touched cache-hit blocks.
-        for i, manager in enumerate(self.single_type_managers):
-            manager.add_local_computed_blocks(
-                request_id,
-                new_computed_blocks[i],
-                num_local_computed_tokens,
-                num_external_computed_tokens,
-            )
-        if num_external_computed_tokens > 0:
-            for i, manager in enumerate(self.single_type_managers):
-                manager.allocate_external_computed_blocks(
-                    request_id,
-                    num_local_computed_tokens,
-                    num_external_computed_tokens,
-                    record_for_zeroing=i not in skip_zeroing_group_ids,
+            kept_hits, blocks = selection
+            # A step with neither hits nor new blocks only extends the table.
+            changed = bool(kept_hits or blocks)
+            if changed:
+                m.process_partial_hits(
+                    request,
+                    kept_hits,
+                    blocks,
+                    total_computed_tokens=total_computed_tokens,
+                    num_local_computed_tokens=num_local_computed_tokens,
                     num_tokens_main_model=num_tokens_main_model,
                 )
-
-    def allocate_new_blocks(
-        self,
-        request_id: str,
-        num_tokens: int,
-        num_tokens_main_model: int,
-        num_encoder_tokens: int = 0,
-    ) -> tuple[list[KVCacheBlock], ...]:
-        """Allocate new blocks for the request to give it at least `num_tokens`
-        token slots.
-
-        Args:
-            request_id: The request ID.
-            num_tokens: The total number of tokens that need a slot (including
-                tokens that are already allocated).
-            num_tokens_main_model: The number of tokens for the main model (aka target
-                model in spec decode). w/o spec decode, it is num_tokens;
-                with spec decode, it is num_tokens - num_lookahead_tokens.
-            num_encoder_tokens: The number of encoder tokens for allocating
-                blocks for cross-attention.
-
-        Returns:
-            The new allocated blocks.
-
-        """
-        return tuple(
-            manager.allocate_new_blocks(
-                request_id,
-                num_encoder_tokens
-                if isinstance(manager, CrossAttentionManager)
-                else num_tokens,
-                num_tokens_main_model,
+                m.record_blocks_for_zeroing(
+                    request,
+                    kept_hits,
+                    blocks,
+                    total_computed_tokens=total_computed_tokens,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_tokens_main_model=num_tokens_main_model,
+                    zero_external=i not in skip_zeroing_group_ids,
+                )
+            new_blocks.append(
+                m.update_block_table(
+                    request,
+                    kept_hits,
+                    blocks,
+                    total_computed_tokens=total_computed_tokens,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_tokens_main_model=num_tokens_main_model,
+                    delay_cache_blocks=delay_cache_blocks,
+                )
             )
-            for manager in self.single_type_managers
-        )
+            if changed:
+                m.prepare_checkpoint(
+                    request,
+                    blocks,
+                    total_computed_tokens=total_computed_tokens,
+                    num_tokens_main_model=num_tokens_main_model,
+                    delay_cache_blocks=delay_cache_blocks,
+                )
+        return tuple(new_blocks)
 
     def get_num_cacheable_tokens(self, num_computed_tokens: int) -> int:
         """Return the prefix eligible for hashing."""
@@ -345,7 +437,7 @@ class KVCacheCoordinator(ABC):
         """
         boundaries = replay_boundaries(
             request.num_prompt_tokens,
-            num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
         )
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
         for manager in self.single_type_managers:
@@ -372,15 +464,30 @@ class KVCacheCoordinator(ABC):
                 )
 
     def reset_prefix_cache(self) -> bool:
-        """Reset each manager's pool once."""
-        pools = dict.fromkeys(
-            manager.block_pool for manager in self.single_type_managers
-        )
-        if not all([pool.reset_prefix_cache() for pool in pools]):
+        """Reset the group caches and emit a single global reset event."""
+        if not all(
+            [
+                m.block_pool.reset_prefix_cache(emit_event=False)
+                for m in self.single_type_managers
+            ]
+        ):
             return False
         for manager in self.single_type_managers:
             manager.reset_prefix_cache()
+        if self.enable_kv_cache_events:
+            self.kv_event_queue.append(AllBlocksCleared())
         return True
+
+    def take_events(self) -> list[KVCacheEvent]:
+        """Take the KV cache events of every group's block pool."""
+        events = self.kv_event_queue[:]
+        self.kv_event_queue.clear()
+        return events
+
+    def evict_blocks(self, block_ids: Sequence[Iterable[int]]) -> None:
+        """Evict blocks from the prefix cache, given their IDs per group."""
+        for manager, group_block_ids in zip(self.single_type_managers, block_ids):
+            manager.block_pool.evict_blocks(group_block_ids)
 
     def free(self, request: Request) -> None:
         """Free the blocks for the request.
@@ -418,6 +525,7 @@ class KVCacheCoordinator(ABC):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
+        num_scheduled_tokens: int | None = None,
     ) -> None:
         """Remove the blocks that are no longer needed from `blocks` and replace
         the removed blocks with null_block.
@@ -429,11 +537,18 @@ class KVCacheCoordinator(ABC):
             num_prompt_tokens: Optional prompt length. R-SWA managers use this to
                 free gap blocks between the prefill tail and decode window; other
                 manager types ignore it.
+            num_scheduled_tokens: Computed-token prefix length including
+                in-flight tokens, for managers that free by the scheduled boundary.
 
         """
         for manager in self.single_type_managers:
             manager.remove_skipped_blocks(
-                request_id, processed_computed_tokens, num_prompt_tokens
+                request_id,
+                num_scheduled_tokens
+                if num_scheduled_tokens is not None
+                and manager.frees_by_scheduled_tokens
+                else processed_computed_tokens,
+                num_prompt_tokens,
             )
 
     def get_blocks(self, request_id: str) -> tuple[list[KVCacheBlock], ...]:
@@ -474,17 +589,19 @@ class KVCacheCoordinator(ABC):
         )
 
     def new_step_starts(self) -> None:
-        """Notify each pool and manager that a new step is starting."""
-        self.block_pool.new_step_starts()
+        """Notify each manager that a new step is starting."""
         for manager in self.single_type_managers:
             manager.new_step_starts()
 
     def defers_hit(
-        self, new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
+        self,
+        request_id: str,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_computed_tokens: int,
     ) -> bool:
-        """Whether any group must wait a step to take this hit."""
+        """Whether any group must wait a step to read a kept block."""
         return any(
-            manager.defers_hit(blocks)
+            manager.defers_hit(request_id, blocks, num_computed_tokens)
             for manager, blocks in zip(
                 self.single_type_managers, new_computed_blocks, strict=True
             )
@@ -590,7 +707,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             block_hashes=block_hashes,
             max_length=max_cache_hit_length,
             kv_cache_group_ids=[0],
-            block_pool=self.block_pool,
+            block_pool=self.single_type_managers[0].block_pool,
             block_size=self.group_block_size,
             manager_config=self.manager_config,
             alignment_tokens=self.block_size,
@@ -632,11 +749,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
-        # hash_block_size: the block size used to compute block hashes.
-        # The actual block size usually equals hash_block_size, but in cases where
-        # different KV cache groups have different block sizes, the actual block size
-        # can be a multiple of hash_block_size.
-        self.hash_block_size = hash_block_size
         self.dcp_world_size = dcp_world_size
         # Only groups that participate in prefix caching must satisfy the
         # divisibility constraint; groups that opt out (e.g. circular buffers
@@ -670,6 +782,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # block instead.
         self.enable_partial_hash_hits = (
             allow_partial_hash_hits
+            and kv_cache_config.cache_hit_alignment_tokens in (None, hash_block_size)
             and partial_hash_hits_enabled(
                 kv_cache_config.kv_cache_groups,
                 hash_block_size,
@@ -700,7 +813,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # per-request scratch and never take part in hit lookup; their slot in
         # the per-group hit tuple stays empty.
         groups = self.kv_cache_config.kv_cache_groups
-        self.attention_groups = prefix_lookup_groups(groups)
+        self.attention_groups = [
+            PrefixLookupGroup(group.manager_config, group.block_size, [i])
+            for i, group in enumerate(groups)
+            if group.prefix_cacheable
+        ]
 
         assert self.attention_groups, (
             "HybridKVCacheCoordinator requires at least one cacheable group."
@@ -826,8 +943,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 if hit_length % group_block_size != 0
                 else None
             )
-            block_pool = manager.block_pool
             for group_id in group.group_ids:
+                block_pool = self.single_type_managers[group_id].block_pool
                 if (blks := hit_blocks_by_group[group_id]) is not None:
                     del blks[num_blocks:]
                     if (
@@ -905,8 +1022,18 @@ def get_kv_cache_coordinator(
     num_hash_lookahead_tokens: int = 0,
     allow_partial_hash_hits: bool = True,
 ) -> KVCacheCoordinator:
+    no_cache_cls = KVCacheCoordinatorNoPrefixCache
+    hybrid_cls = HybridKVCacheCoordinator
+    if kv_cache_config.hisparse_host_num_blocks is not None:
+        from vllm.v1.hisparse.coordinator import (
+            HiSparseHybridKVCacheCoordinator,
+            HiSparseKVCacheCoordinatorNoPrefixCache,
+        )
+
+        no_cache_cls = HiSparseKVCacheCoordinatorNoPrefixCache
+        hybrid_cls = HiSparseHybridKVCacheCoordinator
     if not enable_caching:
-        return KVCacheCoordinatorNoPrefixCache(
+        return no_cache_cls(
             kv_cache_config,
             max_model_len,
             max_in_flight_tokens,
@@ -930,7 +1057,7 @@ def get_kv_cache_coordinator(
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
-    return HybridKVCacheCoordinator(
+    return hybrid_cls(
         kv_cache_config,
         max_model_len,
         max_in_flight_tokens,

@@ -1106,19 +1106,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         self, meta: MooncakeXferMetadata
     ) -> tuple[str | None, list[TransferRegion], list[TransferRegion]]:
         """Prepare this peer's regions and say why they cannot describe a read."""
-        if (
-            meta.physical_blocks_per_logical
-            != self._physical_blocks_per_logical_kv_block
-        ):
-            return (
-                (
-                    "Mooncake pull requires matching physical_blocks_per_logical on "
-                    f"producer ({meta.physical_blocks_per_logical}) and decoder "
-                    f"({self._physical_blocks_per_logical_kv_block})."
-                ),
-                [],
-                [],
-            )
         if _pp_mismatch_hides_packed_layers(
             self.pp_size,
             meta.remote_pp_size,
@@ -1195,7 +1182,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             src_regions=producer_regions,
             dst_regions=consumer_regions,
             group_specs=self.kv_cache_config.transfer_groups,
-            blocks_per_logical=meta.physical_blocks_per_logical,
             plan=plan,
         )
         return local_ptrs, remote_ptrs, lengths, err_reqs, err_msg

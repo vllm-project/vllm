@@ -2,19 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Callable, Sequence
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.block_pool import BlockPool, free_blocks
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
+from vllm.v1.core.sched.admission import AdmissionPolicy
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
@@ -145,8 +148,10 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        num_lookahead_tokens: int = 0,
     ) -> None:
         self.max_model_len = max_model_len
+        self.num_lookahead_tokens = num_lookahead_tokens
         # When unset, fall back to `max_model_len` so the recycling-aware cap
         # collapses to the prior (uncapped) admission behavior. The scheduler
         # always supplies the real value at runtime.
@@ -186,9 +191,7 @@ class KVCacheManager:
                 if isinstance(manager, MambaManager):
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
-        self.block_pool = self.coordinator.block_pool
-        # Called when an allocation is short; returns True only if it can now proceed.
-        self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
+        self.slab_pool = self.coordinator.slab_pool
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -203,6 +206,14 @@ class KVCacheManager:
             if isinstance(manager, FullAttentionManager)
             and manager.block_size == hash_block_size
         ]
+        self.prefill_chunk_alignment = next(
+            (
+                manager.group_block_size
+                for manager in self.coordinator.single_type_managers
+                if isinstance(manager, MambaManager)
+            ),
+            scheduler_block_size,
+        )
         # Alignment of the prefix-cached Mamba states, or None without one.
         self.state_checkpoint_alignment = next(
             (
@@ -213,10 +224,10 @@ class KVCacheManager:
             None,
         )
 
-        # Watermark: minimum number of KV cache blocks to keep free when
+        # Watermark: minimum number of KV cache slabs to keep free when
         # admitting waiting/preempted requests, to avoid frequent preemptions.
         assert watermark >= 0.0, "watermark must be non-negative"
-        self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
+        self.admission = AdmissionPolicy(int(watermark * kv_cache_config.num_blocks))
         self.kv_cache_event_metadata = tuple(
             (
                 get_kv_cache_kind(
@@ -237,6 +248,12 @@ class KVCacheManager:
         )
 
     @property
+    def block_pool(self) -> BlockPool:
+        """The block pool of a model with one KV cache group."""
+        (manager,) = self.coordinator.single_type_managers
+        return manager.block_pool
+
+    @property
     def usage(self) -> float:
         """Get the KV cache usage.
 
@@ -244,7 +261,24 @@ class KVCacheManager:
             The KV cache usage (between 0.0 and 1.0).
 
         """
-        return self.block_pool.get_usage()
+        return self.slab_pool.get_usage()
+
+    def get_num_free_slabs(self, reserved: Mapping[int, int] | None = None) -> int:
+        """Free slabs, including those that keep cached blocks, left once the
+        `reserved` blocks per group id are held."""
+        num_free_slabs = self.slab_pool.get_num_free_slabs()
+        return num_free_slabs - self.coordinator.get_num_slabs(reserved or {})
+
+    def get_growth_blocks(self, num_tokens: int) -> Counter[int]:
+        """Blocks per group id a running request takes to grow by `num_tokens`."""
+        return self.coordinator.get_growth_blocks(num_tokens)
+
+    def get_remaining_blocks(
+        self, request: Request, num_tokens: int, main_end: int
+    ) -> Counter[int]:
+        """Blocks per group id an admitted request still takes to hold
+        `num_tokens` tokens."""
+        return self.coordinator.get_remaining_blocks(request, num_tokens, main_end)
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -292,13 +326,17 @@ class KVCacheManager:
             request
         ):
             return num_tokens
-        block_size = self.block_pool.hash_block_size
+        block_size = self.coordinator.hash_block_size
         block_hashes = request.block_hashes
         # The last token is always recomputed.
         max_blocks = min(len(block_hashes), (request.num_tokens - 1) // block_size)
         num_blocks = num_tokens // block_size
-        while num_blocks < max_blocks and self.block_pool.get_cached_block(
-            block_hashes[num_blocks], self.prefix_probe_group_ids
+        managers = self.coordinator.single_type_managers
+        while num_blocks < max_blocks and all(
+            managers[group_id].block_pool.get_cached_block(
+                block_hashes[num_blocks], [group_id]
+            )
+            for group_id in self.prefix_probe_group_ids
         ):
             num_blocks += 1
         return num_blocks * block_size
@@ -352,8 +390,8 @@ class KVCacheManager:
         # could slightly improve performance in the future.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
         computed_blocks, num_new_computed_tokens, num_uncached = (
-            self.coordinator.find_longest_cache_hit(
-                request.block_hashes, max_cache_hit_length, request.num_tokens
+            self.coordinator.find_cache_hit(
+                request, max_cache_hit_length, self.num_lookahead_tokens
             )
         )
 
@@ -416,13 +454,15 @@ class KVCacheManager:
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
-        if any(hit > per_group_hits[fa_group_id] for hit in per_group_hits):
+        num_local = per_group_hits[fa_group_id]
+        if any(hit > num_local for hit in per_group_hits) or not coordinator.fits_alone(
+            request, computed, num_local, self.num_lookahead_tokens
+        ):
             # A lagging group hit deeper than full attention means its
             # full-attention blocks were evicted; use the reconciled boundary
-            # that every group agrees on.
+            # that every group agrees on, also when the hit cannot fit.
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
-        num_local = per_group_hits[fa_group_id]
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
@@ -438,7 +478,7 @@ class KVCacheManager:
         delay_cache_blocks: bool = False,
         num_encoder_tokens: int = 0,
         full_sequence_must_fit: bool = False,
-        reserved_blocks: int = 0,
+        reserved_blocks: Mapping[int, int] | None = None,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ) -> KVCacheBlocks | None:
@@ -466,9 +506,9 @@ class KVCacheManager:
                 free blocks to hold the full sequence, accounting for prefix cache hits
                 and sliding window. Used as an admission gate to prevent over-admitting
                 requests when chunked prefill would otherwise only check the first chunk
-            reserved_blocks: Number of free blocks that must be left available for
-                other in-flight sequences to complete. The actual allocation is only
-                made if it fits within (free blocks - reserved_blocks). Used to gate
+            reserved_blocks: Blocks per KV cache group id that must stay available
+                for other in-flight sequences to complete. The allocation is only
+                made if the free slabs still hold them afterwards. Used to gate
                 async KV-connector loads so their initial allocation cannot consume
                 blocks an already in-flight (prefilling) sequence is relying on.
             has_scheduled_reqs: Whether any requests are already scheduled to run
@@ -569,132 +609,67 @@ class KVCacheManager:
             self.max_model_len,
         )
 
-        watermark_blocks = 0
-        # The watermark is applied to waiting/preempted requests only, and only
-        # when there's at least one request already scheduled.
-        if has_scheduled_reqs and request.status in (
-            RequestStatus.WAITING,
-            RequestStatus.PREEMPTED,
-        ):
-            watermark_blocks = self.watermark_blocks
-
-        # Matches the scheduler's own prefill boundary: `num_tokens - 1`
-        # extends it to resumed requests replaying their output tokens.
-        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
-
-        full_sequence_shortfall = 0
-        if full_sequence_must_fit:
-            # First check whether the full request sequence fits.
-            full_num_tokens = min(request.num_tokens, self.max_model_len)
-
-            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
-                request_id=request.request_id,
-                num_tokens=full_num_tokens,
-                new_computed_blocks=new_computed_block_list,
-                num_encoder_tokens=num_encoder_tokens,
-                total_computed_tokens=total_computed_tokens,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_tokens_main_model=full_num_tokens,
-                apply_admission_cap=True,
-                prefill_end=prefill_end,
-                num_prompt_tokens=request.num_prompt_tokens,
-            )
-            required_blocks = num_blocks_to_allocate + watermark_blocks
-            full_sequence_shortfall = (
-                required_blocks - self.block_pool.get_num_free_blocks()
-            )
-            if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
-                return None
-
         num_tokens_main_model = total_computed_tokens + num_new_tokens
         num_tokens_need_slot = min(
             num_tokens_main_model + num_lookahead_tokens, self.max_model_len
         )
 
-        # Free the blocks that are skipped during the attention computation
-        # (e.g., tokens outside the sliding window).
-        # We can do this even if we cannot schedule this request due to
-        # insufficient free blocks.
-        # Should call this function before allocating new blocks to reduce
-        # the number of evicted blocks.
-        # Free on the processed-token basis: in-flight steps' attention windows
-        # still read blocks below the optimistic boundary, and rejected spec
-        # tokens can roll it back.
+        # Free blocks skipped by attention (e.g., outside the sliding window)
+        # before allocating new ones to reduce evictions. This is safe even if
+        # insufficient capacity prevents scheduling the request.
+        #
+        # Use the processed-token boundary. In-flight attention windows may still
+        # read earlier blocks, and rejected speculative tokens can roll back the
+        # optimistic boundary. Managers that opt in use the scheduled boundary.
         self.coordinator.remove_skipped_blocks(
             request.request_id,
             max(0, total_computed_tokens - request.num_in_flight_tokens),
             num_prompt_tokens=request.num_prompt_tokens,
+            num_scheduled_tokens=total_computed_tokens,
         )
 
-        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
-            request_id=request.request_id,
-            num_tokens=num_tokens_need_slot,
-            new_computed_blocks=new_computed_block_list,
-            num_encoder_tokens=num_encoder_tokens,
+        plan = self.coordinator.plan_step(
+            request,
+            new_computed_block_list,
             total_computed_tokens=num_local_computed_tokens
             + num_external_computed_tokens,
             num_local_computed_tokens=num_local_computed_tokens,
             num_tokens_main_model=num_tokens_main_model,
-            prefill_end=prefill_end,
-            num_prompt_tokens=request.num_prompt_tokens,
+            num_tokens=num_tokens_need_slot,
+            num_encoder_tokens=num_encoder_tokens,
+            delay_cache_blocks=delay_cache_blocks,
         )
-
-        # Keep `reserved_blocks` free for other in-flight sequences, and an
-        # additional watermark of headroom for waiting/preempted admissions.
-        available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = num_blocks_to_allocate + watermark_blocks
-        deficit = required_blocks - available_blocks
-        if full_sequence_shortfall > 0:
-            deficit = max(deficit, full_sequence_shortfall)
-        # Blocks taken by the hook could evict this request's untouched hits.
-        if deficit > 0 and (
-            self.reclaim_blocks is None
-            or any(new_computed_block_list)
-            or not self.reclaim_blocks(
-                request.request_id,
-                deficit,
-                available_blocks - watermark_blocks,
-            )
-        ):
+        if plan is None:
             return None
-
-        if (
-            new_computed_block_list is not self.empty_kv_cache_blocks.blocks
-            or num_external_computed_tokens > 0
-        ):
-            # Append the new computed blocks to the request blocks until now to
-            # avoid the case where the new blocks cannot be allocated.
-            self.coordinator.allocate_new_computed_blocks(
-                request_id=request.request_id,
-                new_computed_blocks=new_computed_block_list,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_external_computed_tokens=num_external_computed_tokens,
-                num_tokens_main_model=num_tokens_main_model,
-                skip_zeroing_group_ids=skip_zeroing_group_ids,
+        keep_free = 0
+        full_num_tokens = None
+        if request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+            keep_free = self.admission.get_margin(
+                self.coordinator, request.request_id, has_scheduled_reqs
             )
+            if full_sequence_must_fit:
+                full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-        new_blocks = self.coordinator.allocate_new_blocks(
-            request.request_id,
-            num_tokens_need_slot,
-            num_tokens_main_model,
-            num_encoder_tokens,
+        selections = self.coordinator.allocate(
+            plan, keep_free, reserved_blocks or {}, full_num_tokens
+        )
+        if selections is None:  # Allocation Failed
+            return None
+        new_blocks = self.coordinator.post_process_allocation(
+            request,
+            selections,
+            skip_zeroing_group_ids,
+            total_computed_tokens=num_local_computed_tokens
+            + num_external_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            delay_cache_blocks=delay_cache_blocks,
         )
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
         if delay_cache_blocks:
             return self.create_kv_cache_blocks(new_blocks)
-
-        for mgr in self.coordinator.single_type_managers:
-            if isinstance(mgr, MambaManager):
-                mgr.prepare_prefill_checkpoint(
-                    request=request,
-                    total_computed_tokens=num_local_computed_tokens
-                    + num_external_computed_tokens,
-                    num_tokens_main_model=num_tokens_main_model,
-                    prefill_end=prefill_end,
-                    retention_interval=self.coordinator.retention_interval,
-                )
 
         # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
         # + num_external_computed_tokens + num_new_tokens, but must exclude
@@ -754,14 +729,19 @@ class KVCacheManager:
         """
         return self.coordinator.pop_blocks_for_free(request)
 
-    def evict_blocks(self, block_ids: set[int]) -> None:
+    def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
+        """Free blocks popped by `pop_blocks_for_free`, the first evicted first."""
+        free_blocks(ordered_blocks)
+
+    def evict_blocks(self, block_ids: Sequence[Iterable[int]]) -> None:
         """Evict blocks from the prefix cache by their block IDs.
 
         Args:
-            block_ids: Set of block IDs to evict from cache.
+            block_ids: The IDs to evict from each KV cache group, whose block
+                IDs are its own.
 
         """
-        self.block_pool.evict_blocks(block_ids)
+        self.coordinator.evict_blocks(block_ids)
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
@@ -781,13 +761,13 @@ class KVCacheManager:
         return True
 
     def take_events(self) -> list[KVCacheEvent]:
-        """Take the KV cache events from the block pool.
+        """Take the KV cache events from the block pools.
 
         Returns:
             A list of KV cache events.
 
         """
-        events = self.block_pool.take_events()
+        events = self.coordinator.take_events()
         for event in events:
             if not isinstance(event, BlockStored):
                 continue
@@ -909,12 +889,11 @@ class KVCacheManager:
             truncated.append(list(group_blocks[:num_blocks]))
         return self.create_kv_cache_blocks(tuple(truncated))
 
-    def take_new_block_ids(self) -> list[int]:
-        """Drain and return new attention block IDs for zeroing."""
-        ids: list[int] = []
-        for mgr in self.coordinator.single_type_managers:
-            ids.extend(mgr.take_new_block_ids())
-        return ids
+    def take_new_block_ids(self) -> tuple[list[int], ...]:
+        """Drain and return new attention block IDs for zeroing, per group."""
+        return tuple(
+            mgr.take_new_block_ids() for mgr in self.coordinator.single_type_managers
+        )
 
     def record_blocks_for_zeroing(self, request_id: str, start_token: int) -> None:
         """Re-record the request's blocks from start_token onwards for
@@ -934,17 +913,16 @@ class KVCacheManager:
         self,
     ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
         """Drain pending copies and return their retained endpoints."""
-        pending_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
+        copies: list[KVCacheBlockCopy] = []
+        retained_blocks: list[KVCacheBlock] = []
         for mgr in self.coordinator.single_type_managers:
-            pending_copies.extend(mgr.take_pending_cow_copies())
-        copies = [
-            KVCacheBlockCopy(
-                src_block_id=source_block.block_id,
-                dst_block_id=cow_block.block_id,
-            )
-            for source_block, cow_block in pending_copies
-        ]
-        retained_blocks = [block for pair in pending_copies for block in pair]
+            for source_block, cow_block in mgr.take_pending_cow_copies():
+                copies.append(
+                    KVCacheBlockCopy(
+                        source_block.block_id, cow_block.block_id, mgr.kv_cache_group_id
+                    )
+                )
+                retained_blocks += (source_block, cow_block)
         return copies, retained_blocks
 
     def get_state_checkpoint_tokens(self, num_tokens: int) -> int:
@@ -956,7 +934,7 @@ class KVCacheManager:
             return 0
         return get_reusable_prefix_length(
             num_tokens,
-            num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+            num_hash_lookahead_tokens=self.coordinator.num_hash_lookahead_tokens,
             alignment_tokens=self.state_checkpoint_alignment,
         )
 
@@ -1033,6 +1011,13 @@ class KVCacheManager:
         """Notify the coordinator that a new step is starting."""
         self.coordinator.new_step_starts()
 
-    def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
-        """Whether any group must wait a step to take this prefix-cache hit."""
-        return self.coordinator.defers_hit(new_computed_blocks.blocks)
+    def defers_hit(
+        self,
+        request_id: str,
+        new_computed_blocks: KVCacheBlocks,
+        num_computed_tokens: int,
+    ) -> bool:
+        """Check same-step dependencies after accounting for external tokens."""
+        return self.coordinator.defers_hit(
+            request_id, new_computed_blocks.blocks, num_computed_tokens
+        )

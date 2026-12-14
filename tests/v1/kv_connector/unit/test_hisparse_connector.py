@@ -55,7 +55,7 @@ def test_cache_manager_binding_preserves_hisparse_and_legacy_pool_hooks(
     hisparse._vllm_config = SimpleNamespace(num_reprefillable_tokens=0)
     hisparse.connector_scheduler = HiSparseConnectorScheduler(async_speculative=False)
     legacy = object.__new__(ExampleConnector)
-    monkeypatch.setattr(legacy, "bind_gpu_block_pool", MagicMock())
+    monkeypatch.setattr(legacy, "bind_gpu_block_pools", MagicMock())
     connector = object.__new__(MultiConnector)
     connector._connectors = [hisparse, legacy]
     if nested:
@@ -69,8 +69,10 @@ def test_cache_manager_binding_preserves_hisparse_and_legacy_pool_hooks(
     connector.bind_kv_cache_manager(manager)
 
     assert hisparse.connector_scheduler.coordinator is get_hisparse_coordinator(manager)
-    assert isinstance(legacy.bind_gpu_block_pool, MagicMock)
-    legacy.bind_gpu_block_pool.assert_called_once_with(manager.block_pool)
+    assert isinstance(legacy.bind_gpu_block_pools, MagicMock)
+    legacy.bind_gpu_block_pools.assert_called_once_with(
+        tuple(m.block_pool for m in manager.coordinator.single_type_managers)
+    )
 
 
 @pytest.mark.parametrize(("use_mla", "layout"), [(True, "BLHNC"), (False, "BLNHC")])
@@ -151,7 +153,7 @@ def test_hisparse_host_residency_reported_as_hisparse_metrics():
     assert coordinator.host_manager is not None
     scheduler = HiSparseConnectorScheduler(async_speculative=False)
     scheduler.bind_coordinator(coordinator)
-    device = manager.block_pool
+    device = coordinator.gpu_pool
     host = coordinator.host_manager.block_pool
     request = create_requests(1, num_tokens=16)[0]
     for pool, birth in ((device, 1), (host, 2)):
@@ -159,11 +161,12 @@ def test_hisparse_host_residency_reported_as_hisparse_metrics():
             block = pool.get_new_blocks(1)[0]
             assert block.block_id == 1
             pool.cache_full_blocks(request, [block], 0, 1, 16, 0)
-    with patch("time.monotonic_ns", return_value=4_000_000_000):
-        host.free_blocks([host.blocks[1]])
-        host.evict_blocks({1})
-    with patch("time.monotonic_ns", return_value=6_000_000_000):
-        device.evict_blocks({1})
+    # Reclaim each pool's only usable slab to end its physical residency.
+    for pool, reuse in ((host, 4), (device, 6)):
+        with patch("time.monotonic_ns", return_value=reuse * 10**9):
+            pool.evict_blocks({1})
+            pool.free_blocks([pool.blocks[1]])
+            pool.get_new_blocks(1)
 
     assert collector.drain_events() == [KVCacheEvictionEvent(5.0, 5.0, ())]
     stats = scheduler.get_kv_connector_stats()

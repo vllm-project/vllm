@@ -32,9 +32,7 @@ from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
     TransferTopology,
-    check_compressed_kernel_split,
     get_current_attn_backends,
-    get_current_attn_backends_and_specs,
     sliding_window_transfer_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -108,7 +106,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
-from vllm.v1.worker.utils import select_common_block_size
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -694,32 +691,6 @@ class TransferRequest:
     dst_block_ids: list[list[int]]
 
 
-def _kernel_block_ids(
-    block_ids: list[list[int]],
-    group_specs: Sequence["KVCacheGroup"],
-    blocks_per_logical: int,
-) -> list[list[int]]:
-    """Expand logical block ids to the kernel blocks that serve them.
-
-    A logical block backed by several attention kernel blocks expands to all of
-    them; a Mamba state block is not split and keeps its logical id.
-    """
-    if blocks_per_logical == 1:
-        return block_ids
-
-    block_arange = np.arange(blocks_per_logical).reshape(1, -1)
-    return [
-        (
-            (np.array(group)[:, None] * blocks_per_logical + block_arange)
-            .reshape(-1)
-            .tolist()
-            if not issubclass(group_specs[index].manager_cls, MambaManager)
-            else group
-        )
-        for index, group in enumerate(block_ids)
-    ]
-
-
 def _drop_mamba_placeholders(
     block_ids: list[list[int]], group_specs: Sequence["KVCacheGroup"]
 ) -> list[list[int]]:
@@ -738,9 +709,8 @@ def _grouped_block_pairs(
     src_block_ids: list[list[int]],
     dst_block_ids: list[list[int]],
     group_specs: Sequence["KVCacheGroup"],
-    blocks_per_logical: int,
 ) -> tuple[list[list[int]], list[list[int]], str | None]:
-    """Trim both sides to the blocks this transfer covers, then expand them."""
+    """Trim both sides to the blocks this transfer covers."""
     src_groups = _drop_mamba_placeholders(src_block_ids, group_specs)
     dst_groups = _drop_mamba_placeholders(dst_block_ids, group_specs)
     trimmed_src: list[list[int]] = []
@@ -754,18 +724,13 @@ def _grouped_block_pairs(
             src_group = src_group[-len(dst_group) :] if dst_group else []
         trimmed_src.append(src_group)
         trimmed_dst.append(dst_group)
-    # Normalize before kernel expansion so _contiguous_runs can coalesce the
-    # resulting ascending kernel runs.
+    # Normalize so _contiguous_runs can coalesce ascending runs.
     for index, (src_group, dst_group) in enumerate(zip(trimmed_src, trimmed_dst)):
         if src_group:
             trimmed_src[index], trimmed_dst[index] = _normalize_paired_block_order(
                 src_group, dst_group
             )
-    return (
-        _kernel_block_ids(trimmed_src, group_specs, blocks_per_logical),
-        _kernel_block_ids(trimmed_dst, group_specs, blocks_per_logical),
-        None,
-    )
+    return trimmed_src, trimmed_dst, None
 
 
 def _region_mapped_pair(
@@ -801,7 +766,6 @@ def plan_transfer_descriptors(
     src_regions: Sequence[TransferRegion],
     dst_regions: Sequence[TransferRegion],
     group_specs: Sequence["KVCacheGroup"],
-    blocks_per_logical: int,
     plan: Callable[[TransferRegion, TransferRegion], tuple[bool, int, int, int]],
 ) -> tuple[
     NDArray[np.uint64],
@@ -822,7 +786,6 @@ def plan_transfer_descriptors(
         src_regions: Aligned regions of the side that holds the bytes.
         dst_regions: Aligned regions of the side that receives them.
         group_specs: KV cache groups of the local worker.
-        blocks_per_logical: Kernel blocks that serve one logical block.
         plan: Callback returning whether to transfer at all, the source byte
             offset, the destination byte offset and the copy length.
 
@@ -868,7 +831,6 @@ def plan_transfer_descriptors(
                 request.src_block_ids,
                 request.dst_block_ids,
                 group_specs,
-                blocks_per_logical,
             )
         else:
             # Region-mapped peers can hold a different number of groups; the
@@ -1000,9 +962,6 @@ class MooncakeXferMetadata(
     # peer did not send the field, so the run must not be promoted.
     registered_row_offsets: list[int] = msgspec.field(default_factory=list)
     remote_pp_size: int = 1
-    # Physical blocks per logical block, as this worker's cache packs them.
-    # Only a reader that plans the copy itself needs this.
-    physical_blocks_per_logical: int = 1
     # Whether the sending worker's KV cache is replicated across its TP ranks.
     # Only a reader that plans the copy itself needs this.
     producer_cache_replicated: bool = False
@@ -2617,8 +2576,6 @@ class MooncakeConnectorWorker:
         self.cache_config = vllm_config.cache_config
         self.kv_cache_config = kv_cache_config
         self.use_mla = self.model_config.use_mla
-        self._physical_blocks_per_logical_kv_block = 1
-        self._sync_block_size_with_kernel()
 
         self.attn_backends = get_current_attn_backends(vllm_config)
         logger.debug(
@@ -2650,34 +2607,6 @@ class MooncakeConnectorWorker:
         self._heartbeat_decoder = msgspec.msgpack.Decoder(MooncakeLeaseHeartbeat)
         if self._layerwise:
             self._init_layerwise_state()
-
-    def _sync_block_size_with_kernel(self) -> None:
-        # When speculative decoding (e.g. Eagle) is enabled, the main model
-        # and draft model may use different attention backends with different
-        # physical block sizes. Pick the common (smallest) block size so that
-        # KV-cache registration and transfer work correctly for both models.
-        backends = get_current_attn_backends(self.vllm_config)
-        backends, specs, layer_names = get_current_attn_backends_and_specs(
-            self.vllm_config, self.kv_cache_config, backends
-        )
-        kernel_block_size = select_common_block_size(
-            self.block_size, backends, specs, layer_names
-        )
-        check_compressed_kernel_split(
-            self.vllm_config, self.kv_cache_config, kernel_block_size
-        )
-        if self.block_size != kernel_block_size:
-            logger.info_once(
-                "User-specified logical block size (%s) does not match"
-                " physical kernel block size (%s). Using the latter.",
-                self.block_size,
-                kernel_block_size,
-            )
-            assert self.block_size > kernel_block_size
-            self._physical_blocks_per_logical_kv_block = (
-                self.block_size // kernel_block_size
-            )
-            self.block_size = kernel_block_size
 
     def __del__(self):
         # A constructor that raised before the ZeroMQ context existed still
@@ -3311,7 +3240,6 @@ class MooncakeConnectorWorker:
             src_regions=local_regions,
             dst_regions=remote_regions,
             group_specs=self.kv_cache_config.transfer_groups,
-            blocks_per_logical=self._physical_blocks_per_logical_kv_block,
             plan=lambda src, dst: self._get_sender_transfer_plan(
                 local_kv_block_len=src.kv_block_len,
                 remote_kv_block_len=dst.kv_block_len,
@@ -3322,37 +3250,14 @@ class MooncakeConnectorWorker:
         err_reqs.extend(plan_err_reqs)
         return src_ptrs, dst_ptrs, lengths, err_reqs, err_msg or plan_err_msg
 
-    def _logical_to_kernel_block_ids(
-        self, block_ids: list[list[int]]
-    ) -> list[list[int]]:
-        if self._layerwise:
-            return [
-                ids
-                if ratio == 1
-                else [
-                    block * ratio + offset for block in ids for offset in range(ratio)
-                ]
-                for ratio, ids in zip(self._kernel_block_ratios, block_ids)
-            ]
-        return _kernel_block_ids(
-            block_ids,
-            self.kv_cache_config.transfer_groups,
-            self._physical_blocks_per_logical_kv_block,
-        )
-
     def _validate_region_mapped_layout(
         self,
         meta: MooncakeXferMetadata,
         local: list[TransferRegion],
         remote: list[TransferRegion],
     ) -> str | None:
-        if (
-            self.pp_size != 1
-            or meta.remote_pp_size != 1
-            or self._physical_blocks_per_logical_kv_block != 1
-            or not self.use_mla
-        ):
-            return "Region-mapped imports require PP1 and unsplit MLA pages"
+        if self.pp_size != 1 or meta.remote_pp_size != 1 or not self.use_mla:
+            return "Region-mapped imports require PP1 and MLA pages"
         if len(local) != len(remote):
             return "Region-mapped imports require the same layers on both endpoints"
         for region in local + remote:
@@ -3388,20 +3293,13 @@ class MooncakeConnectorWorker:
     ) -> BlockRuns:
         local_block_ids_by_group = []
         remote_block_ids_by_group = []
-        # Normalize before kernel expansion so _contiguous_runs can
-        # coalesce the resulting ascending kernel runs.
+        # Normalize so _contiguous_runs can coalesce ascending runs.
         for local_group, remote_group in zip(local_blocks, remote_blocks):
             normalized_local, normalized_remote = _normalize_paired_block_order(
                 local_group, remote_group
             )
             local_block_ids_by_group.append(normalized_local)
             remote_block_ids_by_group.append(normalized_remote)
-        local_block_ids_by_group = self._logical_to_kernel_block_ids(
-            local_block_ids_by_group
-        )
-        remote_block_ids_by_group = self._logical_to_kernel_block_ids(
-            remote_block_ids_by_group
-        )
 
         block_runs: BlockRuns = {}
         for local_region in local_regions:
@@ -3620,9 +3518,7 @@ class MooncakeConnectorWorker:
         packed_storage_to_region: dict[int, int] = {}
         packed_view_to_region: dict[tuple[int, int, int, str], int] = {}
         collapsed_views = 0
-        num_blocks = (
-            self.kv_cache_config.num_blocks * self._physical_blocks_per_logical_kv_block
-        )
+        num_blocks_per_group = self.kv_cache_config.num_blocks_per_group()
         skip_host = self.kv_cache_config.hisparse_shared_host_pool and (
             self.tp_rank != get_hisparse_host_leader_rank(self.vllm_config)
         )
@@ -3649,7 +3545,13 @@ class MooncakeConnectorWorker:
                 kv_data_lens.append(storage.nbytes())
 
             is_mla_region = isinstance(layer_spec, MLAAttentionSpec)
-            tensor_blocks = cache.shape[0] if cache.ndim > 1 else num_blocks
+            tensor_blocks = (
+                cache.shape[0]
+                if cache.ndim > 1
+                else num_blocks_per_group[
+                    self.kv_cache_config.transfer_group_ids[group_index]
+                ]
+            )
             if cache.ndim == 1:
                 # A flat buffer is block-major only when it is an integral run
                 # of this layer's pages. NIXL uses the same remainder check.
@@ -3761,17 +3663,9 @@ class MooncakeConnectorWorker:
                 block_len = region_cache.stride(0) * region_cache.element_size()
                 region_base_addresses.append(base_addr)
 
-                if isinstance(layer_spec, AttentionSpec) and block_is_contiguous:
-                    ratio = (
-                        self._physical_blocks_for_group(
-                            self.kv_cache_config.transfer_groups[group_index]
-                        )
-                        if self._layerwise
-                        else self._physical_blocks_per_logical_kv_block
-                    )
-                    assert layer_spec.page_size_bytes % ratio == 0
-                    kv_block_len = layer_spec.page_size_bytes // ratio
-                elif isinstance(layer_spec, MambaSpec) and block_is_contiguous:
+                if isinstance(layer_spec, AttentionSpec | MambaSpec) and (
+                    block_is_contiguous
+                ):
                     kv_block_len = layer_spec.page_size_bytes
                 else:
                     kv_block_len = block_len
@@ -4720,7 +4614,6 @@ class MooncakeConnectorWorker:
             remote_tp_size=self.tp_size,
             remote_tp_rank=self.tp_rank,
             remote_pp_size=self.pp_size,
-            physical_blocks_per_logical=self._physical_blocks_per_logical_kv_block,
             producer_cache_replicated=self._producer_cache_is_replicated(),
             layout_id=self._kv_layout_id,
             req_blocks=req_blocks,
@@ -4859,7 +4752,6 @@ class MooncakeConnectorWorker:
         self._layer_index_by_name: dict[str, int] = {}
         self._cache_specs: dict[str, str] = {}
         self._local_transfer_regions: list[TransferRegion] = []
-        self._kernel_block_ratios: tuple[int, ...] = ()
         self._lease_renewals: SimpleQueue[tuple[TransferId, float]] = SimpleQueue()
 
     def _get_finished_layerwise(self) -> tuple[set[str] | None, set[str] | None]:
@@ -5124,10 +5016,6 @@ class MooncakeConnectorWorker:
         self._cache_specs = {
             name: self._spec_signature(name) for name in self._layer_specs
         }
-        self._kernel_block_ratios = tuple(
-            self._physical_blocks_for_group(group)
-            for group in self.kv_cache_config.transfer_groups
-        )
         self._local_transfer_regions = [
             replace(region, shared_group_ids=(region.group_index,))
             for region in self._get_transfer_regions(
@@ -5221,13 +5109,6 @@ class MooncakeConnectorWorker:
                 getattr(spec, "model_version", None),
             )
         )
-
-    def _physical_blocks_for_group(self, group: "KVCacheGroup") -> int:
-        if issubclass(group.manager_cls, (MambaManager, CircularBufferManager)):
-            return 1
-        if group.block_size % self.block_size:
-            raise ValueError("Group block size must divide into kernel blocks")
-        return group.block_size // self.block_size
 
     def _build_layer_transfer_params(
         self, task: SendTask, block_runs: BlockRuns | None = None

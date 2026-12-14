@@ -58,9 +58,9 @@ class KVCacheConfigBuilder(ABC):
         kv_cache_groups: list["KVCacheGroup"],
         num_blocks: int,
     ) -> "KVCacheConfig":
-        """Materialize the groups for exactly `num_blocks` blocks.
+        """Materialize the groups for a device pool of `num_blocks` slabs.
 
-        Each device backing's size is `bytes_per_block * num_blocks`. All
+        Each device backing's size is `bytes_per_slab * num_blocks`. All
         device tensors share one backing allocation unless the builder
         overrides `_get_pool_bytes_per_block`. Host-resident tensors, such as
         HiSparse source storage, are excluded from the device byte accounting
@@ -73,11 +73,11 @@ class KVCacheConfigBuilder(ABC):
         vllm_config: "VllmConfig",
         kv_cache_groups: list["KVCacheGroup"],
     ) -> int | None:
-        """Return the device bytes one block ID consumes, or `None`.
+        """Return the device bytes one slab consumes, or `None`.
 
         Private and transitional; expected to go away with worker-driven
         allocation (RFC #42449). With `None` (the default), Core derives the
-        value from a one-block placement with one device backing. Override it
+        value from a one-slab placement with one device backing. Override it
         only for placements with several device allocations.
         """
         return None

@@ -52,7 +52,9 @@ def test_global_layout_finalizes_worker_interleave_before_profiling(
             kv_connector="NixlConnector", kv_role="kv_both"
         ),
     )
-    config.model_config = SimpleNamespace(supports_kv_cache_grouping=False)
+    config.model_config = SimpleNamespace(
+        supports_kv_cache_grouping=False, max_model_len=1024
+    )
     config.cache_config.kv_cache_layout = "BLHNC"
     workers = []
     specs = []

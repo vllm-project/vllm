@@ -215,6 +215,7 @@ def test_prom_metrics_registers_tier1_metrics() -> None:
         "model_name",
         "engine",
         *INFO_LABELS,
+        "capacity_slabs",
     ]
     assert defs[USED_BLOCKS].kwargs["labelnames"] == ["model_name", "engine"]
 
@@ -248,6 +249,8 @@ def test_prom_metrics_observe_routes_each_series() -> None:
     assert prom._metrics[(0, SAVE_OUTCOMES, ("stored",))].increments == [3]
     assert prom._metrics[(0, LOAD_BLOCKS, ())].increments == [4]
     assert prom._metrics[(0, USED_BLOCKS, ())].set_values == [5]
+    assert prom._gauge_used_slabs.children[0].set_values == [5]
+    assert "DEPRECATED" in prom._gauge_used_blocks.kwargs["documentation"]
     assert prom._metrics[(0, PENDING_STORE_BLOCKS, ())].set_values == [1]
     assert prom._metrics[(0, INFO, ("cpu", "false", "false", "64"))].set_values == [1]
     assert prom._metrics[(0, SAVE_OUTCOMES, ("stored",))].labelvalues == (
@@ -261,6 +264,7 @@ def test_prom_metrics_observe_routes_each_series() -> None:
         "cpu",
         "false",
         "false",
+        "64",
         "64",
     )
 
@@ -365,14 +369,15 @@ def test_manager_get_stats_gauges_and_info_labels() -> None:
     fixture = make_scheduler(num_cpu_blocks=8)
     sched = fixture.scheduler
 
-    sched._store_event_to_blocks[0] = TransferMeta([10], [11])
-    sched._pending_finished_stores["req"] = TransferMeta([12], [13])
-    sched._abandoned_store_event_to_blocks[1] = TransferMeta([14], [15])
+    sched._store_event_to_blocks[0] = TransferMeta([10], [11], [0])
+    sched._pending_finished_stores["req"] = TransferMeta([12], [13], [0])
+    sched._abandoned_store_event_to_blocks[1] = TransferMeta([14], [15], [0])
 
     stats = sched.get_stats()
     assert _values(stats, PENDING_STORE_BLOCKS) == {(): 3}
     used = _values(stats, USED_BLOCKS)[()]
-    assert used == sched.num_cpu_blocks - sched.cpu_block_pool.get_num_free_blocks()
+    num_free_slabs = sched.cpu_coordinator.slab_pool.get_num_free_slabs()
+    assert used == sched.num_cpu_blocks - num_free_slabs
 
     info = _values(stats, INFO)
     assert info == {("cpu", "false", "false", str(sched.num_cpu_blocks)): 1}
@@ -415,11 +420,11 @@ def test_manager_counts_load_blocks_completed() -> None:
 
     request = make_request(num_blocks=2)
     gpu_blocks = fixture.gpu_block_pool.get_new_blocks(2)
-    cpu_blocks = sched.cpu_block_pool.get_new_blocks(2)
+    cpu_blocks = sched._cpu_block_pools[0].get_new_blocks(2)
     sched._reqs_to_load[request.request_id] = LoadRequestState(
         request=request,
         transfer_meta=TransferMeta(
-            [b.block_id for b in gpu_blocks], [b.block_id for b in cpu_blocks]
+            [b.block_id for b in gpu_blocks], [b.block_id for b in cpu_blocks], [0, 0]
         ),
     )
 
@@ -443,11 +448,11 @@ def test_manager_abandoned_load_counts_as_completed_after_reset() -> None:
 
     request = make_request(num_blocks=2)
     gpu_blocks = fixture.gpu_block_pool.get_new_blocks(2)
-    cpu_blocks = sched.cpu_block_pool.get_new_blocks(2)
+    cpu_blocks = sched._cpu_block_pools[0].get_new_blocks(2)
     sched._reqs_to_load[request.request_id] = LoadRequestState(
         request=request,
         transfer_meta=TransferMeta(
-            [b.block_id for b in gpu_blocks], [b.block_id for b in cpu_blocks]
+            [b.block_id for b in gpu_blocks], [b.block_id for b in cpu_blocks], [0, 0]
         ),
     )
 

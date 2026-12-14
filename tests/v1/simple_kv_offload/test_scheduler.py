@@ -357,7 +357,11 @@ def test_lookahead_mamba_partial_tail_survives_finish(
     assert isinstance(final, SimpleCPUOffloadMetadata)
     assert final.store_event >= 0
     simulate_store_completion(sched, final.store_event)
-    assert all(b.ref_cnt == 0 for b in engine.kv_cache_manager.block_pool.blocks)
+    assert all(
+        b.ref_cnt == 0
+        for m in engine.kv_cache_manager.coordinator.single_type_managers
+        for b in m.block_pool.blocks
+    )
     query = Request(
         "partial-reload",
         list(range(prompt_len)),
@@ -440,7 +444,7 @@ def test_connector_explicit_cpu_blocks_align_uneven_stages(
     )
     assert connector.scheduler_manager is not None
     assert connector.scheduler_manager.num_cpu_blocks == 4
-    assert len(connector.scheduler_manager.cpu_block_pool.blocks) == 4
+    assert len(connector.scheduler_manager._cpu_block_pools[0].blocks) == 4
 
 
 @pytest.mark.parametrize(
@@ -492,7 +496,7 @@ def make_scheduler(
         hash_block_size=BLOCK_SIZE,
         num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
     )
-    sched.bind_gpu_block_pool(gpu_block_pool)
+    sched.bind_gpu_block_pools((gpu_block_pool,) * len(kv_cache_config.kv_cache_groups))
 
     return SchedulerFixture(
         scheduler=sched,
@@ -621,7 +625,7 @@ def simulate_load_completion(
 
 def get_cpu_free_blocks(scheduler: SimpleCPUOffloadScheduler) -> int:
     """Return number of free CPU blocks."""
-    return scheduler.cpu_block_pool.get_num_free_blocks()
+    return scheduler.cpu_coordinator.slab_pool.get_num_free_slabs()
 
 
 def _allocate_gpu_blocks(
@@ -822,7 +826,7 @@ def test_eager_store_preserves_secondary_block_hashes() -> None:
     )
     simulate_store_completion(sched, meta.store_event)
 
-    cpu_block = sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(
+    cpu_block = sched._cpu_block_pools[0].cached_block_hash_to_block.get_one_block(
         secondary_hash
     )
     assert cpu_block is not None
@@ -830,7 +834,7 @@ def test_eager_store_preserves_secondary_block_hashes() -> None:
     assert cpu_block.block_hash_num_tokens == primary_num_tokens
     assert (
         secondary_hash
-        in sched.cpu_block_pool.cached_block_hashes_by_block[cpu_block.block_id]
+        in sched._cpu_block_pools[0].cached_block_hashes_by_block[cpu_block.block_id]
     )
 
 
@@ -859,7 +863,7 @@ def test_finished_eager_stores_are_batched() -> None:
 
     for request in requests:
         for block_hash in request.block_hashes[:2]:
-            cached = sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(
+            cached = sched._cpu_block_pools[0].cached_block_hash_to_block.get_one_block(
                 make_block_hash_with_group_id(block_hash, 0)
             )
             assert cached is not None
@@ -971,9 +975,9 @@ def test_finished_eager_store_caches_all_groups() -> None:
     assert len(meta.store_gpu_blocks) == 4
     simulate_store_completion(sched, meta.store_event)
 
-    for group_id in range(2):
+    for group_id, pool in enumerate(sched._cpu_block_pools):
         for block_hash in request.block_hashes[:2]:
-            cached = sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(
+            cached = pool.cached_block_hash_to_block.get_one_block(
                 make_block_hash_with_group_id(block_hash, group_id)
             )
             assert cached is not None
@@ -1224,7 +1228,9 @@ def test_eager_in_flight_store_dedup_across_steps() -> None:
     assert meta1.store_event >= 0
     assert len(meta1.store_cpu_blocks) == num_blocks
     # In-flight set tracks the scheduled GPU blocks until completion.
-    assert sched._in_flight_store_gpu_blocks == set(meta1.store_gpu_blocks)
+    assert sched._in_flight_store_gpu_blocks == set(
+        zip(meta1.store_group_ids, meta1.store_gpu_blocks)
+    )
     cpu_free_after_first = get_cpu_free_blocks(sched)
 
     # Second request shares the prefix and reuses the same GPU block IDs
@@ -1433,7 +1439,7 @@ def test_lru_eviction_order() -> None:
     for i, bhash in enumerate(req_a.block_hashes[:2]):
         bhash_with_group = make_block_hash_with_group_id(bhash, 0)
         assert (
-            sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(
+            sched._cpu_block_pools[0].cached_block_hash_to_block.get_one_block(
                 bhash_with_group
             )
             is not None
@@ -1441,7 +1447,7 @@ def test_lru_eviction_order() -> None:
     for i, bhash in enumerate(req_b.block_hashes[:2]):
         bhash_with_group = make_block_hash_with_group_id(bhash, 0)
         assert (
-            sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(
+            sched._cpu_block_pools[0].cached_block_hash_to_block.get_one_block(
                 bhash_with_group
             )
             is not None
@@ -1464,20 +1470,20 @@ def test_lru_eviction_order() -> None:
     # req_a hashes should be evicted from CPU (they were LRU)
     for i, bhash in enumerate(req_a.block_hashes[:2]):
         bhash_with_group = make_block_hash_with_group_id(bhash, 0)
-        cache_map = sched.cpu_block_pool.cached_block_hash_to_block
+        cache_map = sched._cpu_block_pools[0].cached_block_hash_to_block
         cached = cache_map.get_one_block(bhash_with_group)
         assert cached is None, f"req_a block {i} should have been evicted"
 
     # req_b and req_c hashes should be present
     for i, bhash in enumerate(req_b.block_hashes[:2]):
         bhash_with_group = make_block_hash_with_group_id(bhash, 0)
-        cache_map = sched.cpu_block_pool.cached_block_hash_to_block
+        cache_map = sched._cpu_block_pools[0].cached_block_hash_to_block
         cached = cache_map.get_one_block(bhash_with_group)
         assert cached is not None, f"req_b block {i} should still be cached"
 
     for i, bhash in enumerate(req_c.block_hashes[:2]):
         bhash_with_group = make_block_hash_with_group_id(bhash, 0)
-        cache_map = sched.cpu_block_pool.cached_block_hash_to_block
+        cache_map = sched._cpu_block_pools[0].cached_block_hash_to_block
         cached = cache_map.get_one_block(bhash_with_group)
         assert cached is not None, f"req_c block {i} should still be cached"
 
@@ -1516,7 +1522,7 @@ def test_touched_blocks_survive_eviction() -> None:
     simulate_store_completion(sched, meta.store_event)
 
     # Touch req_a's CPU blocks to make them most-recently-used
-    cpu_pool = sched.cpu_block_pool
+    cpu_pool = sched._cpu_block_pools[0]
     for bhash in req_a.block_hashes[:2]:
         bhash_with_group = make_block_hash_with_group_id(bhash, 0)
         cached_blk = cpu_pool.cached_block_hash_to_block.get_one_block(bhash_with_group)
@@ -1600,7 +1606,7 @@ def test_gpu_prefix_hit_refreshes_cpu_lru() -> None:
     )
     simulate_store_completion(sched, meta2.store_event)
 
-    cache_map = sched.cpu_block_pool.cached_block_hash_to_block
+    cache_map = sched._cpu_block_pools[0].cached_block_hash_to_block
 
     def cpu_cached(req: Request) -> list[bool]:
         return [
@@ -2252,9 +2258,11 @@ def test_chunked_local_cpu_lookup_requires_chunk_aligned_prefix(
     fix = make_scheduler(num_cpu_blocks=32, kv_cache_config=config)
     scheduler = fix.scheduler
     request = make_request(num_blocks=5)
-    pool = scheduler.cpu_block_pool
+    pool = scheduler._cpu_block_pools[0]
     cached = _allocate_gpu_blocks(pool, request, 5, group_id=0)
-    cached += _allocate_gpu_blocks(pool, request, cached_chunk_blocks, group_id=1)
+    cached += _allocate_gpu_blocks(
+        scheduler._cpu_block_pools[1], request, cached_chunk_blocks, group_id=1
+    )
     pool.free_blocks(cached)
     free_before_lookup = pool.get_num_free_blocks()
 
@@ -2482,11 +2490,9 @@ def test_reset_releases_pending_cpu_hits(num_groups: int, lazy: bool) -> None:
     sched = fix.scheduler
     req = make_request(num_blocks=2)
     cpu_blocks = []
-    for group_id in range(num_groups):
-        cpu_blocks.extend(
-            _allocate_gpu_blocks(sched.cpu_block_pool, req, 2, group_id=group_id)
-        )
-    sched.cpu_block_pool.free_blocks(cpu_blocks)
+    for group_id, pool in enumerate(sched._cpu_block_pools):
+        cpu_blocks.extend(_allocate_gpu_blocks(pool, req, 2, group_id=group_id))
+    sched._cpu_block_pools[0].free_blocks(cpu_blocks)
 
     assert sched.get_num_new_matched_tokens(req, 0) == (2 * BLOCK_SIZE, True)
     assert all(block.ref_cnt == 1 for block in cpu_blocks)
@@ -2611,7 +2617,7 @@ def _make_cp_scheduler(
         enable_caching=True,
         hash_block_size=virtual_block_size,
     )
-    sched.bind_gpu_block_pool(gpu_block_pool)
+    sched.bind_gpu_block_pools((gpu_block_pool,) * len(kv_cache_config.kv_cache_groups))
 
     return SchedulerFixture(
         scheduler=sched,
@@ -2996,7 +3002,7 @@ def _make_two_group_scheduler(
         enable_caching=True,
         hash_block_size=hash_block_size,
     )
-    sched.bind_gpu_block_pool(gpu_block_pool)
+    sched.bind_gpu_block_pools((gpu_block_pool,) * len(kv_cache_config.kv_cache_groups))
     return SchedulerFixture(
         scheduler=sched,
         gpu_block_pool=gpu_block_pool,
@@ -3488,13 +3494,14 @@ def test_gpu_prefix_hit_refreshes_cpu_mamba_boundary() -> None:
     block_size = 4 * BLOCK_SIZE
     fix = _make_hybrid_attention_mamba_scheduler(block_size=block_size)
     sched = fix.scheduler
-    cpu_pool = sched.cpu_block_pool
+    cpu_pool = sched._cpu_block_pools[0]
     req = _make_cp_request(num_blocks=2, virtual_block_size=block_size)
     other = _make_cp_request(num_blocks=2, virtual_block_size=block_size)
 
     def cache_on_cpu(request: Request, group_id: int) -> list[KVCacheBlock]:
-        blocks = cpu_pool.get_new_blocks(2)
-        cpu_pool.cache_full_blocks(
+        pool = sched._cpu_block_pools[group_id]
+        blocks = pool.get_new_blocks(2)
+        pool.cache_full_blocks(
             request=request,
             blocks=blocks,
             num_cached_blocks=0,
@@ -3509,16 +3516,20 @@ def test_gpu_prefix_hit_refreshes_cpu_mamba_boundary() -> None:
     cpu_pool.free_blocks([*attention, *mamba])
     cpu_pool.free_blocks(newer)
 
-    lru_before = cpu_pool.free_block_queue.get_all_free_blocks()
+    lru_before = list(cpu_pool.iter_free_blocks())
     assert sched.get_num_new_matched_tokens(req, 2 * block_size) == (0, False)
-    assert cpu_pool.free_block_queue.get_all_free_blocks() == lru_before
+    assert list(cpu_pool.iter_free_blocks()) == lru_before
     sched.update_state_after_alloc(
         req, KVCacheBlocks(blocks=([], [])), num_external_tokens=0
     )
 
-    lru_order = cpu_pool.free_block_queue.get_all_free_blocks()
-    assert lru_order[-3:] == [mamba[1], attention[1], attention[0]]
-    assert lru_order.index(mamba[0]) < lru_order.index(newer[0])
+    lru_order = [b.block_id for b in cpu_pool.iter_free_blocks()]
+    assert lru_order[-3:] == [
+        mamba[1].block_id,
+        attention[1].block_id,
+        attention[0].block_id,
+    ]
+    assert lru_order.index(mamba[0].block_id) < lru_order.index(newer[0].block_id)
 
 
 def test_external_lookup_rejects_misaligned_local_prefix(caplog_vllm) -> None:
@@ -3704,15 +3715,15 @@ def test_boundary_handoff_keeps_block_meta_index_parallel() -> None:
         },
     )
 
-    gpu_ids, cpu_ids, req_ids, block_meta = sched.prepare_store_specs(output)
-    assert mamba_blocks[1].block_id in gpu_ids
-    assert set(gpu_ids) == {
-        *(block.block_id for block in attn_blocks),
-        mamba_blocks[1].block_id,
+    transfer, req_ids = sched.prepare_store_specs(output)
+    assert set(zip(transfer.group_ids, transfer.gpu_block_ids)) == {
+        *((0, block.block_id) for block in attn_blocks),
+        (1, mamba_blocks[1].block_id),
     }
     assert req_ids == [req.request_id]
-    assert block_meta is not None
-    assert len(block_meta) == len(gpu_ids) == len(cpu_ids)
+    assert transfer.block_meta is not None
+    assert len(transfer.block_meta) == len(transfer.gpu_block_ids)
+    assert len(transfer.cpu_block_ids) == len(transfer.gpu_block_ids)
 
 
 def test_finished_eager_store_recovers_nulled_window_tail() -> None:
@@ -3812,7 +3823,7 @@ def _make_qsa_scheduler(
     gpu_pool = BlockPool(
         num_gpu_blocks=16, enable_caching=True, hash_block_size=BLOCK_SIZE
     )
-    sched.bind_gpu_block_pool(gpu_pool)
+    sched.bind_gpu_block_pools((gpu_pool,) * len(kv_cache_config.kv_cache_groups))
     return sched, gpu_pool
 
 

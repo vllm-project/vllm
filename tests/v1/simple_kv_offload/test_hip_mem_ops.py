@@ -107,8 +107,10 @@ def _fake_params(num_layers: int, bytes_per_block: int = 512) -> BatchMemcpyPara
     return BatchMemcpyParams(
         src_bases=np.zeros(num_layers, dtype=np.uint64),
         dst_bases=np.zeros(num_layers, dtype=np.uint64),
-        bpb=np.full(num_layers, bytes_per_block, dtype=np.uint64),
-        num_layers=num_layers,
+        src_strides=np.full(num_layers, bytes_per_block, dtype=np.uint64),
+        dst_strides=np.full(num_layers, bytes_per_block, dtype=np.uint64),
+        sizes=np.full(num_layers, bytes_per_block, dtype=np.uint64),
+        group_ids=np.zeros(num_layers, dtype=np.int64),
         attrs=_CUmemcpyAttributes(),
         attrs_idx=ctypes.c_size_t(0),
         num_attrs=0,
@@ -148,7 +150,7 @@ def test_copy_blocks_chunks_at_descriptor_cap(
     monkeypatch.setattr(cuda_mem_ops, "_max_batch_descriptors", max_desc)
 
     ids = list(range(num_blocks))
-    copy_blocks(ids, ids, _fake_params(num_layers))
+    copy_blocks(ids, ids, [0] * num_blocks, _fake_params(num_layers))
 
     assert counts == expected_counts
     assert sum(counts) == num_layers * num_blocks
@@ -157,5 +159,5 @@ def test_copy_blocks_chunks_at_descriptor_cap(
 def test_copy_blocks_noop_on_empty(monkeypatch):
     counts = _record_counts(monkeypatch)
     monkeypatch.setattr(cuda_mem_ops, "_max_batch_descriptors", 8192)
-    copy_blocks([], [], _fake_params(num_layers=4))
+    copy_blocks([], [], [], _fake_params(num_layers=4))
     assert counts == []

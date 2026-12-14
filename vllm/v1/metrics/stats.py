@@ -188,7 +188,7 @@ class MultiModalCacheStats(BaseCacheStats):
 
 @dataclass(slots=True)
 class KVCacheEvictionEvent:
-    """Single KV cache block eviction sample."""
+    """Single KV cache slab reclamation sample."""
 
     lifetime_seconds: float
     idle_seconds: float

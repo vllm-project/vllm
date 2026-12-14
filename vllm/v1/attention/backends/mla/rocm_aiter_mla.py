@@ -1252,13 +1252,7 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         # _build_decode needs the cache dtype to pick the decode kernel; keep
         # the normalized string instead of dropping it at the end of __init__.
         self._kv_cache_dtype_str = kv_cache_dtype_str
-        # Sized per layer, matching the flat KV tensor the kernel is handed.
-        num_gpu_blocks = vllm_config.cache_config.num_gpu_blocks
-        self._kv_cache_bytes = (
-            None
-            if num_gpu_blocks is None
-            else num_gpu_blocks * kv_cache_spec.page_size_bytes
-        )
+        self._kv_cache_bytes: int | None = None
         from vllm.platforms.rocm import on_gfx950
 
         self._supports_fused_gather = (
@@ -1871,6 +1865,17 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             self._flat_index_steps = _flat_mla_index_steps(cache)
         return self._flat_index_steps
 
+    def _flat_kv_cache_bytes(self) -> int | None:
+        """Bytes of the flat KV view the kernel is handed; None until bound."""
+        if self._kv_cache_bytes is None:
+            layer = self.compilation_config.static_forward_context[
+                self._flat_index_layer
+            ]
+            cache = getattr(layer, "kv_cache", None)
+            if isinstance(cache, torch.Tensor) and cache.dim() == 3:
+                self._kv_cache_bytes = _flat_mla_kv_view(cache).nbytes
+        return self._kv_cache_bytes
+
     def _build_decode(
         self,
         block_table_tensor: torch.Tensor,
@@ -2006,11 +2011,12 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
                     seq_lens_for_kernel.cumsum(dim=0, dtype=torch.int32),
                 ]
             )
+        kv_cache_bytes = self._flat_kv_cache_bytes()
         use_gluon_decode = AiterMLAHelper.use_gluon_decode(
             self._decode_num_heads,
             int(max_qo_len),
             self._kv_cache_dtype_str,
-            self._kv_cache_bytes,
+            kv_cache_bytes,
         )
         use_gluon_verify = AiterMLAHelper.use_gluon_verify(
             self._decode_num_heads,
@@ -2018,7 +2024,7 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             self._kv_cache_dtype_str,
             self.dcp_world_size,
             causal,
-            self._kv_cache_bytes,
+            kv_cache_bytes,
         )
         dcp_route = _DCPDecodeRoute.PLAIN
         if self.dcp_world_size > 1:

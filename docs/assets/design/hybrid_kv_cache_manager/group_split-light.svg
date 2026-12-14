@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="300" viewBox="0 0 980 300" font-family="Roboto, 'Helvetica Neue', Arial, sans-serif">
+<defs>
+<pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+<rect width="6" height="6" fill="#eef0f2"/>
+<line x1="0" y1="0" x2="0" y2="6" stroke="#a4acb6" stroke-width="1.5"/>
+</pattern>
+<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+<path d="M 0 0 L 10 5 L 0 10 z" fill="#59636e"/>
+</marker>
+</defs>
+<text x="20" y="24" font-size="14" text-anchor="start" font-weight="bold" fill="#1f2328">One group per kind</text>
+<text x="20" y="74.5" font-size="12.5" text-anchor="start" font-weight="normal" fill="#59636e">region 0</text>
+<text x="20" y="114.5" font-size="12.5" text-anchor="start" font-weight="normal" fill="#59636e">region 1</text>
+<text x="20" y="154.5" font-size="12.5" text-anchor="start" font-weight="normal" fill="#59636e">region 2</text>
+<text x="20" y="194.5" font-size="12.5" text-anchor="start" font-weight="normal" fill="#59636e">region 3</text>
+<rect x="100" y="50" width="124" height="40" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="162.0" y="74.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">full.0</text>
+<rect x="100" y="90" width="124" height="40" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="162.0" y="114.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">full.1</text>
+<rect x="100" y="130" width="124" height="40" rx="0" fill="url(#hatch)" stroke="#8c959f" stroke-width="1.0"/>
+<text x="162.0" y="154.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328"></text>
+<rect x="100" y="170" width="124" height="40" rx="0" fill="url(#hatch)" stroke="#8c959f" stroke-width="1.0"/>
+<text x="162.0" y="194.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328"></text>
+<rect x="100" y="50" width="124" height="160" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<text x="162.0" y="230" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#59636e">group 0 slab</text>
+<rect x="250" y="50" width="124" height="40" rx="0" fill="#c4e3bf" stroke="#8c959f" stroke-width="1.0"/>
+<text x="312.0" y="74.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">sw.0</text>
+<rect x="250" y="90" width="124" height="40" rx="0" fill="#c4e3bf" stroke="#8c959f" stroke-width="1.0"/>
+<text x="312.0" y="114.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">sw.1</text>
+<rect x="250" y="130" width="124" height="40" rx="0" fill="#c4e3bf" stroke="#8c959f" stroke-width="1.0"/>
+<text x="312.0" y="154.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">sw.2</text>
+<rect x="250" y="170" width="124" height="40" rx="0" fill="#c4e3bf" stroke="#8c959f" stroke-width="1.0"/>
+<text x="312.0" y="194.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">sw.3</text>
+<rect x="250" y="50" width="124" height="160" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<text x="312.0" y="230" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#59636e">group 1 slab</text>
+<text x="20" y="268" font-size="12.5" text-anchor="start" font-weight="normal" fill="#1f2328">Every full-attention slab leaves</text>
+<text x="20" y="286" font-size="12.5" text-anchor="start" font-weight="normal" fill="#1f2328">two regions unused.</text>
+<text x="490" y="24" font-size="14" text-anchor="start" font-weight="bold" fill="#1f2328">Split into equal groups</text>
+<text x="490" y="74.5" font-size="12.5" text-anchor="start" font-weight="normal" fill="#59636e">region 0</text>
+<text x="490" y="114.5" font-size="12.5" text-anchor="start" font-weight="normal" fill="#59636e">region 1</text>
+<rect x="570" y="50" width="124" height="40" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="632.0" y="74.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">full.0</text>
+<rect x="570" y="90" width="124" height="40" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="632.0" y="114.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">full.1</text>
+<rect x="570" y="50" width="124" height="80" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<text x="632.0" y="150" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#59636e">group 0 slab</text>
+<rect x="710" y="50" width="124" height="40" rx="0" fill="#c4e3bf" stroke="#8c959f" stroke-width="1.0"/>
+<text x="772.0" y="74.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">sw.0</text>
+<rect x="710" y="90" width="124" height="40" rx="0" fill="#c4e3bf" stroke="#8c959f" stroke-width="1.0"/>
+<text x="772.0" y="114.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">sw.2</text>
+<rect x="710" y="50" width="124" height="80" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<text x="772.0" y="150" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#59636e">group 1 slab</text>
+<rect x="850" y="50" width="124" height="40" rx="0" fill="#c4e3bf" stroke="#8c959f" stroke-width="1.0"/>
+<text x="912.0" y="74.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">sw.1</text>
+<rect x="850" y="90" width="124" height="40" rx="0" fill="#c4e3bf" stroke="#8c959f" stroke-width="1.0"/>
+<text x="912.0" y="114.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">sw.3</text>
+<rect x="850" y="50" width="124" height="80" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<text x="912.0" y="150" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#59636e">group 2 slab</text>
+<text x="490" y="268" font-size="12.5" text-anchor="start" font-weight="normal" fill="#1f2328">Every slab is full, and each slab is</text>
+<text x="490" y="286" font-size="12.5" text-anchor="start" font-weight="normal" fill="#1f2328">half as large.</text>
+</svg>
