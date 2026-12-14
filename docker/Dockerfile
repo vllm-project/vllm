@@ -884,8 +884,11 @@ COPY --from=requirement-pins /pins/flashinfer.txt /tmp/pins/flashinfer.txt
 RUN --mount=type=cache,target=/opt/uv/cache \
     --mount=type=cache,target=/opt/pip/cache \
     uv pip freeze --system > /tmp/pins/installed.txt \
+    && if ! grep -q '^torch==' /tmp/pins/installed.txt; then \
+        echo "Expected an installed torch version before installing FlashInfer" >&2; \
+        exit 1; \
+    fi \
     && grep -E '^(torch|cuda-bindings)==' /tmp/pins/installed.txt > /tmp/pins/constraints.txt \
-    && grep -q '^torch==' /tmp/pins/constraints.txt \
     && uv pip install --system -c /tmp/pins/constraints.txt \
         -r /tmp/pins/flashinfer.txt \
         --index-url https://pypi.org/simple \
