@@ -4,12 +4,21 @@
 import pytest
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+    HiSparseConnectorMetadata,
+)
 from vllm.platforms import current_platform
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.hisparse.whole_layer import (
-    PACKED,
-    PAGE,
-    SLOTS,
+    GROUPS_PER_BANK,
+    HOT_BUFFER_SIZE,
+    PACKED_TOPK,
+    PAGE_SIZE,
+    QSA_BLOCK_TOPK,
+    QSA_COMPRESS_RATIO,
     TOPK,
+    LayerHotCache,
     LayerLruWorkspace,
 )
 
@@ -21,7 +30,9 @@ class LayerLruTestCache:
         device = torch.device("cuda")
         self.host = host.pin_memory()
         self.hot = torch.zeros(
-            (1 + 2 * num_requests, PAGE, host.shape[1]), dtype=host.dtype, device=device
+            (1 + 2 * num_requests, PAGE_SIZE, host.shape[1]),
+            dtype=host.dtype,
+            device=device,
         )
         self.cache_ops = torch.ops._C_cache_ops
         self.topk = torch.full(
@@ -31,7 +42,7 @@ class LayerLruTestCache:
         self.indices = torch.empty_like(self.topk)
         self.counts = torch.empty(num_requests, dtype=torch.int32, device=device)
         self.swap_src = torch.full(
-            (num_requests, PACKED), -1, dtype=torch.int32, device=device
+            (num_requests, PACKED_TOPK), -1, dtype=torch.int32, device=device
         )
         self.swap_dst = torch.full_like(self.swap_src, -1)
         self.swap_counts = torch.empty(num_requests, dtype=torch.int32, device=device)
@@ -52,7 +63,7 @@ class LayerLruTestCache:
         self.host_epochs = torch.zeros(2, dtype=torch.int32, device=device)
         self.leases = torch.ones_like(self.requests)
 
-    def resolve_and_gather(self, frame, slots_per_bank):
+    def resolve_and_gather(self, frame, slots_per_bank, *, swap_stats=None):
         self.step_error.zero_()
         w = self.workspace
         self.cache_ops.hisparse_layer_lru(
@@ -77,10 +88,11 @@ class LayerLruTestCache:
             w.scratch,
             w.sort_temp,
             frame,
-            PAGE,
+            PAGE_SIZE,
             len(self.host),
             slots_per_bank,
             self.step_error,
+            swap_stats,
         )
         w.lru_queue, w.next_lru_queue = w.next_lru_queue, w.lru_queue
         self.cache_ops.hisparse_gather_compact(
@@ -94,7 +106,7 @@ def test_hisparse_full_pool_preserves_cache():
     slots_per_bank = 16
     group_rows = 4
     num_hot_rows = slots_per_bank * group_rows
-    host = torch.arange(2 * PAGE, dtype=torch.int32)[:, None].repeat(1, 4)
+    host = torch.arange(2 * PAGE_SIZE, dtype=torch.int32)[:, None].repeat(1, 4)
     cache = LayerLruTestCache(host, num_requests=1)
 
     def resolve_and_gather(frame, first_row, num_rows):
@@ -109,7 +121,7 @@ def test_hisparse_full_pool_preserves_cache():
         assert cache.counts.item() == num_hot_rows
         rows = cache.indices[0, :num_hot_rows].long()
         assert (rows >= 0).all()
-        expected = host[PAGE + first_row : PAGE + first_row + num_hot_rows]
+        expected = host[PAGE_SIZE + first_row : PAGE_SIZE + first_row + num_hot_rows]
         assert torch.equal(cache.hot.flatten(0, 1)[rows].cpu(), expected)
 
     resolve_and_gather(frame=1, first_row=0, num_rows=num_hot_rows)
@@ -145,25 +157,87 @@ def test_hisparse_full_pool_preserves_cache():
     assert_kv(first_row=group_rows)
 
 
+def test_hisparse_late_prefix_hit_preserves_hot_rows():
+    """A late prefix hit must reuse the existing GPU copy."""
+    device = torch.device("cuda")
+    host = torch.arange(2 * PAGE_SIZE, dtype=torch.int32)[:, None].repeat(1, 4)
+    cache = LayerLruTestCache(host, num_requests=2, batch_capacity=2)
+    state = LayerHotCache(num_host_blocks=2, max_num_seqs=2, device=device)
+
+    owner = BlockPool(
+        num_gpu_blocks=2,
+        enable_caching=True,
+        hash_block_size=PAGE_SIZE,
+    )
+    pool = SharedEventQueueBlockPool(
+        num_gpu_blocks=2,
+        enable_caching=True,
+        hash_block_size=PAGE_SIZE,
+        event_owner=owner,
+    )
+    pool.track_allocations = True
+
+    cache.host_epochs = state.host_epoch
+    cache.leases = state.leases
+    cache.topk[:, :4] = torch.arange(4, dtype=torch.int32, device=device)
+
+    def run_step(request_ids, host_block_ids, expected_copies):
+        metadata = HiSparseConnectorMetadata(
+            command=None,
+            host_cow_copies=(),
+            host_block_ids=host_block_ids,
+            row_mirrors={},
+            all_context_pages_on_device=False,
+            residency_updates={},
+            layer_hot_leases=tuple(request_ids),
+            allocated_host_block_ids=pool.take_allocated_block_ids(),
+        )
+        state.start_step(metadata, request_ids)
+        cache.valid_queries.fill_(len(request_ids))
+        cache.resolve_and_gather(state.frame, GROUPS_PER_BANK)
+
+        assert cache.step_error.item() == 0
+        assert cache.swap_counts.sum().item() == expected_copies
+        assert cache.host_epochs[1].item() == 1
+
+        rows = cache.indices[: len(request_ids), :4].long()
+        assert (rows >= 0).all()
+        assert torch.equal(rows, rows[0].expand_as(rows))
+
+        expected = host[PAGE_SIZE : PAGE_SIZE + 4].expand(len(request_ids), -1, -1)
+        assert torch.equal(cache.hot.flatten(0, 1)[rows].cpu(), expected)
+
+    # A allocates a host page and loads four KV rows.
+    block = pool.get_new_blocks(1)[0]
+    assert block.block_id == 1
+    run_step(["A"], (block.block_id,), expected_copies=4)
+
+    # B joins one step later and references A's existing prefix.
+    pool.touch([block])
+    run_step(["A", "B"], (block.block_id,), expected_copies=0)
+
+    # Both requests continue using the cached rows.
+    run_step(["A", "B"], (), expected_copies=0)
+
+
 @pytest.mark.parametrize("num_requests", [1, 256])
 def test_hisparse_batch_capacity_256(num_requests):
     """Request state 255 can share slots and reuse cached rows on the next step."""
     device = torch.device("cuda")
-    host = torch.arange(2 * PAGE, dtype=torch.int32)[:, None].repeat(1, 4)
+    host = torch.arange(2 * PAGE_SIZE, dtype=torch.int32)[:, None].repeat(1, 4)
     cache = LayerLruTestCache(host, num_requests, batch_capacity=256)
     cache.request_states = cache.requests + (256 - num_requests)
     cache.topk[:, :4] = torch.arange(4, dtype=torch.int32, device=device)
+    swap_stats = torch.zeros(2, dtype=torch.uint64, device=device)
 
     for frame, expected_copies in [(1, 4), (2, 0)]:
-        cache.resolve_and_gather(frame, SLOTS // 4)
+        cache.resolve_and_gather(frame, GROUPS_PER_BANK, swap_stats=swap_stats)
         assert cache.step_error.item() == 0
         assert cache.swap_counts.sum().item() == expected_copies
         assert (cache.counts == 4).all()
-        rows = cache.indices[:, :4].long()
-        assert (rows >= 0).all()
-        assert torch.equal(rows, rows[0].expand_as(rows))
-        expected = host[PAGE : PAGE + 4].expand(num_requests, -1, -1)
-        assert torch.equal(cache.hot.flatten(0, 1)[rows].cpu(), expected)
+
+        expected_hits = frame * num_requests * 4 - 4
+        assert swap_stats.tolist() == [expected_hits, 4]
 
 
 def test_hisparse_fixed_input_attention_matches_native():
@@ -173,15 +247,16 @@ def test_hisparse_fixed_input_attention_matches_native():
     device = torch.device("cuda")
     dtype = torch.float8_e4m3fn
     head_size = 256
-    groups = PACKED // 4
     rng = torch.Generator().manual_seed(11)
     host = (
-        torch.randn(2 * PAGE, 2 * head_size, generator=rng).to(dtype).view(torch.uint8)
+        torch.randn(2 * PAGE_SIZE, 2 * head_size, generator=rng)
+        .to(dtype)
+        .view(torch.uint8)
     )
     cache = LayerLruTestCache(host, num_requests=2)
-    blocks = torch.randperm(groups, generator=rng)[:, None]
-    logical = (4 * blocks + torch.arange(4)).flatten()
-    cache.topk[:, :PACKED] = logical.to(device)
+    blocks = torch.randperm(QSA_BLOCK_TOPK, generator=rng)[:, None]
+    logical = (QSA_COMPRESS_RATIO * blocks + torch.arange(QSA_COMPRESS_RATIO)).flatten()
+    cache.topk[:, :PACKED_TOPK] = logical.to(device)
 
     native_hot = torch.zeros_like(cache.hot)
     native_raw = torch.empty_like(cache.topk)
@@ -196,41 +271,41 @@ def test_hisparse_fixed_input_attention_matches_native():
         cache.hot_blocks,
         cache.topk,
         native_raw,
-        torch.full((2, SLOTS), -1, dtype=torch.int32, device=device),
-        torch.arange(SLOTS, dtype=torch.int16, device=device).repeat(2, 1),
+        torch.full((2, HOT_BUFFER_SIZE), -1, dtype=torch.int32, device=device),
+        torch.arange(HOT_BUFFER_SIZE, dtype=torch.int16, device=device).repeat(2, 1),
         cache.requests,
-        SLOTS,
+        HOT_BUFFER_SIZE,
         TOPK,
         None,
         native_indices,
-        PAGE,
+        PAGE_SIZE,
         cache.requests,
         cache.source,
-        PAGE,
+        PAGE_SIZE,
         native_counts,
         native_src,
         native_dst,
         native_copies,
         cache.resident,
-        PAGE,
+        PAGE_SIZE,
         cache.valid_queries,
     )
     cache.cache_ops.hisparse_gather_compact(
         cache.host, native_hot, native_src, native_dst, native_copies
     )
-    cache.resolve_and_gather(frame=1, slots_per_bank=SLOTS // 4)
+    cache.resolve_and_gather(frame=1, slots_per_bank=GROUPS_PER_BANK)
 
     assert cache.step_error.item() == 0
-    assert native_counts.tolist() == cache.counts.tolist() == [PACKED, PACKED]
-    assert native_copies.sum().item() == 2 * PACKED
-    assert cache.swap_counts.sum().item() == PACKED
+    assert native_counts.tolist() == cache.counts.tolist() == [PACKED_TOPK, PACKED_TOPK]
+    assert native_copies.sum().item() == 2 * PACKED_TOPK
+    assert cache.swap_counts.sum().item() == PACKED_TOPK
     assert torch.equal(cache.indices[0], cache.indices[1])
-    assert (cache.indices[:, :PACKED] >= 0).all()
-    assert (native_indices[:, :PACKED] >= 0).all()
+    assert (cache.indices[:, :PACKED_TOPK] >= 0).all()
+    assert (native_indices[:, :PACKED_TOPK] >= 0).all()
 
-    expected = host[PAGE + logical].expand(2, -1, -1)
+    expected = host[PAGE_SIZE + logical].expand(2, -1, -1)
     for hot, indices in ((native_hot, native_indices), (cache.hot, cache.indices)):
-        rows = indices[:, :PACKED].long()
+        rows = indices[:, :PACKED_TOPK].long()
         assert torch.equal(hot.flatten(0, 1)[rows].cpu(), expected)
 
     shape = (2, 8, head_size)

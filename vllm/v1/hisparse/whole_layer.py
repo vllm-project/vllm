@@ -19,18 +19,25 @@ if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseRuntime
 
 MAX_BATCH_SIZE = 256
-TOPK = 2051
-PACKED = 2048
-PAGE = 2112
-SLOTS = 4102
-GROUPS_PER_BANK = SLOTS // 4
+
+# QSA layout supported by csrc/hisparse_layer_lru.cu.
+QSA_BLOCK_TOPK = 512
+QSA_COMPRESS_RATIO = 4
+PACKED_TOPK = QSA_BLOCK_TOPK * QSA_COMPRESS_RATIO
+TOPK = PACKED_TOPK + QSA_COMPRESS_RATIO - 1  # Include the partial tail.
+PAGE_SIZE = 2112
+HOT_BUFFER_SIZE = 2 * TOPK  # One decode query plus one top-k of LRU slack.
+GROUPS_PER_BANK = HOT_BUFFER_SIZE // QSA_COMPRESS_RATIO
 
 
 def layer_lru_enabled(config: VllmConfig) -> bool:
     transfer = config.kv_transfer_config
+    hisparse = config.attention_config.hisparse_config
     return (
         transfer is not None
         and transfer.kv_connector_extra_config.get("layer_hot_cache") is True
+        and hisparse is not None
+        and hisparse.device_buffer_size in (None, HOT_BUFFER_SIZE)
         and config.model_config.enforce_eager
         and config.speculative_config is None
         and config.parallel_config.pipeline_parallel_size == 1
@@ -57,13 +64,13 @@ class LayerHotCache:
         self.frame += 1
         self.step_error.zero_()
         epochs = self.host_epoch_cpu
-        epochs[list(metadata.host_block_ids)] = self.frame
+        epochs[list(metadata.allocated_host_block_ids)] = self.frame
         for copy in metadata.host_cow_copies:
             epochs[copy.dst_block_id] = self.frame
         for spans in metadata.row_mirrors.values():
             for span in spans:
-                first = span.destination_start // PAGE
-                last = (span.destination_start + span.num_rows - 1) // PAGE
+                first = span.destination_start // PAGE_SIZE
+                last = (span.destination_start + span.num_rows - 1) // PAGE_SIZE
                 epochs[first : last + 1] = self.frame
         if metadata.command is not None:
             for transfer in metadata.command.page_transfers:
@@ -119,9 +126,9 @@ def resolve(
         or valid_counts is None
         or runtime.index_group.followers
         or shared_rows.start != 0
-        or runtime.hot.block_size != PAGE
-        or device_handle.view.block_size != PAGE
-        or runtime.hot_buffer_stride != SLOTS
+        or runtime.hot.block_size != PAGE_SIZE
+        or device_handle.view.block_size != PAGE_SIZE
+        or runtime.hot_buffer_stride != HOT_BUFFER_SIZE
         or topk.shape[1] != TOPK
         or not 0 < rows <= state.max_num_seqs
     ):
@@ -142,8 +149,12 @@ def resolve(
     device_table = device_handle.block_table
     hot = runtime.hot_block_table
     plans = (
-        ss.swap_host_physical_rows.view(-1)[: rows * PACKED].view(rows, PACKED),
-        ss.swap_device_physical_rows.view(-1)[: rows * PACKED].view(rows, PACKED),
+        ss.swap_host_physical_rows.view(-1)[: rows * PACKED_TOPK].view(
+            rows, PACKED_TOPK
+        ),
+        ss.swap_device_physical_rows.view(-1)[: rows * PACKED_TOPK].view(
+            rows, PACKED_TOPK
+        ),
         ss.swap_counts[:rows],
     )
     args = (
@@ -166,7 +177,7 @@ def resolve(
         slots_per_bank,
     )
     cache_ops = torch.ops._C_cache_ops
-    cache_ops.hisparse_layer_lru(*args, state.step_error)
+    cache_ops.hisparse_layer_lru(*args, state.step_error, group.swap_stats)
     w.lru_queue, w.next_lru_queue = w.next_lru_queue, w.lru_queue
     runtime._layer_used_shared_slots = True
     runtime._layer_pool_plan = plans

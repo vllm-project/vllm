@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <optional>
 #include <tuple>
 
 namespace {
@@ -63,6 +64,7 @@ struct Args {
   int* planned_counts;
   int* status;
   int* step_error;
+  unsigned long long* swap_stats;
   int* bank_seen;
   int* shard_bounds;
   int* locations;
@@ -421,6 +423,15 @@ __global__ void publish_plan(Args p) {
   }
   if (threadIdx.x == 0) {
     p.swap_counts[q] = max(0, min(kPacked, *p.miss_total * 4 - q * kPacked));
+    if (q == 0 && p.swap_stats != nullptr) {
+      // Count each transferred row once; duplicate references are hits.
+      const int host_rows = p.shard_bounds[kShards] * 4;
+      const int misses = *p.miss_total * 4;
+      const int hits = host_rows - misses;
+
+      atomicAdd(&p.swap_stats[0], static_cast<unsigned long long>(hits));
+      atomicAdd(&p.swap_stats[1], static_cast<unsigned long long>(misses));
+    }
   }
   const int base = q * kTopK;
   int32_t* raw = p.raw + base;
@@ -549,7 +560,8 @@ void hisparse_layer_lru(const Tensor& logical, const Tensor& requests,
                         const TensorList& output, const Tensor& scratch,
                         const Tensor& sort_temp, int64_t frame,
                         int64_t attention_stride, int64_t host_rows,
-                        int64_t slots_per_bank, const Tensor& step_error) {
+                        int64_t slots_per_bank, const Tensor& step_error,
+                        std::optional<Tensor> const& swap_stats) {
   using Scalar = torch::headeronly::ScalarType;
   const auto device = logical.get_device_index();
   const auto check = [device](const Tensor& t, Scalar dtype, int64_t minimum) {
@@ -605,6 +617,15 @@ void hisparse_layer_lru(const Tensor& logical, const Tensor& requests,
   check(scratch, Scalar::Int, layout.size);
   check(sort_temp, Scalar::Byte, 1);
   check(step_error, Scalar::Int, 1);
+  unsigned long long* stats_ptr = nullptr;
+  if (swap_stats.has_value()) {
+    auto const& st = swap_stats.value();
+    check(st, Scalar::UInt64, 2);
+    STD_TORCH_CHECK(
+        st.is_contiguous() && st.dim() == 1 && st.numel() == 2,
+        "swap_stats must be a contiguous two-element uint64 CUDA tensor");
+    stats_ptr = static_cast<unsigned long long*>(st.mutable_data_ptr());
+  }
 
   int32_t* work = scratch.mutable_data_ptr<int32_t>();
   const auto input = [](const Tensor& t) {
@@ -641,6 +662,7 @@ void hisparse_layer_lru(const Tensor& logical, const Tensor& requests,
       work + layout.planned_counts,
       work,
       buffer(step_error),
+      stats_ptr,
       work + layout.bank_seen,
       work + layout.shard_bounds,
       work + layout.locations,
@@ -694,7 +716,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, layer_lru) {
       "output, "
       "Tensor(c!) scratch, Tensor(d!) sort_temp, int frame, int "
       "attention_stride, "
-      "int host_rows, int slots_per_bank, Tensor(e!) step_error) -> ()");
+      "int host_rows, int slots_per_bank, Tensor(e!) step_error, "
+      "Tensor(f!)? swap_stats=None) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, layer_lru) {
