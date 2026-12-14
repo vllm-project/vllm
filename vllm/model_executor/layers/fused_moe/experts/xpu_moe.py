@@ -90,6 +90,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             MoEActivation.SILU,
             MoEActivation.GELU,
             MoEActivation.GELU_TANH,
+            MoEActivation.SITU,
             MoEActivation.SWIGLUOAI,
             MoEActivation.RELU2_NO_MUL,
         ]
@@ -175,6 +176,8 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             ep_size=self.moe_config.ep_size,
             expert_map=expert_map,
             gemm1_clamp_limit=self.gemm1_clamp_limit,
+            activation_situ_beta=self.moe_config.activation_situ_beta,
+            activation_situ_linear_beta=self.moe_config.activation_situ_linear_beta,
         )
         self._weight_bindings = weight_bindings
 
