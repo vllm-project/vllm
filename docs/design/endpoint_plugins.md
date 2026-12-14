@@ -6,7 +6,7 @@ the **HTTP surface only** registering routes and optionally per app state used b
 !!! warning "Security"
     Out-of-tree endpoint plugins must be explicitly allowlisted. Read [Endpoint Plugins security posture](../usage/security.md#endpoint-plugins) before enabling one, especially the route shadowing warning.
 
-The Python frontend also ships the built-in `sagemaker` endpoint plugin. It is enabled by default and can be disabled with `--disable-endpoint-plugins sagemaker` or `--disable-endpoint-plugins all`. `--disable-endpoint-plugins` applies only to built-in plugins (it does not affect out-of-tree plugins allowlisted via `VLLM_PLUGINS`) and rejects unknown names at startup.
+The Python frontend also ships the built-in `sagemaker` endpoint plugin. It is enabled by default and can be disabled with `--disable-endpoint-plugins sagemaker` or `--disable-endpoint-plugins all`. `--disable-endpoint-plugins` applies only to built-in plugins (it does not affect out-of-tree plugins allowlisted via `VLLM_PLUGINS`) and fails closed at startup on empty or unknown names.
 
 ## The `EndpointPlugin` protocol
 
@@ -40,7 +40,14 @@ Routes are registered before the engine exists. This means the interface has to 
 
 Because `app.state` *is* the `state` object passed to `init_app_state()`, an object stored during phase A is visible in phase B and an object stored in phase B is visible to route handlers at request time via `request.app.state`. This is the same pattern in-tree endpoints already use. `build_app()` populates `app.state.args`, `app.state.supported_tasks`, and `app.state.model_config` before phase A runs.
 
-Plugins that need to configure middleware can define `configure_app(app: FastAPI) -> FastAPI | None`. The frontend calls this optional hook after installing its own middleware (including CORS and `AuthenticationMiddleware`) and before initializing plugin state. `configure_app` must modify `app` in place and return `None` or the same `app` instance (returning a different `FastAPI` instance raises `TypeError` so `app.state`, lifespan, routes, and core middleware are preserved). Middleware registered in `configure_app` wraps core middleware and therefore runs before it on incoming requests.
+Plugins that need post-middleware app configuration can implement the optional [`SupportsConfigureApp`][vllm.plugins.endpoint_plugins.interface.SupportsConfigureApp] protocol (`configure_app(app: FastAPI) -> FastAPI | None`). The frontend calls `configure_app` after installing core exception handlers and middleware (including `CORSMiddleware`, `AuthenticationMiddleware`, request-ID/scaling/debug middleware, and `--middleware` user middlewares) and before initializing plugin state.
+
+`configure_app` has a strict lifecycle boundary:
+
+- **Synchronous callable only**: `configure_app` is a reserved hook name; any non-`None` attribute that is not a synchronous callable (including `async def` functions or async-callable objects) raises `TypeError` when the plugin is loaded.
+- **In-place mutation only**: `configure_app` must mutate `app` in place and return `None` or the same `app` instance; returning a different `FastAPI` instance raises `TypeError` so `app.state`, lifespan, routes, and core middleware are preserved.
+- **No route mutations**: All routes must be registered during Phase A (`attach_router`). Adding, removing, or modifying `app.router.routes` inside `configure_app` raises `RuntimeError`, ensuring every plugin participates in the single route conflict resolution pass and keeping HTTP routing consistent with the OpenAPI schema.
+- **Middleware execution order**: Starlette applies `app.add_middleware()` in LIFO order (last added is outermost). Middleware added via `app.add_middleware()` in `configure_app` therefore wraps core middleware — including `AuthenticationMiddleware` — and runs **before** authentication on incoming requests and **after** it on outgoing responses. (The built-in `sagemaker` plugin uses SageMaker container-standards middleware ordering, placing `throttle` outside core middleware and `pre_post_process` inside core middleware.)
 
 ### Engine less servers (the render server)
 
@@ -180,7 +187,7 @@ Do not expect a single endpoint plugin to also mutate engine/worker state. If yo
 
 ## Path-prefix convention
 
-Plugin hooks run after the core routers have been registered. HTTP routes added by plugins replace earlier routes with the same path template and HTTP method, including their OpenAPI description. Methods not overridden by the plugin remain available. When multiple plugins register the same operation, the last registered route takes precedence. Different path templates are not treated as equivalent.
+Plugin hooks run after the core routers have been registered. Built-in plugins attach before out-of-tree plugins allowlisted via `VLLM_PLUGINS`, so route precedence follows a single consistent order: core routers < built-in plugins (including built-in SageMaker custom handlers resolved with env var > decorator > customer script > vLLM default) < out-of-tree allowlisted plugins. HTTP routes added by plugins replace earlier routes with the same path template and HTTP method, including their OpenAPI description. Methods not overridden by the plugin remain available. When multiple plugins register the same operation, the last registered route takes precedence. Different path templates are not treated as equivalent.
 
 There is currently no rejection of route conflicts (tracked as a follow-up to RFC [#46565](https://github.com/vllm-project/vllm/issues/46565)). To avoid surprising operators:
 

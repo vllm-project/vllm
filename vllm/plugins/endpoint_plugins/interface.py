@@ -65,18 +65,23 @@ def parse_disabled_builtin_endpoint_plugins(
 ) -> set[str]:
     """Parse and validate `--disable-endpoint-plugins` entries.
 
-    Raises `ValueError` on unknown built-in plugin names so typos fail closed
-    instead of silently leaving built-in routes enabled.
+    Raises `ValueError` on empty or unknown built-in plugin names so typos and
+    blank values fail closed instead of silently leaving built-in routes
+    enabled.
     """
-    if not disabled_plugins:
+    if disabled_plugins is None:
         return set()
+    valid_names = set(BUILTIN_ENDPOINT_PLUGINS) | {"all"}
     normalized: set[str] = set()
     for entry in disabled_plugins:
-        for name in entry.split(","):
-            name = name.strip()
-            if name:
-                normalized.add(name)
-    valid_names = set(BUILTIN_ENDPOINT_PLUGINS) | {"all"}
+        for raw_name in entry.split(","):
+            name = raw_name.strip()
+            if not name:
+                raise ValueError(
+                    "Error: --disable-endpoint-plugins must not contain empty "
+                    f"plugin names; valid values are {sorted(valid_names)}."
+                )
+            normalized.add(name)
     if unknown := sorted(normalized - valid_names):
         raise ValueError(
             "Error: --disable-endpoint-plugins has unknown built-in endpoint "
@@ -194,6 +199,23 @@ class EndpointPlugin(Protocol):
 
 
 @runtime_checkable
+class SupportsConfigureApp(Protocol):
+    """Optional endpoint plugin post-middleware app configuration capability."""
+
+    def configure_app(self, app: FastAPI) -> FastAPI | None:
+        """Configure `app` in place after core middleware is installed.
+
+        Intended for middleware or non-route app configuration. Must modify
+        `app` in place (returning `None` or the same `app` instance) and must
+        not add, remove, or modify routes (register routes in `attach_router`
+        instead). Middleware registered via `app.add_middleware()` wraps core
+        middleware (including CORS and `AuthenticationMiddleware`) and runs
+        before it on incoming requests.
+        """
+        ...
+
+
+@runtime_checkable
 class SupportsStart(Protocol):
     """Optional endpoint plugin startup capability."""
 
@@ -227,35 +249,21 @@ class SupportsStop(Protocol):
         ...
 
 
-def attach_endpoint_plugins(
-    app: FastAPI,
-    supported_tasks: tuple["SupportedTask", ...],
+def reconcile_endpoint_routes(
+    all_routes: Iterable[BaseRoute],
+    existing_route_ids: set[int],
     *,
-    include_builtins: bool = False,
-) -> None:
-    """Phase A of endpoint plugin wiring: discover, gate and attach routes.
+    log_overrides: bool = True,
+) -> list[BaseRoute]:
+    """Resolve route overrides for newly added `APIRoute` entries.
 
-    Hooks run after all core routers have been attached. Plugin HTTP routes
-    replace earlier operations with the same path template and method in both
-    routing and OpenAPI. No-ops when no plugins are discovered/allowlisted.
+    Later routes replace earlier routes with the same path template and
+    overlapping HTTP methods while preserving non-overlapping methods and
+    keeping replacements ahead of mounts.
     """
-    from vllm.plugins import load_endpoint_plugins
-
-    endpoint_plugins: list[EndpointPlugin] = []
-    if include_builtins:
-        args = getattr(app.state, "args", None)
-        disabled = getattr(args, "disable_endpoint_plugins", None)
-        endpoint_plugins.extend(
-            load_builtin_endpoint_plugins(supported_tasks, disabled_plugins=disabled)
-        )
-    endpoint_plugins.extend(load_endpoint_plugins(supported_tasks))
-    existing_routes = {id(route): route for route in app.routes}
-    for plugin in endpoint_plugins:
-        plugin.attach_router(app)
-
     routes: list[BaseRoute] = []
-    for route in app.routes:
-        if id(route) in existing_routes or not isinstance(route, APIRoute):
+    for route in all_routes:
+        if id(route) in existing_route_ids or not isinstance(route, APIRoute):
             routes.append(route)
             continue
 
@@ -267,11 +275,12 @@ def attach_endpoint_plugins(
                 and previous.path == route.path
                 and previous.methods & route.methods
             ):
-                logger.info(
-                    "Endpoint plugin overrides %s %s",
-                    ", ".join(sorted(previous.methods & route.methods)),
-                    route.path,
-                )
+                if log_overrides:
+                    logger.info(
+                        "Endpoint plugin overrides %s %s",
+                        ", ".join(sorted(previous.methods & route.methods)),
+                        route.path,
+                    )
                 # Keep replacements ahead of mounts, preserving other methods.
                 insert_at = min(insert_at, len(retained))
                 methods = previous.methods - route.methods
@@ -282,8 +291,73 @@ def attach_endpoint_plugins(
             retained.append(previous)
         retained.insert(insert_at, route)
         routes = retained
+    return routes
 
-    app.router.routes[:] = routes
+
+def _route_snapshot(
+    app: FastAPI,
+) -> list[tuple[object, ...]]:
+    snapshot: list[tuple[object, ...]] = []
+    for route in app.router.routes:
+        dependant = getattr(route, "dependant", None)
+        dependant_deps = tuple(
+            getattr(dep, "call", dep)
+            for dep in (getattr(dependant, "dependencies", None) or ())
+        )
+        snapshot.append(
+            (
+                id(route),
+                getattr(route, "path", None),
+                getattr(route, "path_regex", None),
+                frozenset(getattr(route, "methods", None) or ()),
+                getattr(route, "endpoint", None),
+                getattr(route, "app", None),
+                getattr(dependant, "call", None),
+                dependant_deps,
+                tuple(getattr(route, "dependencies", None) or ()),
+                getattr(route, "include_in_schema", None),
+                getattr(route, "status_code", None),
+                getattr(route, "response_model", None),
+                repr(getattr(route, "responses", None)),
+                repr(getattr(route, "openapi_extra", None)),
+                tuple(getattr(route, "tags", None) or ()),
+                getattr(route, "summary", None),
+                getattr(route, "name", None),
+            )
+        )
+    return snapshot
+
+
+def attach_endpoint_plugins(
+    app: FastAPI,
+    supported_tasks: tuple["SupportedTask", ...],
+    *,
+    include_builtins: bool = False,
+) -> None:
+    """Phase A of endpoint plugin wiring: discover, gate and attach routes.
+
+    Hooks run after all core routers have been attached. Built-in plugins
+    attach before out-of-tree plugins allowlisted via `VLLM_PLUGINS`, so
+    explicitly allowlisted external plugins take precedence on conflicting
+    operations. Plugin HTTP routes replace earlier operations with the same
+    path template and method in both routing and OpenAPI. No-ops when no
+    plugins are discovered/allowlisted.
+    """
+    from vllm.plugins import load_endpoint_plugins
+
+    endpoint_plugins: list[EndpointPlugin] = []
+    if include_builtins:
+        args = getattr(app.state, "args", None)
+        disabled = getattr(args, "disable_endpoint_plugins", None)
+        endpoint_plugins.extend(
+            load_builtin_endpoint_plugins(supported_tasks, disabled_plugins=disabled)
+        )
+    endpoint_plugins.extend(load_endpoint_plugins(supported_tasks))
+    existing_routes = {id(route) for route in app.routes}
+    for plugin in endpoint_plugins:
+        plugin.attach_router(app)
+
+    app.router.routes[:] = reconcile_endpoint_routes(app.routes, existing_routes)
     if endpoint_plugins:
         app.openapi_schema = None
     app.state.endpoint_plugins = endpoint_plugins
@@ -291,17 +365,33 @@ def attach_endpoint_plugins(
 
 def configure_endpoint_plugins_app(app: FastAPI) -> None:
     """Run optional post-middleware `configure_app(app)` hooks in place on
-    attached endpoint plugins."""
+    attached endpoint plugins.
+
+    `configure_app` is scoped to non-route app configuration (such as
+    middleware). Returning a different `FastAPI` instance raises `TypeError`
+    and mutating `app.router.routes` raises `RuntimeError`.
+    """
     for plugin in getattr(app.state, "endpoint_plugins", []):
+        if not isinstance(plugin, SupportsConfigureApp):
+            continue
         configure_app = getattr(plugin, "configure_app", None)
-        if callable(configure_app):
-            configured = configure_app(app)
-            if configured is not None and configured is not app:
-                raise TypeError(
-                    f"Endpoint plugin {plugin.name!r} configure_app() must "
-                    "configure the FastAPI app in place rather than returning "
-                    "a different instance."
-                )
+        if configure_app is None:
+            continue
+        routes_before = _route_snapshot(app)
+        configured = configure_app(app)
+        if configured is not None and configured is not app:
+            if inspect.iscoroutine(configured):
+                configured.close()
+            raise TypeError(
+                f"Endpoint plugin {plugin.name!r} configure_app() must "
+                "configure the FastAPI app in place rather than returning "
+                "a different instance."
+            )
+        if _route_snapshot(app) != routes_before:
+            raise RuntimeError(
+                f"Endpoint plugin {plugin.name!r} configure_app() must not "
+                "modify app routes; register routes in attach_router() instead."
+            )
 
 
 async def init_endpoint_plugins_state(
@@ -331,6 +421,21 @@ def validate_endpoint_plugin_hooks(plugin: EndpointPlugin) -> None:
                 f"coroutine function; any other `{name}` is not supported. "
                 "Rename the attribute if it is not a lifecycle hook."
             )
+
+    configure_app = getattr(plugin, "configure_app", None)
+    if configure_app is not None and (
+        not callable(configure_app)
+        or inspect.iscoroutinefunction(configure_app)
+        or (
+            not inspect.isclass(configure_app)
+            and inspect.iscoroutinefunction(type(configure_app).__call__)
+        )
+    ):
+        raise TypeError(
+            f"Endpoint plugin {plugin.name}: `configure_app` must be a synchronous "
+            "callable; async functions and non-callable attributes are not "
+            "supported. Rename the attribute if it is not a lifecycle hook."
+        )
 
 
 def cancel_endpoint_plugin_startup(state: State) -> None:

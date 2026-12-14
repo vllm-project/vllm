@@ -513,6 +513,26 @@ class FlexibleArgumentParser(ArgumentParser):
 
         return value
 
+    def _resolve_target_parser(self, args: list[str]) -> ArgumentParser:
+        """Resolve the subcommand parser that owns the options in `args`."""
+        parser: ArgumentParser = self
+        idx = 0
+        while idx < len(args) and parser._subparsers is not None:
+            token = args[idx]
+            if token.startswith("-"):
+                break
+            next_parser: ArgumentParser | None = None
+            for action in parser._subparsers._group_actions:
+                choices = getattr(action, "choices", None)
+                if isinstance(choices, dict) and token in choices:
+                    next_parser = choices[token]
+                    break
+            if next_parser is None:
+                break
+            parser = next_parser
+            idx += 1
+        return parser
+
     def _pull_args_from_config(self, args: list[str]) -> list[str]:
         r"""Method to pull arguments specified in the config file
         into the command-line args variable.
@@ -558,7 +578,8 @@ class FlexibleArgumentParser(ArgumentParser):
 
         file_path = args[index + 1]
 
-        config_args = self.load_config_file(file_path)
+        target_parser = self._resolve_target_parser(args)
+        config_args = self.load_config_file(file_path, target_parser=target_parser)
 
         # 0th index might be the sub command {serve,chat,complete,...}
         # optionally followed by model_tag (serve or snapshot create)
@@ -603,7 +624,12 @@ class FlexibleArgumentParser(ArgumentParser):
 
         return args
 
-    def load_config_file(self, file_path: str) -> list[str]:
+    def load_config_file(
+        self,
+        file_path: str,
+        *,
+        target_parser: ArgumentParser | None = None,
+    ) -> list[str]:
         """Loads a yaml file and returns the key value pairs as a
         flattened list with argparse like pattern.
 
@@ -650,24 +676,42 @@ class FlexibleArgumentParser(ArgumentParser):
             )
             raise ex
 
+        option_actions = (target_parser or self)._option_string_actions
         for key, value in config.items():
+            normalized_key = key.replace("_", "-")
+            flag = "--" + key
+            action = option_actions.get(f"--{normalized_key}") or option_actions.get(
+                flag
+            )
             if isinstance(value, bool):
                 if value:
-                    processed_args.append("--" + key)
-                elif (no_key := f"--no-{key}") in self._option_string_actions:
-                    processed_args.append(no_key)
+                    processed_args.append(flag)
+                else:
+                    no_key = f"--no-{normalized_key}"
+                    if no_key in option_actions:
+                        processed_args.append(no_key)
+                    elif (raw_no_key := f"--no-{key}") in option_actions:
+                        processed_args.append(raw_no_key)
             elif isinstance(value, list):
                 if value:
-                    processed_args.append("--" + key)
-                    for item in value:
-                        processed_args.append(str(item))
+                    if (
+                        isinstance(action, argparse._AppendAction)
+                        and action.nargs is None
+                    ):
+                        for item in value:
+                            processed_args.append(flag)
+                            processed_args.append(str(item))
+                    else:
+                        processed_args.append(flag)
+                        for item in value:
+                            processed_args.append(str(item))
             elif isinstance(value, dict):
                 # Convert nested dicts to JSON strings so they can be parsed
                 # by the existing JSON argument parsing machinery.
-                processed_args.append("--" + key)
+                processed_args.append(flag)
                 processed_args.append(json.dumps(value))
             else:
-                processed_args.append("--" + key)
+                processed_args.append(flag)
                 processed_args.append(str(value))
 
         return processed_args

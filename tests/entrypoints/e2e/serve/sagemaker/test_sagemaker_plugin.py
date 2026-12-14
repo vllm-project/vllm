@@ -17,6 +17,7 @@ from vllm.entrypoints.serve.sagemaker.plugin import SageMakerEndpointPlugin
 from vllm.plugins.endpoint_plugins.interface import (
     BUILTIN_ENDPOINT_PLUGINS,
     EndpointPlugin,
+    SupportsConfigureApp,
     load_builtin_endpoint_plugins,
 )
 
@@ -65,6 +66,7 @@ def _sagemaker_middleware(probe: dict) -> list[str]:
 def test_sagemaker_plugin_satisfies_protocol():
     plugin = SageMakerEndpointPlugin()
     assert isinstance(plugin, EndpointPlugin)
+    assert isinstance(plugin, SupportsConfigureApp)
     assert plugin.name == "sagemaker"
     assert plugin.required_tasks is None
 
@@ -75,7 +77,10 @@ def test_sagemaker_plugin_satisfies_protocol():
         (None, ["sagemaker"]),
         ([], ["sagemaker"]),
         (["sagemaker"], []),
+        ([" sagemaker "], []),
+        (["sagemaker", "sagemaker"], []),
         (["sagemaker, all"], []),
+        ([" sagemaker , all "], []),
         (["all"], []),
     ],
 )
@@ -89,6 +94,23 @@ def test_load_builtin_endpoint_plugins_disable_matrix(
 @pytest.mark.parametrize("disabled", [["other"], ["other, sagemaker"]])
 def test_load_builtin_endpoint_plugins_rejects_unknown_name(disabled: list[str]):
     with pytest.raises(ValueError, match="unknown built-in endpoint plugin"):
+        load_builtin_endpoint_plugins(("generate",), disabled_plugins=disabled)
+
+
+@pytest.mark.parametrize(
+    "disabled",
+    [
+        [""],
+        [" "],
+        [",,"],
+        ["sagemaker,"],
+        [",sagemaker"],
+        ["sagemaker,,all"],
+        ["sagemaker", ""],
+    ],
+)
+def test_load_builtin_endpoint_plugins_rejects_empty_values(disabled: list[str]):
+    with pytest.raises(ValueError, match="must not contain empty plugin names"):
         load_builtin_endpoint_plugins(("generate",), disabled_plugins=disabled)
 
 

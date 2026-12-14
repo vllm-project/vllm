@@ -450,6 +450,61 @@ def test_load_config_file(tmp_path):
     os.remove(str(config_file_path))
 
 
+def test_load_config_file_append_action_repeats_flag(tmp_path):
+    """YAML lists for `action='append'` options repeat the flag per item so
+    extra values cannot be misread as positional arguments."""
+    config_file_path = tmp_path / "append_config.yaml"
+    config_file_path.write_text(
+        "append-arg:\n  - first\n  - second\nnargs-arg:\n  - a\n  - b\n",
+        encoding="utf-8",
+    )
+
+    parser = FlexibleArgumentParser()
+    parser.add_argument("positional", nargs="?")
+    parser.add_argument("--append-arg", action="append", default=[])
+    parser.add_argument("--nargs-arg", nargs="+", default=[])
+
+    processed_args = parser.load_config_file(str(config_file_path))
+    assert processed_args == [
+        "--append-arg",
+        "first",
+        "--append-arg",
+        "second",
+        "--nargs-arg",
+        "a",
+        "b",
+    ]
+
+    args = parser.parse_args(["--config", str(config_file_path)])
+    assert args.positional is None
+    assert args.append_arg == ["first", "second"]
+    assert args.nargs_arg == ["a", "b"]
+
+    # Subcommand parser resolves append actions via `_resolve_target_parser`
+    # without leaking extra YAML list items into the positional `model_tag`.
+    sub_cfg = tmp_path / "serve_append_config.yaml"
+    sub_cfg.write_text(
+        "model: demo-model\nappend_arg:\n  - first\n  - second\n",
+        encoding="utf-8",
+    )
+    root = FlexibleArgumentParser()
+    subparsers = root.add_subparsers(dest="subparser")
+    serve = subparsers.add_parser("serve")
+    serve.add_argument("model_tag", nargs="?")
+    serve.add_argument("--config", type=str)
+    serve.add_argument("--model", type=str)
+    serve.add_argument("--append-arg", action="append", default=[])
+
+    parsed = root.parse_args(["serve", "--config", str(sub_cfg)])
+    assert parsed.model == "demo-model"
+    assert parsed.model_tag is None
+    assert parsed.append_arg == ["first", "second"]
+
+    parsed_cli = root.parse_args(["serve", "cli-model", "--config", str(sub_cfg)])
+    assert parsed_cli.model_tag == "cli-model"
+    assert parsed_cli.append_arg == ["first", "second"]
+
+
 def test_load_config_file_false_store_true_dropped(tmp_path):
     """False values for store_true flags are silently dropped (correct)."""
     config_data = {
