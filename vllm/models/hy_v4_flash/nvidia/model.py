@@ -142,12 +142,15 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
             ),
             dtype=torch.int32,
         )
+
         self.engram_hash.prepare_hashes_with_output(
             input_ids,
             lookback_token_ids,
             self.engram_metadata_layer,
             hashes,
         )
+        if self.engram_prefetch_stream is not None:
+            self.prepare_engram_lookups(hashes, hidden.dtype)
         hash_indices = {
             layer_id - 1: index
             for index, layer_id in enumerate(self.config.engram_layer_ids)

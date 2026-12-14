@@ -178,7 +178,7 @@ def build_warmup_runner(
 def collect_tensors(
     model: torch.nn.Module,
 ) -> tuple[dict[str, torch.Tensor], dict[str, "TensorKind"], dict[str, str]]:
-    """Collect a model's tensors, preserving tied-parameter aliases.
+    """Collect a model's materialized tensors, preserving tied-parameter aliases.
 
     `named_parameters`/`named_buffers` are iterated with
     `remove_duplicate=False` so tied weights (e.g. `lm_head.weight` sharing
@@ -186,7 +186,7 @@ def collect_tensors(
     tensor is kept once; every additional name that refers to the same tensor
     object is recorded in the returned alias map so the client can
     re-establish the shared identity instead of allocating uninitialized
-    memory for it.
+    memory for it. Tensors on `meta` are skipped.
 
     Returns:
         A `(tensors, kinds, aliases)` triple: `tensors` maps a canonical
@@ -200,6 +200,8 @@ def collect_tensors(
     canonical_by_id: dict[int, str] = {}
 
     def _add(name: str, tensor: torch.Tensor, kind: "TensorKind") -> None:
+        if tensor.device.type == "meta":
+            return
         canonical = canonical_by_id.get(id(tensor))
         if canonical is not None:
             aliases[name] = canonical
