@@ -100,6 +100,7 @@ impl InklingChatRenderer {
                 ChatMessage::ToolResponse {
                     content,
                     tool_call_id,
+                    ..
                 } => {
                     let name = tool_call_id_to_name.get(tool_call_id).map(String::as_str);
                     self.write_inkling2_content(
@@ -312,7 +313,7 @@ fn inkling2_declared_tools(request: &ChatRequest) -> Vec<&ChatTool> {
             .collect(),
         ChatToolChoice::Function { name } => request.tool(name).into_iter().collect(),
         ChatToolChoice::Auto | ChatToolChoice::Required | ChatToolChoice::AllowedTools { .. } => {
-            request.tools().iter().collect()
+            request.listed_tools().iter().collect()
         }
     }
 }

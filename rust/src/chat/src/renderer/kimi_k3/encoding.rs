@@ -125,6 +125,7 @@ pub(super) fn render_request_with_media_order(
             let ChatMessage::ToolResponse {
                 content,
                 tool_call_id,
+                ..
             } = message
             else {
                 unreachable!("pending tool run only holds tool responses");
@@ -246,7 +247,7 @@ pub(super) fn render_request_with_media_order(
         }
         // Emit only when tools are present: Rust defaults tool_choice to None
         // for tool-free requests, which must not inject a tool-choice message.
-        ChatToolChoice::None if !request.tools().is_empty() => {
+        ChatToolChoice::None if !request.listed_tools().is_empty() => {
             write_internal_system(
                 &mut out,
                 "tool-choice",

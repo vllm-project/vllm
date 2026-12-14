@@ -236,7 +236,7 @@ impl HfChatRenderer {
             .map(|template| self.compile_template(template.clone(), self.request_template_fuel))
             .transpose()
             .map_err(request_template_error)?;
-        let model_template = if request.tools().is_empty() {
+        let model_template = if request.listed_tools().is_empty() {
             None
         } else {
             self.tool_use_template.as_ref()
@@ -276,7 +276,8 @@ impl HfChatRenderer {
             None
         };
 
-        let tools = (!request.tools().is_empty()).then(|| to_template_tools(request.tools()));
+        let tools =
+            (!request.listed_tools().is_empty()).then(|| to_template_tools(request.listed_tools()));
         trace!(
             message_count = messages.len(),
             ?content_format,
@@ -503,6 +504,7 @@ fn to_template_message<'a>(
         ChatMessage::ToolResponse {
             content,
             tool_call_id,
+            ..
         } => TemplateMessage {
             role: "tool",
             content: to_template_tool_content(
@@ -577,7 +579,7 @@ fn to_template_tool_content(
     renders_tool_references: bool,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<TemplateContent> {
-    let listed = |name: &str| tool_context.effective_tools.iter().any(|tool| tool.name == name);
+    let listed = |name: &str| tool_context.listed_tools().iter().any(|tool| tool.name == name);
     let content = if renders_tool_references && content.tool_references().all(listed) {
         Cow::Borrowed(content)
     } else {
@@ -789,7 +791,9 @@ mod tests {
     use super::developer::tests::ALTERNATING_TURNS;
     use super::{ChatTemplateContentFormatOption, HfChatRenderer, MultimodalRenderInfo};
     use crate::EffortValue;
-    use crate::renderer::test_utils::tool_search_request;
+    use crate::renderer::test_utils::{
+        assert_tool_search_keeps_prompt_prefix, tool_search_request,
+    };
     use crate::request::{
         ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice,
         GenerationPromptMode, ResolvedToolContext,
@@ -842,7 +846,7 @@ mod tests {
 
         assert_eq!(rendered, "2:developer:lookup:lookup");
         assert_eq!(request.tool_choice(), &ChatToolChoice::Auto);
-        assert_eq!(request.tools().len(), 1);
+        assert_eq!(request.listed_tools().len(), 1);
     }
 
     fn render(template: Option<&str>, request: &ChatRequest) -> Result<String> {
@@ -1453,6 +1457,39 @@ mod tests {
             {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
             glm_5_3 tools excluded:
             get_weather
+            qwen3:
+
+            {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+
+        "#]].assert_eq(&rendered);
+    }
+
+    /// A tool that a search loaded is never in the template's tool list, so
+    /// the prompt before the search stays its prefix; the result references a
+    /// tool the template does not list, so it is the tool's schema line.
+    #[test]
+    fn tools_loaded_by_tool_search_stay_out_of_the_template_tools() {
+        let rendered = [
+            ("glm_5_3", GLM_5_3_TEMPLATE),
+            ("qwen3", QWEN3_0_6B_TEMPLATE),
+        ]
+        .into_iter()
+        .map(|(name, template)| {
+            let prompt = assert_tool_search_keeps_prompt_prefix(|request| {
+                render_mm(template, request, ChatTemplateContentFormatOption::Auto)
+                    .unwrap()
+                    .prompt
+                    .into_text()
+                    .unwrap()
+            });
+            let result = prompt.rsplit_once("<tool_response>").unwrap().1;
+            let result = result.split_once("</tool_response>").unwrap().0;
+            format!("{name}:\n{result}\n")
+        })
+        .collect::<String>();
+        expect![[r#"
+            glm_5_3:
+            {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
             qwen3:
 
             {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}

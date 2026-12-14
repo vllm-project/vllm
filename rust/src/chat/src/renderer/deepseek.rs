@@ -179,7 +179,7 @@ pub(super) fn render_request_with_media_order(
         // As deepseek-recipe: V4.1 lists deferred tools only once a tool
         // search result references them, so at least one tool, request-level
         // or message-scoped, must be listed.
-        if !request.tools().is_empty() && request.tools().iter().all(is_deferred) {
+        if !request.listed_tools().is_empty() && request.listed_tools().iter().all(is_deferred) {
             return Err(Error::AllToolsDeferred);
         }
     }
@@ -944,7 +944,7 @@ fn write_chat_content(
     message_index: usize,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
-    let listed = |name: &str| tool_context.effective_tools.iter().any(|tool| tool.name == name);
+    let listed = |name: &str| tool_context.listed_tools().iter().any(|tool| tool.name == name);
     let content = match dialect {
         DsDialect::V4 if !content.tool_references().all(listed) => {
             content.tool_references_as_schema_lines(tool_context)

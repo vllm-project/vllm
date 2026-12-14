@@ -432,7 +432,7 @@ impl ChatRenderer for InklingChatRenderer {
             &self.default_template_kwargs,
         )?)?;
         let effective_template_kwargs = reasoning.template_kwargs(request);
-        self.write_tool_declarations(&mut out, request.tools())?;
+        self.write_tool_declarations(&mut out, request.listed_tools())?;
         let mut reasoning_effort = if reasoning.is_enabled() {
             reasoning.effort().and_then(EffortValue::as_f64)
         } else {
@@ -479,6 +479,7 @@ impl ChatRenderer for InklingChatRenderer {
                 ChatMessage::ToolResponse {
                     content,
                     tool_call_id,
+                    ..
                 } => {
                     self.write_tool_response(
                         &mut out,
