@@ -25,9 +25,7 @@ Wire format (REQ/REP over IPC):
         Response: [RESP_OK] or [RESP_ERR]
 
       msg_type == REMOVE_MSG:
-          frame 1: store group indices (u32 big-endian each), one per hash
-          frame 2: hash_len (u16 big-endian, 2 bytes)
-          frame 3: raw block hashes concatenated back-to-back
+          frame 1: MessagePack array of (store group index, block hash) pairs
         Removes the keys of those (group, hash) blocks on every rank.
         Response: [RESP_OK] or [RESP_ERR]
 

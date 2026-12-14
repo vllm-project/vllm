@@ -54,6 +54,17 @@ Replicated KV (MLA, GQA with more TP ranks than KV heads, or replicated PCP)
 is tracked per replica. A partial checksum is keyed by `(replicas, replica_index)`
 of the layers it covers, so each consumer replica can be checked on its own.
 
+For prefill/decode (P/D) transfers, the scheduler compares the full block
+checksums described above. For Mooncake Store offload, each rank tags its
+partial checksum with the prefix hash and local layer fingerprint and
+stores it with the KV. The scheduler verifies each rank separately on load.
+In the 32-slice example with TP=4 and PP=1, it checks one sum over all
+32 slices for P/D and four sums over 8 slices each for offload.
+
+Mooncake uses separate keys for blocks with checksums. When you first
+enable checksums, cache misses can increase prefill latency until the
+store contains the requested prefixes under the new keys.
+
 Mamba state is not per token: a group's block is the request's state slot, at
 position 0. Each global head of each of a layer's `MambaSpec.components` is one
 slice, with unsigned 2- or 4-byte elements as pieces. A state that the layer
@@ -77,10 +88,6 @@ MAX_KV_HEADS_PER_LAYER = 1 << 16
 """The stride between layers' slice IDs (`H` in the slice factor).
 Groups with more KV heads per layer are skipped."""
 
-BLOCK_CHECKSUM_BYTES = 8
-"""Bytes per block of the `KVChecksumWorker.init_block_checksums` tensor:
-one int64."""
-
 WorkerRank = tuple[int, int, int]
 """`(pp_rank, pcp_rank, tp_rank)` identifies a worker. DCP groups existing
 workers, and the kernel uses `DCPLayout.rank` to map local token indices to
@@ -100,6 +107,8 @@ class KVChecksumBlocks:
     # Per KV cache group id, the position of the first block and the ids of the
     # blocks at consecutive positions from there.
     groups: dict[int, tuple[int, list[int]]]
+    # True when the connector loads each KV block and its checksum from the store.
+    offloaded: bool = False
 
 
 @dataclass
@@ -110,9 +119,6 @@ class KVChecksumScheduled:
     reqs_to_send: dict[str, KVChecksumBlocks] = field(default_factory=dict)
     # Scheduled to be checksummed once the KV load admitted this step finishes.
     reqs_to_recv: dict[str, KVChecksumBlocks] = field(default_factory=dict)
-    # Loads of offloaded KV started this step, checked once they finish against
-    # the checksums offloaded with the KV (``KVChecksumWorker.init_block_checksums``).
-    reqs_to_load: dict[str, KVChecksumBlocks] = field(default_factory=dict)
 
 
 @dataclass
@@ -121,13 +127,10 @@ class KVChecksumGroup:
 
     # Position of the first row.
     start: int
-    # The replica key of each column.
+    # Per-replica columns for P/D, or no keys for rank-local store loads.
     replica_keys: list[ReplicaKey]
-    # ``(num_positions, len(replica_keys))`` uint64 partial checksums.
+    # uint64 partial checksums [positions, replicas], or recovered tags [positions].
     values: np.ndarray
-    # For a load of offloaded KV, ``(num_positions,)`` uint64 checksums offloaded
-    # with the KV: each row's partial checksums, summed when the KV was offloaded.
-    stored: np.ndarray | None = None
 
 
 @dataclass

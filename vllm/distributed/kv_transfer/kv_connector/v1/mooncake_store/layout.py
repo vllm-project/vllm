@@ -233,6 +233,7 @@ class RankLocalStoreLayout(StoreLayout):
     ) -> None:
         super().__init__(block_size, hash_block_size)
         self.range_objects = range_objects
+        self.block_checksums: torch.Tensor | None = None
         self._key_prefixes = [PoolKey.build_prefix(m) for m in range_objects.metadata]
         self._shard_ids = tuple(range(len(self._key_prefixes)))
         # Per range: block-0 addresses and block strides of its segments as
@@ -285,6 +286,11 @@ class RankLocalStoreLayout(StoreLayout):
                     last[2] += length
                 else:
                     segments.append([addr, block_stride, length, buffer])
+        if self.block_checksums is not None and ranges:
+            (segments,) = ranges
+            addr = self.block_checksums.data_ptr()
+            size = self.block_checksums.element_size()
+            segments.append([addr, size, size, addr])
         self._range_segments = []
         for segments in ranges:
             addrs, strides, lengths, _ = zip(*segments, strict=True)
@@ -296,20 +302,6 @@ class RankLocalStoreLayout(StoreLayout):
                     list(lengths),
                 )
             )
-
-    def append_block_region(
-        self, base_addr: int, block_stride: int, block_len: int
-    ) -> None:
-        assert 0 < block_len <= block_stride
-        assert len(self._range_segments) <= 1
-        if not self._range_segments:
-            return
-        addrs, strides, lengths = self._range_segments[0]
-        self._range_segments[0] = (
-            np.append(addrs, np.int64(base_addr)),
-            np.append(strides, np.int64(block_stride)),
-            [*lengths, block_len],
-        )
 
     def prepare_values(
         self,
