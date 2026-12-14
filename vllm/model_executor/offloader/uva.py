@@ -65,14 +65,11 @@ class UVAOffloader(BaseOffloader):
             self._maybe_offload_to_cpu(module, prefix) for module in modules_generator
         ]
         if self.cpu_offload_bytes > 0:
-            self._log_offloaded_bytes()
+            logger.info(
+                "Total CPU offloaded parameters: %s",
+                format_gib(self.cpu_offload_bytes),
+            )
         return modules
-
-    def _log_offloaded_bytes(self) -> None:
-        logger.info(
-            "Total CPU offloaded parameters: %s",
-            format_gib(self.cpu_offload_bytes),
-        )
 
     def targets(self, param_name: str) -> bool:
         """Whether `cpu_offload_params` selects the parameter `param_name`."""
@@ -82,34 +79,7 @@ class UVAOffloader(BaseOffloader):
             f".{param}." in f".{param_name}." for param in self.cpu_offload_params
         )
 
-    def targets_head(self, param_name: str) -> bool:
-        """Require an explicit lm_head selector matching this specific parameter."""
-        return any(
-            "lm_head" in selector.split(".") and f".{selector}." in f".{param_name}."
-            for selector in self.cpu_offload_params
-        )
-
-    def offload_embedding(
-        self, module: nn.Module, name: str, *, is_head: bool = False
-    ) -> None:
-        """Select directly constructed embeddings only for explicit UVA filters."""
-        if not self.uva_offloading or not self.cpu_offload_params:
-            return
-        before = self.cpu_offload_bytes
-        self._maybe_offload_to_cpu(
-            module, f"{name}." if name else "", is_head=is_head, strict_budget=True
-        )
-        if self.cpu_offload_bytes > before:
-            self._log_offloaded_bytes()
-
-    def _maybe_offload_to_cpu(
-        self,
-        module: nn.Module,
-        prefix: str = "",
-        *,
-        is_head: bool = False,
-        strict_budget: bool = False,
-    ) -> nn.Module:
+    def _maybe_offload_to_cpu(self, module: nn.Module, prefix: str = "") -> nn.Module:
         """Offload module parameters to CPU using UVA if budget allows."""
         if (params := next(module.parameters(), None)) is None:
             return module
@@ -119,17 +89,14 @@ class UVAOffloader(BaseOffloader):
         if device == torch.device("cpu"):
             return module
 
-        if not strict_budget and self.cpu_offload_bytes >= self.cpu_offload_max_bytes:
+        if self.cpu_offload_bytes >= self.cpu_offload_max_bytes:
             return module
 
         # offload parameters to CPU
         # use pin_memory if possible, which helps cudagraph capture speed
         offloaded_parameters = False
         for name, p in module.named_parameters():
-            if (
-                not strict_budget
-                and self.cpu_offload_bytes >= self.cpu_offload_max_bytes
-            ):
+            if self.cpu_offload_bytes >= self.cpu_offload_max_bytes:
                 # we use per-parameter offloading
                 # one module might have some parameters offloaded and some not
                 break
@@ -139,8 +106,7 @@ class UVAOffloader(BaseOffloader):
             # memory), so the marker is the only way to recognize those.
             if p.device.type == "cpu" or getattr(p, "_vllm_is_uva_offloaded", False):
                 continue
-            targets = self.targets_head if is_head else self.targets
-            if not targets(f"{prefix}{name}"):
+            if not self.targets(f"{prefix}{name}"):
                 continue
             # Online quantization creates meta weights and replaces them after
             # loading; they have no data to offload.
@@ -151,18 +117,6 @@ class UVAOffloader(BaseOffloader):
                     "creates at load time: they stay in GPU memory."
                 )
                 continue
-
-            if strict_budget:
-                remaining = max(0, self.cpu_offload_max_bytes - self.cpu_offload_bytes)
-                if p.nbytes > remaining:
-                    logger.warning_once(
-                        "Skipping CPU offload of %s: requires %d bytes, "
-                        "but only %d bytes remain in the CPU offload budget.",
-                        f"{prefix}{name}",
-                        p.nbytes,
-                        remaining,
-                    )
-                    continue
 
             cpu_data = p.data.to(device="cpu")
             if self.pin_memory:

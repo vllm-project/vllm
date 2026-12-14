@@ -2,98 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from operator import attrgetter
-from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm.model_executor.layers.vocab_parallel_embedding import (
-    ParallelLMHead,
-    VocabParallelEmbedding,
-)
-from vllm.model_executor.model_loader.utils import (
-    initialize_model,
-    offload_draft_embeddings,
-    process_weights_after_loading,
-)
 from vllm.model_executor.offloader import (
     PrefetchOffloader,
     UVAOffloader,
     get_offloader,
     set_offloader,
 )
-from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+from ...models.utils import check_logprobs_close
 from ...utils import compare_two_settings
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "scenario,selector,budget,expected",
-    [
-        ("independent", "outer.embed_tokens", 4096, (True, False)),
-        ("independent", "embed_tokens", 1, (False, False)),
-        ("retie", "embed_tokens", 4096, (False, False)),
-        ("retie", "lm_head", 4096, (True, True)),
-        ("draft", "lm_head", 4096, (False, False)),
-        ("draft", "embed_tokens", 4096, (True, False)),
-    ],
-)
-def test_direct_embedding_offload(
-    monkeypatch, default_vllm_config, scenario, selector, budget, expected
-):
-    class FakeCudaParameter(nn.Parameter):
-        device = torch.device("cuda")
-
-    class Model(nn.Module):
-        def __init__(self, vllm_config, prefix):
-            super().__init__()
-            self.embed_tokens = VocabParallelEmbedding(16, 8, disable_tp=True)
-            self.lm_head = ParallelLMHead(16, 8, disable_tp=True)
-            for layer in (self.embed_tokens, self.lm_head):
-                layer.weight = FakeCudaParameter(layer.weight.data, requires_grad=False)
-
-    config = SimpleNamespace(
-        model="test", word_embeddings_untied_by_checkpoint=scenario != "independent"
-    )
-    monkeypatch.setattr(default_vllm_config, "model_config", config)
-    default_vllm_config.offload_config.offload_backend = "uva"
-    offloader = UVAOffloader(budget, {selector})
-    offloader.uva_offloading, offloader.pin_memory = True, False
-    monkeypatch.setattr(
-        "vllm.model_executor.offloader.get_offloader", lambda: offloader
-    )
-    monkeypatch.setattr(
-        current_platform, "get_accelerator_view_from_cpu_tensor", lambda t: t
-    )
-    if scenario == "draft":
-        default_vllm_config.speculative_config = SimpleNamespace(
-            draft_model_config=config, uses_target_hidden_states=True
-        )
-        monkeypatch.setattr(
-            "vllm.distributed.parallel_state.get_pp_group",
-            lambda: SimpleNamespace(world_size=1),
-        )
-    model = initialize_model(default_vllm_config, prefix="outer", model_class=Model)
-    model.embed_tokens.weight.data.fill_(1)
-    model.lm_head.weight.data.fill_(1 if scenario == "retie" else 2)
-    process_weights_after_loading(model, config, torch.device("cpu"))
-    if scenario == "draft":
-        # The drafter shares the target head but keeps its own input table.
-        assert offloader.cpu_offload_bytes == 0
-        target = Model(default_vllm_config, "")
-        model.lm_head = target.lm_head
-        offload_draft_embeddings(model, target)
-
-    weights = (model.embed_tokens.weight, model.lm_head.weight)
-    assert (weights[0] is weights[1]) == (scenario == "retie")
-    assert (
-        tuple(getattr(w, "_vllm_is_uva_offloaded", False) for w in weights) == expected
-    )
-    assert offloader.cpu_offload_bytes == (weights[0].nbytes if any(expected) else 0)
 
 
 @pytest.mark.parametrize("disable_pin_memory", [False, True])
@@ -255,6 +179,67 @@ def test_tower_weight_offloading(
                 if not n.startswith(towers)
             }
             assert offloaded == {False}
+    finally:
+        set_offloader(original_offloader)
+        envs.disable_envs_cache()
+
+
+@pytest.mark.parametrize(
+    ("model", "tied"),
+    [("vllm/tiny-random-LlamaForCausalLM", False), ("Qwen/Qwen3.5-0.8B", True)],
+)
+def test_embedding_weight_offloading(vllm_runner, monkeypatch, model, tied):
+    """`cpu_offload_params` segments must reach token embeddings built outside
+    make_layers. A tied output head shares the offloaded table; an untied one
+    stays resident.
+    """
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
+    original_offloader = get_offloader()
+    prompts = ["The capital of France is"]
+    kwargs = dict(
+        enforce_eager=True,
+        gpu_memory_utilization=0.3,
+        max_model_len=128,
+        max_num_seqs=1,
+        enable_prefix_caching=False,
+    )
+
+    try:
+        with vllm_runner(model, **kwargs) as vllm_model:
+            expected = vllm_model.generate_greedy_logprobs(
+                prompts, max_tokens=8, num_logprobs=5
+            )
+
+        with vllm_runner(
+            model, cpu_offload_gb=1, cpu_offload_params={"embed_tokens"}, **kwargs
+        ) as vllm_model:
+            engine_core = vllm_model.llm.llm_engine.engine_core.engine_core
+            model_runner = engine_core.model_executor.driver_worker.worker.model_runner
+            params = dict(
+                model_runner.get_model().named_parameters(remove_duplicate=False)
+            )
+            embed = next(
+                p for n, p in params.items() if n.endswith("embed_tokens.weight")
+            )
+            head = next(p for n, p in params.items() if n.endswith("lm_head.weight"))
+            offloaded = {n for n, p in params.items() if _is_offloaded(p)}
+            assert _is_offloaded(embed)
+            assert (head is embed) == tied
+            assert _is_offloaded(head) == tied
+            assert all(params[n] is embed for n in offloaded)
+            offloader = get_offloader()
+            assert isinstance(offloader, UVAOffloader)
+            assert offloader.cpu_offload_bytes == embed.nbytes
+
+            check_logprobs_close(
+                outputs_0_lst=expected,
+                outputs_1_lst=vllm_model.generate_greedy_logprobs(
+                    prompts, max_tokens=8, num_logprobs=5
+                ),
+                name_0="resident",
+                name_1="offloaded",
+            )
     finally:
         set_offloader(original_offloader)
         envs.disable_envs_cache()

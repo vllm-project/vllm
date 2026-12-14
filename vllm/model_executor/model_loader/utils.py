@@ -16,7 +16,6 @@ from vllm.config import (
     LoadConfig,
     ModelConfig,
     VllmConfig,
-    get_current_vllm_config,
     replace,
     set_current_vllm_config,
 )
@@ -37,7 +36,7 @@ from vllm.platforms import current_platform
 from vllm.preload.protocol import check_ipc_quant_support
 from vllm.preload.utils import is_draft_model_cacheable
 from vllm.tracing import instrument
-from vllm.utils.mem_utils import release_device_memory_under_pressure
+from vllm.utils.mem_utils import format_gib, release_device_memory_under_pressure
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import (
     set_default_torch_dtype,
@@ -104,7 +103,7 @@ def initialize_model(
         with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
             model = model_class(vllm_config=vllm_config, prefix=prefix)
             build_target_embed_for_drafter(model, vllm_config, prefix)
-            maybe_offload_embeddings(model, prefix, model_config=model_config)
+            maybe_offload_embeddings(model, prefix)
             record_metadata_for_reloading(model)
             return model
 
@@ -137,103 +136,76 @@ def initialize_model(
         kwargs["scheduler_config"] = vllm_config.scheduler_config
     with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
         model = model_class(**kwargs)
-        maybe_offload_embeddings(model, prefix, model_config=model_config)
+        maybe_offload_embeddings(model, prefix)
         record_metadata_for_reloading(model)
 
     return model
 
 
-def maybe_offload_embeddings(
-    model: nn.Module,
-    prefix: str,
-    *,
-    model_config: ModelConfig | None = None,
-    target_model: nn.Module | None = None,
-) -> None:
-    """Offload selectively targeted embeddings through UVA.
+def maybe_offload_embeddings(model: nn.Module, prefix: str) -> None:
+    """Offload the input embeddings `cpu_offload_params` selects through UVA.
 
-    `make_layers` is the normal offloader entry point, but embeddings are
-    commonly created directly by model constructors. Offload before loading
-    unless checkpoint loading or draft weight sharing may replace the weights.
+    Models build their embeddings directly, so `make_layers` never routes them
+    through the offloader. Output heads are never offloaded; a selected table
+    a registered head also reads (tied embeddings) is offloaded with a warning.
     """
-    from vllm.model_executor.offloader import UVAOffloader, get_offloader
-
-    offloader = get_offloader()
-    if (
-        not isinstance(offloader, UVAOffloader)
-        or not offloader.uva_offloading
-        or not offloader.cpu_offload_params
-    ):
-        return
-
-    if model_config is not None:
-        spec = get_current_vllm_config().speculative_config
-        if (
-            spec is not None
-            and model_config is spec.draft_model_config
-            and spec.uses_target_hidden_states
-        ):
-            # Draft weight sharing happens after checkpoint re-tying.
-            model.__dict__["_vllm_draft_embedding_offload_prefix"] = prefix
-            return
-        if model_config.word_embeddings_untied_by_checkpoint:
-            model.__dict__["_vllm_deferred_embedding_offload_prefix"] = prefix
-            return
-
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         ParallelLMHead,
         VocabParallelEmbedding,
     )
+    from vllm.model_executor.offloader import UVAOffloader, get_offloader
 
-    # Shared parameters were already considered under their target names.
-    target_params = (
-        set(target_model.parameters()) if target_model is not None else set()
-    )
+    offloader = get_offloader()
+    # The non-UVA fallback only onloads inside the module's own forward, which
+    # a tied head bypasses.
+    if not (
+        isinstance(offloader, UVAOffloader)
+        and offloader.uva_offloading
+        and offloader.cpu_offload_params
+    ):
+        return
 
-    # A tied output projection reads the whole table on every decode step.
-    # Collect heads first: the input embedding may be registered before its head.
-    head_params: set[nn.Parameter] = set()
-    selected_head_params: set[nn.Parameter] = set()
-    inputs = []
-    for name, module in model.named_modules(prefix=prefix, remove_duplicate=False):
-        if not isinstance(module, VocabParallelEmbedding):
+    def is_head(name: str, module: nn.Module) -> bool:
+        return (
+            isinstance(module, ParallelLMHead) or name.rpartition(".")[2] == "lm_head"
+        )
+
+    # Keep aliases: some models assign `lm_head = embed_tokens`.
+    modules = list(model.named_modules(prefix=prefix, remove_duplicate=False))
+    head_params = {p for n, m in modules if is_head(n, m) for p in m.parameters()}
+    for name, module in modules:
+        if not isinstance(module, VocabParallelEmbedding) or is_head(name, module):
             continue
-        if target_params and not target_params.isdisjoint(module.parameters()):
+        params = [
+            p
+            for n, p in module.named_parameters()
+            if offloader.targets(f"{name}.{n}")
+            and p.device.type not in ("cpu", "meta")
+            and not getattr(p, "_vllm_is_uva_offloaded", False)
+        ]
+        if not params:
             continue
-        if (
-            not isinstance(module, ParallelLMHead)
-            and name.rpartition(".")[2] != "lm_head"
+        size = sum(p.nbytes for p in params)
+        remaining = offloader.cpu_offload_max_bytes - offloader.cpu_offload_bytes
+        if size > remaining:
+            # A table can be several GiB: never overshoot the budget with it.
+            logger.warning(
+                "Not offloading %s (%s): %s left in the CPU offload budget.",
+                name,
+                format_gib(size),
+                format_gib(max(remaining, 0)),
+            )
+            continue
+        offloader.wrap_modules((m for m in [module]), prefix=name)
+        if any(
+            p in head_params and getattr(p, "_vllm_is_uva_offloaded", False)
+            for p in params
         ):
-            inputs.append((name, module))
-            continue
-        for key, param in module.named_parameters():
-            head_params.add(param)
-            if offloader.targets_head(f"{name}.{key}"):
-                selected_head_params.add(param)
-        offloader.offload_embedding(module, name, is_head=True)
-
-    for name, module in inputs:
-        if not head_params.isdisjoint(module.parameters()):
-            if any(
-                p in head_params
-                and p not in selected_head_params
-                and offloader.targets(f"{name}.{key}")
-                and not getattr(p, "_vllm_is_uva_offloaded", False)
-                for key, p in module.named_parameters()
-            ):
-                logger.warning_once(
-                    "Skipping %s because it shares weights with the output head.",
-                    name,
-                )
-            continue
-        offloader.offload_embedding(module, name)
-
-
-def offload_draft_embeddings(model: nn.Module, target_model: nn.Module) -> None:
-    """Offload only the embeddings the drafter kept after sharing target weights."""
-    prefix = model.__dict__.pop("_vllm_draft_embedding_offload_prefix", None)
-    if prefix is not None:
-        maybe_offload_embeddings(model, prefix, target_model=target_model)
+            logger.warning(
+                "Offloaded %s is shared with the output head, which now reads "
+                "it from CPU memory on every decode step.",
+                name,
+            )
 
 
 def process_weights_after_loading(
@@ -257,10 +229,6 @@ def process_weights_after_loading(
     )
 
     maybe_retie_word_embeddings(model, model_config)
-    # Only the initial load should consume the deferred offload, not reloads.
-    prefix = model.__dict__.pop("_vllm_deferred_embedding_offload_prefix", None)
-    if prefix is not None:
-        maybe_offload_embeddings(model, prefix)
 
     if direct_reload_enabled():
         record_checkpoint_layout(model)  # cold start only; reloads reuse it
