@@ -3001,7 +3001,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         plan = attn_metadata.flashinfer_checkpoint_plan
         # The CP route takes no separate write rows, and FlashInfer never
         # takes it with checkpoint slots. The metadata builder drops slots
-        # where this predicate holds.
+        # only where this predicate holds and FlashInfer would then take CP.
         use_cp = flashinfer_gdn_prefill_takes_cp(
             attn_metadata.num_prefill_tokens,
             attn_metadata.num_prefills,

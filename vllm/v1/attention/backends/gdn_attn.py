@@ -118,7 +118,8 @@ def flashinfer_gdn_prefill_takes_cp(
     )
 
 
-# Archs with a FlashInfer GDN CP prefill kernel.
+# Archs where FlashInfer's `use_cp="auto"` decides by work per SM alone. SM80
+# also requires a long sequence, and SM110 is left out.
 _FLASHINFER_GDN_CP_ARCHS = (9, 10, 12)
 # FlashInfer's `use_cp="auto"` picks CP when `k * work < SMs`, with `k` per
 # device and at most 4 (SM100/103). `4 * work < SMs` holds only where every

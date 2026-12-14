@@ -833,7 +833,7 @@ _A100 = (8, 108)
         # #69401's B300 case: the layer allows 3 x 48 = 144 < 148 tiles, but
         # FlashInfer needs 4 * 144 < 148, so the slots stay.
         (_B300, 15680, 3, 3, 48, False),
-        # No FlashInfer CP kernel for this arch.
+        # SM80 also decides CP by sequence length: the slots stay.
         (_A100, 8192, 1, 1, 4, False),
     ],
 )
