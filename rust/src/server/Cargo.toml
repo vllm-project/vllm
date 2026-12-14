@@ -11,7 +11,6 @@ asynk-strim-attr.workspace = true
 auto_enums.workspace = true
 axum.workspace = true
 base64.workspace = true
-bytes.workspace = true
 easy-ext.workspace = true
 educe.workspace = true
 futures.workspace = true
@@ -70,6 +69,7 @@ anyhow.workspace = true
 async-compression.workspace = true
 async-openai = { workspace = true, features = ["full"] }
 async-trait.workspace = true
+bytes.workspace = true
 clap.workspace = true
 expect-test.workspace = true
 prost.workspace = true

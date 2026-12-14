@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::io::{self, Write as _};
+use std::collections::HashMap;
 
-use bytes::BufMut as _;
-use indexmap::IndexMap;
-use serde::Serialize;
 use serde_json::{Value, json};
 use thiserror_ext::AsReport as _;
 use vllm_chat::{
@@ -16,9 +13,9 @@ use vllm_chat::{
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
 use super::types::{
-    AssistantContent, AssistantInputBlock, ClientTool, Content, ImageSource, InputMessage,
+    AddedTool, AssistantContent, AssistantInputBlock, ClientTool, ImageSource, InputMessage,
     MessagesInput, MessagesRequest, OutputConfig, OutputEffort, OutputFormat, SystemBlock,
-    TextBlock, TextContent, ThinkingConfig, ToolChangeTarget, ToolChoice, ToolChoiceKind,
+    SystemContent, TextBlock, TextContent, ThinkingConfig, ToolChoice, ToolChoiceKind,
     ToolResultBlock, ToolResultContent, UserContent, UserInputBlock,
 };
 use super::validate::{validate_messages_input, validate_messages_request};
@@ -63,10 +60,11 @@ pub(in crate::routes) fn prepare_messages_request(
 }
 
 pub(super) fn prepare_chat_request(
-    input: MessagesInput,
+    mut input: MessagesInput,
     model: &LoraModelResolution,
     request_context: ResolvedRequestContext,
 ) -> Result<ChatRequest, ApiError> {
+    input.strip_system_billing_headers();
     validate_messages_input(&input)?;
     model.model_names.check(Some(&input.model))?;
     let OutputConfig { effort, format } = input.output_config.unwrap_or_default();
@@ -98,31 +96,27 @@ pub(super) fn prepare_chat_request(
     let mut messages = Vec::new();
     if let Some(system) = input.system {
         let text = match system {
-            TextContent::Text(mut text) => {
-                strip_billing_header_line(&mut text);
-                text
+            TextContent::Text(text) => text,
+            TextContent::Blocks(blocks) => {
+                blocks.into_iter().map(|TextBlock::Text { text, .. }| text).collect()
             }
-            TextContent::Blocks(blocks) => blocks
-                .into_iter()
-                .filter_map(|TextBlock::Text(mut block)| {
-                    strip_billing_header_line(&mut block.text).then_some(block.text)
-                })
-                .collect(),
         };
         if !text.is_empty() {
             messages.push(ChatMessage::system(text));
         }
     }
-    let mut changes = Vec::new();
+    let mut additions = Vec::new();
     for message in input.messages {
-        append_message(&mut messages, message, &mut changes);
+        append_message(&mut messages, &mut additions, message);
     }
-    let tool_context = resolve_tool_context(
-        &mut messages,
-        input.tools.unwrap_or_default(),
-        changes,
-        input.tool_choice,
-    )?;
+    let tools = input
+        .tools
+        .unwrap_or_default()
+        .into_iter()
+        .map(ChatTool::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    let tools = apply_tool_additions(&mut messages, tools, additions)?;
+    let tool_context = resolve_tool_context(&messages, tools, input.tool_choice)?;
     // A final turn that calls tools is closed history: continuing it cuts the
     // prompt after its text and drops the calls.
     let continuation = matches!(messages.last(), Some(ChatMessage::Assistant { content })
@@ -162,14 +156,77 @@ pub(super) fn prepare_chat_request(
     })
 }
 
+/// Move each added tool to the message that adds it, and return the tools left
+/// at the request level.
+///
+/// A name has one definition, the latest, so an addition takes the tool away
+/// from wherever it was declared before. Naming a tool that is already loaded
+/// changes nothing.
+fn apply_tool_additions(
+    messages: &mut Vec<ChatMessage>,
+    tools: Vec<ChatTool>,
+    additions: Vec<(usize, AddedTool)>,
+) -> Result<Vec<ChatTool>, ApiError> {
+    if additions.is_empty() {
+        return Ok(tools);
+    }
+
+    // Each tool with the index of its message, in declaration order, and the
+    // position of each name's definition in that list.
+    let mut latest: HashMap<_, _> =
+        tools.iter().enumerate().map(|(slot, tool)| (tool.name.clone(), slot)).collect();
+    let mut declared: Vec<_> = tools.into_iter().map(|tool| Some((None, tool))).collect();
+    for (message_index, added) in additions {
+        let mut tool = match added {
+            AddedTool::ToolReference { name } => {
+                let Some(&slot) = latest.get(&name) else {
+                    return Err(invalid_request!(
+                        param = "messages",
+                        "tool_addition references tool '{name}', which is not declared in tools"
+                    ));
+                };
+                match declared[slot].take_if(|(_, tool)| tool.defer_loading == Some(true)) {
+                    Some((_, tool)) => tool,
+                    None => continue,
+                }
+            }
+            AddedTool::ToolDefinition { definition } => {
+                let tool = ChatTool::try_from(definition)?;
+                if let Some(&slot) = latest.get(&tool.name) {
+                    declared[slot] = None;
+                }
+                tool
+            }
+        };
+        tool.defer_loading = None;
+        latest.insert(tool.name.clone(), declared.len());
+        declared.push(Some((Some(message_index), tool)));
+    }
+
+    let mut request_tools = Vec::new();
+    for (message_index, tool) in declared.into_iter().flatten() {
+        let Some(message_index) = message_index else {
+            request_tools.push(tool);
+            continue;
+        };
+        let ChatMessage::Developer { tools, .. } = &mut messages[message_index] else {
+            unreachable!("only system messages add tools");
+        };
+        tools.get_or_insert_default().push(tool);
+    }
+    // A message without text is empty once its additions changed nothing or
+    // moved to a later message.
+    messages.retain(|message| {
+        !matches!(message, ChatMessage::Developer { content, tools: None } if content.is_empty())
+    });
+    Ok(request_tools)
+}
+
 fn resolve_tool_context(
-    messages: &mut [ChatMessage],
-    tools: Vec<ClientTool>,
-    changes: Vec<(usize, ToolChange)>,
+    messages: &[ChatMessage],
+    tools: Vec<ChatTool>,
     tool_choice: Option<ToolChoice>,
 ) -> Result<ResolvedToolContext, ApiError> {
-    let tools = tools.into_iter().map(ChatTool::try_from).collect::<Result<Vec<_>, _>>()?;
-    let tools = apply_tool_changes(messages, tools, changes)?;
     let (tool_choice, parallel) = match tool_choice {
         Some(choice) => (
             Some(match choice.kind {
@@ -186,246 +243,44 @@ fn resolve_tool_context(
         .map_err(|error| chat_request_error("invalid Messages tools", error))
 }
 
-enum ToolChange {
-    Add(ToolChangeTarget),
-    Remove(ToolChangeTarget),
-}
-
-/// Index into the definitions in request order. A removal hides the tool
-/// without losing the definition needed to enable it again by reference.
-struct DeclaredTool {
-    definition: usize,
-    active: bool,
-}
-
-fn apply_tool_changes(
-    messages: &mut [ChatMessage],
-    mut definitions: Vec<ChatTool>,
-    changes: Vec<(usize, ToolChange)>,
-) -> Result<Vec<ChatTool>, ApiError> {
-    if changes.is_empty() {
-        return Ok(definitions);
-    }
-    let mut declared = IndexMap::new();
-    for (definition, tool) in definitions.iter().enumerate() {
-        if declared
-            .insert(
-                tool.name.clone(),
-                DeclaredTool {
-                    definition,
-                    active: true,
-                },
-            )
-            .is_some()
-        {
-            return Err(chat_request_error(
-                "invalid Messages tools",
-                vllm_chat::Error::DuplicateToolName {
-                    name: tool.name.clone(),
-                },
-            ));
+impl MessagesInput {
+    fn strip_system_billing_headers(&mut self) {
+        if let Some(system_content) = &mut self.system {
+            system_content.strip_billing_headers();
         }
-    }
-
-    // Capture the definitions that each earlier tool result referred to.
-    // Results after the last change are validated by ResolvedToolContext.
-    let mut history = messages.iter_mut().enumerate().peekable();
-    let mut historical_results = Vec::new();
-    for (at, change) in changes {
-        while let Some((_, message)) = history.next_if(|(index, _)| *index < at) {
-            if let ChatMessage::ToolResponse { content, .. } = message {
-                let mut references = Vec::new();
-                for name in content.tool_references() {
-                    let entry =
-                        declared.get(name).filter(|entry| entry.active).ok_or_else(|| {
-                            chat_request_error(
-                                "invalid Messages tools",
-                                vllm_chat::Error::ToolReferenceNotFound {
-                                    name: name.to_owned(),
-                                },
-                            )
-                        })?;
-                    references.push(entry.definition);
-                }
-                if !references.is_empty() {
-                    historical_results.push((content, references));
-                }
-            }
-        }
-        let (name, active) = match change {
-            ToolChange::Add(ToolChangeTarget::Definition { definition }) => {
-                let tool = ChatTool::try_from(definition)?;
-                declared.insert(
-                    tool.name.clone(),
-                    DeclaredTool {
-                        definition: definitions.len(),
-                        active: true,
-                    },
-                );
-                definitions.push(tool);
-                continue;
-            }
-            ToolChange::Add(ToolChangeTarget::Reference { name }) => (name, true),
-            ToolChange::Remove(ToolChangeTarget::Reference { name }) => (name, false),
-            ToolChange::Remove(ToolChangeTarget::Definition { .. }) => {
-                return Err(invalid_request!(
-                    param = "messages",
-                    "tool_removal only accepts a tool_reference"
-                ));
-            }
-        };
-        let entry = declared.get_mut(&name).ok_or_else(|| {
-            invalid_request!(param = "messages", "Tool '{name}' is not declared in tools")
-        })?;
-        entry.active = active;
-        if active {
-            definitions[entry.definition].defer_loading = None;
-        }
-    }
-    if !historical_results.is_empty() {
-        // A replayed definition can occupy a new slot but still render identically.
-        // Compare once per definition, even if many results reference it.
-        let can_use_native_reference: Vec<_> = definitions
-            .iter()
-            .enumerate()
-            .map(|(id, tool)| {
-                let entry = &declared[&tool.name];
-                entry.active
-                    && (entry.definition == id
-                        || same_tool_definition(&definitions[entry.definition], tool))
-            })
-            .collect();
-        // Bound the generated history separately from the incoming HTTP body.
-        let mut remaining = crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
-        for (content, references) in historical_results {
-            if references.iter().all(|&id| can_use_native_reference[id]) {
-                continue;
-            }
-            if let ChatContent::Parts(parts) = content {
-                let tools = references.into_iter().map(|id| &definitions[id]);
-                *content = ChatContent::Text(
-                    render_historical_tools(tools, parts, &mut remaining).map_err(|_| {
-                        invalid_request!(
-                            param = "messages",
-                            "Expanded historical tool results exceed the {}-byte limit",
-                            crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES
-                        )
-                    })?,
-                );
-            }
-        }
-    }
-    Ok(declared
-        .into_values()
-        .filter(|entry| entry.active)
-        .map(|entry| definitions[entry.definition].clone())
-        .collect())
-}
-
-fn same_tool_definition(left: &ChatTool, right: &ChatTool) -> bool {
-    left.name == right.name
-        && left.description == right.description
-        && left.strict == right.strict
-        && left.defer_loading == right.defer_loading
-        && same_rendered_json(&left.parameters, &right.parameters)
-}
-
-/// Templates serialize schema objects in insertion order, including objects
-/// nested inside arrays. Value equality alone ignores that order.
-fn same_rendered_json(left: &Value, right: &Value) -> bool {
-    match (left, right) {
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .zip(b)
-                    .all(|((ak, av), (bk, bv))| ak == bk && same_rendered_json(av, bv))
-        }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(av, bv)| same_rendered_json(av, bv))
-        }
-        // Negative and positive zero are equal floats with different JSON representations.
-        (Value::Number(a), Value::Number(b)) if a.is_f64() && b.is_f64() => {
-            a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
-        }
-        _ => left == right,
+        self.messages.retain_mut(|message| match message {
+            InputMessage::System { content } => content.strip_billing_headers(),
+            _ => true,
+        });
     }
 }
 
-/// Templates such as GLM cannot mix native references and plain text in one
-/// result. Emit one schema per line followed by the original result text.
-fn render_historical_tools<'a>(
-    tools: impl Iterator<Item = &'a ChatTool>,
-    parts: &[ChatContentPart],
-    remaining: &mut usize,
-) -> io::Result<String> {
-    #[derive(Serialize)]
-    struct SchemaLine<'a> {
-        name: &'a str,
-        parameters: &'a Value,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        description: Option<&'a str>,
-    }
-
-    let mut bytes = Vec::new();
-    let mut output = (&mut bytes).limit(*remaining).writer();
-    for (index, tool) in tools.enumerate() {
-        if index > 0 {
-            output.write_all(b"\n")?;
-        }
-        serde_json::to_writer(
-            &mut output,
-            &SchemaLine {
-                name: &tool.name,
-                parameters: &tool.parameters,
-                description: tool.description.as_deref(),
-            },
-        )?;
-    }
-    for part in parts {
-        if let ChatContentPart::Text { text } = part {
-            output.write_all(b"\n")?;
-            output.write_all(text.as_bytes())?;
-        }
-    }
-    *remaining -= bytes.len();
-    Ok(String::from_utf8(bytes).expect("JSON and result text are UTF-8"))
-}
-
+/// Append `message`, and to `additions` the tools it adds with its index.
 fn append_message(
     messages: &mut Vec<ChatMessage>,
+    additions: &mut Vec<(usize, AddedTool)>,
     message: InputMessage,
-    changes: &mut Vec<(usize, ToolChange)>,
 ) {
     match message {
         InputMessage::System { content } => {
             let content = match content {
-                Content::Text(mut text) => {
-                    strip_billing_header_line(&mut text).then_some(ChatContent::Text(text))
-                }
-                Content::Blocks(blocks) => {
-                    let parts: Vec<_> = blocks
-                        .into_iter()
-                        .filter_map(|block| match block {
-                            SystemBlock::Text(mut block) => {
-                                strip_billing_header_line(&mut block.text)
-                                    .then(|| ChatContentPart::text(block.text))
+                SystemContent::Text(text) => ChatContent::Text(text),
+                SystemContent::Blocks(blocks) => {
+                    let mut parts = Vec::new();
+                    for block in blocks {
+                        match block {
+                            SystemBlock::Text { text, .. } => {
+                                parts.push(ChatContentPart::text(text))
                             }
-                            SystemBlock::ToolAddition { tool } => {
-                                changes.push((messages.len(), ToolChange::Add(tool)));
-                                None
+                            SystemBlock::ToolAddition { tool, .. } => {
+                                additions.push((messages.len(), tool))
                             }
-                            SystemBlock::ToolRemoval { tool } => {
-                                changes.push((messages.len(), ToolChange::Remove(tool)));
-                                None
-                            }
-                        })
-                        .collect();
-                    (!parts.is_empty()).then(|| parts_to_content(parts))
+                        }
+                    }
+                    parts_to_content(parts)
                 }
             };
-            if let Some(content) = content {
-                messages.push(ChatMessage::developer(content, None));
-            }
+            messages.push(ChatMessage::developer(content, None));
         }
         InputMessage::Assistant { content } => messages.push(match content {
             AssistantContent::Text(text) => ChatMessage::assistant_text(text),
@@ -599,32 +454,31 @@ impl From<OutputEffort> for EffortValue {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl TextContent {
+    /// Strip leading billing header lines and return whether content remains.
+    fn strip_billing_headers(&mut self) -> bool {
+        match self {
+            Self::Text(text) => strip_billing_header_line(text),
+            Self::Blocks(blocks) => {
+                blocks.retain_mut(|TextBlock::Text { text, .. }| strip_billing_header_line(text));
+                !blocks.is_empty()
+            }
+        }
+    }
+}
 
-    #[test]
-    fn historical_tool_results_share_one_byte_budget() {
-        let tool = ChatTool {
-            name: "lookup".into(),
-            parameters: json!({}),
-            description: None,
-            strict: None,
-            defer_loading: None,
-        };
-        let expected = "{\"name\":\"lookup\",\"parameters\":{}}\né";
-        let parts = [ChatContentPart::text("é")];
-        let mut remaining = 2 * expected.len() - 1;
-        let rendered =
-            render_historical_tools([&tool].into_iter(), &parts, &mut remaining).unwrap();
-        assert_eq!(rendered, expected);
-        assert_eq!(remaining, expected.len() - 1);
-        assert!(render_historical_tools([&tool].into_iter(), &parts, &mut remaining).is_err());
-        let mut exact = expected.len();
-        assert_eq!(
-            render_historical_tools([&tool].into_iter(), &parts, &mut exact).unwrap(),
-            expected
-        );
-        assert_eq!(exact, 0);
+impl SystemContent {
+    /// Strip leading billing header lines and return whether content remains.
+    fn strip_billing_headers(&mut self) -> bool {
+        match self {
+            Self::Text(text) => strip_billing_header_line(text),
+            Self::Blocks(blocks) => {
+                blocks.retain_mut(|block| match block {
+                    SystemBlock::Text { text, .. } => strip_billing_header_line(text),
+                    SystemBlock::ToolAddition { .. } => true,
+                });
+                !blocks.is_empty()
+            }
+        }
     }
 }
