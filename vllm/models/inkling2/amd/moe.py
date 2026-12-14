@@ -34,7 +34,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 
-from .ops import nvfp4_bmm, triton_bmm
+from .ops import bmm, triton_bmm
 from .ops.activation import swiglu_quantize
 from .ops.moe import NUM_COUNTERS, combine, route
 from .ops.nvfp4 import nvfp4_quantize
@@ -251,7 +251,7 @@ class Inkling2Experts(nn.Module):
         if self.bf16_activations:
             act, row_index = quantized
             # A token's experts are distinct: no expert has more rows.
-            return nvfp4_bmm.bmm_a16(
+            return bmm.bmm_a16(
                 act,
                 getattr(self, f"{name}_weight"),
                 getattr(self, f"{name}_weight_scale"),
@@ -263,7 +263,7 @@ class Inkling2Experts(nn.Module):
             )
         if self.nvfp4:
             act, act_scale, row_scale, row_index = quantized
-            return nvfp4_bmm.bmm(
+            return bmm.bmm(
                 act,
                 act_scale,
                 row_scale,
@@ -293,13 +293,13 @@ class Inkling2Experts(nn.Module):
         src2dst, gammas, rows, tiles = routing
         m = plan.max_ctas
         if self.bf16_activations:
-            row_index, _ = nvfp4_bmm.layout_rows(
+            row_index, _ = bmm.layout_rows(
                 src2dst, None, tiles, None, None, self.topk, plan
             )
             quantized = (x, row_index)
         elif self.nvfp4:
             values, block_scales, amax = nvfp4_quantize(x)
-            row_index, row_scale = nvfp4_bmm.layout_rows(
+            row_index, row_scale = bmm.layout_rows(
                 src2dst, amax, tiles, *self.scales("w13"), self.topk, plan
             )
             quantized = (values, block_scales, row_scale, row_index)

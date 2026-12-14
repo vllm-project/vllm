@@ -48,14 +48,14 @@ moe_module: ModuleType
 _activation: ModuleType
 route_module: ModuleType
 bmm_module: ModuleType
-nvfp4_bmm: ModuleType | None
+amd_bmm: ModuleType | None
 nvfp4_ops: ModuleType | None
 if _is_rocm:
     import vllm.models.inkling2.amd.moe as moe_module
     import vllm.models.inkling2.amd.ops.activation as _activation
+    import vllm.models.inkling2.amd.ops.bmm as amd_bmm
     import vllm.models.inkling2.amd.ops.moe as route_module
     import vllm.models.inkling2.amd.ops.nvfp4 as nvfp4_ops
-    import vllm.models.inkling2.amd.ops.nvfp4_bmm as nvfp4_bmm
     import vllm.models.inkling2.amd.ops.triton_bmm as bmm_module
     from vllm.models.inkling2.amd.ops.linear import linear_k_groups
     from vllm.models.inkling2.amd.ops.mxfp8 import mxfp8_quantize
@@ -69,7 +69,7 @@ else:
     from vllm.models.inkling2.nvidia.ops.mxfp8 import mxfp8_quantize
     from vllm.models.inkling2.nvidia.ops.nvfp4 import nvfp4_quantize
 
-    nvfp4_bmm = None
+    amd_bmm = None
     nvfp4_ops = None
 _div_rn = _activation._div_rn
 _sigmoid_approx = _activation._sigmoid_approx
@@ -337,10 +337,8 @@ def test_bmm_matches_dequantized_matmul(
     )
     swizzle = swizzle_block_scales if tile >= 128 else r8c4_block_scales
     if _is_rocm and nvfp4:
-        assert nvfp4_bmm is not None and row_scale is not None
-        out = nvfp4_bmm.bmm(
-            act, act_scale, row_scale, weight, weight_scale, tiles, plan
-        )
+        assert amd_bmm is not None and row_scale is not None
+        out = amd_bmm.bmm(act, act_scale, row_scale, weight, weight_scale, tiles, plan)
     elif _is_rocm:
         out = bmm_module.bmm(act, swizzle(act_scale), weight, weight_scale, tiles, plan)
     else:
@@ -383,7 +381,7 @@ def test_bmm_matches_dequantized_matmul(
 
 
 def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
-    assert nvfp4_bmm is not None
+    assert amd_bmm is not None
     plan = bmm_module.expert_plan(sum(counts), 1, len(counts), tile)
     act = torch.randn(plan.rows, k, device="cuda").bfloat16()
     expert_scale = torch.rand(len(counts), device="cuda") + 0.5 if nvfp4 else None
@@ -403,7 +401,7 @@ def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
     )
     # Layout rows read reversed activation rows, as a gather.
     row_index = torch.arange(plan.rows, device="cuda").flip(0).int()
-    out = nvfp4_bmm.bmm_a16(
+    out = amd_bmm.bmm_a16(
         act,
         weight,
         weight_scale,
@@ -574,8 +572,8 @@ def test_routing_quantizes_tokens_into_their_rows(dist_init, fmt: str, tokens: i
         token = torch.arange(src2dst.numel(), device="cuda")[routed] // 8
         experts = moe.experts
         _, _, amax = nvfp4_quantize(x)
-        assert nvfp4_bmm is not None
-        row_index, row_scale = nvfp4_bmm.layout_rows(
+        assert amd_bmm is not None
+        row_index, row_scale = amd_bmm.layout_rows(
             src2dst, amax, tiles, *experts.scales("w13"), 8, plan
         )
         assert torch.equal(row_index[rows].long(), token)
@@ -948,16 +946,16 @@ def test_new_token_counts_reuse_compiled_kernels(dist_init, fmt: str, a16: bool)
     for the first: no per-batch value is a constexpr (each new size would
     compile kernels, seconds per prefill)."""
     moe = _build_moe(fmt, _random_moe_weights(fmt), a16)
-    assert nvfp4_bmm is not None and nvfp4_ops is not None
+    assert amd_bmm is not None and nvfp4_ops is not None
     kernels = [
         route_module._fused_route_kernel,
         route_module._route_tokens_kernel,
         bmm_module._mxfp8_bmm_kernel,
         _activation._situ_quantize_kernel,
         nvfp4_ops._nvfp4_quantize_kernel,
-        nvfp4_bmm._a16_gemm_kernel,
-        nvfp4_bmm._a16_gemv_kernel,
-        nvfp4_bmm._nvfp4_gemm_kernel,
+        amd_bmm._a16_gemm_kernel,
+        amd_bmm._a16_gemv_kernel,
+        amd_bmm._nvfp4_gemm_kernel,
     ]
 
     def compiled() -> int:
