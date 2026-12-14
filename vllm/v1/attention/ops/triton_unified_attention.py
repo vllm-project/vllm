@@ -1674,9 +1674,10 @@ def unified_attention(
     # cost (Q load, partial store, reduction). With more sequences there is
     # parallelism to spare, so require fuller segments: at least
     # next_power_of_2(num_seqs) tiles, capped. This depends only on num_seqs,
-    # so a captured graph keeps its choice.
+    # so a captured graph keeps its choice. Single-query non-causal rows
+    # (cross-attention and prefix-LM decode) keep main's layout.
     min_tiles_per_segment = 1
-    if use_3d and not use_causal:
+    if use_3d and not use_causal and max_seqlen_q > 1:
         min_tiles_per_segment = min(
             triton.next_power_of_2(num_seqs), NON_CAUSAL_MAX_MIN_TILES_PER_SEGMENT
         )

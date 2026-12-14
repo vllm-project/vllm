@@ -220,9 +220,10 @@ def test_window_aware_segments_gate(
     if expect_3d:
         assert reduce["WINDOW_SEGMENTS"] is expect_window_segments
         assert reduce["SLIDING_WINDOW"] == (1024 if expect_window_segments else 0)
-        # Non-causal rows require fuller segments: next_power_of_2(num_seqs).
+        # Non-causal multi-query rows require fuller segments:
+        # next_power_of_2(num_seqs).
         min_tiles = 1
-        if options.get("causal", True) is False:
+        if options.get("causal", True) is False and query_len > 1:
             min_tiles = min(num_seqs, NON_CAUSAL_MAX_MIN_TILES_PER_SEGMENT)
         assert kernel["MIN_TILES_PER_SEGMENT"] == min_tiles
         assert reduce["MIN_TILES_PER_SEGMENT"] == min_tiles
@@ -276,6 +277,32 @@ def test_sm90_sm100_window_v_load_launch(
         if key in kernel
     }
     assert launch == expected
+
+
+@pytest.mark.parametrize("num_seqs", [1, 3, 16])
+@pytest.mark.parametrize("query_len", [1, 2])
+def test_noncausal_min_tiles_per_segment_only_for_multi_query(
+    monkeypatch, query_len, num_seqs
+):
+    """Single-query non-causal rows (cross-attention, prefix-LM decode) keep
+    one-tile minimum segments; multi-query rows get next_power_of_2(num_seqs),
+    capped."""
+    kernel, reduce = _launch_kwargs(
+        monkeypatch,
+        query_len,
+        _scratch(num_seqs * query_len),
+        causal=False,
+        threshold=64,
+        num_seqs=num_seqs,
+    )
+    assert kernel["IS_3D"] is True
+    min_tiles = 1
+    if query_len > 1:
+        min_tiles = min(
+            triton.next_power_of_2(num_seqs), NON_CAUSAL_MAX_MIN_TILES_PER_SEGMENT
+        )
+    assert kernel["MIN_TILES_PER_SEGMENT"] == min_tiles
+    assert reduce["MIN_TILES_PER_SEGMENT"] == min_tiles
 
 
 @triton.jit
