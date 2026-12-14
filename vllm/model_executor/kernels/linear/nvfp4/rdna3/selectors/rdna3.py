@@ -206,4 +206,6 @@ def select_schedule(
                 return _small_wmma(m, n, k, num_cu)
             if m <= 128 or (m % 128 == 0 and n % 128 == 0):
                 return _prefill(m, n, k, num_cu)
-    return rdna35.select_schedule(m, n, k, num_cu, aligned=aligned, bf16=bf16)
+    return rdna35.select_schedule(
+        m, n, k, num_cu, aligned=aligned, bf16=bf16, rdna3_fallback=True
+    )

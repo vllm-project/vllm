@@ -1101,6 +1101,14 @@ def test_rdna3_nvfp4_schedules():
         assert isinstance(config, NvFp4GemmConfig)
         assert config.paired_weight_loads is paired
 
+    for m, columns in [(4095, 128), (4096, 256), (4162, 256), (6301, 256), (8192, 512)]:
+        config = select(m, 5120, 6144, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4GemmConfig)
+        assert config.group_tile_n == columns
+
+    fallback = select(4162, 5120, 6144, cu=20).config
+    assert isinstance(fallback, NvFp4GemmConfig) and fallback.group_tile_n == 128
+
     tail = select(257, 6144, 4096, cu=20, is_rdna35=True).config
     assert isinstance(tail, NvFp4RowSplitConfig) and tail.split_row == 256
     for m in (256, 273, 513):
@@ -1185,6 +1193,15 @@ def test_rdna3_nvfp4_schedules():
             14336,
             88,
             id="rdna35-deep-k-single-loads",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            False,
+            torch.bfloat16,
+            5120,
+            6144,
+            4162,
+            id="rdna35-wide-prefill-tail",
         ),
         pytest.param(
             "compressed-tensors",

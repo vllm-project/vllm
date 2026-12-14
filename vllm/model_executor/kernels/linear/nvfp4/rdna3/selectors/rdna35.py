@@ -12,9 +12,18 @@ from ..types import NvFp4GemmConfig, NvFp4RowSplitConfig, Schedule
 
 
 def select_schedule(
-    m: int, n: int, k: int, num_cu: int, *, aligned: bool, bf16: bool
+    m: int,
+    n: int,
+    k: int,
+    num_cu: int,
+    *,
+    aligned: bool,
+    bf16: bool,
+    rdna3_fallback: bool = False,
 ) -> Schedule:
-    config = select_config(m, n, k, num_cu, bf16_aligned=aligned and bf16)
+    config = select_config(
+        m, n, k, num_cu, bf16_aligned=aligned and bf16, rdna3_fallback=rdna3_fallback
+    )
     if config is None and aligned:
         return Schedule(None, *select_decoded_matmul_config(m, n, k, num_cu))
     return Schedule(config)
@@ -69,7 +78,13 @@ def select_decoded_matmul_config(
 
 @lru_cache(maxsize=512)
 def select_config(
-    m: int, n: int, k: int, num_cu: int, *, bf16_aligned: bool = False
+    m: int,
+    n: int,
+    k: int,
+    num_cu: int,
+    *,
+    bf16_aligned: bool = False,
+    rdna3_fallback: bool = False,
 ) -> NvFp4GemmConfig | NvFp4RowSplitConfig | None:
     """Pick a dot or WMMA schedule, or decode once for narrow, long prefill."""
     if bf16_aligned:
@@ -106,6 +121,14 @@ def select_config(
             and k in (4096, 6144)
         ):
             wide_tile_n = 512
+        elif (
+            not rdna3_fallback
+            and 4096 <= m <= 8192
+            and 224 * num_cu <= n <= 288 * num_cu
+            and n % 256 == 0
+            and k == 6144
+        ):
+            wide_tile_n = 256
         if wide_tile_n:
             # A wider column tile reuses the staged activations across more waves.
             return NvFp4GemmConfig(
