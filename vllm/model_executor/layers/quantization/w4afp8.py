@@ -20,9 +20,6 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
     CompressedTensorsW4A8Fp8MoEMethod,
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    is_layer_skipped,
-)
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import (
@@ -78,9 +75,7 @@ class W4AFP8Config(Fp8Config):
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
-        if isinstance(layer, RoutedExperts) and not is_layer_skipped(
-            prefix, self.ignored_layers, self.packed_modules_mapping
-        ):
+        if isinstance(layer, RoutedExperts) and not self.is_ignored(prefix):
             return CompressedTensorsW4A8Fp8MoEMethod(
                 self.weight_quant, self.input_quant, layer.moe_config, prefix
             )
