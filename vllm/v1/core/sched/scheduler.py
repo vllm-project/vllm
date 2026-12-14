@@ -776,35 +776,150 @@ class Scheduler(SchedulerInterface):
         )
         return blocks, num_local, shared_prefix_boundary, False
 
+    def _can_keep_unaligned_encoder_chunk(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+        *,
+        encoder_capped: bool,
+        encoder_compute_budget: int,
+        has_scheduled_encoder_inputs: bool,
+    ) -> bool:
+        """Return True when an encoder-capped chunk must bypass prefill
+        alignment to avoid a zero-token stall.
+
+        Encoder-decoder models are excluded defensively: their encoder inputs
+        always start at `offset == 0` in encoder (not decoder) coordinates, so
+        `_try_schedule_encoder_inputs()` never produces a positive partial cap,
+        and `EncoderDecoderCacheManager.get_cached_input_ids()` unconditionally
+        returns all encoder inputs rather than decoder-span-tracked cache pins.
+        """
+        if not (
+            encoder_capped
+            and num_new_tokens > 0
+            and request.has_encoder_inputs
+            and not self.is_encoder_decoder
+            and encoder_compute_budget >= self.max_num_encoder_input_tokens
+        ):
+            return False
+        if has_scheduled_encoder_inputs:
+            return True
+        end = num_computed_tokens + num_new_tokens
+        return any(
+            num_computed_tokens
+            < (pos := request.mm_features[i].mm_position).offset + pos.length
+            <= end
+            for i in self.encoder_cache_manager.get_cached_input_ids(request)
+        )
+
     def _clip_prefill_chunk_end(
         self,
         request: Request,
         num_computed_tokens: int,
         num_new_tokens: int,
+        *,
+        encoder_capped: bool = False,
+        encoder_compute_budget: int = 0,
+        has_scheduled_encoder_inputs: bool = False,
     ) -> int:
-        """Never end a prefill chunk within num_prefill_lookahead of the
-        prefill end, nor off prefill_chunk_alignment.
+        """Never end a prefill chunk within `num_prefill_lookahead` of the
+        prefill end, nor off `prefill_chunk_alignment`.
 
         At a chunked-prefill boundary, the multi-module MTP drafter consumes
-        the next num_prefill_lookahead known prefill tokens as draft inputs. A
+        the next `num_prefill_lookahead` known prefill tokens as draft inputs. A
         boundary closer to the end than that would make it fall back to
         sampled drafts, permanently polluting the trailing modules' KV caches.
-        Either finish the prefill or leave at least num_prefill_lookahead for
+        Either finish the prefill or leave at least `num_prefill_lookahead` for
         the next chunk. No-op for eagle-family drafters (lookahead 1).
 
         Under an alignment, the last chunk also keeps at least two tokens: a
-        one-token chunk runs as a decode, on other kernels than a prefill.
+        one-token chunk runs as a decode, on other kernels than a prefill. If
+        aligning an encoder-capped chunk would stall progress to 0 tokens
+        despite the full step encoder compute budget, keep the unaligned chunk
+        when it encodes or completes an earlier encoder input so its cache
+        slots can be freed.
         """
         remaining = request.num_tokens - num_computed_tokens - num_new_tokens
         if 0 < remaining < self.num_prefill_lookahead:
             num_new_tokens -= self.num_prefill_lookahead - remaining
         if remaining > 0 and self.prefill_chunk_alignment > 1:
             end = num_computed_tokens + num_new_tokens
-            end -= end % self.prefill_chunk_alignment
-            if end == request.num_tokens - 1:
-                end -= self.prefill_chunk_alignment
-            num_new_tokens = end - num_computed_tokens
+            aligned_end = end - end % self.prefill_chunk_alignment
+            if aligned_end == request.num_tokens - 1:
+                aligned_end -= self.prefill_chunk_alignment
+            aligned = aligned_end - num_computed_tokens
+            if aligned > 0 or not self._can_keep_unaligned_encoder_chunk(
+                request,
+                num_computed_tokens,
+                num_new_tokens,
+                encoder_capped=encoder_capped,
+                encoder_compute_budget=encoder_compute_budget,
+                has_scheduled_encoder_inputs=has_scheduled_encoder_inputs,
+            ):
+                num_new_tokens = aligned
         return max(num_new_tokens, 0)
+
+    def _plan_encoder_inputs_and_clip_chunk(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+        encoder_compute_budget: int,
+        *,
+        publication_inputs: list[int] | None = None,
+        new_cache_hits: list[int] | None = None,
+    ) -> tuple[
+        list[int] | None,
+        int,
+        int,
+        list[int],
+        list[int],
+        list[tuple[str, int]],
+    ]:
+        """Plan encoder inputs and apply prefill-chunk boundary clipping."""
+        encoder_inputs_to_schedule: list[int] | None = None
+        external_load_encoder_input: list[int] = []
+        duplicate_encoder_inputs: list[int] = []
+        evictions: list[tuple[str, int]] = []
+        new_encoder_compute_budget = encoder_compute_budget
+        pre_encoder_tokens = num_new_tokens
+        if request.has_encoder_inputs:
+            (
+                encoder_inputs_to_schedule,
+                num_new_tokens,
+                new_encoder_compute_budget,
+                external_load_encoder_input,
+                duplicate_encoder_inputs,
+                evictions,
+            ) = self._plan_encoder_inputs(
+                request,
+                num_computed_tokens,
+                num_new_tokens,
+                encoder_compute_budget,
+                shift_computed_tokens=self.num_prefill_lookahead,
+                publication_inputs=publication_inputs,
+                new_cache_hits=new_cache_hits,
+            )
+
+        num_new_tokens = self._clip_prefill_chunk_end(
+            request,
+            num_computed_tokens,
+            num_new_tokens,
+            encoder_capped=num_new_tokens < pre_encoder_tokens,
+            encoder_compute_budget=encoder_compute_budget,
+            has_scheduled_encoder_inputs=bool(
+                encoder_inputs_to_schedule or external_load_encoder_input
+            ),
+        )
+        return (
+            encoder_inputs_to_schedule,
+            num_new_tokens,
+            new_encoder_compute_budget,
+            external_load_encoder_input,
+            duplicate_encoder_inputs,
+            evictions,
+        )
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
@@ -937,41 +1052,29 @@ class Scheduler(SchedulerInterface):
                     request, num_new_tokens
                 )
 
-            # Schedule encoder inputs.
-            encoder_inputs_to_schedule = None
-            external_load_encoder_input: list[int] = []
-            duplicate_encoder_inputs: list[int] = []
+            # Schedule encoder inputs and clip prefill chunk boundaries.
             publication_inputs: list[int] | None = (
                 [] if self.is_mm_encoder_only else None
             )
-            evictions: list[tuple[str, int]] = []
-            encoder_compute_cost = 0
-            new_cache_hits: list[int] | None = None
-            if request.has_encoder_inputs:
-                new_cache_hits = []
-                (
-                    encoder_inputs_to_schedule,
-                    num_new_tokens,
-                    new_encoder_compute_budget,
-                    external_load_encoder_input,
-                    duplicate_encoder_inputs,
-                    evictions,
-                ) = self._plan_encoder_inputs(
-                    request,
-                    request.num_computed_tokens,
-                    num_new_tokens,
-                    encoder_compute_budget,
-                    shift_computed_tokens=self.num_prefill_lookahead,
-                    publication_inputs=publication_inputs,
-                    new_cache_hits=new_cache_hits,
-                )
-                encoder_compute_cost = (
-                    encoder_compute_budget - new_encoder_compute_budget
-                )
-
-            num_new_tokens = self._clip_prefill_chunk_end(
-                request, request.num_computed_tokens, num_new_tokens
+            new_cache_hits: list[int] | None = (
+                [] if request.has_encoder_inputs else None
             )
+            (
+                encoder_inputs_to_schedule,
+                num_new_tokens,
+                new_encoder_compute_budget,
+                external_load_encoder_input,
+                duplicate_encoder_inputs,
+                evictions,
+            ) = self._plan_encoder_inputs_and_clip_chunk(
+                request,
+                request.num_computed_tokens,
+                num_new_tokens,
+                encoder_compute_budget,
+                publication_inputs=publication_inputs,
+                new_cache_hits=new_cache_hits,
+            )
+            encoder_compute_cost = encoder_compute_budget - new_encoder_compute_budget
 
             if num_new_tokens == 0:
                 for input_id in new_cache_hits or ():
@@ -1577,26 +1680,20 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens = 1
                             pad_spec_decode = False
 
-                    # Schedule encoder inputs.
-                    if request.has_encoder_inputs:
-                        (
-                            encoder_inputs_to_schedule,
-                            num_new_tokens,
-                            new_encoder_compute_budget,
-                            external_load_encoder_input,
-                            duplicate_encoder_inputs,
-                            evictions,
-                        ) = self._plan_encoder_inputs(
-                            request,
-                            num_computed_tokens,
-                            num_new_tokens,
-                            encoder_compute_budget,
-                            shift_computed_tokens=self.num_prefill_lookahead,
-                            publication_inputs=publication_inputs,
-                        )
-
-                    num_new_tokens = self._clip_prefill_chunk_end(
-                        request, num_computed_tokens, num_new_tokens
+                    # Schedule encoder inputs and clip prefill chunk boundaries.
+                    (
+                        encoder_inputs_to_schedule,
+                        num_new_tokens,
+                        new_encoder_compute_budget,
+                        external_load_encoder_input,
+                        duplicate_encoder_inputs,
+                        evictions,
+                    ) = self._plan_encoder_inputs_and_clip_chunk(
+                        request,
+                        num_computed_tokens,
+                        num_new_tokens,
+                        encoder_compute_budget,
+                        publication_inputs=publication_inputs,
                     )
 
                     if (
