@@ -225,6 +225,8 @@ class CompletedTransfer:
     trigger: StoreTrigger | None
     # False if a worker reported the job as failed.
     success: bool = True
+    # The failure was fatal: the job's memory must not be released or reused.
+    fatal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -758,6 +760,8 @@ class TransferResult:
     success: bool
     transfer_size: int | None = None
     transfer_time: float | None = None
+    # The mechanism gave up on this job; its memory may still be touched.
+    fatal: bool = False
 
 
 class OffloadingWorker(ABC):
@@ -814,6 +818,14 @@ class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
+    extra_config_keys: ClassVar[frozenset[str]] = frozenset(
+        {"access_mode", "offload_prompt_only", "self_describing_kv_events"}
+    )
+
+    @classmethod
+    def get_extra_config_keys(cls, extra_config: Mapping[str, Any]) -> frozenset[str]:
+        """Return the keys accepted by this spec and its selected backend."""
+        return cls.extra_config_keys
 
     @classmethod
     def build_metric_definitions(
