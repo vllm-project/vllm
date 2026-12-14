@@ -15,7 +15,6 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import is_pin_memory_available, is_uva_available
 from vllm.utils.torch_utils import (
     TORCH_DTYPE_TO_ARRAY_TYPECODE,
-    get_accelerator_view_from_cpu_tensor,
 )
 from vllm.v1.conf_compute_utils import register_inplace_h2d_target
 
@@ -56,7 +55,7 @@ class UvaBuffer:
             views = alloc_uva_tensors(size, dtype)
         if views is None:
             cpu = torch.zeros(size, dtype=dtype, device="cpu", pin_memory=True)
-            views = cpu, get_accelerator_view_from_cpu_tensor(cpu)
+            views = cpu, current_platform.get_accelerator_view_from_cpu_tensor(cpu)
         self.cpu, self._uva = views
         self.np = self.cpu.numpy()
 

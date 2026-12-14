@@ -862,21 +862,21 @@ def test_aiter_moe_dispatch_policy_forwarded_to_fused_moe(
 
 
 @pytest.mark.parametrize(
-    ("activation", "biased", "expected_pad"),
+    ("activation", "biased", "expected_pad", "use_mxfp8"),
     [
         # Bias-less (DeepSeek-V4.1): AITER leaves the padded columns unwritten.
-        ("SILU", False, 0),
+        ("SILU", False, 0, False),
+        ("SILU", False, 0, True),
         # Biased (gpt-oss): the pad stays declared, undoubled at TP1.
-        ("SWIGLUOAI", True, 64),
+        ("SWIGLUOAI", True, 64, False),
         # SITU zeroes its own scratch on a non-zero pad.
-        ("SITU", False, 64),
+        ("SITU", False, 64, False),
     ],
 )
 def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
-    activation: str, biased: bool, expected_pad: int
+    activation: str, biased: bool, expected_pad: int, use_mxfp8: bool
 ):
-    """The intermediate pad rocm_aiter_fused_experts hands to AITER for MXFP4
-    W4A16. Until ROCm/aiter#6598 is pinned, a bias-less pad can produce NaN."""
+    """Check the intermediate pad and activation dtype passed to AITER."""
     from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -884,9 +884,10 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
         mxfp4_w4a16_moe_quant_config,
     )
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        derive_aiter_quant_type,
-        rocm_aiter_fused_experts,
+        AiterMxfp4Experts,
+        AiterMxfp4Mxfp8Experts,
     )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 
     _assert_aiter_supported()
     num_experts, hidden_dim, padded, unpadded = 4, 256, 640, 576
@@ -895,6 +896,7 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
         experts_per_token=2,
         hidden_dim=hidden_dim,
         intermediate_size=padded,
+        activation=MoEActivation[activation],
     )
     moe_config.intermediate_size_per_partition_unpadded = unpadded
     bias1 = torch.zeros(num_experts, 2 * padded, device="cuda") if biased else None
@@ -904,24 +906,34 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
         w1_bias=bias1,
     )
     hidden_states = torch.zeros(8, hidden_dim, dtype=torch.bfloat16, device="cuda")
+    experts_cls = AiterMxfp4Mxfp8Experts if use_mxfp8 else AiterMxfp4Experts
+    experts = experts_cls(moe_config, quant_config)
+    workspace = torch.empty(0, device="cuda")
 
     with mock.patch.object(
         rocm_aiter_ops, "fused_moe", return_value=hidden_states
     ) as fused_moe_mock:
-        rocm_aiter_fused_experts(
+        experts.apply(
+            output=torch.empty_like(hidden_states),
             hidden_states=hidden_states,
             w1=torch.empty(0, device="cuda"),
             w2=torch.empty(0, device="cuda"),
             topk_weights=torch.ones(8, 2, device="cuda"),
             topk_ids=torch.zeros(8, 2, dtype=torch.int32, device="cuda"),
-            moe_config=moe_config,
-            quant_type=derive_aiter_quant_type(quant_config),
-            activation=MoEActivation[activation],
-            quant_config=quant_config,
-            bias1=bias1,
+            activation=moe_config.activation,
+            global_num_experts=num_experts,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=workspace,
+            workspace2=workspace,
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
         )
 
     assert fused_moe_mock.call_args.kwargs["intermediate_pad"] == expected_pad
+    expected_dtype = kMxfp8Dynamic.dtype if use_mxfp8 else None
+    assert fused_moe_mock.call_args.kwargs["q_dtype_a"] == expected_dtype
 
 
 @pytest.mark.skipif(
@@ -1190,6 +1202,7 @@ def test_aiter_int4_experts_reject_router_weight_on_input():
     ("backend", "arch", "activation"),
     [
         ("AITER_MXFP4_BF16", "gfx950", "SWIGLUOAI"),
+        ("AITER_MXFP4_MXFP8", "gfx950", "SILU"),
         ("AITER_MXFP4_MXFP4", "gfx950", "SILU"),
         ("AITER_TRITON_MXFP4_BF16", "gfx942", "SWIGLUOAI"),
         ("AITER_TRITON_MXFP4_BF16", "gfx950", "SWIGLUOAI"),
