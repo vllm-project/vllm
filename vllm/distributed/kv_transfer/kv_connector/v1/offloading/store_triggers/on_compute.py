@@ -36,9 +36,10 @@ from vllm.v1.kv_offload.base import (
 
 logger = init_logger(__name__)
 
-# A drain that stores nothing for this many consecutive passes is abandoned:
-# the tier cannot make room, and the request state would otherwise be retained
-# indefinitely. Only passes that call prepare_store and get nothing count.
+# A drain that stores nothing for this many passes is abandoned: the tier
+# cannot make room, and the request state would otherwise be retained
+# indefinitely. Only a declined pass after a completed transfer counts, so idle
+# steps spent waiting for an in-flight transfer do not.
 _MAX_DRAIN_DECLINES = 64
 
 
@@ -188,7 +189,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 continue
             if result.progressed:
                 self._drain_declines.pop(req_id, None)
-            else:
+            elif sink.transfers_completed:
                 declines = self._drain_declines.get(req_id, 0) + 1
                 if declines >= _MAX_DRAIN_DECLINES:
                     logger.warning(

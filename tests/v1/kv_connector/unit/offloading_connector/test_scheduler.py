@@ -3379,29 +3379,96 @@ def test_drain_drops_a_chunk_whose_middle_block_was_reused():
 
 
 def test_drain_abandoned_after_repeated_declines():
-    """A drain that never gets a store is abandoned, so the request is
-    finalized instead of being retained forever."""
+    """A drain declined after every completed transfer is abandoned, so the
+    request is finalized instead of being retained forever."""
     scheduler = _make_dense_drain_scheduler()
     _finish_drain_request(scheduler, num_chunks=2)
+    # A running request stores one chunk per step, so a transfer completes
+    # before every drain pass but the first.
+    num_steps = _MAX_DRAIN_DECLINES + 1
+    other = _make_partial_tail_request(
+        scheduler, request_id="other", num_tokens=4 * num_steps
+    )
+    scheduler._req_status["other"].group_states[0].block_ids[:] = list(
+        range(100, 100 + num_steps)
+    )
 
     def prepare_store(keys, req_context, trigger, **_):
+        if req_context.req_id == "other":
+            return generate_store_output(keys)
         output = generate_store_output([])
         output.keys_to_retry = list(keys)
         return output
 
     _as_mock(scheduler.manager.prepare_store).side_effect = prepare_store
 
-    finish = SchedulerOutput.make_empty()
-    finish.finished_req_ids = {"req"}
-    assert _drain_step(scheduler, finish) == ([], [])
-    for _ in range(_MAX_DRAIN_DECLINES - 1):
-        assert _drain_step(scheduler, SchedulerOutput.make_empty()) == ([], [])
+    for step in range(num_steps):
+        assert "req" in scheduler._req_status
+        output = SchedulerOutput.make_empty()
+        if step == 0:
+            output.finished_req_ids = {"req"}
+        other.num_computed_tokens = 4 * step
+        output.num_scheduled_tokens = {"other": 4}
+        assert _drain_step(scheduler, output) == (
+            [StoreTrigger.ON_COMPUTE],
+            [[100 + step]],
+        )
 
     assert "req" not in scheduler._req_status
     _as_mock(scheduler.manager.on_request_finished).assert_called_once()
     reduced = scheduler._connector_stats.reduce()
     assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
     assert not reduced.get(_ConnectorMetricName.DROPPED_CHUNKS)
+
+
+def test_drain_outlasts_idle_steps_waiting_on_a_store():
+    """A drain declined while another request's store holds the tier's room
+    is not abandoned by the idle steps the engine takes to wait for that
+    store, and stores its tail once the store completes."""
+    scheduler = _make_dense_drain_scheduler()
+    _finish_drain_request(scheduler, num_chunks=2)
+    other = _make_partial_tail_request(scheduler, request_id="other", num_tokens=8)
+    other.num_computed_tokens = 0
+    scheduler._req_status["other"].group_states[0].block_ids[:] = [21, 22]
+
+    def prepare_store(keys, req_context, trigger, **_):
+        if req_context.req_id == "req":
+            return None
+        return generate_store_output(keys)
+
+    _as_mock(scheduler.manager.prepare_store).side_effect = prepare_store
+
+    output = SchedulerOutput.make_empty()
+    output.finished_req_ids = {"req"}
+    output.num_scheduled_tokens = {"other": 8}
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [job_id] = meta.store_jobs
+
+    for _ in range(2 * _MAX_DRAIN_DECLINES):
+        # The in-flight store keeps the engine stepping with nothing scheduled.
+        assert scheduler.has_pending_push_work()
+        assert _drain_step(scheduler, SchedulerOutput.make_empty()) == ([], [])
+
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={job_id: 1}
+            )
+        )
+    )
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger, **_: generate_store_output(keys)
+    )
+    assert _drain_step(scheduler, SchedulerOutput.make_empty()) == (
+        [StoreTrigger.ON_COMPUTE],
+        [[11, 12]],
+    )
+    assert "req" not in scheduler._req_status
+    _as_mock(scheduler.manager.on_request_finished).assert_called_once()
+    assert not scheduler._connector_stats.reduce().get(
+        _ConnectorMetricName.ALLOCATION_FAILURE
+    )
 
 
 def test_handoff_partial_tail_skips_a_zeroed_source():
