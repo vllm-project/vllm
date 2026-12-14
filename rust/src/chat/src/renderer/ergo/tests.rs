@@ -18,6 +18,7 @@ use super::{
     DEFAULT_SYSTEM_PROMPT, ErgoChatRenderer, FUNCTION_END, FUNCTION_START, INTERACTION_END,
     INTERACTION_START, REASONING_END, REASONING_START,
 };
+use crate::renderer::test_utils::tool_search_request;
 use crate::request::{ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode};
 use crate::{AssistantContentBlock, AssistantToolCall, ChatRenderer, EffortValue};
 
@@ -529,4 +530,16 @@ async fn rendered_prompt_drives_the_ergo_output_parser() {
         run(false, &encode("brown")).await,
         (None, "brown".to_string(), vec![])
     );
+}
+
+/// Ergo has no form of a tool reference: a tool search result is written as
+/// the referenced tools' schema lines.
+#[test]
+fn tool_references_render_as_schema_lines() {
+    let prompt = render_text(&tool_search_request(&["get_weather", "get_time"]));
+    let result = prompt.split_once("CodeExecutor<ctrl0>").unwrap().1;
+    let result = result.split_once("<ctrl100>").unwrap().0;
+    expect![[r#"
+        {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+        {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}"#]].assert_eq(result);
 }

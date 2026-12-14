@@ -11,12 +11,14 @@ use serde_json::{Map, Value, json};
 use vllm_tokenizer::Tokenizer;
 
 use super::super::MediaPartSource;
+use super::super::tool_reference::run_schema_lines;
 use super::KimiK3Variant;
 use crate::EffortValue;
 use crate::error::{Error, Result, invalid_messages};
 use crate::reasoning::ReasoningControl;
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
+    ResolvedToolContext,
 };
 use crate::{AssistantContentBlock, AssistantToolCall};
 
@@ -83,6 +85,7 @@ pub(super) fn render_request_with_media_order(
     let thinking = reasoning.is_enabled();
     let thinking_effort = reasoning.effort().and_then(EffortValue::as_str);
     let tools = request_tools(request);
+    let tool_context = &request.tool_context;
     let mut out = K3TokenWriter::new(tokenizer);
 
     if !tools.is_empty() {
@@ -152,7 +155,14 @@ pub(super) fn render_request_with_media_order(
                          assistant tool_call"
                 )
             })?;
-            write_tool_message(out, tool_name, position, message_index, &content)?;
+            write_tool_message(
+                out,
+                tool_context,
+                tool_name,
+                position,
+                message_index,
+                &content,
+            )?;
         }
         Ok(())
     };
@@ -178,14 +188,28 @@ pub(super) fn render_request_with_media_order(
             } if !local_tools.is_empty() => {
                 write_tool_declare(&mut out, local_tools, true)?;
                 if !content_is_empty(content) {
-                    write_role_message(&mut out, "system", None, message_index, content)?;
+                    write_role_message(
+                        &mut out,
+                        tool_context,
+                        "system",
+                        None,
+                        message_index,
+                        content,
+                    )?;
                 }
             }
             ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
-                write_role_message(&mut out, "system", None, message_index, content)?;
+                write_role_message(
+                    &mut out,
+                    tool_context,
+                    "system",
+                    None,
+                    message_index,
+                    content,
+                )?;
             }
             ChatMessage::User { content } => {
-                write_role_message(&mut out, "user", None, message_index, content)?;
+                write_role_message(&mut out, tool_context, "user", None, message_index, content)?;
             }
             ChatMessage::Assistant { content } => {
                 tool_call_id_index.clear();
@@ -359,6 +383,7 @@ fn write_internal_system(
 
 fn write_role_message(
     out: &mut K3TokenWriter<'_>,
+    tool_context: &ResolvedToolContext,
     role: &str,
     name: Option<&str>,
     message_index: usize,
@@ -370,13 +395,14 @@ fn write_role_message(
     }
     let attr_refs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
     write_open_tag(out, "message", &attr_refs)?;
-    write_content(out, message_index, content)?;
+    write_content(out, tool_context, message_index, content)?;
     write_close_tag(out, "message")?;
     out.control(END_OF_MSG)
 }
 
 fn write_tool_message(
     out: &mut K3TokenWriter<'_>,
+    tool_context: &ResolvedToolContext,
     tool_name: &str,
     index: usize,
     message_index: usize,
@@ -388,7 +414,7 @@ fn write_tool_message(
         "message",
         &[("role", "tool"), ("tool", tool_name), ("index", &index_str)],
     )?;
-    write_content(out, message_index, content)?;
+    write_content(out, tool_context, message_index, content)?;
     write_close_tag(out, "message")?;
     out.control(END_OF_MSG)
 }
@@ -472,6 +498,7 @@ fn write_assistant_tool_call(
 
 fn write_content(
     out: &mut K3TokenWriter<'_>,
+    tool_context: &ResolvedToolContext,
     message_index: usize,
     content: &ChatContent,
 ) -> Result<()> {
@@ -493,8 +520,14 @@ fn write_content(
                     ChatContentPart::AudioUrl { .. } => {
                         return Err(Error::UnsupportedMultimodalContent("audio_url"));
                     }
+                    // K3 has no form of a tool reference: each run of them is
+                    // written as one text of the tools' schema lines.
                     ChatContentPart::ToolReference { .. } => {
-                        return Err(Error::UnsupportedContentPart("tool_reference"));
+                        if let Some(lines) =
+                            run_schema_lines(tool_context, parts, content_part_index)
+                        {
+                            write_text_with_images(out, &lines)?;
+                        }
                     }
                 }
             }
