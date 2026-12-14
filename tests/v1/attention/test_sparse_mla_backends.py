@@ -4755,7 +4755,7 @@ def test_hisparse_fp8_decode_resolves_rows_once_then_runs_batched_attention():
     resolve_residency_mock = MagicMock(side_effect=resolve_residency)
     cache = _StubHiSparseCacheHandle(
         runtime=SimpleNamespace(
-            hot=SimpleNamespace(attention_cache=hot_cache),
+            hot=SimpleNamespace(attention_cache=hot_cache, block_size=block_size),
             max_swap_rows=num_tokens,
         ),
         host_block_table=torch.empty(num_decodes, 1, dtype=torch.int32, device=device),
