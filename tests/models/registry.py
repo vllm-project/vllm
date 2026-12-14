@@ -664,6 +664,11 @@ _EMBEDDING_EXAMPLE_MODELS = {
     "XLMRobertaModel": _HfExamplesInfo("vllm/multilingual-e5-small"),
     # [Multimodal]
     "CLIPModel": _HfExamplesInfo("openai/clip-vit-base-patch32"),
+    "KananaVDecideModel": _HfExamplesInfo(
+        "kakaocorp/kanana-2-v-decide-3b-2611",
+        revision="12820d654ed9789a0f7f48daeee1703c3483c464",
+        trust_remote_code=True,
+    ),
     "LlamaNemotronVLModel": _HfExamplesInfo(
         "nvidia/llama-nemotron-embed-vl-1b-v2", trust_remote_code=True
     ),
@@ -1227,6 +1232,11 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         trust_remote_code=True,
         # required by current PrefixLM implementation
         max_num_batched_tokens=31872,
+    ),
+    "Molmo3ForConditionalGeneration": _HfExamplesInfo(
+        "allenai/Molmo3-4B",
+        # required by current PrefixLM implementation
+        max_num_batched_tokens=16384,
     ),
     "MuseGlimmerForConditionalGeneration": _HfExamplesInfo(
         "meta-models/Muse-Glimmer-30B",

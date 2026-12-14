@@ -20,7 +20,7 @@ import functools
 import gc
 import time
 from collections.abc import Generator, Iterable
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any, NamedTuple
@@ -413,6 +413,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         load_dummy_weights: bool = False,
         *args,
         model: nn.Module | None = None,
+        weights_allocation_context: AbstractContextManager | None = None,
+        runtime_allocation_context: AbstractContextManager | None = None,
         **kwargs,
     ) -> None:
         time_before_load = time.perf_counter()
@@ -420,7 +422,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.load_config.load_format = "dummy"
         self.eplb.prepare_load()
         eplb_models_added = False
-        with DeviceMemoryProfiler() as m:
+        weights_ctx = weights_allocation_context or nullcontext()
+        with weights_ctx, DeviceMemoryProfiler() as m:
             model_loader = get_model_loader(self.vllm_config.load_config)
             logger.info_once("Loading model from scratch...")
 
@@ -468,6 +471,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             time_after_load - time_before_load,
         )
 
+        runtime_ctx = runtime_allocation_context or nullcontext()
+        with runtime_ctx:
+            self._init_runtime_state(
+                eplb_models_added=eplb_models_added,
+                load_dummy_weights=load_dummy_weights,
+            )
+
+    def _init_runtime_state(
+        self,
+        *,
+        eplb_models_added: bool,
+        load_dummy_weights: bool,
+    ) -> None:
         self.model_state = init_model_state(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )

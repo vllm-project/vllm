@@ -43,9 +43,6 @@ _MODULES = {
     "shift_rel_proj": "ops.sconv",
     "short_conv": "ops.sconv",
 }
-# ROCm has no looped model: `amd/model.py` names the loop architecture and
-# rejects looped checkpoints.
-_AMD_MODULES = {**_MODULES, "Inkling2LoopForConditionalGeneration": "model"}
 
 __all__ = [
     "Inkling2DSparkModel",
@@ -73,7 +70,7 @@ def __getattr__(name: str):
         from vllm.platforms import current_platform
 
         if current_platform.is_rocm():
-            module = f"{__name__}.amd.{_AMD_MODULES[name]}"
+            module = f"{__name__}.amd.{_MODULES[name]}"
         else:
             module = f"{__name__}.nvidia.{_MODULES[name]}"
         return getattr(import_module(module), name)
