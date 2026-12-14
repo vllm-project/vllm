@@ -9,7 +9,9 @@ from dataclasses import dataclass
 
 import pytest
 import torch
+from torch.overrides import TorchFunctionMode
 
+import vllm.v1.attention.backends.gdn_attn as gdn_attn
 from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
@@ -340,6 +342,96 @@ def test_update_block_table_stages_all_groups_in_one_pass():
         n = source.num_spec_decodes
         torch.testing.assert_close(rows[:n], per_group[g][:n, : num_spec + 1])
         assert torch.all(rows[n:] == NULL_BLOCK_ID)
+
+
+class _CountSlices(TorchFunctionMode):
+    """Counts indexing ops on the watched tensors."""
+
+    def __init__(self, watched: list[torch.Tensor]):
+        super().__init__()
+        self.watched = watched
+        self.count = 0
+
+    def __torch_function__(self, func, types, args: tuple = (), kwargs=None):
+        if func is torch.Tensor.__getitem__ and any(args[0] is t for t in self.watched):
+            self.count += 1
+        return func(*args, **(kwargs or {}))
+
+
+def test_update_block_table_pooled_steps_skip_discarded_work(monkeypatch):
+    """When the staging pool stages a decode step, update_block_table() does no
+    per-group work whose result it would discard: it does not slice the aligned
+    indices, reuses each group's staged buffer view across steps, and builds the
+    same metadata dataclasses.replace() would without calling it."""
+    num_groups, num_spec = 4, 2
+    batch = BatchSpec(seq_lens=[40, 50, 60], query_lens=[3, 3, 3])
+    builders = [
+        _create_gdn_builder(num_spec, full_cuda_graph=True) for _ in range(num_groups)
+    ]
+    for builder in builders:
+        builder.vllm_config.cache_config.enable_prefix_caching = True
+    common = _common_attn_metadata(builders[0], batch)
+    draft_tokens = [num_spec] * batch.batch_size
+    replace_calls = []
+    real_replace = gdn_attn.replace
+    fields = (
+        "spec_state_indices_tensor",
+        "non_spec_state_indices_tensor",
+        "prefill_state_indices",
+    )
+
+    previous = None
+    for step in range(2):
+        per_group = [
+            mamba_get_block_table_tensor(
+                common.block_table_tensor + 1000 * g + 100 * step,
+                common.seq_lens,
+                builders[0].kv_cache_spec,
+                True,
+                builders[0].num_speculative_blocks,
+            )
+            for g in range(num_groups)
+        ]
+        stacked = torch.stack(per_group)
+        for g, builder in enumerate(builders):
+            builder.mamba_aligned_state_indices = stacked[g]
+        source = _build(builders[0], batch, draft_tokens, common.block_table_tensor)
+
+        monkeypatch.setattr(
+            gdn_attn,
+            "replace",
+            lambda *a, **k: replace_calls.append(a) or real_replace(*a, **k),
+        )
+        counter = _CountSlices([b.mamba_aligned_state_indices for b in builders])
+        with counter:
+            metas = [
+                builder.update_block_table(
+                    source, common.block_table_tensor, common.slot_mapping
+                )
+                for builder in builders[1:]
+            ]
+        monkeypatch.setattr(gdn_attn, "replace", real_replace)
+
+        assert counter.count == 0
+        assert replace_calls == []
+        n = source.num_spec_decodes
+        for g, meta in enumerate(metas, start=1):
+            assert type(meta) is GDNAttentionMetadata and meta is not source
+            reference = real_replace(
+                source, **{field: getattr(meta, field) for field in fields}
+            )
+            assert meta.__dict__.keys() == reference.__dict__.keys()
+            for key, value in reference.__dict__.items():
+                assert getattr(meta, key) is value, key
+            rows = meta.spec_state_indices_tensor
+            assert rows is not None
+            assert rows.data_ptr() == builders[g].spec_state_indices_tensor.data_ptr()
+            torch.testing.assert_close(rows[:n], per_group[g][:n, : num_spec + 1])
+            assert torch.all(rows[n:] == NULL_BLOCK_ID)
+        if previous is not None:
+            for meta, prev in zip(metas, previous):
+                assert meta.spec_state_indices_tensor is prev.spec_state_indices_tensor
+        previous = metas
 
 
 def test_has_initial_state_after_reclassification():
