@@ -52,6 +52,28 @@ it can satisfy a resident hit directly and is the required staging tier for
 secondary-to-GPU loads. Consequently, an empty tier list allows CPU hits but
 does not query any secondary tier.
 
+## Cache-aware admission
+
+Cache-aware admission (`--cache-aware-admission-window`) reorders the first
+waiting requests by how much of their prompt is cached, using the GPU prefix
+hit alone by default. With `--cache-aware-admission-key uncached` it ranks by
+the prompt tokens left to compute and counts the hit the CPU tier can load
+now, so a request whose prefix was offloaded is not treated as uncached. Add
+these flags to a CPU-tier setup such as the one in
+[Single-Tier Setup](#single-tier-setup-cpu-only):
+
+```bash
+  --cache-aware-admission-window 32 \
+  --cache-aware-admission-key uncached \
+  --cache-aware-admission-max-wait 900
+```
+
+The lookup reads only CPU-tier chunks whose store has completed and changes no
+tier state; secondary tiers are not queried. A large prompt with little cached
+can be passed over while the queue stays full.
+`--cache-aware-admission-max-wait` (seconds, `0` = off) puts requests that
+have waited longer first, oldest first.
+
 ## Terminology: Chunks
 
 The unit of operation is a **chunk** — a fixed-size piece of KV data covering a group of tokens. By default, a chunk maps to a single accelerator block. A configurable `blocks_per_chunk` parameter allows larger chunks, yielding larger I/Os to the host and secondary tiers.
