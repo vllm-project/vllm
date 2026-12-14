@@ -785,6 +785,65 @@ def test_reshape_and_cache_flash_unaligned_rows(
     )
 
 
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+@pytest.mark.parametrize("kv_cache_layout", CACHE_LAYOUTS)
+@torch.inference_mode()
+def test_reshape_and_cache_flash_empty_and_non_pow2_block_size(
+    kv_cache_factory_flashinfer,
+    kv_cache_dtype: str,
+    kv_cache_layout: str,
+) -> None:
+    """Verify empty batches do not trigger invalid-grid launches and
+    non-power-of-2 block sizes match the reference implementation."""
+    device = CUDA_DEVICES[0]
+    dtype = torch.bfloat16
+    num_heads, head_size, block_size, num_blocks = 4, 128, 12, 16
+
+    key_caches, value_caches = kv_cache_factory_flashinfer(
+        num_blocks,
+        block_size,
+        1,
+        num_heads,
+        head_size,
+        kv_cache_dtype,
+        dtype,
+        device=device,
+        cache_layout=kv_cache_layout,
+    )
+    key_cache, value_cache = key_caches[0], value_caches[0]
+    empty_k = torch.empty((0, num_heads, head_size), dtype=dtype, device=device)
+    empty_v = torch.empty((0, num_heads, head_size), dtype=dtype, device=device)
+    empty_slots = torch.empty((0,), dtype=torch.long, device=device)
+    scale = torch.ones((1,), dtype=torch.float32, device=device)
+    ops.reshape_and_cache_flash(
+        empty_k,
+        empty_v,
+        key_cache,
+        value_cache,
+        empty_slots,
+        kv_cache_dtype,
+        scale,
+        scale,
+    )
+    torch.accelerator.synchronize()
+
+    test_reshape_and_cache_flash(
+        kv_cache_factory_flashinfer,
+        num_tokens=36,
+        num_heads=num_heads,
+        head_size=head_size,
+        block_size=block_size,
+        num_blocks=num_blocks,
+        dtype=dtype,
+        seed=0,
+        device=device,
+        kv_cache_dtype=kv_cache_dtype,
+        kv_cache_layout=kv_cache_layout,
+        kv_scale_type="attn_head",
+        implementation="cuda",
+    )
+
+
 @pytest.mark.parametrize("direction", COPYING_DIRECTION)
 @pytest.mark.parametrize("num_mappings", NUM_MAPPINGS)
 @pytest.mark.parametrize("num_heads", NUM_HEADS)
