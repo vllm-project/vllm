@@ -6,9 +6,9 @@
 weights for loading and, once loaded, dequantizes each expert to bf16 and
 quantizes it to MXFP4 (e2m1 values, e8m0 block-32 scales) for the aiter MXFP4
 MoE kernels: half the expert bytes of FP8. `VLLM_FP8_MOE_REQUANT_ACT` selects
-the activation dtype: a8w4 (fp8 per-token; aiter's interleaved FlyDSL kernels,
-the `AITER_MXFP4_BF16` backend; default), a4w4 (MXFP4 activations,
-`AITER_MXFP4_MXFP4`) or a16w4 (bf16, `AITER_TRITON_MXFP4_BF16`).
+the activation dtype: a8w4 (MXFP8 activations quantized inside AITER,
+`AITER_MXFP4_MXFP8`; default), a4w4 (MXFP4 activations, `AITER_MXFP4_MXFP4`),
+or a16w4 (BF16 activations, `AITER_TRITON_MXFP4_BF16`).
 """
 
 import torch
@@ -59,10 +59,9 @@ class Fp8BlockExpertsAsMxfp4FusedMoE(Mxfp4OnlineMoEMethod):
 
         act = envs.VLLM_FP8_MOE_REQUANT_ACT.lower()
         moe_config = layer.moe_config
-        # a4w4 asks for MXFP4 activations (AITER_MXFP4_MXFP4). With bf16
-        # activations the oracle picks AITER_MXFP4_BF16, whose interleaved
-        # weight layout makes aiter quantize activations to fp8 (a8w4); true
-        # bf16 activations need the aiter Triton backend.
+        # a4w4 requests MXFP4 directly. For a8w4, AITER_MXFP4_MXFP8 takes
+        # BF16 inputs and explicitly selects MXFP8 inside AITER. For a16w4,
+        # the Triton backend keeps BF16 activations.
         self.activation_quant_key = kMxfp4Dynamic if act == "a4w4" else None  # type: ignore[assignment]
         # The FP8 method only creates/loads the block-FP8 parameters; build it
         # before the MXFP4 backend override below (it resolves moe_backend too).
