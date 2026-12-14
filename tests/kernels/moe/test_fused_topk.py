@@ -588,3 +588,93 @@ def test_topk_without_bias_matches_zero_bias(
             atol=0,
             rtol=0,
         )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="This test is skipped on non-CUDA platform.",
+)
+@pytest.mark.parametrize("num_tokens", [1, 3, 33, 2047])
+@pytest.mark.parametrize(
+    ("num_experts", "topk"),
+    [
+        (4, 1),
+        (8, 1),
+        (8, 2),
+        (16, 2),
+        (16, 4),
+        (32, 4),
+        (64, 6),
+        (64, 8),
+        (128, 1),
+        (128, 4),
+        (128, 8),
+        (128, 10),
+    ],
+)
+@pytest.mark.parametrize("renormalize", [True, False])
+@pytest.mark.parametrize("scoring_func", ["softmax", "sigmoid"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.half, torch.float32])
+@pytest.mark.parametrize("ties", [False, True])
+def test_subwarp_topk_without_bias_matches_zero_bias(
+    num_tokens: int,
+    num_experts: int,
+    topk: int,
+    renormalize: bool,
+    scoring_func: str,
+    dtype: torch.dtype,
+    ties: bool,
+):
+    """Sub-warp top-k rows (THREADS_PER_ROW < 32, including THREADS_PER_ROW < 4
+    and k > THREADS_PER_ROW fallback) without bias must match zero-bias bit for
+    bit across partial warps, NaN/+Inf/-Inf/0.0/all-tie rows, and padding."""
+    torch.manual_seed(0)
+    if ties:
+        gating_output = _tie_heavy_logits(num_tokens, num_experts, dtype)
+        if num_tokens > 4:
+            gating_output[3] = float("-inf")
+            gating_output[4] = 0.0
+    else:
+        gating_output = torch.randn(
+            (num_tokens, num_experts), dtype=dtype, device="cuda"
+        )
+    is_padding = torch.arange(num_tokens, device="cuda") % 5 == 4
+    zero_bias = torch.zeros(num_experts, dtype=torch.float32, device="cuda")
+    extra_args = {"routed_scaling_factor": 2.5} if scoring_func == "sigmoid" else {}
+    topk_func = ops.topk_softmax if scoring_func == "softmax" else ops.topk_sigmoid
+
+    outputs = []
+    for bias in (None, zero_bias):
+        topk_weights = torch.empty(
+            (num_tokens, topk), dtype=torch.float32, device="cuda"
+        )
+        topk_ids = torch.empty((num_tokens, topk), dtype=torch.int32, device="cuda")
+        token_expert_indices = torch.empty_like(topk_ids)
+        topk_func(
+            topk_weights,
+            topk_ids,
+            token_expert_indices,
+            gating_output,
+            renormalize=renormalize,
+            e_score_correction_bias=bias,
+            is_padding=is_padding,
+            **extra_args,
+        )
+        outputs.append((topk_weights.view(torch.int32), topk_ids, token_expert_indices))
+
+    for out, ref in zip(*outputs):
+        assert torch.equal(out, ref)
+
+    if ties:
+        scores = (
+            torch.softmax(gating_output.float(), dim=-1)
+            if scoring_func == "softmax"
+            else torch.sigmoid(gating_output.float())
+        )
+        scores = torch.nan_to_num(scores, nan=0.0, posinf=0.0, neginf=0.0)
+        expected_ids = torch.sort(scores, dim=-1, descending=True, stable=True)[1]
+        topk_ids = outputs[0][1]
+        assert torch.equal(
+            topk_ids[~is_padding],
+            expected_ids[~is_padding, :topk].to(torch.int32),
+        )
