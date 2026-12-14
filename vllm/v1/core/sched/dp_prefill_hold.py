@@ -577,7 +577,7 @@ class PrefillHold:
         """Yield queued requests' tokens left to prefill in admission order."""
         sched = self._scheduler
         ordering = sched.ordering
-        if ordering.reorder_running_prefills:
+        if ordering.orders_running_prefills:
             chunks = sorted(chunks, key=ordering.key)
         else:
             chunks = sorted(chunks, key=lambda r: r.arrival_time)

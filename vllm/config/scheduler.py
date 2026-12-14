@@ -208,9 +208,9 @@ class SchedulerConfig:
     - "shortest_prefill_first" means requests with fewer prompt tokens left to
       prefill are handled first: waiting requests by the tokens their prefix
       cache hit leaves, and running prefill chunks by the tokens not yet
-      computed. With a KV connector, a waiting request's hit is known once it
-      has been looked up; until then it follows the others in order of
-      arrival. Preempted requests go first, as do those waiting longer than
+      computed, in one order. With a KV connector, a waiting request's hit is
+      known once it has been looked up; until then it follows the others in
+      order of arrival. Preempted requests go first, as do those waiting longer than
       `shortest_prefill_first_max_wait`.
       `cache_aware_admission_window` has no effect under this policy."""
 

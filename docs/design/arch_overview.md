@@ -155,7 +155,8 @@ Three policies are supported via `--scheduling-policy`:
 - **Shortest prefill first**: requests with the fewest prompt tokens left to
     prefill go first. For a waiting request this is what its prefix cache hit
     leaves to compute; for a running prefill chunk, the tokens not yet
-    computed. With a KV connector, waiting requests whose hit has not been
+    computed. The two take their turn in one order, so a short waiting request
+    goes ahead of a long running prefill. With a KV connector, waiting requests whose hit has not been
     looked up yet follow the others in order of arrival. Preempted requests,
     and requests that arrived more than `--shortest-prefill-first-max-wait`
     seconds ago, go ahead of the others. Preemption takes the last running

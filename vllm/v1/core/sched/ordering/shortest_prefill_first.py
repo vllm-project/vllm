@@ -73,7 +73,7 @@ class _Queue(KeyedRequestQueue):
 
 class ShortestPrefillFirstOrdering(Ordering):  # unref: ignore[unused-class]
     """Fewest prompt tokens left to prefill first, earlier arrival breaking
-    ties: among waiting requests, and among running prefill chunks.
+    ties: waiting requests and running prefill chunks in one order.
 
     What is left is the scheduler's estimate for a waiting request: its tokens
     not yet computed, or else not in the local prefix cache. A KV connector
@@ -87,7 +87,7 @@ class ShortestPrefillFirstOrdering(Ordering):  # unref: ignore[unused-class]
     """
 
     refreshes_queues = True
-    reorder_running_prefills = True
+    orders_running_prefills = True
 
     def __init__(self, context: OrderingContext) -> None:
         super().__init__(context)
