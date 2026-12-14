@@ -100,6 +100,7 @@ def _make_runner(
         ),
         adaptive_verification=None,
         speculator=None,
+        attn_groups=[],
         rejection_sampler=None,
         decode_query_len=num_spec_steps + 1,
         is_pooling_model=False,
@@ -337,6 +338,28 @@ def test_context_prefill_warmup_stays_within_the_context_and_vocabulary():
     assert request.num_computed_tokens == 100
     vocab_size = runner.model_config.get_vocab_size()
     assert max(request.prompt_token_ids) < vocab_size < len(request.prompt_token_ids)
+
+
+def test_context_prefill_warmup_queries_exceed_the_decode_threshold():
+    """Backends run queries up to their reorder threshold as decodes, which
+    skip up-projecting the context."""
+    runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
+    runner.attn_groups = [
+        [
+            SimpleNamespace(
+                metadata_builders=[SimpleNamespace(reorder_batch_threshold=512)]
+            )
+        ]
+    ]
+    outputs: list[SchedulerOutput] = []
+
+    assert run_context_prefill_warmup(
+        runner, outputs.append, lambda grammar_output: None, num_context_tokens=100
+    )
+
+    request = outputs[0].scheduled_new_reqs[0]
+    assert request.num_computed_tokens == 100
+    assert outputs[0].num_scheduled_tokens[request.req_id] == 513
 
 
 def test_context_prefill_warmup_reserves_drafting_slots():

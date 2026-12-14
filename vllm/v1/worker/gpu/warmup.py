@@ -496,7 +496,19 @@ def run_context_prefill_warmup(
     budget: MLA then accumulates the context's attention over every prefill
     token of the step, as when a batch mixes prefix cache hits and misses.
     """
-    query_len = model_runner.decode_query_len + 1
+    # Backends run queries up to their reorder threshold as decodes, which
+    # read the context without up-projecting it.
+    decode_threshold = max(
+        (
+            builder.reorder_batch_threshold or 1
+            for groups in model_runner.attn_groups
+            + getattr(model_runner.speculator, "attn_groups", [])
+            for group in groups
+            for builder in group.metadata_builders
+        ),
+        default=1,
+    )
+    query_len = max(model_runner.decode_query_len, decode_threshold) + 1
     # Leave room for a sampled token after the prompt; and no request needs
     # more context than the step does.
     context_len = min(model_runner.max_model_len - query_len - 1, num_context_tokens)
