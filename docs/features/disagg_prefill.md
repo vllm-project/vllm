@@ -155,7 +155,7 @@ vllm serve <MODEL> \
 
 Notes and current limits:
 
-- **Connector support:** Connectors that forward `kv_transfer_params` (such as `NixlConnector` pull mode) carry checksums automatically. `NixlPushConnector`, `MooncakeConnector`, and `MooncakePullConnector` carry checksums on their transfer side channels. For verification of offloaded KV, see [Mooncake Store checksums](mooncake_store_connector_usage.md#kv-checksums).
+- **Connector support:** Connectors that forward `kv_transfer_params` (such as `NixlConnector` pull mode) carry checksums automatically. `NixlPushConnector`, `MooncakeConnector`, and `MooncakePullConnector` carry checksums on their transfer side channels. For verification of offloaded KV, see [Mooncake Store checksums](mooncake_store_connector_usage.md#kv-checksums) and [OffloadingConnector checksums](kv_offloading_usage.md#kv-checksums).
 - **Topology support** includes different tensor-parallel (TP), pipeline-parallel (PP), prefill context-parallel (PCP) and decode context-parallel (DCP) sizes, block sizes and KV cache layouts. The connector's topology limits still apply. For DCP-sharded groups, workers must split tokens across ranks that hold the same KV heads.
 - **Prefix cache hits** must leave the first loaded block aligned with a producer block. With 16 tokens per local block and DCP 2 on the producer, each checksum covers 32 tokens in a sharded group. A consumer with DCP 1 can verify a load starting at token 32. A load starting at token 16 is unverified and follows `kv_load_failure_policy`.
 - **Platform requirements:** `enable_kv_checksum` requires Triton on CUDA, ROCm, or XPU.

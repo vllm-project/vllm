@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
-from typing import NamedTuple
+from collections.abc import Iterator
+from dataclasses import replace
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
@@ -13,8 +15,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     ReqId,
+    StoredBlockHashes,
+    TransferJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    KV_CHECKSUM_BYTES_PER_BLOCK,
+    KV_CHECKSUM_LAYOUT_TAG,
     get_offloading_group_ids,
 )
 from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
@@ -37,6 +43,9 @@ from vllm.v1.kv_offload.base import (
     StoreTrigger,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+
+if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
 
 
 class _StoreJob(NamedTuple):
@@ -88,6 +97,8 @@ class OffloadingConnectorWorker:
             )
         )
 
+        self._kv_checksums = self.spec.config.layout_tag == KV_CHECKSUM_LAYOUT_TAG
+        self._kv_checksum_worker: KVChecksumWorker | None = None
         # job_id -> the load's request and destination spec.
         self._load_jobs: dict[int, _LoadJob] = {}
         self._load_error_block_ids: set[int] = set()
@@ -105,6 +116,23 @@ class OffloadingConnectorWorker:
         self._kv_caches = kv_caches
         self.worker = self.spec.get_worker(kv_caches)
         self.worker.start_deferred_setup()
+
+    def set_kv_checksum_worker(self, kv_checksum_worker: "KVChecksumWorker") -> None:
+        self._kv_checksum_worker = kv_checksum_worker
+
+    def _checksum_tensor(self) -> CanonicalKVCacheTensor:
+        """The per-block KV checksums, offloaded as one more KV tensor."""
+        if self._kv_checksum_worker is None:
+            raise RuntimeError(
+                "Offloaded KV stores checksums, but no KV checksum worker was set"
+            )
+        checksums = self._kv_checksum_worker.init_block_checksums()
+        return CanonicalKVCacheTensor(
+            tensor=checksums.view(torch.int8).view(
+                checksums.shape[0], KV_CHECKSUM_BYTES_PER_BLOCK
+            ),
+            page_size_bytes=KV_CHECKSUM_BYTES_PER_BLOCK,
+        )
 
     def register_kv_caches(self, kv_caches: KVCacheViews):
         kv_cache_config = self.kv_cache_config
@@ -146,6 +174,10 @@ class OffloadingConnectorWorker:
         pages = {s for n in tensors_per_block for s in memory.layer_spans[n]}
         segments = memory.segments
         if len(segments) == 1 and len(pages) > 1:
+            if self._kv_checksums:
+                raise NotImplementedError(
+                    "KV checksums do not support offloading packed KV blocks."
+                )
             (segment,) = segments
             stride = segment.block_stride
             packed = memory.span_view(
@@ -201,6 +233,16 @@ class OffloadingConnectorWorker:
                 group_refs += block_data_refs[layer_name]
             group_data_refs.append(group_refs)
 
+        if self._kv_checksums:
+            # Each chunk belongs to one group, so the groups share the tensor.
+            block_tensors.append(self._checksum_tensor())
+            checksum_ref = CanonicalKVCacheRef(
+                tensor_idx=len(block_tensors) - 1,
+                page_size_bytes=KV_CHECKSUM_BYTES_PER_BLOCK,
+            )
+            for group_refs in group_data_refs:
+                group_refs.append(checksum_ref)
+
         canonical_kv_caches = CanonicalKVCaches(
             tensors=block_tensors,
             group_data_refs=group_data_refs,
@@ -222,8 +264,7 @@ class OffloadingConnectorWorker:
             if not self._is_store_writer:
                 self._connector_worker_meta.mark_completed(job_id)
                 continue
-            assert isinstance(entry.src_spec, GPULoadStoreSpec)
-            flushed.append(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
+            flushed.append(self._make_store_job(job_id, entry))
 
         if (
             kv_connector_metadata.store_jobs
@@ -257,6 +298,39 @@ class OffloadingConnectorWorker:
         else:
             for job in deferred:
                 self._submit_store(job)
+
+    def _make_store_job(self, job_id: int, entry: TransferJob) -> _StoreJob:
+        """Queue a store, first tagging its blocks' KV checksums if enabled.
+
+        The checksums run on the current stream, which the store's copy waits
+        on, so the copy reads the entries with the KV.
+        """
+        assert isinstance(entry.src_spec, GPULoadStoreSpec)
+        if self._kv_checksums:
+            assert self._kv_checksum_worker is not None
+            assert entry.block_hashes is not None
+            self._kv_checksum_worker.save_block_checksums(
+                self._block_checksum_runs(entry.src_spec, entry.block_hashes)
+            )
+        return _StoreJob(job_id, entry.src_spec, entry.dst_spec)
+
+    def _block_checksum_runs(
+        self, src_spec: GPULoadStoreSpec, block_hashes: StoredBlockHashes
+    ) -> Iterator[tuple[int, int, list[int], tuple[bytes, ...]]]:
+        """One run per group: its first block position, block IDs and hashes."""
+        block_ids = src_spec.block_ids.tolist()
+        offset = 0
+        for group, first, size in zip(
+            self.spec.config.groups, src_spec.block_indices, src_spec.group_sizes
+        ):
+            start = first - block_hashes.first
+            yield (
+                group.group_id,
+                first,
+                block_ids[offset : offset + size],
+                block_hashes.hashes[start : start + size],
+            )
+            offset += size
 
     def _submit_store(self, job: _StoreJob) -> None:
         assert self.worker is not None
@@ -303,10 +377,7 @@ class OffloadingConnectorWorker:
             # the next engine step so offloading starts AFTER transfers related
             # to token sampling; ON_PREEMPTION stores queued from
             # handle_preemptions() drain in the same step after compute waits.
-            assert isinstance(entry.src_spec, GPULoadStoreSpec)
-            self._unsubmitted_store_jobs.append(
-                _StoreJob(job_id, entry.src_spec, entry.dst_spec)
-            )
+            self._unsubmitted_store_jobs.append(self._make_store_job(job_id, entry))
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         """Returns:

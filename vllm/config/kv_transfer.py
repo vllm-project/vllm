@@ -122,7 +122,8 @@ class KVTransferConfig:
     enable_kv_checksum: bool = False
     """Verify KV after transfer. For disaggregated prefill, enable this on both
     the producer (do_remote_decode) and consumer (do_remote_prefill).
-    MooncakeStoreConnector can also store and verify per-block checksums.
+    MooncakeStoreConnector and OffloadingConnector can also store and verify
+    per-block checksums.
     With MultiConnector, set this on the parent."""
 
     def compile_factors(self) -> CompileFactors:

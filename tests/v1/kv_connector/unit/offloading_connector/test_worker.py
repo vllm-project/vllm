@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock
 
@@ -108,6 +109,7 @@ def _make_worker(
     canonical_layout: bool = False,
     config_replicated_layout: bool = True,
     store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,),
+    layout_tag: str | None = None,
 ):
     """Create an OffloadingConnectorWorker with mocked dependencies."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -121,6 +123,11 @@ def _make_worker(
     spec.config = MagicMock()
     spec.config.replicated_layout = replicated_layout and config_replicated_layout
     spec.config.canonical_layout = canonical_layout
+    spec.config.layout_tag = layout_tag
+    spec.config.groups = tuple(
+        SimpleNamespace(group_id=group_id)
+        for group_id in range(len(kv_cache_config.kv_cache_groups))
+    )
     spec.config.parallel.rank = rank
     spec.config.parallel.local_world_size = 4
     spec.get_worker.return_value = MagicMock()
@@ -1391,3 +1398,116 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         canonical_tensor.tensor[3] = 1
     assert (cache[3] != 0).all()
     assert not cache[:3].any() and not cache[4:].any()
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_kv_checksums_are_offloaded_with_the_kv():
+    """With KV checksums, every group offloads the per-block checksum buffer
+    as one more tensor, and a store tags its blocks with their prefix hashes
+    before the copy reads them, so a load recovers exactly those tags unless
+    the KV it brought back differs."""
+    from vllm.distributed.kv_transfer.kv_checksum.checksum import (
+        KVChecksumBlocks,
+        KVChecksumScheduled,
+        block_checksum_tags,
+    )
+    from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        KVConnectorTransferResults,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        StoredBlockHashes,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        KV_CHECKSUM_LAYOUT_TAG,
+    )
+    from vllm.v1.kv_cache_interface import compute_layout_strides
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    layers = [f"model.layers.{i}.self_attn.attn" for i in range(2)]
+    layer_stride, block_stride, *_ = compute_layout_strides(
+        spec, NUM_BLOCKS, len(layers), KVCacheLayout.LBNHC
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=len(layers) * spec.page_size_bytes * NUM_BLOCKS,
+                layers=layers,
+                layer_stride=layer_stride,
+                block_stride=block_stride,
+            )
+        ],
+        kv_cache_groups=[make_kv_cache_group(layers, spec)],
+    )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device(f"{DEVICE_TYPE}:0"),
+        KVCacheLayout.LBNHC,
+        [BLOCK_SIZE],
+    )
+    for cache in kv_caches.values():
+        cache.copy_(torch.randn_like(cache))
+    checksum_worker = KVChecksumWorker(
+        kv_cache_config,
+        kv_caches,
+        tp_rank=0,
+        tp_size=1,
+        pp_rank=0,
+        uniform_kv_heads=NUM_KV_HEADS,
+    )
+    worker, offloading_spec = _make_worker(
+        kv_cache_config, layout_tag=KV_CHECKSUM_LAYOUT_TAG
+    )
+    worker.set_kv_checksum_worker(checksum_worker)
+    worker.register_kv_caches(kv_caches)
+
+    canonical = offloading_spec.get_worker.call_args[0][0]
+    checksums = checksum_worker.init_block_checksums()
+    *_, entries = canonical.tensors
+    assert entries.page_size_bytes == 8
+    assert entries.tensor.data_ptr() == checksums.data_ptr()
+    assert [refs[-1].tensor_idx for refs in canonical.group_data_refs] == [
+        len(canonical.tensors) - 1
+    ]
+
+    hashes = (b"hash-of-block-1", b"hash-of-block-2")
+    worker.prepare_store_kv(
+        OffloadingConnectorMetadata(
+            load_jobs={},
+            store_jobs={
+                7: TransferJob(
+                    req_id="req",
+                    src_spec=GPULoadStoreSpec(
+                        [3, 5], group_sizes=(2,), block_indices=(1,)
+                    ),
+                    dst_spec=LoadStoreSpec(),
+                    block_hashes=StoredBlockHashes(first=1, hashes=hashes),
+                )
+            },
+        )
+    )
+    assert [i for i in range(NUM_BLOCKS) if checksums[i]] == [3, 5]
+
+    def recovered_tags() -> list[int]:
+        blocks = KVChecksumBlocks(
+            num_tokens=3 * BLOCK_SIZE, groups={0: (1, [3, 5])}, offloaded=True
+        )
+        checksum_worker.bind(KVChecksumScheduled(reqs_to_recv={"req": blocks}))
+        pending = checksum_worker.post_forward(
+            KVConnectorTransferResults(finished_recving={"req"}), set()
+        )
+        assert pending is not None
+        record = pending.enqueue_async_cpu_copy()
+        torch.accelerator.synchronize()
+        expected = block_checksum_tags(list(hashes), record.fingerprints[0])
+        return (record.checksums["req"][0].values == expected).tolist()
+
+    assert recovered_tags() == [True, True]
+    kv_caches[layers[1]][5].view(torch.int8)[0, 0, 0] += 1
+    assert recovered_tags() == [True, False]

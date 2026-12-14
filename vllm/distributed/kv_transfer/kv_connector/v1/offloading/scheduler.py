@@ -25,8 +25,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     ReqId,
+    StoredBlockHashes,
     TransferJob,
     TransferJobStatus,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    KV_CHECKSUM_LAYOUT_TAG,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
@@ -83,6 +87,7 @@ from vllm.v1.kv_offload.base import (
     StepResult,
     StoreTrigger,
     TierFilter,
+    make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -297,8 +302,14 @@ class _StoreJobSink:
             fenced_block_ids=fenced_block_ids,
             deferred_fence_block_ids=deferred_fence_block_ids,
         )
+        block_hashes = None
+        if self._scheduler.kv_checksums:
+            block_hashes = self._scheduler._stored_block_hashes(req_id, src_spec)
         self.jobs[job_id] = TransferJob(
-            req_id=req_id, src_spec=src_spec, dst_spec=dst_spec
+            req_id=req_id,
+            src_spec=src_spec,
+            dst_spec=dst_spec,
+            block_hashes=block_hashes,
         )
 
 
@@ -331,6 +342,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if group.host_resident in offload_pool_kinds
         )
         self.manager: OffloadingManager = spec.get_manager(self)
+        # Stored KV carries checksums that loads are verified against.
+        self.kv_checksums = spec.config.layout_tag == KV_CHECKSUM_LAYOUT_TAG
         # Under async_init the engine serves without offloading until every
         # worker has reported ready.
         self._offloading_enabled = not spec.async_init
@@ -2388,6 +2401,49 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         for j in range(start, end):
                             if group_state.block_ids[j] in write_candidates:
                                 group_state.block_ids[j] = 0
+
+    def _stored_block_hashes(
+        self, req_id: ReqId, src_spec: GPULoadStoreSpec
+    ) -> StoredBlockHashes:
+        """The prefix hashes of the blocks a store reads, for their checksums."""
+        ranges = [
+            (first, first + size)
+            for first, size in zip(src_spec.block_indices, src_spec.group_sizes)
+            if size
+        ]
+        first = min((start for start, _ in ranges), default=0)
+        end = max((stop for _, stop in ranges), default=0)
+        hashes = tuple(self._req_status[req_id].req.block_hashes[first:end])
+        # Checksums need hash blocks as large as GPU blocks: one hash each.
+        assert len(hashes) == end - first, (req_id, first, end, len(hashes))
+        return StoredBlockHashes(first, hashes)
+
+    def on_kv_checksum_mismatch(
+        self, request: Request, bad_blocks: dict[int, list[int]]
+    ) -> None:
+        """Discard the chunks holding the blocks whose KV checksums failed.
+
+        `bad_blocks` maps each KV cache group to the bad block positions.
+        """
+        hashes = request.block_hashes
+        keys: set[OffloadKey] = set()
+        for group_id, positions in bad_blocks.items():
+            group = self._group_configs_by_id.get(group_id)
+            if group is None:
+                continue
+            stride = group.hashes_per_chunk
+            for position in positions:
+                # A chunk's key is the hash of its last block.
+                last = (position // stride + 1) * stride - 1
+                if last < len(hashes):
+                    keys.add(make_offload_key(hashes[last], group_id))
+        logger.warning(
+            "Request %s: discarding %d offloaded chunk(s) whose KV checksums failed",
+            request.request_id,
+            len(keys),
+        )
+        with self._manager_locked():
+            self.manager.discard(keys)
 
     def _track_store_job(
         self,

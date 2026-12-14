@@ -326,6 +326,7 @@ def test_swa_offload_window_covers_unaligned_hit(
                 )
                 for i, group in enumerate(groups)
             ),
+            layout_tag=None,
         ),
         tokens_per_block=(256, 64, 8),
         tokens_per_hash=8,
@@ -754,6 +755,86 @@ def _make_real_partial_tail_request(
     )
     scheduler.on_new_request(request)
     return request
+
+
+def test_kv_checksums_tag_stores_and_discard_bad_chunks():
+    """With KV checksums, a store carries each block's prefix hash for its
+    checksum tag, and a load whose checksums fail discards the chunk of every
+    bad block, so the bad KV is not loaded again."""
+    vllm_config = _make_vllm_config(
+        extra_config={"blocks_per_chunk": 2, "offload_prompt_only": False}
+    )
+    vllm_config.kv_transfer_config.enable_kv_checksum = True
+    vllm_config.speculative_config = None
+    vllm_config.kv_events_config = None
+    kv_cache_config = KVCacheConfig(
+        num_blocks=0,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
+            )
+        ],
+    )
+    kv_cache_config = as_single_stage(kv_cache_config)
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger, **_: generate_store_output(keys)
+    )
+    assert scheduler.kv_checksums
+    # 4 full blocks in 2 chunks, then a partial one; GPU block i + 1 holds block i.
+    init_none_hash(sha256)
+    request = Request(
+        request_id="req",
+        prompt_token_ids=list(range(65)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(
+            16, sha256, scheduler.num_hash_lookahead_tokens
+        ),
+    )
+    scheduler.on_new_request(request)
+    prefill = SchedulerOutput.make_empty()
+    _schedule_new_request(prefill, request, ([1, 2, 3, 4, 5],), 65)
+    metas = [scheduler.build_connector_meta(prefill)]
+    request.num_computed_tokens = 65
+    request.append_output_token_ids(0)
+    decode = SchedulerOutput.make_empty()
+    decode.scheduled_cached_reqs = CachedRequestData(
+        req_ids=[request.request_id],
+        new_token_ids=[[]],
+        new_block_ids=[None],
+        num_computed_tokens=[request.num_computed_tokens],
+        num_output_tokens=[request.num_output_tokens],
+    )
+    decode.num_scheduled_tokens = {request.request_id: 1}
+    decode.total_num_scheduled_tokens = 1
+    metas.append(scheduler.build_connector_meta(decode))
+
+    tagged: dict[int, bytes] = {}
+    for meta in metas:
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        for job in meta.store_jobs.values():
+            src = job.src_spec
+            assert isinstance(src, GPULoadStoreSpec) and job.block_hashes is not None
+            (first,) = src.block_indices
+            for position, block_id in enumerate(src.block_ids.tolist(), first):
+                tagged[block_id] = job.block_hashes.hashes[
+                    position - job.block_hashes.first
+                ]
+    assert tagged == {i + 1: request.block_hashes[i] for i in range(4)}
+
+    manager = _as_mock(scheduler.manager)
+    scheduler.on_kv_checksum_mismatch(request, {0: [1, 2]})
+    (keys,), _ = manager.discard.call_args
+    assert keys == {
+        make_offload_key(request.block_hashes[1], 0),
+        make_offload_key(request.block_hashes[3], 0),
+    }
 
 
 FINAL_SWA_TAIL_FULL_BLOCK = 36

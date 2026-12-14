@@ -525,6 +525,50 @@ def test_sync_load_budget_must_not_be_negative():
         )
 
 
+@pytest.mark.parametrize(
+    "extra_config,mamba,supported",
+    [
+        ({"sync_load_budget_bytes": 1 << 30}, False, True),
+        ({"canonical_layout": True}, False, False),
+        ({}, True, False),
+    ],
+)
+def test_kv_checksums_extend_offloaded_blocks_when_supported(
+    extra_config: dict[str, Any], mamba: bool, supported: bool
+):
+    """Offloaded KV stores one checksum per block only where a block is one
+    rank's whole hash block. Its rows are then a different format, so the
+    storage namespace (and the P2P handshake fingerprint) changes too, and
+    sync loads, which are not verified, are turned off."""
+    kv_cache_config = (
+        as_single_stage(_make_mamba_hybrid_kv_cache_config())
+        if mamba
+        else _make_kv_cache_config()
+    )
+    configs = {}
+    for enabled in (False, True):
+        config = _make_vllm_config(extra_config=extra_config)
+        config.kv_transfer_config.enable_kv_checksum = enabled
+        configs[enabled] = (config, build_offloading_config(config, kv_cache_config))
+    (_, plain), (config, checked) = configs[False], configs[True]
+
+    assert checked.layout_tag == ("kv_checksums_v1" if supported else None)
+    assert checked.worker_kv_bytes_per_block - plain.worker_kv_bytes_per_block == (
+        8 if supported else 0
+    )
+    if supported:
+        plain_fields, checked_fields = (
+            FileMapper.from_offloading_spec("", MockOffloadingSpec(c)).get_run_config()
+            for c in (plain, checked)
+        )
+        assert checked_fields == {**plain_fields, "layout_tag": "kv_checksums_v1"}
+    if "sync_load_budget_bytes" in extra_config:
+        scheduler_config = SchedulerOffloadConfig.from_spec(
+            MockOffloadingSpec(checked), config, kv_cache_config
+        )
+        assert scheduler_config.sync_load_budget_bytes == 0
+
+
 def test_hisparse_offloads_only_indexer_group():
     host = make_kv_cache_group(
         ["source"],

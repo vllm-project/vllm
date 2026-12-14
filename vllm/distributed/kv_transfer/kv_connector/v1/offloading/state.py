@@ -8,6 +8,9 @@ from typing import Any, NamedTuple, overload
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    KV_CHECKSUM_LAYOUT_TAG,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventGroupSpec,
     get_offloading_event_group_spec,
@@ -303,6 +306,14 @@ class SchedulerOffloadConfig(NamedTuple):
                 f"sync_load_budget_bytes "
                 f"({sync_load_budget_bytes}) must be non-negative."
             )
+        if sync_load_budget_bytes and spec.config.layout_tag == KV_CHECKSUM_LAYOUT_TAG:
+            # Only async loads are verified against the stored KV checksums.
+            logger.warning_once(
+                "sync_load_budget_bytes=%d is not supported with KV checksums; "
+                "loading CPU hits asynchronously instead.",
+                sync_load_budget_bytes,
+            )
+            sync_load_budget_bytes = 0
         if sync_load_budget_bytes and has_partial_recurrent_group:
             # Sync loads are not yet ordered before the Mamba state pre-copy (#70632).
             logger.warning_once(

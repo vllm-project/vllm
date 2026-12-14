@@ -280,6 +280,19 @@ kv_hints = KvHintsEnvelope(
 
 `vllm:kv_offload_cpu_cache_retained_perc` reports the share of the tier that live leases hold (see [CPU cache occupancy metrics](#cpu-cache-occupancy-metrics)).
 
+## KV Checksums
+
+Set `"enable_kv_checksum": true` in `--kv-transfer-config` to verify KV that `OffloadingConnector` loads from any tier, including KV fetched from a P2P peer.
+Each offloaded block carries an eight-byte checksum, bound to the block's prefix hash and the layers on that rank, which moves with the KV through every tier.
+Engines and files with and without checksums do not share KV, and the first load after enabling checksums misses KV stored without them.
+
+A load whose KV does not match follows `kv_load_failure_policy`.
+vLLM also drops the affected chunks from every tier and asks the P2P peer that served them to drop its copy.
+
+- **Supported layouts:** full-attention groups whose block size equals the hash block size, without `canonical_layout`, the replicated layout, or HiSparse. Other setups log a warning and load KV unverified.
+- **Sync loads:** `sync_load_budget_bytes` is ignored, since only asynchronous loads are verified.
+
+
 ## CPU cache occupancy metrics
 
 The CPU tier publishes five gauges, and they answer different questions. The `usage` family counts chunks that an unfinished transfer pins, so it drops back to 0.0 once the tier is full of KV that nobody is reading. The resident family counts what the pool holds at all. The retained gauge counts the part of it that a `cpu.retain` lease keeps out of eviction.
