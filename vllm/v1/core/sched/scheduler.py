@@ -508,12 +508,15 @@ class Scheduler(SchedulerInterface):
 
         self._pause_state: PauseState = PauseState.UNPAUSED
 
+        # Running requests still prefilling, in the order they started.
+        self._inflight_prefills: dict[Request, None] = {}
         # Remaining-block reservations of in-flight prefills gate async loads.
         # Parked async KV loads can number thousands, so theirs are cached until
-        # they are scheduled; prefill chunks are few and summed on demand.
-        self._inflight_prefills: set[Request] = set()
+        # they are scheduled; prefill chunks are few and summed on demand, as
+        # are HiSparse's parked loads.
         self._parked_reservations: dict[Request, int] = {}
         self._parked_reserved_blocks = 0
+        self._hisparse_parked_loads: set[Request] = set()
 
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
         # None when not tracked (no KV connector, or no stats or load cap).
@@ -789,7 +792,7 @@ class Scheduler(SchedulerInterface):
             hold.hold
             if hold is not None
             else throttle_prefills and not self.prefill_capacity_bound
-        ) and any(not r.is_prefill_chunk for r in self.running)
+        ) and len(self.running) > len(self._inflight_prefills)
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -1697,11 +1700,10 @@ class Scheduler(SchedulerInterface):
                 # Track requests still prefilling after this chunk. A promoted load
                 # also stays tracked until _update_after_schedule drops it.
                 if (
-                    num_computed_tokens + num_new_tokens < request.num_tokens
-                    or request in self._parked_reservations
+                    self._unreserve_parked(request)
+                    or num_computed_tokens + num_new_tokens < request.num_tokens
                 ):
-                    self._inflight_prefills.add(request)
-                self._unreserve_parked(request)
+                    self._inflight_prefills[request] = None
                 # Encoder-related.
                 if publication_inputs and self.ec_connector is not None:
                     self.ec_connector.commit_cache_publication(
@@ -1961,7 +1963,7 @@ class Scheduler(SchedulerInterface):
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
-        self._inflight_prefills.discard(request)
+        self._inflight_prefills.pop(request, None)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
@@ -2012,9 +2014,10 @@ class Scheduler(SchedulerInterface):
             scheduler_output.has_structured_output_requests |= (
                 request.use_structured_output and not request.is_prefill_chunk
             )
-            # Drop from the in-flight-prefill set once it's no longer prefilling.
-            if not request.is_prefill_chunk:
-                self._inflight_prefills.discard(request)
+            if request.is_prefill_chunk:
+                self._inflight_prefills[request] = None
+            else:
+                self._inflight_prefills.pop(request, None)
             # Safe before the step runs: a freed entry stays in the worker's
             # cache until a later step evicts it, and the worker runs steps
             # in order.
@@ -2865,6 +2868,8 @@ class Scheduler(SchedulerInterface):
         # that continue, so each ends up in exactly one queue.
         if stopped_running_reqs:
             self.running = remove_all(self.running, stopped_running_reqs)
+            for request in continuing_reqs:
+                self._inflight_prefills.pop(request, None)
         if stopped_preempted_reqs:
             self.waiting.remove_requests(stopped_preempted_reqs)
             self.kv_holding_waiting.remove_requests(stopped_preempted_reqs)
@@ -3458,7 +3463,7 @@ class Scheduler(SchedulerInterface):
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
-        self._inflight_prefills.discard(request)
+        self._inflight_prefills.pop(request, None)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
@@ -3898,8 +3903,11 @@ class Scheduler(SchedulerInterface):
 
     def _inflight_prefill_reserved_blocks(self) -> int:
         """Num blocks in-flight prefills still need to finish (their reservation)."""
-        return self._parked_reserved_blocks + sum(
-            self._request_remaining_blocks(req) for req in self._inflight_prefills
+        remaining_blocks = self._request_remaining_blocks
+        return (
+            self._parked_reserved_blocks
+            + sum(remaining_blocks(req) for req in self._inflight_prefills)
+            + sum(remaining_blocks(req) for req in self._hisparse_parked_loads)
         )
 
     def _reserve_parked(self, request: Request) -> None:
@@ -3907,15 +3915,23 @@ class Scheduler(SchedulerInterface):
         at promotion, the only points where the load's held blocks change."""
         if self.kv_cache_config.hisparse_host_num_blocks is not None:
             # HiSparse's depends on free host blocks, so it is summed on demand.
-            self._inflight_prefills.add(request)
+            self._hisparse_parked_loads.add(request)
             return
         blocks = self._request_remaining_blocks(request)
         cached = self._parked_reservations.get(request, 0)
         self._parked_reserved_blocks += blocks - cached
         self._parked_reservations[request] = blocks
 
-    def _unreserve_parked(self, request: Request) -> None:
-        self._parked_reserved_blocks -= self._parked_reservations.pop(request, 0)
+    def _unreserve_parked(self, request: Request) -> bool:
+        """Drop a parked async KV load's reservation. Returns whether it had one."""
+        blocks = self._parked_reservations.pop(request, None)
+        if blocks is not None:
+            self._parked_reserved_blocks -= blocks
+            return True
+        if request in self._hisparse_parked_loads:
+            self._hisparse_parked_loads.remove(request)
+            return True
+        return False
 
     def _load_restores_replay_window(self, request: Request) -> bool:
         """Whether the KV connector's load for `request` restores every DSV41
