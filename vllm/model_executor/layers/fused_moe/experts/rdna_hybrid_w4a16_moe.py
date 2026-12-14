@@ -11,8 +11,8 @@ Both GEMMs read one copy of the weights in the skinny layout shared with
 Decode (M <= MAX_SKINNY_BATCH_SIZE) runs the `fused_moe_wvSplitK_int4_gemm`
 HIP kernel. Prefill runs the Triton `fused_moe_kernel_gptq_awq` with
 `use_shuffle_w4a16`, except that GEMM1 runs the `fused_moe_wmma_int4_gemm`
-HIP kernel when it supports the shape (bf16, top_k == 8; see
-`_use_wmma_gemm1`).
+HIP kernel when it supports the shape (bf16, top_k == 8) and was measured to
+be more performant (see `_use_wmma_gemm1`).
 """
 
 import torch
@@ -77,6 +77,8 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
     TRITON_BLOCK_SIZE_M = 32
     # Routed rows (tokens * top_k) from which GEMM1 leaves the narrow tile.
     TRITON_WIDE_TILE_MIN_ROWS = 192
+    # Routed rows from which the WMMA GEMM1 is no slower than Triton's.
+    WMMA_GEMM1_MIN_ROWS = 256
 
     def __init__(
         self,
@@ -207,6 +209,7 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
         N: int,
         K: int,
         top_k: int,
+        M_routed: int,
         dtype: torch.dtype,
     ) -> bool:
         """Whether prefill GEMM1 can run the WMMA HIP kernel instead of Triton.
@@ -216,7 +219,8 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
         N % 256 == 0.
         """
         return (
-            dtype == torch.bfloat16
+            M_routed >= self.WMMA_GEMM1_MIN_ROWS
+            and dtype == torch.bfloat16
             and top_k == 8
             and self._group_size == 128
             and self.TRITON_BLOCK_SIZE_M == 32
@@ -305,7 +309,7 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
             # GEMM1 scatters its output by slot id, so rows [0, P) are always
             # written and padding rows are never read: no zero-init needed.
             # Both GEMM1 kernels write the same layout.
-            if self._use_wmma_gemm1(N, K, top_k, hidden_states.dtype):
+            if self._use_wmma_gemm1(N, K, top_k, P, hidden_states.dtype):
                 ops.fused_moe_wmma_int4_gemm(
                     gemm1_in,
                     w1,
