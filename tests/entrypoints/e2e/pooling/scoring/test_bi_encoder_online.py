@@ -382,3 +382,22 @@ async def test_pooling_not_supported(server: RemoteOpenAIServer, task: str):
     else:
         err_msg = f"Unsupported task: {task!r}"
     assert response.json()["error"]["message"].startswith(err_msg)
+
+
+@pytest.mark.parametrize(
+    ("path", "model"),
+    [
+        ("/score", "ScoreResponse"),
+        ("/v1/score", "ScoreResponse"),
+        ("/v2/embed", "CohereEmbedResponse"),
+    ],
+)
+def test_json_route_publishes_response_model(
+    server: RemoteOpenAIServer, path: str, model: str
+):
+    """A JSON-only route of an embedding model must publish its response model
+    as the 200 schema."""
+    document = requests.get(server.url_for("openapi.json")).json()
+    content = document["paths"][path]["post"]["responses"]["200"]["content"]
+    ref = f"#/components/schemas/{model}"
+    assert content == {"application/json": {"schema": {"$ref": ref}}}
