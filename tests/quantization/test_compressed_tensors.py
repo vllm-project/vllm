@@ -45,6 +45,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
     CompressedTensorsW8A8Int8,
     CompressedTensorsW8A8Mxfp8,
     CompressedTensorsW8A16Fp8,
+    CompressedTensorsWNA8Int,
     CompressedTensorsWNA8O8Int,
     CompressedTensorsWNA16,
 )
@@ -61,6 +62,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     ScaleDesc,
     kFp8Dynamic128Sym,
+    kInt8DynamicTokenSym,
     kMxfp4Dynamic,
     kMxfp8Dynamic,
 )
@@ -1233,6 +1235,57 @@ def test_quant_key_str_supports_scalar_type_dtypes():
     assert str(quant_key) == (
         "QuantKey(uint2b2,scale(f16,static,GroupShape(row=1, col=128)),symmetric)"
     )
+
+
+@pytest.mark.skipif(not has_humming(), reason="requires humming")
+def test_compressed_tensors_wNaM_int_runs_activation_quant(vllm_runner):
+    """Layers with dynamic INT8 activation quantization select Humming, the
+    kernel that applies it, over weight-only kernels listed before it."""
+    model_path = "nm-testing/Qwen3-4B-mixed-quant-RTN-wNaM"
+    with vllm_runner(model_path, enforce_eager=True, max_model_len=2048) as llm:
+
+        def check_model(model):
+            # Layer 6: 4-bit weights with dynamic per-token INT8 activations.
+            qkv_proj = model.model.layers[6].self_attn.qkv_proj
+            assert isinstance(qkv_proj.scheme, CompressedTensorsWNA8Int)
+            return type(qkv_proj.scheme.kernel).__name__
+
+        assert llm.apply_model(check_model) == ["HummingLinearKernel"]
+        assert llm.generate_greedy("Hello my name is", max_tokens=4)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_compressed_tensors_wNaM_int_weight_only_fallback(
+    monkeypatch, dist_init, strict
+):
+    """Without a kernel that applies the requested activation quantization,
+    the layer runs weight-only unless VLLM_STRICT_QUANT_SCHEME forbids it."""
+    monkeypatch.setenv("VLLM_DISABLED_KERNELS", "HummingLinearKernel")
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    input_quant = QuantizationArgs(
+        num_bits=8, type="int", strategy="token", symmetric=True, dynamic=True
+    )
+    scheme = CompressedTensorsWNA8Int(
+        num_bits=4, strategy="group", group_size=128, input_quant=input_quant
+    )
+
+    def create_weights():
+        scheme.create_weights(
+            torch.nn.Module(),
+            output_size=4096,
+            input_size=4096,
+            output_partition_sizes=[4096],
+            input_size_per_partition=4096,
+            params_dtype=torch.bfloat16,
+            weight_loader=lambda *args, **kwargs: None,
+        )
+
+    if strict:
+        with pytest.raises(ValueError, match="VLLM_STRICT_QUANT_SCHEME"):
+            create_weights()
+    else:
+        create_weights()
+        assert scheme.kernel.executed_activation_key(kInt8DynamicTokenSym) is None
 
 
 @pytest.mark.skipif(not has_humming(), reason="MXFP6 requires humming")

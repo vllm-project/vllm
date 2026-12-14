@@ -4,8 +4,9 @@
 from collections.abc import Iterable, Mapping
 from types import MappingProxyType
 
+import torch
 from compressed_tensors import CompressionFormat
-from compressed_tensors.quantization import QuantizationStrategy
+from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy
 from torch.nn import Module
 
 from vllm.model_executor.layers.quantization.utils.config_utils import (
@@ -13,6 +14,10 @@ from vllm.model_executor.layers.quantization.utils.config_utils import (
     is_equal_or_regex_match,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    INT4_DTYPE,
+    GroupShape,
+    QuantKey,
+    ScaleDesc,
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
@@ -38,6 +43,17 @@ STRATEGY_TO_WEIGHT_QUANT_KEY = {
     QuantizationStrategy.CHANNEL: kFp8StaticChannelSym,
     QuantizationStrategy.TENSOR: kFp8StaticTensorSym,
 }
+
+
+def int_input_quant_key(input_quant: QuantizationArgs) -> QuantKey:
+    """The key of symmetric dynamic per-token or per-group INT8/INT4 inputs."""
+    group_shape = (
+        GroupShape(1, input_quant.group_size)
+        if input_quant.strategy == QuantizationStrategy.GROUP
+        else GroupShape.PER_TOKEN
+    )
+    dtype = torch.int8 if input_quant.num_bits == 8 else INT4_DTYPE
+    return QuantKey(dtype, ScaleDesc(torch.float32, False, group_shape), symmetric=True)
 
 
 def is_activation_quantization_format(format: str) -> bool:

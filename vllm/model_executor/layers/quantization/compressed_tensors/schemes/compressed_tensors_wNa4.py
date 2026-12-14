@@ -30,6 +30,9 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
     WNA16_SUPPORTED_TYPES_MAP,
     WNA16_ZP_SUPPORTED_TYPES_MAP,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
+    int_input_quant_key,
+)
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     marlin_repeat_scales_on_all_ranks,
 )
@@ -160,7 +163,12 @@ class CompressedTensorsWNA4Int(CompressedTensorsScheme):
             zero_points=not self.symmetric,
         )
 
-        kernel_type = choose_mp_linear_kernel(mp_config)
+        activation_quant_key = (
+            None if self.input_quant is None else int_input_quant_key(self.input_quant)
+        )
+        kernel_type = choose_mp_linear_kernel(
+            mp_config, activation_quant_key=activation_quant_key
+        )
         if kernel_type.__name__ not in self._kernel_backends_being_used:
             logger.debug("Using %s for CompressedTensorsWNA4Int", kernel_type.__name__)
             self._kernel_backends_being_used.add(kernel_type.__name__)

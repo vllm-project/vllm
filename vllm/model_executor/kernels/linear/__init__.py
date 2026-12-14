@@ -429,10 +429,13 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
 }
 
 
+_KernelClsT = TypeVar("_KernelClsT", bound=type)
+
+
 def _filter_kernels_by_backend(
     backend: str,
-    kernels: list[type],
-) -> list[type]:
+    kernels: list[_KernelClsT],
+) -> list[_KernelClsT]:
     """Prefer matching kernels, falling back to auto by layer type."""
     backend_kernels = _LINEAR_BACKEND_KERNEL_MAP.get(backend, set())
     filtered = [kernel for kernel in kernels if kernel in backend_kernels]
@@ -447,12 +450,12 @@ def _filter_kernels_by_backend(
 
 
 def _resolve_backend_kernels(
-    kernels: list[type],
+    kernels: list[_KernelClsT],
     layer_desc: str,
     *,
     quantization: str,
     compute_capability: int | None = None,
-) -> list[type]:
+) -> list[_KernelClsT]:
     """Apply device priorities and --linear-backend filtering to a kernel list.
 
     When the requested backend has no kernel for this layer type, fall back
@@ -1021,7 +1024,9 @@ def init_int8_linear_kernel(
 
 
 def choose_mp_linear_kernel(
-    config: MPLinearLayerConfig, compute_capability: int | None = None
+    config: MPLinearLayerConfig,
+    compute_capability: int | None = None,
+    activation_quant_key: QuantKey | None = None,
 ) -> type[MPLinearKernel]:
     """Choose an MPLinearKernel that can implement the given config for the given
      compute capability. Attempts to choose the best kernel in terms of
@@ -1033,6 +1038,8 @@ def choose_mp_linear_kernel(
         compute_capability (Optional[int], optional): The compute capability of
             the target device, if None uses `current_platform` to get
             the compute capability. Defaults to None.
+        activation_quant_key: Activation quantization the layer requests.
+            Kernels that run it are tried first.
 
     Raises:
         ValueError: If no kernel can implement the given config.
@@ -1067,6 +1074,13 @@ def choose_mp_linear_kernel(
         platform_kernels = sorted(
             platform_kernels, key=lambda k: not k.supports_batch_invariance()
         )
+    if activation_quant_key is not None:
+        platform_kernels = sorted(
+            platform_kernels,
+            key=lambda k: (
+                k.executed_activation_key(activation_quant_key) != activation_quant_key
+            ),
+        )
 
     failure_reasons = []
     for kernel in platform_kernels:
@@ -1081,13 +1095,15 @@ def choose_mp_linear_kernel(
             continue
 
         can_implement, failure_reason = kernel.can_implement(config)
-        if can_implement:
-            logger.debug_once("Using %s for mixed-precision linear", kernel.__name__)
-            return kernel
-        else:
+        if not can_implement:
             failure_reasons.append(
                 f" {kernel.__name__} cannot implement due to: {failure_reason}"
             )
+        elif reason := _check_activation_fallback(kernel, activation_quant_key):
+            failure_reasons.append(f" {reason}")
+        else:
+            logger.debug_once("Using %s for mixed-precision linear", kernel.__name__)
+            return kernel
 
     raise ValueError(
         "Failed to find a kernel that can implement the "
