@@ -8,9 +8,11 @@ the wrong offset, and a later chunk crossing that boundary publishes it anyway.
 Requests resuming from it then restore a truncated state (#43559).
 """
 
+import contextlib
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import PropertyMock, patch
 
 import pytest
 import torch
@@ -40,7 +42,7 @@ from vllm.v1.kv_cache_interface import (
     is_mamba_prefill_checkpoint_valid,
 )
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from .utils import create_requests, create_scheduler, mamba_layer, new_kv_cache_group
@@ -1025,7 +1027,9 @@ def _aligned_scheduler(block_size=64, prefix_caching=False, **kwargs):
     )
 
 
-def _prefill_chunks(scheduler, *requests) -> list[list[tuple[int, int]]]:
+def _prefill_chunks(
+    scheduler, *requests, assert_progress: bool = False
+) -> list[list[tuple[int, int]]]:
     """Run to the last request's first token; each request's prefill chunks."""
     for request in requests:
         scheduler.add_request(request)
@@ -1034,6 +1038,10 @@ def _prefill_chunks(scheduler, *requests) -> list[list[tuple[int, int]]]:
         if all(r.num_output_tokens for r in requests):
             return list(chunks.values())
         out = scheduler.schedule()
+        if assert_progress:
+            assert out.total_num_scheduled_tokens > 0, (
+                f"scheduler made zero progress: {chunks}"
+            )
         ids = list(out.num_scheduled_tokens)
         sampled = []
         for req_id, num_tokens in out.num_scheduled_tokens.items():
@@ -1094,6 +1102,101 @@ def test_encoder_cap_keeps_the_alignment():
     assert chunks == [(0, 64), (64, 400)]
 
 
+def _make_grid_mamba_scheduler(
+    model_config: ModelConfig,
+    *,
+    block_size: int,
+    hash_block_size: int,
+    prefill_checkpoint_alignment: int | None,
+    prefill_chunk_alignment: int = 64,
+    max_num_batched_tokens: int = 2048,
+    max_num_seqs: int = 4,
+    max_model_len: int = 8192,
+    num_blocks: int = 128,
+    long_prefill_token_threshold: int = 0,
+    num_prefill_lookahead: int = 0,
+    num_hash_lookahead_tokens: int = 0,
+    enable_mamba_shared_prefix_checkpoint: bool = False,
+    prefix_cache_retention_interval: int | None = 0,
+    num_speculative_blocks: int = 0,
+) -> Scheduler:
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
+        max_model_len=max_model_len,
+        long_prefill_token_threshold=long_prefill_token_threshold,
+        enable_chunked_prefill=True,
+        is_encoder_decoder=model_config.is_encoder_decoder,
+        watermark=0.0,
+    )
+    cache_config = CacheConfig(
+        block_size=block_size,
+        gpu_memory_utilization=0.9,
+        cache_dtype="auto",
+        enable_prefix_caching=True,
+        prefix_match_unit=(hash_block_size if hash_block_size < block_size else None),
+        enable_mamba_shared_prefix_checkpoint=enable_mamba_shared_prefix_checkpoint,
+        prefix_cache_retention_interval=prefix_cache_retention_interval,
+    )
+    cache_config.num_gpu_blocks = num_blocks
+    vllm_config = VllmConfig(
+        scheduler_config=scheduler_config,
+        model_config=model_config,
+        cache_config=cache_config,
+        parallel_config=ParallelConfig(),
+    )
+    if num_hash_lookahead_tokens:
+        vllm_config.num_hash_lookahead_tokens = num_hash_lookahead_tokens
+    ctx = (
+        patch.object(
+            VllmConfig,
+            "num_prefill_lookahead_tokens",
+            new_callable=PropertyMock,
+            return_value=num_prefill_lookahead,
+        )
+        if num_prefill_lookahead
+        else contextlib.nullcontext()
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["attn"],
+                AttentionSpec(
+                    block_size=hash_block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaManager.layer_config(
+                    MambaSpec(
+                        block_size=block_size,
+                        shapes=((1, 1),),
+                        dtypes=(torch.float32,),
+                    ),
+                    enable_prefix_caching=True,
+                    num_speculative_blocks=num_speculative_blocks,
+                    num_prefill_checkpoint_blocks=1,
+                    prefill_checkpoint_alignment=prefill_checkpoint_alignment,
+                    prefill_chunk_alignment=prefill_chunk_alignment,
+                ),
+            ),
+        ],
+    )
+    with ctx:
+        return Scheduler(
+            vllm_config=vllm_config,
+            kv_cache_config=kv_cache_config,
+            block_size=block_size,
+            hash_block_size=hash_block_size,
+            structured_output_manager=StructuredOutputManager(vllm_config),
+        )
+
+
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
@@ -1106,3 +1209,815 @@ def test_encoder_cap_keeps_the_alignment():
 def test_configs_that_would_stall_an_aligned_prefill_are_rejected(kwargs, message):
     with pytest.raises(ValueError, match=message):
         _aligned_scheduler(**kwargs)
+
+
+def test_aligned_prefill_validation_with_lookahead_and_indivisible_checkpoint(
+    _opt_model_config: ModelConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validation rejects indivisible checkpoint grids and lookahead-tight
+    thresholds/budgets at Scheduler construction time."""
+    # Indivisible grid: hash_block_size=64 is not divisible by checkpoint=512.
+    with pytest.raises(ValueError, match="Prefix caching every 64"):
+        _make_grid_mamba_scheduler(
+            _opt_model_config,
+            block_size=512,
+            hash_block_size=64,
+            prefill_checkpoint_alignment=512,
+        )
+
+    # With num_prefill_lookahead=4, long_prefill_token_threshold must be >= 67.
+    with pytest.raises(ValueError, match="long_prefill_token_threshold"):
+        _make_grid_mamba_scheduler(
+            _opt_model_config,
+            block_size=512,
+            hash_block_size=512,
+            prefill_checkpoint_alignment=64,
+            long_prefill_token_threshold=66,
+            num_prefill_lookahead=4,
+        )
+    _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=512,
+        hash_block_size=512,
+        prefill_checkpoint_alignment=64,
+        long_prefill_token_threshold=67,
+        num_prefill_lookahead=4,
+    )
+
+    # With num_prefill_lookahead=4 and max_num_seqs=16, min budget is 64 + 3 + 15 = 82.
+    monkeypatch.setattr(
+        VllmConfig, "num_prefill_lookahead_tokens", property(lambda self: 4)
+    )
+    with pytest.raises(ValueError, match="max_num_batched_tokens >= 82"):
+        _aligned_scheduler(max_num_batched_tokens=81, max_num_seqs=16)
+    _aligned_scheduler(max_num_batched_tokens=82, max_num_seqs=16)
+
+
+def test_valid_sub_block_and_fine_grained_mamba_configs_accepted(
+    _opt_model_config: ModelConfig,
+) -> None:
+    """Valid configs with block_size > budget (sub-block stepping), default
+    budget == block_size, long_prefill_token_threshold <= block_size, or
+    fine-grained hash_block_size must be accepted and complete k*block_size + 1
+    prompts without stalling."""
+    # Sub-block stepping (e.g. block_size=576 > budget=512, max_num_seqs=2),
+    # including k * block_size + 1 prompts (577, 1153).
+    sub_block_sched = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=576,
+        hash_block_size=576,
+        prefill_checkpoint_alignment=64,
+        max_num_batched_tokens=512,
+        max_num_seqs=2,
+        num_blocks=64,
+    )
+    for prompt_len in (577, 1153, 4096, 4130):
+        (req,) = create_requests(
+            num_requests=1,
+            num_tokens=prompt_len,
+            block_size=576,
+            req_ids=[f"sub_{prompt_len}"],
+        )
+        (chunks,) = _prefill_chunks(sub_block_sched, req, assert_progress=True)
+        assert all(end % 64 == 0 for _, end in chunks[:-1])
+        assert chunks[-1][1] == prompt_len and chunks[-1][1] - chunks[-1][0] > 1
+
+    # Sub-block mode with an unaligned per-step budget (e.g. max_num_batched_tokens
+    # = 500 or budget=512 minus a concurrent decode) must still advance sub-block
+    # on `prefill_chunk_alignment` instead of flooring to 0 on `cache_grid=576`.
+    unaligned_sub_sched = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=576,
+        hash_block_size=576,
+        prefill_checkpoint_alignment=64,
+        max_num_batched_tokens=500,
+        max_num_seqs=2,
+        num_blocks=64,
+    )
+    for prompt_len in (577, 4096):
+        (unaligned_req,) = create_requests(
+            num_requests=1,
+            num_tokens=prompt_len,
+            block_size=576,
+            req_ids=[f"sub_unaligned_{prompt_len}"],
+        )
+        (unaligned_chunks,) = _prefill_chunks(
+            unaligned_sub_sched, unaligned_req, assert_progress=True
+        )
+        assert all(end % 64 == 0 for _, end in unaligned_chunks[:-1])
+        assert unaligned_chunks[-1][1] == prompt_len
+        assert unaligned_chunks[-1][1] - unaligned_chunks[-1][0] > 1
+
+    # Default budget == block_size with large max_num_seqs must not deadlock on
+    # k * block_size + 1 prompts (2049, 4097).
+    eq_sched = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=2048,
+        hash_block_size=2048,
+        prefill_checkpoint_alignment=64,
+        max_num_batched_tokens=2048,
+        max_num_seqs=256,
+        num_blocks=32,
+    )
+    (eq_2049,) = create_requests(
+        num_requests=1, num_tokens=2049, block_size=2048, req_ids=["eq_2049"]
+    )
+    assert _prefill_chunks(eq_sched, eq_2049, assert_progress=True) == [
+        [(0, 1984), (1984, 2049)]
+    ]
+    (eq_4097,) = create_requests(
+        num_requests=1, num_tokens=4097, block_size=2048, req_ids=["eq_4097"]
+    )
+    assert _prefill_chunks(eq_sched, eq_4097, assert_progress=True) == [
+        [(0, 2048), (2048, 4032), (4032, 4097)]
+    ]
+
+    # long_prefill_token_threshold <= block_size (active with >= 2 requests)
+    # must follow the same sub-block fallback consistently with
+    # max_num_batched_tokens.
+    lpt_sched = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=512,
+        hash_block_size=512,
+        prefill_checkpoint_alignment=64,
+        max_num_batched_tokens=2048,
+        long_prefill_token_threshold=512,
+        num_blocks=64,
+    )
+    lpt_reqs = create_requests(
+        num_requests=2, num_tokens=513, block_size=512, req_ids=["lpt_a", "lpt_b"]
+    )
+    lpt_chunks_a, lpt_chunks_b = _prefill_chunks(
+        lpt_sched, *lpt_reqs, assert_progress=True
+    )
+    assert lpt_chunks_a == [(0, 448), (448, 513)]
+    assert lpt_chunks_b == [(0, 448), (448, 513)]
+
+    # Fine-grained partial cache hit (hash_block_size=64 << block_size=1600)
+    # with budget=512 must be accepted and complete a block_size + 1 prompt.
+    fine_sched = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=1600,
+        hash_block_size=64,
+        prefill_checkpoint_alignment=64,
+        max_num_batched_tokens=512,
+        max_num_seqs=2,
+        num_blocks=128,
+    )
+    (fine_req,) = create_requests(
+        num_requests=1, num_tokens=1601, block_size=64, req_ids=["fine_1601"]
+    )
+    (fine_chunks,) = _prefill_chunks(fine_sched, fine_req, assert_progress=True)
+    assert all(end % 64 == 0 for _, end in fine_chunks[:-1])
+    assert fine_chunks[-1][1] == 1601 and fine_chunks[-1][1] - fine_chunks[-1][0] > 1
+
+
+@pytest.mark.parametrize(
+    ("block_size", "max_batched", "prompt_len", "expected_warm_cached"),
+    [
+        # budget == block_size: block 0 holds mid-block state@1984 and must NOT
+        # be cached as state@2048.
+        (2048, 2048, 2049, 0),
+        # budget < block_size: block 0 holds state@512 (not cached), while on a
+        # 2-block prompt block 0 is validly cached at 576 and block 1 is skipped.
+        (576, 512, 577, 0),
+        (576, 512, 1153, 576),
+    ],
+)
+def test_tight_budget_sub_block_crossing_does_not_poison_mamba_cache(
+    _opt_model_config: ModelConfig,
+    block_size: int,
+    max_batched: int,
+    prompt_len: int,
+    expected_warm_cached: int,
+) -> None:
+    """When a tight budget crosses the final block boundary from a mid-block
+    offset, `_cache_partial_tail_block` must respect `_mid_block_states` so the
+    mid-block slot is never published under the block-end hash."""
+    scheduler = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=block_size,
+        hash_block_size=block_size,
+        prefill_checkpoint_alignment=64,
+        max_num_batched_tokens=max_batched,
+        max_num_seqs=2,
+        num_blocks=64,
+    )
+    mamba_mgr = next(
+        m
+        for m in scheduler.kv_cache_manager.coordinator.single_type_managers
+        if isinstance(m, MambaManager)
+    )
+    (cold,) = create_requests(
+        num_requests=1,
+        num_tokens=prompt_len,
+        max_tokens=1,
+        block_size=block_size,
+        req_ids=["cold"],
+        same_prompt=True,
+    )
+    scheduler.add_request(cold)
+    state_at: dict[int, int] = {}
+    for _ in range(50):
+        if cold.is_finished():
+            break
+        out = scheduler.schedule()
+        assert out.total_num_scheduled_tokens > 0
+        end = cold.num_computed_tokens
+        blocks = mamba_mgr.req_to_blocks["cold"]
+        running_idx = cdiv(end, block_size) - 1
+        if running_idx < len(blocks) and not blocks[running_idx].is_null:
+            state_at[blocks[running_idx].block_id] = end
+        for blk in blocks:
+            if not blk.is_null and blk.block_hash is not None:
+                assert state_at.get(blk.block_id) == blk.block_hash_num_tokens
+        sampled = [[0] if end >= cold.num_tokens else []]
+        scheduler.update_from_output(
+            out, ModelRunnerOutput(req_ids=["cold"], sampled_token_ids=sampled)
+        )
+    assert cold.is_finished()
+
+    # Follow-up request with identical prefix must only hit cleanly cached
+    # boundaries, never the skipped mid-block slot.
+    (warm,) = create_requests(
+        num_requests=1,
+        num_tokens=prompt_len,
+        max_tokens=1,
+        block_size=block_size,
+        req_ids=["warm"],
+        same_prompt=True,
+    )
+    _, num_cached, _ = scheduler.kv_cache_manager.get_computed_blocks(warm)
+    assert num_cached == expected_warm_cached
+
+
+@pytest.mark.parametrize(
+    ("block_size", "max_batched", "prompt_len", "expected_chunks"),
+    [
+        # Default budget (2048) with block_size=512 > prefill_chunk_alignment=64.
+        (512, 2048, 2049, [(0, 1536), (1536, 2049)]),
+        # Non-power-of-two Mamba block_size=832 (13 * 64) with 2*832 + 1 prompt.
+        (832, 1664, 1665, [(0, 832), (832, 1665)]),
+    ],
+)
+def test_mamba_block_larger_than_prefill_alignment_no_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+    block_size: int,
+    max_batched: int,
+    prompt_len: int,
+    expected_chunks: list[tuple[int, int]],
+) -> None:
+    """Backing off a `k * block_size + 1` prompt must land on a Mamba block
+    boundary so the final chunk can still export an internal checkpoint."""
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    scheduler = _aligned_scheduler(
+        block_size=block_size,
+        prefix_caching=True,
+        max_num_batched_tokens=max_batched,
+        max_model_len=4096,
+        max_num_seqs=4,
+        num_blocks=64,
+    )
+    (request,) = create_requests(
+        num_requests=1, num_tokens=prompt_len, block_size=block_size, req_ids=["solo"]
+    )
+    (chunks,) = _prefill_chunks(scheduler, request, assert_progress=True)
+    assert chunks == expected_chunks
+    assert all(end % block_size == 0 and end % 64 == 0 for _, end in chunks[:-1])
+    assert chunks[-1][1] - chunks[-1][0] > 1
+
+
+def test_mamba_block_larger_than_alignment_concurrent_budget_defers_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concurrent request leaving exactly one Mamba block of budget for a
+    `block_size + 1` prompt defers it instead of advancing mid-block."""
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    scheduler = _aligned_scheduler(
+        block_size=512,
+        prefix_caching=True,
+        max_num_batched_tokens=8192,
+        max_model_len=8192,
+        max_num_seqs=4,
+        num_blocks=64,
+    )
+    (blocker,) = create_requests(
+        num_requests=1, num_tokens=7680, block_size=512, req_ids=["blocker"]
+    )
+    (victim,) = create_requests(
+        num_requests=1, num_tokens=513, block_size=512, req_ids=["victim"]
+    )
+    _, victim_chunks = _prefill_chunks(scheduler, blocker, victim, assert_progress=True)
+    assert victim_chunks == [(0, 513)]
+
+
+@pytest.mark.parametrize("prompt_len", [65, 129, 513, 577, 2049])
+def test_mamba_divisible_grid_checkpoint_all_prompt_lengths(
+    _opt_model_config: ModelConfig,
+    prompt_len: int,
+) -> None:
+    """Divisible fine-grained grid (hash_block_size=128, checkpoint=128,
+    block_size=512, alignment=64) completes across all tail remainders."""
+    scheduler = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=512,
+        hash_block_size=128,
+        prefill_checkpoint_alignment=128,
+        max_num_batched_tokens=2048,
+        num_blocks=128,
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=prompt_len,
+        block_size=128,
+        req_ids=[f"grid_{prompt_len}"],
+    )
+    (chunks,) = _prefill_chunks(scheduler, request, assert_progress=True)
+    assert all(end % 128 == 0 for _, end in chunks[:-1])
+    assert chunks[-1][1] == prompt_len and chunks[-1][1] - chunks[-1][0] > 1
+
+
+def test_mamba_divisible_grid_partial_prefix_hit_no_deadlock(
+    _opt_model_config: ModelConfig,
+) -> None:
+    """Resuming from a mid-block partial prefix hit (start=128) on a 513-token
+    prompt under budget contention completes without stalling."""
+    scheduler = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=512,
+        hash_block_size=128,
+        prefill_checkpoint_alignment=128,
+        max_num_batched_tokens=1024,
+        num_blocks=128,
+    )
+    (seed,) = create_requests(
+        num_requests=1,
+        num_tokens=129,
+        block_size=128,
+        req_ids=["seed"],
+        same_prompt=True,
+    )
+    _prefill_chunks(scheduler, seed, assert_progress=True)
+    scheduler.finish_requests(seed.request_id, RequestStatus.FINISHED_STOPPED)
+
+    # Blocker consumes 640 tokens, leaving 384 so 128 + 384 = 512 == 513 - 1.
+    (blocker,) = create_requests(
+        num_requests=1, num_tokens=640, block_size=128, req_ids=["blocker"]
+    )
+    (victim,) = create_requests(
+        num_requests=1,
+        num_tokens=513,
+        block_size=128,
+        req_ids=["victim"],
+        same_prompt=True,
+    )
+    _, victim_chunks = _prefill_chunks(scheduler, blocker, victim, assert_progress=True)
+    assert victim_chunks[0][0] == 128
+    assert (
+        victim_chunks[-1][1] == 513 and victim_chunks[-1][1] - victim_chunks[-1][0] > 1
+    )
+
+
+def test_mamba_encoder_cap_on_alignment_boundary_off_mamba_grid_no_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An encoder cap landing on a prefill_chunk_alignment multiple (128) off
+    the Mamba block grid (512) must snap to the Mamba grid rather than
+    advancing mid-block and deadlocking on step 2."""
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    scheduler = _aligned_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        block_size=512,
+        prefix_caching=True,
+        max_num_batched_tokens=2048,
+        max_model_len=4096,
+        max_num_seqs=4,
+        num_blocks=64,
+    )
+    scheduler.max_num_encoder_input_tokens = 100
+    requests = create_requests(
+        num_requests=2,
+        num_tokens=513,
+        block_size=512,
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=100)],
+            [PlaceholderRange(offset=128, length=100)],
+        ],
+    )
+    chunks_a, chunks_b = _prefill_chunks(scheduler, *requests, assert_progress=True)
+    assert chunks_a == [(0, 513)]
+    assert chunks_b == [(0, 513)]
+
+
+@pytest.mark.parametrize("remainder", [1, 2, 3])
+def test_mamba_block_alignment_with_mtp_prefill_lookahead_no_deadlock(
+    _opt_model_config: ModelConfig,
+    remainder: int,
+) -> None:
+    """Lookahead clipping on `k * block_size + r` prompts (`r < lookahead`)
+    must snap to the Mamba checkpoint grid across all remainders."""
+    prompt_len = 2048 + remainder
+    scheduler = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=512,
+        hash_block_size=512,
+        prefill_checkpoint_alignment=64,
+        max_num_batched_tokens=2048,
+        num_prefill_lookahead=4,
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=prompt_len,
+        block_size=512,
+        req_ids=[f"mtp_{remainder}"],
+    )
+    (chunks,) = _prefill_chunks(scheduler, request, assert_progress=True)
+    assert chunks == [(0, 1536), (1536, prompt_len)]
+
+    # Fine-grained partial cache hit + MTP lookahead must also avoid landing
+    # mid-block at prompt_checkpoint right before a forbidden block boundary.
+    fine_sched = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=512,
+        hash_block_size=128,
+        prefill_checkpoint_alignment=128,
+        max_num_batched_tokens=2048,
+        num_prefill_lookahead=4,
+    )
+    (fine_req,) = create_requests(
+        num_requests=1,
+        num_tokens=prompt_len,
+        block_size=128,
+        req_ids=[f"mtp_fine_{remainder}"],
+    )
+    (fine_chunks,) = _prefill_chunks(fine_sched, fine_req, assert_progress=True)
+    assert all(end % 128 == 0 for _, end in fine_chunks[:-1])
+    assert fine_chunks[-1][1] == prompt_len
+    assert fine_chunks[-1][1] - fine_chunks[-1][0] >= 4
+
+
+@pytest.mark.parametrize(
+    ("prompt_len", "output_len", "hash_block_size", "max_batched"),
+    [
+        (100, 1949, 64, 2048),
+        (1000, 1049, 128, 1024),
+    ],
+)
+def test_mamba_partial_cache_hit_resumed_request_no_deadlock(
+    _opt_model_config: ModelConfig,
+    prompt_len: int,
+    output_len: int,
+    hash_block_size: int,
+    max_batched: int,
+) -> None:
+    """Preempted/resumed requests replaying output tokens past `num_prompt_tokens`
+    still have `last_cache_pos` ahead of a mid-block offset and must complete
+    without backing off to `prompt_ckpt - cache_grid`."""
+    scheduler = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=512,
+        hash_block_size=hash_block_size,
+        prefill_checkpoint_alignment=hash_block_size,
+        max_num_batched_tokens=max_batched,
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=prompt_len,
+        max_tokens=output_len + 1,
+        block_size=hash_block_size,
+        req_ids=[f"resumed_{prompt_len}_{hash_block_size}"],
+    )
+    request.append_output_token_ids([1] * output_len)
+    assert request.num_computed_tokens == 0
+    total_tokens = prompt_len + output_len
+    assert request.num_tokens == total_tokens
+
+    scheduler.add_request(request)
+    chunks: list[tuple[int, int]] = []
+    for _ in range(50):
+        if request.num_output_tokens > output_len:
+            break
+        out = scheduler.schedule()
+        assert out.total_num_scheduled_tokens > 0, (
+            f"resumed request deadlocked: {chunks}"
+        )
+        scheduled = out.num_scheduled_tokens[request.request_id]
+        end = request.num_computed_tokens
+        chunks.append((end - scheduled, end))
+        sampled = [[0] if end >= request.num_tokens else []]
+        scheduler.update_from_output(
+            out,
+            ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=sampled),
+        )
+    assert request.num_output_tokens == output_len + 1
+    assert all(end % hash_block_size == 0 for _, end in chunks[:-1]), chunks
+    assert chunks[-1][1] == total_tokens and chunks[-1][1] - chunks[-1][0] > 1
+
+
+@pytest.mark.parametrize("max_batched", [512, 256])
+def test_mamba_partial_cache_hit_tail_boundary_with_hash_lookahead_no_deadlock(
+    _opt_model_config: ModelConfig,
+    max_batched: int,
+) -> None:
+    """Even when `_mamba_block_aligned_split` itself stops at `tail_boundary ==
+    prompt_ckpt` (without alignment or lookahead clipping in
+    `_clip_prefill_chunk_end`), a mid-block stop right before a forbidden tail
+    block boundary must back off when a checkpointed final chunk fits in the
+    budget (512) and otherwise cross cleanly without deadlocking (256)."""
+    scheduler = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=512,
+        hash_block_size=128,
+        prefill_checkpoint_alignment=128,
+        max_num_batched_tokens=max_batched,
+        num_prefill_lookahead=4,
+        num_hash_lookahead_tokens=3,
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=2050,
+        block_size=128,
+        req_ids=[f"tail_hash_lookahead_{max_batched}"],
+    )
+    (chunks,) = _prefill_chunks(scheduler, request, assert_progress=True)
+    assert all(end % 128 == 0 for _, end in chunks[:-1]), chunks
+    assert chunks[-1][1] == 2050 and chunks[-1][1] - chunks[-1][0] >= 4
+
+
+def test_mamba_shared_prefix_junction_in_forbidden_tail_no_deadlock(
+    _opt_model_config: ModelConfig,
+) -> None:
+    """A shared-prefix junction inside the forbidden tail window (e.g. 2048 on
+    a 2049-token prompt) must not cause `_mamba_block_aligned_split` and
+    `_clip_prefill_chunk_end` to deadlock."""
+    scheduler = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=512,
+        hash_block_size=512,
+        prefill_checkpoint_alignment=64,
+        max_num_batched_tokens=2048,
+    )
+    (request,) = create_requests(
+        num_requests=1, num_tokens=2049, block_size=512, req_ids=["spb_2049"]
+    )
+    request.shared_prefix_boundary = 2048
+    (chunks,) = _prefill_chunks(scheduler, request, assert_progress=True)
+    assert chunks == [(0, 1536), (1536, 2049)]
+
+
+@pytest.mark.parametrize("second_offset", [128, 100])
+@pytest.mark.parametrize("prompt_len", [600, 513])
+def test_solo_multimodal_two_images_in_same_mamba_block_no_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+    second_offset: int,
+    prompt_len: int,
+) -> None:
+    """A solo multimodal request with two images inside the same Mamba block
+    must advance sub-block when the encoder budget caps it, without deadlocking
+    or poisoning Mamba prefix-cache entries."""
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    scheduler = _aligned_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        block_size=512,
+        prefix_caching=True,
+        max_num_batched_tokens=2048,
+        max_model_len=4096,
+        max_num_seqs=4,
+        num_blocks=64,
+    )
+    scheduler.max_num_encoder_input_tokens = 100
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=prompt_len,
+        max_tokens=1,
+        block_size=512,
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=100),
+                PlaceholderRange(offset=second_offset, length=100),
+            ]
+        ],
+        same_prompt=True,
+    )
+    mamba_mgr = next(
+        m
+        for m in scheduler.kv_cache_manager.coordinator.single_type_managers
+        if isinstance(m, MambaManager)
+    )
+    scheduler.add_request(request)
+    chunks: list[tuple[int, int]] = []
+    state_at: dict[int, int] = {}
+    for _ in range(50):
+        if request.is_finished():
+            break
+        out = scheduler.schedule()
+        assert out.total_num_scheduled_tokens > 0, (
+            f"solo multimodal deadlocked: {chunks}"
+        )
+        n = out.num_scheduled_tokens[request.request_id]
+        end = request.num_computed_tokens
+        chunks.append((end - n, end))
+        blocks = mamba_mgr.req_to_blocks[request.request_id]
+        running_idx = cdiv(end, 512) - 1
+        if running_idx < len(blocks) and not blocks[running_idx].is_null:
+            state_at[blocks[running_idx].block_id] = end
+        for blk in blocks:
+            if not blk.is_null and blk.block_hash is not None:
+                assert state_at.get(blk.block_id) == blk.block_hash_num_tokens
+        sampled = [[0] if end >= request.num_tokens else []]
+        scheduler.update_from_output(
+            out,
+            ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=sampled),
+        )
+    assert request.is_finished()
+    assert all(end % 64 == 0 for _, end in chunks[:-1]), chunks
+    assert chunks[-1][1] == prompt_len and chunks[-1][1] - chunks[-1][0] > 1
+
+
+@pytest.mark.parametrize(
+    ("max_batched", "hash_lookahead", "prefill_lookahead", "prompt_len"),
+    [
+        (320, 2, 0, 513),
+        (320, 2, 0, 514),
+        (320, 3, 4, 513),
+        (320, 3, 4, 514),
+        (448, 0, 0, 513),
+    ],
+)
+def test_mamba_partial_cache_hit_non_grid_sub_block_budgets_and_unaligned_start(
+    _opt_model_config: ModelConfig,
+    max_batched: int,
+    hash_lookahead: int,
+    prefill_lookahead: int,
+    prompt_len: int,
+) -> None:
+    """Under `mamba_partial_cache_hit`, budgets that are multiples of
+    `prefill_chunk_alignment` (64) but not `cache_grid` (128) must snap onto
+    `cache_grid` when `can_checkpoint_tail` holds (preserving checkpoints, e.g.
+    `budget=448`), and an unaligned mid-block start must not back up behind
+    `num_computed_tokens`."""
+    scheduler = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=512,
+        hash_block_size=128,
+        prefill_checkpoint_alignment=128,
+        max_num_batched_tokens=max_batched,
+        num_prefill_lookahead=prefill_lookahead,
+        num_hash_lookahead_tokens=hash_lookahead,
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=prompt_len,
+        block_size=128,
+        req_ids=[f"subgrid_{max_batched}_{prompt_len}"],
+        same_prompt=True,
+    )
+    if max_batched == 448 and prompt_len == 513:
+        # Verify both cache_grid-aligned stepping and internal checkpoint export.
+        scheduler.add_request(request)
+        chunks: list[tuple[int, int]] = []
+        saw_checkpoint = False
+        for _ in range(20):
+            if request.num_output_tokens > 0:
+                break
+            out = scheduler.schedule()
+            assert out.total_num_scheduled_tokens > 0
+            n = out.num_scheduled_tokens[request.request_id]
+            end = request.num_computed_tokens
+            chunks.append((end - n, end))
+            if out.mamba_prefill_checkpoints:
+                saw_checkpoint = True
+            sampled = [[0] if end >= request.num_tokens else []]
+            scheduler.update_from_output(
+                out,
+                ModelRunnerOutput(
+                    req_ids=[request.request_id], sampled_token_ids=sampled
+                ),
+            )
+        assert chunks == [(0, 384), (384, 513)]
+        assert saw_checkpoint
+    else:
+        (chunks,) = _prefill_chunks(scheduler, request, assert_progress=True)
+        assert all(end % 128 == 0 for _, end in chunks[:-1]), chunks
+        assert chunks[-1][1] == prompt_len
+        assert chunks[-1][1] - chunks[-1][0] >= max(2, prefill_lookahead)
+
+    # Unaligned start (320 % 128 != 0) with budget=2048 must advance without
+    # backing up behind `num_computed_tokens`.
+    if max_batched == 320 and hash_lookahead == 2 and prompt_len == 513:
+        unaligned_sched = _make_grid_mamba_scheduler(
+            _opt_model_config,
+            block_size=512,
+            hash_block_size=128,
+            prefill_checkpoint_alignment=128,
+            max_num_batched_tokens=2048,
+            num_hash_lookahead_tokens=2,
+        )
+        (unaligned_req,) = create_requests(
+            num_requests=1, num_tokens=513, block_size=128, req_ids=["unaligned_320"]
+        )
+        unaligned_req.num_computed_tokens = 320
+        (unaligned_chunks,) = _prefill_chunks(
+            unaligned_sched, unaligned_req, assert_progress=True
+        )
+        assert unaligned_chunks[-1][1] == 513
+
+
+def test_mamba_shared_prefix_checkpoint_at_prompt_ckpt_no_deadlock(
+    _opt_model_config: ModelConfig,
+) -> None:
+    """With `enable_mamba_shared_prefix_checkpoint=True` and
+    `mamba_partial_cache_hit=True`, a shared-prefix junction equal to
+    `prompt_checkpoint` (384) right before a forbidden tail block boundary (512
+    on a 513-token prompt with `num_hash_lookahead_tokens=2`) must not ping-pong
+    between `_mamba_block_aligned_split` and `_clip_prefill_chunk_end`."""
+    scheduler = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=512,
+        hash_block_size=128,
+        prefill_checkpoint_alignment=128,
+        max_num_batched_tokens=2048,
+        num_hash_lookahead_tokens=2,
+        enable_mamba_shared_prefix_checkpoint=True,
+    )
+    assert scheduler.mamba_shared_prefix_checkpoint is True
+    (request,) = create_requests(
+        num_requests=1, num_tokens=513, block_size=128, req_ids=["marconi_384"]
+    )
+    request.shared_prefix_boundary = 384
+    (chunks,) = _prefill_chunks(scheduler, request, assert_progress=True)
+    assert all(end % 128 == 0 for _, end in chunks[:-1]), chunks
+    assert chunks[-1][1] == 513 and chunks[-1][1] - chunks[-1][0] > 1
+
+
+@pytest.mark.parametrize(
+    ("retention_interval", "num_speculative_blocks"),
+    [(0, 0), (0, 3), (None, 3)],
+)
+def test_tight_budget_crossing_non_poisoning_with_retention_and_spec_blocks(
+    _opt_model_config: ModelConfig,
+    retention_interval: int | None,
+    num_speculative_blocks: int,
+) -> None:
+    """Tight-budget mid-block crossings with `prefix_cache_retention_interval=0`
+    (`cache_blocks_on_free`) and `num_speculative_blocks=3` must neither
+    deadlock nor cache mid-block states on step commit or request free."""
+    block_size = 576
+    scheduler = _make_grid_mamba_scheduler(
+        _opt_model_config,
+        block_size=block_size,
+        hash_block_size=block_size,
+        prefill_checkpoint_alignment=64,
+        max_num_batched_tokens=512,
+        max_num_seqs=2,
+        num_blocks=64,
+        prefix_cache_retention_interval=retention_interval,
+        num_speculative_blocks=num_speculative_blocks,
+    )
+    mamba_mgr = next(
+        m
+        for m in scheduler.kv_cache_manager.coordinator.single_type_managers
+        if isinstance(m, MambaManager)
+    )
+    (cold,) = create_requests(
+        num_requests=1,
+        num_tokens=577,
+        max_tokens=3,
+        block_size=block_size,
+        req_ids=["spec_cold"],
+        same_prompt=True,
+    )
+    scheduler.add_request(cold)
+    state_at: dict[int, int] = {}
+    for _ in range(20):
+        if cold.is_finished():
+            break
+        out = scheduler.schedule()
+        assert out.total_num_scheduled_tokens > 0
+        end = cold.num_computed_tokens
+        blocks = mamba_mgr.req_to_blocks["spec_cold"]
+        running_idx = cdiv(end, block_size) - 1
+        if running_idx < len(blocks) and not blocks[running_idx].is_null:
+            state_at[blocks[running_idx].block_id] = end
+        for blk in blocks:
+            if not blk.is_null and blk.block_hash is not None:
+                assert state_at.get(blk.block_id) == blk.block_hash_num_tokens
+        sampled = [[0] if end >= cold.num_tokens else []]
+        scheduler.update_from_output(
+            out, ModelRunnerOutput(req_ids=["spec_cold"], sampled_token_ids=sampled)
+        )
+    assert cold.is_finished()
+
+    # After decode and `cache_blocks_on_free`, block 0 (mid-block state@512)
+    # must still not be cached as state@576.
+    (warm,) = create_requests(
+        num_requests=1,
+        num_tokens=577,
+        max_tokens=1,
+        block_size=block_size,
+        req_ids=["spec_warm"],
+        same_prompt=True,
+    )
+    _, num_cached, _ = scheduler.kv_cache_manager.get_computed_blocks(warm)
+    assert num_cached == 0
