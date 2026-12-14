@@ -57,12 +57,13 @@ module prefix and decoder layer indices before constructing quantized layers.
     [Engine Arguments](../../configuration/engine_args.md) page and shown by
     `vllm serve --help=KernelConfig`.
 
-    On SM120 and SM121, eligible Mamba2 input and output projections use
-    Marlin for ModelOpt NVFP4 weights with FP16 or BF16 activations. This
-    Mamba2-specific choice takes precedence over `--linear-backend`; attention
-    and MoE layers keep their configured backends. The choice applies to both
-    prefill and decode and uses one Marlin weight representation. LoRA,
-    batch-invariant mode and listing `MarlinNvFp4LinearKernel` in
+    On SM120 and SM121 with tensor parallel size 1, eligible Mamba2 input and
+    output projections selected for B12x use Marlin for ModelOpt NVFP4 weights
+    with BF16 activations. Other selected backends, including Humming,
+    are preserved; attention and MoE keep their configured backends. This
+    choice applies to both prefill and decode and uses one Marlin weight
+    representation. LoRA, batch-invariant mode and listing
+    `MarlinNvFp4LinearKernel` in
     `VLLM_DISABLED_KERNELS` retain their existing selection.
 
     On SM121 (GB10), Marlin also uses tuned prefill and decode launch

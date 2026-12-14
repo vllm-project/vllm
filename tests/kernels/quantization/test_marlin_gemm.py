@@ -511,6 +511,8 @@ def test_marlin_gemm(
 )
 def test_marlin_nvfp4_projection_profiles(size_m, size_k, size_n, layout):
     """Projection profiles preserve outputs and writes at boundaries and tails."""
+    capability = current_platform.get_device_capability()
+    has_profiles = capability is not None and capability.to_int() in (120, 121)
     torch.manual_seed(0)
     dtype = torch.bfloat16
     padded_input = rand_data((size_m, size_k + 8), dtype)
@@ -575,11 +577,7 @@ def test_marlin_nvfp4_projection_profiles(size_m, size_k, size_n, layout):
         reference += bias
     # A row stride other than K fails the profile gate, so this runs stock Marlin
     # on the same values. Only the FP32 summation order can differ.
-    stock = (
-        run(strided_input)
-        if current_platform.is_device_capability_family(120)
-        else None
-    )
+    stock = run(strided_input) if has_profiles else None
     guarded_output = torch.full(
         (size_m + 128, size_n), 2048, dtype=dtype, device="cuda"
     )
@@ -598,6 +596,25 @@ def test_marlin_nvfp4_projection_profiles(size_m, size_k, size_n, layout):
         assert torch.count_nonzero(workspace) == 0
         if workspace_guard is not None:
             assert (workspace_guard[workspace.numel() :] == 12345).all()
+
+    expected_kernel = {
+        (1024, 4096, 18560): ",128,4,8,4,false,3,1,false,8,true,false>",
+        (96, 8192, 4096): ",128,2,8,4,false,4,1,false,8,true,false>",
+        (127, 8192, 4096): ",256,4,16,4,false,4,1,false,1,true,true>",
+    }.get((size_m, size_k, size_n))
+    if expected_kernel is not None and layout == "contiguous" and has_profiles:
+        from torch.profiler import ProfilerActivity, profile
+
+        torch.accelerator.synchronize()
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            run(inputs)
+            torch.accelerator.synchronize()
+        kernels = [
+            event.name.replace(" ", "")
+            for event in prof.events()
+            if "marlin::Marlin<" in event.name
+        ]
+        assert any(expected_kernel in name for name in kernels), kernels
 
 
 def test_marlin_persistent_locks_cuda_graph_streams(workspace_init):

@@ -16,9 +16,12 @@ from vllm.utils.system_utils import update_environment_variables
 from vllm.utils.torch_utils import set_random_seed
 
 
-@pytest.mark.parametrize("disable_marlin", [False, True])
+@pytest.mark.parametrize(
+    "linear_backend,disable_marlin",
+    [("b12x", False), ("b12x", True), ("humming", False)],
+)
 def test_mamba_nvfp4_backend_selection(
-    tmp_path, dist_init, monkeypatch, disable_marlin
+    tmp_path, dist_init, monkeypatch, linear_backend, disable_marlin
 ):
     """Mamba changes its projection backends without changing unrelated linears."""
     from transformers import NemotronHConfig
@@ -34,6 +37,9 @@ def test_mamba_nvfp4_backend_selection(
     from vllm.model_executor.kernels.linear.nvfp4.b12x import (
         B12xNvFp4W4A16LinearKernel,
     )
+    from vllm.model_executor.kernels.linear.nvfp4.humming import (
+        HummingNvFp4LinearKernel,
+    )
     from vllm.model_executor.kernels.linear.nvfp4.marlin import MarlinNvFp4LinearKernel
     from vllm.model_executor.layers.linear import MergedColumnParallelLinear
     from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
@@ -47,6 +53,11 @@ def test_mamba_nvfp4_backend_selection(
     capability = current_platform.get_device_capability()
     if capability is None or capability.to_int() not in (120, 121):
         pytest.skip("requires SM120 or SM121")
+    if linear_backend == "humming":
+        assert capability is not None
+        supported, reason = HummingNvFp4LinearKernel.is_supported(capability.to_int())
+        if not supported:
+            pytest.skip(reason or "Humming is unavailable")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     if disable_marlin:
         monkeypatch.setenv("VLLM_DISABLED_KERNELS", "MarlinNvFp4LinearKernel")
@@ -71,7 +82,7 @@ def test_mamba_nvfp4_backend_selection(
         scheduler_config=SchedulerConfig(
             max_num_seqs=1, max_model_len=1024, is_encoder_decoder=False
         ),
-        kernel_config=KernelConfig(linear_backend="b12x", moe_backend="b12x"),
+        kernel_config=KernelConfig(linear_backend=linear_backend, moe_backend="b12x"),
     )
     quant = ModelOptNvFp4Config(
         quant_method="W4A16_NVFP4", is_checkpoint_nvfp4_serialized=True
@@ -101,16 +112,25 @@ def test_mamba_nvfp4_backend_selection(
             quant_config=quant,
             prefix="model.layers.1.attention.q_proj",
         )
-    expected = B12xNvFp4W4A16LinearKernel if disable_marlin else MarlinNvFp4LinearKernel
+    selected = (
+        HummingNvFp4LinearKernel
+        if linear_backend == "humming"
+        else B12xNvFp4W4A16LinearKernel
+    )
+    expected = (
+        MarlinNvFp4LinearKernel
+        if selected is B12xNvFp4W4A16LinearKernel and not disable_marlin
+        else selected
+    )
     for projection, kernel_type in (
         (layer.in_proj, expected),
         (layer.out_proj, expected),
-        (attention, B12xNvFp4W4A16LinearKernel),
+        (attention, selected),
     ):
         method = projection.quant_method
         assert isinstance(method, ModelOptLinearMethod)
         assert type(method.kernel) is kernel_type
-    assert config.kernel_config.linear_backend == "b12x"
+    assert config.kernel_config.linear_backend == linear_backend
     assert config.kernel_config.moe_backend == "b12x"
 
 

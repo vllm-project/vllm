@@ -723,6 +723,15 @@ __global__ void Marlin(
   int4* sh_s = sh_zp + (stages * zp_sh_stage);
   int4* sh_a = sh_s + sh_s_size;
 
+  if constexpr (a_type.size_bits() == 16 && b_type == vllm::kFE2M1f &&
+                s_type == vllm::kFE4M3fn && group_blocks == 1) {
+    static_assert(nvfp4_shared_mem_size(thread_m_blocks, thread_n_blocks,
+                                        thread_k_blocks, m_block_size_8,
+                                        stages) ==
+                  sizeof(int4) * (sh_b_red_bias_size + stages * zp_sh_stage +
+                                  sh_s_size + stages * a_sh_stage));
+  }
+
   // Register storage for double buffer of shared memory reads.
   FragA frag_a[2][thread_m_blocks];
   I4 frag_b_quant[2][b_thread_vecs];

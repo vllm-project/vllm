@@ -316,7 +316,8 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
   const int remaining_n_tiles = prob_n / 128;
   // Require 80% row fill when N tiles exceed a two-CTA-per-SM wave.
   if (use_sm12x_nvfp4_profile && remaining_input && prob_m > 0 &&
-      prob_m <= 64 && workspace_size >= 2 * sms && max_shared_mem >= 43520 &&
+      prob_m <= 64 && workspace_size >= 2 * sms &&
+      max_shared_mem >= nvfp4_shared_mem_size(4, 8, 4, false, 3) &&
       (prob_m <= 32 || remaining_n_tiles <= 2 * sms || 5 * prob_m >= 4 * 64)) {
     MarlinFuncPtr kernel = nullptr;
     int tile_m;
@@ -325,17 +326,17 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
       int m_blocks = prob_m <= 16 ? 1 : 3;
       bool small = prob_m <= 8;
       tile_m = small ? 8 : 16 * m_blocks;
-      shared_mem = small ? 22528 : 18432 + 8192 * m_blocks;
+      shared_mem = nvfp4_shared_mem_size(m_blocks, 8, 4, small, stages);
       kernel = get_marlin_kernel(a_type, b_type, c_type, s_type, m_blocks, 8, 4,
                                  small, has_zp, group_blocks, 128, is_zp_float,
                                  stages);
     } else if (prob_m <= 32 || remaining_n_tiles > 2 * sms) {
       tile_m = 32;
-      shared_mem = 34816;
+      shared_mem = nvfp4_shared_mem_size(2, 8, 4, false, 4);
       kernel = get_grouped_nvfp4_marlin_kernel(GroupedNvfp4Kernel::M32Partial);
     } else {
       tile_m = 64;
-      shared_mem = 43520;
+      shared_mem = nvfp4_shared_mem_size(4, 8, 4, false, 3);
       kernel = get_grouped_nvfp4_marlin_kernel(GroupedNvfp4Kernel::M64WholeG16);
     }
     if (kernel != nullptr && kernel != MarlinDefault) {
@@ -356,11 +357,12 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
   }
   if (use_sm12x_nvfp4_profile && bolt_output &&
       prob_m >= (minor_capability == 1 ? 97 : 113) && prob_m <= 127 &&
-      workspace_size >= sms && max_shared_mem >= 101376) {
+      workspace_size >= sms &&
+      max_shared_mem >= nvfp4_output_partial_shared_mem) {
     auto kernel =
         get_grouped_nvfp4_marlin_kernel(GroupedNvfp4Kernel::M64N256Partial);
     // Keep two 64-row tiles while masking the final tile to its live rows.
-    constexpr int shared_mem = 101376;
+    constexpr int shared_mem = nvfp4_output_partial_shared_mem;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                          shared_mem);
     // clang-format off
@@ -372,9 +374,10 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
     return;
   }
   #endif
-  const bool small_input_profile = use_sm12x_nvfp4_profile &&
-                                   (bolt_input || remaining_input) &&
-                                   prob_m <= 8192 && max_shared_mem >= 22528;
+  const bool small_input_profile =
+      use_sm12x_nvfp4_profile && (bolt_input || remaining_input) &&
+      prob_m <= 8192 &&
+      max_shared_mem >= nvfp4_shared_mem_size(1, 8, 4, true, 4);
   bool use_input_profile = false;
   bool use_output_profile = false;
   bool use_grouped_output = false;
@@ -563,7 +566,9 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
           profile_rows ? profile_kernel : GroupedNvfp4Kernel::M64Prefix);
       // The generic validator pads M and scale bytes beyond these NVFP4
       // kernels' actual launch allocations.
-      max_shared_mem_new = grouped_m32_part ? 34816 : 43520;
+      max_shared_mem_new =
+          nvfp4_shared_mem_size(thread_m_blocks, thread_n_blocks,
+                                thread_k_blocks, false, part_stages);
       if ((grouped_m32_part && bolt_input) || remaining_input) {
         // Whole-K tiles per CTA avoid cross-CTA reductions at this shape.
         int mn_tiles =
@@ -587,15 +592,16 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
         use_sm12x_nvfp4_profile && prob_m <= 8 && prob_m_split == prob_m &&
         prob_n == 4096 && prob_k == 8192 && thread_m_blocks == 1 &&
         thread_n_blocks == 8 && thread_k_blocks == 8 && num_threads == 256 &&
-        stages == 4 && m_block_size_8 && max_shared_mem >= 45056;
+        stages == 4 && m_block_size_8 &&
+        max_shared_mem >= nvfp4_shared_mem_size(1, 8, 8, true, 4);
     if (small_input_part) {
       // Each CTA owns a complete K reduction, so locks and temporary storage
       // are unused even though this grid is larger than the SM count.
       blocks = prob_n / thread_n;
-      max_shared_mem_new = 22528;
+      max_shared_mem_new = nvfp4_shared_mem_size(1, 8, 4, true, 4);
     } else if (tuned_output) {
       blocks = prob_n / thread_n;
-      max_shared_mem_new = 45056;
+      max_shared_mem_new = nvfp4_shared_mem_size(1, 8, 8, true, 4);
     }
 
     if (kernel == nullptr || kernel == MarlinDefault) {

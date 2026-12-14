@@ -5,6 +5,9 @@ import torch
 
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.nvfp4.b12x import (
+    B12xNvFp4W4A16LinearKernel,
+)
 from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig
 from vllm.model_executor.kernels.linear.nvfp4.marlin import MarlinNvFp4LinearKernel
 from vllm.model_executor.layers.fusion.quant_activation import expose_input_quant_key
@@ -17,11 +20,12 @@ logger = init_logger(__name__)
 
 
 def select_mamba_marlin_kernels(layer, config) -> None:
-    """Select Marlin before packing eligible Mamba2 projection weights."""
+    """Replace B12x before packing eligible TP=1 Mamba2 projection weights."""
     if (
         not current_platform.is_cuda()
         or envs.VLLM_BATCH_INVARIANT
         or config.lora_config is not None
+        or layer.tp_size != 1
     ):
         return
     capability = current_platform.get_device_capability()
@@ -39,14 +43,14 @@ def select_mamba_marlin_kernels(layer, config) -> None:
             continue
         method = projection.quant_method
         previous_kernel = getattr(method, "kernel", None)
-        if type(previous_kernel) is MarlinNvFp4LinearKernel:
+        if type(previous_kernel) is not B12xNvFp4W4A16LinearKernel:
             continue
         if not (
             type(method) is ModelOptLinearMethod
             and method.spec.weight == kNvfp4Static
             and method.spec.activation is None
             and method.akey is None
-            and projection.params_dtype in (torch.float16, torch.bfloat16)
+            and projection.params_dtype == torch.bfloat16
         ):
             continue
         previous_config = getattr(previous_kernel, "config", None)
@@ -60,8 +64,6 @@ def select_mamba_marlin_kernels(layer, config) -> None:
             del projection._input_quant_key
         expose_input_quant_key(projection, method.kernel)
         logger.info_once(
-            "Using Marlin instead of %s for Mamba2 projections on SM%d; "
-            "this takes precedence over --linear-backend for these projections.",
-            type(previous_kernel).__name__,
+            "Using Marlin instead of B12x for TP=1 Mamba2 projections on SM%d.",
             capability.to_int(),
         )
