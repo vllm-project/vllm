@@ -685,6 +685,7 @@ def test_write_scheduler_waits_for_worker_ack_past_defer_deadline():
     scheduler = SimpleNamespace(
         is_producer=True,
         mode=MoRIIOMode.WRITE,
+        _write_admission=False,
         _defer_timeout=60.0,
         _deferred_send_deadlines={"req-1": (time.monotonic() - 1.0, "tA")},
         _pending_sent_acks={},
@@ -700,6 +701,48 @@ def test_write_scheduler_waits_for_worker_ack_past_defer_deadline():
     MoRIIOConnectorScheduler.update_connector_output(scheduler, output)
     assert output.finished_sending == {"req-1"}
     assert scheduler._deferred_send_deadlines == {}
+
+
+@pytest.mark.parametrize("write_admission", [False, True])
+def test_write_producer_admits_request_after_decode_blocks(write_admission):
+    wrapper = _real_wrapper()
+    if write_admission:
+        wrapper.new_allocated_transfer_ids = []
+    worker = SimpleNamespace(
+        _write_admission=write_admission,
+        moriio_wrapper=wrapper,
+        _failed_read_block_ids_to_zero=set(),
+    )
+    scheduler = SimpleNamespace(
+        is_producer=True,
+        mode=MoRIIOMode.WRITE,
+        _write_admission=write_admission,
+        _allocated_transfer_ids=set(),
+        _defer_timeout=60.0,
+        _deferred_send_deadlines={},
+        _pending_sent_acks={},
+    )
+    request = SimpleNamespace(
+        kv_transfer_params={"do_remote_decode": True, "transfer_id": "tA"}
+    )
+    expected = (None, False) if write_admission else (0, False)
+    assert (
+        MoRIIOConnectorScheduler.get_num_new_matched_tokens(scheduler, request, 0)
+        == expected
+    )
+
+    with patch.object(moriio_engine, "get_role", return_value=ROLE.PRODUCER):
+        wrapper._handle_structured_message(
+            {"type": "remote_blocks", "transfer_id": "tA", "block_notify_list": [1]}
+        )
+    meta = MoRIIOConnectorWorker.build_connector_worker_meta(worker)
+    assert wrapper.new_allocated_transfer_ids == ([] if write_admission else None)
+    output = SimpleNamespace(finished_sending=set(), kv_connector_worker_meta=meta)
+    MoRIIOConnectorScheduler.update_connector_output(scheduler, output)
+
+    assert MoRIIOConnectorScheduler.get_num_new_matched_tokens(
+        scheduler, request, 0
+    ) == (0, False)
 
 
 def test_write_failed_is_reported_as_failed_recving_on_owning_rank():

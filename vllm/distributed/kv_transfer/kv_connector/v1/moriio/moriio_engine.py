@@ -1019,6 +1019,9 @@ class MoRIIOWrapper:
         self.lock = threading.Lock()
         self.done_req_ids: list[MoRIIOTransferAck] = []
         self.done_remote_allocate_req_dict: dict[TransferId, RemoteAllocInfo] = {}
+        # WRITE admission: transfers allocated since the worker last reported
+        # them. None when admission is off.
+        self.new_allocated_transfer_ids: list[TransferId] | None = None
         self.done_write_cache_req_ids: list[str] = []
         self.failed_write_cache_req_ids: list[str] = []
         # Writers that reported, per transfer whose writers are not all in, and
@@ -1386,6 +1389,8 @@ class MoRIIOWrapper:
                 num_skip_blocks=int(data.get("num_skip_blocks", 0)),
                 decode_dp_rank=decode_dp_rank,
             )
+            if self.new_allocated_transfer_ids is not None:
+                self.new_allocated_transfer_ids.append(transfer_id)
 
     def _handle_write_done_message(self, data: dict):
         assert get_role() != ROLE.PRODUCER, (
