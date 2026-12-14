@@ -269,6 +269,8 @@ class ReqMeta:
     can_save: bool | None = None
     load_spec: LoadSpec | None = None
     current_event: torch.cuda.Event | None = None
+    # With host staging: the load's device copies wait for this compute event.
+    load_event: torch.cuda.Event | None = None
 
     token_ids: list[int] | None = None
     # Absolute request offset represented by token_ids[0].
