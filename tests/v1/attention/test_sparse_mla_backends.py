@@ -1613,6 +1613,22 @@ def test_triton_convert_req_index_to_global_index_decode_only(
     torch.testing.assert_close(result, reference_result, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+def test_index_group_side_streams_are_not_pooled_streams():
+    """Each index group's side stream must be its own stream: torch's
+    32-stream pool can hand out the stream that runs the forward pass."""
+    builder = SparseMLAIndexGroupBuilder(
+        torch.zeros((4, 8), dtype=torch.int32, device="cuda")
+    )
+    groups = [
+        builder.register_layer(is_index_producing_layer=True)[0] for _ in range(40)
+    ]
+    side_streams = {group.side_stream.stream_id for group in groups}
+    assert len(side_streams) == len(groups)
+    pooled = {torch.cuda.Stream().stream_id for _ in range(64)}
+    assert not side_streams & pooled
+
+
 def test_index_group_convert_during_piecewise_capture():
     """In piecewise cudagraph mode the indexer is captured while the convert
     runs in the following eager break. The convert's side stream must not
