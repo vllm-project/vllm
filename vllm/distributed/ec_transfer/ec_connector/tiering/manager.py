@@ -190,13 +190,13 @@ class ECTieringManager:
     def reset(self) -> None:
         """Stop promoting encodings from before a weight update.
 
-        Rotate the key digest independently for each engine so different
-        weights cannot share keys after reset. Keep the shared directory
-        and its capacity accounting intact.
+        New lookups and stores use a fresh per-engine digest. The shared
+        directory and its capacity accounting stay intact.
 
         Drop queued save descriptors and release prefetch holds before the
-        CPU cache resets. Submitted reads and writes still own CPU blocks,
-        so keep tracking them until `poll()` processes their completions.
+        CPU cache resets. Do not clear or rekey `_pending_reads` or
+        `_pending_writes`. `poll()` needs the pre-reset keys to match late
+        completions and release the CPU blocks held by those transfers.
         """
         self._namespace_digest = secrets.token_hex(32)
         self._descriptors.clear()

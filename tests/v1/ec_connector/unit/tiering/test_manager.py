@@ -727,6 +727,7 @@ def test_reset_prevents_promotion_of_old_writes(indexed_scheduler, pending):
         manager.register_cpu_save("saved", "image", 2)
         manager.on_cpu_save_completed("saved")
 
+    old_key = build_ec_cache_key(manager._namespace_digest, "saved", "image", 2, 128)
     save(1)
     if not pending:
         scheduler._filesystem.drain()
@@ -738,6 +739,7 @@ def test_reset_prevents_promotion_of_old_writes(indexed_scheduler, pending):
     request = image_request("saved")
     scheduler.on_new_request(request)
     _wait_for_admission(scheduler, request)
+    assert scheduler._filesystem.contains(old_key)
     assert not scheduler.has_cache_item("saved")
     scheduler.request_finished(request)
 
