@@ -49,8 +49,8 @@ uv pip install --system -c /tmp/kv-constraints.txt -r "${KV_REQUIREMENTS}" \
 # The default mooncake wheel links libcudart.so.12, so on CUDA 13 swap in the
 # cuda13 variant. Uninstall first; both ship the `mooncake` package.
 # The CI image does the same via requirements/test/kv_connectors_cuda.in.
-MOONCAKE_VERSION=$(python3 -c "import importlib.metadata as m; print(m.version('mooncake-transfer-engine'))" 2>/dev/null || true)
-if [ "${CUDA_MAJOR}" = "13" ] && [ -n "${MOONCAKE_VERSION}" ]; then
-    uv pip uninstall --system mooncake-transfer-engine 2>/dev/null || true
+if [ "${CUDA_MAJOR}" = "13" ]; then
+    MOONCAKE_VERSION=$(python3 -c "import importlib.metadata as m; print(m.version('mooncake-transfer-engine'))")
+    uv pip uninstall --system mooncake-transfer-engine
     uv pip install --system -c /tmp/kv-constraints.txt "mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}"
 fi
