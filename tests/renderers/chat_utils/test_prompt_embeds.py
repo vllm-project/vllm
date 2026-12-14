@@ -46,6 +46,7 @@ from vllm.renderers.hf import (
     _expand_prompt_embeds_placeholders,
     _filter_prompt_embeds_by_template,
 )
+from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.tokenizers.hf import HfTokenizer
 
 # Cover distinct tokenizer families:
@@ -215,6 +216,16 @@ def test_argument_embeds_are_chat_completions_only(
     assert "prompt_token_ids" not in request.kv_transfer_params
     with pytest.raises(VLLMValidationError, match="/v1/chat/completions"):
         parse_chat_messages(request.messages, argument_embeds_config, "string")
+
+    renderer = HfRenderer(
+        VllmConfig(model_config=argument_embeds_config), tokenizer=None
+    )
+    try:
+        online = OnlineRenderer(argument_embeds_config, renderer, request_logger=None)
+        with pytest.raises(VLLMValidationError, match="with the Harmony renderer"):
+            online._make_request_with_harmony(request)
+    finally:
+        renderer.shutdown()
 
 
 @pytest.mark.parametrize(

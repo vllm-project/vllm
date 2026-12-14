@@ -52,6 +52,7 @@ def server_args() -> list[str]:
         str(CHAT_TEMPLATE),
         # Prompt Embeds server args
         "--enable-prompt-embeds",
+        "--enable-scale-out",
         "--trust-request-chat-template",
     ]
 
@@ -377,6 +378,36 @@ async def test_invalid_reasoning_embeds_return_bad_request(client, reasoning):
             max_tokens=5,
             messages=[{"role": "assistant", "reasoning": reasoning, "content": ""}],
             extra_body={"chat_template": REASONING_CHAT_TEMPLATE},
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["batch", "render"])
+async def test_tool_argument_embeds_rejected_on_unsupported_routes(
+    client: openai.AsyncOpenAI, prompt_embeds_b64: list[str], route: str
+) -> None:
+    call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+            "name": "example",
+            "arguments": '{"value":""}',
+            "prompt_embeds": {"value": prompt_embeds_b64[0]},
+        },
+    }
+    messages = [{"role": "assistant", "tool_calls": [call]}]
+    path = f"/chat/completions/{route}"
+    with pytest.raises(
+        BadRequestError,
+        match=f"Tool call argument embeddings are not supported on /v1{path}",
+    ):
+        await client.post(
+            path,
+            cast_to=object,
+            body={
+                "model": MODEL_NAME,
+                "messages": [messages] if route == "batch" else messages,
+            },
         )
 
 
