@@ -78,6 +78,19 @@ def test_dispersion_correlation_matrix_properties():
         assert inter < 0.0
 
 
+def test_compute_dispersion_grams_matches_rectified_probe_formula():
+    """Multi-layer grams must match centered ReLU responses across unit probes."""
+    rng = np.random.default_rng(7)
+    gates = [rng.normal(size=(12, 32)).astype(np.float32) for _ in range(3)]
+    grams = compute_dispersion_grams(gates)
+
+    u = np.stack([g - g.mean(axis=0, keepdims=True) for g in gates]).astype(np.float64)
+    u /= np.linalg.norm(u, axis=2, keepdims=True)
+    probes = u.reshape(-1, 32)
+    expected = np.stack([np.corrcoef(np.maximum(0.0, v @ probes.T)) for v in u])
+    np.testing.assert_allclose(grams, expected, atol=1e-5)
+
+
 @pytest.mark.parametrize("n_layers", [1, 4])
 def test_compute_dispersion_grams_and_anticluster_reduction(n_layers):
     """Parameter-free shared-covariance cubic dispersion must produce symmetric
