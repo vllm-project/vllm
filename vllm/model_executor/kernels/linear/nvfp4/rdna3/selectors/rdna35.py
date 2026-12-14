@@ -90,6 +90,17 @@ def select_config(
     if bf16_aligned:
         narrow_prefill = _select_narrow_prefill(m, n, k, num_cu)
         if narrow_prefill is not None:
+            if (
+                not rdna3_fallback
+                and m >= 384
+                and k == 5120
+                and narrow_prefill.workgroup_split_k == 4
+            ):
+                blocks = cdiv(m, narrow_prefill.block_m) * cdiv(
+                    n, narrow_prefill.block_n
+                )
+                if 6 * num_cu < blocks <= 8 * num_cu:
+                    return replace(narrow_prefill, k_unroll=2, lds_stages=2)
             return narrow_prefill
         small_m = _select_small_m_config(m, n, k, num_cu)
         if small_m is not None:
@@ -171,7 +182,14 @@ def select_config(
                 palette_in_lds=paired_loads,
                 paired_weight_loads=paired_loads or short_tile,
             )
-    config = _select_gemm_config(m, n, k, num_cu, bf16_aligned=bf16_aligned)
+    config = _select_gemm_config(
+        m,
+        n,
+        k,
+        num_cu,
+        bf16_aligned=bf16_aligned,
+        rdna35_bf16=bf16_aligned and not rdna3_fallback,
+    )
     if (
         bf16_aligned
         and isinstance(config, NvFp4GemmConfig)
@@ -598,7 +616,7 @@ def _select_dot_decode(
 
 
 def _select_gemm_config(
-    m: int, n: int, k: int, num_cu: int, *, bf16_aligned: bool = False
+    m: int, n: int, k: int, num_cu: int, *, bf16_aligned: bool, rdna35_bf16: bool
 ) -> NvFp4GemmConfig | NvFp4RowSplitConfig | None:
     if (m >= 1024 and n <= 24 * num_cu and k >= 4096) or (
         m >= 2048 and n <= 40 * num_cu and n % 128 == 64 and k >= 7168 and k % 1024 == 0
@@ -840,7 +858,17 @@ def _select_gemm_config(
             )
     if m <= 160 and n < 128 * num_cu:
         config = NvFp4GemmConfig(group_tile_m=32, stage_k=32)
-        return _split_k(config, m, n, k, 12 * num_cu, 4)
+        config = _split_k(config, m, n, k, 12 * num_cu, 4)
+        if (
+            rdna35_bf16
+            and 16 < m <= 32
+            and n % 64 == 0
+            and 6144 <= k <= 12288
+            and k % 2048 == 0
+            and 6 * num_cu < n // config.block_n * config.split_k <= 7 * num_cu
+        ):
+            return replace(config, lds_stages=2)
+        return config
     if m <= 160:
         if m <= 32:
             tile_m = 32
@@ -853,6 +881,16 @@ def _select_gemm_config(
             stage_k=32,
             waves_per_group_m=2,
             waves_per_group_n=2 if tile_m == 128 else 1,
+            lds_stages=2
+            if (
+                rdna35_bf16
+                and 32 < m <= 64
+                and 192 * num_cu <= n <= 416 * num_cu
+                and n % 1024 == 0
+                and 16384 <= k <= 32768
+                and k % 4096 == 0
+            )
+            else 1,
         )
         return _split_k(config, m, n, k, 2 * num_cu, 4)
 
@@ -984,16 +1022,50 @@ def _select_gemm_config(
     # NVFP4 decode. Prefer a smaller tile on short projections to keep the
     # number of independent workgroups up.
     if cdiv(m, 256) * cdiv(n, 128) < 2 * num_cu:
+        # Padded K32 tiles fit twice in 30 KiB. Shorter grids still favor
+        # the extra resident workgroups of a single stage.
+        double_buffer = (
+            rdna35_bf16
+            and 2048 <= m <= 2304
+            and n % 512 == 0
+            and n <= 32 * num_cu
+            and 4096 <= k <= 16384
+            and k % 4096 == 0
+        )
         return NvFp4GemmConfig(
             group_tile_m=128 if m > 320 else 64,
             stage_k=32 if m > 320 else 64,
             waves_per_group_m=2,
             traversal_group_m=4,
             left_in_registers=False,
+            lds_stages=2 if double_buffer else 1,
         )
     # Avoid an extra 128 padded rows at a tile boundary unless M is
     # large enough to amortize them.
     tall = m >= 1024 or (m >= 192 and cdiv(m, 256) * 2 == cdiv(m, 128))
+    if (
+        rdna35_bf16
+        and not tall
+        and m > 256
+        and 224 * num_cu <= n <= 288 * num_cu
+        and n % 512 == 0
+        and 14336 <= k <= 20480
+        and k % 1024 == 0
+    ):
+        # Reuse A across twice as many columns on deep-K partial tiles.
+        # Larger grids can hide the publication barrier with one LDS slot.
+        double_buffer = m <= 384 or (n < 256 * num_cu and (k <= 16384 or k % 2048 != 0))
+        return NvFp4GemmConfig(
+            group_tile_m=128,
+            group_tile_n=128,
+            stage_k=32,
+            waves_per_group_m=2,
+            traversal_group_m=4,
+            k_unroll=1,
+            left_in_registers=False,
+            paired_weight_loads=True,
+            lds_stages=2 if double_buffer else 1,
+        )
     tile_m = 256 if tall else 128
     return NvFp4GemmConfig(
         group_tile_m=tile_m,

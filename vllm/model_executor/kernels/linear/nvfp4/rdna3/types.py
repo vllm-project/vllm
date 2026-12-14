@@ -30,6 +30,11 @@ class NvFp4GemmConfig:
     paired_weight_loads: bool = False
     packed_stage_offset: bool = False
     scale_cache_modifier: int | None = None
+    lds_stages: int = 1
+
+    def __post_init__(self) -> None:
+        if self.lds_stages not in (1, 2):
+            raise ValueError("lds_stages must be 1 or 2")
 
     @property
     def group_threads(self) -> int:

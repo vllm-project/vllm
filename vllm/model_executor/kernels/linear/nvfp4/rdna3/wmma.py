@@ -141,6 +141,7 @@ def _rdna3_nvfp4_wmma(
     WAVE_GROUPS_M: fx.Constexpr,
     WAVE_GROUPS_N: fx.Constexpr,
     K_UNROLL: fx.Constexpr,
+    LDS_STAGES: fx.Constexpr,
     RIGHT_CACHE_MODIFIER: fx.Constexpr,
     PACKED_STAGE_OFFSET: fx.Constexpr,
     LEFT_CACHE_MODIFIER: fx.Constexpr,
@@ -301,7 +302,7 @@ def _rdna3_nvfp4_wmma(
         GROUP_TILE_N,
         STAGE_K,
         LEFT_IN_REGISTERS,
-        WAVE_GROUPS_M * WORKGROUP_SPLIT_K,
+        WAVE_GROUPS_M * WORKGROUP_SPLIT_K * LDS_STAGES,
         WAVE_GROUPS_N,
         group_row * WORKGROUP_SPLIT_K + workgroup_split,
         group_col,
@@ -310,6 +311,25 @@ def _rdna3_nvfp4_wmma(
         element_type,
         shared,
     )
+
+    # Each slot spans all wave groups and local K splits.
+    stage_groups = WAVE_GROUPS * WORKGROUP_SPLIT_K
+
+    def a_stage(slot):
+        if fx.const_expr(LDS_STAGES == 1):
+            return a_group_staging_view
+        offset = slot * stage_groups * GROUP_TILE_M * (STAGE_K + 8)
+        return fx.make_view(
+            fx.get_iter(a_group_staging_view) + offset, a_group_staging_view.layout
+        )
+
+    def b_stage(slot):
+        if fx.const_expr(LDS_STAGES == 1):
+            return b_group_staging_view
+        offset = slot * stage_groups * GROUP_TILE_N * b_lds_row_layout[2]
+        return fx.make_view(
+            fx.get_iter(b_group_staging_view) + offset, b_group_staging_view.layout
+        )
 
     thread_mma = mma.thr_slice(thread_id_in_wave_group)
     c_accum = thread_mma.make_fragment_C(c_group_view)
@@ -665,7 +685,7 @@ def _rdna3_nvfp4_wmma(
         hi0, hi1 = fx.Uint32(palette[2]), fx.Uint32(palette[3])
         return lo0, lo1, hi0, hi1
 
-    def publish_tiled_stage(tile_k):
+    def publish_tiled_stage(tile_k, stage):
         for load in fx.range_constexpr(LOADS_PER_THREAD):
             first_group = (
                 thread_id_in_wave_group + load * THREADS_PER_GROUP
@@ -693,7 +713,7 @@ def _rdna3_nvfp4_wmma(
                             word, lo0, lo1, hi0, hi1, element_type, valid_k
                         )
                         destination = fx.make_view(
-                            fx.get_iter(b_group_staging_view)
+                            fx.get_iter(b_stage(stage))
                             + fx.get_scalar(
                                 fx.crd2idx(group_id // REPACKED_K_GROUPS, b_row_offsets)
                             )
@@ -729,20 +749,28 @@ def _rdna3_nvfp4_wmma(
                             (local_k % MMA_K, column_slot, local_k // MMA_K)
                         ] = decoded[value_id]
 
-    def publish_stage(tile_k):
+    def publish_stage(tile_k, stage):
         if fx.const_expr(LEFT_IN_REGISTERS):
             # Make the prefetched A stage current within each lane. This frees
             # the staging registers for the next global load.
             fx.copy(copy_16b, a_staging_fragment, a_compute_fragment)
         else:
-            fx.copy(copy_128b, a_staging_fragment, a_staging_destination)
+            fx.copy(
+                copy_128b,
+                a_staging_fragment,
+                a_staging_thread_copy.partition_D(a_stage(stage)),
+            )
         if fx.const_expr(RIGHT_IN_REGISTERS):
             publish_b_registers(tile_k)
         else:
-            publish_tiled_stage(tile_k)
+            publish_tiled_stage(tile_k, stage)
         lds_barrier()
 
-    def compute_stage():
+    def compute_stage(stage):
+        if fx.const_expr(not LEFT_IN_REGISTERS):
+            a_tiled = fx.flat_divide(a_stage(stage), (GROUP_TILE_M, MMA_K))
+        if fx.const_expr(not RIGHT_IN_REGISTERS):
+            b_tiled = fx.flat_divide(b_stage(stage), (GROUP_TILE_N, MMA_K))
         for inner_k in fx.range_constexpr(STAGE_K // MMA_K):
             if fx.const_expr(LEFT_IN_REGISTERS):
                 # Keep the three inner axes that match a_r_tile. The outer
@@ -750,12 +778,12 @@ def _rdna3_nvfp4_wmma(
                 # The copy below moves this chunk into a_r_tile within the lane.
                 a_source = fx.slice(a_compute_tiled, (None, None, None, 0, 0, inner_k))
             else:
-                a_mma_view = fx.slice(a_group_staging_tiled, (None, None, 0, inner_k))
+                a_mma_view = fx.slice(a_tiled, (None, None, 0, inner_k))
                 a_source = a_lds2reg_thread_copy.partition_S(a_mma_view)
             if fx.const_expr(RIGHT_IN_REGISTERS):
                 b_source = fx.slice(b_compute_tiled, (None, None, None, 0, 0, inner_k))
             else:
-                b_mma_view = fx.slice(b_group_staging_tiled, (None, None, 0, inner_k))
+                b_mma_view = fx.slice(b_tiled, (None, None, 0, inner_k))
                 b_source = b_lds2reg_thread_copy.partition_S(b_mma_view)
             fx.copy(copy_16b, a_source, a_r_destination)
             fx.copy(copy_16b, b_source, b_r_destination)
@@ -770,25 +798,33 @@ def _rdna3_nvfp4_wmma(
     load_stage(initial_tile_k)
     if fx.const_expr(PALETTE_IN_LDS):
         fx.barrier(address_spaces=lds_address_spaces, scope=gpu.BarrierScope.Workgroup)
-    publish_stage(initial_tile_k)
+    publish_stage(initial_tile_k, 0)
 
-    full_groups, tail_stages = divmod(tiles_per_split - 1, K_UNROLL)
+    def advance(next_tile_k, step):
+        load_stage(next_tile_k)
+        compute_stage(step % LDS_STAGES)
+        # With two slots the publication barrier also protects the previous
+        # slot from reuse. One slot needs a separate read-before-write fence.
+        if fx.const_expr(LDS_STAGES == 1):
+            lds_barrier()
+        publish_stage(next_tile_k, (step + 1) % LDS_STAGES)
+
+    last = tiles_per_split - 1
+    full_groups, tail_stages = divmod(last, K_UNROLL)
     for group_k in range(full_groups):
         for step in fx.range_constexpr(K_UNROLL):
             next_tile_k = initial_tile_k + group_k * K_UNROLL + step + 1
-            load_stage(next_tile_k)
-            compute_stage()
-            lds_barrier()
-            publish_stage(next_tile_k)
+            # Whole cycles use constant offsets. Odd unrolls alternate slots
+            # across loop iterations without duplicating the loop body.
+            if fx.const_expr(K_UNROLL % LDS_STAGES == 0):
+                advance(next_tile_k, step)
+            else:
+                advance(next_tile_k, group_k * K_UNROLL + step)
     for tail in fx.range_constexpr(tail_stages):
-        next_tile_k = initial_tile_k + full_groups * K_UNROLL + tail + 1
-        load_stage(next_tile_k)
-        compute_stage()
-        lds_barrier()
-        publish_stage(next_tile_k)
+        current = full_groups * K_UNROLL + tail
+        advance(initial_tile_k + full_groups * K_UNROLL + tail + 1, current)
 
-    # Drain the last published stage.
-    compute_stage()
+    compute_stage(last % LDS_STAGES)
     lds_barrier()
 
     def store_output():
@@ -913,6 +949,9 @@ def _rdna3_nvfp4_wmma(
     else:
         finalize_output()
 
+    if fx.const_expr(shared.allocated_bytes > 64 * 1024):
+        raise ValueError("NVFP4 WMMA workgroup exceeds 64 KiB of LDS")
+
 
 @flyc.jit
 def _launch_nvfp4_wmma(
@@ -935,6 +974,7 @@ def _launch_nvfp4_wmma(
     WAVE_GROUPS_M: fx.Constexpr,
     WAVE_GROUPS_N: fx.Constexpr,
     K_UNROLL: fx.Constexpr,
+    LDS_STAGES: fx.Constexpr,
     RIGHT_CACHE_MODIFIER: fx.Constexpr,
     PACKED_STAGE_OFFSET: fx.Constexpr,
     LEFT_CACHE_MODIFIER: fx.Constexpr,
@@ -971,6 +1011,7 @@ def _launch_nvfp4_wmma(
         WAVE_GROUPS_M=WAVE_GROUPS_M,
         WAVE_GROUPS_N=WAVE_GROUPS_N,
         K_UNROLL=K_UNROLL,
+        LDS_STAGES=LDS_STAGES,
         RIGHT_CACHE_MODIFIER=RIGHT_CACHE_MODIFIER,
         PACKED_STAGE_OFFSET=PACKED_STAGE_OFFSET,
         LEFT_CACHE_MODIFIER=LEFT_CACHE_MODIFIER,
@@ -1059,6 +1100,7 @@ def packed_wmma(
         WAVE_GROUPS_M=config.wave_groups_m,
         WAVE_GROUPS_N=config.wave_groups_n,
         K_UNROLL=config.k_unroll,
+        LDS_STAGES=config.lds_stages,
         RIGHT_CACHE_MODIFIER=config.right_cache_modifier,
         PACKED_STAGE_OFFSET=config.packed_stage_offset,
         LEFT_CACHE_MODIFIER=config.left_cache_modifier,

@@ -1109,6 +1109,19 @@ def test_rdna3_nvfp4_schedules():
     fallback = select(4162, 5120, 6144, cu=20).config
     assert isinstance(fallback, NvFp4GemmConfig) and fallback.group_tile_n == 128
 
+    for m, n, k, stages in [
+        (640, 96, 5120, 1),
+        (672, 96, 5120, 2),
+        (32, 2048, 8192, 2),
+        (32, 2304, 12288, 1),
+        (1536, 512, 8192, 1),
+        (2048, 512, 8192, 2),
+        (4096, 5120, 6144, 1),
+    ]:
+        config = select(m, n, k, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4GemmConfig)
+        assert config.lds_stages == stages
+
     tail = select(257, 6144, 4096, cu=20, is_rdna35=True).config
     assert isinstance(tail, NvFp4RowSplitConfig) and tail.split_row == 256
     for m in (256, 273, 513):
@@ -1131,6 +1144,43 @@ def test_rdna3_nvfp4_schedules():
     ]:
         expected = select_config(*shape, cu, bf16_aligned=aligned and bf16)
         assert select(*shape, cu, is_rdna35, aligned, bf16).config == expected
+
+
+@pytest.mark.skipif(
+    not Rdna3FlydslNvFp4LinearKernel.is_supported()[0],
+    reason="requires gfx110x or gfx115x and FlyDSL",
+)
+@pytest.mark.parametrize(
+    ("k", "unroll", "left_in_registers"),
+    [(64, 2, False), (160, 1, False), (256, 2, True), (272, 3, False)],
+)
+def test_rdna_nvfp4_lds_reuse(k, unroll, left_in_registers):
+    """Alternating slots must preserve K order, including a partial final tile."""
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import NvFp4GemmConfig
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.wmma import packed_wmma
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3_flydsl import (
+        prepare_nvfp4_weights,
+    )
+
+    set_random_seed(113)
+    m, n = 37, 128
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randint(256, (n, k // 2), device="cuda", dtype=torch.uint8)
+    scales = torch.rand(n, k // 16, device="cuda").to(torch.float8_e4m3fn)
+    w, s, tables = prepare_nvfp4_weights(weight, scales, x.new_tensor(0.125))
+
+    def run(stages):
+        config = NvFp4GemmConfig(
+            group_tile_m=32,
+            k_unroll=unroll,
+            left_in_registers=left_in_registers,
+            lds_stages=stages,
+        )
+        out = x.new_empty((m, n))
+        packed_wmma(x, w, s, tables[0], out, config)
+        return out
+
+    torch.testing.assert_close(run(2), run(1), atol=0, rtol=0)
 
 
 @pytest.mark.skipif(
@@ -1202,6 +1252,15 @@ def test_rdna3_nvfp4_schedules():
             6144,
             4162,
             id="rdna35-wide-prefill-tail",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            False,
+            torch.bfloat16,
+            512,
+            8192,
+            2048,
+            id="rdna35-double-buffered-prefill",
         ),
         pytest.param(
             "compressed-tensors",
