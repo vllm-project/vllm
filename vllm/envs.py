@@ -2056,7 +2056,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # outputs by exchanging FP8 e4m3 values with one fp32 scale per row and 128
     # columns (about half the bytes of BF16) and summing in fp32, instead of a
     # reduce-scatter. Lossy; validate accuracy per model.
-    # Not used where the ROCm AITER custom reduce-scatter runs.
+    # The ROCm AITER custom reduce-scatter keeps precedence where it runs: FULL
+    # CUDA graphs of uniform batches with equal rows per rank, up to
+    # AITER_CUSTOM_RS_MAX_SIZE. Model Runner V2 does not mark its captured FULL
+    # graphs as uniform, so there the decode graphs use the FP8 combine too.
     "VLLM_MOE_AG_RS_FP8_COMBINE": lambda: bool(
         int(os.getenv("VLLM_MOE_AG_RS_FP8_COMBINE", "0"))
     ),

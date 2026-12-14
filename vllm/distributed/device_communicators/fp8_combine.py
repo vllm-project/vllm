@@ -8,7 +8,8 @@ row and 128 columns, the rows are exchanged with one all-to-all, and each rank
 adds its own rows (not quantized) and the dequantized peer rows in fp32, in
 rank order. Lossy; opt in with `VLLM_MOE_AG_RS_FP8_COMBINE`. CUDA graph
 capturable. Used by `CudaCommunicator.moe_combine`, after the batch-invariant
-and the ROCm AITER custom reduce-scatter paths.
+and the ROCm AITER custom reduce-scatter paths (the latter only in FULL CUDA
+graphs of uniform batches).
 """
 
 from typing import TYPE_CHECKING
