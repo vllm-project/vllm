@@ -71,6 +71,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheLayout,
+    KVCacheTensor,
     MLAAttentionSpec,
 )
 from vllm.v1.request import RequestStatus
@@ -216,6 +217,29 @@ def _make_worker_vllm_config(
         kv_role=kv_role,
         block_size=maybe_update_block_size(16),
         kv_connector_extra_config=kv_connector_extra_config,
+    )
+
+
+def _make_two_attention_group_kv_cache_config() -> KVCacheConfig:
+    spec = AttentionSpec(
+        block_size=maybe_update_block_size(16),
+        num_kv_heads=4,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    layer_groups = [["model.layers.0.self_attn"], ["model.layers.1.self_attn"]]
+    return KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=spec.page_size_bytes * 4,
+                layers=layers,
+                layer_stride=spec.page_size_bytes * 4,
+                block_stride=spec.page_size_bytes,
+            )
+            for layers in layer_groups
+        ],
+        kv_cache_groups=[make_kv_cache_group(layers, spec) for layers in layer_groups],
     )
 
 
@@ -395,7 +419,7 @@ async def test_build_transfer_params_separates_prefill_pp_layers():
     worker.tp_size = 1
     worker.use_mla = False
     worker.kv_cache_config = _make_test_kv_cache_config()
-    worker._physical_blocks_per_logical_kv_block = 1
+    worker._physical_blocks_per_logical_kv_block = [1]
     worker.transfer_topo = SimpleNamespace(
         local_replicates_kv_cache=False,
         total_num_kv_heads=4,
@@ -1633,28 +1657,47 @@ def test_resolve_need_send_accounts_for_remote_tp_fanout():
     assert send_meta.need_send == 2
 
 
-@pytest.mark.parametrize("kernel_block_size,raises", [(384, False), (64, True)])
-def test_mooncake_compressed_kernel_split(kernel_block_size, raises):
+@pytest.mark.parametrize("ratio,raises", [(1, False), (2, True)])
+def test_mooncake_compressed_kernel_split(ratio, raises):
     """Mooncake keeps compressed pages whole or rejects a layer-outer split."""
     config = _make_worker_vllm_config("kv_both")
     config.cache_config.block_size = 384
     config.cache_config.kv_cache_layout = "LBHNC"
+    kv_cache_config = _make_compressed_kv_cache_config()
+    spec = next(iter(kv_cache_config.transfer_groups[0].kv_cache_specs.values()))
     ctx = pytest.raises(NotImplementedError) if raises else contextlib.nullcontext()
-    with (
-        set_current_vllm_config(config),
-        patch_worker_dependencies(),
-        patch.object(
-            mooncake_connector,
-            "select_common_block_size",
-            return_value=kernel_block_size,
-        ),
-        ctx,
-    ):
+    with set_current_vllm_config(config), patch_worker_dependencies(), ctx:
         worker = MooncakeConnector(
-            config, KVConnectorRole.WORKER, _make_compressed_kv_cache_config()
+            config, KVConnectorRole.WORKER, kv_cache_config
         ).connector_worker
         assert worker is not None
+        cache = torch.zeros(
+            kv_cache_config.num_blocks * ratio,
+            spec.page_size_bytes // ratio,
+            dtype=torch.uint8,
+        )
+        worker.register_kv_caches({"summary": cache})
+        assert worker._physical_blocks_per_logical_kv_block == [ratio]
         worker.shutdown()
+
+
+def test_register_kv_caches_resolves_kernel_split_per_group():
+    """Each group's split comes off the cache shape the allocator produced."""
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    kv_cache_config = _make_two_attention_group_kv_cache_config()
+    spec = next(iter(kv_cache_config.transfer_groups[0].kv_cache_specs.values()))
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        [spec.block_size // 2, spec.block_size],
+    )
+    with mooncake_register_worker(kv_cache_config) as (worker, _reg):
+        worker.register_kv_caches(kv_caches)
+
+        assert worker._physical_blocks_per_logical_kv_block == [2, 1]
+        assert worker._logical_to_kernel_block_ids([[2], [2]]) == [[4, 5], [2]]
 
 
 @pytest.mark.asyncio
@@ -1667,11 +1710,7 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers(
 ):
     """Retain KV until every D PP/PCP worker finishes, including no-op pulls."""
     config = _make_worker_vllm_config("kv_producer")
-    with (
-        set_current_vllm_config(config),
-        patch_worker_dependencies(),
-        patch.object(MooncakeConnectorWorker, "_sync_block_size_with_kernel"),
-    ):
+    with set_current_vllm_config(config), patch_worker_dependencies():
         worker = MooncakeConnector(
             config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
         ).connector_worker
@@ -3115,7 +3154,9 @@ async def test_build_transfer_params_sends_packed_region_once(
     worker.kv_cache_config = _make_packed_mla_kv_cache_config(
         num_blocks=4, num_groups=len(local_ids)
     )
-    worker._physical_blocks_per_logical_kv_block = 1
+    worker._physical_blocks_per_logical_kv_block = [1] * len(
+        worker.kv_cache_config.transfer_groups
+    )
     worker.transfer_topo = SimpleNamespace(
         local_replicates_kv_cache=False,
         total_num_kv_heads=1,
@@ -3201,7 +3242,7 @@ async def test_build_transfer_params_fragmented_block_ids(kv_block_len):
     worker.tp_size = 1
     worker.use_mla = False
     worker.kv_cache_config = _make_test_kv_cache_config()
-    worker._physical_blocks_per_logical_kv_block = 1
+    worker._physical_blocks_per_logical_kv_block = [1]
     worker.transfer_topo = SimpleNamespace(
         local_replicates_kv_cache=False,
         total_num_kv_heads=4,

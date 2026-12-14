@@ -1106,15 +1106,17 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         self, meta: MooncakeXferMetadata
     ) -> tuple[str | None, list[TransferRegion], list[TransferRegion]]:
         """Prepare this peer's regions and say why they cannot describe a read."""
-        if (
-            meta.physical_blocks_per_logical
-            != self._physical_blocks_per_logical_kv_block
+        local_ratios = self._physical_blocks_per_logical_kv_block
+        remote_ratios = meta.physical_blocks_per_group
+        if len(remote_ratios) != len(local_ratios) or any(
+            ratio and local_ratios[index] != ratio
+            for index, ratio in enumerate(remote_ratios)
+            if index in self._resolved_kernel_splits
         ):
             return (
                 (
-                    "Mooncake pull requires matching physical_blocks_per_logical on "
-                    f"producer ({meta.physical_blocks_per_logical}) and decoder "
-                    f"({self._physical_blocks_per_logical_kv_block})."
+                    "Mooncake pull requires matching kernel block splits on "
+                    f"producer ({remote_ratios}) and decoder ({local_ratios})."
                 ),
                 [],
                 [],
@@ -1195,7 +1197,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             src_regions=producer_regions,
             dst_regions=consumer_regions,
             group_specs=self.kv_cache_config.transfer_groups,
-            blocks_per_logical=meta.physical_blocks_per_logical,
+            blocks_per_logical=[ratio or 1 for ratio in meta.physical_blocks_per_group],
             plan=plan,
         )
         return local_ptrs, remote_ptrs, lengths, err_reqs, err_msg

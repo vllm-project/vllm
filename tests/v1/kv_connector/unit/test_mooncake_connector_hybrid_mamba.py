@@ -412,7 +412,6 @@ def test_register_kv_caches_scales_attention_len_to_kernel_block(monkeypatch):
         worker = connector.connector_worker
         assert worker is not None
         factor = 4
-        worker._physical_blocks_per_logical_kv_block = factor
 
         fa_spec = uniform_spec(kv_cache_config.kv_cache_groups[0])
         physical_page_bytes = fa_spec.page_size_bytes // factor
@@ -424,6 +423,7 @@ def test_register_kv_caches_scales_attention_len_to_kernel_block(monkeypatch):
 
         worker.register_kv_caches({"model.layers.0.self_attn": fa_cache})
 
+        assert worker._physical_blocks_per_logical_kv_block == [factor, 1]
         assert worker.block_len_per_layer == [physical_page_bytes]
         assert worker.kv_block_len_per_layer == [physical_page_bytes]
 
@@ -463,7 +463,6 @@ async def test_build_transfer_params_uses_non_overlapping_physical_pages(block_o
     }
 
     ratio = 4
-    worker._physical_blocks_per_logical_kv_block = ratio
     fa_spec = uniform_spec(kv_cache_config.kv_cache_groups[0])
     physical_page_bytes = fa_spec.page_size_bytes // ratio
     fa_cache = torch.empty(
@@ -772,7 +771,7 @@ def test_hybrid_gdn_transfer_params_preserve_group_identity(monkeypatch):
 def test_logical_to_kernel_block_ids_expands_fa_not_gdn():
     worker = object.__new__(MooncakeConnectorWorker)
     _stub_worker_shutdown(worker, noop_shutdown)
-    worker._physical_blocks_per_logical_kv_block = 17
+    worker._physical_blocks_per_logical_kv_block = [17, 1]
     worker.kv_cache_config = make_hybrid_gdn_kv_cache_config(block_size=544)
 
     block_ids = [[2], [2]]

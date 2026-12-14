@@ -345,7 +345,7 @@ def producer_layout(block_len: int = 4096, base_addr: int = 0x1000):
         remote_tp_size=1,
         remote_tp_rank=0,
         remote_pp_size=1,
-        physical_blocks_per_logical=1,
+        physical_blocks_per_group=[1],
         producer_cache_replicated=False,
         layout_id=1,
         req_blocks={},
