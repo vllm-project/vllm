@@ -1284,6 +1284,7 @@ def test_connector_finish_registers_partial_tail_before_cleanup():
     connector = _Connector()
     scheduler.connector = connector
     scheduler.kv_checksum = None
+    scheduler.hidden_state_record_tail_tokens = 0
     scheduler.vllm_config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(is_kv_producer=True)
     )
@@ -1300,6 +1301,7 @@ def test_connector_finish_registers_partial_tail_before_cleanup():
         num_computed_tokens=12,
         num_in_flight_tokens=0,
         num_prompt_tokens=12,
+        kv_transfer_params=None,
     )
 
     delay_free, kv_xfer_params = scheduler._connector_finished(request)

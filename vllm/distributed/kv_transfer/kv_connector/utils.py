@@ -113,16 +113,16 @@ def draft_layer_names(vllm_config: VllmConfig) -> frozenset[str]:
     return frozenset(name for name, layer in layers.items() if layer.is_draft_layer)
 
 
-def sliding_window_transfer_blocks(group: KVCacheGroup) -> int:
+def sliding_window_transfer_blocks(group: KVCacheGroup, tail_tokens: int = 0) -> int:
     """The trailing blocks of a group a P/D KV transfer keeps: one more than
-    a sliding window spans, as the window need not align with blocks, or 0 to
-    keep all of them."""
+    a sliding window and `tail_tokens` past it span, as the window need not
+    align with blocks, or 0 to keep all of them."""
     from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
     params = group.manager_config.params
     if isinstance(params, SlidingWindowManager.Params):
         assert params.sliding_window > 0
-        return cdiv(params.sliding_window, group.block_size) + 1
+        return cdiv(params.sliding_window + tail_tokens, group.block_size) + 1
     return 0
 
 
