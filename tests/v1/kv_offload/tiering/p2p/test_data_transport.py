@@ -8,8 +8,10 @@ import ctypes
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 
-from vllm.v1.kv_offload.tiering.p2p.data.base import PollResult
+from vllm.v1.kv_offload.region import KVRegion, RowSegment
+from vllm.v1.kv_offload.tiering.p2p.data.base import PollResult, RegionLayout
 from vllm.v1.kv_offload.tiering.p2p.data.nixl import NixlTransport
 
 # ---------------------------------------------------------------------------
@@ -357,3 +359,85 @@ class TestNixlAgentConfigSelection:
 
         # Default num_threads=4, no backends kwarg.
         config_fn.assert_called_once_with(num_threads=4, capture_telemetry=True)
+
+
+class TestSplitRegions:
+    """Rows of an extra region continue the block index space; each row
+    moves as one descriptor per piece."""
+
+    NUM_BLOCKS, BLOCK_LEN = 4, 64
+    LAYERS, ROWS, PAGE = 2, 3, 16
+
+    def _region(self) -> KVRegion:
+        buffer = np.zeros(self.LAYERS * self.ROWS * self.PAGE, dtype=np.uint8)
+        return KVRegion(
+            memoryview(buffer),
+            self.ROWS,
+            tuple(
+                RowSegment(layer * self.ROWS * self.PAGE, self.PAGE, self.PAGE)
+                for layer in range(self.LAYERS)
+            ),
+        )
+
+    def _make_transport(self, region: KVRegion) -> NixlTransport:
+        view = memoryview(np.zeros((self.NUM_BLOCKS, self.BLOCK_LEN), np.uint8))
+        agent = MagicMock()
+        agent.get_xfer_descs.side_effect = lambda descs, mem_type: list(descs)
+        with (
+            patch(
+                "vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgent",
+                return_value=agent,
+            ),
+            patch("vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgentConfig"),
+        ):
+            return NixlTransport("test:1", view, extra_regions=(region,))
+
+    def _remote_layout(self) -> list[RegionLayout]:
+        return [RegionLayout(5, [(0x9000, 0x10, self.PAGE), (0xA000, 0x10, self.PAGE)])]
+
+    def test_registers_every_piece_and_maps_rows_to_pieces(self):
+        region = self._region()
+        transport = self._make_transport(region)
+        agent = transport._agent
+        (reg_descs,), _ = agent.register_memory.call_args
+        assert (region.base_addr, len(region.buffer), 0, "") in reg_descs
+
+        transport.add_remote_peer(
+            "peer", b"meta", 0x1000, 6, self.BLOCK_LEN, self._remote_layout()
+        )
+        remote_descs = agent.get_xfer_descs.call_args_list[-1].args[0]
+        # Six contiguous blocks, then two pieces per split row.
+        assert remote_descs[6:8] == [(0x9000, self.PAGE, 0), (0xA000, self.PAGE, 0)]
+        assert remote_descs[10:12] == [
+            (0x9020, self.PAGE, 0),
+            (0xA020, self.PAGE, 0),
+        ]
+
+        # Local block 1 -> remote block 0; local split row 1 (global row 5)
+        # -> remote split row 2 (global row 8).
+        assert transport.write_blocks("peer", [1, 5], [0, 8]) is not None
+        args = agent.make_prepped_xfer.call_args.args
+        assert args[2].tolist() == [1, 4 + 2, 4 + 3]
+        assert args[4].tolist() == [0, 6 + 4, 6 + 5]
+
+    def test_rejects_rows_of_different_regions(self):
+        transport = self._make_transport(self._region())
+        transport.add_remote_peer(
+            "peer", b"meta", 0x1000, 6, self.BLOCK_LEN, self._remote_layout()
+        )
+        assert transport.write_blocks("peer", [5], [0]) is None
+        transport._agent.make_prepped_xfer.assert_not_called()
+
+    def test_rejects_peer_with_other_piece_sizes(self):
+        transport = self._make_transport(self._region())
+        with pytest.raises(ValueError, match="layout mismatch"):
+            transport.add_remote_peer(
+                "peer",
+                b"meta",
+                0x1000,
+                6,
+                self.BLOCK_LEN,
+                [RegionLayout(5, [(0x9000, 0x20, 2 * self.PAGE)])],
+            )
+        with pytest.raises(ValueError, match="layout mismatch"):
+            transport.add_remote_peer("peer", b"meta", 0x1000, 6, self.BLOCK_LEN)

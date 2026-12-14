@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.region import KVRegion
 
 # `OffloadKey` identifies an offloaded block. It combines a block hash with
 # its KV cache group index, encoded as raw bytes to avoid tuple GC overhead.
@@ -611,6 +612,9 @@ class OffloadingSpec(ABC):
         self.tokens_per_block = tuple(group.tokens_per_block for group in config.groups)
         self.tokens_per_hash = config.cache.tokens_per_hash
         self.blocks_per_chunk = config.cache.blocks_per_chunk
+        # Host regions outside the primary tier that secondary tiers also
+        # move rows of; set by specs that map such a region.
+        self.extra_kv_regions: tuple[KVRegion, ...] = ()
 
     @abstractmethod
     def get_manager(self) -> OffloadingManager:

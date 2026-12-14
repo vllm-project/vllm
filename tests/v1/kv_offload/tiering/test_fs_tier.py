@@ -34,8 +34,12 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.region import KVRegion, RowSegment
 from vllm.v1.kv_offload.tiering.base import TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
+from vllm.v1.kv_offload.tiering.fs.io import (
+    region_is_o_direct_aligned as io_region_aligned,
+)
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
 )
@@ -87,6 +91,7 @@ def _make_offloading_spec(
         replicated_layout=replicated_layout,
     )
     spec.blocks_per_chunk = 1
+    spec.extra_kv_regions = ()
     spec.kv_events_config = OffloadingKVEventsConfig(
         enable_kv_cache_events=enable_kv_cache_events,
         self_describing_kv_events=False,
@@ -427,7 +432,7 @@ def test_store_load_roundtrip_without_o_direct(tmp_path, monkeypatch):
         n_write_threads=4,
     )
     try:
-        assert tier._use_o_direct is False
+        assert tier._region_o_direct == [False]
 
         keys = [key(0), key(1)]
         expected = tensor[:2].clone()
@@ -442,6 +447,82 @@ def test_store_load_roundtrip_without_o_direct(tmp_path, monkeypatch):
             assert torch.allclose(tensor[bid], expected[i])
     finally:
         tier.shutdown()
+
+
+def _layer_major_region(num_layers: int, num_rows: int, page: int):
+    """A host pool laid out layer-major: layer ``l``'s page of row ``r`` at
+    ``l * num_rows * page + r * page``, so each row has one piece per layer."""
+    buffer = bytearray(num_layers * num_rows * page)
+    segments = tuple(
+        RowSegment(offset=layer * num_rows * page, stride=page, nbytes=page)
+        for layer in range(num_layers)
+    )
+    return buffer, KVRegion(memoryview(buffer), num_rows, segments)
+
+
+@pytest.mark.parametrize("use_c_ext", [True, False])
+def test_split_rows_roundtrip_through_contiguous_files(
+    tmp_path, monkeypatch, use_c_ext
+):
+    """A row split across layer slabs is stored as the concatenation of its
+    pieces and loads back into the pieces of another row, in jobs that mix
+    split rows with the primary tier's contiguous rows."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    if use_c_ext and not io_mod._HAS_FSIO_C:
+        pytest.skip("fs_io_C extension not built")
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", use_c_ext)
+
+    num_layers, num_rows, page = 3, 4, 1000
+    buffer, region = _layer_major_region(num_layers, num_rows, page)
+    rng = np.random.default_rng(0)
+    buffer[:] = rng.integers(0, 256, len(buffer), dtype=np.uint8).tobytes()
+
+    spec = _make_offloading_spec()
+    spec.extra_kv_regions = (region,)
+    primary = _page_aligned_rand_tensor(2, _BLOCK_ELEMENTS)
+    tier = FileSystemTierManager(
+        offloading_spec=spec,
+        primary_kv_view=memoryview(primary.numpy()),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+    )
+    rows = tier.kv_rows
+    # Global rows 0-1 are the primary tier's; 2-5 are the split region's.
+    expected = {row: b"".join(rows.row_pieces(row)) for row in range(6)}
+    try:
+        keys = [key(10), key(11), key(12)]
+        tier.submit_store(make_job(1, keys, [3, 4, 1]))
+        assert [r.success for r in drain(tier)] == [True]
+        for k, row in zip(keys, [3, 4, 1]):
+            with open(tier.file_mapper.get_file_name(k), "rb") as f:
+                assert f.read() == expected[row]
+
+        buffer[:] = bytes(len(buffer))
+        primary.zero_()
+        tier.submit_load(make_job(2, keys, [5, 2, 0], is_promotion=True))
+        results = drain(tier)
+        assert [r.success for r in results] == [True]
+        row_bytes = num_layers * page
+        assert results[0].transfer_bytes == 2 * row_bytes + primary[0].nbytes
+        assert b"".join(rows.row_pieces(5)) == expected[3]
+        assert b"".join(rows.row_pieces(2)) == expected[4]
+        assert b"".join(rows.row_pieces(0)) == expected[1]
+        assert not any(any(b"".join(rows.row_pieces(r))) for r in (3, 4))
+    finally:
+        tier.shutdown()
+
+
+def test_unaligned_split_rows_use_buffered_io():
+    """O_DIRECT needs every piece aligned in memory and in the row's file;
+    an unaligned layer page must fall back to buffered I/O."""
+    page = mmap.PAGESIZE
+    aligned = KVRegion.from_rows(memoryview(_page_aligned_zero_tensor(2, page).numpy()))
+    assert io_region_aligned(aligned)
+    _, unaligned = _layer_major_region(num_layers=2, num_rows=2, page=page + 512)
+    assert not io_region_aligned(unaligned)
 
 
 def test_wait_idle_blocks_until_tasks_complete():

@@ -11,7 +11,7 @@ import time
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from typing_extensions import override
 
@@ -206,6 +206,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
     and existing sessions are polled even when no requests are scheduled.
     """
 
+    supports_kv_regions: ClassVar[bool] = True
+
     def __init__(
         self,
         offloading_spec: OffloadingSpec,
@@ -337,6 +339,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             config_fields=config_fields,
             backends=backends,
             num_threads=int(num_threads),
+            extra_regions=offloading_spec.extra_kv_regions,
         )
         self._control: ControlTransport = ZmqTransport(self._local_id, host, port)
 

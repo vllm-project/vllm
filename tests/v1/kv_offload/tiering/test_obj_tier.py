@@ -7,6 +7,7 @@ without S3 credentials or a live object store. They verify the manager's
 state machine: job submission, transfer completion polling, and lookup.
 """
 
+import ctypes
 import time
 import uuid
 from collections.abc import Callable
@@ -33,6 +34,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.region import KVRegion, RowSegment
 from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
@@ -83,6 +85,7 @@ def _make_offloading_config(
 
 _OFFLOADING_SPEC = SimpleNamespace(
     config=_make_offloading_config(enable_kv_cache_events=False),
+    extra_kv_regions=(),
 )
 
 _STORE_CONFIG = {
@@ -218,6 +221,7 @@ def _make_events_spec(enable_kv_cache_events: bool) -> SimpleNamespace:
     """Offloading spec stub with an explicit global KV events flag."""
     return SimpleNamespace(
         config=_make_offloading_config(enable_kv_cache_events),
+        extra_kv_regions=(),
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=enable_kv_cache_events,
             self_describing_kv_events=False,
@@ -771,6 +775,7 @@ def test_obj_tier_replicated_layout_collapses_mapper_identity():
         config=_make_offloading_config(
             False, tp_size=2, world_size=2, rank=1, replicated_layout=True
         ),
+        extra_kv_regions=(),
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False,
             self_describing_kv_events=False,
@@ -780,6 +785,7 @@ def test_obj_tier_replicated_layout_collapses_mapper_identity():
         config=_make_offloading_config(
             False, tp_size=4, world_size=4, rank=3, replicated_layout=True
         ),
+        extra_kv_regions=(),
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False,
             self_describing_kv_events=False,
@@ -797,3 +803,103 @@ def test_obj_tier_replicated_layout_collapses_mapper_identity():
     finally:
         tp2_tier.shutdown()
         tp4_tier.shutdown()
+
+
+class DataMovingNixlAgent(MockNixlAgent):
+    """MockNixlAgent whose transfers really copy bytes between the local
+    DRAM descriptors and an in-memory object store."""
+
+    def __init__(self):
+        super().__init__()
+        self.objects: dict[str, bytes] = {}
+        self._obj_descs: list[tuple[int, str]] = []
+
+    def _register_memory(self, descs, mem_type=None, backends=None):
+        if mem_type == "OBJ":
+            self._obj_descs = [(d[1], d[3]) for d in descs]
+        return super()._register_memory(descs, mem_type, backends)
+
+    def prep_xfer_dlist(self, agent_name, descs, mem_type=None, backends=None):
+        if agent_name == "NIXL_INIT_AGENT":
+            return list(descs)
+        return list(self._obj_descs)
+
+    def _make_prepped_xfer(
+        self,
+        op,
+        local_handle,
+        local_indices,
+        remote_handle,
+        remote_indices,
+        notif_msg=b"",
+        backends=None,
+        skip_desc_merge=False,
+    ):
+        for li, ri in zip(local_indices.tolist(), remote_indices.tolist()):
+            addr, nbytes = local_handle[li][0], local_handle[li][1]
+            obj_len, obj_key = remote_handle[ri]
+            assert obj_len == nbytes
+            if op == "WRITE":
+                self.objects[obj_key] = ctypes.string_at(addr, nbytes)
+            else:
+                ctypes.memmove(addr, self.objects[obj_key], nbytes)
+        return super()._make_prepped_xfer(
+            op, local_handle, local_indices, remote_handle, remote_indices
+        )
+
+
+def test_split_rows_stage_through_whole_objects():
+    """Rows split into layer pieces upload as one object holding the
+    concatenated pieces and download back into another row's pieces, in a
+    job mixed with the primary tier's rows (which transfer in place)."""
+    num_layers, num_rows, page = 3, 4, 96
+    buffer = np.random.default_rng(0).integers(
+        0, 256, num_layers * num_rows * page, dtype=np.uint8
+    )
+    region = KVRegion(
+        memoryview(buffer),
+        num_rows,
+        tuple(
+            RowSegment(layer * num_rows * page, page, page)
+            for layer in range(num_layers)
+        ),
+    )
+    spec = SimpleNamespace(
+        config=_make_offloading_config(enable_kv_cache_events=False),
+        extra_kv_regions=(region,),
+    )
+    primary = torch.rand((2, _BLOCK_ELEMENTS), dtype=_DTYPE)
+    agent = DataMovingNixlAgent()
+    with (
+        patch("vllm.v1.kv_offload.tiering.obj.manager.nixl_agent_config"),
+        patch("vllm.v1.kv_offload.tiering.obj.manager.nixl_agent", return_value=agent),
+    ):
+        tier = ObjectStoreSecondaryTierManager(
+            offloading_spec=spec,
+            primary_kv_view=memoryview(primary.numpy()),
+            tier_type="obj",
+            store_config=_STORE_CONFIG,
+            prefix=_RUN_PREFIX,
+        )
+    rows = tier.kv_rows
+    expected = {row: b"".join(rows.row_pieces(row)) for row in range(6)}
+    try:
+        keys = [key(1), key(2), key(3)]
+        tier.submit_store(make_job(1, keys, [3, 1, 4]))
+        tier.drain_jobs()
+        assert [r.success for r in tier.get_finished_jobs()] == [True]
+        assert sorted(agent.objects.values()) == sorted(
+            expected[row] for row in (3, 1, 4)
+        )
+
+        buffer[:] = 0
+        primary.zero_()
+        tier.submit_load(make_job(2, keys, [5, 0, 2]))
+        tier.drain_jobs()
+        assert [r.success for r in tier.get_finished_jobs()] == [True]
+        assert b"".join(rows.row_pieces(5)) == expected[3]
+        assert b"".join(rows.row_pieces(0)) == expected[1]
+        assert b"".join(rows.row_pieces(2)) == expected[4]
+        assert not any(b"".join(rows.row_pieces(3)))
+    finally:
+        tier.shutdown()

@@ -205,6 +205,7 @@ def _make_tier(
                     data_parallel_rank_local=data_parallel_rank_local,
                 )
             ),
+            extra_kv_regions=(),
             kv_events_config=SimpleNamespace(
                 enable_kv_cache_events=enable_kv_cache_events,
                 self_describing_kv_events=self_describing_kv_events,

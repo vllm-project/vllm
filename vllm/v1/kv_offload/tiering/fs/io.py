@@ -7,6 +7,9 @@ import mmap
 import os
 import random
 import threading
+from collections.abc import Sequence
+
+from vllm.v1.kv_offload.region import KVRegion
 
 try:
     from vllm.fs_io_C import (  # pyright: ignore[reportMissingImports]
@@ -66,32 +69,50 @@ def probe_o_direct(directory: str) -> bool:
             os.remove(path)
 
 
+def region_is_o_direct_aligned(region: KVRegion) -> bool:
+    """Whether every row piece of ``region`` meets O_DIRECT's alignment: its
+    address, its length and its offset within the row's file."""
+    align = mmap.PAGESIZE
+    file_offset = 0
+    for segment in region.segments:
+        if (
+            (region.base_addr + segment.offset) % align
+            or segment.stride % align
+            or segment.nbytes % align
+            or file_offset % align
+        ):
+            return False
+        file_offset += segment.nbytes
+    return True
+
+
 def _ensure_dirs(path: str) -> None:
     """Create parent directories of *path* if they don't exist."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
 
 
-def _validate_offsets(view: memoryview, offsets: list[int], block_size: int) -> None:
-    """Raise if any block would read/write past the bounds of `view`.
+def _c_row(row: Sequence[memoryview]) -> memoryview | Sequence[memoryview]:
+    """The C extension takes a contiguous row as one buffer, a split row as a
+    list of its pieces (written and read with vectored I/O)."""
+    return row[0] if len(row) == 1 else row
 
-    Without this, an out-of-range offset silently clips to a shorter (or
-    empty) slice instead of failing, since memoryview slicing follows
-    Python's slice-clamping semantics rather than raising.
-    """
-    total_len = len(view.cast("B"))
-    for offset in offsets:
-        if offset < 0 or offset + block_size > total_len:
-            raise ValueError(
-                f"block offset {offset} (block_size {block_size}) is out of "
-                f"bounds for a buffer of size {total_len}"
-            )
+
+def _writev_all(fd: int, row: Sequence[memoryview]) -> None:
+    pieces = list(row)
+    while pieces:
+        written = os.writev(fd, pieces)
+        if written <= 0:
+            raise OSError(f"Short write: wrote {written} bytes")
+        while pieces and written >= len(pieces[0]):
+            written -= len(pieces[0])
+            pieces.pop(0)
+        if written:
+            pieces[0] = pieces[0][written:]
 
 
 def _store_block(
     dest_path: str,
-    buffer: memoryview,
-    offset: int,
-    block_size: int,
+    row: Sequence[memoryview],
     use_o_direct: bool = True,
 ) -> None:
     """Store callback: write to a temp file then atomically replace the target."""
@@ -103,9 +124,6 @@ def _store_block(
     # Ensure parent directories exist
     _ensure_dirs(dest_path)
 
-    # Write block atomically. Cast to a flat byte view so the slice uses byte
-    # indices; the raw memoryview may be multi-dimensional with itemsize > 1.
-    view_slice = buffer.cast("B")[offset : offset + block_size]
     o_direct = O_DIRECT if use_o_direct else 0
     try:
         fd = os.open(
@@ -114,11 +132,7 @@ def _store_block(
             0o644,
         )
         try:
-            written = os.write(fd, view_slice)
-            if written < len(view_slice):
-                raise OSError(
-                    f"Short write: expected {len(view_slice)} bytes, wrote {written}"
-                )
+            _writev_all(fd, row)
         finally:
             os.close(fd)
         os.replace(tmp_path, dest_path)
@@ -132,22 +146,20 @@ def _store_block(
 
 def _load_block(
     source_path: str,
-    view: memoryview,
-    offset: int,
-    block_size: int,
+    row: Sequence[memoryview],
     use_o_direct: bool = True,
 ) -> None:
     """Read one KV block from disk; remove the file only on a provable short
     read (a too-short file is genuine corruption) and leave it untouched on any
     other error."""
     fd: int | None = None
-    view_slice = view.cast("B")[offset : offset + block_size]
+    row_nbytes = sum(len(piece) for piece in row)
     o_direct = O_DIRECT if use_o_direct else 0
 
     try:
         fd = os.open(source_path, os.O_RDONLY | o_direct)
-        bytes_read = os.readv(fd, [view_slice])
-        if bytes_read < block_size:
+        bytes_read = os.readv(fd, list(row))
+        if bytes_read < row_nbytes:
             # A failure to remove must not mask the short-read error below.
             try:
                 os.remove(source_path)
@@ -157,7 +169,7 @@ def _load_block(
                     source_path,
                     cleanup_exc,
                 )
-            raise OSError(f"Short read: expected {block_size} bytes, read {bytes_read}")
+            raise OSError(f"Short read: expected {row_nbytes} bytes, read {bytes_read}")
     finally:
         if fd is not None:
             os.close(fd)
@@ -165,54 +177,42 @@ def _load_block(
 
 def batch_store_block(
     paths: list[str],
-    view: memoryview,
-    offsets: list[int],
-    block_size: int,
+    rows: Sequence[Sequence[memoryview]],
     use_o_direct: bool = True,
 ) -> None:
-    """Store a batch of KV blocks from a shared buffer to disk in one call.
+    """Store a batch of KV rows to disk in one call.
 
-    Each block buffer[offsets[i] : offsets[i]+block_size] is written atomically
-    to dest_paths[i] via a temp-file rename.  Raises on first error.
+    Row ``i`` (the concatenation of its pieces) is written atomically to
+    ``paths[i]`` via a temp-file rename. Raises on first error.
     """
-    _validate_offsets(view, offsets, block_size)
-
     if _HAS_FSIO_C:
-        view_B = view.cast("B")
-        view_slices = [view_B[x : x + block_size] for x in offsets]
         tmp_paths = [p + _get_tmp_suffix() for p in paths]
-        return batch_store_block_C(tmp_paths, paths, view_slices, use_o_direct)
-    else:
-        for path, offset in zip(paths, offsets):
-            _store_block(path, view, offset, block_size, use_o_direct)
+        return batch_store_block_C(
+            tmp_paths, paths, [_c_row(row) for row in rows], use_o_direct
+        )
+    for path, row in zip(paths, rows):
+        _store_block(path, row, use_o_direct)
 
 
 def batch_load_block(
     paths: list[str],
-    view: memoryview,
-    offsets: list[int],
-    block_size: int,
+    rows: Sequence[Sequence[memoryview]],
     use_o_direct: bool = True,
 ) -> None:
-    """Load a batch of KV blocks from disk into a shared buffer in one call.
+    """Load a batch of KV rows from disk in one call.
 
-    Block i is read from source_paths[i] into view[offsets[i] : offsets[i]+block_size].
-    Raises on first error (see _load_block for the delete-on-short-read policy).
-    On failure the raised OSError carries ``num_succeeded`` = the number of
-    blocks loaded before the failing one, so the tier can keep them.
+    ``paths[i]`` is read into the pieces of row ``i``, in order. Raises on
+    first error (see _load_block for the delete-on-short-read policy). On
+    failure the raised OSError carries ``num_succeeded`` = the number of rows
+    loaded before the failing one, so the tier can keep them.
     """
-    _validate_offsets(view, offsets, block_size)
-
     if _HAS_FSIO_C:
-        view_B = view.cast("B")
-        view_slices = [view_B[x : x + block_size] for x in offsets]
-        return batch_load_block_C(paths, view_slices, use_o_direct)
-    else:
-        for i, (path, offset) in enumerate(zip(paths, offsets)):
-            try:
-                _load_block(path, view, offset, block_size, use_o_direct)
-            except OSError as exc:
-                # Blocks 0..i-1 loaded fine; record the count for partial keep.
-                # The C path sets the same attribute via PyObject_SetAttrString.
-                exc.num_succeeded = i  # type: ignore[attr-defined]
-                raise
+        return batch_load_block_C(paths, [_c_row(row) for row in rows], use_o_direct)
+    for i, (path, row) in enumerate(zip(paths, rows)):
+        try:
+            _load_block(path, row, use_o_direct)
+        except OSError as exc:
+            # Rows 0..i-1 loaded fine; record the count for partial keep.
+            # The C path sets the same attribute via PyObject_SetAttrString.
+            exc.num_succeeded = i  # type: ignore[attr-defined]
+            raise
