@@ -64,6 +64,7 @@ def test_unsupported_runtime_rejects_copy_engine() -> None:
             device_to_cpu=True,
             host_memory_is_pinned=True,
             page_sizes=[PAGE],
+            copy_sizes=[PAGE],
         )
 
 
@@ -77,6 +78,7 @@ def test_descriptor_buffers_use_platform_pointer_dtype() -> None:
         device_to_cpu=False,
         host_memory_is_pinned=True,
         page_sizes=[PAGE],
+        copy_sizes=[PAGE],
     )
     assert isinstance(engine, TorchCopyEngine)
     src, dst, sizes = engine.new_batch(4).payload

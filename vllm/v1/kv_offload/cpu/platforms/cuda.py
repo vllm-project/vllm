@@ -205,7 +205,7 @@ class CudaRuntime(DeviceRuntime):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
-        copy_sizes: Sequence[int] | None = None,
+        copy_sizes: Sequence[int],
     ) -> CopyEngine:
         return CopyEngineFactory.create(
             "torch",
@@ -215,7 +215,7 @@ class CudaRuntime(DeviceRuntime):
                     device_to_cpu,
                     host_memory_is_pinned,
                     page_sizes,
-                    copy_sizes or page_sizes,
+                    copy_sizes,
                 ),
                 clear_error=_clear_pending_device_error,
                 # Event timing fails under NVIDIA Confidential Computing

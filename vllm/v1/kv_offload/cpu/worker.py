@@ -177,16 +177,15 @@ def _copy_sizes(
 ) -> list[int]:
     """Payload sizes of the copy descriptors: the device page of each ref, or
     each mapped fragment under the canonical layout."""
-    return [
-        size
-        for layer_refs in layer_refs_per_group
-        for ref in layer_refs
-        for size in (
-            [run.fragment_size for run in ref.mapping.runs]
-            if canonical_layout and ref.mapping is not None
-            else [ref.page_size_bytes]
-        )
-    ]
+    sizes: list[int] = []
+    for layer_refs in layer_refs_per_group:
+        for ref in layer_refs:
+            if canonical_layout:
+                assert ref.mapping is not None
+                sizes.extend(run.fragment_size for run in ref.mapping.runs)
+            else:
+                sizes.append(ref.page_size_bytes)
+    return sizes
 
 
 # Bound registration size to avoid driver limits on large host allocations.
