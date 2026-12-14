@@ -10,12 +10,10 @@ from xgrammar import Grammar
 from xgrammar.testing import _is_grammar_accept_string
 
 from vllm.config import StructuredOutputsConfig, VllmConfig
-from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 from vllm.v1.structured_output.backend_xgrammar import (
     XgrammarBackend,
     has_xgrammar_unsupported_json_features,
-    validate_xgrammar_grammar,
 )
 from vllm.v1.structured_output.utils import choice_as_grammar
 
@@ -511,14 +509,9 @@ class TestIsGrammarAcceptString:
             assert not _is_grammar_accept_string(grammar, other)
             assert not _is_grammar_accept_string(grammar, choice + "extra")
 
-        def test_validate_xgrammar_preserves_multiline_choice(self):
-            structured_outputs = StructuredOutputsParams(choice=["yes", "no\nplease"])
-            validate_xgrammar_grammar(
-                SamplingParams(structured_outputs=structured_outputs)
-            )
+        def test_choice_as_grammar_preserves_multiline_choices(self):
+            grammar = Grammar.from_ebnf(choice_as_grammar(["yes", "no\nplease"]))
 
-            assert structured_outputs.choice is None
-            grammar = Grammar.from_ebnf(structured_outputs.grammar)
             assert _is_grammar_accept_string(grammar, "yes")
             assert _is_grammar_accept_string(grammar, "no\nplease")
             assert not _is_grammar_accept_string(grammar, r"no\nplease")

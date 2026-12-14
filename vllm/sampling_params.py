@@ -5,7 +5,6 @@
 import copy
 import json as json_mod
 import math
-from dataclasses import field
 from enum import Enum, IntEnum
 from functools import cached_property
 from typing import TYPE_CHECKING, Annotated, Any
@@ -20,7 +19,6 @@ from vllm.config import ModelConfig, SpeculativeConfig, StructuredOutputsConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
-from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.utils.torch_utils import make_ndarray_with_pad
 from vllm.v1.serial_utils import PydanticMsgspecMixin
 
@@ -38,8 +36,9 @@ the per-request row width allocated by the sampler's `LogprobTokenIdsState`."""
 
 MAX_STRUCTURED_OUTPUT_JSON_NESTING = 64
 """Upper bound on nested objects and arrays in a structured-output JSON schema
-or structural tag. Grammar conversion runs on the API server and its cost grows
-steeply with nesting. OpenAI allows 10 levels of schema nesting."""
+or structural tag. Grammar compilation cost grows steeply with nesting, so deep
+schemas are rejected during request validation before any backend compiles
+them. OpenAI allows 10 levels of schema nesting."""
 
 STRUCTURAL_TAG_WRAPPER_NESTING = 16
 """Extra nesting allowed for a structural tag, which wraps its JSON schemas in
@@ -116,11 +115,6 @@ class StructuredOutputsParams:
     disable_additional_properties: bool = False
     whitespace_pattern: str | None = None
     structural_tag: str | None = None
-
-    _backend: str | None = field(default=None, init=False)
-    """CAUTION: Should only be set by Processor._validate_structured_output"""
-    _backend_was_auto: bool = field(default=False, init=False)
-    """CAUTION: Should only be set by Processor._validate_structured_output"""
 
     def __post_init__(self):
         """Validate that some fields are mutually exclusive."""
@@ -227,7 +221,7 @@ def _exceeds_json_nesting(spec: str | dict[str, Any], limit: int) -> bool:
         except RecursionError:
             return True
         except ValueError:
-            # Malformed JSON is reported by the backend validation.
+            # Malformed JSON is rejected by request validation.
             return False
 
     level: list[Any] = [spec]
@@ -263,14 +257,6 @@ def check_json_nesting(
             "The JSON schema is nested too deeply: objects and arrays may nest at "
             f"most {MAX_STRUCTURED_OUTPUT_JSON_NESTING} levels"
         )
-
-
-def _is_non_tekken_mistral(tokenizer: TokenizerLike) -> bool:
-    return is_mistral_tokenizer(tokenizer) and not tokenizer.is_tekken
-
-
-def _get_llg_tokenizer(tokenizer: TokenizerLike) -> Any:
-    return tokenizer.llg_tokenizer if is_mistral_tokenizer(tokenizer) else None
 
 
 class SamplingParams(
@@ -1266,25 +1252,6 @@ class SamplingParams(
                 "Structured outputs requires a tokenizer so it can't be used with 'skip_tokenizer_init'"  # noqa: E501
             )
 
-        backend = structured_outputs_config.backend
-        if _backend := self.structured_outputs._backend:
-            # Request-level backend selection is not supported.
-            # The values may differ if `params` is reused and was set
-            # to a specific backend based on `auto` behavior in a previous
-            # request. We remember that it was set as a result of `auto`
-            # using the `_backend_was_auto` field set in the params.
-            if backend != _backend and not (
-                backend == "auto" and self.structured_outputs._backend_was_auto
-            ):
-                raise VLLMValidationError(
-                    "Request-level structured output backend selection is not "
-                    f"supported. The request specified '{_backend}', but vLLM "
-                    f"was initialised with '{backend}'. This error can be "
-                    "resolved by removing '_backend' from the request."
-                )
-        else:
-            self.structured_outputs._backend = backend
-
         # Request content validation
         if (
             isinstance(self.structured_outputs.choice, list)
@@ -1302,17 +1269,21 @@ class SamplingParams(
             raise VLLMValidationError(
                 "structured_outputs.grammar cannot be an empty string"
             )
-        # Reject empty string json schema early to avoid engine-side crashes
-        if (
-            isinstance(self.structured_outputs.json, str)
-            and self.structured_outputs.json.strip() == ""
-        ):
-            raise VLLMValidationError(
-                "structured_outputs.json cannot be an empty string"
-            )
-        # Reject deep nesting before any backend walks or converts the schema
-        check_json_nesting(self.structured_outputs.json)
-        check_json_nesting(self.structured_outputs.structural_tag, structural_tag=True)
+
+        # Reject an empty, deeply nested, or malformed JSON schema
+        if isinstance(self.structured_outputs.json, str):
+            if self.structured_outputs.json.strip() == "":
+                raise VLLMValidationError(
+                    "structured_outputs.json cannot be an empty string"
+                )
+            check_json_nesting(self.structured_outputs.json)
+            try:
+                json_mod.loads(self.structured_outputs.json)
+            except json_mod.JSONDecodeError as e:
+                raise VLLMValidationError("Invalid JSON grammar specification.") from e
+        elif self.structured_outputs.json is not None:
+            check_json_nesting(self.structured_outputs.json)
+
         # Reject json_object=False early to avoid engine-side crashes
         if self.structured_outputs.json_object is False:
             raise VLLMValidationError(
@@ -1321,9 +1292,9 @@ class SamplingParams(
             )
         # Reject a regex containing a NUL byte early, in every backend mode. A
         # NUL is never meaningful in a regex pattern and is not handled by the
-        # regex-to-grammar conversion. Checked here, before backend selection,
-        # so it is a clean 400 rather than a silent fallback in the default
-        # "auto" mode.
+        # regex-to-grammar conversion. Checked before the request reaches the
+        # backend, so it is a clean client error rather than a silent fallback
+        # in the default "auto" mode.
         if self.structured_outputs.regex and "\x00" in self.structured_outputs.regex:
             raise VLLMValidationError(
                 "structured_outputs.regex must not contain a NUL character ('\\x00')"
@@ -1333,122 +1304,22 @@ class SamplingParams(
         # empty regex is indeed compiles to a valid grammar as well as
         # whitespace-only regexps, for instance, regex="\n" or regex=" "
         # are valid patterns and we MUST process them.
-        if (
-            isinstance(self.structured_outputs.structural_tag, str)
-            and self.structured_outputs.structural_tag.strip() == ""
-        ):
-            raise VLLMValidationError(
-                "structured_outputs.structural_tag cannot be an empty string"
-            )
 
-        from vllm.v1.structured_output.backend_guidance import (
-            GuidanceBackend,
-            has_guidance_unsupported_json_features,
-            validate_guidance_grammar,
-        )
-        from vllm.v1.structured_output.backend_outlines import (
-            validate_structured_output_request_outlines,
-        )
-        from vllm.v1.structured_output.backend_xgrammar import validate_xgrammar_grammar
-        from vllm.v1.structured_output.utils import grammar_is_likely_lark
-
-        if backend.startswith("xgrammar"):
-            # xgrammar with no fallback
-            validate_xgrammar_grammar(self)
-        elif backend.startswith("guidance"):
-            if _is_non_tekken_mistral(tokenizer=tokenizer):
+        # Reject an empty, deeply nested, or malformed structural tag
+        if isinstance(self.structured_outputs.structural_tag, str):
+            if self.structured_outputs.structural_tag.strip() == "":
                 raise VLLMValidationError(
-                    "Non-tekken Mistral tokenizers are not supported for the 'guidance'"
-                    " structured output backend. Please either use a more recent "
-                    "Mistral model, the ['xgrammar', 'outlines'] "
-                    "backends or tokenizer_mode='hf' instead."
+                    "structured_outputs.structural_tag cannot be an empty string"
                 )
-            if not GuidanceBackend.is_tokenizer_supported(tokenizer):
-                raise VLLMValidationError(
-                    "The 'guidance' structured output backend only supports fast "
-                    "Hugging Face tokenizers and Tekken-based Mistral tokenizers. "
-                    "Please use the 'xgrammar' backend or configure a fast "
-                    "tokenizer instead."
-                )
-            # TODO: ideally we would have the LLTokenizer here as Lark syntax
-            # allows <|special_token|> and similar, see
-            # https://github.com/guidance-ai/llguidance/blob/main/docs/syntax.md#special-tokens
-            # Without tokenizer these are disallowed in grammars.
-            validate_guidance_grammar(
-                self,
-                tokenizer=_get_llg_tokenizer(tokenizer),
+            check_json_nesting(
+                self.structured_outputs.structural_tag, structural_tag=True
             )
-        elif backend == "outlines":
-            # outlines backend
-            validate_structured_output_request_outlines(self)
-        elif (
-            backend == "auto"
-            and is_mistral_tokenizer(tokenizer)
-            and tokenizer.is_tekken
-            and self.structured_outputs.grammar
-            and grammar_is_likely_lark(self.structured_outputs.grammar)
-        ):
-            # Lark grammars for Tekken Mistral tokenizers, including the ones
-            # the Mistral tool parser generates, go to guidance. llguidance
-            # takes the tokenizer from mistral-common and never lets a regex
-            # match a special token. The xgrammar backend declares no special
-            # tokens for Mistral tokenizers, so a regex like `.` can match
-            # `[TOOL_CALLS]` or `[INST]` as plain text.
-            validate_guidance_grammar(self, tokenizer=_get_llg_tokenizer(tokenizer))
-            self.structured_outputs._backend = "guidance"
-            self.structured_outputs._backend_was_auto = True
-        else:
-            # NOTE: backend must be "auto" here, because we have
-            # checked supported_backends above.
-            # In this mode, we set opinionated defaults based on what we think
-            # will satisfy the most use cases without having to worry about
-            # this setting. We include fallback behavior here, but not with any
-            # other setting where a specific backend was specified.
             try:
-                validate_xgrammar_grammar(self)
-                self.structured_outputs._backend = "xgrammar"
-            except VLLMValidationError:
-                # The request either failed validation
-                # or includes some jsonschema feature(s) that
-                # are not supported in xgrammar.
-
-                skip_guidance = _is_non_tekken_mistral(tokenizer)
-
-                # Check if schema has features unsupported by guidance
-                so_params = self.structured_outputs
-                if not skip_guidance and so_params.json:
-                    if isinstance(so_params.json, str):
-                        try:
-                            schema = json_mod.loads(so_params.json)
-                        except json_mod.JSONDecodeError as e:
-                            raise VLLMValidationError(
-                                "Invalid JSON grammar specification."
-                            ) from e
-                    else:
-                        schema = so_params.json
-                    skip_guidance = has_guidance_unsupported_json_features(schema)
-
-                if skip_guidance:
-                    # Fall back to outlines for non-Tekken Mistral tokenizers or
-                    # schemas containing features unsupported by guidance.
-                    validate_structured_output_request_outlines(self)
-                    self.structured_outputs._backend = "outlines"
-                else:
-                    # Fall back to guidance by default.
-                    if not GuidanceBackend.is_tokenizer_supported(tokenizer):
-                        raise VLLMValidationError(
-                            "No compatible structured output backend was found for "
-                            "this request. XGrammar rejected the constraint, and "
-                            "Guidance does not support this tokenizer. Configure a "
-                            "fast tokenizer or select a compatible backend explicitly."
-                        ) from None
-                    validate_guidance_grammar(
-                        self,
-                        tokenizer=_get_llg_tokenizer(tokenizer),
-                    )
-                    self.structured_outputs._backend = "guidance"
-            # Remember that this backend was set automatically
-            self.structured_outputs._backend_was_auto = True
+                json_mod.loads(self.structured_outputs.structural_tag)
+            except json_mod.JSONDecodeError as e:
+                raise VLLMValidationError(
+                    "Invalid structural tag specification."
+                ) from e
 
         # Run post-init validation. This is also important to ensure subsequent
         # roundtrip serialization/deserialization won't fail.

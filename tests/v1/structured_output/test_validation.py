@@ -20,6 +20,9 @@ from vllm.v1.structured_output import backend_guidance
 from vllm.v1.structured_output.backend_outlines import (
     validate_structured_output_request_outlines,
 )
+from vllm.v1.structured_output.backend_selection import (
+    resolve_structured_output_backend,
+)
 from vllm.v1.structured_output.backend_xgrammar import validate_xgrammar_grammar
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
@@ -73,6 +76,19 @@ def test_plain_request_allowed_for_diffusion_models():
     )
 
 
+def test_structured_outputs_rejected_without_tokenizer():
+    """Structured outputs need a tokenizer."""
+    params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(json=JSON_SCHEMA)
+    )
+    with pytest.raises(VLLMValidationError, match="requires a tokenizer"):
+        params._validate_structured_outputs(
+            _StubModelConfig(is_diffusion=False),
+            StructuredOutputsConfig(),
+            tokenizer=None,
+        )
+
+
 @pytest.mark.parametrize(
     "structured_outputs, match",
     [
@@ -90,6 +106,31 @@ def test_degenerate_structured_outputs_rejected(structured_outputs, match):
     rejected at request validation (-> 400). Empty `structural_tag` is rejected
     for the same reason: `json.loads("")` in `compile_grammar` would otherwise
     raise JSONDecodeError and surface as a per-request engine error."""
+    params = SamplingParams(structured_outputs=structured_outputs)
+    with pytest.raises(VLLMValidationError, match=match):
+        params._validate_structured_outputs(
+            _StubModelConfig(is_diffusion=False),
+            StructuredOutputsConfig(),
+            tokenizer=object(),
+        )
+
+
+@pytest.mark.parametrize(
+    "structured_outputs, match",
+    [
+        (
+            StructuredOutputsParams(json='{"type": '),
+            "Invalid JSON grammar specification",
+        ),
+        (
+            StructuredOutputsParams(structural_tag='{"type": '),
+            "Invalid structural tag specification",
+        ),
+    ],
+)
+def test_malformed_json_rejected(structured_outputs, match):
+    """Malformed JSON is backend-independent, so it is rejected at request
+    validation rather than deferred to the engine."""
     params = SamplingParams(structured_outputs=structured_outputs)
     with pytest.raises(VLLMValidationError, match=match):
         params._validate_structured_outputs(
@@ -175,19 +216,17 @@ def _structural_tag(schema: str) -> str:
         ),
     ],
 )
-@pytest.mark.parametrize("backend", ["auto", "xgrammar", "guidance", "outlines"])
-def test_deeply_nested_schema_rejected(structured_outputs, backend):
-    """Converting a schema to a grammar gets steeply more expensive with nesting
-    and runs on the API server; past the recursion limit it used to escape as a
-    RecursionError (HTTP 500 with an empty message). Deep nesting must be a
-    validation error before any backend touches the schema."""
+def test_deeply_nested_schema_rejected(structured_outputs):
+    """Grammar compilation gets steeply more expensive with nesting, so deep
+    schemas must be rejected during request validation before any backend
+    compiles them."""
     params = SamplingParams(
         structured_outputs=StructuredOutputsParams(**structured_outputs)
     )
     with pytest.raises(VLLMValidationError, match="nested too deeply"):
         params._validate_structured_outputs(
             _StubModelConfig(is_diffusion=False),
-            StructuredOutputsConfig(backend=backend),
+            StructuredOutputsConfig(),
             tokenizer=object(),
         )
 
@@ -219,7 +258,13 @@ def test_schema_at_nesting_limit_accepted(field):
         StructuredOutputsConfig(),
         tokenizer=object(),
     )
-    assert structured_outputs._backend == "xgrammar"
+
+
+# =======================================================
+# Test structured output backend selection and validation
+# =======================================================
+# TODO(yzong-rh): move these tests since backend selection and validation is now
+# done in the StructuredOutputManager and shared between Python and Rust frontends.
 
 
 INVALID_JSON_SCHEMA = {"type": "object", "properties": {"name": {"type": "str"}}}
@@ -244,14 +289,14 @@ STRUCTURAL_TAG = (
     ],
 )
 def test_unsupported_grammar_is_a_client_error(backend, structured_outputs):
-    """Only `VLLMClientError` survives `AsyncLLM.generate` untouched; anything else
-    is wrapped in `EngineGenerateError` and served as a 500 instead of a 400."""
+    """EngineCore fails only the affected request and reports the rejection as
+    `RequestError(code="validation_error")`, which the frontend serves as a 400."""
     params = SamplingParams(structured_outputs=structured_outputs)
     with pytest.raises(VLLMClientError):
-        params._validate_structured_outputs(
-            _StubModelConfig(is_diffusion=False),
-            StructuredOutputsConfig(backend=backend),
-            tokenizer=object(),
+        resolve_structured_output_backend(
+            params,
+            backend,
+            tokenizer=object.__new__(TokenizersBackend),
         )
 
 
@@ -270,10 +315,10 @@ def test_supported_spec_is_not_rejected(backend, structured_outputs):
     """Supported specs, including the falsy but valid regex="" and json={}, must
     not reach the validators' final rejection."""
     params = SamplingParams(structured_outputs=structured_outputs)
-    params._validate_structured_outputs(
-        _StubModelConfig(is_diffusion=False),
-        StructuredOutputsConfig(backend=backend),
-        tokenizer=object(),
+    resolve_structured_output_backend(
+        params,
+        backend,
+        tokenizer=object.__new__(TokenizersBackend),
     )
 
 
@@ -337,13 +382,8 @@ def test_auto_backend_falls_back_on_unsupported_schema(schema, expected_backend)
     params = SamplingParams(structured_outputs=StructuredOutputsParams(json=schema))
     # trick to create tokenizer that guidance backend accepts
     tokenizer = object.__new__(TokenizersBackend)
-    params._validate_structured_outputs(
-        _StubModelConfig(is_diffusion=False),
-        StructuredOutputsConfig(backend="auto"),
-        tokenizer=tokenizer,
-    )
-    assert params.structured_outputs is not None
-    assert params.structured_outputs._backend == expected_backend
+    backend = resolve_structured_output_backend(params, "auto", tokenizer)
+    assert backend == expected_backend
 
 
 # ================================================
@@ -368,12 +408,11 @@ class TestValidateStructuredOutputs:
             params = SamplingParams(
                 structured_outputs=StructuredOutputsParams(json=JSON_SCHEMA)
             )
-            params._validate_structured_outputs(
-                _StubModelConfig(is_diffusion=False),
-                StructuredOutputsConfig(backend="guidance"),
+            return resolve_structured_output_backend(
+                params,
+                "guidance",
                 tokenizer=tokenizer,
             )
-            return params
 
         def _make_tokenizer(self, tokenizer_id: str):
             if tokenizer_id == "slow-hf":
@@ -432,5 +471,7 @@ class TestValidateStructuredOutputs:
                     "validate_guidance_grammar",
                     lambda *_args, **_kwargs: None,
                 )
-            params = self._validate_guidance(self._make_tokenizer(tokenizer_id))
-            assert params.structured_outputs._backend == "guidance"
+            assert (
+                self._validate_guidance(self._make_tokenizer(tokenizer_id))
+                == "guidance"
+            )

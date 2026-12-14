@@ -16,9 +16,12 @@ from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import (
     BeamSearchParams,
     SamplingParams,
-    StructuredOutputsParams,
 )
 from vllm.tokenizers import TokenizerLike
+from vllm.v1.structured_output.backend_selection import (
+    create_structured_output_backend,
+    resolve_structured_output_backend,
+)
 from vllm.v1.structured_output.backend_types import StructuredOutputBackend
 from vllm.v1.structured_output.request import get_structured_output_key
 from vllm.v1.structured_output.utils import allocate_token_bitmask
@@ -120,6 +123,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
             watermarking=False,
             detokenize=False,
             skip_clone=True,  # Internal beam search, safe to skip clone
+            structured_outputs=params.structured_outputs,
         )
         params.configure_logprobs(
             base_sampling_params, self.llm_engine.input_processor.vllm_config
@@ -130,7 +134,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                 structured_output_key,
                 structured_output_bitmask,
             ) = self._init_beam_search_structured_output(
-                params.structured_outputs, tokenizer
+                base_sampling_params, tokenizer
             )
 
         eos_token_ids = get_beam_search_eos_token_ids(
@@ -387,10 +391,12 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
 
     def _init_beam_search_structured_output(
         self,
-        structured_outputs: StructuredOutputsParams,
+        sampling_params: SamplingParams,
         tokenizer: TokenizerLike,
     ) -> tuple[StructuredOutputBackend, tuple, torch.Tensor]:
         """Initialize the structured output backend for beam search."""
+        structured_outputs = sampling_params.structured_outputs
+        assert structured_outputs is not None
         vllm_config = self.llm_engine.vllm_config
         so_config = vllm_config.structured_outputs_config
         if so_config is None:
@@ -399,49 +405,22 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                 "with structured outputs"
             )
 
-        # Resolve the backend name from engine config if not already set.
-        if not structured_outputs._backend:
-            structured_outputs._backend = so_config.backend
-
-        backend_name = structured_outputs._backend
-        vocab_size = self.model_config.get_vocab_size()
-
-        backend: StructuredOutputBackend
-        if backend_name == "xgrammar":
-            from vllm.v1.structured_output.backend_xgrammar import (
-                XgrammarBackend,
-            )
-
-            backend = XgrammarBackend(
-                vllm_config=vllm_config,
-                tokenizer=tokenizer,
-                vocab_size=vocab_size,
-            )
-        elif backend_name == "guidance":
-            from vllm.v1.structured_output.backend_guidance import (
-                GuidanceBackend,
-            )
-
-            backend = GuidanceBackend(
-                vllm_config=vllm_config,
-                tokenizer=tokenizer,
-                vocab_size=vocab_size,
-            )
-        elif backend_name == "outlines":
-            from vllm.v1.structured_output.backend_outlines import (
-                OutlinesBackend,
-            )
-
-            backend = OutlinesBackend(
-                vllm_config=vllm_config,
-                tokenizer=tokenizer,
-                vocab_size=vocab_size,
-            )
-        else:
-            raise ValueError(f"Unsupported structured output backend: {backend_name}")
+        # Resolve the backend the same way EngineCore does; beam search
+        # compiles grammars locally instead of passing through the engine.
+        backend_name = resolve_structured_output_backend(
+            sampling_params,
+            so_config.backend,
+            tokenizer,
+        )
+        backend = create_structured_output_backend(
+            backend_name,
+            vllm_config,
+            tokenizer,
+            self.model_config.get_vocab_size(),
+        )
 
         structured_output_key = get_structured_output_key(structured_outputs)
-        bitmask = allocate_token_bitmask(1, vocab_size)
+        bitmask = allocate_token_bitmask(1, self.model_config.get_vocab_size())
 
         return backend, structured_output_key, bitmask
 

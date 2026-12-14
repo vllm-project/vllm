@@ -160,8 +160,7 @@ class XgrammarBackend(StructuredOutputBackend):
                 grammar_spec,
             )
         elif request_type == StructuredOutputOptions.CHOICE:
-            # xgrammar has no choice type. Python request validation rewrites
-            # `choice` into this grammar, but other frontends send it as is.
+            # xgrammar has no choice type, so compile the choices as EBNF.
             ctx = self.compiler.compile_grammar(
                 choice_as_grammar(json.loads(grammar_spec))
             )
@@ -506,8 +505,6 @@ def validate_xgrammar_grammar(sampling_params: SamplingParams) -> None:
             raise VLLMValidationError(
                 f"Failed to transform choices into a grammar: {err}"
             ) from err
-        so_params.choice = None
-        so_params.grammar = choice_grammar
         return
 
     if so_params.json is not None:

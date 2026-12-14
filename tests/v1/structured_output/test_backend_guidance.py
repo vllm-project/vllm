@@ -137,7 +137,6 @@ def test_grammar_bitmask_with_specdec():
                 json='{"type": "object"}',
             ),
         )
-        sampling_params.structured_outputs._backend = "guidance"  # type: ignore[union-attr]
         sampling_params.update_from_generation_config({}, tokenizer.eos_token_id)
 
         my_req_id = f"my_req_id_{i}"
@@ -205,7 +204,6 @@ def test_grammar_init_async_and_sync(async_grammar):
             json='{"type": "object"}',
         ),
     )
-    sampling_params.structured_outputs._backend = "guidance"  # type: ignore[union-attr]
     sampling_params.update_from_generation_config({}, tokenizer.eos_token_id)
 
     request = Request(
