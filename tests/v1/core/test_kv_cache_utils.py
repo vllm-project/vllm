@@ -3,11 +3,15 @@
 import copy
 import hashlib
 import importlib
+import json
+import mmap
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_args, get_type_hints
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -35,6 +39,12 @@ from vllm.config import (
 from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.distributed.kv_events import (
+    AllBlocksCleared,
+    BlockRemoved,
+    BlockStored,
+    KVEventBatch,
+)
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -44,6 +54,7 @@ from vllm.multimodal.inputs import (
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor, xxhash, xxhash_cbor
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -70,9 +81,9 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
+    HiSparseDeviceManager,
+    HiSparseHostManager,
     HiSparseHotManager,
-    HiSparseResidentManager,
-    HiSparseSourceManager,
     MambaManager,
     SinkFullAttentionManager,
     SlidingWindowManager,
@@ -106,8 +117,8 @@ from vllm.v1.request import Request
 pytestmark = pytest.mark.cpu_test
 
 
-def test_hisparse_steady_state_concurrency_excludes_spilled_resident_pages():
-    """Running requests pin only their resident tail; the newest still needs its
+def test_hisparse_steady_state_concurrency_excludes_released_device_pages():
+    """Running requests pin only their device tail; the newest still needs its
     full in-flight window to be admitted."""
     block_size = 16
     config = SimpleNamespace(
@@ -125,13 +136,13 @@ def test_hisparse_steady_state_concurrency_excludes_spilled_resident_pages():
         kv_cache_groups=[
             new_kv_cache_group(
                 ["source"],
-                HiSparseSourceManager.layer_config(attn_spec),
+                HiSparseHostManager.layer_config(attn_spec),
                 host_resident=True,
             ),
             new_kv_cache_group(["indexer"], attn_spec),
             new_kv_cache_group(
-                ["resident"],
-                HiSparseResidentManager.layer_config(page),
+                ["device"],
+                HiSparseDeviceManager.layer_config(page),
             ),
             new_kv_cache_group(
                 ["hot"],
@@ -141,18 +152,18 @@ def test_hisparse_steady_state_concurrency_excludes_spilled_resident_pages():
         hisparse_host_num_blocks=100,
     )
 
-    # Admission takes indexer 10 + resident 10 + hot 4 = 24 blocks and steady
+    # Admission takes indexer 10 + device 10 + hot 4 = 24 blocks and steady
     # state 16, so 3 fit (2 x 16 + 24 <= 64) but not 4 (3 x 16 + 24 > 64).
     assert get_hisparse_steady_state_concurrency(config, kv_cache_config) == 3.5
-    # The worst-case bound charges all 10 resident pages.
+    # The worst-case bound charges all 10 device pages.
     assert get_max_concurrency_for_kv_cache_config(
         config, kv_cache_config
     ) == pytest.approx(64 / 24)
 
 
-@pytest.mark.parametrize("extra_blocks,ok", [(1, False), (2, True)])
-def test_hisparse_host_pool_must_fit_max_model_len(monkeypatch, extra_blocks, ok):
-    """Every page needs a host block, so one max_model_len request must fit."""
+def _hisparse_mla_layout_inputs(
+    monkeypatch, kv_transfer_config=None, hisparse_config=None, tp_size=1
+):
     monkeypatch.setattr(
         current_platform,
         "get_hisparse_backend_cls",
@@ -166,6 +177,7 @@ def test_hisparse_host_pool_must_fit_max_model_len(monkeypatch, extra_blocks, ok
             dtype=torch.bfloat16,
             cache_role=SparseCacheRole.SPARSE,
             is_index_group_leader=True,
+            max_tp_shards=1,
         ),
         "model.layers.0.self_attn.indexer": MLAAttentionSpec(
             block_size=64,
@@ -173,21 +185,42 @@ def test_hisparse_host_pool_must_fit_max_model_len(monkeypatch, extra_blocks, ok
             head_size=128,
             dtype=torch.bfloat16,
             cache_role=SparseCacheRole.INDEXER,
+            max_tp_shards=1,
         ),
     }
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=HiSparseConfig()),
-        model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(index_topk=128), max_model_len=64 * 4
+        attention_config=SimpleNamespace(
+            hisparse_config=hisparse_config or HiSparseConfig()
         ),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1, world_size=1),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(index_topk=128),
+            max_model_len=64 * 4,
+            use_mla=True,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp_size,
+            world_size=tp_size,
+            local_world_size=tp_size,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            distributed_executor_backend="mp",
+            nnodes_within_dp=1,
+        ),
         cache_config=SimpleNamespace(num_gpu_blocks_override=7, kv_cache_layout=None),
+        kv_transfer_config=kv_transfer_config,
     )
-    host_page = specs["model.layers.0.self_attn"].page_size_bytes
-    host_budget = (4 + extra_blocks) * host_page
     groups = get_hisparse_kv_cache_groups(
         config, {name: full_layer(spec) for name, spec in specs.items()}
     )
+    return config, groups, specs["model.layers.0.self_attn"].page_size_bytes
+
+
+@pytest.mark.parametrize("extra_blocks,ok", [(1, False), (2, True)])
+def test_hisparse_host_pool_must_fit_max_model_len(monkeypatch, extra_blocks, ok):
+    """Every page needs a host block, so one max_model_len request must fit."""
+    config, groups, host_page = _hisparse_mla_layout_inputs(monkeypatch)
+    host_budget = (4 + extra_blocks) * host_page
 
     if ok:
         layout = create_hisparse_layout(config, groups, host_budget=host_budget)
@@ -197,8 +230,90 @@ def test_hisparse_host_pool_must_fit_max_model_len(monkeypatch, extra_blocks, ok
             create_hisparse_layout(config, groups, host_budget=host_budget)
 
 
+@pytest.mark.parametrize("managed", [True, False])
+def test_hisparse_host_pool_shared_with_indexer_offload(monkeypatch, managed):
+    """With hisparse_config.auto_total_host_mem_gib, the indexer offload tier vLLM adds
+    takes its share of the budget, sized to hold the same tokens as the host
+    pool; an explicit KV transfer config keeps host_pool_gib for HiSparse."""
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "HiSparseConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {"host_pool_gib": 1},
+                },
+                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+            ]
+        },
+    )
+    hisparse_config = HiSparseConfig(auto_total_host_mem_gib=1 if managed else None)
+    config, groups, _ = _hisparse_mla_layout_inputs(
+        monkeypatch, kv_transfer_config, hisparse_config
+    )
+    (indexer,) = [g for g in groups if g.role is KVCacheGroupRole.HISPARSE_INDEXER]
+    host_budget = 1000 * 64 * 1024
+
+    layout = create_hisparse_layout(config, groups, host_budget=host_budget)
+
+    indexer_bytes_per_block = cdiv(
+        round_up(indexer.page_size_bytes, mmap.PAGESIZE) * 64, indexer.block_size
+    )
+    assert layout.host_num_blocks == host_budget // (
+        layout.host_block_stride + (indexer_bytes_per_block if managed else 0)
+    )
+
+
+@pytest.mark.parametrize("shared_region,indexer_copies", [(True, 1), (False, 4)])
+def test_hisparse_host_pool_counts_indexer_offload_copies(
+    monkeypatch, shared_region, indexer_copies
+):
+    """Under TP, the indexer tier's share of auto_total_host_mem_gib counts one
+    copy when the ranks share it and one per rank otherwise."""
+    monkeypatch.setattr(
+        "vllm.v1.hisparse.layout.get_device_runtime",
+        lambda: SimpleNamespace(
+            capabilities=SimpleNamespace(shared_region=shared_region)
+        ),
+    )
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "HiSparseConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {"host_pool_gib": 1},
+                },
+                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+            ]
+        },
+    )
+    config, groups, _ = _hisparse_mla_layout_inputs(
+        monkeypatch,
+        kv_transfer_config,
+        HiSparseConfig(auto_total_host_mem_gib=1),
+        tp_size=4,
+    )
+    (indexer,) = [g for g in groups if g.role is KVCacheGroupRole.HISPARSE_INDEXER]
+    host_budget = 1000 * 64 * 1024
+
+    layout = create_hisparse_layout(config, groups, host_budget=host_budget)
+
+    indexer_bytes_per_block = cdiv(
+        round_up(indexer.page_size_bytes, mmap.PAGESIZE) * 64 * indexer_copies,
+        indexer.block_size,
+    )
+    assert layout.host_num_blocks == host_budget // (
+        layout.host_block_stride + indexer_bytes_per_block
+    )
+
+
 def test_hisparse_derived_specs_do_not_affect_kv_cache_layout(monkeypatch):
-    """Workers report HiSparse's resident/hot caches, which lay out their own raw
+    """Workers report HiSparse's device/hot caches, which lay out their own raw
     backing; KV cache layout resolution must skip them."""
     monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     specs: dict[str, KVCacheLayerConfig] = {
@@ -228,7 +343,7 @@ def test_hisparse_derived_specs_do_not_affect_kv_cache_layout(monkeypatch):
     reported = specs | {
         name: KVCacheLayerConfig(group.manager_config, spec)
         for group in get_hisparse_kv_cache_groups(config, specs) or []
-        if issubclass(group.manager_cls, (HiSparseResidentManager, HiSparseHotManager))
+        if issubclass(group.manager_cls, (HiSparseDeviceManager, HiSparseHotManager))
         for name, spec in group.kv_cache_specs.items()
     }
     assert len(reported) > len(specs)
@@ -245,11 +360,11 @@ def test_hisparse_derived_specs_do_not_affect_kv_cache_layout(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("source_alignment", "hot_alignment"),
+    ("host_alignment", "hot_alignment"),
     [(None, 576 * 2), (MultipleOf(64), 64 * 576 * 2), (MultipleOf(32), 32 * 576 * 2)],
 )
 def test_hisparse_packs_hot_layers_up_to_largest_device_page(
-    source_alignment, hot_alignment
+    host_alignment, hot_alignment
 ):
     """Hybrid models share the device pool with larger non-MLA pages; hot
     layers must pack up to that page, not one group per index group, and
@@ -262,7 +377,7 @@ def test_hisparse_packs_hot_layers_up_to_largest_device_page(
             head_size=576,
             cache_role=SparseCacheRole.SPARSE,
             is_index_group_leader=True,
-            block_stride_alignment=source_alignment,
+            block_stride_alignment=host_alignment,
             **mla,
         )
         specs[f"model.layers.{layer}.self_attn.indexer"] = MLAAttentionSpec(
@@ -1216,6 +1331,87 @@ def test_to_event_extra_keys_keeps_untagged_event_format():
     assert to_event_extra_keys([extra_keys, None]) == [event_keys, None]
     assert to_event_extra_keys([]) is None
     assert to_event_extra_keys(None) is None
+
+
+def test_kv_event_fields_are_the_ones_the_rust_frontend_forwards():
+    """The Rust frontend decodes KV events field by field to serve them over
+    gRPC, so it does not forward an event type or field it does not know."""
+    (events,) = get_args(get_type_hints(KVEventBatch)["events"])
+    fields = {
+        struct.__name__: [field.encode_name for field in msgspec.structs.fields(struct)]
+        for struct in (KVEventBatch, *get_args(events))
+    }
+    assert fields == {
+        "KVEventBatch": ["ts", "events", "data_parallel_rank"],
+        "BlockStored": [
+            "block_hashes",
+            "parent_block_hash",
+            "token_ids",
+            "block_size",
+            "lora_id",
+            "medium",
+            "lora_name",
+            "extra_keys",
+            "group_idx",
+            "kv_cache_spec_kind",
+            "kv_cache_spec_sliding_window",
+            "locality",
+            "ownership",
+            "session_id",
+            "lookahead_token_ids",
+        ],
+        "BlockRemoved": [
+            "block_hashes",
+            "medium",
+            "group_idx",
+            "locality",
+            "ownership",
+        ],
+        "AllBlocksCleared": [],
+    }, (
+        "KV cache events changed: update the decoder in "
+        "rust/src/engine-core-client/src/protocol/kv_events.rs and the messages "
+        "in rust/proto/kv_events.proto, then this list."
+    )
+
+
+def test_kv_event_batch_matches_rust_frontend_vector():
+    """Keep the Rust frontend's KV event decoder fixture pinned to the real
+    Python `msgspec` wire encoding."""
+    vector_path = (
+        Path(__file__).resolve().parents[3]
+        / "rust"
+        / "src"
+        / "engine-core-client"
+        / "src"
+        / "tests"
+        / "kv_event_batch_vector.json"
+    )
+    batch = KVEventBatch(
+        1.5,
+        [
+            BlockStored(
+                [2**64 - 1, -7, b"\xab\xcd"],
+                None,
+                [1, 70000],
+                1,
+                None,
+                "GPU",
+                None,
+                [("salt", b"digest", ("img", 3)), None, None],
+            ),
+            BlockRemoved([7], "GPU"),
+            AllBlocksCleared(),
+        ],
+        0,
+    )
+    assert json.loads(vector_path.read_text()) == {
+        "msgpack_hex": msgspec.msgpack.encode(batch).hex()
+    }, (
+        "KVEventBatch wire encoding changed: update "
+        "rust/src/engine-core-client/src/protocol/kv_events.rs and "
+        "rust/src/engine-core-client/src/tests/kv_event_batch_vector.json."
+    )
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])

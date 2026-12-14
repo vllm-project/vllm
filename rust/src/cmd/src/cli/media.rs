@@ -1,22 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Python's media fetching and decoding settings, which it reads from
-//! environment variables. The Rust frontend fetches and decodes media through
-//! llm-multimodal with its own settings, so each type accepts only the values
-//! that match what it does.
+//! Python's media access, fetching and decoding settings. The ones Python
+//! reads from environment variables are hidden flags bound to them. The Rust
+//! frontend fetches and decodes media through llm-multimodal with its own
+//! settings, so each type accepts only the values that match what it does.
+
+use std::path::PathBuf;
 
 use clap::builder::TypedValueParser as _;
 use clap::{Args, ValueEnum};
 use serde::Deserialize;
+use vllm_chat::multimodal::MediaAccess;
 
 use super::unsupported::{AtMost, Fixed, Noop, Unsupported};
 use super::{parse_int, parse_int_flag};
 
-/// Python's media settings, each set only through its environment variable,
-/// shared by the frontend and the render server, which both fetch media.
+/// Python's media settings, shared by the frontend and the render server,
+/// which both fetch media.
 #[derive(Clone, Debug, Default, Args, PartialEq, Eq, Deserialize)]
 pub struct MediaArgs {
+    /// Allowing API requests to read local images or videos from directories
+    /// specified by the server file system. This is a security risk. Should
+    /// only be enabled in trusted environments.
+    #[arg(long)]
+    #[serde(default)]
+    pub allowed_local_media_path: Option<PathBuf>,
+
+    /// If set, only media URLs that belong to this domain can be used for
+    /// multi-modal inputs.
+    #[arg(long, num_args = 1..)]
+    #[serde(default)]
+    pub allowed_media_domains: Option<Vec<String>>,
+
     /// Directory where Python caches downloaded media. The cache only saves
     /// downloads: Python fetches on a miss, and disables the cache with a
     /// warning when the directory is not writable. The Rust frontend has no
@@ -86,6 +102,16 @@ pub struct MediaArgs {
     #[arg(long, hide = true, env = "VLLM_MEDIA_CONNECTOR")]
     #[serde(default)]
     pub media_connector: Option<MediaConnector>,
+}
+
+impl MediaArgs {
+    /// The media sources requests may name.
+    pub fn media_access(&self) -> MediaAccess {
+        MediaAccess {
+            allowed_domains: self.allowed_media_domains.clone(),
+            allowed_local_media_path: self.allowed_local_media_path.clone(),
+        }
+    }
 }
 
 /// The video loaders the Rust frontend implements: it decodes with ffmpeg and
