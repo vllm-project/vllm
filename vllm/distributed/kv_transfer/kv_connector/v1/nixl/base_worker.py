@@ -1151,12 +1151,8 @@ class NixlBaseConnectorWorker:
                         f"NIXL compatibility hash mismatch. "
                         f"Local: {self.compat_hash}, "
                         f"Remote: {handshake_payload.compatibility_hash}. "
-                        f"Prefill and decode instances have incompatible "
-                        f"configurations. This may be due to: different vLLM versions,"
-                        f" models, model revisions, dtypes, KV cache layouts, attention"
-                        f" backends, etc. Local factors: {local_factors}. The remote"
-                        f" logs its factors with VLLM_LOGGING_LEVEL=DEBUG. "
-                        f"Both instances must use identical configurations. "
+                        f"Local factors: {local_factors}. "
+                        f"Compare with the remote factors logged at DEBUG. "
                         f"Disable this check using "
                         f'--kv-transfer-config \'{{"kv_connector_extra_config": '
                         f'{{"enforce_handshake_compat": false}}}}\''

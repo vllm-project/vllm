@@ -5,6 +5,8 @@
 from dataclasses import dataclass, field
 from typing import Any
 
+from huggingface_hub import ResolvedRevision
+
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
@@ -159,7 +161,7 @@ def _get_speculative_compatibility_factors(
     return {
         "method": speculative_config.method,
         "model": draft_model_config.model,
-        "revision": draft_model_config.revision,
+        "revision": _revision_compat_factor(draft_model_config.revision),
         "code_revision": draft_model_config.code_revision,
         "parallel_drafting": speculative_config.parallel_drafting,
         "kv_cache_dtype": str(kv_cache_dtype),
@@ -170,18 +172,10 @@ def _get_speculative_compatibility_factors(
 
 
 def _revision_compat_factor(revision: str | None) -> str | None:
-    """Return the pinned model revision as a commit hash, else `None`.
-
-    Without `--revision` the Hub default branch is still resolved, but that
-    commit moves on every push, so it is left out (same rule as the LMCache
-    connector). Unresolvable revisions (local path, ModelScope) are verbatim.
-    """
-    if not revision:
-        return None
-    requested = getattr(revision, "initial", revision)
-    if requested is None:
-        return None
-    return str(getattr(revision, "resolved", None) or requested)
+    """Hash the resolved commit only when `--revision` was explicitly passed."""
+    if isinstance(revision, ResolvedRevision):
+        return revision.resolved if revision.initial is not None else None
+    return revision
 
 
 def get_nixl_compatibility_factors(
@@ -196,7 +190,7 @@ def get_nixl_compatibility_factors(
 
     Factors included:
     - vLLM version and NIXL connector version
-    - Model identity (name; revision and code revision when pinned)
+    - Model identity (name, and resolved revision when pinned with `--revision`)
     - Model architecture (dtype, KV heads, layers)
     - KV cache format (dtype, sliding window)
     - Attention backend
@@ -231,10 +225,7 @@ def get_nixl_compatibility_factors(
         "nixl_connector_version": NIXL_CONNECTOR_VERSION,
         # Model architecture - affects KV cache shape
         "model": model_config.model,
-        # Two checkpoints of one model ID (e.g. during a rolling upgrade) can
-        # share every shape factor below; their KV is still not interchangeable.
         "revision": _revision_compat_factor(model_config.revision),
-        "code_revision": model_config.code_revision,
         "dtype": str(model_config.dtype),
         "num_kv_heads": model_config.get_total_num_kv_heads(),
         "head_size": model_config.get_head_size(),

@@ -4934,6 +4934,7 @@ def _set_test_speculative_config(
         ({"method": "mtp"}, False),
         ({"model": "test/different-drafter"}, False),
         ({"revision": "different-revision"}, False),
+        ({"revision": ResolvedRevision("a" * 40)}, True),
         ({"parallel_drafting": True}, False),
         ({"kv_cache_dtype": "fp8"}, False),
         # attention_backend is intentionally not part of the compat hash
@@ -4959,55 +4960,30 @@ def test_speculative_config_compatibility_hash(
 
 
 @pytest.mark.parametrize(
-    "remote_overrides,should_match",
-    [
-        ({}, True),
-        ({"revision": "rev-b"}, False),
-        ({"code_revision": "code-rev-b"}, False),
-    ],
-)
-@pytest.mark.skip_global_cleanup
-def test_model_revision_compatibility_hash(
-    remote_overrides: dict[str, Any], should_match: bool
-):
-    # Prefill and decode loaded from the same model ID but different
-    # revisions must not exchange KV, even when every shape factor matches.
-    local_config = create_vllm_config()
-    remote_config = create_vllm_config()
-    local_config.model_config.revision = "rev-a"
-    remote_config.model_config.revision = "rev-a"
-    for name, value in remote_overrides.items():
-        setattr(remote_config.model_config, name, value)
-
-    local_hash = compute_nixl_compatibility_hash(local_config, "FLASH_ATTN")
-    remote_hash = compute_nixl_compatibility_hash(remote_config, "FLASH_ATTN")
-
-    assert (local_hash == remote_hash) is should_match
-
-
-@pytest.mark.parametrize(
     "local_rev,remote_rev,should_match",
     [
-        # Unpinned: the default branch's commit moves with every Hub push.
+        # Both unpinned: Hub default-branch commits are ignored.
         (ResolvedRevision("a" * 40), ResolvedRevision("b" * 40), True),
-        # Pinned to the same branch, but it moved between the two launches.
+        # Pinned to a moving branch whose commit changed between launches.
         (
             ResolvedRevision("a" * 40, initial="main"),
             ResolvedRevision("b" * 40, initial="main"),
             False,
         ),
+        # Different explicit refs pointing to the same resolved commit.
         (
-            ResolvedRevision("a" * 40, initial="v1"),
+            ResolvedRevision("a" * 40, initial="main"),
             ResolvedRevision("a" * 40, initial="v1"),
             True,
         ),
+        # Unresolved revision (local path, ModelScope, or offline fallback).
+        ("rev-a", "rev-b", False),
     ],
 )
 @pytest.mark.skip_global_cleanup
-def test_resolved_revision_compatibility_hash(
-    local_rev: ResolvedRevision, remote_rev: ResolvedRevision, should_match: bool
+def test_model_revision_compatibility_hash(
+    local_rev: str | None, remote_rev: str | None, should_match: bool
 ):
-    # Only a pinned --revision takes part, compared as the resolved commit.
     local_config = create_vllm_config()
     remote_config = create_vllm_config()
     local_config.model_config.revision = local_rev
@@ -5158,6 +5134,7 @@ def test_scheduler_advertises_transfer_topology(
         ("vllm_version", {}, {"vllm_version": "0.6.1"}, True, True),
         ("nixl_connector_version", {}, {"connector_version": 37}, True, True),
         ("model_name", {"model": "facebook/opt-350m"}, {}, True, True),
+        ("model_revision", {"revision": "main"}, {}, True, True),
         ("dtype", {"dtype": "bfloat16"}, {}, True, True),
         ("cache_dtype", {"cache_dtype": "fp8"}, {}, True, True),
         ("num_kv_heads", {"hf_overrides": {"num_key_value_heads": 8}}, {}, True, True),
