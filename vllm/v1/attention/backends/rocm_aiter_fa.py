@@ -1265,12 +1265,18 @@ class AiterFlashAttentionImpl(AttentionImpl):
             vllm_config is not None
             and vllm_config.attention_config.use_prefill_exp_free_softmax
         )
-        self._flydsl_extend = fp8_query_supported and rocm_fp8_extend.supports_layer(
-            num_heads,
-            num_kv_heads,
-            head_size,
-            self.sliding_window[0] + 1,
-            exp_free,
+        model_config = vllm_config.model_config if vllm_config is not None else None
+        self._flydsl_extend = (
+            fp8_query_supported
+            and model_config is not None
+            and rocm_fp8_extend.supports_layer(
+                num_heads,
+                num_kv_heads,
+                head_size,
+                self.sliding_window[0] + 1,
+                exp_free,
+                model_config.dtype,
+            )
         )
         self.use_fp8_extend_query = fp8_query_supported and (
             self._flydsl_extend or self.sliding_window[0] == -1
@@ -1290,9 +1296,9 @@ class AiterFlashAttentionImpl(AttentionImpl):
             logger.info_once(
                 "AITER FA: use_prefill_query_quantization is not used for "
                 "layers with ALiBi, sinks or soft cap, or for sliding-window "
-                "layers other than gfx950 ones with head size 64 or 128 and a "
-                "power-of-two number of query heads per KV head up to 32; it needs "
-                "gfx942 or gfx950 and an FP8 KV cache in the default layout."
+                "layers other than BF16 or FP16 gfx950 ones with head size 64 or "
+                "128 and a power-of-two number of query heads per KV head up to 32; "
+                "it needs gfx942 or gfx950 and an FP8 KV cache in the default layout."
             )
         if exp_free and not self._prefill_exp_free:
             logger.info_once(
