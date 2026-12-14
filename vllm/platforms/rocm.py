@@ -692,6 +692,12 @@ class RocmPlatform(Platform):
     ]
 
     @classmethod
+    def kv_cache_transient_reserve_bytes(cls, vllm_config: "VllmConfig") -> int:
+        from vllm.model_executor.amd_kernels_routes import serving_transient_bytes
+
+        return serving_transient_bytes(vllm_config.kernel_config.amd_kernels)
+
+    @classmethod
     def import_kernels(cls) -> None:
         """Import ROCm-specific kernels."""
         import contextlib
@@ -1527,3 +1533,9 @@ class RocmPlatform(Platform):
         except Exception as e:
             logger.warning("Failed to get NUMA nodes for GPUs: %s", e)
             return None
+
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(
+        cls, cpu_tensor: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.ops._C.get_cuda_view_from_cpu_tensor(cpu_tensor)
