@@ -43,7 +43,10 @@ class Siglip2ImagePixelInputs(TensorSchema):
     """
 
     type: Literal["pixel_values"]
-    pixel_values: Annotated[torch.Tensor, TensorShape("bn", "p", "d")]
+    pixel_values: Annotated[
+        torch.Tensor | list[torch.Tensor],
+        TensorShape("bn", "p", "d", dynamic_dims={"p"}),
+    ]
     spatial_shapes: Annotated[torch.Tensor, TensorShape("bn", 2)]
 
 
