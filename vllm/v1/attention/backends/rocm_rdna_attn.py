@@ -36,6 +36,7 @@ from vllm.v1.attention.ops.rocm_rdna_hip import (
     PREFILL_MIN_M,
     SUPPORTED_HEAD_SIZES,
     KernelVariant,
+    KVLayout,
     expected_kv_cache_strides,
     load,
     load_prefill,
@@ -455,7 +456,7 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
             self.head_size,
             max_query_len,
             kv_cache.shape[2],
-            0 if kv_cache.stride(1) < kv_cache.stride(2) else 1,
+            KVLayout.NHD if kv_cache.stride(1) < kv_cache.stride(2) else KVLayout.HND,
         )
         variant = variant_for(*shape, win, q.dtype, nseq > 1)
         if variant is None and win and self._window_covers_seqs:
@@ -636,7 +637,7 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
             win
             and self._window_covers_seqs
             and prefill_variant_for(
-                hq, hkv, d, block_size, 1, win, q.dtype, PREFILL_MIN_M
+                hq, hkv, d, block_size, KVLayout.HND, win, q.dtype, PREFILL_MIN_M
             )
             is None
         ):
@@ -664,7 +665,9 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
                 cast(RocmRdnaMetadata, md), block_size, win, first, q
             )
         else:
-            variant = prefill_variant_for(hq, hkv, d, block_size, 1, win, q.dtype, m)
+            variant = prefill_variant_for(
+                hq, hkv, d, block_size, KVLayout.HND, win, q.dtype, m
+            )
         module = load_prefill(variant) if variant is not None else None
         if variant is None or module is None:
             self._reject(
@@ -734,7 +737,7 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
                 self.num_kv_heads,
                 self.head_size,
                 block_size,
-                1,
+                KVLayout.HND,
                 win,
                 q.dtype,
                 starts,

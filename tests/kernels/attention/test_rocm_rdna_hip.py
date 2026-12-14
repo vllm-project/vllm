@@ -20,6 +20,7 @@ HQ, HKV, HEAD_DIM = 32, 16, 256
 # Relative error bound per dtype.
 TOL = {torch.float16: 1e-3, torch.bfloat16: 8e-3}
 DTYPES = list(TOL)
+HND = hip.KVLayout.HND
 
 
 def _on_gfx1151() -> bool:
@@ -180,7 +181,7 @@ def test_decode_configs_are_well_formed():
         for m, dtype, batch in itertools.product(
             range(1, hip.MAX_M + 1), DTYPES, (False, True)
         ):
-            v = hip.variant_for(hq, hkv, d, m, bs, 1, window, dtype, batch)
+            v = hip.variant_for(hq, hkv, d, m, bs, HND, window, dtype, batch)
             assert v is not None, (hq, hkv, d, window, bs, m, dtype, batch)
             assert not (batch and v.dot_product), v.name
 
@@ -603,9 +604,11 @@ def test_prefill_configs_are_well_formed():
         assert starts == sorted(set(starts))
         for v in steps:
             for m in (v.min_query_len, v.min_query_len + 1):
-                assert hip.prefill_variant_for(hq, hkv, d, 16, 1, window, dtype, m) == v
+                assert (
+                    hip.prefill_variant_for(hq, hkv, d, 16, HND, window, dtype, m) == v
+                )
     v = steps[0]
-    args = (v.num_q_heads, v.num_kv_heads, v.head_size, 16, 1, v.window, v.dtype)
+    args = (v.num_q_heads, v.num_kv_heads, v.head_size, 16, HND, v.window, v.dtype)
     assert hip.prefill_variant_for(*args, hip.PREFILL_MIN_M - 1) is None
     assert hip.prefill_variant_for(*args, hip.PREFILL_MIN_M) == steps[0]
     assert hip.prefill_variant_for(*args, 1 << 20) == steps[-1]
@@ -1107,7 +1110,7 @@ def test_prefill_batch_needs_this_steps_host_copy():
 def test_prefill_mm_prefix_matches_reference(shape, m, prefix, mm_ranges):
     """Tokens of a multimodal range see the whole range (Gemma4's shapes)."""
     hq, hkv, d, window, dtype = shape
-    v = hip.prefill_variant_for(hq, hkv, d, 16, 1, window, dtype, m)
+    v = hip.prefill_variant_for(hq, hkv, d, 16, HND, window, dtype, m)
     assert v is not None, shape
     module = hip.load_prefill(v)
     assert module is not None, v
@@ -1140,7 +1143,7 @@ def test_prefill_mm_prefix_matches_reference(shape, m, prefix, mm_ranges):
 def test_prefill_refuses_malformed_mm_ranges(bad):
     """Only one sequence's (ranges, 2) on the device reaches the kernel: the
     batch's (sequences, ranges, 2) would unmask other sequences' keys."""
-    v = hip.prefill_variant_for(32, 16, 256, 16, 1, 1024, torch.float16, 64)
+    v = hip.prefill_variant_for(32, 16, 256, 16, HND, 1024, torch.float16, 64)
     module = hip.load_prefill(v)
     scratch = hip.make_prefill_scratch([v], torch.device("cuda"))
     q, kv, block_table = _prefill_inputs(v, 64, 64)
