@@ -102,13 +102,18 @@ With HiSparse, the offloading connector stores the indexer's KV through the CPU 
 Run HiSparseConnector and OffloadingConnector together:
 
 ```bash
-vllm serve <model> --hisparse-config '{...}' \
+vllm serve <model> \
+  --attention-config '{"hisparse_config": {...}}' \
   --kv-transfer-config '{
     "kv_connector": "MultiConnector",
     "kv_role": "kv_both",
     "kv_connector_extra_config": {
       "connectors": [
-        {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"},
+        {
+          "kv_connector": "HiSparseConnector",
+          "kv_role": "kv_both",
+          "kv_connector_extra_config": {"host_pool_gib": 64}
+        },
         {
           "kv_connector": "OffloadingConnector",
           "kv_role": "kv_both",
