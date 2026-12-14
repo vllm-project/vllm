@@ -3775,3 +3775,71 @@ def test_deprecated_deferral_and_layer_groups_still_answer():
     with pytest.warns(DeprecationWarning):
         groups = layerwise_groups(names)
     assert groups == [["embed"], ["model.layers.0.w"], ["model.layers.1.w"], ["norm"]]
+
+
+def test_inproc_receive_weights_clones_only_on_layerwise_fallback(monkeypatch):
+    from vllm.distributed.weight_transfer.inproc_engine import (
+        InprocWeightTransferEngine,
+        InprocWeightTransferUpdateInfo,
+    )
+
+    monkeypatch.setattr("vllm.envs.VLLM_ENABLE_V1_MULTIPROCESSING", False)
+
+    def _make_engine(direct: bool) -> tuple[InprocWeightTransferEngine, list]:
+        buffered: list[tuple[str, torch.Tensor]] = []
+
+        class _DummyModel(torch.nn.Module):
+            def load_weights(self, weights):
+                for name, tensor in weights:
+                    buffered.append((name, tensor))
+
+        model = _DummyModel()
+        if direct:
+            model._ckpt_param_names = frozenset()
+
+        vllm_config = create_mock_vllm_config()
+        vllm_config.parallel_config.distributed_executor_backend = "external_launcher"
+        engine = InprocWeightTransferEngine(
+            config=WeightTransferConfig(backend="inproc"),
+            vllm_config=vllm_config,
+            device=torch.device("cpu"),
+            model=model,
+        )
+        return engine, buffered
+
+    # Layerwise fallback: a trainer iterator reusing a single staging buffer
+    # across pulls must not corrupt tensors buffered by layerwise reload.
+    layerwise_engine, layerwise_buffered = _make_engine(direct=False)
+    staging = torch.empty(4, dtype=torch.float32)
+
+    def _reused_buffer_iter():
+        for idx, value in enumerate((1.0, 2.0, 3.0)):
+            staging.fill_(value)
+            yield f"layer.{idx}.weight", staging
+
+    layerwise_engine.receive_weights(
+        InprocWeightTransferUpdateInfo(weights=_reused_buffer_iter())
+    )
+    assert [name for name, _ in layerwise_buffered] == [
+        "layer.0.weight",
+        "layer.1.weight",
+        "layer.2.weight",
+    ]
+    for expected, (_, tensor) in zip((1.0, 2.0, 3.0), layerwise_buffered):
+        assert tensor.data_ptr() != staging.data_ptr()
+        assert torch.equal(tensor, torch.full((4,), expected))
+
+    # Direct reload: tensors are passed by reference without extra copies.
+    direct_engine, direct_buffered = _make_engine(direct=True)
+    source_tensors = [
+        ("layer.0.weight", torch.ones(4)),
+        ("layer.1.weight", torch.full((4,), 2.0)),
+    ]
+    direct_engine.receive_weights(
+        InprocWeightTransferUpdateInfo(weights=iter(source_tensors))
+    )
+    for (exp_name, exp_tensor), (got_name, got_tensor) in zip(
+        source_tensors, direct_buffered
+    ):
+        assert got_name == exp_name
+        assert got_tensor.data_ptr() == exp_tensor.data_ptr()

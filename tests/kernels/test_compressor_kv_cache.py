@@ -11,6 +11,7 @@ These tests cover:
   F) Indexer fused two-stage Triton kernel: head=512 cr>=128 (no-overlap)
 """
 
+import importlib
 import math
 from types import SimpleNamespace
 
@@ -142,6 +143,18 @@ def test_pipeline_cache_relay_matches_direct_insert(
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only")
 @pytest.mark.parametrize(
+    "platform",
+    [
+        "nvidia",
+        pytest.param(
+            "amd",
+            marks=pytest.mark.skipif(
+                not current_platform.is_rocm(), reason="ROCm only"
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
     "cache_dtype,kv_mxfp8",
     [
         (torch.uint8, False),
@@ -153,10 +166,12 @@ def test_pipeline_cache_relay_matches_direct_insert(
 @pytest.mark.parametrize("num_tokens", [1, 17, 1023, 1024])
 @pytest.mark.parametrize("use_graph", [False, True])
 def test_dspark_context_kv_matches_query_insert(
-    cache_dtype, kv_mxfp8, num_tokens, use_graph
+    platform, cache_dtype, kv_mxfp8, num_tokens, use_graph
 ):
     """KV-only insertion must preserve every cache byte, including graph replay."""
-    from vllm.models.deepseek_v41.nvidia.dspark import _insert_context_kv
+    _insert_context_kv = importlib.import_module(
+        f"vllm.models.deepseek_v41.{platform}.dspark"
+    )._insert_context_kv
 
     torch.manual_seed(42)
     block_size = 256
@@ -329,6 +344,7 @@ def test_v41_pcp_swa_cache_matches_non_pcp_writer(kv_mxfp8, monkeypatch):
         block_size=block_size,
     )
     attention = SimpleNamespace(
+        akr=None,
         use_pcp=True,
         swa_cache_layer=SimpleNamespace(
             prefix="swa", kv_cache=cache, block_size=block_size
@@ -1358,6 +1374,7 @@ def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio)
 
     def make_compressor(state_cache, kv_cache):
         return SimpleNamespace(
+            akr=None,
             compress_ratio=compress_ratio,
             head_dim=512,
             rms_norm_eps=1e-6,
@@ -1420,6 +1437,7 @@ def test_v41_compressor_plain_row_cache_keeps_insert_cache(compress_ratio, cache
     main_cache = torch.zeros(1, 128, 512, dtype=cache_dtype, device=device)
     calls = []
     compressor = SimpleNamespace(
+        akr=None,
         compress_ratio=compress_ratio,
         head_dim=512,
         rms_norm_eps=1e-6,
@@ -1936,6 +1954,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
         )
         for rank, local in enumerate(ranks):
             compressor = SimpleNamespace(
+                akr=None,
                 pcp_size=pcp_size,
                 head_dim=512,
                 compress_ratio=2,
@@ -3405,6 +3424,7 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch):
         return q_
 
     attention = SimpleNamespace(
+        akr=None,
         compressor=compressor,
         indexer=indexer,
         aux_stream_list=aux_streams,

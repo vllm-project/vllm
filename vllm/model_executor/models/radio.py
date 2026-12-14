@@ -55,7 +55,6 @@ from vllm.utils.torch_utils import async_tensor_h2d
 logger = init_logger(__name__)
 
 input_dim_t: TypeAlias = int | tuple[int, int]
-norm_t: TypeAlias = tuple[float, float, float] | torch.Tensor
 
 
 def _ntuple(n):
@@ -67,11 +66,7 @@ def _ntuple(n):
     return parse
 
 
-to_1tuple = _ntuple(1)
 to_2tuple = _ntuple(2)
-to_3tuple = _ntuple(3)
-to_4tuple = _ntuple(4)
-to_ntuple = _ntuple
 
 
 def calc_seq_len(size: tuple[int, int], patch_size: int) -> int:
