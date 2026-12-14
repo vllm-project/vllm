@@ -2840,11 +2840,13 @@ def test_sparse_mla_index_groups_own_distinct_physical_buffers():
 @pytest.mark.parametrize("hisparse", [False, True])
 @pytest.mark.parametrize("mixed", [True, False])
 @pytest.mark.parametrize("return_valid_counts", [False, True])
+@pytest.mark.parametrize("shard_fits", [True, False])
 def test_sparse_mla_index_group_shares_shardq_rows_after_decode_rows(
-    monkeypatch, hisparse, mixed, return_valid_counts
+    monkeypatch, hisparse, mixed, return_valid_counts, shard_fits
 ):
     """A ShardQ step converts its token shard after any decode tokens; every
-    layer of the group must reuse both conversions."""
+    layer of the group must reuse both conversions, and get the shard's rows
+    from its own conversion when they don't fit after the decode rows."""
     device = torch.device(DEVICE_TYPE)
     block_size, stride, num_layers = 4, 8, 3
     decode_rows = [[0, 2, 5], [1, 6]] if mixed else []
@@ -2862,6 +2864,8 @@ def test_sparse_mla_index_group_shares_shardq_rows_after_decode_rows(
         [[10, 11], [20, 21], [30, 31], [40, 41]], dtype=torch.int32, device=device
     )
     slots = torch.tensor([2, 0, 3, 1] if hisparse else [0, 1, 2, 3])
+    # The shard alone fits 3 rows, but not after 2 decode rows.
+    buffer_rows = 5 if shard_fits else 3
 
     if hisparse:
         caches = [
@@ -2881,8 +2885,8 @@ def test_sparse_mla_index_group_shares_shardq_rows_after_decode_rows(
         ]
         group = HiSparseMLAIndexGroup(
             logical_topk_indices=logical,
-            physical_topk_indices=torch.empty_like(logical),
-            valid_topk_counts=torch.empty(5, dtype=torch.int32, device=device),
+            physical_topk_indices=logical.new_empty(buffer_rows, 128),
+            valid_topk_counts=logical.new_empty(buffer_rows),
             side_stream=torch.Stream(device=device),
             logical_topk_ready=torch.Event(),
             physical_topk_ready=torch.Event(),
@@ -2891,7 +2895,7 @@ def test_sparse_mla_index_group_shares_shardq_rows_after_decode_rows(
             caches=caches,
         )
     else:
-        builder = SparseMLAIndexGroupBuilder(logical, max_decode_rows=4)
+        builder = SparseMLAIndexGroupBuilder(logical, max_decode_rows=buffer_rows - 1)
         group, _ = builder.register_layer(True)
         for _ in range(num_layers - 1):
             assert builder.register_layer(False)[0] is group
@@ -2942,7 +2946,8 @@ def test_sparse_mla_index_group_shares_shardq_rows_after_decode_rows(
     ]
     torch.accelerator.synchronize()
 
-    assert calls == len(steps)
+    # An overflowing shard converts in every layer instead of once per group.
+    assert calls == len(steps) + (num_layers - 1) * (mixed and not shard_fits)
     for (rows, step_metadata), leader, *followers in zip(steps, *results):
         for follower in followers:
             torch.testing.assert_close(follower, leader, rtol=0, atol=0)
