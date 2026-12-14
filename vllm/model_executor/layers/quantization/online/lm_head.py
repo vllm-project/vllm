@@ -7,6 +7,7 @@ drafters (`draft_lm_head_quantization`)."""
 
 from abc import abstractmethod
 from itertools import chain
+from math import lcm
 from typing import ClassVar, Literal
 from weakref import WeakKeyDictionary
 
@@ -18,31 +19,43 @@ from vllm.model_executor.kernels.linear import (
     MPLinearKernel,
     MPLinearLayerConfig,
     choose_mp_linear_kernel,
-    init_nvfp4_linear_kernel,
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PtpcOnlineLinearMethod,
     OnlineLinearBase,
 )
-from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
-    FLOAT4_E2M1_MAX,
-    ref_nvfp4_quant,
+from vllm.model_executor.layers.quantization.online.nvfp4 import (
+    Nvfp4WeightOnlyOnlineLinearMethod,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    QuantKey,
-    weight_amax,
-)
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.layers.vocab_parallel_embedding import (
+    DEFAULT_VOCAB_PADDING_SIZE,
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
 )
 from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
-from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+from vllm.model_executor.parameter import (
+    BasevLLMParameter,
+    ChannelQuantScaleParameter,
+    GroupQuantScaleParameter,
+    PackedvLLMParameter,
+)
+from vllm.model_executor.utils import (
+    register_or_replace_parameter,
+    replace_parameter,
+    set_weight_attrs,
+)
 from vllm.scalar_type import ScalarType
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 logger = init_logger(__name__)
+
+
+def _quantized_at_load(param: Parameter, loaded_weight: torch.Tensor) -> None:
+    raise RuntimeError(
+        "This lm_head parameter is quantized at load time; a checkpoint cannot load it."
+    )
 
 
 class OnlineLMHeadMethodBase(OnlineLinearBase):
@@ -158,16 +171,23 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
         weight = self.get_weight_for_quantization(layer)
         n, k = weight.shape
         packed, scales, zero_points = self.quantize(weight)
-        set_weight_attrs(packed, {"packed_dim": 1})
-        set_weight_attrs(scales, {"input_dim": 1, "output_dim": 0})
+        pack_factor = 32 // self.weight_type.size_bits
         if tied:
             # `weight` is the input embeddings' parameter, which they keep: the
             # head drops it, since kernels may re-register their packed weight
             # under that name.
             del layer.weight
-            w_q = Parameter(packed, requires_grad=False)
-            set_weight_attrs(w_q, {"input_dim": 1, "output_dim": 0, "packed_dim": 1})
-            layer.register_parameter("weight", w_q)
+            layer.register_parameter(
+                "weight",
+                PackedvLLMParameter(
+                    data=packed,
+                    input_dim=1,
+                    output_dim=0,
+                    packed_dim=1,
+                    packed_factor=pack_factor,
+                    weight_loader=_quantized_at_load,
+                ),
+            )
             added = packed.nbytes + scales.nbytes
             if zero_points is not None:
                 added += zero_points.nbytes
@@ -181,16 +201,36 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
             )
         else:
             # The loaded parameter already reports input_dim=1, output_dim=0.
+            set_weight_attrs(packed, {"packed_dim": 1})
             replace_parameter(layer, "weight", packed)
         w_q_name = "weight"
-        replace_parameter(layer, "weight_scale", scales)
+        if self.group_size == -1:
+            scale_param: BasevLLMParameter = ChannelQuantScaleParameter(
+                data=scales, output_dim=0, weight_loader=_quantized_at_load
+            )
+        else:
+            scale_param = GroupQuantScaleParameter(
+                data=scales,
+                input_dim=1,
+                output_dim=0,
+                weight_loader=_quantized_at_load,
+            )
+        register_or_replace_parameter(layer, "weight_scale", scale_param)
         w_zp_name = None
         if zero_points is not None:
-            set_weight_attrs(
-                zero_points, {"input_dim": 1, "output_dim": 0, "packed_dim": 0}
-            )
             w_zp_name = "weight_zero_point"
-            replace_parameter(layer, w_zp_name, zero_points)
+            register_or_replace_parameter(
+                layer,
+                w_zp_name,
+                PackedvLLMParameter(
+                    data=zero_points,
+                    input_dim=1,
+                    output_dim=0,
+                    packed_dim=0,
+                    packed_factor=pack_factor,
+                    weight_loader=_quantized_at_load,
+                ),
+            )
 
         self.kernel = self.kernel_cls(
             self.mp_config,
@@ -216,58 +256,23 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
         return self.kernel.apply_weights(layer, x, bias)
 
 
-def _quantize_nvfp4(
-    weight: torch.Tensor, chunk_rows: int = 8192
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """NVFP4-quantize the rows of `weight` without the SM100+ quant kernel.
-
-    Returns packed E2M1 codes (low nibble first), E4M3 scales per 16 values and
-    the fp32 dequantization global scale, in the checkpoint layout.
-    """
-    fp8_max = torch.finfo(torch.float8_e4m3fn).max
-    global_scale = (weight_amax(weight).float() / (FLOAT4_E2M1_MAX * fp8_max)).clamp(
-        min=1e-12
-    )
-    inv_global_scale = (1.0 / global_scale).reshape(())
-    # E2M1 magnitudes 0, 0.5, ..., 6 doubled to integers, mapped to their codes.
-    code_of = torch.zeros(13, dtype=torch.uint8, device=weight.device)
-    code_of[torch.tensor([0, 1, 2, 3, 4, 6, 8, 12])] = torch.arange(
-        8, dtype=torch.uint8
-    ).to(weight.device)
-    n, k = weight.shape
-    packed = torch.empty(n, k // 2, dtype=torch.uint8, device=weight.device)
-    scales = torch.empty(n, k // 16, dtype=torch.float8_e4m3fn, device=weight.device)
-    for start in range(0, n, chunk_rows):
-        rows = slice(start, start + chunk_rows)
-        values, block_scales = ref_nvfp4_quant(weight[rows], inv_global_scale, 16)
-        codes = code_of[(values.abs() * 2).long()] | ((values < 0).to(torch.uint8) << 3)
-        packed[rows] = codes[:, 0::2] | (codes[:, 1::2] << 4)
-        scales[rows] = block_scales.to(torch.float8_e4m3fn)
-    return packed, scales, global_scale
-
-
-class _LMHeadNvfp4Method(OnlineLinearBase):
-    """Weight-only NVFP4 lm_head copy on the platform's W4A16 kernel;
-    activations stay in the model dtype."""
-
-    def process_weights_after_loading(self, layer: Module) -> None:
-        packed, scales, global_scale = _quantize_nvfp4(layer.weight)
-        replace_parameter(layer, "weight", packed)
-        replace_parameter(layer, "weight_scale", scales)
-        replace_parameter(layer, "weight_global_scale", global_scale)
-        self.kernel = init_nvfp4_linear_kernel(use_a16=True)
-        self.kernel.process_weights_after_loading(layer)
-
-    def apply(
-        self, layer: Module, x: torch.Tensor, bias: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        return self.kernel.apply_weights(layer, x, bias)
-
-
 _LM_HEAD_METHODS: dict[str, type[OnlineLinearBase]] = {
     "fp8": Fp8PtpcOnlineLinearMethod,
-    "nvfp4": _LMHeadNvfp4Method,
+    "nvfp4": Nvfp4WeightOnlyOnlineLinearMethod,
 }
+
+
+def lm_head_quant_method(quantization: Literal["fp8", "nvfp4"]) -> OnlineLinearBase:
+    """The online method of a `quantization` lm_head, for a drafter that builds
+    its own head quantized (`ParallelLMHead(..., quant_method=...)`) instead of
+    sharing the target's."""
+    return _LM_HEAD_METHODS[quantization]()
+
+
+def lm_head_padding_size(tp_size: int) -> int:
+    """The vocabulary padding of a quantized lm_head sharded over `tp_size`
+    ranks: its GEMM kernels need a multiple of 16 output columns per rank."""
+    return lcm(DEFAULT_VOCAB_PADDING_SIZE, 16 * tp_size)
 
 
 def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead:

@@ -310,22 +310,28 @@ class _ToyMonolithicExperts(CPUExpertsInt4):
     moe_config = _SINK_CONFIG
     quant_config = None
 
-    def __init__(self, offset: int = 0, supports_capture: bool = True):
+    def __init__(self, offset: int = 0):
         self.offset = offset
-        self.supports_capture = supports_capture
 
     @property
     def expects_unquantized_inputs(self) -> bool:
         return True
 
-    def supports_routing_replay_capture(self) -> bool:
-        return self.supports_capture
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
+        return True
 
     def apply(self, hidden_states, *args, routing_replay_out=None, **kwargs):
         if routing_replay_out is not None:
             t = torch.arange(hidden_states.shape[0])
             routing_replay_out[: len(t)] = torch.stack([t, t + 1], 1) + self.offset
         return hidden_states
+
+
+class _ToyMonolithicExpertsWithoutCapture(_ToyMonolithicExperts):
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
+        return False
 
 
 class _MonolithicMoE:
@@ -369,9 +375,7 @@ def test_public_binding_gives_monolithic_layers_a_sink(monkeypatch):
 
 def test_public_binding_rejects_monolithic_without_replay_support(monkeypatch):
     with pytest.raises(ValueError, match="monolithic MoE kernel"):
-        _bind_monolithic(
-            monkeypatch, _ToyMonolithicExperts(supports_capture=False), Mock()
-        )
+        _bind_monolithic(monkeypatch, _ToyMonolithicExpertsWithoutCapture(), Mock())
 
 
 @pytest.mark.parametrize(
@@ -423,7 +427,7 @@ def test_monolithic_capture_survives_kernel_rebuilds():
         forward(_ToyMonolithicExperts(offset))
         assert captured[-1] == [[t + offset, t + offset + 1] for t in range(3)]
     with pytest.raises(ValueError, match="not supported"):
-        forward(_ToyMonolithicExperts(supports_capture=False))
+        forward(_ToyMonolithicExpertsWithoutCapture())
 
 
 def test_routed_experts_capturer_single_dp_no_metadata():
@@ -753,9 +757,12 @@ def test_get_aux_output_connector_passes_config(monkeypatch):
 
     connector = Mock()
     constructor = Mock(return_value=connector)
-    monkeypatch.setattr(aux_output_worker, "AuxOutputWorkerConnector", constructor)
+    monkeypatch.setattr(
+        aux_output_worker, "InlineAuxOutputWorkerConnector", constructor
+    )
     config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=32)
+        aux_output_config=SimpleNamespace(object_key_prefix=None),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     model = Mock()
 
@@ -786,7 +793,7 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(monkeypatc
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     model = Mock()
-    connector = aux_output_worker.AuxOutputWorkerConnector(
+    connector = aux_output_worker.InlineAuxOutputWorkerConnector(
         vllm_config=config, model=model
     )
     connector.initialize_output_storage(
@@ -834,7 +841,7 @@ def test_aux_output_worker_connector_default_capacity(monkeypatch):
         scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=32),
         max_concurrent_batches=2,
     )
-    connector = aux_output_worker.AuxOutputWorkerConnector(
+    connector = aux_output_worker.InlineAuxOutputWorkerConnector(
         vllm_config=config, model=Mock()
     )
     store_constructor.assert_not_called()
@@ -873,7 +880,7 @@ def test_model_runner_accepts_routed_experts(monkeypatch):
         compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
         cache_config=SimpleNamespace(
             kv_sharing_fast_prefill=False,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
         ),
         ec_transfer_config=None,
     )

@@ -9,6 +9,7 @@ import torch
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import ParallelConfig, get_current_vllm_config
 from vllm.distributed import (
+    divide,
     get_dp_group,
     get_pcp_group,
     get_tensor_model_parallel_world_size,
@@ -147,6 +148,7 @@ def FusedMoEFactory(
     moe_config_cls: type[FusedMoEConfig] | None = None,
     routed_experts_args: dict[str, Any] | None = None,
     skip_padding: bool = False,
+    intermediate_size_unpadded: int | None = None,
 ) -> MoERunner:
     """Factory function for creating MoE execution pipeline.
 
@@ -231,6 +233,8 @@ def FusedMoEFactory(
         skip_padding: With ROCm AITER fused MoE, let grouped routing mask
             padding rows under DeepEP v2; otherwise it follows
             VLLM_MOE_SKIP_PADDING.
+        intermediate_size_unpadded: Global intermediate size the checkpoint
+            holds, when `intermediate_size` is padded (None = not padded)
 
     Returns:
         MoERunner: Configured MoE execution pipeline ready for forward passes
@@ -239,6 +243,11 @@ def FusedMoEFactory(
     vllm_config = get_current_vllm_config()
 
     layer_name = prefix
+    is_lora_enabled = False
+    if (lora_config := vllm_config.lora_config) is not None:
+        from vllm.lora.utils import is_in_target_modules
+
+        is_lora_enabled = is_in_target_modules(layer_name, lora_config.target_modules)
 
     moe_activation = MoEActivation.from_str(activation)
     is_act_and_mul = moe_activation.is_gated
@@ -272,7 +281,7 @@ def FusedMoEFactory(
     )
     if expert_substitution is not None:
         # Route over all logical experts but allocate only the retained ones.
-        global_num_experts -= len(expert_substitution.substituted_expert_ids)
+        global_num_experts -= num_experts - expert_substitution.num_compute_experts
 
     # Initialize EPLB manager (or None?)
     eplb_state: EplbLayerState | None = None
@@ -345,12 +354,17 @@ def FusedMoEFactory(
                 )
                 else 1.0
             ),
+            # MoERunner appends the shared-expert gate logits only in this case.
+            has_shared_expert_gate=gate is not None and shared_expert_gate is not None,
             zero_expert_type=zero_expert_type,
             num_logical_experts=logical_num_experts,
             hash_indices_table=hash_indices_table,
             bias_vl=bias_vl,
             image_sentinel_lo=image_sentinel_lo,
         )
+    elif eplb_state is not None and router.eplb_state is None:
+        # A caller-built router still needs the layer's EPLB state to map experts.
+        router.eplb_state = eplb_state
 
     if params_dtype is None:
         params_dtype = torch.get_default_dtype()
@@ -371,6 +385,12 @@ def FusedMoEFactory(
         hidden_dim=hidden_size,
         intermediate_size=intermediate_size,
         intermediate_pad=intermediate_pad,
+        intermediate_size_per_partition_unpadded=(
+            None
+            if intermediate_size_unpadded is None
+            # the divisor FusedMoEConfig splits intermediate_size by
+            else divide(intermediate_size_unpadded, moe_parallel_config.tp_size)
+        ),
         num_local_experts=expert_map_manager.local_num_experts,
         num_logical_experts=logical_num_experts,
         moe_parallel_config=moe_parallel_config,
@@ -380,15 +400,24 @@ def FusedMoEFactory(
         max_num_tokens=max_num_batched_tokens,
         elastic_ep_max_dp_size=vllm_config.parallel_config.elastic_ep_max_dp_size,
         has_bias=has_bias,
-        is_lora_enabled=vllm_config.lora_config is not None,
+        is_lora_enabled=is_lora_enabled,
         shared_expert_prefix=shared_expert_prefix,
         activation=moe_activation,
         device=vllm_config.device_config.device,
         routing_method=router.kernel_routing_method_type,
         has_hash_routing=hash_indices_table is not None,
         require_decomposed_backend=(
-            expert_substitution is not None or not router.supports_monolithic_kernels
+            not router.supports_monolithic_kernels
+            or (
+                expert_substitution is not None
+                and not expert_substitution.supports_monolithic_routing(
+                    router.kernel_routing_method_type,
+                    use_grouped_topk=use_grouped_topk,
+                )
+            )
         ),
+        require_partial_expert_execution=expert_substitution is not None,
+        require_routing_replay_capture=expert_substitution is not None,
         swiglu_limit=swiglu_limit,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,

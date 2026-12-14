@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer};
+use vllm_tokenizer::DecodedText;
 
 use super::{GlmXmlToolParser, Separator};
-use crate::tool::{Result, Tool, ToolParser, ToolParserOutput};
+use crate::tool::{Result, Tool, ToolParser, ToolParserContext, ToolParserOutput};
 
 /// Tool parser for GLM-4.5/4.6 MoE XML-style tool calls.
 ///
@@ -25,16 +25,13 @@ impl Glm45MoeToolParser {
     pub(super) fn new(tools: &[Tool]) -> Self {
         Self(GlmXmlToolParser::new(tools, Separator::Newline))
     }
+
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools)))
+    }
 }
 
 impl ToolParser for Glm45MoeToolParser {
-    fn create(tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools)))
-    }
-
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
         self.0.parse_into(chunk, output)
     }
@@ -55,7 +52,8 @@ mod tests {
 
     #[test]
     fn tool_framing_preserves_body_whitespace_across_chunk_boundaries() {
-        assert_tool_framing_preserves_body_whitespace::<Glm45MoeToolParser>(
+        assert_tool_framing_preserves_body_whitespace(
+            Glm45MoeToolParser::create,
             "\n",
             "<tool_call>get_weather\n</tool_call>",
         );
