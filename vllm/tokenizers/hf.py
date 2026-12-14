@@ -361,15 +361,24 @@ def _maybe_restore_add_eos_token(
     kwargs: dict[str, Any],
 ) -> None:
     """Restore `add_eos_token=True` when `tokenizer_config.json` enables it
-    but Transformers v5's `TokenizersBackend` leaves it disabled."""
+    but Transformers v5's `TokenizersBackend` leaves it disabled.
+
+    Tokenizers whose post-processor already appends EOS are left untouched,
+    since rebuilding the template would drop the other tokens it adds.
+    """
     if (
         "add_eos_token" in kwargs
         or not isinstance(tokenizer, TokenizersBackend)
-        or getattr(tokenizer, "add_eos_token", True)
-        or tokenizer.eos_token is None
+        or tokenizer.add_eos_token
+        or tokenizer.eos_token_id is None
     ):
         return
-    cfg_kwargs = {k: kwargs[k] for k in ("local_files_only", "token") if k in kwargs}
+    probe = tokenizer.encode("a")
+    if probe[-1] == tokenizer.eos_token_id:
+        return
+    cfg_kwargs = {
+        k: kwargs[k] for k in ("local_files_only", "token", "subfolder") if k in kwargs
+    }
     tokenizer_config = get_tokenizer_config(
         path_or_repo_id,
         revision=revision,
@@ -377,6 +386,8 @@ def _maybe_restore_add_eos_token(
         **cfg_kwargs,
     )
     if tokenizer_config.get("add_eos_token") is True:
+        if probe[0] == tokenizer.bos_token_id:
+            tokenizer.add_bos_token = True
         tokenizer.add_eos_token = True
 
 
