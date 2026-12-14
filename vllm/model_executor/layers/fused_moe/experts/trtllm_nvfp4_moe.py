@@ -421,26 +421,19 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
                 fi_moe_largest_bucket(self.moe_config), self._get_chunk_size()
             ),
         )
-        if defer:
-            self._run_post_gemm2_hook(
-                convert_flashinfer_moe_output(
-                    flashinfer_output,
-                    do_finalize=False,
-                    num_tokens=topk_ids.shape[0],
-                    top_k=self.topk,
-                ),
-                output,
-            )
-            return None
-        if output is not None:
+        if output is not None and not defer:
             return None
         routed_output = convert_flashinfer_moe_output(
             flashinfer_output,
             do_finalize=False,
-            num_tokens=hidden_states.shape[0],
+            num_tokens=topk_ids.shape[0],
             top_k=self.topk,
         )
         assert isinstance(routed_output, UnfinalizedMoEOutput)
+        routed_output.topk_ids = topk_ids
+        if defer:
+            self._run_post_gemm2_hook(routed_output, output)
+            return None
         return routed_output
 
     def apply(
@@ -596,6 +589,11 @@ class TrtLlmNvFp4ExpertsMonolithic(
 
         num_tokens = hidden_states.shape[0]
         hooked = self._uses_post_gemm2_hook(num_tokens)
+        if hooked and routing_replay_out is None:
+            # The hook may read each route's expert id.
+            routing_replay_out = torch.empty(
+                (num_tokens, self.topk), dtype=torch.int16, device=hidden_states.device
+            )
         # The runner divides by the token count on the host, so an idle rank's
         # dummy 0-token forward has to keep the finalized (empty) form.
         defer = hooked or self.moe_config.should_defer_moe_finalize(num_tokens)
@@ -644,5 +642,8 @@ class TrtLlmNvFp4ExpertsMonolithic(
             top_k=self.topk,
         )
         if hooked:
+            assert isinstance(routed_output, UnfinalizedMoEOutput)
+            assert routing_replay_out is not None
+            routed_output.topk_ids = routing_replay_out[:num_tokens]
             return self._run_post_gemm2_hook(routed_output)
         return routed_output

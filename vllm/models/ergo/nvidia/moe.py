@@ -3,6 +3,7 @@
 """Ergo feed-forward layers: the dense ReLU² MLP and the MoE with a per-expert
 output RMSNorm before the top-k sum, plus a shared expert."""
 
+import re
 from collections.abc import Iterable
 
 import torch
@@ -33,6 +34,9 @@ from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExpert
 from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
     TrtLlmMxfp4ExpertsModularBase,
 )
+from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
+    TrtLlmNvFp4ExpertsBase,
+)
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
@@ -44,7 +48,10 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMixedPrecisionConfig,
+    ModelOptMxFp8Config,
+)
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -57,6 +64,12 @@ from vllm.utils.torch_utils import aux_stream
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
 from .ops.moe import pack_routes
+
+
+_NVFP4_SLAB = re.compile(
+    r"(up_proj|down_proj)(?:_(weight_scale_2|weight_scale|input_scale))?"
+    r"\[(\d+):(\d+)\]"
+)
 
 
 def non_expert_linear_quant_config(
@@ -177,8 +190,11 @@ class ErgoMoE(nn.Module):
         self.n_physical_experts = num_experts + self.n_redundant_experts
         self.top_k = config.num_experts_per_tok
         self.routed_scaling_factor = config.moe_routed_scaling_factor or 1.0
-        is_prequant_experts = isinstance(
-            vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config)
+        quant = vllm_config.quant_config
+        mx_experts = isinstance(quant, (Mxfp4Config, ModelOptMxFp8Config))
+        self.nvfp4_experts = (
+            isinstance(quant, ModelOptMixedPrecisionConfig)
+            and quant._resolve_quant_algo(f"{prefix}.experts") == "NVFP4"
         )
 
         self.gate = GateLinear(
@@ -211,9 +227,9 @@ class ErgoMoE(nn.Module):
             num_redundant_experts=self.n_redundant_experts,
             # The reference runs its MXFP8 and MXFP4 experts on MXFP8
             # activations.
-            qat_activation_key=kMxfp8Dynamic if is_prequant_experts else None,
+            qat_activation_key=kMxfp8Dynamic if mx_experts else None,
             # Pre-quantized experts are stored `[E, out, in]`, others `[E, in, out]`.
-            is_fused_checkpoint_transposed=not is_prequant_experts,
+            is_fused_checkpoint_transposed=not (mx_experts or self.nvfp4_experts),
         )
         routed_experts = self.experts.routed_experts
         moe_parallel = routed_experts.moe_config.moe_parallel_config
@@ -291,7 +307,19 @@ class ErgoMoE(nn.Module):
         for name, weight in weights:
             if name.startswith(("up_proj", "down_proj")):
                 # Stacked `[E, ...]` routed experts and their scales.
-                experts_loaded = self.experts.load_weights([(name, weight)])
+                slab = _NVFP4_SLAB.fullmatch(name) if self.nvfp4_experts else None
+                if slab is None:
+                    experts_loaded = self.experts.load_weights([(name, weight)])
+                else:
+                    proj, field, start, end = slab.groups()
+                    if weight.shape[0] != int(end) - int(start):
+                        raise ValueError(f"Invalid expert range for {name}")
+                    # Logical IDs let RoutedExperts handle EPLB replicas and
+                    # global input scales, including those of remote experts.
+                    experts_loaded = self.experts.load_weights(
+                        (f"{i}.{proj}.{field or 'weight'}", row)
+                        for i, row in enumerate(weight.unbind(), int(start))
+                    )
                 loaded.update(f"experts.{n}" for n in experts_loaded)
                 continue
             param = params[name]
@@ -310,11 +338,12 @@ class ErgoMoE(nn.Module):
             MarlinExperts,
             TritonExperts,
             TrtLlmMxfp4ExpertsModularBase,
+            TrtLlmNvFp4ExpertsBase,
         )
         if not isinstance(experts, hookable):
             raise NotImplementedError(
                 "Ergo normalizes every route before the top-k sum, which needs "
-                "DeepGEMM, Humming, Marlin, Triton or TRTLLM-Gen MXFP4 experts; got "
+                "DeepGEMM, Humming, Marlin, Triton or TRTLLM-Gen MXFP4/NVFP4 experts; got "
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
         experts.post_gemm2_hook = self._finalize_routes
