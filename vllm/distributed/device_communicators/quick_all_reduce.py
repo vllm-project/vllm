@@ -215,6 +215,7 @@ class QuickAllReduce:
 
         self.qr_quantization_min_size = self._get_qr_quantization_min_size()
         vllm_config = get_current_vllm_config_or_none()
+        log_bf16_kernels = False
         if (
             vllm_config is not None
             and hasattr(vllm_config, "model_config")
@@ -229,13 +230,7 @@ class QuickAllReduce:
                 )
                 return
 
-            if dtype == torch.bfloat16 and self.use_fp16_kernels:
-                logger.info(
-                    "Custom quick allreduce: BF16 inputs use the range-safe "
-                    "kernels. set "
-                    "envs.VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16=0 "
-                    "to use the plain BF16 kernels."
-                )
+            log_bf16_kernels = dtype == torch.bfloat16 and self.use_fp16_kernels
 
         # VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB is specified in MB
         qr_max_size = envs.VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB
@@ -265,6 +260,20 @@ class QuickAllReduce:
             )
         self.create_shared_buffer()
         self._flydsl_int4 = self._init_flydsl_int4(vllm_config)
+        if log_bf16_kernels and self._flydsl_int4 is not None:
+            logger.info(
+                "Custom quick allreduce: BF16 INT4 payloads use AITER FlyDSL "
+                "QuickReduce, which computes in FP16, so values or partial sums "
+                "beyond the FP16 range can saturate. Other BF16 payloads use "
+                "the range-safe HIP QuickReduce kernels."
+            )
+        elif log_bf16_kernels:
+            logger.info(
+                "Custom quick allreduce: BF16 inputs use the range-safe HIP "
+                "QuickReduce kernels. set "
+                "envs.VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16=0 "
+                "to use the plain BF16 kernels."
+            )
         self.disabled = False
 
     def _init_flydsl_int4(self, vllm_config) -> Any:

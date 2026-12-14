@@ -196,9 +196,13 @@ def _quick_allreduce_range_worker(rank: int, world_size: int, port: int):
     os.environ["VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16"] = "1"
     os.environ["VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB"] = "64"
     os.environ["VLLM_ROCM_USE_AITER"] = "0"
+    # An inherited threshold could route these payloads to another codec.
+    os.environ.pop("VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB", None)
+    os.environ.pop("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB", None)
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.distributed.device_communicators.quick_all_reduce import (
         QuickAllReduce,
+        QuickReduceRegime,
     )
 
     rocm_aiter_ops.refresh_env_variables()
@@ -230,6 +234,11 @@ def _quick_allreduce_range_worker(rank: int, world_size: int, port: int):
                 assert qar.use_fp16_kernels
                 for name, inp in inputs.items():
                     assert qar.should_quick_allreduce(inp)
+                    assert (
+                        qar._get_qr_quant_level(inp)
+                        == QuickReduceRegime[quant_level].value
+                    )
+                    assert not qar.uses_flydsl_int4(inp)
                     dist.barrier()
                     out = qar.quick_all_reduce(inp).float()
                     torch.accelerator.synchronize()
