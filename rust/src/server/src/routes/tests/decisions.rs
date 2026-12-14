@@ -797,8 +797,6 @@ async fn batch_routes_enforce_atomic_admission() {
     ] {
         let model_name = format!("batch-admission-{}", uuid::Uuid::new_v4().simple());
         let requests = Arc::default();
-        // `max_num_queued_tokens = 1` ensures the 2-item fitting batch only
-        // succeeds when the whole batch checks the token limit once.
         let (state, engine_task) = test_admin_state_on_engine(
             b"engine-batch-admission".to_vec(),
             default_ready_response(),

@@ -116,9 +116,7 @@ pub trait Llm: Any + Send + Sync {
     // can serve now, one pushed without a reason, one pulled from a fresh probe.
     async fn check_health_generate(&self, timeout: Duration) -> std::result::Result<(), NotReady>;
 
-    /// Check whether `n` engine requests can be admitted now without reserving
-    /// slots. Implementations without frontend admission control accept every
-    /// request.
+    /// Check whether `n` requests fit under admission limits without reserving slots.
     fn check_admission(&self, _n: usize) -> Result<()> {
         Ok(())
     }
@@ -140,8 +138,7 @@ pub trait Llm: Any + Send + Sync {
         n: NonZeroU32,
     ) -> Result<Vec<BoxGenerateOutputStream>>;
 
-    /// Submit a batch of tokenized requests, returning one output stream per
-    /// request in input order.
+    /// Submit tokenized requests as a batch, returning streams in input order.
     async fn generate_batch(
         &self,
         requests: Vec<GenerateRequest>,
@@ -273,8 +270,7 @@ impl EngineCoreLlm {
         &self.client
     }
 
-    /// Check whether `n` engine requests would fit under the queue limits
-    /// without reserving slots.
+    /// Check whether `n` requests fit under admission limits without reserving slots.
     pub fn check_admission(&self, n: usize) -> Result<()> {
         self.admission.check(n)
     }
@@ -411,8 +407,7 @@ impl EngineCoreLlm {
         Ok(streams)
     }
 
-    /// Submit a batch of tokenized requests under one atomic admission check,
-    /// returning one output stream per request in input order.
+    /// Submit tokenized requests under one admission check, returning streams in input order.
     pub async fn generate_batch(
         &self,
         requests: Vec<GenerateRequest>,
@@ -423,13 +418,11 @@ impl EngineCoreLlm {
             .collect::<Result<_>>()?;
         let prompt_lens: Vec<u64> =
             prepared.iter().map(|req| req.prompt_token_ids.len() as u64).collect();
-        // Unsubmitted guards drop with the error, freeing their slots.
         let admissions = self.admission.admit_batch(&prompt_lens)?;
 
         let mut streams = Vec::with_capacity(prepared.len());
         for (prepared, admission) in prepared.into_iter().zip(admissions) {
             let remote_prefill_cached_tokens = prepared.remote_prefill_cached_tokens();
-            // A failed submission drops the earlier streams, which aborts them.
             streams.push(
                 self.submit(
                     prepared.engine_request,

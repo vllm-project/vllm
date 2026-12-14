@@ -356,8 +356,7 @@ impl TextLlm {
             .collect())
     }
 
-    /// Submit a batch of already prepared requests under one admission check
-    /// and stream each request's incrementally decoded text, in input order.
+    /// Submit prepared requests under one admission check, streaming decoded text in order.
     pub async fn generate_prepared_batch(
         &self,
         requests: Vec<PreparedTextRequest>,

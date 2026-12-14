@@ -1882,8 +1882,6 @@ async fn generate_batch_releases_slots_on_submit_error() {
             vllm_engine_core_client::Error::InvalidDataParallelRank { .. }
         ))
     ));
-    // The client drops the observer before sending the abort frame, so both
-    // slots are free once the engine sees the abort.
     aborted_rx.await.unwrap();
 
     let streams = llm.generate_batch(vec![req("fit-0"), req("fit-1")]).await.unwrap();

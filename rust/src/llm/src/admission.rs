@@ -56,8 +56,6 @@ impl Admission {
         }
     }
 
-    /// Check whether `n` engine requests would fit under the queue limits
-    /// without reserving slots.
     pub(crate) fn check(&self, n: usize) -> Result<()> {
         let n = n as u64;
         if n == 0 {
@@ -80,8 +78,8 @@ impl Admission {
 
     fn reserve(&self, n: u64, total_tokens: u64) -> Result<()> {
         let counters = &self.counters;
-        // Reserve all request slots in one step so concurrent admissions never
-        // split capacity or exceed the limit together.
+        // Reserve the request slots in one step, so that concurrent admissions
+        // never exceed the limit together.
         let max_reqs = self.limits.max_num_queued_reqs;
         (counters.requests)
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |requests| {
@@ -117,8 +115,6 @@ impl Admission {
             .collect())
     }
 
-    /// Admit a batch of engine requests with per-request prompt lengths,
-    /// returning one guard per request.
     pub(crate) fn admit_batch(&self, prompt_lens: &[u64]) -> Result<Vec<AdmissionGuard>> {
         if prompt_lens.is_empty() {
             return Ok(Vec::new());
@@ -293,7 +289,6 @@ mod tests {
         assert_eq!(counts(&admission), (2, 8));
         assert_eq!(rejections(&admission), (2, 0));
 
-        // Checked once for the batch: 8 < 10 admits both prompts together.
         let mut second = admission.admit_batch(&[4, 6]).unwrap();
         assert_eq!(counts(&admission), (4, 18));
 
