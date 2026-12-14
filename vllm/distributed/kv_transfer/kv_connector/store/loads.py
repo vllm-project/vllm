@@ -183,7 +183,7 @@ class StoreLoadPlanner:
         results = self.store.lookup(request_id, lookup.keys, request.block_hashes)
         if all(result is LookupResult.PENDING for result in results):
             return None, False
-        # The store is consulted only past the local prefix.
+        # The store's answers count only past the local prefix.
         available: dict[tuple[int, BlockHash], KVKey] = {}
         pending: set[KVKey] = set()
         # In a downward-closed group, the shortest held key past a key of its
