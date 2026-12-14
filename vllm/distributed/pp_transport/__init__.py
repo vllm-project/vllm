@@ -183,7 +183,12 @@ class PPBroadcast(ABC):
 
 
 class NcclBroadcast(PPBroadcast):
-    """`PPBroadcast` over a device process group."""
+    """`PPBroadcast` over a device process group.
+
+    With `pp_group`, the broadcasts go through its `sibling_broadcast()`, so a
+    `pp_group_cls` that carries the inter-stage tensors over its own transport
+    can carry these too; `group` is then one its `make_sibling_device_group()`
+    returned."""
 
     def __init__(
         self,
@@ -191,13 +196,21 @@ class NcclBroadcast(PPBroadcast):
         src: int,
         specs: dict[str, BroadcastSpec],
         device: torch.device,
+        pp_group: "GroupCoordinator | None" = None,
     ) -> None:
         self.group, self.src, self.device = group, src, device
+        self.pp_group = pp_group
         self.dtypes = {k: dtype for k, (dtype, _) in specs.items()}
+
+    def _broadcast(self, tensor: torch.Tensor) -> None:
+        if self.pp_group is not None:
+            self.pp_group.sibling_broadcast(tensor, src=self.src, group=self.group)
+        else:
+            torch.distributed.broadcast(tensor, src=self.src, group=self.group)
 
     def send(self, tensors: dict[str, torch.Tensor]) -> None:
         for t in tensors.values():
-            torch.distributed.broadcast(t.contiguous(), src=self.src, group=self.group)
+            self._broadcast(t.contiguous())
 
     def recv(self, shapes: dict[str, tuple[int, ...]]) -> dict[str, torch.Tensor]:
         out = {
@@ -205,7 +218,7 @@ class NcclBroadcast(PPBroadcast):
             for k, shape in shapes.items()
         }
         for t in out.values():
-            torch.distributed.broadcast(t, src=self.src, group=self.group)
+            self._broadcast(t)
         return out
 
 
