@@ -584,6 +584,20 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         self._stream_pool: list[CopyStream] = []
         # descriptor batches available for re-use
         self._buffer_pool: list[CopyBatch] = []
+        # A non-RuntimeError from the mechanism is fatal: the transfers it
+        # touched may still land, so the direction stops taking work and the
+        # error is re-raised on shutdown with the memory kept alive.
+        self._fatal: Exception | None = None
+        # Transfers whose memory is quarantined after a fatal error. Their
+        # streams and batches must stay alive until the process exits.
+        self._quarantined: list[Transfer] = []
+
+    @property
+    def _direction_name(self) -> str:
+        return "device->CPU" if self.device_to_cpu else "CPU->device"
+
+    def _mark_fatal(self, error: Exception) -> None:
+        self._fatal = self._fatal or error
 
     def transfer_async(
         self,
@@ -591,6 +605,9 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         device_ptrs: DevicePointers,
         cpu_spec: BlockIDsLoadStoreSpec,
     ) -> bool:
+        if self._fatal is not None:
+            return False
+
         num_copy_ops = self._estimate_max_copy_ops(device_ptrs.group_block_counts)
 
         # reuse a pooled batch, growing it if this transfer needs more room
@@ -627,10 +644,18 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         except RuntimeError:
             logger.exception(
                 "KV offload %s transfer failed for job %d",
-                "device->CPU" if self.device_to_cpu else "CPU->device",
+                self._direction_name,
                 job_id,
             )
             stream.abort()
+            failed = True
+        except Exception as e:
+            logger.exception(
+                "KV offload %s direction failed for job %d; disabling it",
+                self._direction_name,
+                job_id,
+            )
+            self._mark_fatal(e)
             failed = True
 
         transfer = Transfer(
@@ -647,25 +672,47 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         return True
 
     def get_finished(self) -> list[TransferResult]:
+        # A fatal load may still write device blocks. Completing it would let
+        # the scheduler reuse them, so the direction is terminal instead.
+        if self._fatal is not None and not self.device_to_cpu:
+            raise self._fatal
         results: list[TransferResult] = []
         while self._transfers:
             transfer = self._transfers[0]
+            if self._fatal is not None:
+                if not self.device_to_cpu:
+                    raise self._fatal
+                # Report the job so the scheduler drains it, but hold its memory:
+                # the copy may still land after the mechanism gave up.
+                self._transfers.popleft()
+                self._job_transfers.pop(transfer.job_id, None)
+                self._quarantined.append(transfer)
+                results.append(
+                    TransferResult(job_id=transfer.job_id, success=False, fatal=True)
+                )
+                continue
             try:
                 if not transfer.stream.done():
                     break
-                transfer_time = (
-                    None if transfer.failed else transfer.stream.elapsed_seconds()
-                )
             except RuntimeError:
                 logger.exception(
                     "KV offload %s transfer failed for job %d while polling "
                     "for completion",
-                    "device->CPU" if self.device_to_cpu else "CPU->device",
+                    self._direction_name,
                     transfer.job_id,
                 )
                 self._transfers.popleft()
                 self._job_transfers.pop(transfer.job_id, None)
                 results.append(TransferResult(job_id=transfer.job_id, success=False))
+                continue
+            except Exception as e:
+                logger.exception(
+                    "KV offload %s transfer for job %d failed while polling; "
+                    "disabling it",
+                    self._direction_name,
+                    transfer.job_id,
+                )
+                self._mark_fatal(e)
                 continue
 
             self._transfers.popleft()
@@ -673,6 +720,13 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             if transfer.failed:
                 results.append(TransferResult(job_id=transfer.job_id, success=False))
                 continue
+
+            # The transfer time only feeds metrics; never fail a transfer on it.
+            transfer_time = None
+            try:
+                transfer_time = transfer.stream.elapsed_seconds()
+            except RuntimeError:
+                logger.debug("KV offload transfer timing unavailable", exc_info=True)
 
             results.append(
                 TransferResult(
@@ -687,25 +741,61 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         return results
 
     def wait(self, job_ids: set[int]):
+        matched = False
         for job_id in job_ids:
             transfer = self._job_transfers.get(job_id)
             if transfer is None:
+                continue
+            matched = True
+            if self._fatal is not None:
+                transfer.failed = True
+                transfer.num_bytes = 0
                 continue
             try:
                 transfer.stream.synchronize()
             except RuntimeError:
                 logger.exception(
-                    "KV offload transfer for job %d failed while waiting "
+                    "KV offload %s transfer for job %d failed while waiting "
                     "for it to complete",
+                    self._direction_name,
                     job_id,
                 )
                 # Recorded here: the engine need not report it again from
                 # `done`, so the next poll must not report success.
                 transfer.failed = True
                 transfer.num_bytes = 0
+            except Exception as e:
+                logger.exception(
+                    "KV offload %s direction failed while waiting for job %d; "
+                    "disabling it",
+                    self._direction_name,
+                    job_id,
+                )
+                self._mark_fatal(e)
+                transfer.failed = True
+                transfer.num_bytes = 0
+        # A fatal load must fail its wait before the request runs on unloaded
+        # KV. A fatal store only loses cache data, so its jobs drain instead.
+        if matched and self._fatal is not None and not self.device_to_cpu:
+            raise self._fatal
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        """Make the compute stream wait for this handler's newest job.
+
+        Every transfer waits for the previous one on the same stream (see
+        `transfer_async`), so the newest job in job_ids implies the end of
+        the rest. A backend that runs transfers out of submission order
+        cannot rely on this.
+        """
+        for transfer in reversed(self._transfers):
+            if transfer.job_id in job_ids:
+                transfer.stream.make_compute_wait()
+                return
 
     def shutdown(self) -> None:
         """Drain this direction and release its transfer-side resources."""
+        if self._fatal is not None:
+            raise self._fatal
         sync_error: Exception | None = None
         while self._transfers:
             transfer = self._transfers[0]
@@ -717,11 +807,16 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                     "skipping %d remaining transfers",
                     len(self._transfers) - 1,
                 )
-                self._transfers.clear()
+                if isinstance(e, RuntimeError):
+                    self._transfers.clear()
+                else:
+                    self._fatal = e
                 sync_error = e
                 break
             self._transfers.popleft()
 
+        if self._fatal is not None:
+            raise self._fatal
         self._job_transfers.clear()
         self._stream_pool.clear()
         self._buffer_pool.clear()
@@ -926,6 +1021,11 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._store_handler.wait(job_ids)
         self._load_handler.wait(job_ids)
         self._expedited_load_handler.wait(job_ids)
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        self._store_handler.make_compute_wait(job_ids)
+        self._load_handler.make_compute_wait(job_ids)
+        self._expedited_load_handler.make_compute_wait(job_ids)
 
     def shutdown(self) -> None:
         # The region must outlive the setup thread that touches it.
