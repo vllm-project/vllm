@@ -2078,10 +2078,16 @@ class TieringOffloadingManager(OffloadingManager):
         ):
             return True
         if self._polled_tiers:
-            # Without a live thread, or with another tier a peer lookup can
-            # promote from, only a step makes progress.
+            # Without a live thread, with another tier a peer lookup can
+            # promote from, or with a region primary (which serves peers only
+            # on the scheduler thread), only a step makes progress.
             thread = self._tier_poll_thread
-            if thread is None or not thread.is_alive() or len(self.secondary_tiers) > 1:
+            if (
+                thread is None
+                or not thread.is_alive()
+                or len(self.secondary_tiers) > 1
+                or self.region_primary is not None
+            ):
                 return True
             # Promotions emit stored events; see StepResult.pending.
             return any(

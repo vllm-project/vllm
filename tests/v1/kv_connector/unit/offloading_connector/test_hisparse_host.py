@@ -105,7 +105,7 @@ class ScriptedTier(SecondaryTierManager):
 
 
 class Setup:
-    def __init__(self, request_level: bool = False) -> None:
+    def __init__(self, request_level: bool = False, poll: bool = False) -> None:
         region = MagicMock()
         primary_view = memoryview(
             torch.zeros(
@@ -139,7 +139,7 @@ class Setup:
             lock=lock,
             primary_tier=primary,
             secondary_tiers=[self.tier],
-            tier_poll_interval_s=0,
+            tier_poll_interval_s=0.001 if poll else 0,
         )
         self.pool = BlockPool(
             NUM_HOST_BLOCKS,
@@ -437,3 +437,14 @@ def test_restored_blocks_with_a_gap_publish_separately_chained_events():
         ),
     ]
     assert s.cached(1) is None
+
+
+def test_host_pool_keeps_an_idle_engine_stepping_for_peers():
+    """Peers are served host pages only on the scheduler thread, so a polled
+    tier must keep the engine stepping or an idle source never serves them."""
+    s = Setup(poll=True)
+    try:
+        assert s.manager._tier_poll_thread is not None
+        assert s.manager.has_pending_work()
+    finally:
+        s.manager.shutdown()
