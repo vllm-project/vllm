@@ -401,6 +401,12 @@ def qwen3_config(
     )
 
 
+_PYTHON_STR_PREFIXES = frozenset({"r", "f", "b", "u", "rf", "fr", "rb", "br"})
+_QUOTE_OPEN_PRECEDERS = frozenset(" \t\r\n([={:,+-*/<>!&|?;~^%")
+_QUOTE_CHARS = frozenset("\"'`")
+_MULTILINE_QUOTE_DELIMS = frozenset(('"""', "'''", "```"))
+
+
 class Qwen3StreamingParserEngine(StreamingParserEngine):
     """Streaming parser engine for Qwen3-family XML tool calls.
 
@@ -412,40 +418,159 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
 
     def reset(self, initial_state: ParserState | None = None) -> None:
         super().reset(initial_state)
-        self._tool_call_multiline = False
         self._reset_func_state()
 
+    def _reset_param_quote_state(self) -> None:
+        self._quote_delim: str | None = None
+        self._quote_escape = False
+        self._quote_chars_since_open = 0
+        self._triple_close_run = 0
+        self._just_closed_empty_quote = ""
+        self._ident_prefix = ""
+        self._quote_prev_char = ""
+
     def _reset_func_state(self) -> None:
-        self._func_multiline = False
         self._param_multiline = False
         self._saw_param = False
         self._in_param_header = False
-        self._awaiting_func_first_char = False
         self._awaiting_param_first_char = False
         self._param_closed_tail = False
         self._param_end_had_nl = False
         self._after_param_end_has_nl = False
+        self._param_end_in_quote = False
+        self._param_end_in_multiline_quote = False
         self._last_arg_char = ""
-        self._pending_close: list[tuple[str | None, str, int]] = []
-        self._pending_saw_tool_end = False
-        self._pending_after_func_has_nl = False
-        self._pending_func_end_had_nl = False
-        self._pending_func_end_had_param_close = False
-        self._pending_func_end_param_end_had_nl = False
-        self._pending_func_end_after_param_has_nl = False
+        self._reset_param_quote_state()
+        self._clear_pending_close()
 
     def _clear_pending_close(self) -> None:
-        self._pending_close = []
+        self._pending_close: list[tuple[str | None, str, int]] = []
         self._pending_saw_tool_end = False
-        self._pending_after_func_has_nl = False
-        self._pending_func_end_had_nl = False
         self._pending_func_end_had_param_close = False
         self._pending_func_end_param_end_had_nl = False
         self._pending_func_end_after_param_has_nl = False
+        self._pending_func_end_in_quote = False
+        self._pending_func_end_in_multiline_quote = False
+
+    def _update_quote_state(self, text: str) -> None:
+        if not text:
+            return
+        delim = self._quote_delim
+        # Fast path: plain text outside quotes with no quote characters.
+        if (
+            delim is None
+            and not self._just_closed_empty_quote
+            and '"' not in text
+            and "'" not in text
+            and "`" not in text
+        ):
+            last = text[-1]
+            self._quote_prev_char = last
+            if last.isalnum() or last == "_":
+                i = len(text) - 1
+                limit = max(0, len(text) - 3)
+                while i > limit and (text[i - 1].isalnum() or text[i - 1] == "_"):
+                    i -= 1
+                tail_word = text[i:]
+                if i == 0:
+                    if len(self._ident_prefix) <= 2:
+                        self._ident_prefix = (self._ident_prefix + tail_word)[:3]
+                else:
+                    self._ident_prefix = tail_word[:3]
+            else:
+                self._ident_prefix = ""
+            return
+
+        # Fast path: inside a quote with no delimiter, escape, or newline.
+        if (
+            delim is not None
+            and not self._quote_escape
+            and delim[0] not in text
+            and "\\" not in text
+            and (len(delim) == 3 or "\n" not in text)
+        ):
+            self._quote_chars_since_open += len(text)
+            self._triple_close_run = 0
+            self._quote_prev_char = text[-1]
+            return
+
+        for ch in text:
+            if self._quote_delim is not None:
+                d = self._quote_delim
+                if self._quote_escape:
+                    self._quote_escape = False
+                    self._triple_close_run = 0
+                    self._quote_chars_since_open += 1
+                    self._quote_prev_char = ch
+                    continue
+                if ch == "\\":
+                    self._quote_escape = True
+                    self._triple_close_run = 0
+                    self._quote_chars_since_open += 1
+                    self._quote_prev_char = ch
+                    continue
+                if len(d) == 3:
+                    if ch == d[0]:
+                        self._triple_close_run += 1
+                        if self._triple_close_run == 3:
+                            self._quote_delim = None
+                            self._triple_close_run = 0
+                            self._quote_chars_since_open = 0
+                            self._just_closed_empty_quote = ""
+                            self._ident_prefix = ""
+                    else:
+                        self._triple_close_run = 0
+                        self._quote_chars_since_open += 1
+                else:
+                    if ch == "\n":
+                        self._quote_delim = None
+                        self._quote_chars_since_open = 0
+                        self._just_closed_empty_quote = ""
+                        self._ident_prefix = ""
+                    elif ch == d:
+                        was_empty = self._quote_chars_since_open == 0
+                        self._quote_delim = None
+                        self._quote_chars_since_open = 0
+                        self._just_closed_empty_quote = d if was_empty else ""
+                        self._ident_prefix = ""
+                    else:
+                        self._quote_chars_since_open += 1
+                self._quote_prev_char = ch
+                continue
+
+            if ch in _QUOTE_CHARS:
+                if self._just_closed_empty_quote == ch:
+                    self._quote_delim = ch * 3
+                    self._quote_escape = False
+                    self._quote_chars_since_open = 0
+                    self._triple_close_run = 0
+                    self._just_closed_empty_quote = ""
+                    self._ident_prefix = ""
+                else:
+                    self._just_closed_empty_quote = ""
+                    can_open = (
+                        ch == "`"
+                        or not self._quote_prev_char
+                        or self._quote_prev_char in _QUOTE_OPEN_PRECEDERS
+                        or self._ident_prefix.lower() in _PYTHON_STR_PREFIXES
+                    )
+                    if can_open:
+                        self._quote_delim = ch
+                        self._quote_escape = False
+                        self._quote_chars_since_open = 0
+                        self._triple_close_run = 0
+                    self._ident_prefix = ""
+            else:
+                self._just_closed_empty_quote = ""
+                if ch.isalnum() or ch == "_":
+                    if len(self._ident_prefix) <= 2:
+                        self._ident_prefix += ch
+                else:
+                    self._ident_prefix = ""
+            self._quote_prev_char = ch
 
     def _observe_arg_text(self, text: str, terminal: str | None = None) -> None:
         if terminal == "PARAM_START":
-            self._awaiting_func_first_char = False
             self._saw_param = True
             self._in_param_header = True
             self._param_multiline = False
@@ -453,31 +578,28 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
             self._param_closed_tail = False
             self._param_end_had_nl = False
             self._after_param_end_has_nl = False
+            self._param_end_in_quote = False
+            self._param_end_in_multiline_quote = False
+            self._reset_param_quote_state()
             self._last_arg_char = "="
             return
 
         if terminal == "PARAM_END":
-            self._awaiting_func_first_char = False
             self._in_param_header = False
             self._awaiting_param_first_char = False
             self._param_closed_tail = True
             self._param_end_had_nl = self._last_arg_char == "\n"
             self._after_param_end_has_nl = False
+            self._param_end_in_quote = self._quote_delim is not None
+            self._param_end_in_multiline_quote = (
+                self._quote_delim in _MULTILINE_QUOTE_DELIMS
+            )
+            self._update_quote_state(text)
             self._last_arg_char = ">"
             return
 
         if not text:
             return
-
-        if self._awaiting_func_first_char:
-            for ch in text:
-                if ch == "\n":
-                    self._func_multiline = True
-                    self._awaiting_func_first_char = False
-                    break
-                if not ch.isspace():
-                    self._awaiting_func_first_char = False
-                    break
 
         if self._in_param_header:
             gt = text.find(">")
@@ -487,6 +609,7 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
                 if after_gt:
                     self._param_multiline = after_gt.startswith("\n")
                     self._awaiting_param_first_char = False
+                    self._update_quote_state(after_gt)
                 else:
                     self._awaiting_param_first_char = True
             self._last_arg_char = text[-1]
@@ -504,22 +627,24 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
                 self._param_closed_tail = False
                 self._after_param_end_has_nl = False
 
+        self._update_quote_state(text)
         self._last_arg_char = text[-1]
 
     def _is_valid_structural_close(self) -> bool:
-        if self._saw_param and not self._pending_func_end_had_param_close:
+        if not self._saw_param:
+            return True
+        if not self._pending_func_end_had_param_close:
             return False
-        if self._tool_call_multiline and not self._pending_after_func_has_nl:
+        if self._pending_func_end_in_multiline_quote:
             return False
-        if self._func_multiline:
-            if self._saw_param and not self._pending_func_end_after_param_has_nl:
-                return False
-            if not self._saw_param and not self._pending_func_end_had_nl:
-                return False
+        if self._param_multiline:
+            return self._pending_func_end_param_end_had_nl
+        # Inline parameter (`<parameter=k>val</parameter>`): whitespace between
+        # closing tags is optional, but a compact `</parameter></function>`
+        # inside an open quoted literal is embedded data rather than a close.
         return not (
-            self._saw_param
-            and self._param_multiline
-            and not self._pending_func_end_param_end_had_nl
+            not self._pending_func_end_after_param_has_nl
+            and self._pending_func_end_in_quote
         )
 
     def _cancel_pending_close(self) -> list[SemanticEvent]:
@@ -562,20 +687,13 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
     ) -> list[SemanticEvent]:
         prev_state = self.state
         events = super()._apply_transition(transition, value, token_count)
-        if self.state == ParserState.TOOL_PREAMBLE:
-            self._tool_call_multiline = False
-            self._reset_func_state()
-        elif self.state == ParserState.TOOL_NAME:
-            if prev_state == ParserState.CONTENT:
-                self._tool_call_multiline = False
-            self._reset_func_state()
-        elif (
+        if self.state in (
+            ParserState.TOOL_PREAMBLE,
+            ParserState.TOOL_NAME,
+            ParserState.CONTENT,
+        ) or (
             self.state == ParserState.TOOL_ARGS and prev_state != ParserState.TOOL_ARGS
         ):
-            self._reset_func_state()
-            self._awaiting_func_first_char = True
-        elif self.state == ParserState.CONTENT:
-            self._tool_call_multiline = False
             self._reset_func_state()
         return events
 
@@ -588,20 +706,13 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
         return events
 
     def _emit_for_state(self, text: str, token_count: int = 0) -> list[SemanticEvent]:
-        if not self.skip_tool_parsing:
-            if self.state == ParserState.TOOL_PREAMBLE:
-                if "\n" in text:
-                    self._tool_call_multiline = True
-                return super()._emit_for_state(text, token_count)
-            if self.state == ParserState.TOOL_ARGS:
-                if self._pending_close:
-                    if not text or text.isspace():
-                        self._pending_close.append((None, text, token_count))
-                        if not self._pending_saw_tool_end and "\n" in text:
-                            self._pending_after_func_has_nl = True
-                        return []
-                    return self._flush_pending_with_arg(text, token_count)
-                self._observe_arg_text(text)
+        if not self.skip_tool_parsing and self.state == ParserState.TOOL_ARGS:
+            if self._pending_close:
+                if not text or text.isspace():
+                    self._pending_close.append((None, text, token_count))
+                    return []
+                return self._flush_pending_with_arg(text, token_count)
+            self._observe_arg_text(text)
         return super()._emit_for_state(text, token_count)
 
     def _on_terminal(
@@ -663,11 +774,11 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
     def _start_pending_func_end(self, value: str, token_count: int) -> None:
         self._pending_close = [("FUNC_END", value, token_count)]
         self._pending_saw_tool_end = False
-        self._pending_after_func_has_nl = False
-        self._pending_func_end_had_nl = self._last_arg_char == "\n"
         self._pending_func_end_had_param_close = self._param_closed_tail
         self._pending_func_end_param_end_had_nl = self._param_end_had_nl
         self._pending_func_end_after_param_has_nl = self._after_param_end_has_nl
+        self._pending_func_end_in_quote = self._param_end_in_quote
+        self._pending_func_end_in_multiline_quote = self._param_end_in_multiline_quote
 
     def finish(self) -> list[SemanticEvent]:
         events = self._process_scanner_items(self._scanner.flush_pending())
