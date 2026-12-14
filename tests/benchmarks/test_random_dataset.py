@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import random
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from typing import Any, NamedTuple, cast
 
@@ -13,6 +15,7 @@ from vllm.benchmarks.datasets import (
     RandomMultiModalDataset,
     SampleRequest,
 )
+from vllm.benchmarks.datasets.datasets import _bounded_ordered_map
 
 
 @pytest.fixture(scope="session")
@@ -101,6 +104,27 @@ def test_random_dataset_same_seed(
         output_len=p.output_len,
     )
     assert a == b
+
+
+@pytest.mark.benchmark
+def test_bounded_ordered_map_limits_pending_work() -> None:
+    num_requests = 25
+    max_pending = 8
+    submitted = 0
+
+    def indices() -> Iterator[int]:
+        nonlocal submitted
+        for index in range(num_requests):
+            submitted += 1
+            yield index
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        results = _bounded_ordered_map(executor, str, indices(), max_pending)
+        assert submitted == 0
+        for index in range(num_requests):
+            assert next(results) == str(index)
+            assert submitted == min(num_requests, index + max_pending)
+        assert list(results) == []
 
 
 @pytest.mark.benchmark

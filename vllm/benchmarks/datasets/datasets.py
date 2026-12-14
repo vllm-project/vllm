@@ -18,16 +18,18 @@ import logging
 import math
 import random
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from functools import cache
 from io import BytesIO
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock, local
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import numpy as np
 import pybase64 as base64
@@ -70,6 +72,23 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 DEFAULT_NUM_PROMPTS = 1000
+
+_T = TypeVar("_T")
+
+
+def _bounded_ordered_map(
+    executor: ThreadPoolExecutor,
+    fn: Callable[[int], _T],
+    indices: Iterator[int],
+    max_pending: int,
+) -> Iterator[_T]:
+    """Yield results in input order while limiting unconsumed submissions."""
+    pending = deque(executor.submit(fn, i) for i in islice(indices, max_pending))
+    while pending:
+        yield pending.popleft().result()
+        index = next(indices, None)
+        if index is not None:
+            pending.append(executor.submit(fn, index))
 
 
 @dataclass(slots=True)
@@ -681,10 +700,14 @@ class RandomDataset(BenchmarkDataset):
                         worker.tokenizer = worker_tokenizer
                     return generate_prompt(i, worker.tokenizer)
 
-                executor = stack.enter_context(
-                    ThreadPoolExecutor(max_workers=num_workers)
+                executor = ThreadPoolExecutor(max_workers=num_workers)
+                stack.callback(executor.shutdown, cancel_futures=True)
+                prompts = _bounded_ordered_map(
+                    executor,
+                    generate_in_worker,
+                    iter(range(num_requests)),
+                    max_pending=2 * num_workers,
                 )
-                prompts = executor.map(generate_in_worker, range(num_requests))
             else:
                 if num_workers > 1:
                     logger.warning(
