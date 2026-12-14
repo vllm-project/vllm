@@ -80,13 +80,18 @@ kernels:
 - If the backend has a kernel but it cannot run on the device or implement the
   layer, startup fails.
 
-## NVFP4 on Radeon RX 7900 XTX and Radeon 8060S
+## NVFP4 on RDNA 3 and RDNA 3.5
 
-The FlyDSL backend for dense NVFP4 layers supports ROCm gfx1100 and gfx1151. It
-requires `flydsl>=0.4.1`. It repacks the compressed weights at load time.
-For aligned BF16 inputs, RDNA 3 selects tiles and K partitions from the
-matrix dimensions and the device's reported multiprocessor count. RDNA 3.5
-uses its own scheduling rules, which also cover other RDNA 3 layouts.
+On ROCm, dense NVFP4 layers use the RDNA 3 selector for `gfx110x` and the
+RDNA 3.5 selector for `gfx115x` when `flydsl>=0.4.1` is available. The selectors
+were tuned on `gfx1100` and `gfx1151`, respectively. Performance on other
+devices in each family has not been validated.
+
+FlyDSL repacks the compressed weights at load time. For aligned BF16 inputs,
+both selectors choose tiles and K partitions using the matrix dimensions and
+the device's reported multiprocessor count. RDNA 3 falls back to the RDNA 3.5
+rules for layouts without a dedicated schedule.
+
 Small BF16 batches can use fused weight decode and BF16 pair dots. The switch
 to wave32 WMMA depends on the token count, projection width, and K alignment.
 Some narrow WMMA schedules reduce K slices within a workgroup or share the

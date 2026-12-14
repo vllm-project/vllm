@@ -348,6 +348,14 @@ def on_gfx1250() -> bool:
     return _ON_GFX1250
 
 
+def on_rdna3() -> bool:
+    """RDNA 3 and 3.5 on the current device, without initializing HIP."""
+    arch = _GCN_ARCH
+    if torch.cuda.is_initialized():
+        arch = torch.cuda.get_device_properties("cuda").gcnArchName
+    return arch.startswith(("gfx110", "gfx115"))
+
+
 def on_rdna4() -> bool:
     return _ON_RDNA4
 

@@ -999,6 +999,32 @@ def test_nvfp4_dense_emulation(
     assert torch.equal(layer.weight_scale.view(torch.uint8), original_scale)
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm NVFP4 dispatch")
+@pytest.mark.parametrize(
+    ("arch", "supported"),
+    [
+        ("gfx1100", True),
+        ("gfx1101:sramecc-:xnack-", True),
+        ("gfx1102", True),
+        ("gfx1103", True),
+        ("gfx1150", True),
+        ("gfx1151", True),
+        ("gfx1152:xnack-", True),
+        ("gfx1153", True),
+        ("gfx1170", False),
+        ("gfx1200", False),
+        ("gfx942", False),
+    ],
+)
+def test_rdna_nvfp4_device_support(monkeypatch, arch, supported):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    properties = Mock(gcnArchName=arch)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: properties)
+    assert Rdna3FlydslNvFp4LinearKernel.is_supported_device() is supported
+
+
 @pytest.mark.parametrize(("n", "splits"), [(2048, (2, 6, 9)), (2304, (2, 4, 8))])
 def test_rdna3_nvfp4_split_k_tracks_grid_size(n, splits):
     from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
@@ -1014,6 +1040,21 @@ def test_rdna3_nvfp4_split_k_tracks_grid_size(n, splits):
         assert schedule.config.split_k == split_k
 
 
+def test_rdna35_nvfp4_dot_crossover_tracks_grid_size():
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
+        NvFp4GemmConfig,
+        select_schedule,
+    )
+
+    for cu in (4, 8, 12, 16, 20):
+        for m in (24, 25):
+            config = select_schedule(
+                m, 4 * cu, 5120, cu, is_rdna35=True, aligned=True, bf16=True
+            ).config
+            assert isinstance(config, NvFp4GemmConfig)
+            assert config.workgroup_split_k == (1 if m == 24 else 8)
+
+
 def test_rdna3_nvfp4_schedules():
     from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
         NvFp4GemmConfig,
@@ -1026,6 +1067,10 @@ def test_rdna3_nvfp4_schedules():
         return select_schedule(
             m, n, k, cu, is_rdna35=is_rdna35, aligned=aligned, bf16=bf16
         )
+
+    for k in (4096, 8448, 12288):
+        config = select(24, 768, k, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4GemmConfig) and config.workgroup_split_k == 4
 
     assert select(8192, 576, 7168) == Schedule(None, 512, True)
     assert select(8192, 5120, 2048) == Schedule(None)
@@ -1046,7 +1091,7 @@ def test_rdna3_nvfp4_schedules():
 
 @pytest.mark.skipif(
     not Rdna3FlydslNvFp4LinearKernel.is_supported()[0],
-    reason="requires gfx1100 or gfx1151 and FlyDSL",
+    reason="requires gfx110x or gfx115x and FlyDSL",
 )
 @pytest.mark.parametrize(
     ("checkpoint_format", "use_a16", "dtype", "n", "k", "rows"),
@@ -1059,6 +1104,15 @@ def test_rdna3_nvfp4_schedules():
             8192,
             17,
             id="rdna3-grid-split",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            768,
+            8448,
+            24,
+            id="rdna35-narrow-prefill",
         ),
         pytest.param(
             "compressed-tensors",

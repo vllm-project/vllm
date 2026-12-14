@@ -175,22 +175,18 @@ class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
 
     @staticmethod
     def is_supported_device() -> bool:
-        from vllm.platforms.rocm import on_gfx1100, on_gfx1151
+        if not current_platform.is_rocm():
+            return False
+        from vllm.platforms.rocm import on_rdna3
 
-        # Keep early capability probes free of HIP context initialization.
-        if torch.cuda.is_initialized():
-            arch = torch.cuda.get_device_properties("cuda").gcnArchName
-            return arch.partition(":")[0] in ("gfx1100", "gfx1151")
-        return on_gfx1100() or on_gfx1151()
+        return on_rdna3()
 
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
-        if not current_platform.is_rocm():
-            return False, "FlyDSL NVFP4 requires ROCm"
         if not cls.is_supported_device():
-            return False, "FlyDSL NVFP4 requires gfx1100 or gfx1151"
+            return False, "FlyDSL NVFP4 requires ROCm on RDNA 3 or 3.5"
         if not _has_flydsl():
             return False, "FlyDSL NVFP4 requires flydsl >= 0.4.1"
         return True, None

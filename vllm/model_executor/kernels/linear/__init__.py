@@ -1436,7 +1436,7 @@ def init_nvfp4_linear_kernel(
         and not Rdna3FlydslNvFp4LinearKernel.is_supported_device()
     ):
         if linear_backend == "flydsl":
-            raise ValueError("FlyDSL NVFP4 requires gfx1100 or gfx1151")
+            raise ValueError("FlyDSL NVFP4 requires ROCm on RDNA 3 or 3.5")
         possible.remove(Rdna3FlydslNvFp4LinearKernel)
     if use_a16:
         possible = [kernel for kernel in possible if kernel in a16_kernels]

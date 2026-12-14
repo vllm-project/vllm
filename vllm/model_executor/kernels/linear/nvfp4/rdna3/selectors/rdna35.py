@@ -195,9 +195,9 @@ def _select_small_m_config(
                 elif n < 4 * num_cu:
                     max_dot_rows = 20
             else:
-                # Start with 32 dot rows for three WMMA column tiles. Each extra
-                # column tile moves the switch four rows earlier.
-                max_dot_rows = min(32, max(16, 32 - 4 * (n // 16 - 3)))
+                # Normalize 16-column WMMA tiles to the 20-CU tuning grid.
+                tiles = (n // 16) * 20 // num_cu
+                max_dot_rows = min(32, max(16, 32 - 4 * (tiles - 3)))
     elif n <= 16 * num_cu:
         max_dot_rows = 6
     elif n <= 32 * num_cu:
@@ -318,8 +318,8 @@ def _select_narrow_prefill(
     if (
         28 * num_cu <= n <= 60 * num_cu
         and n % 16 == 0
-        and 6144 <= k <= 7936
         and k % 256 == 0
+        and (6144 <= k <= 7936 or (16 < m <= 32 and n % 64 == 0 and 4096 <= k <= 12288))
     ):
         if k % 512 and n <= 48 * num_cu:
             # Dot tiles process a partial final K stage in this band.
