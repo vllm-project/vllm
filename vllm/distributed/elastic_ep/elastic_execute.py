@@ -577,9 +577,6 @@ class ElasticEPScalingExecutor:
                 model,
                 eplb_model_state.num_unpadded_tokens_tensors,
                 eplb_model_state.expert_load_window,
-                eplb_model_state.physical_slot_owners,
-                eplb_model_state.map_generations,
-                eplb_model_state.map_snapshots,
                 eplb_model_state.expert_load_window_buffer,
             )
             model.update_physical_experts_metadata(

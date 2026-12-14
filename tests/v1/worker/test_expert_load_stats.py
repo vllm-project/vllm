@@ -22,6 +22,7 @@ from vllm.config.expert_load import (
     ExpertLoadStatsConfig,
     resolve_expert_load_stats_mode,
 )
+from vllm.config.utils import hash_config_cached
 from vllm.distributed import expert_load as expert_load_module
 from vllm.distributed.expert_load import (
     ExpertLoadLayer,
@@ -38,6 +39,7 @@ from vllm.v1.worker.expert_load_stats import (
     ExpertLoadReporter,
     ExpertLoadStats,
     ExpertLoadStatsGroup,
+    ExpertLoadStatsMetadata,
     _advance_trace_window,
     _balancedness_range,
     _can_flush_trace_window_locally,
@@ -273,62 +275,55 @@ def test_fault_tolerance_reporting_remains_eligible(legacy, monkeypatch, caplog_
         ),
         parallel_config=parallel,
     )
-    model = torch.nn.Module()
-
-    if not legacy:
-        assert ExpertLoadStats.validate(config) is None
-        stats = ExpertLoadStats(
-            config.expert_load_stats_config,
-            [0],
-            2,
-            {"dp_rank": 0},
-            torch.device("cuda"),
-        )
-        stats.active = True
-        monkeypatch.setattr(
-            stats.reporter,
-            "_stage_rank_summary",
-            lambda counts, step, *_args, **_kwargs: stats.reporter.log_balancedness(
-                step, counts.cpu().numpy()
-            ),
-        )
-        runner = SimpleNamespace(
-            eplb=EPLBController(parallel, torch.device("cpu")),
-            expert_load_stats=ExpertLoadStatsGroup([stats]),
-        )
-        runner.expert_load_stats.begin_step(1)
-        stats.counts.fill_(1)
-        finish_eplb_step(runner)
-        assert "Expert balancedness [target:unknown] step=1 " in caplog_vllm.text
-        stats.close()
-    else:
-        controller = EPLBController(parallel, torch.device("cpu"))
-        assert controller.legacy_policy_recording
-        assert controller.legacy_stats_reporter is not None
-        assert (
-            ExpertLoadStats.create_optional(
-                config,
-                model,
-                torch.device("cpu"),
-                attempted=True,
-                enabled=True,
-                model_role="target",
-            )
-            is None
-        )
-
-
-def test_legacy_summary_uses_shared_per_layer_balancedness(monkeypatch, caplog_vllm):
-    from vllm.v1.worker import expert_load_stats as stats_module
-
-    ep_group = SimpleNamespace(world_size=2, rank_in_group=0, device_group=object())
-    monkeypatch.setattr(stats_module, "get_ep_group", lambda: ep_group)
-    monkeypatch.setattr(
-        stats_module,
-        "_reduce_to_ep_leader",
-        lambda _rank_counts, group: group is ep_group,
+    controller = EPLBController(
+        parallel,
+        torch.device("cpu"),
+        config.expert_load_stats_config,
     )
-    monkeypatch.setattr(torch.distributed, "reduce", lambda *_args, **_kwargs: None)
+    if legacy:
+        assert controller.compatibility_reporting
+        assert controller.reporting_config is not None
+        assert controller.reporting_config.enabled
+        assert controller.reporting_config.log_interval == 1
+        assert not controller.stats_enabled
+        controller.state = SimpleNamespace(expert_rearrangement_step=0)
+    else:
+        assert not controller.compatibility_reporting
+        assert ExpertLoadStats.validate(config) is None
+    assert controller.reporting_config is not None
+    stats = ExpertLoadStats(
+        controller.reporting_config,
+        [0],
+        2,
+        {"dp_rank": 0},
+        torch.device("cuda"),
+        compatibility_mode=legacy,
+    )
+    stats.active = True
+    monkeypatch.setattr(
+        stats.reporter,
+        "_stage_rank_summary",
+        lambda counts, step, *_args, **_kwargs: stats.reporter.log_balancedness(
+            step, counts.cpu().numpy()
+        ),
+    )
+    runner = SimpleNamespace(
+        eplb=controller,
+        expert_load_stats=ExpertLoadStatsGroup([stats]),
+    )
+    runner.expert_load_stats.begin_step(1, report_step=controller.compatibility_step)
+    stats.counts.fill_(1)
+    finish_eplb_step(runner)
+    expected_step = 0 if legacy else 1
+    assert (
+        f"Expert balancedness [target:unknown] step={expected_step} "
+        in caplog_vllm.text
+    )
+    stats.close()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_compatibility_and_explicit_modes_share_stats_reporting(caplog_vllm):
     parallel = ParallelConfig(
         enable_fault_tolerance=True,
         enable_expert_parallel=True,
@@ -336,67 +331,63 @@ def test_legacy_summary_uses_shared_per_layer_balancedness(monkeypatch, caplog_v
         tensor_parallel_size=2,
         eplb_config=EPLBConfig(log_balancedness=True, log_balancedness_interval=1),
     )
-    controller = EPLBController(parallel, torch.device("cpu"))
-    assert controller.legacy_stats_reporter is not None
-    legacy = controller.legacy_stats_reporter
-
-    state = SimpleNamespace(
-        parallel_config=parallel,
-        model_states={
-            "target": SimpleNamespace(
-                model_name="target",
-                expert_load_pass=torch.tensor([[10, 10, 0], [30, 0, 0]]),
-                physical_slot_owners=(0, 1, 0),
-            ),
-            "draft": SimpleNamespace(
-                model_name="draft (draft)",
-                expert_load_pass=torch.tensor([[5, 5]]),
-                physical_slot_owners=(1, 0),
-            ),
-        },
+    compatibility = EPLBController(parallel, torch.device("cpu"))
+    explicit = EPLBController(
+        parallel,
+        torch.device("cpu"),
+        ExpertLoadStatsConfig(enabled=True, log_interval=1),
     )
+    assert compatibility.compatibility_reporting
+    assert not explicit.compatibility_reporting
+    assert compatibility.reporting_config == explicit.reporting_config
 
-    def log_staged_summary(rank_counts, step, _group, models, *, already_reduced):
-        assert already_reduced is False
-        assert _reduce_to_ep_leader(rank_counts, ep_group)
-        for model in models:
-            legacy.log_balancedness(
-                step,
-                rank_counts[model.start : model.end].numpy(),
-                model_role=model.role,
-                model_name=model.name,
-            )
+    for controller, expected_step in ((compatibility, 0), (explicit, 1)):
+        controller.state = SimpleNamespace(expert_rearrangement_step=expected_step)
+        stats = ExpertLoadStats(
+            controller.reporting_config,
+            [0, 1],
+            4,
+            {"dp_rank": 0},
+            torch.device("cuda"),
+            expert_counts=[4, 4],
+            slot_owners=[np.array([0, 0, 1, 1])] * 2,
+            ep_group_size=2,
+            compatibility_mode=controller.compatibility_reporting,
+        )
+        stats.ep_group = SimpleNamespace(
+            world_size=2, rank_in_group=0, device_group=object()
+        )
+        stats.active = True
+        stats.counts.copy_(
+            torch.tensor([[10, 20, 30, 10], [0, 10, 20, 30]], device="cuda")
+        )
 
-    monkeypatch.setattr(legacy, "_stage_rank_summary", log_staged_summary)
-    legacy.report_eplb_step(state, step=1)
-    legacy_lines = [record.getMessage() for record in caplog_vllm.records]
+        def stage_rank_summary(
+            counts, step, *_args, reporter=stats.reporter, **_kwargs
+        ):
+            reporter.log_balancedness(step, counts.cpu().numpy())
 
-    explicit = ExpertLoadReporter()
-    explicit.log_balancedness(1, np.array([[10, 10], [30, 0]]), model_name="target")
-    explicit.log_balancedness(
-        1,
-        np.array([[5, 5]]),
-        model_role="draft",
-        model_name="draft",
-    )
-    explicit_lines = [
-        record.getMessage() for record in caplog_vllm.records[len(legacy_lines) :]
+        stats.reporter._stage_rank_summary = stage_rank_summary
+        runner = SimpleNamespace(
+            eplb=controller, expert_load_stats=ExpertLoadStatsGroup([stats])
+        )
+        runner.expert_load_stats.begin_step(
+            1, report_step=controller.compatibility_step
+        )
+        finish_eplb_step(runner)
+        stats.close()
+
+    lines = [record.getMessage() for record in caplog_vllm.records]
+    assert lines == [
+        (
+            "Expert balancedness [target:unknown] step=0 "
+            "min/mean/max=0.6000/0.7375/0.8750"
+        ),
+        (
+            "Expert balancedness [target:unknown] step=1 "
+            "min/mean/max=0.6000/0.7375/0.8750"
+        ),
     ]
-
-    assert (
-        legacy_lines
-        == explicit_lines
-        == [
-            (
-                "Expert balancedness [target:target] step=1 "
-                "min/mean/max=0.5000/0.7500/1.0000"
-            ),
-            (
-                "Expert balancedness [draft:draft] step=1 "
-                "min/mean/max=1.0000/1.0000/1.0000"
-            ),
-        ]
-    )
 
 
 @pytest.mark.parametrize("suppressed", [False, True])
@@ -783,7 +774,7 @@ def test_suppressed_controller_clears_pass_once_and_honors_skip():
     assert not model_state.current.any()
 
 
-def test_legacy_ft_mode_keeps_policy_recording_enabled():
+def test_compatibility_mode_is_resolved_from_omitted_config():
     parallel_config = ParallelConfig(
         enable_fault_tolerance=True,
         enable_expert_parallel=True,
@@ -793,20 +784,27 @@ def test_legacy_ft_mode_keeps_policy_recording_enabled():
     )
     controller = EPLBController(parallel_config, torch.device("cpu"))
 
-    assert controller.legacy_policy_recording
+    assert controller.compatibility_reporting
     assert not controller.stats_enabled
+    assert controller.reporting_config is not None
+    assert controller.reporting_config.enabled
 
-    eplb_disabled = EPLBController(
+    explicitly_disabled = EPLBController(
         ParallelConfig(
             enable_fault_tolerance=True,
+            enable_expert_parallel=True,
+            enable_eplb=True,
+            tensor_parallel_size=2,
             eplb_config=EPLBConfig(log_balancedness=True),
         ),
         torch.device("cpu"),
+        ExpertLoadStatsConfig(enabled=False),
     )
-    assert not eplb_disabled.legacy_policy_recording
+    assert not explicitly_disabled.compatibility_reporting
+    assert not explicitly_disabled.stats_enabled
 
 
-def test_legacy_reporting_does_not_commit_outside_policy_window():
+def test_compatibility_reporting_does_not_commit_outside_policy_window():
     parallel_config = ParallelConfig(
         enable_expert_parallel=True,
         enable_eplb=True,
@@ -825,15 +823,16 @@ def test_legacy_reporting_does_not_commit_outside_policy_window():
     controller.prepare_load(owner)
     assert controller.state is not None
     controller.state.expert_rearrangement_step_interval = 10
-    assert controller.state._should_record_current_step(log_stats=True)
-    assert not controller.state._should_record_current_step(log_stats=False)
+    controller.state.should_record_tensor = torch.tensor(False)
+    controller.stats_recording = True
+    controller.state._update_layer_should_record(stats_record=True)
 
-    policy_record = controller._should_record_policy_sample(
+    assert controller.state.should_record_tensor.item()
+    assert not controller.state._should_record_current_step()
+    assert not controller._should_record_policy_sample(
         skip_eplb=False, skip_policy_recording=False
     )
-    row = controller.state.commit_load_step(
-        policy_record=policy_record, stats_trace=False
-    )
+    row = controller.state.commit_load_step(policy_record=False, stats_trace=False)
 
     assert row is None
     assert not controller.state.expert_load_state._policy_claims
@@ -842,42 +841,7 @@ def test_legacy_reporting_does_not_commit_outside_policy_window():
     assert not history.any()
 
 
-def test_legacy_fallback_does_not_commit_policy_history(monkeypatch):
-    import vllm.distributed.eplb.eplb_state as eplb_state_module
-    import vllm.v1.worker.expert_load_stats as stats_module
-
-    parallel_config = ParallelConfig(
-        enable_expert_parallel=True,
-        enable_eplb=True,
-        tensor_parallel_size=2,
-        eplb_config=EPLBConfig(
-            rebalance=True,
-            window_size=2,
-            step_interval=10,
-            log_balancedness=True,
-            log_balancedness_interval=1,
-        ),
-    )
-    owner = ExpertLoadState(torch.device("cpu"), history_size=2, policy_window_size=2)
-    model_state = owner.add_model(num_layers=1, active_width=2)
-    ep_group = SimpleNamespace(device_group=object())
-    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: ep_group)
-    monkeypatch.setattr(
-        stats_module, "get_ep_group", lambda: SimpleNamespace(world_size=1)
-    )
-    controller = EPLBController(parallel_config, torch.device("cpu"))
-    controller.prepare_load(owner)
-    assert controller.state is not None
-    controller._has_registered_models = True
-    controller.state.expert_rearrangement_step_interval = 10
-
-    controller.step()
-
-    assert not model_state.history.any()
-    assert not controller.state.expert_load_state._policy_claims
-
-
-def test_legacy_summary_cadence_uses_preincrement_eplb_step():
+def test_compatibility_report_cadence_uses_eplb_step():
     parallel_config = ParallelConfig(
         enable_expert_parallel=True,
         enable_eplb=True,
@@ -892,23 +856,37 @@ def test_legacy_summary_cadence_uses_preincrement_eplb_step():
     controller = EPLBController(parallel_config, torch.device("cpu"))
     controller.prepare_load(owner)
     assert controller.state is not None
+    assert controller.reporting_config is not None
+    tracker = ExpertLoadStats(
+        controller.reporting_config,
+        [0],
+        2,
+        {"dp_rank": 0},
+        torch.device("cpu"),
+        compatibility_mode=True,
+    )
+    tracker.active = True
 
     controller.state.expert_rearrangement_step = 0
-    assert controller._legacy_summary_due()
-    assert not controller.state._should_record_current_step()
-    controller.state.should_record_tensor = torch.zeros((), dtype=torch.bool)
-    controller.state._update_layer_should_record(log_stats=True)
-    assert controller.state.should_record_tensor.item()
+    tracker.begin_step(1, report_step=controller.compatibility_step)
+    assert tracker.recording_enabled
+    assert tracker.report_step == 0
+    tracker.discard_step()
 
     controller.state.expert_rearrangement_step = 1
-    assert not controller._legacy_summary_due()
-    controller.state._update_layer_should_record(log_stats=True)
-    assert not controller.state.should_record_tensor.item()
+    tracker.begin_step(1, report_step=controller.compatibility_step)
+    assert not tracker.recording_enabled
+    assert tracker.report_step == 1
+    tracker.discard_step()
+
     controller.state.expert_rearrangement_step = 3
-    assert controller._legacy_summary_due()
+    tracker.begin_step(1, report_step=controller.compatibility_step)
+    assert tracker.recording_enabled
+    assert tracker.report_step == 3
+    tracker.discard_step()
 
 
-def test_policy_lead_in_does_not_trigger_legacy_summary():
+def test_policy_lead_in_keeps_policy_and_reporting_cadence_separate():
     parallel_config = ParallelConfig(
         enable_expert_parallel=True,
         enable_eplb=True,
@@ -924,14 +902,26 @@ def test_policy_lead_in_does_not_trigger_legacy_summary():
     controller = EPLBController(parallel_config, torch.device("cpu"))
     controller.prepare_load(owner)
     assert controller.state is not None
+    assert controller.reporting_config is not None
     controller.state.expert_rearrangement_step = 8
     controller.state.expert_rearrangement_step_interval = 10
+    tracker = ExpertLoadStats(
+        controller.reporting_config,
+        [0],
+        2,
+        {"dp_rank": 0},
+        torch.device("cpu"),
+        compatibility_mode=True,
+    )
+    tracker.active = True
+    tracker.begin_step(1, report_step=controller.compatibility_step)
 
-    assert not controller._legacy_summary_due()
-    assert controller.state._should_record_current_step(log_stats=True)
+    assert controller.state._should_record_current_step()
+    assert not tracker.recording_enabled
+    tracker.discard_step()
 
 
-def test_legacy_reports_sample_separate_preincrement_steps():
+def test_stats_tracker_accepts_preincrement_eplb_report_step():
     parallel_config = ParallelConfig(
         enable_expert_parallel=True,
         enable_eplb=True,
@@ -946,45 +936,29 @@ def test_legacy_reports_sample_separate_preincrement_steps():
     model_state = load_state.add_model(1, 2)
     controller = EPLBController(parallel_config, torch.device("cpu"))
     controller.prepare_load(load_state)
-    controller._has_registered_models = True
-
-    class StepState:
-        expert_rearrangement_step = 0
-        expert_rearrangement_step_interval = 100
-
-        def _should_log_stats_current_step(self):
-            return self.expert_rearrangement_step % 3 == 0
-
-        def _should_record_current_step(self, log_stats=False):
-            return log_stats and self._should_log_stats_current_step()
-
-        def commit_load_step(self, **_kwargs):
-            return None
-
-        def step(self, is_dummy, _is_profile, *, clear_load_state=False, **_kwargs):
-            if clear_load_state and not is_dummy:
-                load_state.clear_current()
-            self.expert_rearrangement_step += 1
-
-    state = StepState()
-    controller.state = state
-    reports = []
-    controller.legacy_stats_reporter = Mock(
-        report_eplb_step=lambda _state, step: reports.append(
-            (step, model_state.current.clone())
-        )
+    assert controller.reporting_config is not None
+    stats = ExpertLoadStats(
+        controller.reporting_config,
+        [0],
+        2,
+        {"dp_rank": 0},
+        torch.device("cpu"),
+        shared_counts=[model_state.current[0]],
+        shared_load_buffer=model_state.current,
+        load_state=load_state,
+        eplb_shared_load_buffer=True,
+        compatibility_mode=True,
     )
-    runner = SimpleNamespace(eplb=controller, expert_load_stats=None)
+    stats.active = True
+    controller.state = SimpleNamespace(expert_rearrangement_step=0)
+    stats.begin_step(1, report_step=controller.compatibility_step)
+    assert stats.report_step == 0
+    stats.discard_step()
 
-    for values in ([8, 0], [0, 8], [0, 8], [0, 8]):
-        if controller._legacy_summary_due():
-            model_state.current.copy_(torch.tensor([values]))
-        finish_eplb_step(runner)
-
-    assert [step for step, _counts in reports] == [0, 3]
-    torch.testing.assert_close(reports[0][1], torch.tensor([[8, 0]], dtype=torch.int32))
-    torch.testing.assert_close(reports[1][1], torch.tensor([[0, 8]], dtype=torch.int32))
-    assert not model_state.current.any()
+    controller.state.expert_rearrangement_step = 3
+    stats.begin_step(1, report_step=controller.compatibility_step)
+    assert stats.report_step == 3
+    stats.discard_step()
 
 
 def test_singleton_static_owner_map_needs_no_collective(monkeypatch):
@@ -1143,6 +1117,40 @@ def test_dummy_eplb_step_clears_load_pass_once(monkeypatch):
     torch.testing.assert_close(
         model_state.current, torch.full_like(model_state.current, 7)
     )
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_no_forward_skips_only_compatibility_reports(explicit):
+    from vllm.v1.worker.gpu.eplb_utils import finish_eplb_step_no_forward
+
+    parallel_config = ParallelConfig(
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        tensor_parallel_size=2,
+        eplb_config=EPLBConfig(log_balancedness=True, log_balancedness_interval=1),
+    )
+    stats_config = (
+        ExpertLoadStatsConfig(enabled=True, log_interval=1) if explicit else None
+    )
+    controller = EPLBController(parallel_config, torch.device("cpu"), stats_config)
+    controller.state = SimpleNamespace(expert_rearrangement_step=0)
+    stats = Mock()
+    runner = SimpleNamespace(eplb=controller, expert_load_stats=stats)
+
+    finish_eplb_step_no_forward(runner)
+    finish_eplb_step_no_forward(runner)
+
+    if explicit:
+        assert stats.finish_step.call_count == 2
+        stats.discard_step.assert_not_called()
+    else:
+        assert stats.discard_step.call_count == 2
+        stats.finish_step.assert_not_called()
+
+    stats.reset_mock()
+    finish_eplb_step(runner, is_dummy=True, stats_scheduler_step=True)
+    stats.finish_step.assert_called_once()
+    stats.discard_step.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1374,9 +1382,6 @@ def test_aiter_eplb_state_registers_summary_at_singleton_ep(monkeypatch):
         moe_layer_idx=0,
         expert_load_window=model_state.history,
         expert_load_window_buffer=model_state.history_buffer,
-        physical_slot_owners=torch.tensor([0, 0]),
-        map_generations=[0],
-        map_snapshots=[{0: (0, 1)}],
     )
 
     class AiterExperts(torch.nn.Module):
@@ -1422,13 +1427,27 @@ def test_aiter_eplb_state_registers_summary_at_singleton_ep(monkeypatch):
             pipeline_parallel_size=1,
             is_moe_model=True,
             data_parallel_rank=0,
-            all2all_backend="deepep_low_latency",
+            all2all_backend="passthrough",
             eplb_config=SimpleNamespace(window_size=2),
         ),
-        model_config=SimpleNamespace(model="aiter-test", get_num_experts=lambda: 4),
+        model_config=SimpleNamespace(
+            model="aiter-test",
+            get_num_experts=lambda: 4,
+            compile_factors=lambda: {},
+        ),
         lora_config=None,
     )
-    stats = ExpertLoadStats.create(config, model, device, load_state_owner=owner)
+    map_metadata = ExpertLoadStatsMetadata(snapshot_capacity=0)
+    map_metadata.register_model(
+        hash_config_cached(config.model_config), None, 1, 2, 1, 2
+    )
+    stats = ExpertLoadStats.create(
+        config,
+        model,
+        device,
+        load_state_owner=owner,
+        map_metadata_owner=map_metadata,
+    )
     assert stats.shared_counts == [layer_state.expert_load_view]
     assert stats.reporter.slot_owners[0].tolist() == [0, 0]
     assert stats.ep_group.world_size == 1
@@ -1440,6 +1459,7 @@ def test_aiter_eplb_state_registers_summary_at_singleton_ep(monkeypatch):
         model,
         device,
         load_state_owner=owner,
+        map_metadata_owner=map_metadata,
         _registration_layout_agreed=True,
     )
     assert new_stats is not None
@@ -1497,9 +1517,6 @@ def test_aiter_eplb_state_registers_trace_history(monkeypatch, tmp_path):
         moe_layer_idx=0,
         expert_load_window=model_state.history,
         expert_load_window_buffer=model_state.history_buffer,
-        physical_slot_owners=torch.tensor([0, 0], device=device),
-        map_generations=[0],
-        map_snapshots=[{0: (0, 1)}],
     )
 
     class AiterExperts(torch.nn.Module):
@@ -1546,10 +1563,24 @@ def test_aiter_eplb_state_registers_trace_history(monkeypatch, tmp_path):
             all2all_backend="deepep_low_latency",
             eplb_config=SimpleNamespace(window_size=2),
         ),
-        model_config=SimpleNamespace(model="aiter-test", get_num_experts=lambda: 4),
+        model_config=SimpleNamespace(
+            model="aiter-test",
+            get_num_experts=lambda: 4,
+            compile_factors=lambda: {},
+        ),
         lora_config=None,
     )
-    stats = ExpertLoadStats.create(config, model, device, load_state_owner=owner)
+    map_metadata = ExpertLoadStatsMetadata(snapshot_capacity=3)
+    map_metadata.register_model(
+        hash_config_cached(config.model_config), [[0, 1]], 1, 2, 1, 2
+    )
+    stats = ExpertLoadStats.create(
+        config,
+        model,
+        device,
+        load_state_owner=owner,
+        map_metadata_owner=map_metadata,
+    )
     assert stats.shared_trace_history is model_state.history_buffer
     assert stats.trace_history is model_state.history_buffer
     assert stats.reporter.slot_owners[0].tolist() == [0, 0]

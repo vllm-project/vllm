@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Hashable, Sequence
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
@@ -25,6 +25,7 @@ from vllm.config.expert_load import (
     ExpertLoadStatsConfig,
     resolve_expert_load_stats_mode,
 )
+from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_ep_group, get_pp_group, get_tp_group
 from vllm.distributed.expert_load import (
     ExpertLoadLayer,
@@ -120,6 +121,91 @@ _MAX_PENDING_DROP_GENERATIONS_PER_LAYER = 2
 _MapSnapshot = dict[int, tuple[int, ...]]
 _MapSnapshots = _MapSnapshot | list[_MapSnapshot]
 _MapState = tuple[list[int] | None, int, _MapSnapshots]
+
+
+@dataclass
+class _ExpertLoadModelMetadata:
+    physical_slot_owners: tuple[int, ...] | None
+    map_generations: list[int] | None
+    map_snapshots: list[_MapSnapshot] | None
+    snapshot_capacity: int
+
+
+class ExpertLoadStatsMetadata:
+    """Stats-owned placement metadata published by EPLB after map commits."""
+
+    def __init__(self, snapshot_capacity: int):
+        self.snapshot_capacity = snapshot_capacity
+        self.models: dict[Hashable, _ExpertLoadModelMetadata] = {}
+
+    def register_model(
+        self,
+        model_key: Hashable,
+        initial_maps: Sequence[Sequence[int]] | None,
+        ep_size: int,
+        local_slots: int,
+        num_layers: int,
+        num_physical_experts: int,
+    ) -> None:
+        owners = None
+        if local_slots * ep_size == num_physical_experts:
+            owners = tuple(rank for rank in range(ep_size) for _ in range(local_slots))
+        generations = [0] * num_layers if self.snapshot_capacity > 1 else None
+        if generations is not None:
+            assert initial_maps is not None and len(initial_maps) == num_layers
+            snapshots = [{0: tuple(mapping)} for mapping in initial_maps]
+        else:
+            snapshots = None
+        self.models[model_key] = _ExpertLoadModelMetadata(
+            owners, generations, snapshots, self.snapshot_capacity
+        )
+
+    def commit_layer(
+        self, model_key: Hashable, layer: int, physical_to_logical: Sequence[int]
+    ) -> None:
+        model = self.models.get(model_key)
+        if (
+            model is None
+            or model.map_generations is None
+            or model.map_snapshots is None
+        ):
+            return
+        generation = model.map_generations[layer] + 1
+        model.map_generations[layer] = generation
+        snapshots = model.map_snapshots[layer]
+        snapshots[generation] = tuple(physical_to_logical)
+        while len(snapshots) > model.snapshot_capacity:
+            del snapshots[min(snapshots)]
+
+    def commit_model(
+        self, model_key: Hashable, physical_to_logical: Sequence[Sequence[int]]
+    ) -> None:
+        for layer, mapping in enumerate(physical_to_logical):
+            self.commit_layer(model_key, layer, mapping)
+
+    def reset_model(
+        self,
+        model_key: Hashable,
+        physical_to_logical: torch.Tensor,
+        ep_size: int,
+        local_slots: int,
+    ) -> None:
+        initial_maps = (
+            physical_to_logical.detach().cpu().tolist()
+            if self.snapshot_capacity > 1
+            else None
+        )
+        self.register_model(
+            model_key,
+            initial_maps,
+            ep_size,
+            local_slots,
+            physical_to_logical.shape[0],
+            physical_to_logical.shape[1],
+        )
+
+    def get_model(self, model_key: Hashable) -> _ExpertLoadModelMetadata | None:
+        return self.models.get(model_key)
 
 
 def _trace_window_steps(
@@ -698,113 +784,12 @@ class ExpertLoadReporter:
         self._summary_slots: list[_SummaryLogSlot] = []
         self._retired_summary_slots: list[_SummaryLogSlot] = []
         self._summary_slot_key: tuple[Any, ...] | None = None
-        self._legacy_layout_key: tuple[Any, ...] | None = None
-        self._legacy_counts: torch.Tensor | None = None
-        self._legacy_owners: list[np.ndarray] = []
-        self._legacy_owner_sources: tuple[Any, ...] = ()
-        self._legacy_models: list[_SummaryLogModel] = []
         if config is not None and config.trace_output_dir:
             assert ranks is not None
             rank_suffix = "-".join(f"{key}{value}" for key, value in ranks.items())
             self.path = Path(config.trace_output_dir) / (
                 f"expert-load-{rank_suffix}-{uuid4().hex}.jsonl"
             )
-
-    def report_eplb_step(self, eplb_state: Any, step: int) -> None:
-        interval = eplb_state.parallel_config.eplb_config.log_balancedness_interval
-        if step % interval:
-            return
-        ep_group = get_ep_group()
-        model_states = list(eplb_state.model_states.values())
-        if not model_states:
-            return
-        layout_key = []
-        total_layers = 0
-        max_experts = 0
-        device = None
-        dtype = None
-        for model_state in model_states:
-            load_pass = model_state.expert_load_pass
-            owners = model_state.physical_slot_owners
-            if owners is None:
-                local_slots = model_state.model.num_local_physical_experts
-                if local_slots * ep_group.world_size != load_pass.shape[-1]:
-                    logger.warning_once(
-                        "Skipping legacy expert-load summary because EPLB did not "
-                        "expose physical slot ownership for model %s.",
-                        model_state.model_name,
-                    )
-                    return
-                owner_layout = ("linear", local_slots, ep_group.world_size)
-            else:
-                owner_layout = owners
-            if owners is not None and len(owners) != load_pass.shape[-1]:
-                logger.warning_once(
-                    "Skipping legacy expert-load summary because the EPLB owner map "
-                    "does not match model %s physical slots.",
-                    model_state.model_name,
-                )
-                return
-            total_layers += load_pass.shape[0]
-            max_experts = max(max_experts, load_pass.shape[1])
-            model_name = model_state.model_name
-            layout_key.append(
-                (model_name, tuple(load_pass.shape), owner_layout, load_pass.dtype)
-            )
-            device = load_pass.device
-            dtype = load_pass.dtype
-        assert device is not None and dtype is not None
-        key = tuple(layout_key)
-        if key != self._legacy_layout_key:
-            self._legacy_counts = torch.zeros(
-                (total_layers, max_experts), dtype=dtype, device=device
-            )
-            self._legacy_layout_key = key
-            self._legacy_owner_sources = tuple(
-                model_state.physical_slot_owners for model_state in model_states
-            )
-            self._legacy_owners = []
-            self._legacy_models = []
-            layer_start = 0
-            for model_state, owner_source in zip(
-                model_states, self._legacy_owner_sources
-            ):
-                load_pass = model_state.expert_load_pass
-                owners = (
-                    np.repeat(
-                        np.arange(ep_group.world_size),
-                        model_state.model.num_local_physical_experts,
-                    )
-                    if owner_source is None
-                    else np.asarray(owner_source, dtype=np.int64)
-                )
-                self._legacy_owners.extend([owners] * load_pass.shape[0])
-                layer_end = layer_start + load_pass.shape[0]
-                model_name = model_state.model_name
-                self._legacy_models.append(
-                    _SummaryLogModel(
-                        "draft" if model_name.endswith(" (draft)") else "target",
-                        model_name.removesuffix(" (draft)"),
-                        layer_start,
-                        layer_end,
-                    )
-                )
-                layer_start = layer_end
-        assert self._legacy_counts is not None
-        self._legacy_counts.zero_()
-        row = 0
-        for model_state in model_states:
-            load_pass = model_state.expert_load_pass
-            self._legacy_counts[
-                row : row + load_pass.shape[0], : load_pass.shape[1]
-            ].copy_(load_pass)
-            row += load_pass.shape[0]
-        rank_counts = self._aggregate_rank_counts(
-            self._legacy_counts, self._legacy_owners, ep_group.world_size
-        )
-        self._stage_rank_summary(
-            rank_counts, step, ep_group, self._legacy_models, already_reduced=False
-        )
 
     def _aggregate_rank_counts(
         self,
@@ -962,13 +947,6 @@ class ExpertLoadReporter:
                 return False
         self._retired_summary_slots.clear()
         return True
-
-    def reset(self) -> None:
-        self._legacy_layout_key = None
-        self._legacy_counts = None
-        self._legacy_owner_sources = ()
-        self._legacy_owners = []
-        self._legacy_models = []
 
     def consume(
         self,
@@ -1235,6 +1213,32 @@ class ExpertLoadStats:
     """
 
     @staticmethod
+    def create_metadata_owner(
+        vllm_config: VllmConfig,
+    ) -> ExpertLoadStatsMetadata | None:
+        parallel = vllm_config.parallel_config
+        stats_config = vllm_config.expert_load_stats_config
+        mode = resolve_expert_load_stats_mode(
+            stats_config,
+            (
+                parallel.eplb_config.log_balancedness
+                if stats_config is None and parallel.enable_eplb
+                else False
+            ),
+            eplb_enabled=parallel.enable_eplb,
+        )
+        if mode == "disabled":
+            return None
+        snapshot_capacity = 0
+        if (
+            stats_config is not None
+            and stats_config.enabled
+            and stats_config.trace_output_dir
+        ):
+            snapshot_capacity = min(3, max(1, stats_config.window_size + 1))
+        return ExpertLoadStatsMetadata(snapshot_capacity)
+
+    @staticmethod
     def create_state_owner(
         vllm_config: VllmConfig, device: torch.device
     ) -> ExpertLoadState | None:
@@ -1276,15 +1280,18 @@ class ExpertLoadStats:
         attempts = torch.tensor([int(attempted)], dtype=torch.int32, device=device)
         torch.distributed.all_reduce(attempts, group=ep_group.device_group)
         if attempts.item() not in (0, ep_group.world_size):
-            raise RuntimeError(
-                f"EP ranks disagree whether to register {model_role} expert-load stats"
+            logger.warning_once(
+                "Skipping %s expert-load stats because EP ranks disagree whether "
+                "registration was attempted",
+                model_role,
             )
+            return False
         return attempts.item() == ep_group.world_size
 
     @staticmethod
     def agree_registration_result(
         stats: ExpertLoadStats | None,
-        error: ValueError | None,
+        error: Exception | None,
         device: torch.device,
         model_role: str,
         *,
@@ -1315,10 +1322,17 @@ class ExpertLoadStats:
         if registered not in (0, ep_group.world_size):
             if stats is not None:
                 stats.close()
-            raise RuntimeError(
-                f"EP ranks disagree whether {model_role} expert-load stats "
-                "registered successfully"
+            if required:
+                raise RuntimeError(
+                    f"EP ranks disagree whether {model_role} expert-load stats "
+                    "registered successfully"
+                )
+            logger.warning_once(
+                "Skipping %s expert-load stats because EP ranks disagreed on "
+                "registration success",
+                model_role,
             )
+            return None
         return stats
 
     @staticmethod
@@ -1370,7 +1384,6 @@ class ExpertLoadStats:
                     physical_to_global = _resolved_static_physical_to_global(manager)
                 except Exception as exc:
                     map_error = type(exc).__qualname__
-            owner_tensor = getattr(layer_state, "physical_slot_owners", None)
             shared_view = getattr(layer_state, "expert_load_view", None)
             load_buffer = getattr(layer_state, "expert_load_buffer", None)
             layer_index = getattr(layer_state, "moe_layer_idx", None)
@@ -1383,7 +1396,7 @@ class ExpertLoadStats:
                 or shared_view.data_ptr() != load_buffer[layer_index].data_ptr()
             ):
                 raise ValueError("EPLB load view is not backed by its shared buffer")
-            if owner_tensor is not None:
+            if shared_view is not None:
                 owner_operation = "shared"
             elif type(module).__name__ == "DeepGemmMegaMoEExperts":
                 owner_operation = "mega_moe"
@@ -1430,16 +1443,18 @@ class ExpertLoadStats:
                         _expert_load_trace_buffer(module), trace_buffer_aliases
                     ),
                     shape(_expert_load_trace_buffer(module)),
-                    shape(owner_tensor),
-                    dtype(owner_tensor),
                 )
             )
         return module_types, tuple(signature)
 
     @classmethod
     def agree_registration_layout(
-        cls, model: torch.nn.Module | None, model_role: str
-    ) -> None:
+        cls,
+        model: torch.nn.Module | None,
+        model_role: str,
+        *,
+        required: bool = True,
+    ) -> bool:
         ep_group = get_ep_group()
         try:
             signature = (
@@ -1456,9 +1471,16 @@ class ExpertLoadStats:
             or signature[:1] == ("registration_error",)
             or any(item != signatures[0] for item in signatures)
         ):
-            raise RuntimeError(
+            message = (
                 f"EP ranks have different {model_role} expert-load registration layouts"
             )
+            if required:
+                raise RuntimeError(message)
+            logger.warning_once(
+                "Skipping %s expert-load stats: %s", model_role, message
+            )
+            return False
+        return True
 
     @classmethod
     def create_optional(
@@ -1472,6 +1494,9 @@ class ExpertLoadStats:
         model_role: str,
         load_state_owner: ExpertLoadState | None = None,
         summary_job_owner: _SummaryJobOwner | None = None,
+        config_override: ExpertLoadStatsConfig | None = None,
+        compatibility_mode: bool = False,
+        map_metadata_owner: ExpertLoadStatsMetadata | None = None,
     ) -> ExpertLoadStats | None:
         if not enabled:
             return None
@@ -1485,7 +1510,7 @@ class ExpertLoadStats:
             ),
             eplb_enabled=parallel.enable_eplb,
         )
-        if mode != "explicit":
+        if mode != "explicit" and not (mode == "legacy" and compatibility_mode):
             return None
         if (
             model_role == "target"
@@ -1497,7 +1522,8 @@ class ExpertLoadStats:
             return None
         if not cls.agree_optional_registration_attempt(attempted, device, model_role):
             return None
-        cls.agree_registration_layout(model, model_role)
+        if not cls.agree_registration_layout(model, model_role, required=False):
+            return None
         stats = None
         error = None
         try:
@@ -1508,11 +1534,20 @@ class ExpertLoadStats:
                 model_role=model_role,
                 load_state_owner=load_state_owner,
                 summary_job_owner=summary_job_owner,
+                config_override=config_override,
+                compatibility_mode=compatibility_mode,
+                map_metadata_owner=map_metadata_owner,
                 _registration_layout_agreed=True,
             )
-        except ValueError as exc:
+        except Exception as exc:
             error = exc
-        return cls.agree_registration_result(stats, error, device, model_role)
+        return cls.agree_registration_result(
+            stats,
+            error,
+            device,
+            model_role,
+            required=False,
+        )
 
     @classmethod
     def create(
@@ -1524,6 +1559,9 @@ class ExpertLoadStats:
         model_role: str = "target",
         load_state_owner: ExpertLoadState | None = None,
         summary_job_owner: _SummaryJobOwner | None = None,
+        config_override: ExpertLoadStatsConfig | None = None,
+        compatibility_mode: bool = False,
+        map_metadata_owner: ExpertLoadStatsMetadata | None = None,
         _registration_layout_agreed: bool = False,
     ) -> ExpertLoadStats | None:
         stats_config = vllm_config.expert_load_stats_config
@@ -1537,7 +1575,7 @@ class ExpertLoadStats:
             ),
             eplb_enabled=parallel.enable_eplb,
         )
-        if mode != "explicit":
+        if mode != "explicit" and not (mode == "legacy" and compatibility_mode):
             return None
         if (
             model_role == "target"
@@ -1558,10 +1596,17 @@ class ExpertLoadStats:
                 model_role=model_role,
                 load_state_owner=load_state_owner,
                 summary_job_owner=summary_job_owner,
+                config_override=config_override,
+                compatibility_mode=compatibility_mode,
+                map_metadata_owner=map_metadata_owner,
                 _registration_layout_agreed=_registration_layout_agreed,
             )
 
-        cls.agree_registration_layout(model, model_role)
+        required_registration = mode == "explicit"
+        if not cls.agree_registration_layout(
+            model, model_role, required=required_registration
+        ):
+            return None
         stats = None
         error = None
         try:
@@ -1572,6 +1617,9 @@ class ExpertLoadStats:
                 model_role=model_role,
                 load_state_owner=load_state_owner,
                 summary_job_owner=summary_job_owner,
+                config_override=config_override,
+                compatibility_mode=compatibility_mode,
+                map_metadata_owner=map_metadata_owner,
                 _registration_layout_agreed=True,
             )
         except ValueError as exc:
@@ -1581,7 +1629,7 @@ class ExpertLoadStats:
             error,
             device,
             model_role,
-            required=mode == "explicit",
+            required=required_registration,
         )
 
     @classmethod
@@ -1594,15 +1642,15 @@ class ExpertLoadStats:
         model_role: str = "target",
         load_state_owner: ExpertLoadState | None = None,
         summary_job_owner: _SummaryJobOwner | None = None,
+        config_override: ExpertLoadStatsConfig | None = None,
+        compatibility_mode: bool = False,
+        map_metadata_owner: ExpertLoadStatsMetadata | None = None,
         _registration_layout_agreed: bool = False,
     ) -> ExpertLoadStats | None:
-        stats_config = vllm_config.expert_load_stats_config
+        stats_config = config_override or vllm_config.expert_load_stats_config
         parallel = vllm_config.parallel_config
         if stats_config is None or not stats_config.enabled:
             return None
-        unsupported_reason = cls.validate(vllm_config)
-        if unsupported_reason is not None:
-            raise ValueError(unsupported_reason)
         assert stats_config is not None
         config = stats_config
         if not _registration_layout_agreed:
@@ -1618,54 +1666,65 @@ class ExpertLoadStats:
 
         modules = []
         for module in model.modules():
+            layer_state = _expert_load_layer_state(module)
+            has_shared_eplb_load = (
+                layer_state is not None
+                and getattr(layer_state, "expert_load_view", None) is not None
+            )
             if isinstance(module, DeepGemmMegaMoEExperts):
                 tp_size = parallel.tensor_parallel_size
-                if tp_size > 1 and (
-                    not parallel.enable_eplb or module.expert_load_sp_size != tp_size
+                if (
+                    not has_shared_eplb_load
+                    and tp_size > 1
+                    and (
+                        not parallel.enable_eplb
+                        or module.expert_load_sp_size != tp_size
+                    )
                 ):
                     raise ValueError(
                         "MegaMoE expert-load stats require EPLB-backed source "
                         "sharding for TP greater than one"
                     )
-                layer_state = _expert_load_layer_state(module)
-                if vllm_config.parallel_config.enable_eplb and (
-                    layer_state is None or layer_state.expert_load_view is None
-                ):
-                    raise ValueError(
-                        "MegaMoE expert-load stats require active EPLB state"
-                    )
                 modules.append(module)
                 continue
             if _is_aiter_mega_moe_experts(module):
-                layer_state = _expert_load_layer_state(module)
-                if (
-                    not parallel.enable_eplb
-                    or layer_state is None
-                    or getattr(layer_state, "expert_load_view", None) is None
-                ):
+                if not parallel.enable_eplb or not has_shared_eplb_load:
                     raise ValueError(
                         "AITER MegaMoE expert-load stats require active EPLB state"
                     )
                 modules.append(module)
                 continue
-            if isinstance(module, RoutedExpertsCaptureSource):
+            if (
+                isinstance(module, RoutedExpertsCaptureSource)
+                and not has_shared_eplb_load
+            ):
                 raise ValueError("Expert-load stats do not support custom MoE routers")
             if not isinstance(module, MoERunner):
+                if has_shared_eplb_load:
+                    modules.append(module)
                 continue
-            if module._quant_method.is_monolithic or not isinstance(
-                module.router, BaseRouter
+            if not has_shared_eplb_load and (
+                module._quant_method.is_monolithic
+                or not isinstance(module.router, BaseRouter)
             ):
                 reason = (
                     "Expert-load stats require a non-monolithic BaseRouter MoE backend"
                 )
                 raise ValueError(reason)
-            if module.moe_config.sp_size not in (
+            if not has_shared_eplb_load and module.moe_config.sp_size not in (
                 1,
                 vllm_config.parallel_config.tensor_parallel_size,
             ):
                 raise ValueError("Unsupported expert-load sequence-parallel topology")
             modules.append(module)
-        layers = [module.layer_id for module in modules]
+        layers = [
+            getattr(
+                module,
+                "layer_id",
+                getattr(_expert_load_layer_state(module), "moe_layer_idx", index),
+            )
+            for index, module in enumerate(modules)
+        ]
         if len(layers) != len(set(layers)):
             raise ValueError("Expert-load stats require unique target MoE layer IDs")
         if not modules:
@@ -1681,6 +1740,18 @@ class ExpertLoadStats:
             getattr(_expert_load_layer_state(module), "expert_load_view", None)
             for module in modules
         ]
+        has_shared_eplb_load = bool(shared_counts) and all(
+            shared is not None for shared in shared_counts
+        )
+        if compatibility_mode and not has_shared_eplb_load:
+            raise ValueError(
+                "EPLB compatibility reporting requires registered EPLB load views"
+            )
+        unsupported_reason = cls.validate(
+            vllm_config, has_shared_eplb_load=has_shared_eplb_load
+        )
+        if unsupported_reason is not None:
+            raise ValueError(unsupported_reason)
         shared_trace_windows = [_expert_load_trace_buffer(module) for module in modules]
         shared_load_buffer = None
         shared_trace_history = None
@@ -1753,7 +1824,14 @@ class ExpertLoadStats:
             )
             modules = [module for _, module, _ in ordered]
             shared_counts = [shared for _, _, shared in ordered]
-            layers = [module.layer_id for module in modules]
+            layers = [
+                getattr(
+                    module,
+                    "layer_id",
+                    getattr(_expert_load_layer_state(module), "moe_layer_idx", index),
+                )
+                for index, module in enumerate(modules)
+            ]
 
         physical_maps = []
         for module, shared in zip(modules, shared_counts):
@@ -1822,12 +1900,28 @@ class ExpertLoadStats:
             )
         load_state = load_state_owner if eplb_shared_load_buffer else None
         ep_group = get_ep_group()
+        model_config = vllm_config.model_config
+        if model_role == "draft":
+            speculative_config = vllm_config.speculative_config
+            draft_model_config = (
+                speculative_config.draft_model_config
+                if speculative_config is not None
+                else None
+            )
+            if draft_model_config is not None:
+                model_config = draft_model_config
+        model_metadata = (
+            map_metadata_owner.get_model(hash_config_cached(model_config))
+            if map_metadata_owner is not None and model_config is not None
+            else None
+        )
         slot_owners = []
         for module, expert_count, shared in zip(modules, expert_counts, shared_counts):
             layer_state = _expert_load_layer_state(module)
+            layer_idx = getattr(layer_state, "moe_layer_idx", None)
             owner_tensor = (
-                getattr(layer_state, "physical_slot_owners", None)
-                if shared is not None
+                model_metadata.physical_slot_owners
+                if (shared is not None and model_metadata is not None)
                 else None
             )
             if shared is not None and owner_tensor is None:
@@ -1864,7 +1958,7 @@ class ExpertLoadStats:
         # owns a local shard on every TP rank.
         record_load = []
         for module in modules:
-            if tp_rank == 0:
+            if compatibility_mode or tp_rank == 0:
                 record_load.append(True)
             elif isinstance(module, DeepGemmMegaMoEExperts):
                 record_load.append(module.expert_load_sp_size > 1)
@@ -1894,12 +1988,18 @@ class ExpertLoadStats:
             if shared is not None:
                 assert layer_state is not None
                 layer_idx = layer_state.moe_layer_idx
-                generations = getattr(layer_state, "map_generations", None)
-                snapshots = getattr(layer_state, "map_snapshots", None)
+                generations = (
+                    model_metadata.map_generations
+                    if model_metadata is not None
+                    else None
+                )
+                snapshots = (
+                    model_metadata.map_snapshots if model_metadata is not None else None
+                )
                 if config.trace_output_dir and (
                     generations is None or snapshots is None or layer_idx is None
                 ):
-                    raise ValueError("EPLB does not expose physical map generations")
+                    raise ValueError("Stats metadata lacks physical map generations")
                 if generations is None or snapshots is None or layer_idx is None:
                     map_states.append((None, 0, {}))
                     continue
@@ -1931,16 +2031,6 @@ class ExpertLoadStats:
             max(expert_counts),
             shared_load_buffer.shape[1] if shared_load_buffer is not None else 0,
         )
-        model_config = vllm_config.model_config
-        if model_role == "draft":
-            speculative_config = vllm_config.speculative_config
-            draft_model_config = (
-                speculative_config.draft_model_config
-                if speculative_config is not None
-                else None
-            )
-            if draft_model_config is not None:
-                model_config = draft_model_config
         stats = cls(
             config,
             layers,
@@ -1962,6 +2052,7 @@ class ExpertLoadStats:
             shared_count_observers=record_load,
             is_ep_leader=ep_group.rank_in_group == 0,
             summary_job_owner=summary_job_owner,
+            compatibility_mode=compatibility_mode,
         )
         stats.ep_group = ep_group
         stats.vllm_config = vllm_config
@@ -2017,16 +2108,21 @@ class ExpertLoadStats:
         return stats
 
     @staticmethod
-    def validate(vllm_config: VllmConfig) -> str | None:
+    def validate(
+        vllm_config: VllmConfig, *, has_shared_eplb_load: bool = False
+    ) -> str | None:
         parallel = vllm_config.parallel_config
-        if not parallel.enable_expert_parallel:
+        if not has_shared_eplb_load and not parallel.enable_expert_parallel:
             return "Expert-load stats require expert parallelism"
-        if parallel.all2all_backend in {"moonep", "passthrough"}:
+        if not has_shared_eplb_load and parallel.all2all_backend in {
+            "moonep",
+            "passthrough",
+        }:
             return (
                 "Expert-load stats require an all2all backend that supports EPLB; "
                 f"{parallel.all2all_backend!r} is unsupported"
             )
-        if vllm_config.lora_config is not None:
+        if not has_shared_eplb_load and vllm_config.lora_config is not None:
             return "Expert-load stats do not support LoRA"
         return None
 
@@ -2052,8 +2148,10 @@ class ExpertLoadStats:
         shared_count_observers: list[bool] | None = None,
         is_ep_leader: bool = True,
         summary_job_owner: _SummaryJobOwner | None = None,
+        compatibility_mode: bool = False,
     ):
         self.config = config
+        self.compatibility_mode = compatibility_mode
         self.model_role = model_role
         self.vllm_config: VllmConfig | None = None
         self.device = device
@@ -2061,6 +2159,7 @@ class ExpertLoadStats:
         self.recording_enabled = False
         self.step_pending = False
         self.step_dummy = False
+        self.report_step: int | None = None
         self.iteration = 0
         self.first_trace_step = 1
         self.step_map_generations: list[int] = []
@@ -2219,11 +2318,22 @@ class ExpertLoadStats:
             for layer in self.record_layers:
                 layer.recording_enabled = enabled
 
-    def begin_step(self, num_tokens: int, *, is_dummy: bool = False) -> None:
+    def begin_step(
+        self,
+        num_tokens: int,
+        *,
+        is_dummy: bool = False,
+        report_step: int | None = None,
+    ) -> None:
         if not self.active or self.step_pending:
             return
         self.begin(num_tokens)
-        step = self.iteration + 1
+        step = (
+            report_step
+            if self.compatibility_mode and report_step is not None
+            else self.iteration + 1
+        )
+        self.report_step = step if self.compatibility_mode else None
         self._set_recording(self._step_is_eligible(step))
         self.step_pending = True
         self.step_dummy = is_dummy
@@ -2276,7 +2386,9 @@ class ExpertLoadStats:
         defer_report: bool = False,
     ) -> None:
         if self.step_pending:
-            needs_sample = self._needs_sample(self.iteration + 1)
+            report_step = self.report_step
+            step = report_step if report_step is not None else self.iteration + 1
+            needs_sample = self._needs_sample(step)
             is_dummy = self.step_dummy
             if self.shared_load_buffer is None and not self.step_dummy and needs_sample:
                 for index, shared in enumerate(self.shared_counts):
@@ -2299,6 +2411,7 @@ class ExpertLoadStats:
                 history_step=history_step,
                 defer_report=defer_report,
                 is_dummy=is_dummy,
+                report_step=report_step,
             )
 
     def abort_step(self) -> None:
@@ -2315,6 +2428,7 @@ class ExpertLoadStats:
     def _discard_step(self) -> None:
         self.step_pending = False
         self.step_dummy = False
+        self.report_step = None
         self.num_valid_tokens.zero_()
         self._set_recording(False)
         if not self.eplb_shared_load_buffer:
@@ -2411,9 +2525,10 @@ class ExpertLoadStats:
         history_step: int | None = None,
         defer_report: bool = False,
         is_dummy: bool = False,
+        report_step: int | None = None,
     ) -> None:
         self.iteration += 1
-        step = self.iteration
+        step = report_step if report_step is not None else self.iteration
         if (
             self.load_state is not None
             and self.load_state.trace_window_size
@@ -2434,6 +2549,7 @@ class ExpertLoadStats:
                     for shared in self.shared_counts:
                         if shared is not None:
                             shared.zero_()
+            self.report_step = None
             return
 
         owner_history_row = None
@@ -2477,6 +2593,7 @@ class ExpertLoadStats:
         if self.load_state is not None and not self.eplb_shared_load_buffer:
             self.load_state.clear_current()
         self.num_valid_tokens.zero_()
+        self.report_step = None
         if trace:
             self.trace_step_generations[step] = self.step_map_generations
             first_retained_step = max(1, step - self.config.window_size + 1)
@@ -3010,9 +3127,15 @@ class ExpertLoadStatsGroup:
     def recording_enabled(self) -> bool:
         return any(tracker.recording_enabled for tracker in self.trackers)
 
-    def begin_step(self, num_tokens: int, *, is_dummy: bool = False) -> None:
+    def begin_step(
+        self,
+        num_tokens: int,
+        *,
+        is_dummy: bool = False,
+        report_step: int | None = None,
+    ) -> None:
         for tracker in self.trackers:
-            tracker.begin_step(num_tokens, is_dummy=is_dummy)
+            tracker.begin_step(num_tokens, is_dummy=is_dummy, report_step=report_step)
 
     def set_valid_tokens(self, num_tokens: int) -> None:
         for tracker in self.trackers:

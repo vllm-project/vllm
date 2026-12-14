@@ -14,6 +14,7 @@ from vllm.config.expert_load import (
     ExpertLoadStatsConfig,
     resolve_expert_load_stats_mode,
 )
+from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.distributed.expert_load import ExpertLoadState
 from vllm.logger import init_logger
@@ -59,6 +60,7 @@ def finish_eplb_step(
     skip_counter_clear: bool = False,
     stats_scheduler_step: bool = False,
     advance_eplb: bool = True,
+    skip_compatibility_reporting: bool = False,
 ) -> None:
     stats = getattr(model_runner, "expert_load_stats", None)
     eplb = model_runner.eplb
@@ -76,10 +78,13 @@ def finish_eplb_step(
         eplb.finish_load_step()
         return
     if stats is not None and (not is_dummy or stats_scheduler_step):
-        stats.finish_step(
-            clear_shared=skip_eplb,
-            history_step=history_step,
-        )
+        if skip_compatibility_reporting and eplb.compatibility_reporting:
+            stats.discard_step()
+        else:
+            stats.finish_step(
+                clear_shared=skip_eplb,
+                history_step=history_step,
+            )
     if skip_eplb:
         eplb.finish_load_step()
         return
@@ -95,6 +100,7 @@ def finish_eplb_step_no_forward(model_runner: Any) -> None:
         skip_policy_recording=True,
         skip_counter_clear=True,
         advance_eplb=False,
+        skip_compatibility_reporting=True,
     )
 
 
@@ -161,7 +167,6 @@ class EPLBController:
         parallel_config: Any,
         device: torch.device,
         stats_config: ExpertLoadStatsConfig | None = None,
-        summary_job_owner: Any | None = None,
     ):
         self.parallel_config = parallel_config
         self.device = device
@@ -180,14 +185,13 @@ class EPLBController:
             ),
             eplb_enabled=parallel_config.enable_eplb,
         )
-        self.legacy_policy_recording = stats_mode == "legacy"
+        self.compatibility_reporting = stats_mode == "legacy"
         self.stats_enabled = stats_mode == "explicit"
-        self.legacy_stats_reporter: Any | None = None
-        if self.legacy_policy_recording:
-            from vllm.v1.worker.expert_load_stats import ExpertLoadReporter
-
-            self.legacy_stats_reporter = ExpertLoadReporter(
-                summary_job_owner=summary_job_owner
+        self.reporting_config = stats_config
+        if self.compatibility_reporting:
+            self.reporting_config = ExpertLoadStatsConfig(
+                enabled=True,
+                log_interval=parallel_config.eplb_config.log_balancedness_interval,
             )
         self.stats_recording = False
         self._load_step_prepared = False
@@ -212,11 +216,16 @@ class EPLBController:
                 should_record.copy_(was_recording)
             self.suppressed = was_suppressed
 
-    def prepare_load(self, expert_load_state: ExpertLoadState | None = None) -> None:
+    def prepare_load(
+        self,
+        expert_load_state: ExpertLoadState | None = None,
+        stats_metadata_owner: Any | None = None,
+    ) -> None:
         if self.state is not None:
             self.state.stop_async_loop()
         self.state = None
         self.expert_load_state = expert_load_state
+        self.stats_metadata_owner = stats_metadata_owner
         self._has_registered_models = False
         if self.parallel_config.enable_eplb:
             trace_window_size = (
@@ -238,8 +247,8 @@ class EPLBController:
                 self.parallel_config,
                 self.device,
                 trace_window_size,
-                self.stats_enabled or self.legacy_policy_recording,
                 self.expert_load_state,
+                stats_metadata_owner,
             )
 
     def set_stats_owner(self, enabled: bool) -> None:
@@ -248,17 +257,23 @@ class EPLBController:
         if self.state is not None:
             self.refresh_recording_gate()
 
-    def reset_legacy_stats_reporter(self) -> None:
-        if self.legacy_stats_reporter is not None:
-            self.legacy_stats_reporter.reset()
-
     @property
     def history_step(self) -> int | None:
         return self.state.expert_load_window_step if self.state is not None else None
 
+    def has_registered_model(self, model_config: ModelConfig) -> bool:
+        return (
+            self.state is not None
+            and hash_config_cached(model_config) in self.state.model_states
+        )
+
+    @property
+    def compatibility_step(self) -> int | None:
+        if not self.compatibility_reporting or self.state is None:
+            return None
+        return self.state.expert_rearrangement_step
+
     def set_stats_recording(self, enabled: bool) -> None:
-        if self.legacy_policy_recording:
-            enabled = False
         if not self.stats_owner or self.stats_recording == enabled:
             return
         self.stats_recording = enabled
@@ -275,7 +290,6 @@ class EPLBController:
                 self.state._should_record_value = False
             return
         self.state._update_layer_should_record(
-            log_stats=self.legacy_policy_recording,
             stats_record=self.stats_recording,
         )
 
@@ -296,13 +310,8 @@ class EPLBController:
             self.state is not None
             and not skip_eplb
             and not skip_policy_recording
-            and self.state._should_record_current_step(log_stats=False)
+            and self.state._should_record_current_step()
         )
-
-    def _legacy_summary_due(self) -> bool:
-        if not self.legacy_policy_recording or self.state is None:
-            return False
-        return self.state._should_log_stats_current_step()
 
     def prepare_load_step(
         self,
@@ -354,7 +363,6 @@ class EPLBController:
         policy_recording = self._should_record_policy_sample(
             skip_eplb=skip_eplb, skip_policy_recording=skip_policy_recording
         )
-        legacy_summary_due = self._legacy_summary_due()
         stats_trace = (
             self.stats_recording
             and self.stats_config is not None
@@ -366,11 +374,7 @@ class EPLBController:
         )
         self._load_step_prepared = True
         self._load_step_clear = not skip_counter_clear and (
-            skip_eplb
-            or policy_recording
-            or legacy_summary_due
-            or stats_trace
-            or self.stats_recording
+            skip_eplb or policy_recording or stats_trace or self.stats_recording
         )
         return history_step
 
@@ -469,20 +473,9 @@ class EPLBController:
         clear_load_state = self._load_step_clear
         self._load_step_prepared = False
         self._load_step_clear = False
-        legacy_summary_due = self._legacy_summary_due()
-        if (
-            self.legacy_policy_recording
-            and self.legacy_stats_reporter is not None
-            and not is_profile
-            and legacy_summary_due
-        ):
-            self.legacy_stats_reporter.report_eplb_step(
-                self.state, self.state.expert_rearrangement_step
-            )
         self.state.step(
             is_dummy,
             is_profile,
-            log_stats=self.legacy_policy_recording,
             stats_record=self.stats_recording,
             stats_trace=(
                 not is_dummy

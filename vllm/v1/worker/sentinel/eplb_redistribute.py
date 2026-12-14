@@ -276,7 +276,6 @@ def reset_eplb_async_state(
         if model_runner.eep_eplb_suppressed:
             model_runner.expert_load_stats.active = False
     if eplb_state is None:
-        model_runner.eplb.reset_legacy_stats_reporter()
         return
 
     # Increment the epoch first, so an async worker that publishes a result
@@ -294,4 +293,3 @@ def reset_eplb_async_state(
     eplb_state.expert_load_state.reset()
     eplb_state.expert_rearrangement_step = 0
     model_runner.eplb.refresh_recording_gate()
-    model_runner.eplb.reset_legacy_stats_reporter()

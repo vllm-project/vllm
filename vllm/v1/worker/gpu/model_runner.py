@@ -109,6 +109,7 @@ from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 from vllm.v1.worker.expert_load_stats import (
     ExpertLoadStats,
     ExpertLoadStatsGroup,
+    ExpertLoadStatsMetadata,
     _SummaryJobOwner,
 )
 from vllm.v1.worker.extensible_kv_cache import (
@@ -403,9 +404,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.parallel_config,
             self.device,
             self.vllm_config.expert_load_stats_config,
-            summary_job_owner=self._summary_job_owner,
         )
         self.expert_load_state: ExpertLoadState | None = None
+        self.expert_load_stats_metadata: ExpertLoadStatsMetadata | None = None
         self.expert_load_stats: ExpertLoadStatsGroup | None = None
         self._deferred_expert_load_stats_registration = False
         # The AuxOutput Connector owns R3 capture, copying, and storage.
@@ -443,7 +444,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.expert_load_state = ExpertLoadStats.create_state_owner(
             self.vllm_config, self.device
         )
-        self.eplb.prepare_load(self.expert_load_state)
+        self.expert_load_stats_metadata = ExpertLoadStats.create_metadata_owner(
+            self.vllm_config
+        )
+        self.eplb.prepare_load(self.expert_load_state, self.expert_load_stats_metadata)
         eplb_models_added = False
         with DeviceMemoryProfiler() as m:
             model_loader = get_model_loader(self.vllm_config.load_config)
@@ -642,6 +646,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.device,
             load_state_owner=self.expert_load_state,
             summary_job_owner=self._summary_job_owner,
+            config_override=self.eplb.reporting_config,
+            compatibility_mode=self.eplb.compatibility_reporting,
+            map_metadata_owner=self.expert_load_stats_metadata,
         )
         if target_stats is not None:
             stats_trackers.append(target_stats)
@@ -656,15 +663,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             draft_model = self.speculator.model
             draft_moe = get_mixture_of_experts_model(draft_model)
             draft_config = self.speculative_config
-            draft_eligible = (
-                draft_moe is not None
-                and draft_config is not None
-                and draft_config.draft_model_config is not None
-                and type(draft_config.speculator_config).supports_draft_eplb(
-                    draft_config.draft_model_config
+            if self.eplb.compatibility_reporting:
+                draft_eligible = (
+                    draft_moe is not None
+                    and draft_config is not None
+                    and draft_config.draft_model_config is not None
+                    and self.eplb.has_registered_model(draft_config.draft_model_config)
                 )
-            )
-            if draft_moe is not None and not draft_eligible:
+            else:
+                draft_eligible = (
+                    draft_moe is not None
+                    and draft_config is not None
+                    and draft_config.draft_model_config is not None
+                    and type(draft_config.speculator_config).supports_draft_eplb(
+                        draft_config.draft_model_config
+                    )
+                )
+            if (
+                draft_moe is not None
+                and not draft_eligible
+                and not self.eplb.compatibility_reporting
+            ):
                 logger.warning_once(
                     "Skipping expert-load stats for the draft MoE model because "
                     "its speculative method does not support draft EPLB."
@@ -677,10 +696,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             draft_model,
             self.device,
             attempted=draft_registration_attempted,
-            enabled=self.eplb.stats_enabled,
+            enabled=(self.eplb.stats_enabled or self.eplb.compatibility_reporting),
             model_role="draft",
             load_state_owner=self.expert_load_state,
             summary_job_owner=self._summary_job_owner,
+            config_override=self.eplb.reporting_config,
+            compatibility_mode=self.eplb.compatibility_reporting,
+            map_metadata_owner=self.expert_load_stats_metadata,
         )
         if isinstance(self.speculator, DraftModelSpeculator):
             self.speculator.set_expert_load_stats(draft_stats)
@@ -1030,7 +1052,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 "skip_attn must only be True for initial memory profiling."
             )
         if stats_scheduler_step and self.expert_load_stats is not None:
-            self.expert_load_stats.begin_step(0, is_dummy=True)
+            self.expert_load_stats.begin_step(
+                0,
+                is_dummy=True,
+                report_step=self.eplb.compatibility_step,
+            )
             self.eplb.set_stats_recording(self.expert_load_stats.recording_enabled)
 
         # Create a dummy scheduler output. Standalone AR speculation adds
@@ -2003,7 +2029,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and not zero_token_dp_call
         )
         if stats is not None and stats_step:
-            stats.begin_step(0)
+            stats.begin_step(0, report_step=self.eplb.compatibility_step)
             self.eplb.set_stats_recording(stats.recording_enabled)
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
@@ -2726,11 +2752,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 wait_timeout=max(0.0, shutdown_deadline - time.monotonic())
             )
             self.expert_load_stats = None
-        legacy_reporter = getattr(
-            getattr(self, "eplb", None), "legacy_stats_reporter", None
-        )
-        if legacy_reporter is not None:
-            legacy_reporter.wait_for_summaries(shutdown_deadline)
         self._summary_job_owner.wait_for_pending(shutdown_deadline)
         torch.accelerator.synchronize()
         if current_platform.is_rocm():

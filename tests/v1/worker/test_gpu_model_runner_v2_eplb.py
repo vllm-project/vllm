@@ -34,14 +34,14 @@ class FakeEplbState:
         parallel_config: Any,
         device: torch.device,
         trace_window_size: int = 0,
-        track_stats: bool = False,
         expert_load_state: Any = None,
+        stats_metadata_owner: Any = None,
     ):
         self.parallel_config = parallel_config
         self.device = device
         self.trace_window_size = trace_window_size
-        self.track_stats = track_stats
         self.expert_load_state = expert_load_state
+        self.stats_metadata_owner = stats_metadata_owner
         self.add_model_calls: list[tuple[Any, Any, str | None]] = []
         self.step_calls: list[tuple[bool, bool, bool]] = []
         self.async_started = False
@@ -59,9 +59,7 @@ class FakeEplbState:
     ) -> None:
         self.add_model_calls.append((model, model_config, model_name))
 
-    def _update_layer_should_record(
-        self, *, log_stats: bool, stats_record: bool
-    ) -> None:
+    def _update_layer_should_record(self, *, stats_record: bool) -> None:
         pass
 
     def step(
@@ -69,11 +67,10 @@ class FakeEplbState:
         is_dummy: bool,
         is_profile: bool,
         *,
-        log_stats: bool,
         stats_record: bool = False,
         stats_trace: bool = False,
     ) -> None:
-        self.step_calls.append((is_dummy, is_profile, log_stats))
+        self.step_calls.append((is_dummy, is_profile, stats_record))
 
     def start_async_loop(self) -> None:
         self.async_started = True
@@ -137,7 +134,6 @@ def _make_runner(**overrides: Any) -> Any:
     runner.eplb = eplb.EPLBController(
         runner.parallel_config,
         runner.device,
-        summary_job_owner=runner._summary_job_owner,
     )
     runner.expert_load_stats = None
     runner.jit_warmup_registry = JitWarmupRegistry(runner.vllm_config)

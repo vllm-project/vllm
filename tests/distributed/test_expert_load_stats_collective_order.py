@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from datetime import timedelta
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -12,6 +13,7 @@ import torch.multiprocessing as mp
 from tests.utils import multi_gpu_test
 from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.expert_load import ExpertLoadStatsConfig
+from vllm.config.utils import hash_config_cached
 from vllm.distributed import (
     destroy_distributed_environment,
     destroy_model_parallel,
@@ -241,10 +243,9 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
         with set_current_vllm_config(config):
             init_distributed_environment(local_rank=rank)
             ensure_model_parallel_initialized(world_size, 1)
-            with pytest.raises(RuntimeError, match="disagree whether to register"):
-                ExpertLoadStats.agree_optional_registration_attempt(
-                    rank == 0, device, "draft"
-                )
+            assert not ExpertLoadStats.agree_optional_registration_attempt(
+                rank == 0, device, "draft"
+            )
             parallel_topology_config = VllmConfig(
                 parallel_config=ParallelConfig(
                     tensor_parallel_size=1,
@@ -347,7 +348,7 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
                 assert draft_stats.report_snapshot[0].sum().item() == 4
 
             mismatched_draft = torch.nn.Module() if rank else draft_model
-            with pytest.raises(RuntimeError, match="different draft expert-load"):
+            assert (
                 ExpertLoadStats.create_optional(
                     config,
                     mismatched_draft,
@@ -356,6 +357,8 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
                     enabled=True,
                     model_role="draft",
                 )
+                is None
+            )
 
             error_model = torch.nn.ModuleList(
                 [
@@ -375,9 +378,7 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
                 RuntimeError, match="different draft expert-load registration layouts"
             ):
                 ExpertLoadStats.create(config, error_model, device, model_role="draft")
-            with pytest.raises(
-                RuntimeError, match="different draft expert-load registration layouts"
-            ):
+            assert (
                 ExpertLoadStats.create_optional(
                     config,
                     error_model,
@@ -386,6 +387,8 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
                     enabled=True,
                     model_role="draft",
                 )
+                is None
+            )
 
             native_config = VllmConfig(
                 expert_load_stats_config=ExpertLoadStatsConfig(
@@ -398,6 +401,22 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
                     is_moe_model=True,
                     all2all_backend="allgather_reducescatter",
                 ),
+            )
+            native_model_config = SimpleNamespace(
+                model="native-test",
+                get_num_experts=lambda: 4,
+                compile_factors=lambda: {},
+            )
+            native_config.model_config = native_model_config
+            native_metadata = ExpertLoadStats.create_metadata_owner(native_config)
+            assert native_metadata is not None
+            native_metadata.register_model(
+                hash_config_cached(native_model_config),
+                None,
+                world_size,
+                2,
+                1,
+                4,
             )
             with (
                 device,
@@ -428,9 +447,11 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
                 torch.arange(4, device=device).view(1, 4, 1),
                 torch.ones((1, 4), dtype=torch.int64, device=device),
             )
-            native_experts.eplb_state.physical_slot_owners = (0, 0, 1, 1)
             native_stats = ExpertLoadStats.create(
-                native_config, torch.nn.ModuleList([native_experts]), device
+                native_config,
+                torch.nn.ModuleList([native_experts]),
+                device,
+                map_metadata_owner=native_metadata,
             )
             assert native_stats is not None
             assert get_tp_group().rank_in_group == rank

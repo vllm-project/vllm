@@ -247,7 +247,6 @@ def test_expert_load_binding_preserves_placement_and_capture(
             expert_load_buffer=expert_load_buffer,
             moe_layer_idx=0,
             expert_load_view=expert_load_buffer[0],
-            physical_slot_owners=(0, 0, 1, 1),
         )
         module.router.eplb_state = eplb_state
     eplb_state = module.router.eplb_state
