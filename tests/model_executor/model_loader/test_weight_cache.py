@@ -2393,7 +2393,7 @@ def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path):
         }
         with vllm_runner(
             QWEN_CASE.model,
-            **QWEN_CASE.llm_kwargs,
+            **{**QWEN_CASE.llm_kwargs, "enforce_eager": False},
             max_num_seqs=1,
             model_share_config=model_share_config,
         ) as llm:

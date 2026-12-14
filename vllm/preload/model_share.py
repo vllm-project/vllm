@@ -3,6 +3,7 @@
 """Unified engine for sharing and loading post-processed model weights."""
 
 from collections.abc import Callable, Iterable
+from weakref import WeakKeyDictionary
 
 import torch
 
@@ -22,7 +23,11 @@ from vllm.preload.utils import (
     collect_tensors,
     export_model_attrs,
 )
-from vllm.preload.weight_seed.core import acknowledge_lease, get_mover
+from vllm.preload.weight_seed.core import (
+    AsyncWeightLoadHandle,
+    acknowledge_lease,
+    get_mover,
+)
 from vllm.preload.weight_seed.seed import WeightShardSeed
 from vllm.preload.weight_seed.utils import build_manifest
 from vllm.tracing import instrument
@@ -30,6 +35,20 @@ from vllm.tracing import instrument
 logger = init_logger(__name__)
 
 _WORKER_SHUTDOWN_TIMEOUT_S = 30.0
+
+_PENDING_ASYNC_LOADS: WeakKeyDictionary[torch.nn.Module, AsyncWeightLoadHandle] = (
+    WeakKeyDictionary()
+)
+
+
+def wait_for_async_model_load(model: torch.nn.Module | None) -> None:
+    if model is not None and (handle := _PENDING_ASYNC_LOADS.pop(model, None)):
+        handle.wait()
+
+
+def abort_async_model_load(model: torch.nn.Module | None) -> None:
+    if model is not None and (handle := _PENDING_ASYNC_LOADS.pop(model, None)):
+        handle.abort()
 
 
 class ModelShareEngine:
@@ -124,23 +143,45 @@ class ModelShareEngine:
         device = torch.device(
             current_platform.device_type, torch.accelerator.current_device_index()
         )
-        tensors = get_mover(seed["backend"]).fill(manifest, seed, device)
-        acknowledge_lease(self.transport)
-        model = build_model_from_processed_weights(
-            self.vllm_config,
-            self.model_config,
-            prefix,
-            tensors,
+        tensors, handle = get_mover(seed["backend"]).start_fill(
             manifest,
-            aliases=dict(payload["aliases"]),
-            attrs=dict(payload["attrs"]),
-            load_config=self.vllm_config.load_config,
+            seed,
+            device,
+            on_done=lambda: acknowledge_lease(self.transport),
         )
+        if (
+            handle is not None
+            and self.model_config.word_embeddings_untied_by_checkpoint
+        ):
+            handle.wait()
+            handle = None
+        try:
+            model = build_model_from_processed_weights(
+                self.vllm_config,
+                self.model_config,
+                prefix,
+                tensors,
+                manifest,
+                aliases=dict(payload["aliases"]),
+                attrs=dict(payload["attrs"]),
+                load_config=self.vllm_config.load_config,
+            )
+        except BaseException:
+            if handle is not None:
+                handle.abort()
+            raise
+        if handle is not None:
+            if self.vllm_config.speculative_config is not None:
+                handle.wait()
+            else:
+                _PENDING_ASYNC_LOADS[model] = handle
         logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
         return model
 
     def share(self, target: torch.nn.Module | WeightCacheState) -> None:
         """Register post-processed weights and start serving peers."""
+        if isinstance(target, torch.nn.Module):
+            wait_for_async_model_load(target)
         if isinstance(target, WeightCacheState):
             state = target
         else:
