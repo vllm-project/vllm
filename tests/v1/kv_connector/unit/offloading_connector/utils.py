@@ -12,6 +12,7 @@ import torch
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.utils import (
     EOS_TOKEN_ID,
+    as_single_stage,
     create_model_runner_output,
     create_vllm_config,
 )
@@ -237,6 +238,8 @@ def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
 
 
 class MockOffloadingSpec(OffloadingSpec):
+    extra_config_keys = OffloadingSpec.extra_config_keys | {"async_init"}
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self.async_init = bool(self.extra_config.get("async_init", False))
@@ -395,10 +398,12 @@ class RequestRunner:
             for group in kv_cache_groups
         ]
 
-        kv_cache_config = KVCacheConfig(
-            num_blocks=num_gpu_blocks,
-            kv_cache_tensors=kv_cache_tensors,
-            kv_cache_groups=kv_cache_groups,
+        kv_cache_config = as_single_stage(
+            KVCacheConfig(
+                num_blocks=num_gpu_blocks,
+                kv_cache_tensors=kv_cache_tensors,
+                kv_cache_groups=kv_cache_groups,
+            )
         )
         vllm_config.cache_config.num_gpu_blocks = num_gpu_blocks
         self.num_kv_groups = len(kv_cache_config.kv_cache_groups)
