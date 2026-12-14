@@ -7,7 +7,7 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 20
   device: h200_18gb
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/distributed/eplb
   - tests/distributed/test_eplb_algo.py
@@ -17,10 +17,10 @@ steps:
   - vllm/config/parallel.py
   - vllm/platforms/interface.py
   commands:
-  - pytest -v -s distributed/test_eplb_algo.py
-  - pytest -v -s distributed/test_eplb_migration_scheduler.py
-  - pytest -v -s distributed/test_eplb_utils.py
-  - pytest -v -s distributed/test_eplb_extension_hooks.py
+  - pytest -v -s tests/distributed/test_eplb_algo.py
+  - pytest -v -s tests/distributed/test_eplb_migration_scheduler.py
+  - pytest -v -s tests/distributed/test_eplb_utils.py
+  - pytest -v -s tests/distributed/test_eplb_extension_hooks.py
   mirror:
     amd:
       automatic_shard: true
@@ -45,15 +45,16 @@ steps:
   # Nightly only: 4-GPU L4 pods wait behind smaller jobs on per-PR runs.
   optional: true
   timeout_in_minutes: 25
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 4
   source_file_dependencies:
   - vllm/distributed/eplb
+  - vllm/v1/worker/gpu_worker.py
   - tests/distributed/test_eplb_execute.py
   commands:
-  - pytest -v -s distributed/test_eplb_execute.py
-  - pytest -v -s distributed/test_eplb_spec_decode.py
+  - pytest -v -s tests/distributed/test_eplb_execute.py
+  - pytest -v -s tests/distributed/test_eplb_spec_decode.py
   mirror:
     amd:
       automatic_shard: true
@@ -67,6 +68,7 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/distributed/eplb
+      - vllm/v1/worker/gpu_worker.py
       - tests/distributed/test_eplb_execute.py
       - tests/distributed/test_eplb_spec_decode.py
       - vllm/platforms/rocm.py
@@ -76,7 +78,7 @@ steps:
   automatic_shard: true
   optional: true
   timeout_in_minutes: 20
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: b200-k8s
   num_devices: 2
   source_file_dependencies:
@@ -85,7 +87,7 @@ steps:
   - vllm/distributed/eplb
   - tests/model_executor/model_loader/test_ep_weight_filter_eplb.py
   commands:
-  - pytest -v -s model_executor/model_loader/test_ep_weight_filter_eplb.py
+  - pytest -v -s tests/model_executor/model_loader/test_ep_weight_filter_eplb.py
   mirror:
     amd:
       label: ":amd: (MI355) EP Weight Filter with EPLB"
@@ -109,7 +111,7 @@ steps:
   optional: true
   timeout_in_minutes: 40
   device: h100
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   num_devices: 4
   source_file_dependencies:
   - vllm/distributed/
@@ -120,4 +122,20 @@ steps:
   - tests/distributed/
   commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - pytest -v -s distributed/test_elastic_ep.py
+  - pytest -v -s tests/distributed/test_elastic_ep.py
+  mirror:
+    amd:
+      label: ":amd: (MI355) Elastic EP Scaling"
+      dind: false
+      device: mi355_4
+      timeout_in_minutes: 40
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/distributed/
+      - "!vllm/distributed/kv_transfer/"
+      - vllm/engine/
+      - vllm/v1/executor/
+      - vllm/compilation/
+      - tests/distributed/
+      - vllm/platforms/rocm.py

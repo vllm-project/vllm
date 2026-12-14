@@ -61,7 +61,13 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
-from vllm.multimodal.parse import ImageProcessorItems, ImageSize, MultiModalDataItems
+from vllm.multimodal.parse import (
+    DictEmbeddingItems,
+    ImageProcessorItems,
+    ImageSize,
+    MultiModalDataItems,
+    MultiModalDataParser,
+)
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
@@ -216,9 +222,6 @@ class Llama4VisionPixelShuffleMLP(nn.Module):
     ):
         super().__init__()
         self.pixel_shuffle_ratio = config.pixel_shuffle_ratio
-        self.inner_dim = int(
-            config.projector_input_dim // (self.pixel_shuffle_ratio**2)
-        )
         self.output_dim = config.projector_output_dim
         self.mlp = Llama4VisionMLP(
             input_size=config.intermediate_size,
@@ -534,6 +537,73 @@ class Llama4VisionModel(nn.Module):
         return hidden_state
 
 
+def _get_patches_per_image(aspect_ratios: torch.Tensor) -> torch.Tensor:
+    # Multi-tile images also get a global tile.
+    num_tiles = aspect_ratios.prod(-1)
+    return torch.where(num_tiles == 1, num_tiles, num_tiles + 1)
+
+
+def _get_image_fields(hf_inputs: Mapping[str, torch.Tensor], patches_per_chunk: int):
+    empty = torch.empty((0, 2), dtype=torch.long)
+    patches_per_image = _get_patches_per_image(hf_inputs.get("aspect_ratios", empty))
+    return dict(
+        pixel_values=MultiModalFieldConfig.flat_from_sizes("image", patches_per_image),
+        patches_per_image=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
+        aspect_ratios=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
+        image_embeds=MultiModalFieldConfig.flat_from_sizes(
+            "image", patches_per_image * patches_per_chunk
+        ),
+    )
+
+
+class Mllama4MultiModalDataParser(MultiModalDataParser):
+    # The tile grid is what sizes the placeholder range.
+    embedding_fields = {
+        "image": {"image_embeds": "values", "aspect_ratios": "metadata"},
+    }
+
+    def __init__(self, patches_per_chunk: int, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.patches_per_chunk = patches_per_chunk
+
+    def _parse_image_data(self, data):
+        if isinstance(data, dict):
+            if (ratios := data.get("aspect_ratios")) is not None:
+                if (
+                    not isinstance(ratios, torch.Tensor)
+                    or ratios.dtype not in (torch.int32, torch.int64)
+                    or ratios.ndim != 2
+                    or ratios.shape[1] != 2
+                    or not torch.all(ratios > 0)
+                ):
+                    raise ValueError(
+                        "aspect_ratios must contain positive integer [rows, cols] pairs"
+                    )
+                # Exact sizes, so the int64 tensor arithmetic below cannot overflow.
+                tiles = [r * c for r, c in ratios.tolist()]
+                rows = sum(n + (n > 1) for n in tiles) * self.patches_per_chunk
+                if rows > torch.iinfo(torch.int64).max:
+                    raise ValueError("aspect_ratios tile grid is too large")
+                embeds = data.get("image_embeds")
+                if embeds is not None and embeds.shape != (
+                    rows,
+                    self.expected_hidden_size or embeds.shape[-1],
+                ):
+                    raise ValueError(f"image_embeds must have shape ({rows}, hidden)")
+            required, optional = self.embedding_field_sets("image")
+            # Any other field would make the item look locally encodable.
+            if extra := data.keys() - required - optional:
+                raise ValueError(f"Unexpected image embedding fields: {sorted(extra)}")
+            return DictEmbeddingItems(
+                data,
+                modality="image",
+                required_fields=required,
+                optional_fields=optional,
+                fields_factory=lambda d: _get_image_fields(d, self.patches_per_chunk),
+            )
+        return super()._parse_image_data(data)
+
+
 class Mllama4ProcessingInfo(BaseProcessingInfo):
     def get_hf_config(self) -> Llama4Config:
         return self.ctx.get_hf_config(Llama4Config)
@@ -576,6 +646,15 @@ class Mllama4ProcessingInfo(BaseProcessingInfo):
     def get_max_num_tiles(self) -> int:
         return self.get_images_kwargs()["max_patches"]
 
+    def get_data_parser(self) -> MultiModalDataParser:
+        return Mllama4MultiModalDataParser(
+            patches_per_chunk=self.get_patch_per_chunk(
+                self.get_hf_config().vision_config
+            ),
+            expected_hidden_size=self._get_expected_hidden_size(),
+            allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
+        )
+
     def get_image_size_with_most_features(self) -> ImageSize:
         vision_config = self.get_hf_config().vision_config
         image_size = vision_config.image_size
@@ -593,10 +672,16 @@ class Mllama4MultiModalProcessor(BaseMultiModalProcessor[Mllama4ProcessingInfo])
         hf_processor_mm_kwargs: Mapping[str, object],
         processed_data: BatchFeature,
     ) -> BatchFeature:
+        images_kwargs = self.info.get_images_kwargs(hf_processor_mm_kwargs)
+        # Metadata-only inputs must stay within this request's tile limit.
+        if (ratios := processed_data.get("aspect_ratios")) is not None:
+            max_num_tiles = images_kwargs["max_patches"]
+            if not torch.all(ratios.prod(-1) <= max_num_tiles):
+                raise ValueError(f"aspect_ratios exceed {max_num_tiles} tiles")
+
         if not mm_data:
             return processed_data
 
-        images_kwargs = self.info.get_images_kwargs(hf_processor_mm_kwargs)
         vision_config = self.info.get_hf_config().vision_config
 
         if processed_data.get("pixel_values") is not None:
@@ -624,16 +709,14 @@ class Mllama4MultiModalProcessor(BaseMultiModalProcessor[Mllama4ProcessingInfo])
                     )
                 )
             # TODO tile height/width do not necessarily need to match
-            aspect_ratios = [
-                (image_size[0] // tile_size, image_size[1] // tile_size)
-                for image_size in best_fit_sizes
-            ]
-            patches_per_image = [
-                1 if r_h * r_w == 1 else 1 + r_h * r_w for (r_h, r_w) in aspect_ratios
-            ]
-
-            processed_data["aspect_ratios"] = torch.tensor(aspect_ratios)
-            processed_data["patches_per_image"] = torch.tensor(patches_per_image)
+            aspect_ratios = torch.tensor(
+                [
+                    (image_size[0] // tile_size, image_size[1] // tile_size)
+                    for image_size in best_fit_sizes
+                ]
+            )
+            processed_data["aspect_ratios"] = aspect_ratios
+            processed_data["patches_per_image"] = _get_patches_per_image(aspect_ratios)
 
         return processed_data
 
@@ -642,14 +725,9 @@ class Mllama4MultiModalProcessor(BaseMultiModalProcessor[Mllama4ProcessingInfo])
         hf_inputs: BatchFeature,
         hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
-        patches_per_image = hf_inputs.get("patches_per_image", torch.empty(0))
-        return dict(
-            pixel_values=MultiModalFieldConfig.flat_from_sizes(
-                "image", patches_per_image
-            ),
-            patches_per_image=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
-            aspect_ratios=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
-        )
+        vision_config = self.info.get_hf_config().vision_config
+        patches_per_chunk = self.info.get_patch_per_chunk(vision_config)
+        return _get_image_fields(hf_inputs, patches_per_chunk)
 
     def _get_prompt_updates(
         self,
@@ -1008,6 +1086,15 @@ class Llama4ForConditionalGeneration(
         ]
 
     def embed_multimodal(self, **kwargs) -> MultiModalEmbeddings:
+        if (image_embeds := kwargs.get("image_embeds")) is not None:
+            assert isinstance(image_embeds, torch.Tensor)
+            aspect_ratios = kwargs["aspect_ratios"]
+            assert isinstance(aspect_ratios, torch.Tensor)
+            num_tokens = (
+                _get_patches_per_image(aspect_ratios)
+                * self.get_image_patches_per_chunk()
+            )
+            return image_embeds.split(num_tokens.flatten().tolist())
         image_input = self._parse_and_validate_image_input(**kwargs)
         if image_input is None:
             return []
