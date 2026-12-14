@@ -713,8 +713,8 @@ impl ResolvedToolContext {
         &self.tools[..self.initial_len]
     }
 
-    /// Return the tools listed in the prompt: request-level, then
-    /// message-scoped ones.
+    /// Return the tools the client declared: request-level, then message-scoped
+    /// ones.
     pub fn listed_tools(&self) -> &[ChatTool] {
         &self.tools[..self.listed_len]
     }
@@ -887,8 +887,8 @@ impl ChatRequest {
         self.messages.iter().any(ChatMessage::has_multimodal)
     }
 
-    /// Return the tools listed in the prompt: request-level, then
-    /// message-scoped ones.
+    /// Return the tools the client declared: request-level, then message-scoped
+    /// ones.
     pub fn listed_tools(&self) -> &[ChatTool] {
         self.tool_context.listed_tools()
     }
