@@ -605,43 +605,6 @@ if hasattr(torch.ops._C, "awq_gemm"):
 
 
 # gptq
-def gptq_gemm(
-    a: torch.Tensor,
-    b_q_weight: torch.Tensor,
-    b_gptq_qzeros: torch.Tensor,
-    b_gptq_scales: torch.Tensor,
-    use_exllama: bool,
-    use_v2_format: bool,
-    bit: int,
-) -> torch.Tensor:
-    return torch.ops._C.gptq_gemm(
-        a,
-        b_q_weight,
-        b_gptq_qzeros,
-        b_gptq_scales,
-        use_exllama,
-        use_v2_format,
-        bit,
-    )
-
-
-if hasattr(torch.ops._C, "gptq_gemm"):
-
-    @register_fake("_C::gptq_gemm")
-    def _gptq_gemm_fake(
-        a: torch.Tensor,
-        b_q_weight: torch.Tensor,
-        b_gptq_qzeros: torch.Tensor,
-        b_gptq_scales: torch.Tensor,
-        use_exllama: bool,
-        use_v2_format: bool,
-        bit: int,
-    ) -> torch.Tensor:
-        return torch.empty(
-            (a.size(0), b_q_weight.size(1)), dtype=a.dtype, device=a.device
-        )
-
-
 def gptq_shuffle(q_weight: torch.Tensor, bit: int) -> None:
     torch.ops._C.gptq_shuffle(q_weight, bit)
 
@@ -2838,9 +2801,12 @@ def fused_muse_spark_qknorm_rope_kv_insert(
     v_scale: torch.Tensor | None = None,
     q_fp8_out: torch.Tensor | None = None,
     q_scale: torch.Tensor | None = None,
+    q_weight: torch.Tensor | None = None,
+    k_weight: torch.Tensor | None = None,
 ) -> None:
-    """In-place weightless QK RMSNorm + GPT-J RoPE, optionally writing k/v to cache.
+    """In-place QK RMSNorm + GPT-J RoPE, optionally writing k/v to cache.
 
+    The norm is weightless unless fp32 `q_weight` and `k_weight` are given.
     When `kv_cache` is given, the caller must skip the attention layer's own KV write.
     With `q_fp8_out`, write scaled E4M3 Q there instead of rewriting Q in `qkv`.
     """
@@ -2861,6 +2827,8 @@ def fused_muse_spark_qknorm_rope_kv_insert(
         v_scale,
         q_fp8_out,
         q_scale,
+        q_weight,
+        k_weight,
     )
 
 
