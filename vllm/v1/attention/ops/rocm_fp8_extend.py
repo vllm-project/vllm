@@ -37,24 +37,28 @@ def supports_layer(
     head_size: int,
     sliding_window: int,
     exp_free: bool,
+    dtype: torch.dtype,
 ) -> bool:
-    """Whether a layer has the shape the kernel handles on gfx950 (the caller
-    checks the KV cache dtype and the absence of ALiBi / sinks / soft cap) and the
-    kernel variant compiles and runs. Evaluated once per layer; warns once and
-    returns False when FlyDSL is unavailable or the variant fails, and the layer
-    then keeps the other FP8-query (full attention) or BF16 (sliding window)
-    prefill path."""
+    """Whether a layer has the shape and the query dtype (BF16 or FP16) the kernel
+    handles on gfx950 (the caller checks the KV cache dtype and the absence of
+    ALiBi / sinks / soft cap) and the kernel variant compiles and runs. Evaluated
+    once per layer; warns once and returns False when FlyDSL is unavailable or the
+    variant fails, and the layer then keeps the other FP8-query (full attention) or
+    16-bit-query (sliding window) prefill path."""
     from vllm.platforms.rocm import on_gfx950
 
     if not (
         on_gfx950()
+        and dtype in (torch.bfloat16, torch.float16)
         and head_size in HEAD_SIZES
         and num_heads % num_kv_heads == 0
         and num_heads // num_kv_heads in GQA_RATIOS
     ):
         return False
     try:
-        _validate(sliding_window > 0, exp_free, num_heads // num_kv_heads, head_size)
+        _validate(
+            sliding_window > 0, exp_free, num_heads // num_kv_heads, head_size, dtype
+        )
     except Exception as e:
         logger.warning_once(
             "FlyDSL FP8 extend attention (%s, %s) is unavailable, so its "
@@ -74,7 +78,9 @@ def _fly():
 
 
 @functools.cache
-def _validate(windowed: bool, exp_free: bool, gqa: int, head_size: int) -> None:
+def _validate(
+    windowed: bool, exp_free: bool, gqa: int, head_size: int, dtype: torch.dtype
+) -> None:
     """Compile and run the kernel variant once on a tiny batch (one request, one KV
     head) and check its output against float32 attention, so a FlyDSL or compiler
     problem shows up when the model is built instead of on the first prefill."""
@@ -88,7 +94,7 @@ def _validate(windowed: bool, exp_free: bool, gqa: int, head_size: int) -> None:
     key_cache = pool[..., :head_size].transpose(1, 2)
     value_cache = pool[..., head_size:].transpose(1, 2)
     query = torch.randn((num_new, gqa, head_size), generator=gen, device=device).to(
-        torch.bfloat16
+        dtype
     )
     output = torch.empty_like(query)
     one = torch.ones(1, device=device)
@@ -138,22 +144,22 @@ def extend(
     sliding_window: int,
     exp_free: bool = False,
 ) -> None:
-    """Causal attention of each request's new tokens (`query`, BF16
+    """Causal attention of each request's new tokens (`query`, BF16 or FP16
     `[tokens, heads, head_size]`, rows `cu_seqlens_q`) over its `seq_lens` cached
-    tokens, the new ones included; writes `output` (BF16, same shape). `key_cache` /
-    `value_cache` are `[pages, page, kv_heads, head_size]` FP8 e4m3 views, pages of a
-    multiple of 16 tokens; the scales are one-element tensors (`q_scale` is the
-    static scale the query is quantized with). `sliding_window` > 0 limits each query
-    to its last `sliding_window` keys. `exp_free`: FP8 codes from the log2 domain
-    instead of exp2."""
+    tokens, the new ones included; writes `output` (the query's dtype and shape).
+    `key_cache` / `value_cache` are `[pages, page, kv_heads, head_size]` FP8 e4m3
+    views, pages of a multiple of 16 tokens; the scales are one-element tensors
+    (`q_scale` is the static scale the query is quantized with). `sliding_window`
+    > 0 limits each query to its last `sliding_window` keys. `exp_free`: FP8 codes
+    from the log2 domain instead of exp2."""
     num_tokens = query.shape[0]
     head_size = key_cache.shape[3]
     q = query.view(num_tokens, -1, head_size)
     out = output.view(num_tokens, -1, head_size)
     assert (
         head_size in HEAD_SIZES
-        and q.dtype == torch.bfloat16
-        and out.dtype == torch.bfloat16
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and out.dtype == q.dtype
         and q.stride(2) == 1
         and q.stride(1) == head_size
         and out.stride(2) == 1

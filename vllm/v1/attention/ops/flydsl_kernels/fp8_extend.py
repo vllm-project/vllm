@@ -5,7 +5,7 @@
 GQA a power of two up to 32.
 
 Query `[tokens, gqa * kv_heads, head_size]` over the paged FP8 e4m3 KV cache in the
-`ROCM_AITER_FA` layout, causal, optionally with a sliding window; BF16 output. A
+`ROCM_AITER_FA` layout, causal, optionally with a sliding window; BF16 or FP16 output. A
 request's cached prefix and new tokens form one key range (the new tokens' K/V are
 already in the cache), so there is no prefix/new split and no merge.
 
@@ -19,10 +19,11 @@ tile, with Q^T held in registers. P is FP8 e4m3, encoded against the running row
 maximum m with P(m) = 2^bias, and feeds the PV MFMA directly; the row sums come from
 the same P bytes, so keys whose P rounds to zero drop out of numerator and denominator.
 
-The BF16 query is cast to FP8 in-kernel, and P is either e4m3(exp2(s c + bias - m))
-(exp2 + RNE e4m3), or, with `exp_free`, the e4m3 code 8 z + 56 for z = log2(P),
-computed by the QK MFMA (no exponential or FP8 conversion per element). With
-`exp_free`, codes below 8 are e4m3 subnormals and codes below 0.5 round to zero.
+The BF16 or FP16 query is cast to FP8 in-kernel, and P is either
+e4m3(exp2(s c + bias - m)) (exp2 + RNE e4m3), or, with `exp_free`, the e4m3 code
+8 z + 56 for z = log2(P), computed by the QK MFMA (no exponential or FP8
+conversion per element). With `exp_free`, codes below 8 are e4m3 subnormals and
+codes below 0.5 round to zero.
 
 K/V tiles are LDS-DMA'd one 16-row block per instruction through per-block buffer
 descriptors, so rows past a request read as zero. Two LDS stages, with 16-byte chunks
@@ -147,14 +148,15 @@ def _uniform(x):
 
 @functools.lru_cache(maxsize=64)
 def _launcher(
-    hk, kv_s0, kv_s1, kv_sh, scale, logb, bias, ppb, window, exp_free, gqa, hd
+    hk, kv_s0, kv_s1, kv_sh, scale, logb, bias, ppb, window, exp_free, gqa, hd, half
 ):
     # hk: KV heads; kv_s0 / kv_s1 / kv_sh: page, row and head strides of the cache
     # (bytes); logb: binary-search depth over the requests; ppb: 16-row blocks per page;
     # window: sliding window (0 = none), query p sees keys p - window + 1 .. p;
-    # exp_free: Mitchell codes (BF16 query) instead of exp2 + RNE e4m3 (FP8 query);
+    # exp_free: Mitchell codes (16-bit query) instead of exp2 + RNE e4m3 (FP8 query);
     # gqa: query heads per KV head (a power of two <= 32, so a wave's 32 columns hold
-    # 32 // gqa tokens x gqa heads); hd: head size (64 or 128).
+    # 32 // gqa tokens x gqa heads); hd: head size (64 or 128); half: FP16 query and
+    # output (else BF16).
     BQ = NW * 32 // gqa  # query tokens per workgroup
     NPL = hd // PLANE  # K / V planes
     NDT = hd // 32  # 32-dim output tiles
@@ -302,8 +304,13 @@ def _launcher(
             qd16.extend(_to_raw(v4[e]) for e in range(4))
         fq = []
         for d in qd16:
-            fq.append(arith.bitcast(T.f32, arith.shli(d, _i32c(16))))
-            fq.append(arith.bitcast(T.f32, arith.andi(d, _i32c(-65536))))
+            if half:
+                for word in (d, arith.shrui(d, _i32c(16))):
+                    h16 = arith.bitcast(T.f16, arith.trunci(T.i16, word))
+                    fq.append(arith.extf(T.f32, h16))
+            else:
+                fq.append(arith.bitcast(T.f32, arith.shli(d, _i32c(16))))
+                fq.append(arith.bitcast(T.f32, arith.andi(d, _i32c(-65536))))
         # S in code units needs Q pre-multiplied by c = 8 log2(e) scale k_descale.
         # Q is cast as fp8(clamp(q c 2^-e)) with the smallest integer
         # e >= log2(c q_scale), so queries within the static q scale's FP8 range
@@ -768,7 +775,7 @@ def _launcher(
             ov = _vec(o_acc[dt], 16) * fx.Float32(inv)
             for i in range_constexpr(4):
                 seg = ov.shuffle(ov, [4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3]).to(
-                    fx.BFloat16
+                    fx.Float16 if half else fx.BFloat16
                 )
                 buffer_ops.buffer_store(_to_raw(seg), o_rs, o_row + 32 * dt + 8 * i)
 
@@ -830,11 +837,11 @@ def fp8_extend_attention(
     bias: float = 0.0,
     exp_free: bool = False,
 ) -> None:
-    """Causal extend attention: `out [tokens, gqa * kv_heads, head_size]` (BF16) over
-    the paged FP8 cache (`k_cache` / `v_cache` `[pages, page, kv_heads, head_size]`
-    views; head_size 64 or 128).
-    `q` is BF16, cast to FP8 e4m3 in-kernel with the mode's pre-scale (`q_scale`
-    included).
+    """Causal extend attention: `out [tokens, gqa * kv_heads, head_size]` (the dtype
+    of `q`) over the paged FP8 cache (`k_cache` / `v_cache`
+    `[pages, page, kv_heads, head_size]` views; head_size 64 or 128).
+    `q` is BF16 or FP16, cast to FP8 e4m3 in-kernel with the mode's pre-scale
+    (`q_scale` included).
     `seq_lens` counts each request's cached plus new tokens; `q_scale`, `k_scale`,
     `v_scale` are one-element float32 tensors; `window` > 0 limits each query to its
     last `window` keys. P at the running maximum is 2^bias (bias <= log2(448), or
@@ -862,6 +869,7 @@ def fp8_extend_attention(
             bool(exp_free),
             gqa,
             q.shape[2],
+            q.dtype == torch.float16,
         ),
         q,
         k_cache.view(torch.uint8),

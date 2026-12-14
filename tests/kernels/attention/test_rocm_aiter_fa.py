@@ -1076,6 +1076,36 @@ _PREFILL_QUERY_QUANT_CASES = (
         pytest.param(128, (16, 8), case, False, False, id=case)
         for case in ("sinks", "bf16_kv_cache", "shuffled_kv_layout")
     ]
+    # An FP16 model: on gfx950 the FlyDSL kernel (FP16 query and output), else
+    # unified_attention.
+    + [
+        pytest.param(
+            128,
+            (16, 8),
+            "fp16_model",
+            get_cdna_version() == 4,
+            False,
+            id="fp16_model",
+        ),
+        pytest.param(
+            64,
+            (16, 2),
+            "fp16_model",
+            True,
+            True,
+            id="fp16_model-64-gqa8-exp_free",
+            marks=_FLYDSL,
+        ),
+        pytest.param(
+            128,
+            (16, 2),
+            "fp16_sliding_window",
+            True,
+            False,
+            id="fp16_sliding_window-128-gqa8-exp2",
+            marks=_FLYDSL,
+        ),
+    ]
     + [
         # gfx950: the FlyDSL kernel (8 query heads per KV head), also on
         # sliding-window layers and with the exp-free softmax.
@@ -1114,9 +1144,9 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
     """With `use_prefill_query_quantization` on, a batch with a decode, extends
     and a pure prefill, or without the prefill, matches the reference attention
     of the layer: full
-    attention, sliding window, sinks, a BF16 KV cache or the shuffled KV
-    layout. Each extend and prefill matches, by relative L2, a float32
-    reference computed from the BF16 query or from the query quantized to FP8
+    attention, sliding window, sinks, a BF16 KV cache, the shuffled KV
+    layout or an FP16 model. Each extend and prefill matches, by relative L2, a float32
+    reference computed from the model-dtype query or from the query quantized to FP8
     with the layer's static q scale (an FP8 query also rounds the probabilities
     to FP8, so single elements of rows that attend over a few keys differ by
     more than an elementwise tolerance would allow). On gfx950, head size 64 or
@@ -1143,7 +1173,7 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
     shuffle = layer_kind == "shuffled_kv_layout"
     monkeypatch.setattr(rocm_aiter_ops, "_SHUFFLE_KV_CACHE_ENABLED", shuffle)
     kv_cache_dtype = "auto" if layer_kind == "bf16_kv_cache" else "fp8"
-    sliding_window = 32 if layer_kind == "sliding_window" else None
+    sliding_window = 32 if layer_kind.endswith("sliding_window") else None
     set_random_seed(0)
     # A decode, the extends and a pure prefill, which may precede the extends.
     if batch == "prefill_first":
@@ -1164,8 +1194,9 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
         if layer_kind == "sinks"
         else None
     )
+    dtype = torch.float16 if layer_kind.startswith("fp16") else torch.bfloat16
     config = create_vllm_config(
-        dtype="bfloat16",
+        dtype=str(dtype).removeprefix("torch."),
         max_num_batched_tokens=1024,
         hf_config_override={
             "num_attention_heads": num_q_heads,
@@ -1218,8 +1249,8 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
         )
     )
     shape = (num_blocks, BLOCK_SIZE, num_kv_heads, head_size)
-    key = torch.randn(shape).to(cache_dtype).to(torch.bfloat16)
-    value = torch.randn(shape).to(cache_dtype).to(torch.bfloat16)
+    key = torch.randn(shape).to(cache_dtype).to(dtype)
+    value = torch.randn(shape).to(cache_dtype).to(dtype)
     # Keys past each request's last token must be masked out of the scores.
     for i, seq_len in enumerate(batch_spec.seq_lens):
         last = common.block_table_tensor[i, (seq_len - 1) // BLOCK_SIZE]
@@ -1242,7 +1273,7 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
         keys.append(key[blocks, pos % BLOCK_SIZE])
         values.append(value[blocks, pos % BLOCK_SIZE])
     query = torch.randn(
-        batch_spec.compute_num_tokens(), num_q_heads, head_size, dtype=torch.bfloat16
+        batch_spec.compute_num_tokens(), num_q_heads, head_size, dtype=dtype
     )
     fp8_dtype = current_platform.fp8_dtype()
     references = [
@@ -1285,7 +1316,7 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
         impl.forward(
             layer, query, torch.cat(keys), torch.cat(values), kv_cache, metadata, output
         )
-    if layer_kind == "full_attention" or flydsl:
+    if layer_kind in ("full_attention", "fp16_model") or flydsl:
         # The FP8-query output is within the bound of the BF16-query reference
         # too, so check that the extends and the prefill took the FP8-query path.
         fp8_rows = sum(
