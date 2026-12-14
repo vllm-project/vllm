@@ -138,6 +138,8 @@ class Mxfp4MoeBackend(Enum):
     CPU = "CPU"
     # Emulation
     EMULATION = "EMULATION"
+    # Experts registered by an out-of-tree platform via `get_moe_backends()`.
+    OOT = "OOT"
     # Humming
     HUMMING = "HUMMING"
     # FlashInfer MoE-EP megakernels: routing outside, dispatch/GEMMs/combine fused.
@@ -697,11 +699,21 @@ def _warn_on_humming_bf16_fallback(
         )
 
 
+def _oot_activation_key(
+    experts_cls: type[mk.FusedMoEExperts], activation_key: QuantKey | None
+) -> QuantKey | None:
+    """The activation registered experts run when `activation_key` is requested."""
+    return experts_cls.executed_activation_key(
+        kMxfp4Static, _resolve_activation_key(activation_key)
+    )
+
+
 class Mxfp4MoEKernelOracle(MoEKernelOracle[Mxfp4MoeBackend]):
     """MXFP4 MoE backend selection for one deployment configuration."""
 
     name = "Mxfp4"
     placeholder_backend = Mxfp4MoeBackend.NONE
+    oot_backend = Mxfp4MoeBackend.OOT
 
     def backend_to_kernel_cls(
         self, backend: Mxfp4MoeBackend
@@ -823,6 +835,12 @@ def select_mxfp4_moe_backend(
     runner_backend = config.moe_backend
     requested_activation_key = _resolve_activation_key(activation_key)
 
+    oot_selection = Mxfp4MoEKernelOracle(
+        config, kMxfp4Static, requested_activation_key
+    ).select_oot_backend()
+    if oot_selection is not None:
+        return oot_selection
+
     activation_format = config.activation_format
 
     if runner_backend != "auto":
@@ -913,15 +931,23 @@ def select_mxfp4_moe_backend(
 
 def select_deepseek_v4_mxfp4_moe_backend(
     config: FusedMoEConfig,
+    activation_key: QuantKey | None = None,
 ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
     """Select the MXFP4 MoE backend with MXFP8 activation as top priority.
-    Falls back through BF16 and other backends.
+    Falls back through BF16 and other backends. Only out-of-tree backends are
+    selected by the resolved `activation_key`.
     Returns `NONE` and a placeholder experts class for requantization sources.
     """
     # TODO: migrate to oracle base method.
     source = Mxfp4MoEKernelOracle.maybe_skip_for_requantization_source()
     if source is not None:
         return source
+
+    oot_selection = Mxfp4MoEKernelOracle(
+        config, kMxfp4Static, activation_key
+    ).select_oot_backend()
+    if oot_selection is not None:
+        return oot_selection
 
     activation_format = config.activation_format
 
@@ -995,8 +1021,23 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     hidden_size: int,
     intermediate_size: int,
     activation: MoEActivation | None = None,
+    experts_cls: type[mk.FusedMoEExperts] | None = None,
 ) -> tuple[int, int]:
-    """Round up hidden_size and intermediate_size based on backend requirements."""
+    """Round up hidden_size and intermediate_size based on backend requirements.
+
+    Registered experts pad with their `round_up_mxfp4_sizes` hook, or to the
+    OCP MX block size without it; `experts_cls` is required for
+    `Mxfp4MoeBackend.OOT`.
+    """
+    if backend == Mxfp4MoeBackend.OOT:
+        assert experts_cls is not None
+        round_up_sizes = getattr(experts_cls, "round_up_mxfp4_sizes", None)
+        if round_up_sizes is not None:
+            return round_up_sizes(hidden_size, intermediate_size, activation)
+        return (
+            round_up(hidden_size, OCP_MX_BLOCK_SIZE),
+            round_up(intermediate_size, OCP_MX_BLOCK_SIZE),
+        )
     if backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel takes the model's dimensions and validates them itself.
         return hidden_size, intermediate_size
@@ -1098,6 +1139,7 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
     _cache_permute_indices: dict[torch.Size, torch.Tensor] | None = None,
     activation: MoEActivation | None = None,
     activation_quant_key: QuantKey | None = None,
+    experts_cls: type[mk.FusedMoEExperts] | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1106,7 +1148,28 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
     torch.Tensor | None,
     torch.Tensor | None,
 ]:
-    """Convert loaded weights into backend-specific kernel format."""
+    """Convert loaded gpt-oss-layout weights into backend-specific kernel
+    format. Registered experts convert them with their
+    `prepare_gpt_oss_mxfp4_weights` hook, so `experts_cls` is required for
+    `Mxfp4MoeBackend.OOT`."""
+    if mxfp4_backend == Mxfp4MoeBackend.OOT:
+        assert experts_cls is not None
+        prepare = getattr(experts_cls, "prepare_gpt_oss_mxfp4_weights", None)
+        assert prepare is not None, (
+            f"{experts_cls.__name__} has no prepare_gpt_oss_mxfp4_weights"
+        )
+        return prepare(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+            _oot_activation_key(experts_cls, activation_quant_key),
+            w13_input_scale,
+            w2_input_scale,
+        )
     if mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
         from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
             pack_deepgemm_mxfp4_scales,
@@ -1820,10 +1883,14 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         raise ValueError("No MXFP4 MoE experts were selected for weight conversion.")
     prepare = getattr(experts_cls, "prepare_mxfp4_weights", None)
     assert prepare is not None, f"{experts_cls.__name__} has no prepare_mxfp4_weights"
-    # Humming and emulation run the given activation; other backends have a
-    # fixed one.
+    # Humming and emulation run the given activation, registered experts
+    # report theirs, and other backends have a fixed one.
     activation_key = activation_quant_key
-    if mxfp4_backend not in (Mxfp4MoeBackend.HUMMING, Mxfp4MoeBackend.EMULATION):
+    if mxfp4_backend == Mxfp4MoeBackend.OOT:
+        activation_key = _oot_activation_key(
+            experts_cls, requested_activation_key or activation_quant_key
+        )
+    elif mxfp4_backend not in (Mxfp4MoeBackend.HUMMING, Mxfp4MoeBackend.EMULATION):
         activation_key = _backend_activation_key(mxfp4_backend)
     weights = prepare(
         layer,
@@ -1842,6 +1909,17 @@ def convert_weight_to_mxfp4_moe_kernel_format(
     return weights
 
 
+# In-tree backends whose quant config registered experts share, by the
+# activations they run.
+_OOT_QUANT_CONFIG_BACKENDS: dict[QuantKey | None, Mxfp4MoeBackend] = {
+    None: Mxfp4MoeBackend.MARLIN,
+    kMxfp8Dynamic: Mxfp4MoeBackend.B12X_MXFP4_MXFP8,
+    kMxfp4Dynamic: Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4,
+    kFp8StaticTensorSym: Mxfp4MoeBackend.AITER_MXFP4_FP8,
+    kFp8Dynamic128Sym: Mxfp4MoeBackend.DEEPGEMM_MXFP4,
+}
+
+
 def make_mxfp4_moe_quant_config(
     mxfp4_backend: Mxfp4MoeBackend,
     w1_scale: Union[torch.Tensor, "PrecisionConfig"],
@@ -1856,12 +1934,37 @@ def make_mxfp4_moe_quant_config(
     layer: "RoutedExperts | None" = None,
     moe_config: FusedMoEConfig | None = None,
     activation_key: QuantKey | None = None,
+    experts_cls: type[mk.FusedMoEExperts] | None = None,
 ) -> FusedMoEQuantConfig | None:
     """Create a FusedMoEQuantConfig for the given MXFP4 backend.
 
     Pass `moe_config` and the `activation_key` given to backend selection to set
     the AITER experts' `deferred_activation_key`; the user override applies to
-    `activation_key` here as it does there."""
+    `activation_key` here as it does there. `experts_cls` is required for
+    `Mxfp4MoeBackend.OOT`."""
+    if mxfp4_backend == Mxfp4MoeBackend.OOT:
+        assert experts_cls is not None
+        make_quant_config = getattr(experts_cls, "make_mxfp4_quant_config", None)
+        if make_quant_config is not None:
+            return make_quant_config(
+                layer,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                w1_bias=w1_bias,
+                w2_bias=w2_bias,
+                a1_scale=a1_scale,
+                a2_scale=a2_scale,
+                gemm1_alpha=gemm1_alpha,
+                gemm1_beta=gemm1_beta,
+                swiglu_limit=swiglu_limit,
+            )
+        executed_key = _oot_activation_key(experts_cls, activation_key)
+        if executed_key not in _OOT_QUANT_CONFIG_BACKENDS:
+            raise ValueError(
+                f"{experts_cls.__name__} runs {executed_key} activations: it must "
+                "define `make_mxfp4_quant_config`."
+            )
+        mxfp4_backend = _OOT_QUANT_CONFIG_BACKENDS[executed_key]
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel quantizes activations itself and owns its scales.
         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")

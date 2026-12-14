@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
     _backend_activation_key,
+    _oot_activation_key,
     _user_moe_activation_override,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
@@ -182,11 +183,14 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
             config=self.moe, activation_key=self.activation_quant_key
         )
         # Validate against the oracle's selection tier; EMULATION computes MXFP4.
-        backend_key = (
-            kMxfp4Dynamic
-            if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
-            else _backend_activation_key(self.mxfp4_backend)
-        )
+        if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION:
+            backend_key = kMxfp4Dynamic
+        elif self.mxfp4_backend == Mxfp4MoeBackend.OOT:
+            backend_key = _oot_activation_key(
+                self.experts_cls, self.activation_quant_key
+            )
+        else:
+            backend_key = _backend_activation_key(self.mxfp4_backend)
         if (
             self.activation_quant_key != kMxfp4Dynamic
             and self.activation_quant_key != backend_key
@@ -211,7 +215,10 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
             moe_parallel_config=moe_parallel_config,
         )
         return mxfp4_round_up_hidden_size_and_intermediate_size(
-            self.mxfp4_backend, hidden_size, intermediate_size_per_partition
+            self.mxfp4_backend,
+            hidden_size,
+            intermediate_size_per_partition,
+            experts_cls=self.experts_cls,
         )
 
     def create_weights(
@@ -331,6 +338,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
             layer=layer,
             moe_config=self.moe,
             activation_key=self.activation_quant_key,
+            experts_cls=self.experts_cls,
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:
