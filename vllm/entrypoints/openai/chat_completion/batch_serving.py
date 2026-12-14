@@ -107,8 +107,10 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         all_engine_prompts: list[EngineInput] = []
 
         for messages in request.messages:
-            reject_tool_call_argument_embeds(messages, "on /v1/chat/completions/batch")
             single_request = request.to_chat_completion_request(messages)
+            reject_tool_call_argument_embeds(
+                single_request.messages, "on /v1/chat/completions/batch"
+            )
             if renderer.use_harmony:
                 renderer.adjust_harmony_request(single_request)
                 conversation, engine_prompts = renderer._make_request_with_harmony(
