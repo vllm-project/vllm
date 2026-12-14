@@ -243,6 +243,27 @@ The CPU tier publishes five gauges, and they answer different questions. The `us
 
 All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_config_info`, so a chunk counts once however many leases it carries. A retained gauge that falls while the resident gauge stays near 1.0 means leased KV is being evicted to make room.
 
+## KV hint action metrics
+
+`vllm:kv_offload_hint_actions` counts the KV hint actions the CPU tier acted on, labeled by `action_type` and `outcome`. The `action_type` label is `cpu.retain`, `cpu.release`, `cpu.invalidate`, or `cpu.unknown` for a `cpu.*` type this tier does not know; caller-provided text never becomes a label value.
+
+| Outcome | Meaning |
+| --- | --- |
+| `applied` | The action parsed and was accepted; a later release can still cancel a pending retain. |
+| `ignored` | Unknown action type, unsupported action or protocol version, or a duplicate `action_id`. |
+| `rejected` | Malformed payload: invalid lease id, scope or TTL. |
+
+## KV hint key metrics
+
+`vllm:kv_offload_hint_keys` counts the keys of applied `cpu.retain` and `cpu.invalidate` actions, labeled by `action_type` and `outcome`. Each retain lease counts every key the request accessed in the CPU cache once; a lease invalidate counts the keys the lease held, and a request-scoped invalidate counts the keys the request stored.
+
+| Outcome | Meaning |
+| --- | --- |
+| `applied` | The action covered the key: a retain's lease holds it, or an invalidate drops it now or once its transfers finish. |
+| `not_cached` | The key is not in the CPU cache or is already invalidated. |
+| `lease_limit` | A new `cpu.retain` lease hit the active lease limit. |
+| `retained` | A `cpu.invalidate` left the key cached because another live lease still retains it. |
+
 ## Info Metric Labels
 
 The connector publishes one Prometheus gauge, `vllm:kv_offload_config_info`, and always sets it to 1. The labels hold static facts of the offloading configuration, so a user reads the resolved numbers instead of the launch flags. The gauge appears from the first scheduler step, so an idle engine exposes no series. Each engine reports its own configuration, and not the instance total.
@@ -336,6 +357,8 @@ Secondary tiers, such as `fs` and `obj`, accept an optional `access_mode` field 
 | `read` | Serves loads only. The tier is never written to except possibly at initialization for probing. Use it to consume a cache populated by another instance. |
 | `write` | Accepts stores only. Lookups always miss, so the tier never serves loads. Use it to populate a shared cache that other instances read. |
 
+A block held only by a secondary tier is promoted to the CPU tier when a request commits to loading it, not when it is looked up, so a request the scheduler skips moves nothing. A request commits all of its blocks or none: if the CPU tier cannot take every promotion the request needs, nothing is promoted and the request recomputes. A peer's P2P lookup promotes such a block through the same claim that pins resident blocks.
+
 ### Threading model
 
 Tier methods run in the scheduler process, under the tiering manager's lock, so they are never entered concurrently. They are not always called from the same thread, though.
@@ -345,7 +368,7 @@ Most tiers only ever see the scheduler thread, which holds the lock for the leng
 Two consequences worth knowing:
 
 - Any tier can be reached from that thread indirectly, because serving a peer looks keys up through the tiering manager, which fans out to the other tiers. Tier state must therefore not assume a particular thread, only that the manager lock is held.
-- Work the thread deliberately leaves alone is batched per step: a promotion it initiates is submitted at the next `on_schedule_end()`, not immediately. Because only an engine step submits that promotion and collects its completion, a multi-tier setup that includes an opted-in tier (for example `p2p` alongside `fs`) keeps the engine stepping even when idle, so pause and graceful shutdown wait there too. A setup whose only secondary tier is the opted-in one still goes idle, since a peer's lookup cannot promote out of it. Work the thread can finish by itself, such as serving a peer's lookup and fetch, does not count as pending, so a producer that peers keep fetching from still goes idle. A promotion in flight still counts, since it emits KV events when it lands. Pause does not stop the P2P server either: it stops scheduling and quiesces the device, and a paused engine keeps serving peers from its CPU tier.
+- Work the thread deliberately leaves alone is batched per step: a promotion it initiates is submitted at the next `on_schedule_end()`, not immediately. Because only an engine step submits that promotion and collects its completion, a multi-tier setup that includes an opted-in tier (for example `p2p` alongside `fs`) keeps the engine stepping even when idle, so pause and graceful shutdown wait there too. A setup whose only secondary tier is the opted-in one still goes idle, since a peer's claim cannot promote out of it. Work the thread can finish by itself, such as serving a peer's lookup and fetch, does not count as pending, so a producer that peers keep fetching from still goes idle. A promotion in flight still counts, since it emits KV events when it lands. Pause does not stop the P2P server either: it stops scheduling and quiesces the device, and a paused engine keeps serving peers from its CPU tier.
 
 Setting `tier_poll_interval_s` to `0` disables the thread; opted-in tiers then get serviced once per engine step, as they were before it existed. With the thread disabled the engine keeps stepping for such a tier's lifetime, so an idle engine does not report itself idle and pause and graceful shutdown do not complete on their own. A round that keeps failing does not stop the thread: after 30 s of consecutive failures it backs off to a slower interval — the larger of 1 s and `tier_poll_interval_s` — and keeps retrying, so peers are still served while the engine is idle. Failing rounds log at most one message every 30 s: a full traceback for the first failure of a run, a one-line summary for the rest.
 
@@ -395,12 +418,12 @@ PYTHONHASHSEED=<shared-value> vllm serve ...
 
 ### Object Store
 
-Set `type: "obj"` to use the object-storage tier. The `client` field selects the storage client: `nixl-obj` (the default) for S3-compatible storage or `nixl-azure-blob` for Azure Blob Storage.
+Set `type: "obj"` to use the object-storage tier. The `client` field selects the storage client: `nixl-obj` (the default) for S3-compatible storage, `nixl-azure-blob` for Azure Blob Storage, or `nixl-infinia` for Infinia storage.
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `type` | yes | — | Must be `obj`. |
-| `client` | no | `"nixl-obj"` | Storage client: `nixl-obj` for S3-compatible storage or `nixl-azure-blob` for Azure Blob Storage. |
+| `client` | no | `"nixl-obj"` | Storage client: `nixl-obj` for S3-compatible storage, `nixl-azure-blob` for Azure Blob Storage, or `nixl-infinia` for Infinia storage. |
 | `store_config` | yes | — | Object store connection parameters (see below). |
 | `prefix` | no | `""` | Key prefix prepended to all object keys. |
 | `io_threads` | no | `4` | Number of storage backend I/O threads. |
@@ -462,6 +485,23 @@ For example, add this entry to `secondary_tiers`:
 ```
 
 For more details, see the [NIXL Azure Blob documentation](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/azure_blob/README.md).
+
+#### Infinia Storage
+
+Set `client: "nixl-infinia"`. The NIXL installation must include the
+`INFINIA` plugin. Infinia identifies storage by cluster / tenant /
+subtenant / dataset instead of bucket / endpoint. Its `store_config` fields
+are:
+
+| Key | Required | Example | Notes |
+| --- | --- | --- | --- |
+| `cluster` | no | `"cluster1"` | Infinia cluster identifier. |
+| `tenant` | no | `"red"` | Infinia tenant identifier. |
+| `subtenant` | no | `"red"` | Infinia subtenant identifier. |
+| `dataset` | no | `"red"` | Infinia dataset identifier. |
+| `backend_params` | no | `{}` | Additional NIXL INFINIA backend parameters, passed through as strings (booleans become `true`/`false`). Use it for tuning options such as `sthreads`, `num_buffers`, `num_ring_entries`, `coremasks`, `use_dmabuf`, `max_retries`, and `batch_size`; see the [NIXL INFINIA plugin README](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/infinia/README.md). The identity fields above and `num_threads` cannot be overridden here. |
+
+These tuning parameters can also be set via a TOML config file or environment variables; see the [NIXL INFINIA plugin README](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/infinia/README.md) for the full, up-to-date parameter list and precedence rules across the three configuration methods.
 
 ### P2P (Including P/D)
 

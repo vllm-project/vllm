@@ -17,6 +17,7 @@ use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 use vllm_metrics::METRICS;
+use vllm_mm_cache::MmHandouts;
 
 mod admission;
 mod aux_output;
@@ -68,6 +69,9 @@ pub struct LlmInfo {
     pub allow_missing_mm_embeddings: bool,
     /// Whether the engine receives KV cache transferred from another instance.
     pub is_kv_consumer: bool,
+    /// Whether the engine writes each request's auxiliary outputs to an object
+    /// store and lists them in [`GenerateOutput::aux_objects`].
+    pub writes_aux_objects: bool,
     /// vLLM version of the engine.
     pub vllm_version: String,
     /// Engine configuration used for `system_fingerprint`, when available.
@@ -152,6 +156,8 @@ pub struct EngineCoreLlm {
     stats_logger: Option<StatsLogger>,
     inflight: InflightRequests,
     admission: Admission,
+    /// The shm cache whose handles the engine's workers read.
+    mm_handouts: Option<Arc<dyn MmHandouts>>,
     /// Request metric handles per connected engine index, resolved at
     /// construction so the request families export zero-valued series before
     /// the first request.
@@ -181,6 +187,7 @@ impl EngineCoreLlm {
             supports_lora: client.ready_response().supports_lora,
             allow_missing_mm_embeddings: client.ready_response().allow_missing_mm_embeddings,
             is_kv_consumer: client.ready_response().is_kv_consumer,
+            writes_aux_objects: client.ready_response().writes_aux_objects,
             vllm_version: client.vllm_version().to_string(),
             fingerprint: Some(LlmFingerprint::from_engines(
                 &client.ready_responses(),
@@ -196,6 +203,7 @@ impl EngineCoreLlm {
             stats_logger: None,
             inflight: InflightRequests::new(),
             admission,
+            mm_handouts: None,
             request_metric_handles,
         }
     }
@@ -231,6 +239,13 @@ impl EngineCoreLlm {
     /// Set the queue limits that reject new requests with a retryable error.
     pub fn with_admission_limits(mut self, limits: AdmissionLimits) -> Self {
         self.admission = Admission::new(self.client.model_name(), limits);
+        self
+    }
+
+    /// Count the handles from `cache` in each engine request sent, as the
+    /// engine's workers read them, so the cache keeps each item until read.
+    pub fn with_mm_handouts(mut self, cache: Option<Arc<dyn MmHandouts>>) -> Self {
+        self.mm_handouts = cache;
         self
     }
 
@@ -392,6 +407,13 @@ impl EngineCoreLlm {
         let watermark_requested =
             (engine_request.sampling_params.as_ref()).is_some_and(|p| p.watermarking);
 
+        // A send that fails after this leaves the handles counted but unread,
+        // so their items are kept rather than reclaimed before a read.
+        if let (Some(cache), Some(features)) = (&self.mm_handouts, &engine_request.mm_features) {
+            cache.hand_out(features).map_err(|error| Error::InvalidMultimodalInput {
+                message: error.to_string(),
+            })?;
+        }
         let stream = self.client.call_observed(engine_request, Box::new(admission)).await?;
 
         let handles = (self.request_metric_handles.get(&stream.engine_index()))

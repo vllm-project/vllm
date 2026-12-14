@@ -43,7 +43,14 @@ PLAIN_ROW = 512  # a plain fp8 KV row (--kv-cache-dtype fp8_e4m3)
 # the plain cache's per-tensor scales: not 1, so a scale applied twice, or not at
 # all, shows (vLLM's default scales are 1)
 KV_SCALE, Q_SCALE = 0.5, 0.25
-REPLAYS = 300
+REPLAYS = int(os.environ.get("DSV41_MONO_REPLAYS", "300"))
+# The largest delay of a rank, in torch.cuda._sleep cycles.
+MAX_SKEW_CYCLES = 200_000
+# bounds on the layer parts the whole-layer bounds cannot see (`_check_layers`),
+# 1.2-1.5x the largest error on MI355X
+ATTN_SHARE = 0.045  # the attention's share of the residual, against bf16 dots
+ATTN_SHARE_PLAIN = 0.065  # over plain fp8 rows, which round q and P to e4m3
+SHARED_ONLY = 0.02  # the shared expert alone
 HC = 4
 
 
@@ -61,6 +68,31 @@ def _on_gfx942() -> bool:
     from vllm.platforms.rocm import on_gfx942
 
     return on_gfx942()
+
+
+def _replay_skewed(steps, rank: int, tp: int) -> None:
+    """Replays `steps` in one CUDA graph, every replay bit for bit the first
+    run. The ranks reach the hand-offs out of step: inside the graph each rank
+    is late into each step by its own amount, in another rank order each step,
+    and before each replay every rank sleeps a random time."""
+    outs = [t for step in steps for t in step()]
+    torch.accelerator.synchronize()
+    ref = [t.clone() for t in outs]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for j, step in enumerate(steps):
+            torch.cuda._sleep((rank + j) % tp * MAX_SKEW_CYCLES // tp)
+            step()
+    gen = torch.Generator().manual_seed(rank)
+    for i in range(REPLAYS):
+        torch.cuda._sleep(int(torch.randint(MAX_SKEW_CYCLES, (), generator=gen)))
+        graph.replay()
+        if i % 50 == 49 or i == REPLAYS - 1:
+            torch.accelerator.synchronize()
+            bad = [
+                j for j, (t, r) in enumerate(zip(outs, ref)) if not torch.equal(t, r)
+            ]
+            assert not bad, f"replay {i}: outputs {bad} differ from the first run"
 
 
 def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -565,31 +597,40 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         swa_ref = s["swa_cache"].clone()
         # the step's rows are new: the reference's insert changed the cache
         assert not torch.equal(swa_pre.view(torch.uint8), swa_ref.view(torch.uint8))
-        attn = torch.empty(M, H, HEAD_DIM, dtype=bf, device=device)
-        if plain_fp8_kv:
-            # as vLLM's plain path calls it (``deepseek_v4.amd.rocm``)
-            comp = s["comp_cache"]
-            rocm_aiter_ops.triton_sparse_mla_fwd(
-                q_roped, s["swa_cache"].view(f8), attn, HEAD_DIM**-0.5, swa_ptr,
-                swa_ind, kv_lora_rank=HEAD_DIM, qk_rope_head_dim=0,
-                q_scale=scales["q_scale"], kv_scale=scales["kv_scale"],
-                attn_sink=sink, extra_kv_buffer=None if comp is None else comp.view(f8),
-                extra_kv_indptr=top_ptr, extra_kv_indices=top_ind,
-                has_invalid=False, dot_precision="fp8",
-            )  # fmt: skip
-        else:
-            rocm_aiter_ops.triton_sparse_mla_fwd(
-                q_roped, s["swa_cache"], attn, HEAD_DIM**-0.5, swa_ptr, swa_ind,
-                attn_sink=sink, extra_kv_buffer=s["comp_cache"],
-                extra_kv_indptr=top_ptr, extra_kv_indices=top_ind,
-            )  # fmt: skip
-        a8 = torch.empty(M, H * HEAD_DIM, dtype=torch.float8_e4m3fn, device=device)
-        a_s = torch.empty(M, H * HEAD_DIM // 32, dtype=torch.uint8, device=device)
-        rocm_inverse_rope_mxfp8_rows(attn, s["positions"], cos_sin, ROPE, a8, a_s)
-        z = torch.ops.vllm.rocm_dsv41_mxfp8_wo_a_bmm(a8, a_s, wo_a, wo_a_s, G, O_RANK)
-        z8, zs = mxfp8_e4m3_quantize(z)
-        part = rocm_mxfp8_block32_gemm(z8, zs, wo_b, wo_b_s, bf).contiguous()
+        # this rank's wo_b output of vLLM's attention and, over plain rows, of
+        # the same with bf16 dots: the reference of the attention's share below
+        parts = []
+        for dots in ("fp8", "bf16") if plain_fp8_kv else (None,):
+            attn = torch.empty(M, H, HEAD_DIM, dtype=bf, device=device)
+            if plain_fp8_kv:
+                # as vLLM's plain path calls it (``deepseek_v4.amd.rocm``)
+                comp = s["comp_cache"]
+                rocm_aiter_ops.triton_sparse_mla_fwd(
+                    q_roped, s["swa_cache"].view(f8), attn, HEAD_DIM**-0.5, swa_ptr,
+                    swa_ind, kv_lora_rank=HEAD_DIM, qk_rope_head_dim=0,
+                    q_scale=scales["q_scale"], kv_scale=scales["kv_scale"],
+                    attn_sink=sink,
+                    extra_kv_buffer=None if comp is None else comp.view(f8),
+                    extra_kv_indptr=top_ptr, extra_kv_indices=top_ind,
+                    has_invalid=False, dot_precision=dots,
+                )  # fmt: skip
+            else:
+                rocm_aiter_ops.triton_sparse_mla_fwd(
+                    q_roped, s["swa_cache"], attn, HEAD_DIM**-0.5, swa_ptr, swa_ind,
+                    attn_sink=sink, extra_kv_buffer=s["comp_cache"],
+                    extra_kv_indptr=top_ptr, extra_kv_indices=top_ind,
+                )  # fmt: skip
+            a8 = torch.empty(M, H * HEAD_DIM, dtype=torch.float8_e4m3fn, device=device)
+            a_s = torch.empty(M, H * HEAD_DIM // 32, dtype=torch.uint8, device=device)
+            rocm_inverse_rope_mxfp8_rows(attn, s["positions"], cos_sin, ROPE, a8, a_s)
+            z = torch.ops.vllm.rocm_dsv41_mxfp8_wo_a_bmm(
+                a8, a_s, wo_a, wo_a_s, G, O_RANK
+            )
+            z8, zs = mxfp8_e4m3_quantize(z)
+            parts.append(rocm_mxfp8_block32_gemm(z8, zs, wo_b, wo_b_s, bf).contiguous())
+        part = parts[0]
         a = tensor_model_parallel_all_reduce(part.clone())
+        a_hi = tensor_model_parallel_all_reduce(parts[1].clone()) if plain_fp8_kv else a
         res2, post2, comb2, xf, ffn_pre = seam("ffn", res, a, post, comb, attn_pre)
         out = moe_out(xf)
 
@@ -613,8 +654,12 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
                 comp_block_table=s["comp_block_table"],
             )  # fmt: skip
             b = r.build(M, ratio)
-            off = scratch_layout(M, tp, tuned=b.tuned, front=b.tuned_front)["normed"][0]
-            normed = r.scratch(M, b.tuned, b.tuned_front)[off : off + M * HIDDEN * 2]
+            off = scratch_layout(
+                M, tp, ug_groups=b.ug_groups, tuned=b.tuned, front=b.tuned_front
+            )["normed"][0]
+            normed = r.scratch(M, b.tuned, b.tuned_front, b.ug_groups)[
+                off : off + M * HIDDEN * 2
+            ]
             mid = (r.res_mid, r.post_a, r.comb_a, r.pre_a)
             res_of[r] = [t.clone() for t in (*o, normed, *(t[:M] for t in mid))]
             swa_of[r] = s["swa_cache"].clone()
@@ -636,6 +681,12 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
                 got[:M].view_as(want), want, rtol=1e-4, atol=1e-5
             )
         same_in = moe_out(normed)
+        # the attention's own share of the residual, against bf16 dots: its
+        # errors hide in the bounds below
+        r0 = seam("ffn", res, torch.zeros_like(a), post, comb, attn_pre)[0].float()
+        res_hi = seam("ffn", res, a_hi, post, comb, attn_pre)[0].float()
+        share = _rel(o[1].float() - r0, res_hi - r0)
+        assert share < (ATTN_SHARE_PLAIN if plain_fp8_kv else ATTN_SHARE), (tag, share)
         # relative errors about 3x what the kernels show (0.3-0.5%). Over plain
         # rows the kernels and vLLM's fp8 dots each round q and P to e4m3 and
         # are 0.6-0.7% apart. A window-only layer (ratio 0) attends 128 keys
@@ -668,7 +719,7 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         )
         for r in runs:
             f = r.ffn(mw, part, res, post, comb, attn_pre)
-            normed = r.scratch(M)[off : off + M * HIDDEN * 2]
+            normed = r.scratch(M, ug_groups=2)[off : off + M * HIDDEN * 2]
             ffn_of[r] = [t.clone() for t in (*f, normed)]
         if generic in ffn_of:
             assert all(map(torch.equal, ffn_of[runner], ffn_of[generic])), tag
@@ -677,6 +728,22 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         torch.testing.assert_close(normed, xf, rtol=2**-7, atol=1e-6)
         # TODO: back to 0.9999 / 0.015 with the one above (ROCm/aiter#6548)
         assert _cos(f[0], out) > 0.9998 and _rel(f[0], out) < 0.02, tag
+        # the shared expert alone (routed down-projection scales at 2^-37 on
+        # both paths): its errors hide in the 2% bound above
+        routed_scales = [
+            t
+            for name, t in moe.experts.named_parameters()
+            if "w2" in name and "scale" in name
+        ]
+        saved_scales = [t.data.clone() for t in routed_scales]
+        for t in routed_scales:
+            t.data.view(torch.uint8).fill_(127 - 37)
+        shared_only = _rel(
+            runner.ffn(mw, part, res, post, comb, attn_pre)[0], moe_out(xf)
+        )
+        for t, saved in zip(routed_scales, saved_scales):
+            t.data.copy_(saved)
+        assert shared_only < SHARED_ONLY, (tag, shared_only)
         torch.accelerator.synchronize()
 
         whole, ffn = runner._outs(M, res0), runner._outs(M, res)
@@ -699,23 +766,8 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         steps.append(step)
         gate_bias.data.copy_(saved_bias)
 
-    # ---- the hand-off protocol under back-to-back launches: both step widths
-    # alternating in one graph, every replay bit for bit the first's
-    outs = [t for step in steps for t in step()]
-    torch.accelerator.synchronize()
-    ref = [t.clone() for t in outs]
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for step in steps:
-            step()
-    for i in range(REPLAYS):
-        graph.replay()
-        if i % 50 == 49 or i == REPLAYS - 1:
-            torch.accelerator.synchronize()
-            bad = [
-                j for j, (t, r) in enumerate(zip(outs, ref)) if not torch.equal(t, r)
-            ]
-            assert not bad, f"replay {i}: outputs {bad} differ from the first run"
+    # ---- the hand-off protocol: both step widths alternating in one graph
+    _replay_skewed(steps, rank, tp)
 
 
 @pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
@@ -734,7 +786,10 @@ def test_mono_decode_layer_matches_vllm(
 
 @pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
 @pytest.mark.skipif(not shutil.which("llvm-objdump"), reason="needs llvm-objdump")
-def test_mono_decode_k2_tp4_no_scratch(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("plain_fp8_kv", [False, True])
+def test_mono_decode_k2_tp4_no_scratch(
+    monkeypatch: pytest.MonkeyPatch, plain_fp8_kv: bool
+):
     """TP4 K2 at 14 rows, where the MoE push's peer bases spilled: no scratch."""
     flyc = pytest.importorskip("flydsl.compiler")
     from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild, build_mono_k2
@@ -742,7 +797,7 @@ def test_mono_decode_k2_tp4_no_scratch(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setenv("COMPILE_ONLY", "1")
     monkeypatch.setenv("FLYDSL_RUNTIME_ENABLE_CACHE", "0")
-    k2 = build_mono_k2(MonoBuild(14, 4, 2))
+    k2 = build_mono_k2(MonoBuild(14, 4, 2, plain_fp8_kv=plain_fp8_kv))
     flyc.compile(k2, *[0] * (k2.func.__code__.co_argcount - 1))
     elf = code_object(k2._last_compiled[1]._ir_text)
     isa = subprocess.check_output(["llvm-objdump", "-d", "-"], input=elf)
@@ -952,27 +1007,15 @@ def _replay_942(rank: int, tp: int, device) -> None:
             )
         )
 
-    # the hand-off protocol under back-to-back launches: the three step widths
-    # alternating in one graph, every replay bit for bit the first's
-    outs = [t for step in steps for t in step()]
-    torch.accelerator.synchronize()
-    ref = [t.clone() for t in outs]
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for step in steps:
-            step()
-    for i in range(REPLAYS):
-        graph.replay()
-        if i % 50 == 49 or i == REPLAYS - 1:
-            torch.accelerator.synchronize()
-            bad = [
-                j for j, (t, r) in enumerate(zip(outs, ref)) if not torch.equal(t, r)
-            ]
-            assert not bad, f"replay {i}: outputs {bad} differ from the first run"
+    # the hand-off protocol: the three step widths alternating in one graph
+    _replay_skewed(steps, rank, tp)
 
 
 @pytest.mark.skipif(not _on_gfx942(), reason="the gfx942 mono kernels")
 @pytest.mark.parametrize("tp", [4, 8])
+# A hand-off that misses a wait hangs. The thread method ends the run with the
+# test named; the signal method cannot interrupt the Ray ranks.
+@pytest.mark.timeout(600, method="thread")
 def test_mono_decode_942_replays(monkeypatch: pytest.MonkeyPatch, tp: int):
     # The gfx942 kernels build for TP4 and TP8. At TP8 a rank has 8 heads,
     # one padded 16-wide head tile, and a 288-wide routed intermediate, whose
