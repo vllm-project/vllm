@@ -189,27 +189,28 @@ class ECTieringManager:
         self.release_prefetch(request_id)
         self._secondary.release_request(request_id)
 
-    def reset(self, weight_version: str | None = None) -> None:
+    def select_weight_version(self, weight_version: str) -> None:
+        """Derive keys from the original configuration, independent of update order."""
+        if weight_version.strip():
+            self._namespace_digest = hash_factors(
+                {
+                    "namespace": self._base_namespace_digest,
+                    "weight_version": weight_version,
+                }
+            )
+
+    def reset(self) -> None:
         """Stop promoting encodings from before a weight update.
 
-        Use a stable digest for a trusted checkpoint and a private one otherwise.
-        The shared directory and its capacity accounting stay intact.
+        New lookups and stores use a fresh per-engine digest. The shared
+        directory and its capacity accounting stay intact.
 
         Drop queued save descriptors and release prefetch holds before the
         CPU cache resets. Do not clear or rekey `_pending_reads` or
         `_pending_writes`. `poll()` needs the pre-reset keys to match late
         completions and release the CPU blocks held by those transfers.
         """
-        self._namespace_digest = (
-            hash_factors(
-                {
-                    "namespace": self._base_namespace_digest,
-                    "weight_version": weight_version,
-                }
-            )
-            if weight_version and weight_version.strip()
-            else secrets.token_hex(32)
-        )
+        self._namespace_digest = secrets.token_hex(32)
         self._descriptors.clear()
         for request_id in tuple(self._prefetch_requests):
             self.request_finished(request_id)

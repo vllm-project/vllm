@@ -220,7 +220,7 @@ class EngineCoreClient(ABC):
     ) -> bool:
         raise NotImplementedError
 
-    def reset_encoder_cache(self, weight_version: str | None = None) -> None:
+    def reset_encoder_cache(self) -> None:
         raise NotImplementedError
 
     def sleep(
@@ -240,6 +240,9 @@ class EngineCoreClient(ABC):
     def execute_dummy_batch(self) -> None:
         raise NotImplementedError
 
+    def finish_weight_update(self, weight_version: str | None) -> None:
+        raise NotImplementedError
+
     def set_weight_version(self, weight_version: str) -> None:
         raise NotImplementedError
 
@@ -253,6 +256,9 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     async def check_health_generate_async(self, engine_rank: int) -> EngineHealthState:
+        raise NotImplementedError
+
+    async def finish_weight_update_async(self, weight_version: str | None) -> None:
         raise NotImplementedError
 
     async def set_weight_version_async(self, weight_version: str) -> None:
@@ -336,9 +342,7 @@ class EngineCoreClient(ABC):
     ) -> bool:
         raise NotImplementedError
 
-    async def reset_encoder_cache_async(
-        self, weight_version: str | None = None
-    ) -> None:
+    async def reset_encoder_cache_async(self) -> None:
         raise NotImplementedError
 
     async def sleep_async(
@@ -484,8 +488,8 @@ class InprocClient(EngineCoreClient):
             reset_running_requests, reset_connector
         )
 
-    def reset_encoder_cache(self, weight_version: str | None = None) -> None:
-        self.engine_core.reset_encoder_cache(weight_version)
+    def reset_encoder_cache(self) -> None:
+        self.engine_core.reset_encoder_cache()
 
     def sleep(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
@@ -506,6 +510,9 @@ class InprocClient(EngineCoreClient):
 
     def execute_dummy_batch(self) -> None:
         self.engine_core.execute_dummy_batch()
+
+    def finish_weight_update(self, weight_version: str | None) -> None:
+        self.engine_core.finish_weight_update(weight_version)
 
     def set_weight_version(self, weight_version: str) -> None:
         self.engine_core.set_weight_version(weight_version)
@@ -1154,8 +1161,8 @@ class SyncMPClient(MPClient):
             "reset_prefix_cache", reset_running_requests, reset_connector
         )
 
-    def reset_encoder_cache(self, weight_version: str | None = None) -> None:
-        self.call_utility("reset_encoder_cache", weight_version)
+    def reset_encoder_cache(self) -> None:
+        self.call_utility("reset_encoder_cache")
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.call_utility("add_lora", lora_request)
@@ -1185,6 +1192,9 @@ class SyncMPClient(MPClient):
 
     def execute_dummy_batch(self) -> None:
         self.call_utility("execute_dummy_batch")
+
+    def finish_weight_update(self, weight_version: str | None) -> None:
+        self.call_utility("finish_weight_update", weight_version)
 
     def set_weight_version(self, weight_version: str) -> None:
         self.call_utility("set_weight_version", weight_version)
@@ -1451,10 +1461,8 @@ class AsyncMPClient(MPClient):
             )
         )
 
-    async def reset_encoder_cache_async(
-        self, weight_version: str | None = None
-    ) -> None:
-        await self.call_utility_async("reset_encoder_cache", weight_version)
+    async def reset_encoder_cache_async(self) -> None:
+        await self.call_utility_async("reset_encoder_cache")
 
     async def sleep_async(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
@@ -1495,6 +1503,9 @@ class AsyncMPClient(MPClient):
             "check_health_generate", engine=engine_rank.to_bytes(2, "little")
         )
         return EngineHealthState(state)
+
+    async def finish_weight_update_async(self, weight_version: str | None) -> None:
+        await self.call_utility_async("finish_weight_update", weight_version)
 
     async def set_weight_version_async(self, weight_version: str) -> None:
         await self.call_utility_async("set_weight_version", weight_version)

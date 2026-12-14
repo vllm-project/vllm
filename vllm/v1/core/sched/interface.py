@@ -241,7 +241,7 @@ class SchedulerInterface(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def reset_encoder_cache(self, weight_version: str | None = None) -> None:
+    def reset_encoder_cache(self) -> None:
         """Reset the encoder cache to invalidate all cached encoder outputs.
 
         This should be called when model weights are updated to ensure

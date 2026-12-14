@@ -3835,7 +3835,7 @@ class Scheduler(SchedulerInterface):
 
         return True
 
-    def reset_encoder_cache(self, weight_version: str | None = None) -> None:
+    def reset_encoder_cache(self) -> None:
         """Reset the encoder cache to invalidate all cached encoder outputs.
 
         This should be called when model weights are updated to ensure
@@ -3844,10 +3844,7 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_manager.reset()
         self._encoder_cache_epoch += 1
         if self.ec_connector is not None:
-            if weight_version is None:
-                self.ec_connector.reset()
-            else:
-                self.ec_connector.reset_for_weight_version(weight_version)
+            self.ec_connector.reset()
         # An idle engine does not call `update_from_output`, so publish the
         # queued `AllECCleared` here instead of on the next request.
         self._publish_ec_events(self.encoder_cache_manager.take_events())

@@ -29,14 +29,6 @@ class ECTieringConnector(ECCPUConnector):
 
     _encoder_cache_query: Callable[[Request, int], int | None]
 
-    def reset_for_weight_version(self, weight_version: str) -> None:
-        from vllm.distributed.ec_transfer.ec_connector.tiering.scheduler import (
-            ECTieringScheduler,
-        )
-
-        assert isinstance(self.connector_scheduler, ECTieringScheduler)
-        self.connector_scheduler.reset(weight_version)
-
     def on_new_request(self, request: Request) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
@@ -67,4 +59,6 @@ class ECTieringConnector(ECCPUConnector):
         )
 
         self._encoder_cache_query = lambda request, input_id: None
-        return ECTieringScheduler(vllm_config)
+        scheduler = ECTieringScheduler(vllm_config)
+        self.select_weight_version = scheduler.select_weight_version
+        return scheduler

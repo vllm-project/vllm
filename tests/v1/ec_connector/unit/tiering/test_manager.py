@@ -718,9 +718,15 @@ def test_weight_version_reuses_files_across_restart_and_reset(indexed_scheduler)
         ECTieringScheduler,
     )
 
-    writer = indexed_scheduler
-    config = writer._vllm_config
-    writer.reset("run-a/42")
+    config = indexed_scheduler._vllm_config
+    assert indexed_scheduler.select_weight_version is None
+    indexed_scheduler.shutdown()
+    tier = config.ec_transfer_config.ec_connector_extra_config["secondary_tiers"][0]
+    tier["initial_weight_version"] = "run-a/41"
+    writer = ECTieringScheduler(config)
+    writer.reset()
+    assert writer.select_weight_version is not None
+    writer.select_weight_version("run-a/42")
     entry = writer._primary.alloc("saved", 2, (2, 32))
     for view in writer._primary.block_views(entry.block_ids):
         view[:] = b"x" * len(view)
@@ -732,7 +738,7 @@ def test_weight_version_reuses_files_across_restart_and_reset(indexed_scheduler)
     writer._tiering_manager.poll()
     writer.shutdown()
 
-    config.ec_transfer_config.initial_weight_version = "run-a/42"
+    tier["initial_weight_version"] = "run-a/42"
     reader = ECTieringScheduler(config)
 
     def check(expected_hit):
@@ -749,9 +755,12 @@ def test_weight_version_reuses_files_across_restart_and_reset(indexed_scheduler)
         check(True)
         reader.reset()
         check(False)
-        reader.reset("run-b/42")
+        reader.reset()
+        assert reader.select_weight_version is not None
+        reader.select_weight_version("run-b/42")
         check(False)
-        reader.reset("run-a/42")
+        reader.reset()
+        reader.select_weight_version("run-a/42")
         check(True)
     finally:
         reader.shutdown()

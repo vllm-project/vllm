@@ -231,9 +231,9 @@ The Rust frontend's optional gRPC `Control` service exposes the same pause, slee
 ## Sharing filesystem encoder cache entries across weight updates
 
 With `ECTieringConnector` and a filesystem tier, set
-`initial_weight_version` in `--ec-transfer-config` to the checkpoint ID
-loaded at startup, for example `"run-a/41"`. This opts into versioned
-sharing and initializes the reported weight version. Only enable this
+`initial_weight_version` in the `fs` entry of `ec_connector_extra_config.secondary_tiers`
+to the checkpoint ID loaded at startup, for example `"run-a/41"`. This opts into versioned
+sharing without changing the reported model version. Only enable this
 when each ID identifies immutable weights across all engines and restarts
 using the directory. A step number alone can collide across training runs.
 

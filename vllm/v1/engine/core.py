@@ -167,12 +167,7 @@ class EngineCore:
 
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
-        ec_config = vllm_config.ec_transfer_config
-        self._weight_version = (
-            ec_config.initial_weight_version
-            if ec_config is not None and ec_config.initial_weight_version is not None
-            else "default"
-        )
+        self._weight_version = "default"
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -960,7 +955,7 @@ class EngineCore:
             reset_running_requests, reset_connector
         )
 
-    def reset_encoder_cache(self, weight_version: str | None = None) -> None:
+    def reset_encoder_cache(self) -> None:
         """Reset the encoder cache to invalidate all cached encoder outputs.
 
         This should be called when model weights are updated to ensure
@@ -976,7 +971,7 @@ class EngineCore:
             )
 
         # Reset the scheduler's encoder cache manager (logical state)
-        self.scheduler.reset_encoder_cache(weight_version)
+        self.scheduler.reset_encoder_cache()
         # Reset the GPU model runner's encoder cache (physical storage)
         self.model_executor.reset_encoder_cache()
 
@@ -1280,6 +1275,16 @@ class EngineCore:
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
+
+    def finish_weight_update(self, weight_version: str | None) -> None:
+        self.collective_rpc("finish_weight_update")
+        connector = self.scheduler.get_ec_connector()
+        if connector is not None and connector.select_weight_version is not None:
+            self.reset_encoder_cache()
+            if weight_version:
+                connector.select_weight_version(weight_version)
+        if weight_version is not None:
+            self.set_weight_version(weight_version)
 
     def set_weight_version(self, weight_version: str) -> None:
         self._weight_version = weight_version

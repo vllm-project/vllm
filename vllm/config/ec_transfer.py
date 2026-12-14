@@ -50,14 +50,6 @@ class ECTransferConfig:
     ec_connector_extra_config: dict[str, Any] = field(default_factory=dict)
     """any extra config that the connector may need."""
 
-    initial_weight_version: str | None = None
-    """Opt into filesystem EC sharing by weight version. Set to the globally
-    unique checkpoint ID loaded at startup. Pass the same kind of ID to
-    finish_weight_update while paused. Never reuse an ID for different weights,
-    even across runs sharing a directory. An unversioned update or manual
-    reset isolates the engine until the next versioned update.
-    """
-
     ec_connector_module_path: str | None = None
     """The Python module path to dynamically load the EC connector from.
     Only supported in V1."""
@@ -77,12 +69,6 @@ class ECTransferConfig:
         return {}
 
     def __post_init__(self) -> None:
-        if self.initial_weight_version is not None:
-            if self.ec_connector != "ECTieringConnector":
-                raise ValueError("initial_weight_version requires ECTieringConnector")
-            if not self.initial_weight_version.strip():
-                raise ValueError("initial_weight_version must be non-empty")
-
         if self.engine_id is None:
             self.engine_id = str(uuid.uuid4())
 
