@@ -193,3 +193,17 @@ For `256K`-context requests, uncompressed JSON request bodies reach `0.9 MiB` to
    - Standard uncompressed HTTP clients continue to work identically.
 2. **Binary `msgspec.json` / `orjson` Fast-Path & `75s` Keep-Alive**:
    - Bypasses `aiohttp`'s default `stdlib json.dumps` on both Prefill and Decode hops, cutting `1.57 MiB` gateway parse + dual-encode CPU overhead by **`2.1x`** and preventing event-loop queuing during `200`-user bursts.
+
+---
+
+## 6. Interactive Agentic Workloads (`tools` Prefix Affinity, Default-Off Thinking, Streaming Usage)
+
+Agentic tool-calling clients frequently send `20K-30K` tokens of static `tools` schemas and workspace instructions even on short `1-2` word user turns, and upstream observability proxies often omit `stream_options.include_usage`:
+
+1. **Prompt-Order `tools`-Aware Prefix Affinity**:
+   - In `DeepSeek-V4.1` chat templates, `system`/`developer` messages and `tools` definitions render at the beginning of the token sequence before the first `user` message.
+   - `prefix_affinity_pd_router.py` computes an O(1) structural fingerprint over `(leading system/developer text + tools schema signature)` whenever `tools` is present, ensuring brand-new sessions sharing the same toolset pin to a warmed Prefill engine (`~300-475 ms` TTFT instead of `3.2-3.8 s` cold prefill).
+2. **Hot-Reloadable Thinking Policy (`"thinking_policy": "default_off"`)**:
+   - `vllm/tokenizers/deepseek_v41.py` defaults unspecified `/v1/chat/completions` requests to `thinking=True` with `effort="high"`. Setting `"thinking_policy": "default_off"` in the router config disables `<think>` chains by default for sub-second interactive responses while honoring explicit `reasoning_effort` (`"low"` / `"high"`) or `X-Enable-Thinking: 1` requests.
+3. **Hot-Reloadable Streaming Usage Policy (`"stream_usage_policy": "default_on"`)**:
+   - Automatically injects `stream_options: {"include_usage": true}` on `"stream": true` requests when omitted by upstream proxies (and strips `stream_options` on internal `stream=False` Prefill KV-producer hops), ensuring observability dashboards always record accurate `prompt_tokens` and `completion_tokens`.
