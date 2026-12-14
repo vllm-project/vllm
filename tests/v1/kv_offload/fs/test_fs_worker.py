@@ -173,15 +173,18 @@ def _load(worker: ThreadPoolFSWorker, path) -> None:
     completion.result()
 
 
-def test_failed_load_removes_short_file(posix_worker, tmp_path):
+def test_failed_load_removes_short_file(posix_worker, tmp_path, monkeypatch):
     """Stores skip existing files, so a short one must go for the block to be
     stored again."""
     path = tmp_path / "block.bin"
     path.write_bytes(_SHORT)
+    warning = MagicMock()
+    monkeypatch.setattr(fs_worker.logger, "warning", warning)
 
     with pytest.raises(RuntimeError, match="short read"):
         _load(posix_worker, path)
     assert not path.exists()
+    assert warning.call_args.args[1:] == (str(path),)
 
 
 def test_failed_load_keeps_full_file(posix_worker, tmp_path):

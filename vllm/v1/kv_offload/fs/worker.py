@@ -269,6 +269,7 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         try:
             if os.path.getsize(file_path) < required_size:
                 os.remove(file_path)
+                logger.warning("Removed short block file %s", file_path)
         except FileNotFoundError:
             pass
         except OSError as e:
