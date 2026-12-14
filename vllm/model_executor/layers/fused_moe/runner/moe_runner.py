@@ -327,25 +327,6 @@ class MoERunner(MoERunnerInterface):
             for module in self._shared_experts.modules():
                 yield getattr(module, "quant_method", None)
 
-    def _custom_forward_entry(self) -> Callable | None:
-        # A quant method may supply its own forward entry (same signature and
-        # result as moe_forward / moe_forward_shared), for example one that
-        # writes into outputs allocated in traced code.
-        has_shared = self._shared_experts is not None
-        selected: Callable | None = None
-        for method in self._runner_quant_methods():
-            factory = getattr(method, "moe_forward_entry", None)
-            if factory is None:
-                continue
-            entry = factory(has_shared)
-            if selected is not None and entry is not selected:
-                raise RuntimeError(
-                    "Conflicting custom moe_forward_entry implementations within "
-                    f"MoERunner {self.layer_name}"
-                )
-            selected = entry
-        return selected
-
     def _select_forward(self) -> Callable:
         # A quant method may need the shared experts on the main stream (PRQ:
         # its kernels and the shared experts share vLLM's workspace, which is
@@ -355,9 +336,6 @@ class MoERunner(MoERunnerInterface):
             for method in self._runner_quant_methods()
         ):
             self._shared_experts.on_main_stream = True
-
-        if (entry := self._custom_forward_entry()) is not None:
-            return entry
 
         if current_platform.is_tpu():
             # TODO: Once the OOM issue for the TPU backend is resolved, we
