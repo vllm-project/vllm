@@ -385,7 +385,8 @@ vllm serve vllm-sr/d3
 ### Kanana-2-v-decide
 
 [`kakaocorp/kanana-2-v-decide-3b-2611`](https://huggingface.co/kakaocorp/kanana-2-v-decide-3b-2611)
-is a Qwen3-VL embedding model with a gated vision attention. It answers a
+is a multimodal decision model built on Kanana-2-v-3b, which pairs the
+Kanana-2-3b language model with the Kanana vision encoder. It answers a
 question by comparing an embedding of the state and the question with an
 embedding of each option. vLLM serves it as an embedding model, with
 `--trust-remote-code` for the checkpoint's config class.
