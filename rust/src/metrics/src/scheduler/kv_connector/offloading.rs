@@ -172,6 +172,13 @@ const DEFINITIONS: &[Definition] = &[
     },
     // `CPUOffloadingSpec.build_metric_definitions`.
     Definition {
+        name: "vllm:kv_offload_hint_actions",
+        help: "KV hint actions the CPU offloading tier acted on, labeled by action type and \
+               outcome (applied, ignored, rejected)",
+        labels: &["action_type", "outcome"],
+        kind: Kind::Counter,
+    },
+    Definition {
         name: "vllm:kv_offload_hint_keys",
         help: "Keys targeted by applied KV hint actions, labeled by action type and outcome \
                (applied, not_cached, lease_limit, retained)",
@@ -716,6 +723,13 @@ mod tests {
             data: BTreeMap::from([
                 ("vllm:kv_offload_load_bytes".to_string(), value(4096.0)),
                 ("vllm:kv_offload_dropped_chunks".to_string(), value(3.0)),
+                (
+                    "vllm:kv_offload_hint_actions".to_string(),
+                    BTreeMap::from([(
+                        vec!["cpu.retain".to_string(), "applied".to_string()],
+                        OffloadingSample::Value(1.0),
+                    )]),
+                ),
                 ("vllm:kv_offload_store_time".to_string(), value(0.25)),
                 (
                     "vllm:kv_offload_store_size".to_string(),
@@ -786,6 +800,7 @@ mod tests {
             vllm:kv_offload_cpu_chunk_lifetime_seconds_count{model_name="model",engine="0",reason="eviction"} 2
             vllm:kv_offload_cpu_chunk_lifetime_seconds_sum{model_name="model",engine="0",reason="eviction"} 90.0
             vllm:kv_offload_dropped_chunks_total{model_name="model",engine="0"} 6.0
+            vllm:kv_offload_hint_actions_total{model_name="model",engine="0",action_type="cpu.retain",outcome="applied"} 2.0
             vllm:kv_offload_load_bytes_total{model_name="model",engine="0"} 8192.0
             vllm:kv_offload_size_count{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 4
             vllm:kv_offload_size_sum{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 10000000.0
