@@ -390,7 +390,7 @@ INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
 
 ### Scaling to Multiple Replicas with Shared Storage (ReadWriteMany / NFS)
 
-The single-replica example above uses a `ReadWriteOnce` (RWO) PVC, which can only be mounted on one node at a time. When scaling vLLM across multiple GPU nodes, use a **`ReadWriteMany` (RWX) NFS 4.1** volume (such as Azure Files SSD Provisioned v2 on AKS, Amazon EFS on EKS, or Google Cloud Filestore on GKE) to download model weights once and mount them read-only into every replica.
+The single-replica example above uses a `ReadWriteOnce` (RWO) PVC, which can only be mounted on one node at a time. When scaling vLLM across multiple GPU nodes, use a **`ReadWriteMany` (RWX) NFS 4.1** volume (for example, Azure Files SSD Provisioned v2 on AKS or another RWX NFS storage provider) to download model weights once and mount them read-only into every replica.
 
 vLLM automatically detects `NFS4` filesystems and enables multi-threaded safetensors prefetching into the OS page cache when the checkpoint fits within 90% of available host RAM (controlled by `--safetensors-load-strategy` and `--safetensors-prefetch-num-threads`). You can also mount a separate read-write `subPath` on the same RWX PVC for `VLLM_CACHE_ROOT` and `TORCHINDUCTOR_CACHE_DIR` to share `torch.compile` caches across pods.
 
@@ -440,6 +440,11 @@ vLLM automatically detects `NFS4` filesystems and enables multi-threaded safeten
           containers:
             - name: vllm
               image: vllm/vllm-openai:latest
+              resources:
+                limits:
+                  nvidia.com/gpu: "1"
+                requests:
+                  nvidia.com/gpu: "1"
               args:
                 - "/models/Qwen2.5-32B-Instruct"
                 - "--served-model-name"
