@@ -231,10 +231,9 @@ cd vllm
 VLLM_CUTLASS_SRC_DIR=/path/to/cutlass uv pip install -e . --torch-backend=auto
 ```
 
-For a plain Rubin (`10.7`) build, vLLM's CUTLASS kernels use the native
-SM107 family target with CUDA 13.4 or newer and headers that support it.
-Older CUTLASS overrides use the compatible SM100 family target. FlashMLA
-uses the CUTLASS submodule from its own checkout.
+For native Rubin (`10.7`) builds, use CUDA 13.4 or newer and a CUTLASS checkout
+with SM107 support, such as the pinned v4.8.1. FlashMLA uses the CUTLASS
+submodule from its own checkout.
 
 ##### Troubleshooting
 

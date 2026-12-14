@@ -613,11 +613,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     set(SM100_ARCHS
       12.8: 10.0a 10.1a 10.3a
       13.0: 10.0f 11.0f # 10.0f overrides 10.0a and 10.3a
+      13.4: 10.7f
     )
-    cutlass_supports_sm107f(CUTLASS_HAS_SM107F "${cutlass_SOURCE_DIR}/include")
-    if(CUTLASS_HAS_SM107F)
-      list(APPEND SM100_ARCHS 13.4: 10.7f)
-    endif()
     set(SM120_ARCHS
       12.8: 12.0a 12.1a
       13.0: 12.0f # overrides 12.0a 12.1a

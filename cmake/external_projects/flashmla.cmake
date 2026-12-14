@@ -19,7 +19,7 @@ else()
   FetchContent_Declare(
         flashmla
         GIT_REPOSITORY https://github.com/vllm-project/FlashMLA
-        GIT_TAG b18ed7442d7da2fdc38eac11436e28acc04cb1e6
+        GIT_TAG 2afdac42fdd8418d86e410768efed2930250a7e7
         GIT_PROGRESS TRUE
         CONFIGURE_COMMAND ""
         BUILD_COMMAND ""
@@ -57,13 +57,6 @@ cuda_archs_for_compiler(FLASH_MLA_ARCHS "${CUDA_ARCHS}"
 )
 if(FLASH_MLA_ARCHS)
     message(STATUS "FlashMLA CUDA architectures: ${FLASH_MLA_ARCHS}")
-    set(FLASH_MLA_COMPAT_FLAGS)
-    cutlass_supports_sm107f(FLASH_MLA_CUTLASS_HAS_SM107F
-        "${flashmla_SOURCE_DIR}/csrc/3rdparty/cutlass/include")
-    if(NOT FLASH_MLA_CUTLASS_HAS_SM107F)
-        list(APPEND FLASH_MLA_COMPAT_FLAGS "-include"
-            "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cutlass_extensions/sm107_compat.h")
-    endif()
     set(VLLM_FLASHMLA_GPU_FLAGS ${VLLM_GPU_FLAGS})
     list(APPEND VLLM_FLASHMLA_GPU_FLAGS "--expt-relaxed-constexpr" "--expt-extended-lambda" "--use_fast_math")
 
@@ -83,7 +76,6 @@ if(FLASH_MLA_ARCHS)
 
         # sm100 sparse prefill
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd/head64/instantiations/phase1_h64_k512.cu
-        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd/head128/instantiations/phase1_k512.cu
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/instantiations/phase1_k512.cu
 
         # sm100 sparse decode
@@ -188,7 +180,7 @@ if(FLASH_MLA_ARCHS)
         DESTINATION vllm
         LANGUAGE ${VLLM_GPU_LANG}
         SOURCES ${FlashMLA_SOURCES}
-        COMPILE_FLAGS ${VLLM_GPU_FLAGS} ${FLASH_MLA_COMPAT_FLAGS}
+        COMPILE_FLAGS ${VLLM_GPU_FLAGS}
         ARCHITECTURES ${VLLM_GPU_ARCHES}
         INCLUDE_DIRECTORIES ${FlashMLA_INCLUDES}
         USE_SABI 3
@@ -217,7 +209,7 @@ if(FLASH_MLA_ARCHS)
         DESTINATION vllm
         LANGUAGE ${VLLM_GPU_LANG}
         SOURCES ${FlashMLA_Extension_SOURCES}
-        COMPILE_FLAGS ${VLLM_FLASHMLA_GPU_FLAGS} ${FLASH_MLA_COMPAT_FLAGS}
+        COMPILE_FLAGS ${VLLM_FLASHMLA_GPU_FLAGS}
         ARCHITECTURES ${VLLM_GPU_ARCHES}
         INCLUDE_DIRECTORIES ${FlashMLA_Extension_INCLUDES}
         USE_SABI 3
