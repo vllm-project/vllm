@@ -1722,7 +1722,6 @@ class OffloadingConnectorScheduler:
                     continue
                 if req_id in self._draining_req_ids:
                     continue
-                req_status.finished_decode_states = None
                 req_status.finished_signaled = True
                 self.manager.on_request_finished(req_status.make_req_context())
                 if not req_status.transfer_jobs:
@@ -1977,8 +1976,8 @@ class OffloadingConnectorScheduler:
 
         if self._store_finished_decode and block_ids:
             # Save the exact sources before Core drops the request block table.
-            req_status.finished_decode_states = collect_finished_decode_states(
-                self.config, req_status, block_ids
+            req_status.finished_boundary_state_offloads = (
+                collect_finished_decode_states(self.config, req_status, block_ids)
             )
 
         # Keep req_status alive: the store handlers process finished_req_ids

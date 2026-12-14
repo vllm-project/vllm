@@ -217,16 +217,18 @@ class OnComputeStoreHandler(StoreTriggerHandler):
 
         # Recurrent groups are not in the chunk drain. The finish callback
         # snapshotted the last retained decode block before Core freed it.
-        finished_decode_states = {}
+        finished_boundary_state_offloads = {}
         for req_id in finished:
             req_status = req_states.get(req_id)
-            if req_status is not None and req_status.finished_decode_states:
-                finished_decode_states[req_id] = req_status.finished_decode_states
-        if finished_decode_states:
+            if req_status is not None and req_status.finished_boundary_state_offloads:
+                finished_boundary_state_offloads[req_id] = (
+                    req_status.finished_boundary_state_offloads
+                )
+        if finished_boundary_state_offloads:
             build_aligned_boundary_store_jobs(
                 self._config,
                 self._events_tracker,
-                finished_decode_states,
+                finished_boundary_state_offloads,
                 req_states,
                 sink,
                 finished_source=True,
