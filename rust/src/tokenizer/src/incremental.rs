@@ -80,6 +80,10 @@ const SAFE_SUFFIX_MAX: usize = 6;
 /// that decodes to text holds at least one byte.
 const MAX_PARTIAL_CHAR_TOKENS: usize = 3;
 
+/// The most U+FFFD an incomplete character decodes to: byte fallback gives one
+/// per byte, and a character has at most 3 bytes before its last.
+const MAX_PENDING_REPLACEMENTS: usize = 3;
+
 impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
     /// Decide whether `token_id` can be anchored at its own first byte inside
     /// `new_chunk`, separately from the older tokens still pending.
@@ -214,10 +218,18 @@ impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
     }
 }
 
-/// Length of the text in `string` that later tokens cannot change: all but a
-/// trailing run of U+FFFD, which is what an incomplete character decodes to.
+/// Length of the text in `string` that later tokens cannot change: all but the
+/// trailing U+FFFD an incomplete character may have decoded to. Any U+FFFD
+/// before those is final, so a run of them never holds text back for long.
 fn determined_len(string: &str) -> usize {
-    string.trim_end_matches('\u{FFFD}').len()
+    let mut end = string.len();
+    for _ in 0..MAX_PENDING_REPLACEMENTS {
+        match string[..end].strip_suffix('\u{FFFD}') {
+            Some(rest) => end = rest.len(),
+            None => break,
+        }
+    }
+    end
 }
 
 impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
@@ -230,7 +242,13 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
         self.ids.push(token_id);
         let string = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
         let prefix_len = self.prefix.len();
-        let determined = determined_len(&string);
+        // Byte fallback decodes a whole byte run as U+FFFD until it is valid,
+        // which also replaces released text; nothing is determined then.
+        let determined = if string.starts_with(&self.prefix) {
+            determined_len(&string)
+        } else {
+            string.trim_end_matches('\u{FFFD}').len()
+        };
         let produced_text = determined > prefix_len;
 
         // Skipped undefined IDs leave the decoded text unchanged. Check only
@@ -451,6 +469,7 @@ mod tests {
                     1 => &b"\xe1\x9e"[..],
                     2 => b"\x92\xe1\x9e",
                     3 => b"\x92",
+                    4 => "\u{FFFD}".as_bytes(),
                     _ => unreachable!("unexpected token id: {id}"),
                 })
                 .copied()
@@ -496,6 +515,62 @@ mod tests {
             assert_eq!(decoder.push_token(2).unwrap(), "ធ".len());
         }
         assert!(backend.longest_decode.load(Ordering::Relaxed) <= 3);
+    }
+
+    /// U+FFFD that no later token can change are released as they come.
+    #[test]
+    fn replacement_run_is_released_as_it_grows() {
+        let backend = BytePieceBackend::default();
+        let mut decoder = backend.create_decode_stream(&[], false, 0);
+
+        for i in 0..100 {
+            let new_bytes = decoder.push_token(4).unwrap();
+            assert_eq!(new_bytes, if i < 3 { 0 } else { "\u{FFFD}".len() });
+        }
+        assert_eq!(decoder.flush(None).unwrap().1.text, "\u{FFFD}".repeat(100));
+    }
+
+    /// Byte fallback: ids are bytes, and a byte run decodes as one U+FFFD per
+    /// byte unless the whole run is valid UTF-8.
+    #[derive(Debug)]
+    struct ByteFallbackBackend;
+
+    impl Tokenizer for ByteFallbackBackend {
+        fn encode_with(
+            &self,
+            _text: &str,
+            _add_special_tokens: bool,
+            _added_tokens: AddedTokens,
+        ) -> Result<Vec<u32>> {
+            unreachable!()
+        }
+
+        fn decode(&self, token_ids: &[u32], _skip_special_tokens: bool) -> Result<String> {
+            let bytes: Vec<u8> = token_ids.iter().map(|&id| id as u8).collect();
+            Ok(String::from_utf8(bytes).unwrap_or_else(|_| "\u{FFFD}".repeat(token_ids.len())))
+        }
+
+        fn token_to_id(&self, _token: &str) -> Option<u32> {
+            unreachable!()
+        }
+
+        fn id_to_token(&self, id: u32) -> Option<String> {
+            Some(id.to_string())
+        }
+    }
+
+    /// An incomplete character turns the released one before it back into
+    /// U+FFFD too; none of those is released.
+    #[test]
+    fn byte_fallback_run_releases_only_complete_characters() {
+        let backend = ByteFallbackBackend;
+        let mut decoder = backend.create_decode_stream(&[], false, 0);
+
+        // 鑫 = E9 91 AB, twice.
+        let new_bytes =
+            [0xe9, 0x91, 0xab, 0xe9, 0x91, 0xab].map(|id| decoder.push_token(id).unwrap());
+        assert_eq!(new_bytes, [0, 0, 3, 0, 0, 3]);
+        assert_eq!(decoder.flush(None).unwrap().1.text, "鑫鑫");
     }
 
     /// Backend where token 0 is a special token.
