@@ -71,7 +71,6 @@ pub(crate) enum JsonToolCallEvent {
     Text { len: usize },
     ToolCallStart,
     ToolCallHeader { function_name: String },
-    ToolCallArgumentsStart,
     Arguments { len: usize },
     ToolCallDelimiter,
     ToolCallEnd,
@@ -106,7 +105,9 @@ impl JsonToolCallParser {
         while let Some((event, consumed_len)) = parse_buffered_event(&self.buffer, |input| {
             parse_next_json_tool_call_event(input, &mut self.mode, config)
         })? {
-            self.apply_event(event, output)?;
+            if let Some(event) = event {
+                self.apply_event(event, output)?;
+            }
             self.buffer.drain(..consumed_len);
         }
 
@@ -151,11 +152,6 @@ impl JsonToolCallParser {
                     arguments: String::new(),
                 });
             }
-            JsonToolCallEvent::ToolCallArgumentsStart => {
-                self.mode = JsonToolCallMode::Arguments {
-                    json_scan: JsonObjectScanState::default(),
-                };
-            }
             JsonToolCallEvent::Arguments { len: consumed_len } => {
                 let Some(tool_index) = self.active_tool_index else {
                     return Err(parsing_failed!(
@@ -189,22 +185,28 @@ impl JsonToolCallParser {
     }
 }
 
-/// Parse a JSON tool-call event for the current parser mode.
+/// The separator before the arguments advances the parser without emitting a delta.
 fn parse_next_json_tool_call_event(
     input: &mut JsonToolInput<'_>,
     mode: &mut JsonToolCallMode,
     config: JsonToolCallConfig,
-) -> ModalResult<JsonToolCallEvent> {
+) -> ModalResult<Option<JsonToolCallEvent>> {
     match mode {
         JsonToolCallMode::Text => parse_text_event(input, config),
         JsonToolCallMode::Header => tool_call_name(input, config)
             .map(|function_name| JsonToolCallEvent::ToolCallHeader { function_name }),
-        JsonToolCallMode::ArgumentsStart => tool_call_arguments_start(input, config)
-            .map(|()| JsonToolCallEvent::ToolCallArgumentsStart),
+        JsonToolCallMode::ArgumentsStart => {
+            tool_call_arguments_start(input, config)?;
+            *mode = JsonToolCallMode::Arguments {
+                json_scan: JsonObjectScanState::default(),
+            };
+            return Ok(None);
+        }
         JsonToolCallMode::Arguments { json_scan } => {
             parse_arguments_event(input, json_scan, config)
         }
     }
+    .map(Some)
 }
 
 /// Parse a text-mode JSON tool-call event.
@@ -241,12 +243,9 @@ pub(crate) fn tool_call_header_event(
     input: &mut JsonToolInput<'_>,
     config: JsonToolCallConfig,
 ) -> ModalResult<JsonToolCallEvent> {
-    (
-        |input: &mut JsonToolInput<'_>| tool_call_name(input, config),
-        |input: &mut JsonToolInput<'_>| tool_call_arguments_start(input, config),
-    )
-        .map(|(function_name, ())| JsonToolCallEvent::ToolCallHeader { function_name })
-        .parse_next(input)
+    let function_name = tool_call_name(input, config)?;
+    tool_call_arguments_start(input, config)?;
+    Ok(JsonToolCallEvent::ToolCallHeader { function_name })
 }
 
 /// Parse a complete function name without waiting for the arguments key.
