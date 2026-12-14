@@ -13,6 +13,7 @@ from .abstract import AbstractEplbPolicy, CovarianceEplbStats, EplbStats
 from .default import DefaultEplbPolicy
 
 _DEFAULT_TILE_M = 32
+_PAYBACK_TOKENS_PER_EXPERT = 1500.0
 
 
 def infer_moe_tile_m(model: object) -> int:
@@ -87,18 +88,6 @@ def compute_load_gram_from_window(
         cost = win_log.float()
 
     step_tot = cost.sum(dim=-1)
-    if expert_load_window_cpu.size(-1) == num_logical_experts:
-        # Keep occasional prefill bursts from dominating the decode Gram.
-        # Preserve raw counts and at least half the active steps of each layer.
-        level = step_tot.mean(dim=1)
-        live = level[level > 0]
-        if live.numel():
-            heavy = level > 2.5 * float(np.median(live.numpy()))
-            active = step_tot > 0
-            drop = heavy[:, None] & active
-            drop &= 2 * drop.sum(dim=0) <= active.sum(dim=0)
-            cost[drop] = 0
-            step_tot[drop] = 0
     layer_cost_tot = step_tot.sum(dim=0)
     active_steps = (step_tot > 0).sum(dim=0, dtype=torch.float32).clamp_min(1.0)
     u_lwe = (
@@ -200,6 +189,7 @@ def _solve_layer(
     old_phy2log: np.ndarray | None,
     num_ranks: int,
     active_steps: float | None,
+    expected_rank_tokens: float | None = None,
 ) -> np.ndarray:
     num_log = G_log.shape[0]
     cap = num_log // num_ranks
@@ -234,8 +224,15 @@ def _solve_layer(
         if active_steps is not None:
             v_old = _placement_variance(G_log, rank_init, num_ranks)
             v_new = _placement_variance(G_log, best_rank, num_ranks)
-            if v_old - v_new < v_old / math.sqrt(n_steps):
+            if v_old - v_new < 0.5 * v_old / math.sqrt(n_steps):
                 return old_phy2log.copy()
+            if expected_rank_tokens is not None:
+                moved_experts = int(np.count_nonzero(best_rank != rank_init))
+                if (
+                    expected_rank_tokens * (math.sqrt(v_old) - math.sqrt(v_new))
+                    <= _PAYBACK_TOKENS_PER_EXPERT * moved_experts
+                ):
+                    return old_phy2log.copy()
 
     out = np.empty(num_log, dtype=np.int64)
     for r in range(num_ranks):
@@ -276,6 +273,14 @@ class CovarianceEplbPolicy(AbstractEplbPolicy):
             else None
         )
 
+        expected_rank_tokens: float | None = None
+        if stats.step_interval is not None and steps_np is not None:
+            total_hits = float(stats.global_expert_load_window.sum().item())
+            denom = float(max(stats.load_duplication, 1) * stats.num_gpus)
+            expected_rank_tokens = (total_hits / denom) * (
+                float(stats.step_interval) / max(float(steps_np.sum()), 1.0)
+            )
+
         phy2log_np = np.empty((num_layers, num_logical), dtype=np.int64)
         for layer_idx in range(num_layers):
             phy2log_np[layer_idx] = _solve_layer(
@@ -283,6 +288,7 @@ class CovarianceEplbPolicy(AbstractEplbPolicy):
                 old_np[layer_idx] if old_np is not None else None,
                 stats.num_gpus,
                 float(steps_np[layer_idx]) if steps_np is not None else None,
+                expected_rank_tokens,
             )
 
         if (

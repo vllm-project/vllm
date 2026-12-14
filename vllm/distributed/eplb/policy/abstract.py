@@ -41,6 +41,8 @@ class EplbStats:
 class CovarianceEplbStats(EplbStats):
     expert_load_gram: torch.Tensor
     active_steps: torch.Tensor | None = None
+    step_interval: int | None = None
+    load_duplication: int = 1
 
 
 class AbstractEplbPolicy(ABC):
