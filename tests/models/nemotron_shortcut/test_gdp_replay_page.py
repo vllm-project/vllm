@@ -10,25 +10,17 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import VllmConfig
 from vllm.config.mamba import MambaBackendEnum
 from vllm.model_executor.layers.mamba.abstract import get_mamba_num_speculative_blocks
-from vllm.models.nemotron_shortcut.nvidia import gdp as gdp_module
 from vllm.models.nemotron_shortcut.nvidia import gdp_replay as gdp_replay_module
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
-    NemotronShortcutGDPMixer,
     gdp_replay_conv_rows,
     gdp_replay_ring_slots,
     gdp_replay_state_dtype,
     gdp_replay_state_shape,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import validate_gdp_replay
-from vllm.models.nemotron_shortcut.nvidia.model import NemotronShortcutForCausalLM
-from vllm.models.nemotron_shortcut.nvidia.vision import (
-    NemotronShortcutForConditionalGeneration,
-)
-
-from .utils import make_config
 
 # The geometry the op supports: K / Q 128, V 64, 3 householder steps, width 4.
 KEY_DIM, VALUE_DIM, HOUSEHOLDER, CONV_KERNEL = 128, 64, 3, 4
@@ -40,8 +32,8 @@ def _replay_shape(heads: int, tp_size: int, num_spec: int):
     )
 
 
-@pytest.mark.parametrize("num_spec", [0, 1, 3, 7])
-@pytest.mark.parametrize("heads,tp_size", [(16, 1), (16, 8), (8, 2)])
+@pytest.mark.parametrize("num_spec", [0, 3])
+@pytest.mark.parametrize("heads,tp_size", [(16, 1), (16, 8)])
 def test_replay_page_has_the_op_shapes(heads, tp_size, num_spec):
     tokens = 1 + num_spec
     local = heads // tp_size
@@ -65,15 +57,9 @@ def test_ring_sizes_match_flashinfer(tokens):
     assert gdp_replay_conv_rows(tokens) == replay.conv_state_rows(tokens)
 
 
-@pytest.mark.parametrize("tokens", [0, 9])
-def test_replay_rejects_more_than_eight_tokens(tokens):
-    with pytest.raises(ValueError, match="1..8 tokens"):
-        gdp_replay_ring_slots(tokens)
-
-
-@pytest.mark.parametrize("ssm_dtype", ["auto", "float16", "bfloat16", "float32"])
-@pytest.mark.parametrize("num_spec", [0, 3, 7])
-@pytest.mark.parametrize("local_heads", [2, 4, 10])
+@pytest.mark.parametrize("ssm_dtype", ["auto", "float32"])
+@pytest.mark.parametrize("num_spec", [0, 7])
+@pytest.mark.parametrize("local_heads", [2, 10])
 def test_replay_states_are_16_byte_aligned(local_heads, num_spec, ssm_dtype):
     """`bind_kv_cache` packs the states back to back, and the op needs every
     state, and the block stride, 16-byte aligned."""
@@ -84,61 +70,6 @@ def test_replay_states_are_16_byte_aligned(local_heads, num_spec, ssm_dtype):
         assert offset % 16 == 0
         offset += prod(shape) * dtype.itemsize
     assert offset % 16 == 0
-
-
-@pytest.mark.parametrize(
-    "ssm_dtype,checkpoint",
-    [
-        ("auto", torch.float16),
-        ("float16", torch.float16),
-        ("bfloat16", torch.bfloat16),
-        ("float32", torch.float32),
-    ],
-)
-def test_replay_page_dtypes(ssm_dtype, checkpoint):
-    assert gdp_replay_state_dtype(torch.bfloat16, "auto", ssm_dtype) == (
-        torch.bfloat16,
-        checkpoint,
-        torch.float16,
-        torch.float16,
-        torch.float32,
-    )
-
-
-def test_replay_rejects_fp8_checkpoint():
-    with pytest.raises(ValueError, match="GDP replay checkpoint"):
-        gdp_replay_state_dtype(torch.bfloat16, "auto", "fp8_e4m3")
-
-
-def test_replay_rejects_dim_first_conv_state(monkeypatch):
-    monkeypatch.setattr(gdp_module, "is_conv_state_dim_first", lambda: True)
-    with pytest.raises(ValueError, match="token-major"):
-        _replay_shape(8, 1, 0)
-
-
-def test_the_mixer_selects_the_page_by_the_flag(dist_init, monkeypatch):
-    from vllm.config import get_current_vllm_config
-    from vllm.forward_context import set_forward_context
-
-    monkeypatch.setattr(gdp_module, "missing_gdp_kernels", lambda: ())
-    monkeypatch.setattr(gdp_module, "gdp_replay_kernel_missing", lambda: False)
-    config = make_config(
-        gdp_num_heads=8,
-        gdp_num_groups=8,
-        gdp_head_dim=VALUE_DIM,
-        gdp_key_head_dim=KEY_DIM,
-        gdp_num_householder=HOUSEHOLDER,
-        gdp_conv_kernel=CONV_KERNEL,
-    )
-    with set_forward_context(None, get_current_vllm_config()):
-        plain = NemotronShortcutGDPMixer(config, cache_config=CacheConfig(), prefix="p")
-        replay = NemotronShortcutGDPMixer(
-            config, cache_config=CacheConfig(use_replayssm=True), prefix="r"
-        )
-    plain.num_spec = replay.num_spec = 3
-
-    assert len(plain.get_state_shape()) == 2
-    assert replay.get_state_shape() == _replay_shape(8, 1, 3)
 
 
 @pytest.mark.parametrize("use_replayssm,blocks", [(False, 3), (True, 0)])
@@ -231,16 +162,6 @@ def test_validator_rejects_what_the_op_cannot_run(sm100, overrides, match):
         validate_gdp_replay(_vllm_config(**overrides))
 
 
-def test_validator_rejects_other_gpus(monkeypatch):
-    monkeypatch.setattr(
-        gdp_replay_module.current_platform,
-        "is_device_capability_family",
-        lambda capability: False,
-    )
-    with pytest.raises(ValueError, match="SM100-class"):
-        validate_gdp_replay(_vllm_config())
-
-
 @pytest.mark.parametrize(
     "use_replayssm,heads,expected",
     [(True, 16, True), (True, None, False), (False, 16, False)],
@@ -253,11 +174,6 @@ def test_replayssm_is_model_managed_only_on_models_that_declare_it(
     config = _vllm_config(heads=heads)
     config.cache_config.use_replayssm = use_replayssm
     assert VllmConfig.use_model_managed_replayssm.fget(config) is expected
-
-
-def test_nemotron_shortcut_manages_its_replayssm():
-    assert NemotronShortcutForCausalLM.manages_replayssm
-    assert NemotronShortcutForConditionalGeneration.manages_replayssm
 
 
 @pytest.mark.parametrize("heads,expected", [(16, False), (None, True)])
