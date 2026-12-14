@@ -6213,12 +6213,6 @@
       {
         "rule": "missing-union-attribute",
         "startColumn": 48,
-        "endColumn": 74,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 48,
         "endColumn": 78,
         "lineCount": 1
       },
