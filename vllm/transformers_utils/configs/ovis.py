@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 # ruff: noqa: E501
-# adapted from https://huggingface.co/AIDC-AI/Ovis2-1B/blob/main/configuration_ovis.py
+# adapted from https://huggingface.co/ATH-MaaS/Ovis2-1B/blob/main/configuration_ovis.py
 from typing import Any
 
 from transformers import Aimv2VisionConfig, AutoConfig, PreTrainedConfig

@@ -9,13 +9,10 @@ import torch.nn.functional as F
 # Import kernels
 import vllm.kernels  # noqa: F401
 from vllm import envs, ir
-from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.determinism.batch_invariant import rms_norm_batch_invariant
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
-
-logger = init_logger(__name__)
 
 
 def poly_norm(
@@ -359,13 +356,13 @@ class RMSNormGated(CustomOp):
         """Pure-PyTorch RMS normalization with optional gating.
 
         This static method contains the full native logic so that both
-        ``forward_native`` and ``MatcherRMSNormGated`` (used by the
+        `forward_native` and `MatcherRMSNormGated` (used by the
         compilation pattern matcher) can share the same implementation.
 
         If *z* is not None and *norm_before_gate* is True:
-            ``out = rms_norm(x) * act(z)``
+            `out = rms_norm(x) * act(z)`
         If *z* is not None and *norm_before_gate* is False:
-            ``out = rms_norm(x * act(z))``
+            `out = rms_norm(x * act(z))`
         """
         x = x.float()
         weight = weight.float()

@@ -6,6 +6,7 @@ import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, cast
 
+import numpy as np
 import torch
 from torch import nn
 from transformers import AutoModel, BatchFeature, PreTrainedConfig
@@ -16,14 +17,20 @@ from transformers.models.embedding_gemma2.configuration_embedding_gemma2 import 
 from transformers.models.embedding_gemma2.processing_embedding_gemma2 import (
     EmbeddingGemma2Processor,
 )
+from transformers.models.embedding_gemma2.video_processing_embedding_gemma2 import (
+    EmbeddingGemma2VideoProcessor,
+)
 from transformers.video_utils import VideoMetadata
 
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.config.multimodal import VideoDummyOptions
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import EncoderOnlyAttention
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -46,6 +53,7 @@ from vllm.model_executor.models.gemma4_mm import (
     Gemma4MultiModalProcessor,
     Gemma4ProcessingInfo,
     _get_max_soft_tokens,
+    _video_patch_bytes,
 )
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 from vllm.model_executor.models.interfaces_base import (
@@ -68,6 +76,7 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.parse import (
     AudioProcessorItems,
     ImageProcessorItems,
+    ImageSize,
     MultiModalDataItems,
 )
 from vllm.multimodal.processing import (
@@ -76,6 +85,8 @@ from vllm.multimodal.processing import (
     PromptUpdate,
     PromptUpdateDetails,
 )
+from vllm.multimodal.processing.context import validate_video_preprocessing_budget
+from vllm.multimodal.video import EmbeddingGemma2VideoBackend
 from vllm.sequence import IntermediateTensors
 
 logger = init_logger(__name__)
@@ -83,7 +94,6 @@ logger = init_logger(__name__)
 _WINDOW_OFFSET = 1  # HF masks |q-k| <= W; vLLM ENCODER_ONLY masks <= W-1.
 _VIDEO_FRAME_WIDTH = 672
 _VIDEO_FRAME_HEIGHT = 480
-_VIDEO_MAX_FRAMES = 32
 _VIDEO_MAX_SOFT_TOKENS = 140
 
 
@@ -421,6 +431,46 @@ class EmbeddingGemma2ProcessingInfo(Gemma4ProcessingInfo):
         # Base-class behavior: add_special_tokens=True (BOS + EOS)
         return BaseProcessingInfo.get_default_tok_params(self)
 
+    def get_max_video_frames(self, video_kwargs: Mapping[str, Any]) -> int:
+        mm_config = self.ctx.model_config.get_multimodal_config()
+
+        # The loader's max_frames cap is 128 when media_io_kwargs can raise it
+        video_media_io = (
+            getattr(mm_config, "media_io_kwargs", {}).get("video", {})
+            if mm_config
+            else {}
+        )
+        loader_max_frames = video_media_io.get(
+            "max_frames", self.get_video_frame_limits().get("max_frames")
+        )
+        if loader_max_frames is None:
+            _, loader_max_frames = EmbeddingGemma2VideoBackend._get_processor_defaults()
+        max_frames = min(int(loader_max_frames), 128)
+        if (processor_max_frames := video_kwargs.get("max_frames")) is not None:
+            max_frames = max(max_frames, int(processor_max_frames))
+
+        video_opts = mm_config.limit_per_prompt.get("video") if mm_config else None
+        if video_opts is not None:
+            num_frames_opt = getattr(video_opts, "num_frames", None)
+            if isinstance(num_frames_opt, int):
+                max_frames = min(max_frames, num_frames_opt)
+        return max_frames
+
+    def get_video_max_soft_tokens(self, video_kwargs: Mapping[str, Any]) -> int:
+        video_max_soft = video_kwargs.get("max_soft_tokens", _VIDEO_MAX_SOFT_TOKENS)
+        if video_max_soft is not None and video_max_soft not in _SUPPORTED_SOFT_TOKENS:
+            raise ValueError(
+                f"Unsupported max_soft_tokens={video_max_soft} for video. "
+                f"Valid values are {_SUPPORTED_SOFT_TOKENS}."
+            )
+        if not isinstance(video_max_soft, int):
+            video_max_soft = _VIDEO_MAX_SOFT_TOKENS
+        return video_max_soft
+
+    def get_video_frame_tokens(self, video_kwargs: Mapping[str, Any]) -> int:
+        ts_slack = 7 if video_kwargs.get("add_timestamps", False) else 0
+        return self.get_video_max_soft_tokens(video_kwargs) + 2 + ts_slack
+
     def get_mm_max_tokens_per_item(
         self, seq_len: int, mm_counts: Mapping[str, int]
     ) -> Mapping[str, int] | None:
@@ -438,52 +488,62 @@ class EmbeddingGemma2ProcessingInfo(Gemma4ProcessingInfo):
             processor = self.get_hf_processor()
             tokens["audio"] = processor.audio_seq_length + 2
 
-        processor = self.get_hf_processor()
-        video_proc = getattr(processor, "video_processor", None)
-        max_frames = getattr(video_proc, "max_frames", 32)
-        mm_config = self.ctx.model_config.get_multimodal_config()
-
-        # The loader's max_frames cap is 128 when media_io_kwargs can raise it
-        video_media_io = (
-            getattr(mm_config, "media_io_kwargs", {}).get("video", {})
-            if mm_config
-            else {}
+        video_kwargs = self._get_effective_mm_processor_kwargs({}).get(
+            "videos_kwargs", {}
         )
-        media_io_max_frames = video_media_io.get("max_frames")
-        if media_io_max_frames is not None:
-            max_frames = min(int(media_io_max_frames), 128)
-        elif "max_frames" in merged_kwargs:
-            max_frames = min(int(merged_kwargs["max_frames"]), 128)
-
-        video_opts = mm_config.limit_per_prompt.get("video") if mm_config else None
-        if video_opts is not None:
-            num_frames_opt = getattr(video_opts, "num_frames", None)
-            if isinstance(num_frames_opt, int):
-                max_frames = min(max_frames, num_frames_opt)
-
-        video_max_soft = merged_kwargs.get(
-            "max_soft_tokens",
-            getattr(video_proc, "max_soft_tokens", _VIDEO_MAX_SOFT_TOKENS),
-        )
-        if video_max_soft is not None and video_max_soft not in _SUPPORTED_SOFT_TOKENS:
-            raise ValueError(
-                f"Unsupported max_soft_tokens={video_max_soft} for video. "
-                f"Valid values are {_SUPPORTED_SOFT_TOKENS}."
-            )
-        if not isinstance(video_max_soft, int):
-            video_max_soft = _VIDEO_MAX_SOFT_TOKENS
+        max_frames = self.get_max_video_frames(video_kwargs)
 
         # Token allocation per video frame verified against HF EmbeddingGemma2Processor:
         # - Without timestamps: boi (1) + video_token * num_soft_tokens + eoi (1)
         #   Total = num_soft_tokens + 2
         # - With timestamps: timestamp prefix string (e.g. ' 01:23 ' = up to 7 tokens)
         #   Total = num_soft_tokens + 2 + 7
-        add_ts = getattr(video_proc, "add_timestamps", False) or merged_kwargs.get(
-            "add_timestamps", False
+        tokens["video"] = min(
+            seq_len, max_frames * self.get_video_frame_tokens(video_kwargs)
         )
-        ts_slack = 7 if add_ts else 0
-        tokens["video"] = max_frames * (video_max_soft + 2 + ts_slack)
         return tokens
+
+    def get_video_frame_size_with_most_features(
+        self,
+        video_kwargs: Mapping[str, Any],
+        overrides: VideoDummyOptions | None = None,
+    ) -> ImageSize:
+        if overrides is not None and (overrides.width or overrides.height):
+            return ImageSize(width=_VIDEO_FRAME_WIDTH, height=_VIDEO_FRAME_HEIGHT)
+        vision_config = self.get_hf_config().vision_config
+        unit = vision_config.patch_size * vision_config.pooling_kernel_size
+        max_soft_tokens = self.get_video_max_soft_tokens(video_kwargs)
+        patch_size = vision_config.patch_size
+        max_patches = max_soft_tokens * vision_config.pooling_kernel_size**2
+        do_resize = video_kwargs.get("do_resize") is not False
+        sizes = [
+            ImageSize(width=unit * (max_soft_tokens // h), height=unit * h)
+            for h in range(1, max_soft_tokens + 1)
+            if max_soft_tokens % h == 0
+        ]
+
+        def num_soft_tokens(size: ImageSize) -> int:
+            if do_resize:
+                return self._compute_num_soft_tokens(
+                    size.width, size.height, max_soft_tokens
+                )
+            if size.width % patch_size or size.height % patch_size:
+                return 0
+            num_patches = (size.width // patch_size) * (size.height // patch_size)
+            if num_patches > max_patches:
+                return 0
+            return num_patches // vision_config.pooling_kernel_size**2
+
+        return max(
+            sizes,
+            key=lambda size: (
+                num_soft_tokens(size),
+                -abs(
+                    size.width / size.height - _VIDEO_FRAME_WIDTH / _VIDEO_FRAME_HEIGHT
+                ),
+                -size.width * size.height,
+            ),
+        )
 
     def get_image_repl(  # type: ignore[override]
         self,
@@ -579,6 +639,8 @@ class EmbeddingGemma2ProcessingInfo(Gemma4ProcessingInfo):
 class EmbeddingGemma2DummyInputsBuilder(Gemma4DummyInputsBuilder):
     """Dummy input builder for EmbeddingGemma2 profiling and testing."""
 
+    info: EmbeddingGemma2ProcessingInfo
+
     def get_dummy_text(self, mm_counts: Mapping[str, int]) -> str:
         num_images = mm_counts.get("image", 0)
         num_audios = mm_counts.get("audio", 0)
@@ -600,9 +662,29 @@ class EmbeddingGemma2DummyInputsBuilder(Gemma4DummyInputsBuilder):
         num_videos: int,
         overrides=None,
     ) -> list[VideoItem]:
-        num_frames = _VIDEO_MAX_FRAMES
-        width = _VIDEO_FRAME_WIDTH
-        height = _VIDEO_FRAME_HEIGHT
+        video_kwargs = self.info._get_effective_mm_processor_kwargs({}).get(
+            "videos_kwargs", {}
+        )
+        width, height = self.info.get_video_frame_size_with_most_features(
+            video_kwargs, overrides
+        )
+        max_frames = self.info.get_max_video_frames(video_kwargs)
+        frame_bytes = 2 * _video_patch_bytes(
+            np.zeros((1, height, width, 3), dtype=np.uint8),
+            1,
+            self.info.get_hf_processor().video_processor,
+            video_kwargs,
+        )
+        max_bytes = envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES
+        num_frames = max(
+            1,
+            min(
+                max_frames,
+                self.info.ctx.model_config.max_model_len
+                // self.info.get_video_frame_tokens(video_kwargs),
+                max_bytes // frame_bytes if max_bytes > 0 else max_frames,
+            ),
+        )
         videos = super(Gemma4DummyInputsBuilder, self)._get_dummy_videos(
             width=width,
             height=height,
@@ -630,6 +712,41 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
 
     info: EmbeddingGemma2ProcessingInfo
 
+    @staticmethod
+    def _get_video_frame_count(
+        decoded_frames: int,
+        metadata: VideoMetadata,
+        processor: EmbeddingGemma2VideoProcessor,
+        video_kwargs: Mapping[str, Any],
+    ) -> int:
+        if not video_kwargs.get("do_sample_frames", processor.do_sample_frames):
+            return decoded_frames
+
+        # Match HF's FPS sampling and overflow cap without allocating indices.
+        frame_count = metadata.total_num_frames
+        fps = video_kwargs.get("fps", processor.fps)
+        if (
+            fps is not None
+            and metadata.fps is not None
+            and metadata.duration is not None
+        ):
+            try:
+                frame_count = max(1, int(metadata.duration * fps))
+            except OverflowError as exc:
+                raise ValueError("Invalid video sampling duration or FPS.") from exc
+
+        if (
+            video_kwargs.get("overflow_strategy", processor.overflow_strategy)
+            is not None
+        ):
+            max_frames = video_kwargs.get("max_frames", processor.max_frames)
+            if max_frames is None or max_frames <= 0:
+                raise ValueError(
+                    "Video overflow handling requires positive max_frames."
+                )
+            frame_count = min(frame_count, max_frames)
+        return frame_count
+
     def _apply_hf_processor_main(
         self,
         mm_items: MultiModalDataItems,
@@ -655,10 +772,14 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
 
             all_video_pixel_values: list[torch.Tensor] = []
             all_video_position_ids: list[torch.Tensor] = []
+            video_tensor_bytes = 0
             video_num_soft_tokens_per_video: list[list[int]] = []
             video_timestamps_per_video: list[list[float]] = []
             video_frame_counts: list[int] = []
 
+            add_ts = self.info._get_effective_mm_processor_kwargs(hf_kwargs)[
+                "videos_kwargs"
+            ]["add_timestamps"]
             for item in videos:
                 video_array, metadata = item
 
@@ -709,8 +830,26 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
                 elif hasattr(metadata, "do_sample_frames"):
                     video_mm_kwargs["do_sample_frames"] = metadata.do_sample_frames
 
+                hf_processor = self.info.get_hf_processor(**video_mm_kwargs)
+                video_kwargs = self.info.ctx.get_hf_processor_kwargs(
+                    hf_processor, video_mm_kwargs, scope="videos_kwargs"
+                )
+                video_processor = hf_processor.video_processor
+                frame_count = self._get_video_frame_count(
+                    len(video_array), metadata_obj, video_processor, video_kwargs
+                )
+                estimated_bytes = _video_patch_bytes(
+                    video_array,
+                    frame_count,
+                    video_processor,
+                    video_kwargs,
+                )
+                validate_video_preprocessing_budget(
+                    video_tensor_bytes + 2 * estimated_bytes
+                )
+
                 single_video_out = self.info.ctx.call_hf_processor(
-                    self.info.get_hf_processor(**video_mm_kwargs),
+                    hf_processor,
                     dict(
                         text=processor.video_token,
                         videos=[video_array],
@@ -719,7 +858,12 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
                     video_mm_kwargs,
                 )
 
-                all_video_pixel_values.append(single_video_out["pixel_values_videos"])
+                video_pixels = single_video_out["pixel_values_videos"]
+                video_tensor_bytes += (
+                    video_pixels.untyped_storage().nbytes() + video_pixels.nbytes
+                )
+                validate_video_preprocessing_budget(video_tensor_bytes)
+                all_video_pixel_values.append(video_pixels)
                 all_video_position_ids.append(single_video_out["video_position_ids"])
 
                 num_frames = int(single_video_out["num_frames_per_video"][0])
@@ -763,10 +907,6 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
                     ret_meta[0] if (ret_meta and len(ret_meta) > 0) else metadata_obj
                 )
 
-                add_ts = hf_kwargs.get(
-                    "add_timestamps",
-                    getattr(processor.video_processor, "add_timestamps", False),
-                )
                 if add_ts:
                     try:
                         ts = meta_for_ts.timestamps
@@ -890,6 +1030,10 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
             video_token_id = hf_processor.video_token_id
             assert video_token_id is not None
 
+            add_ts = self.info._get_effective_mm_processor_kwargs(
+                hf_processor_mm_kwargs
+            )["videos_kwargs"]["add_timestamps"]
+
             def get_replacement_video(item_idx: int):
                 out_item = out_mm_kwargs["video"][item_idx]
                 raw_ts = out_item["video_timestamps"].data
@@ -910,10 +1054,6 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
                     soft_list = [raw_soft]
                 num_soft = [int(n) for n in soft_list]
 
-                add_ts = hf_processor_mm_kwargs.get(
-                    "add_timestamps",
-                    getattr(hf_processor.video_processor, "add_timestamps", False),
-                )
                 return self.info.get_video_repl(
                     timestamps=timestamps,
                     num_soft_tokens_per_frame=num_soft,
@@ -981,6 +1121,7 @@ class EmbeddingGemma2Model(nn.Module, SupportsMultiModal, VllmModelForPooling):
     """Multimodal pooling embedding model supporting text, vision, and audio."""
 
     is_pooling_model = True
+    supports_mm_device_do_normalize = True
 
     hf_to_vllm_mapper = _embedding_gemma2_weights_mapper()
     packed_modules_mapping = {
@@ -1011,8 +1152,16 @@ class EmbeddingGemma2Model(nn.Module, SupportsMultiModal, VllmModelForPooling):
         Gemma4ForConditionalGeneration._parse_and_validate_multimodal_inputs
     )
     _get_max_soft_tokens = Gemma4ForConditionalGeneration._get_max_soft_tokens
-    _process_image_input = Gemma4ForConditionalGeneration._process_image_input
-    _process_video_input = Gemma4ForConditionalGeneration._process_video_input
+    _embed_patches = Gemma4ForConditionalGeneration._embed_patches
+    _normalize_pixel_values = Gemma4ForConditionalGeneration._normalize_pixel_values
+    _process_image_input = Gemma4ForConditionalGeneration._process_image_input_local
+    _process_video_input = Gemma4ForConditionalGeneration._process_video_input_local
+    _process_image_input_local = (
+        Gemma4ForConditionalGeneration._process_image_input_local
+    )
+    _process_video_input_local = (
+        Gemma4ForConditionalGeneration._process_video_input_local
+    )
     _process_audio_input = Gemma4ForConditionalGeneration._process_audio_input
     embed_multimodal = Gemma4ForConditionalGeneration.embed_multimodal
     _encoder_chunk = staticmethod(Gemma4ForConditionalGeneration._encoder_chunk)
@@ -1054,6 +1203,7 @@ class EmbeddingGemma2Model(nn.Module, SupportsMultiModal, VllmModelForPooling):
         if getattr(config, "vision_config", None) is not None:
             with self._mark_tower_model(vllm_config, {"image", "video"}):
                 self.vision_tower = AutoModel.from_config(config=config.vision_config)
+                self.vision_input_norm = build_mm_input_norm(vllm_config.model_config)
                 self.embed_vision = Gemma4MultimodalEmbedder(
                     config.vision_config,
                     config.text_config,
