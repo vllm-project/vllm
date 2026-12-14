@@ -935,3 +935,179 @@ async fn tiktoken_real_kimi_k25_tokenizer_files_load_and_handle_special_tokens()
         assert_eq!(backend.token_to_id("<|definitely_not_registered|>"), None);
     }
 }
+
+/// A worker that skips its tokenizer is compared with a renderer by the
+/// digest alone, so it must hash the files of the `--tokenizer` both name.
+#[tokio::test]
+async fn fingerprint_files_follow_the_tokenizer_source_without_a_tokenizer() {
+    let model = tempdir().unwrap();
+    let tokenizer = tempdir().unwrap();
+    fs::write(model.path().join("config.json"), "{}").unwrap();
+    fs::write(model.path().join("tokenizer.json"), "model tokenizer").unwrap();
+    fs::write(tokenizer.path().join("tokenizer.json"), "other tokenizer").unwrap();
+    fs::write(tokenizer.path().join("tokenizer_config.json"), "{}").unwrap();
+    let fingerprint_files = async |skip_tokenizer_init| {
+        ResolvedModelFiles::from_sources(&ModelFileSources {
+            model: source(model.path(), None),
+            tokenizer: Some(source(tokenizer.path(), None)),
+            hf_config: None,
+            skip_tokenizer_init,
+            hf_token: None,
+        })
+        .await
+        .unwrap()
+        .fingerprint_files()
+        .await
+        .unwrap()
+    };
+
+    let skipped = fingerprint_files(true).await;
+
+    assert_eq!(
+        skipped["tokenizer.json"],
+        Some(tokenizer.path().join("tokenizer.json"))
+    );
+    assert_eq!(skipped, fingerprint_files(false).await);
+}
+
+/// The inventory holds the fixed names, present or not, and the files found
+/// by name pattern, also when the snapshot links them to blobs.
+#[tokio::test]
+async fn fingerprint_files_cover_fixed_and_discovered_inputs() {
+    let dir = tempdir().unwrap();
+    let blobs = tempdir().unwrap();
+    for file in ["tokenizer.json", "tokenizer_config.json", "config.json"] {
+        fs::write(dir.path().join(file), "{}").unwrap();
+    }
+    for file in ["tokenizer.model.v3", "template.jinja"] {
+        fs::write(blobs.path().join(file), file).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(blobs.path().join(file), dir.path().join(file)).unwrap();
+        #[cfg(not(unix))]
+        fs::copy(blobs.path().join(file), dir.path().join(file)).unwrap();
+    }
+    fs::create_dir(dir.path().join("additional_chat_templates")).unwrap();
+    fs::write(
+        dir.path().join("additional_chat_templates/tool_use.jinja"),
+        "tool template",
+    )
+    .unwrap();
+    fs::write(dir.path().join("notes.txt"), "not an input").unwrap();
+
+    let files = ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
+        .await
+        .unwrap()
+        .fingerprint_files()
+        .await
+        .unwrap();
+
+    let present = (files.iter())
+        .filter_map(|(name, path)| path.as_ref().map(|_| format!("{name}\n")))
+        .collect::<String>();
+    expect![[r#"
+        additional_chat_templates/tool_use.jinja
+        config.json
+        template.jinja
+        tokenizer.json
+        tokenizer.model.v3
+        tokenizer_config.json
+    "#]]
+    .assert_eq(&present);
+    assert_eq!(files["merges.txt"], None);
+    assert_eq!(files["params.json"], None);
+    assert!(!files.contains_key("notes.txt"));
+}
+
+/// Like the loader, the fingerprint reads each group of files from its source.
+#[tokio::test]
+async fn fingerprint_files_read_each_group_from_its_source() {
+    let dirs = ["model", "tokenizer", "config"].map(|_| tempdir().unwrap());
+    for dir in &dirs {
+        for file in [
+            "tokenizer.json",
+            "chat_template.jinja",
+            "config.json",
+            "preprocessor_config.json",
+        ] {
+            fs::write(dir.path().join(file), "{}").unwrap();
+        }
+    }
+    let [model, tokenizer, config] = &dirs;
+
+    let files = ResolvedModelFiles::from_sources(&ModelFileSources {
+        model: source(model.path(), None),
+        tokenizer: Some(source(tokenizer.path(), None)),
+        hf_config: Some(source(config.path(), None)),
+        skip_tokenizer_init: false,
+        hf_token: None,
+    })
+    .await
+    .unwrap()
+    .fingerprint_files()
+    .await
+    .unwrap();
+
+    for (file, dir) in [
+        ("tokenizer.json", tokenizer),
+        ("chat_template.jinja", tokenizer),
+        ("config.json", config),
+        ("preprocessor_config.json", model),
+    ] {
+        assert_eq!(files[file], Some(dir.path().join(file)), "{file}");
+    }
+}
+
+/// A partial snapshot must give the fingerprint of a full one: the inputs it
+/// lacks are fetched at the cached commit, and the Hub listing names the
+/// files found by pattern.
+#[tokio::test]
+async fn fingerprint_files_of_a_partial_hub_cache_cover_the_listing() {
+    if is_child() {
+        let files = ResolvedModelFiles::new("test/model", None)
+            .await
+            .unwrap()
+            .fingerprint_files()
+            .await
+            .unwrap();
+        for (name, path) in files {
+            if path.is_some() {
+                println!("resolved: {name}");
+            }
+        }
+        return;
+    }
+    let dir = tempdir().unwrap();
+    hub_cache(dir.path(), &["config.json", "tokenizer.json"]);
+    let hub = MockHub::serve(
+        &[
+            "additional_chat_templates/rag.jinja",
+            "config.json",
+            "model.safetensors",
+            "special_tokens_map.json",
+            "tokenizer.json",
+            "tokenizer.model.v3",
+        ],
+        &[],
+    );
+    let fingerprint_files = |envs| {
+        run_child(
+            "fingerprint_files_of_a_partial_hub_cache_cover_the_listing",
+            dir.path(),
+            &hub.endpoint,
+            envs,
+        )
+    };
+
+    let online = fingerprint_files(&[]);
+
+    expect![[r#"
+        additional_chat_templates/rag.jinja
+        config.json
+        special_tokens_map.json
+        tokenizer.json
+        tokenizer.model.v3
+    "#]]
+    .assert_eq(&online);
+    // The snapshot is now complete, so the cache alone gives the same files.
+    assert_eq!(fingerprint_files(&[("HF_HUB_OFFLINE", "1")]), online);
+}

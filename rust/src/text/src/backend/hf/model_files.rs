@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -95,6 +95,12 @@ pub struct ResolvedModelFiles {
     pub config_path: Option<PathBuf>,
     /// Keep a patched config alive across clones and backend ownership.
     config_temp_path: Option<Arc<tempfile::TempPath>>,
+    model_files: Arc<SourceFiles>,
+    tokenizer_files: Option<Arc<SourceFiles>>,
+    /// `--tokenizer` under `skip_tokenizer_init`, which loads nothing from it.
+    /// Only the render fingerprint opens it.
+    skipped_tokenizer: Option<(ModelSource, Option<HfToken>)>,
+    config_files: Option<Arc<SourceFiles>>,
 }
 
 impl ResolvedModelFiles {
@@ -148,18 +154,18 @@ impl ResolvedModelFiles {
             (_, None) => RequiredFile::Config,
             (_, Some(_)) => RequiredFile::Nothing,
         };
-        let model_files = SourceFiles::open(model, model_required, hf_token).await?;
+        let model_files = Arc::new(SourceFiles::open(model, model_required, hf_token).await?);
         // Under `skip_tokenizer_init` no tokenizer-side file is read: not the
         // tokenizer, its config, or the chat template.
+        let tokenizer_files = match tokenizer {
+            Some(source) if !*skip_tokenizer_init => Some(Arc::new(
+                SourceFiles::open(source, RequiredFile::Tokenizer, hf_token).await?,
+            )),
+            _ => None,
+        };
         let (tokenizer, tokenizer_config_path, chat_template_path) = if *skip_tokenizer_init {
             (None, None, None)
         } else {
-            let tokenizer_files = match tokenizer {
-                Some(source) => {
-                    Some(SourceFiles::open(source, RequiredFile::Tokenizer, hf_token).await?)
-                }
-                None => None,
-            };
             let tokenizer_files = tokenizer_files.as_ref().unwrap_or(&model_files);
             let tokenizer_config_path =
                 tokenizer_files.get_optional("tokenizer_config.json").await?;
@@ -171,12 +177,14 @@ impl ResolvedModelFiles {
             )
         };
         let config_files = match hf_config {
-            Some(source) => Some(SourceFiles::open(source, RequiredFile::Config, hf_token).await?),
+            Some(source) => Some(Arc::new(
+                SourceFiles::open(source, RequiredFile::Config, hf_token).await?,
+            )),
             None => None,
         };
-        let config_files = config_files.as_ref().unwrap_or(&model_files);
+        let config_source = config_files.as_ref().unwrap_or(&model_files);
 
-        let config_path = config_files.get_required("config.json").await?;
+        let config_path = config_source.get_required("config.json").await?;
         if config_path.is_none()
             && let Some(source) = hf_config
         {
@@ -184,7 +192,7 @@ impl ResolvedModelFiles {
                 "config source '{}' at revision '{}' does not contain config.json{}",
                 source.id,
                 source.revision.as_deref().unwrap_or("main"),
-                config_files.listing_failure().map_or_else(String::new, |error| format!(
+                config_source.listing_failure().map_or_else(String::new, |error| format!(
                     " in its cached snapshot, and listing it on the Hub failed: {error}"
                 )),
             )));
@@ -193,7 +201,7 @@ impl ResolvedModelFiles {
         Ok(Self {
             tokenizer,
             tokenizer_config_path,
-            generation_config_path: config_files.get_optional("generation_config.json").await?,
+            generation_config_path: config_source.get_optional("generation_config.json").await?,
             preprocessor_config_path: model_files.get_optional("preprocessor_config.json").await?,
             video_preprocessor_config_path: model_files
                 .get_optional("video_preprocessor_config.json")
@@ -202,8 +210,120 @@ impl ResolvedModelFiles {
             chat_template_path,
             config_path,
             config_temp_path: None,
+            model_files,
+            tokenizer_files,
+            skipped_tokenizer: sources
+                .tokenizer
+                .clone()
+                .filter(|_| *skip_tokenizer_init)
+                .map(|source| (source, hf_token.cloned())),
+            config_files,
         })
     }
+
+    /// Resolve the fixed inventory of files that a render fingerprint hashes.
+    ///
+    /// The loader only materializes the files it needs. A fingerprint includes
+    /// every file of the shared inventory that the source provides, so that
+    /// independent frontends compare the same inputs. A file the Hub lists but
+    /// fails to serve is an error, not an absent file.
+    pub async fn fingerprint_files(&self) -> Result<BTreeMap<String, Option<PathBuf>>> {
+        const TOKENIZER_FILES: &[&str] = &[
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+            "added_tokens.json",
+            "vocab.json",
+            "merges.txt",
+            "vocab.txt",
+            "tokenizer.model",
+            "spiece.model",
+            "sentencepiece.bpe.model",
+            "spm.model",
+            "tekken.json",
+            "tiktoken.model",
+            "chat_template.jinja",
+            "chat_template.json",
+        ];
+        const CONFIG_FILES: &[&str] = &["config.json", "params.json"];
+        const PROCESSOR_FILES: &[&str] = &[
+            "preprocessor_config.json",
+            "video_preprocessor_config.json",
+            "processor_config.json",
+        ];
+
+        let skipped_tokenizer_files = match &self.skipped_tokenizer {
+            Some((source, hf_token)) => {
+                Some(SourceFiles::open(source, RequiredFile::Nothing, hf_token.as_ref()).await?)
+            }
+            None => None,
+        };
+        let tokenizer_files = (self.tokenizer_files.as_deref())
+            .or(skipped_tokenizer_files.as_ref())
+            .unwrap_or(&self.model_files);
+        let config_files = self.config_files.as_deref().unwrap_or(&self.model_files);
+
+        let mut files = BTreeMap::new();
+        add_fingerprint_files(&mut files, tokenizer_files, TOKENIZER_FILES).await?;
+        add_fingerprint_files(&mut files, config_files, CONFIG_FILES).await?;
+        add_fingerprint_files(&mut files, &self.model_files, PROCESSOR_FILES).await?;
+        let extra_files = tokenizer_files.fingerprint_extra_files().await?;
+        add_fingerprint_files(
+            &mut files,
+            tokenizer_files,
+            &extra_files.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await?;
+        Ok(files)
+    }
+}
+
+async fn add_fingerprint_files(
+    files: &mut BTreeMap<String, Option<PathBuf>>,
+    source: &SourceFiles,
+    names: &[&str],
+) -> Result<()> {
+    for name in names {
+        files.insert((*name).to_string(), source.get_required(name).await?);
+    }
+    Ok(())
+}
+
+/// Whether a render fingerprint hashes `name` although its name is not fixed:
+/// a versioned SentencePiece model, a tiktoken file, or a chat template.
+fn is_fingerprint_extra_file(name: &str) -> bool {
+    let root_file = !name.contains('/');
+    (root_file
+        && (name.strip_prefix("tokenizer.model.v").is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        }) || name.ends_with(".tiktoken")
+            || (name.ends_with(".jinja") && name != "chat_template.jinja")))
+        || (name.starts_with("additional_chat_templates/") && name.ends_with(".jinja"))
+}
+
+/// The files in `dir` that [`is_fingerprint_extra_file`] selects.
+fn fingerprint_extra_files_in_dir(dir: &Path) -> Result<BTreeSet<String>> {
+    let list = |dir: &Path, prefix: &str| -> Result<Vec<String>> {
+        let failed = |error: std::io::Error| {
+            Error::Tokenizer(format!("failed to list {}: {error}", dir.display()))
+        };
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            if entry.path().is_file()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                names.push(format!("{prefix}{name}"));
+            }
+        }
+        Ok(names)
+    };
+    let mut names = list(dir, "")?;
+    let additional_templates = dir.join("additional_chat_templates");
+    if additional_templates.is_dir() {
+        names.extend(list(&additional_templates, "additional_chat_templates/")?);
+    }
+    Ok(names.into_iter().filter(|name| is_fingerprint_extra_file(name)).collect())
 }
 
 fn materialize_config(
@@ -255,6 +375,7 @@ enum Need {
 }
 
 /// Model files of one source, read from disk or downloaded from the Hub on demand.
+#[derive(Debug)]
 enum SourceFiles {
     /// A local model directory.
     Dir(PathBuf),
@@ -266,6 +387,7 @@ enum SourceFiles {
 /// snapshot is used as is, a `.no_exist` marker means the commit lacks it, and
 /// any other file is looked up in the repo listing and downloaded. Caches are
 /// often partial, e.g. Python's `AutoTokenizer` caches no `generation_config.json`.
+#[derive(Debug)]
 struct HubFiles {
     model_id: String,
     cache: Cache,
@@ -283,6 +405,7 @@ struct HubFiles {
 }
 
 /// The files of a Hub repo at one commit.
+#[derive(Debug)]
 struct RepoListing {
     repo: ApiRepo,
     commit: String,
@@ -362,6 +485,30 @@ impl SourceFiles {
         match self {
             Self::Dir(dir) => Ok(find_in_dir(dir, predicate)),
             Self::Hub(hub) => hub.find(predicate, need).await,
+        }
+    }
+
+    /// The files without a fixed name that a render fingerprint hashes. A Hub
+    /// repo is listed, so a partial snapshot names the same files as a full
+    /// one; the snapshot stands in when the Hub is offline or fails to list.
+    async fn fingerprint_extra_files(&self) -> Result<BTreeSet<String>> {
+        match self {
+            Self::Dir(dir) => fingerprint_extra_files_in_dir(dir),
+            Self::Hub(hub) => {
+                let listing = if hub.offline {
+                    None
+                } else {
+                    hub.listing().await?
+                };
+                match (listing, &hub.snapshot) {
+                    (Some(listing), _) => Ok((listing.siblings.iter())
+                        .filter(|name| is_fingerprint_extra_file(name))
+                        .cloned()
+                        .collect()),
+                    (None, Some(snapshot)) => fingerprint_extra_files_in_dir(snapshot),
+                    (None, None) => Ok(BTreeSet::new()),
+                }
+            }
         }
     }
 

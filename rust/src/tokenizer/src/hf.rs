@@ -258,6 +258,15 @@ impl HuggingFaceTokenizer {
 }
 
 impl Tokenizer for HuggingFaceTokenizer {
+    fn library_tag(&self) -> String {
+        match &self.backend {
+            Backend::Hf { .. } => format!("tokenizers/{}", env!("VLLM_TOKENIZERS_VERSION")),
+            Backend::Fastokens(_) | Backend::FastokensByteLevel(_) => {
+                format!("fastokens/{}", env!("VLLM_FASTOKENS_VERSION"))
+            }
+        }
+    }
+
     fn encode_with(
         &self,
         text: &str,
@@ -394,6 +403,21 @@ mod tests {
             .build()
             .expect("build bpe tokenizer");
         HfTokenizer::new(model)
+    }
+
+    #[test]
+    fn library_tag_names_the_selected_backend() {
+        let tokenizers = HuggingFaceTokenizer::from_hf_backend(tiny_bpe_tokenizer());
+        let fastokens = HuggingFaceTokenizer::from_fastokens_backend(tiny_byte_level_bpe());
+
+        assert_eq!(
+            tokenizers.library_tag(),
+            format!("tokenizers/{}", env!("VLLM_TOKENIZERS_VERSION"))
+        );
+        assert_eq!(
+            fastokens.library_tag(),
+            format!("fastokens/{}", env!("VLLM_FASTOKENS_VERSION"))
+        );
     }
 
     fn ordinary_test_tokenizer_json(fused: bool, with_added_tokens: bool) -> Value {

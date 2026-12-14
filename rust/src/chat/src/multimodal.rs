@@ -553,7 +553,42 @@ struct PreparedItem {
     mm_hash: String,
 }
 
+fn load_checkpoint_config(path: Option<&Path>) -> Result<serde_json::Value> {
+    let Some(path) = path else {
+        return Ok(serde_json::Value::Object(Default::default()));
+    };
+    let text = fs::read_to_string(path)
+        .map_err(|error| multimodal!("failed to read config.json: {error}"))?;
+    parse_checkpoint_json(&text)
+        .map_err(|error| multimodal!("failed to parse config.json: {error}"))
+}
 impl MultimodalModelInfo {
+    /// Whether the checkpoint declares a media modality, read from
+    /// `config.json` alone.
+    ///
+    /// For a server without a tokenizer, which cannot resolve the modalities
+    /// with [`Self::from_paths`]. The two agree unless every declared modality
+    /// is one the frontend cannot serve and is limited to 0.
+    pub fn declares_media(
+        model_id: &str,
+        config: Option<&Path>,
+        registry: &MultimodalRegistry,
+    ) -> Result<bool> {
+        let config = load_checkpoint_config(config)?;
+        let metadata = ModelMetadata {
+            model_id,
+            tokenizer: &NoTokenizer,
+            config: &config,
+        };
+        let Some(model_spec) = registry.lookup_spec(&metadata) else {
+            return Ok(false);
+        };
+        Ok(model_spec
+            .modality_limits(&metadata)?
+            .into_keys()
+            .any(|modality| !matches!(modality, Modality::ImageEmbeds)))
+    }
+
     /// Load and resolve multimodal support from model files.
     ///
     /// Returns `Ok(None)` for a text-only model: no registered model spec and
@@ -575,15 +610,7 @@ impl MultimodalModelInfo {
         media_access: &MediaAccess,
         registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
-        let config = match files.config {
-            Some(path) => {
-                let text = fs::read_to_string(path)
-                    .map_err(|error| multimodal!("failed to read config.json: {error}"))?;
-                parse_checkpoint_json(&text)
-                    .map_err(|error| multimodal!("failed to parse config.json: {error}"))?
-            }
-            None => serde_json::Value::Object(Default::default()),
-        };
+        let config = load_checkpoint_config(files.config)?;
         let image_config = load_preprocessor_config(
             files.preprocessor_config,
             "preprocessor_config.json",
@@ -1507,6 +1534,23 @@ impl TokenResolver for TokenizerResolver {
 
     fn encode_text(&self, text: &str) -> Option<Vec<u32>> {
         self.0.encode(text, false).ok()
+    }
+}
+
+/// Token lookups of a server without a tokenizer: every token is unknown.
+struct NoTokenizer;
+
+impl TokenResolver for NoTokenizer {
+    fn token_to_id(&self, _token: &str) -> Option<u32> {
+        None
+    }
+
+    fn id_to_token(&self, _id: u32) -> Option<String> {
+        None
+    }
+
+    fn encode_text(&self, _text: &str) -> Option<Vec<u32>> {
+        None
     }
 }
 
@@ -2538,6 +2582,67 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(config.config["sampling_rate"], 8000);
+    }
+
+    /// A server without a tokenizer records `max_model_len` in its render
+    /// fingerprint by this answer, so it must match what a server with a
+    /// tokenizer resolves for the same checkpoint.
+    #[test]
+    fn declared_media_matches_the_support_a_tokenizer_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let processor = dir.path().join("processor_config.json");
+        fs::write(
+            &processor,
+            r#"{
+            "image_processor": {"patch_size":14,"merge_size":2},
+            "video_processor": {"patch_size":14,"merge_size":2,"temporal_patch_size":2},
+            "feature_extractor": {"sampling_rate":8000,"samples_per_token":80}
+        }"#,
+        )
+        .unwrap();
+        let no_media: MmLimitPerPrompt = [MmModality::Image, MmModality::Video, MmModality::Audio]
+            .into_iter()
+            .map(|modality| (modality, MmLimitSpec::Count(0)))
+            .collect();
+        for (model_config, limits) in [
+            (
+                r#"{"model_type":"muse_spark","audio_config":{"patch_sizes":[16,6,5,4]}}"#,
+                HashMap::new(),
+            ),
+            (
+                r#"{"model_type":"muse_spark","audio_config":{"patch_sizes":[16,6,5,4]}}"#,
+                no_media,
+            ),
+            (r#"{"model_type":"qwen3"}"#, HashMap::new()),
+        ] {
+            fs::write(&config, model_config).unwrap();
+            let resolved = MultimodalModelInfo::from_paths(
+                "generic-checkpoint".to_owned(),
+                None,
+                MultimodalConfigFiles {
+                    config: Some(&config),
+                    processor_config: Some(&processor),
+                    preprocessor_config: None,
+                    video_preprocessor_config: None,
+                },
+                Arc::new(muse_spark_tokenizer()),
+                limits.clone(),
+                &std::collections::HashMap::new(),
+                &MediaAccess::default(),
+                &models::test_helpers::builtin(),
+            );
+            let declared = MultimodalModelInfo::declares_media(
+                "generic-checkpoint",
+                Some(&config),
+                &models::test_helpers::builtin(),
+            )
+            .unwrap();
+
+            // A text-only spec with media preprocessor configs fails to load.
+            let resolved = resolved.is_ok_and(|info| info.is_some());
+            assert_eq!(declared, resolved, "{model_config} with limits {limits:?}");
+        }
     }
 
     #[tokio::test]

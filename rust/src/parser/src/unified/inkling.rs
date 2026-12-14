@@ -533,6 +533,10 @@ mod tests {
     }
 
     impl Tokenizer for FakeTokenizer {
+        fn library_tag(&self) -> String {
+            "test/inkling".to_string()
+        }
+
         fn encode_with(
             &self,
             text: &str,
@@ -948,6 +952,10 @@ mod tests {
         struct MissingTokenizer;
 
         impl Tokenizer for MissingTokenizer {
+            fn library_tag(&self) -> String {
+                "test/missing".to_string()
+            }
+
             fn encode_with(
                 &self,
                 _text: &str,

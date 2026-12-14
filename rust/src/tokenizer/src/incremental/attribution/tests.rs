@@ -11,6 +11,10 @@ const SPECIAL_TOKEN_ID: u32 = 0x100;
 struct PieceBackend;
 
 impl Tokenizer for PieceBackend {
+    fn library_tag(&self) -> String {
+        "test/piece".to_string()
+    }
+
     fn encode_with(
         &self,
         _text: &str,
@@ -47,6 +51,10 @@ impl Tokenizer for PieceBackend {
 struct Utf8SpecialBackend;
 
 impl Tokenizer for Utf8SpecialBackend {
+    fn library_tag(&self) -> String {
+        "test/utf8-special".to_string()
+    }
+
     fn encode_with(
         &self,
         _text: &str,

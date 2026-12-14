@@ -39,6 +39,9 @@ pub enum AddedTokens {
 }
 
 pub trait Tokenizer: Send + Sync {
+    /// Identify the implementation that produced token IDs.
+    fn library_tag(&self) -> String;
+
     /// Encode one prompt string into token IDs, matching only the
     /// `added_tokens` entries of the added vocabulary.
     fn encode_with(

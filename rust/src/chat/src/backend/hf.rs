@@ -30,6 +30,7 @@ use crate::{DynChatOutputProcessor, RendererSelection};
 /// [`ChatBackend`] implementation built on Hugging Face model files.
 pub struct HfChatBackend {
     chat_renderer: DynChatRenderer,
+    renderer: RendererSelection,
     multimodal_model_info: Option<MultimodalModelInfo>,
     /// How model output is parsed, resolved from the parser selections.
     output_parsers: ResolvedParsers,
@@ -87,6 +88,10 @@ impl HfChatBackend {
                 renderer: renderer_name.to_owned(),
             });
         }
+        let renderer_selection = match renderer {
+            None => RendererSelection::Hf,
+            Some((name, _)) => RendererSelection::Explicit(name.to_owned()),
+        };
         let chat_renderer: DynChatRenderer = match renderer {
             None => Arc::new(HfChatRenderer::load(
                 &files,
@@ -109,6 +114,7 @@ impl HfChatBackend {
 
         Ok(Self {
             chat_renderer,
+            renderer: renderer_selection,
             multimodal_model_info,
             output_parsers,
         })
@@ -193,24 +199,40 @@ pub(super) async fn load_model_backends(
         options.generation_config,
         &options.override_generation_config,
     )?;
+    let resolved_model_files = files.clone();
     let tokenizer = text_backend.tokenizer();
+    let tokenizer_library = text_backend.has_tokenizer().then(|| tokenizer.library_tag());
     // Rendering and parsing a chat need a tokenizer.
-    let chat_backend: DynChatBackend = if text_backend.has_tokenizer() {
-        Arc::new(HfChatBackend::from_resolved_model_files(
-            files,
-            model_id.to_string(),
-            options,
-            tokenizer,
-            registry,
-        )?)
-    } else {
-        Arc::new(TokenizerlessChatBackend)
-    };
+    let (chat_backend, renderer, multimodal): (DynChatBackend, Option<RendererSelection>, bool) =
+        if text_backend.has_tokenizer() {
+            let chat_backend = HfChatBackend::from_resolved_model_files(
+                files,
+                model_id.to_string(),
+                options,
+                tokenizer,
+                registry,
+            )?;
+            let renderer = Some(chat_backend.renderer.clone());
+            let multimodal = chat_backend.multimodal_model_info().is_some();
+            (Arc::new(chat_backend), renderer, multimodal)
+        } else {
+            let multimodal = !options.language_model_only
+                && MultimodalModelInfo::declares_media(
+                    model_id,
+                    files.config_path.as_deref(),
+                    &registry.multimodal,
+                )?;
+            (Arc::new(TokenizerlessChatBackend), None, multimodal)
+        };
     let text_backend: DynTextBackend = Arc::new(text_backend);
 
     Ok(LoadedModelBackends {
         text_backend,
         chat_backend,
+        renderer,
+        tokenizer_library,
+        multimodal,
+        resolved_model_files,
     })
 }
 

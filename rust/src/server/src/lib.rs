@@ -13,6 +13,7 @@ mod middleware;
 mod mm_wire;
 mod model_names;
 mod render;
+mod render_fingerprint;
 mod routes;
 mod runtime;
 #[cfg(test)]
@@ -199,6 +200,10 @@ async fn build_state(
     let LoadedModelBackends {
         text_backend,
         chat_backend,
+        renderer,
+        tokenizer_library,
+        multimodal,
+        resolved_model_files,
     } = backends;
 
     let (llm, engine_core) = match llm {
@@ -223,6 +228,21 @@ async fn build_state(
             }
             (llm, None)
         }
+    };
+    let render_fingerprint = if config.api_server_options.enable_scale_out {
+        render_fingerprint::log_failure_and_omit(
+            render_fingerprint::for_server(
+                config,
+                renderer,
+                tokenizer_library.as_deref(),
+                u64::from(llm.info().max_model_len),
+                multimodal,
+                &resolved_model_files,
+            )
+            .await,
+        )
+    } else {
+        None
     };
     let system_fingerprint = config.fingerprint_mode.fingerprint(llm.info().fingerprint.as_ref());
     let text = TextLlm::from_boxed(llm, text_backend)
@@ -258,6 +278,9 @@ async fn build_state(
         .with_access_log(config.access_log.clone())
         .with_system_fingerprint(system_fingerprint)
         .with_decisions(decisions);
+    if let Some(render_fingerprint) = render_fingerprint {
+        state = state.with_render_fingerprint(render_fingerprint);
+    }
     if let Some((engine_core, server_info)) = &engine_core {
         state = (state.with_engine_core_client())
             .with_server_info(server_info.clone())

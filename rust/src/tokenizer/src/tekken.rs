@@ -29,6 +29,10 @@ impl TekkenTokenizer {
 }
 
 impl Tokenizer for TekkenTokenizer {
+    fn library_tag(&self) -> String {
+        format!("tekken/{}", env!("VLLM_TEKKEN_VERSION"))
+    }
+
     fn encode_with(
         &self,
         text: &str,
