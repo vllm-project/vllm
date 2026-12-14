@@ -16,6 +16,7 @@ from vllm.distributed import parallel_state
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.worker.gpu.async_utils import StepTimingSample
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification as adaptive_module
+from vllm.v1.worker.gpu.spec_decode import draft_early_exit as early_exit_module
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
     UndraftedConfidence,
@@ -42,7 +43,7 @@ def make_manager(
     manager._max_total_logits = 1 << 30
     manager.num_bonus_tokens = 1
     manager._undrafted = None
-    manager.draft_stop_params = None
+    manager._early_exit = None
     return manager
 
 
@@ -358,12 +359,16 @@ def test_draft_stop_params_price_one_draft_position(monkeypatch):
     manager.query_start_loc = torch.empty(3, dtype=torch.int32)
     manager._draft_survival = None
     manager._copy_admitted_drafts_to_host = False
-    manager.draft_stop_params = torch.zeros(2)
-    monkeypatch.setattr(
-        adaptive_module,
-        "async_tensor_h2d",
-        lambda array, *, out: out.copy_(torch.from_numpy(array)),
+    early_exit = early_exit_module.DraftEarlyExit(
+        max_num_reqs=2, num_speculative_steps=2, device=torch.device("cpu")
     )
+    manager._early_exit = early_exit
+    for module in (adaptive_module, early_exit_module):
+        monkeypatch.setattr(
+            module,
+            "async_tensor_h2d",
+            lambda array, *, out: out.copy_(torch.from_numpy(array)),
+        )
     monkeypatch.setattr(
         adaptive_module,
         "assign_draft_token_budget",
@@ -377,7 +382,7 @@ def test_draft_stop_params_price_one_draft_position(monkeypatch):
 
     # One draft (survival 0.9) is verified: 2.9 tokens in 0.6 + 1.0 ms.
     tokens_per_ms = 2.9 / 1.6
-    assert manager.draft_stop_params.tolist() == pytest.approx(
+    assert early_exit.stop_params.tolist() == pytest.approx(
         [0.6 / 2 * tokens_per_ms, 1.0]
     )
 
@@ -440,8 +445,11 @@ def test_undrafted_estimates_fold_the_oldest_step_drafted_positions() -> None:
         max_total_logits=16,
         max_concurrent_batches=3,
     )
-    num_drafted = torch.tensor([1, 2], dtype=torch.int32, device=device)
-    manager.enable_draft_early_exit(num_drafted, torch.zeros(2, device=device))
+    early_exit = early_exit_module.DraftEarlyExit(
+        max_num_reqs=2, num_speculative_steps=2, device=device
+    )
+    early_exit.num_drafted_per_req.copy_(torch.tensor([1, 2], dtype=torch.int32))
+    manager.enable_draft_early_exit(early_exit)
     batch = SimpleNamespace(
         num_reqs=2,
         idx_mapping=torch.arange(2, device=device),

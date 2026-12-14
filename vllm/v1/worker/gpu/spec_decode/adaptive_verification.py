@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
     from vllm.v1.worker.gpu.states import RequestState
     from vllm.v1.worker.utils import AttentionGroup
 
@@ -334,12 +335,11 @@ class AdaptiveVerificationManager:
         self._cu_num_logits = torch.empty_like(query_start_loc)
 
         # With draft early exit (see enable_draft_early_exit): the drafter's
-        # stopping threshold and the draft budget, which it reads each step; each
-        # slot's draft count from the drafter; and per D2H slot, the draft counts
-        # and the slots of the proposal it holds.
-        self.draft_stop_params: torch.Tensor | None = None
+        # state, which takes the stopping threshold and the draft budget each step
+        # and holds each slot's draft count; and per D2H slot, the draft counts and
+        # the slots of the proposal it holds.
+        self._early_exit: DraftEarlyExit | None = None
         self._draft_stop_threshold = 0.0
-        self.num_drafted_per_req: torch.Tensor | None = None
         self._stale_num_drafted: list[CpuGpuBuffer] = []
         self._stale_slots: list[np.ndarray] = []
         self._undrafted: UndraftedConfidence | None = None
@@ -382,16 +382,13 @@ class AdaptiveVerificationManager:
             self._confidence_probs, idx_mapping, capacities, 1, self._draft_survival
         )
 
-    def enable_draft_early_exit(
-        self, num_drafted_per_req: torch.Tensor, draft_stop_params: torch.Tensor
-    ) -> None:
-        """Serve a drafter that stops early: each step, write its stopping
-        threshold and the draft budget to `draft_stop_params`. Positions a slot
-        did not draft, at or past its count in `num_drafted_per_req`, hold
-        confidence 0, which would hold budgets to the stale proposal's depth, so
-        budgets estimate them instead."""
-        self.num_drafted_per_req = num_drafted_per_req
-        self.draft_stop_params = draft_stop_params
+    def enable_draft_early_exit(self, early_exit: "DraftEarlyExit") -> None:
+        """Serve a drafter that stops early: each step, hand it its stopping
+        threshold and the draft budget. Positions a slot did not draft, at or past
+        its count in `early_exit.num_drafted_per_req`, hold confidence 0, which
+        would hold budgets to the stale proposal's depth, so budgets estimate them
+        instead."""
+        self._early_exit = early_exit
         max_num_reqs = self.req_states.max_num_reqs
         self._stale_num_drafted = [
             CpuGpuBuffer(max_num_reqs, dtype=torch.int32, device=self.req_states.device)
@@ -517,15 +514,17 @@ class AdaptiveVerificationManager:
         self._confidence_probs[input_batch.idx_mapping] = confidence_probs[:num_reqs]
         write_slot = self._stale_confidences[write_idx]
         write_slot.gpu.copy_(self._confidence_probs)
-        if self.num_drafted_per_req is not None:
-            self._stale_num_drafted[write_idx].gpu.copy_(self.num_drafted_per_req)
+        if self._early_exit is not None:
+            self._stale_num_drafted[write_idx].gpu.copy_(
+                self._early_exit.num_drafted_per_req
+            )
             self._stale_slots[write_idx] = input_batch.idx_mapping_np.copy()
 
         current_stream = torch.accelerator.current_stream(self.req_states.device)
         self._copy_stream.wait_stream(current_stream)
         with stream(self._copy_stream, current_stream):
             write_slot.copy_to_cpu()
-            if self.num_drafted_per_req is not None:
+            if self._early_exit is not None:
                 self._stale_num_drafted[write_idx].copy_to_cpu()
             self._copy_events[write_idx].record()
 
@@ -676,12 +675,9 @@ class AdaptiveVerificationManager:
         scheduled_drafts, num_non_draft_tokens, draft_budget = batch_budget
         num_reqs = idx_mapping.shape[0]
         num_tokens = int(num_non_draft_tokens.sum()) + draft_budget
-        if self.draft_stop_params is not None:
+        if self._early_exit is not None:
             # This step's propose reads them.
-            async_tensor_h2d(
-                np.array([self._draft_stop_threshold, draft_budget], dtype=np.float32),
-                out=self.draft_stop_params,
-            )
+            self._early_exit.set_stop_params(self._draft_stop_threshold, draft_budget)
 
         # Rank draft slots by survival probability and admit the best prefix.
         # capacities enters holding each request's valid draft count (the kernel

@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
+from vllm.v1.worker.gpu.spec_decode.draft_early_exit import (
     _draft_early_exit_kernel,
     rejections_of_drafted,
 )
