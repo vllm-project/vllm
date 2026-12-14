@@ -155,6 +155,7 @@ def _build_layer(
         "_forward_core_fused_norm",
         "_forward_core_fused_norm_packed",
         "split_ba",
+        "_warm_flydsl_prefill",
     ):
         setattr(
             layer,

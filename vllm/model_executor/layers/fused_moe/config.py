@@ -289,6 +289,11 @@ class FusedMoEQuantConfig:
 
     mx_alignment: int = 0
 
+    # Quantization the experts apply to their own unquantized (``_a1``) input,
+    # e.g. MXFP8 for AITER's MXFP4 w4a16 kernels. An all-to-all may apply it
+    # before dispatch instead, which the experts then consume as is.
+    deferred_activation_key: QuantKey | None = None
+
     def __post_init__(self):
         assert not self.per_act_token_quant or self.block_shape is None, (
             "illegal quantization"
@@ -1117,7 +1122,11 @@ class FusedMoEParallelConfig:
 
     @property
     def needs_round_robin_routing_tables(self):
-        return self.use_deepep_ll_kernels or self.use_nixl_ep_kernels
+        return (
+            self.use_deepep_ll_kernels
+            or self.use_nixl_ep_kernels
+            or self.use_mooncake_ep_kernels
+        )
 
     @property
     def use_ag_rs_all2all_kernels(self):
@@ -1152,6 +1161,10 @@ class FusedMoEParallelConfig:
             and self.all2all_backend == "mori"
             and self.mori_ep_v2
         )
+
+    @property
+    def use_mooncake_ep_kernels(self):
+        return self.use_all2all_kernels and self.all2all_backend == "mooncake_ep"
 
     @property
     def use_nixl_ep_kernels(self):
@@ -1369,6 +1382,10 @@ class FusedMoEConfig:
     has_hash_routing: bool = False
     # Routes are adjusted between routing and expert execution.
     require_decomposed_backend: bool = False
+    # Monolithic routing must ignore selections outside the local expert range.
+    require_partial_expert_execution: bool = False
+    # Monolithic routing must expose its selected logical expert IDs.
+    require_routing_replay_capture: bool = False
     shared_expert_prefix: str | None = None
 
     # When True, the MoE skips its final cross-rank all-reduce (and the separate
@@ -1461,12 +1478,6 @@ class FusedMoEConfig:
                     f"model_type in {_AITER_MOE_A4W4_DSV4_VALIDATED_MODEL_TYPES}, "
                     f"got {model_type!r}. Unset this env var for this model."
                 )
-            if not rocm_aiter_ops.fused_moe_supports_quant_dtype_a():
-                raise ValueError(
-                    "VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4=1 needs an AITER build "
-                    "with fused_moe(quant_dtype_a=...) support "
-                    "(ROCm/aiter#5439+). Upgrade AITER or unset this env var."
-                )
             self.use_mxfp4_w4a4_dsv4 = True
 
         if self.use_mori_epv1_kernels:
@@ -1501,6 +1512,7 @@ class FusedMoEConfig:
         if (
             conf.use_deepep_ll_kernels
             or conf.use_nixl_ep_kernels
+            or conf.use_mooncake_ep_kernels
             or conf.use_alltoall_batched_kernels
             or self.moe_backend == "batched_triton"
         ):
@@ -1671,6 +1683,10 @@ class FusedMoEConfig:
     @property
     def use_alltoall_batched_kernels(self):
         return self.moe_parallel_config.use_alltoall_batched_kernels
+
+    @property
+    def use_mooncake_ep_kernels(self):
+        return self.moe_parallel_config.use_mooncake_ep_kernels
 
     @property
     def use_nixl_ep_kernels(self):

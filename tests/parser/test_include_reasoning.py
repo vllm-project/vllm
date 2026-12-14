@@ -367,8 +367,6 @@ class TestParsableContextIncludeReasoning:
             response_messages=[],
             request=request,
             available_tools=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
 
     def test_process_include_false_suppresses_reasoning(self, tokenizer):

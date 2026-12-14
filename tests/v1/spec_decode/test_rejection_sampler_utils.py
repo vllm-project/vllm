@@ -8,10 +8,12 @@ import numpy as np
 import pytest
 import torch
 
+from vllm import SamplingParams
 from vllm.platforms import current_platform
 from vllm.v1.watermarking import GumbelWatermarker
 from vllm.v1.watermarking.spec_decode import watermarked_rejection_sample
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.sample.states import SamplingStates
 from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.fly import compute_fly_entropy
@@ -77,12 +79,13 @@ def _build_rejection_sample_inputs(
     num_speculative_steps: int,
     temperature: float,
     num_trials: int,
+    draft_temperature: float | None = None,
 ) -> dict:
     """Build rejection_sample kwargs from a fixed target and draft distribution.
 
     target_logits_1d must already have temperature applied (the sampler applies
     sampling params before verification), whereas draft_logits_1d must not:
-    rejection_sample divides the draft logits by the temperature on load.
+    rejection_sample divides the draft logits by the draft temperature on load.
     """
     device = target_logits_1d.device
     vocab_size = target_logits_1d.shape[0]
@@ -90,17 +93,23 @@ def _build_rejection_sample_inputs(
     num_logits = num_trials * (K + 1)
 
     target_logits = target_logits_1d.unsqueeze(0).expand(num_logits, -1).contiguous()
-    draft_logits = (
-        draft_logits_1d.view(1, 1, vocab_size).expand(num_trials, K, -1).contiguous()
-    )
-
     scaled_draft_logits_1d = draft_logits_1d.float()
-    if temperature > 0:
-        scaled_draft_logits_1d = scaled_draft_logits_1d / temperature
-    draft_probs = torch.softmax(scaled_draft_logits_1d, dim=0)
-    draft_tokens = torch.multinomial(
-        draft_probs.expand(num_trials, -1), K, replacement=True
-    )
+    draft_temp = temperature if draft_temperature is None else draft_temperature
+    if draft_temp > 0:
+        scaled_draft_logits_1d = scaled_draft_logits_1d / draft_temp
+    if draft_temperature == 0.0:
+        draft_logits = None
+        draft_tokens = draft_logits_1d.argmax().expand(num_trials, K)
+    else:
+        draft_logits = (
+            draft_logits_1d.view(1, 1, vocab_size)
+            .expand(num_trials, K, -1)
+            .contiguous()
+        )
+        draft_probs = torch.softmax(scaled_draft_logits_1d, dim=0)
+        draft_tokens = torch.multinomial(
+            draft_probs.expand(num_trials, -1), K, replacement=True
+        )
     draft_sampled_2d = torch.zeros(num_trials, K + 1, dtype=torch.int64, device=device)
     draft_sampled_2d[:, 1:] = draft_tokens
     draft_sampled = draft_sampled_2d.reshape(-1)
@@ -121,7 +130,7 @@ def _build_rejection_sample_inputs(
     )
     seed = torch.arange(num_trials, dtype=torch.int64, device=device)
 
-    return dict(
+    inputs: dict = dict(
         target_logits=target_logits,
         draft_logits=draft_logits,
         draft_sampled=draft_sampled,
@@ -133,6 +142,9 @@ def _build_rejection_sample_inputs(
         temperature=temp_tensor,
         seed=seed,
     )
+    if draft_temperature is not None:
+        inputs["draft_temperature"] = torch.full_like(temp_tensor, draft_temperature)
+    return inputs
 
 
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
@@ -594,10 +606,39 @@ def test_watermarked_recovery_supports_smaller_draft_vocabulary():
         watermarking=torch.tensor([True], device=DEVICE),
         watermarker=watermarker,
     )
-    expected = watermarker.sample(target_logits[:4].unsqueeze(0), contexts[:1])
+    expected = watermarker.sample(target_logits.unsqueeze(0), contexts[:1])
 
     assert num_sampled.item() == 1
     assert sampled[0, 0] == expected.token_ids[0]
+
+
+@pytest.mark.parametrize("use_block_verification", [False, True])
+def test_recovery_uses_full_target_vocabulary(use_block_verification: bool):
+    num_trials = 32
+    target_logits = torch.tensor([float("-inf"), float("-inf"), 0.0], device=DEVICE)
+    draft_logits = torch.tensor([0.0, float("-inf")], device=DEVICE)
+    inputs = _build_rejection_sample_inputs(
+        target_logits[:2],
+        draft_logits,
+        num_speculative_steps=1,
+        temperature=1.0,
+        num_trials=num_trials,
+    )
+    inputs["target_logits"] = (
+        target_logits.unsqueeze(0).expand(num_trials * 2, -1).contiguous()
+    )
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=1,
+        use_block_verification=use_block_verification,
+    )
+
+    assert torch.equal(num_sampled, torch.ones_like(num_sampled))
+    assert torch.equal(
+        sampled[:, 0],
+        torch.full((num_trials,), 2, dtype=torch.int64, device=DEVICE),
+    )
 
 
 @pytest.mark.parametrize(
@@ -662,6 +703,103 @@ NARROW_VOCAB_SIZE = 16
 NARROW_NUM_TRIALS = 200_000
 
 
+@pytest.mark.parametrize("draft_temperature", [0.5, 2.0])
+@pytest.mark.parametrize("use_block_verification", [False, True])
+def test_draft_temperature_matches_rescaled_proposals(
+    draft_temperature: float, use_block_verification: bool
+):
+    """An override must affect q consistently, without changing target sampling.
+
+    Powers of two make the reference cache rescaling exact in float32, so
+    every emitted token and accepted length must match, including greedy rows.
+    """
+    torch.manual_seed(42)
+    K, num_trials = 3, 128
+    target = torch.randn(NARROW_VOCAB_SIZE, device=DEVICE)
+    draft = -target
+    inputs = _build_rejection_sample_inputs(
+        target, draft, K, temperature=1.0, num_trials=num_trials
+    )
+    temperatures = torch.tensor([0.0, 0.5, 1.0, 2.0], device=DEVICE).repeat(
+        num_trials // 4
+    )
+    inputs["temperature"] = temperatures
+    target_scales = torch.where(temperatures > 0, temperatures, 1.0)
+    inputs["target_logits"] /= target_scales.repeat_interleave(K + 1).unsqueeze(1)
+    inputs["draft_temperature"] = torch.where(temperatures > 0, draft_temperature, 0.0)
+    inputs["draft_sampled"] = _gumbel_drafted_tokens(inputs, draft, num_trials, K)
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs, num_speculative_steps=K, use_block_verification=use_block_verification
+    )
+
+    inputs.pop("draft_temperature")
+    inputs["draft_logits"] = (
+        inputs["draft_logits"] * target_scales[:, None, None] / draft_temperature
+    )
+    expected, expected_num_sampled = _rejection_sample(
+        **inputs, num_speculative_steps=K, use_block_verification=use_block_verification
+    )
+    torch.testing.assert_close(num_sampled, expected_num_sampled, rtol=0, atol=0)
+    emitted = torch.arange(K + 1, device=DEVICE)[None, :] < num_sampled[:, None]
+    torch.testing.assert_close(sampled[emitted], expected[emitted], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("use_block_verification", [False, True])
+def test_mixed_draft_temperatures_match_individual_proposal_distributions(
+    use_block_verification: bool,
+):
+    """Mixed batches use scaled proposals and ignore draft logits for greedy targets."""
+    torch.manual_seed(42)
+    k, num_reqs = 3, 4
+    target = torch.randn(NARROW_VOCAB_SIZE, device=DEVICE)
+    draft = -target
+    inputs = _build_rejection_sample_inputs(target, draft, k, 1.0, num_reqs)
+    temperatures = torch.tensor([0.0, 0.5, 1.0, 2.0], device=DEVICE)
+    draft_temperatures = torch.tensor([99.0, 0.0, 0.25, 0.5, 1.0], device=DEVICE)[1:]
+    inputs["temperature"] = temperatures
+    inputs["draft_temperature"] = draft_temperatures
+    scales = torch.where(temperatures > 0, temperatures, 1.0)
+    inputs["target_logits"] /= scales.repeat_interleave(k + 1).unsqueeze(1)
+    inputs["draft_sampled"] = _gumbel_drafted_tokens(inputs, draft, num_reqs, k)
+    inputs["draft_logits"][0] = float("nan")
+    sampled, lengths = _rejection_sample(
+        **inputs, num_speculative_steps=k, use_block_verification=use_block_verification
+    )
+
+    for row, draft_temp in enumerate((0.0, 0.25, 0.5, 1.0)):
+        lo, hi = row * (k + 1), (row + 1) * (k + 1)
+        reference = inputs.copy()
+        reference.pop("draft_temperature")
+        for name in (
+            "target_logits",
+            "draft_sampled",
+            "pos",
+            "expanded_idx_mapping",
+            "expanded_local_pos",
+        ):
+            reference[name] = inputs[name][lo:hi]
+        reference["idx_mapping"] = inputs["idx_mapping"][row : row + 1]
+        reference["cu_num_logits"] = inputs["cu_num_logits"][:2]
+        reference["draft_logits"] = (
+            None
+            if draft_temp == 0.0
+            else inputs["draft_logits"] * scales[:, None, None] / draft_temp
+        )
+        expected, expected_length = _rejection_sample(
+            **reference,
+            num_speculative_steps=k,
+            use_block_verification=use_block_verification,
+        )
+        torch.testing.assert_close(
+            lengths[row : row + 1], expected_length, rtol=0, atol=0
+        )
+        emitted = torch.arange(k + 1, device=DEVICE) < expected_length[0]
+        torch.testing.assert_close(
+            sampled[row, emitted], expected[0, emitted], rtol=0, atol=0
+        )
+
+
 def _gumbel_drafted_tokens(
     inputs: dict,
     draft_logits_1d: torch.Tensor,
@@ -685,7 +823,11 @@ def _gumbel_drafted_tokens(
         .view(num_trials, k + 1)[:, :k]
         .reshape(-1)
         .contiguous(),
-        inputs["temperature"],
+        (
+            inputs["temperature"]
+            if inputs.get("draft_temperature") is None
+            else inputs["draft_temperature"]
+        ),
         inputs["seed"],
         inputs["pos"].view(num_trials, k + 1)[:, :k].reshape(-1).contiguous(),
         apply_temperature=True,
@@ -697,7 +839,10 @@ def _gumbel_drafted_tokens(
 
 
 @pytest.mark.parametrize("num_speculative_steps", [1, 3])
-def test_gumbel_drafted_rejection_sample_is_unbiased(num_speculative_steps: int):
+@pytest.mark.parametrize("draft_temperature", [None, 0.0, 0.5, 2.0])
+def test_gumbel_drafted_rejection_sample_is_unbiased(
+    num_speculative_steps: int, draft_temperature: float | None
+):
     """The proposal and the residual resample must not share a noise vector.
 
     Draws proposals on the same (seed, pos) stream the sampler verifies and
@@ -730,6 +875,7 @@ def test_gumbel_drafted_rejection_sample_is_unbiased(num_speculative_steps: int)
         num_speculative_steps,
         temperature=1.0,
         num_trials=NARROW_NUM_TRIALS,
+        draft_temperature=draft_temperature,
     )
     inputs["draft_sampled"] = _gumbel_drafted_tokens(
         inputs, draft_logits_1d, NARROW_NUM_TRIALS, num_speculative_steps
@@ -1178,13 +1324,14 @@ def test_verify_rejects_unproposed_drafts():
     # decode step after a P/D remote KV load.
     first_pos = inputs["pos"].view(num_trials, K + 1)[:, 0]
     prefill_len = first_pos + 1
+    sampling_states = SamplingStates(num_trials, VOCAB_SIZE)
+    for row in range(num_trials):
+        sampling_states.add_request(row, SamplingParams(temperature=1.0, seed=row))
+    sampling_states.apply_staged_writes()
     rejection_sampler = object.__new__(RejectionSampler)
     rejection_sampler.sampler = SimpleNamespace(
         apply_sampling_params=lambda logits, *args: logits,
-        sampling_states=SimpleNamespace(
-            temperature=SimpleNamespace(gpu=inputs["temperature"]),
-            seeds=SimpleNamespace(gpu=inputs["seed"]),
-        ),
+        sampling_states=sampling_states,
         use_fp64_gumbel=False,
         trace_replay_state=None,
         may_mask_logits=np.zeros(num_trials, dtype=bool),
@@ -1695,6 +1842,52 @@ def test_watermarked_recovery_is_unchanged_by_fp64_gumbel():
         sampled32[rows, num_sampled32.long() - 1],
         rtol=0,
         atol=0,
+    )
+
+
+@pytest.mark.parametrize("verification", ["standard", "block", "watermarked"])
+@pytest.mark.parametrize("rejected_step", [0, 1, 2])
+@pytest.mark.parametrize("draft_vocab_size", [8191, 8193])
+def test_narrow_draft_logits_match_padding_across_vocab_blocks(
+    verification: str, rejected_step: int, draft_vocab_size: int
+):
+    """Narrow row strides preserve every prefix and cross-block recovery."""
+    num_trials, num_steps, vocab_size = 4, 3, 8201
+    draft_ids = torch.tensor([0, draft_vocab_size - 1, 1], device=DEVICE)
+    draft_logits = torch.full((num_steps, vocab_size), float("-inf"), device=DEVICE)
+    draft_logits[torch.arange(num_steps, device=DEVICE), draft_ids] = 0.0
+    target_logits = torch.cat((draft_logits, draft_logits[:1])).clone()
+    target_logits[rejected_step] = float("-inf")
+    target_logits[rejected_step, -1] = 0.0
+    inputs = _build_rejection_sample_inputs(
+        target_logits[0], draft_logits[0], num_steps, 1.0, num_trials
+    )
+    inputs["target_logits"] = target_logits.repeat(num_trials, 1)
+    inputs["draft_sampled"].view(num_trials, num_steps + 1)[:, 1:] = draft_ids
+    kwargs: dict = dict(num_speculative_steps=num_steps)
+    sample = _rejection_sample
+    if verification == "watermarked":
+        sample = _watermarked_rejection_sample
+        kwargs.update(
+            contexts=torch.arange(
+                num_trials * (num_steps + 1) * 2, device=DEVICE, dtype=torch.int64
+            ).view(-1, 2),
+            watermarking=torch.ones(num_trials, device=DEVICE, dtype=torch.bool),
+            watermarker=GumbelWatermarker(key=42, context_width=2),
+        )
+    else:
+        kwargs["use_block_verification"] = verification == "block"
+    outputs = []
+    for logits in (draft_logits[:, :draft_vocab_size].contiguous(), draft_logits):
+        inputs["draft_logits"] = logits.repeat(num_trials, 1, 1)
+        outputs.append(sample(**inputs, **kwargs))
+    (sampled, counts), (padded, padded_counts) = outputs
+    assert torch.equal(counts, padded_counts)
+    assert (counts == rejected_step + 1).all()
+    assert torch.equal(sampled[:, : rejected_step + 1], padded[:, : rejected_step + 1])
+    assert (sampled[:, rejected_step] == vocab_size - 1).all()
+    assert torch.equal(
+        sampled[:, :rejected_step], draft_ids[:rejected_step].expand(num_trials, -1)
     )
 
 

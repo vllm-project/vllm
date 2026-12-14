@@ -12,8 +12,9 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - rust/src/bench/tests/python_serve_flags.txt
   - tests/benchmarks/
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -v -s benchmarks/
+  - pytest -v -s tests/benchmarks/
   mirror:
     amd:
       automatic_shard: true
@@ -27,7 +28,6 @@ steps:
 - label: ":nvidia: (B200) [Nightly] Attention Benchmark Smoke"
   key: attention-benchmarks-smoke-test-b200
   device: b200-k8s
-  num_gpus: 2
   optional: true
   working_dir: "/vllm-workspace/"
   timeout_in_minutes: 20
