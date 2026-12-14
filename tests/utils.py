@@ -51,6 +51,7 @@ from vllm.tokenizers import get_tokenizer
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.mem_constants import GB_bytes
 from vllm.utils.network_utils import get_open_port
+from vllm.utils.system_utils import _release_libgomp_threads
 from vllm.utils.torch_utils import (
     available_cpu_count,
     set_random_seed,  # noqa: F401 - re-exported for use in test files
@@ -1856,6 +1857,8 @@ def fork_new_process_for_each_test(func: Callable[_P, None]) -> Callable[_P, Non
             exc_file_path = exc_file.name
             delete_after.callback(os.remove, exc_file_path)
 
+            # A child cannot safely pause the parent's OpenMP pool at engine startup.
+            _release_libgomp_threads()
             pid = os.fork()
             print(f"Fork a new process to run a test {pid}")
             if pid == 0:
