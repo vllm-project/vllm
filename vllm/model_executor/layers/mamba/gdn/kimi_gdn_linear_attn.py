@@ -420,7 +420,8 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
             return
 
         # Vendor-specific KDA kernels: AMD/ROCm and NVIDIA keep their own copies
-        # under kimi_k3/{amd,nvidia}/ops so each can diverge independently.
+        # under kimi_k3/{amd,nvidia}/ops so each can diverge independently;
+        # XPU wraps its SYCL kernels with Triton fallbacks.
         # These copies may have different signatures for Kimi-K3, but they agree
         # on the arguments used here.
         if TYPE_CHECKING:
@@ -431,6 +432,12 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
         elif current_platform.is_rocm():
             from vllm.models.kimi_k3.amd.ops.third_party.kda import (  # type: ignore[assignment]
+                chunk_kda_with_fused_gate,
+                fused_recurrent_kda,
+                fused_recurrent_kda_packed_decode,
+            )
+        elif current_platform.is_xpu():
+            from vllm.models.kimi_k3.xpu.ops.kda import (  # type: ignore[assignment]
                 chunk_kda_with_fused_gate,
                 fused_recurrent_kda,
                 fused_recurrent_kda_packed_decode,
