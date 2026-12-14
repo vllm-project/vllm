@@ -34,9 +34,11 @@ pub use ergo::ErgoChatRenderer;
 pub use glm5_next::Glm5NextChatRenderer;
 pub use harmony::HarmonyChatRenderer;
 pub use inkling::InklingChatRenderer;
+pub(crate) use inkling::{INKLING2_LOOP_MODEL_TYPE, INKLING2_MODEL_TYPE};
 pub use kimi_k3::{KimiK3ChatRenderer, KimiK3Variant};
 pub use qwen4::Qwen4ChatRenderer;
-pub use selection::RendererSelection;
+pub(crate) use selection::register_builtin;
+pub use selection::{RendererContext, RendererRegistry, RendererSelection};
 
 /// Location of one multimodal content part in the source chat request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

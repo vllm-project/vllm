@@ -133,6 +133,28 @@ ignore-var-parameters = true
 [tool.ruff.format]
 docstring-code-format = true
 
+[tool.ty]
+baseline = "tools/pre_commit/ty-baseline.json"
+
+[tool.ty.src]
+include = ["vllm", "tests"]
+exclude = ["**/third_party/**"]
+
+[tool.ty.rules]
+# Minimize noise from optional/extra dependencies not installed in pre-commit environment
+import-not-found = "ignore"
+
+[[tool.ty.overrides]]
+# Tests deliberately pass mocks and stand-ins where real types are expected,
+# and a None where an attribute is expected fails the test anyway
+include = ["tests/**", "**/test_*.py"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+invalid-assignment = "ignore"
+missing-union-attribute = "ignore"
+
+# Not run in CI, mirrors the ty config above for mypy users
 [tool.mypy]
 files = ["vllm", "tests"]
 exclude = ["/third_party/"]
@@ -143,8 +165,7 @@ follow_imports = "silent"
 
 [[tool.mypy.overrides]]
 module = "tests.*"
-disable_error_code = ["arg-type", "assignment"]
-enable_error_code = ["method-assign"]
+disable_error_code = ["arg-type", "assignment", "union-attr"]
 
 [tool.pytest.ini_options]
 markers = [
@@ -207,22 +228,17 @@ directory = "htmlcov"
 [tool.coverage.xml]
 output = "coverage.xml"
 
-[tool.ty.src]
-respect-ignore-files = true
-
-[tool.ty.environment]
-python = "./.venv"
-
 [tool.typos.files]
 # these files may be written in non english words
 extend-exclude = ["tests/models/fixtures/*", "tests/prompts/*", "tests/tokenizers_/*",
     "tests/lora/data/*", "build/*",
     "examples/pooling/token_embed/*", "tests/models/language/pooling/*",
     "vllm/third_party/*", "vllm/entrypoints/serve/instrumentator/static/*",
-    "tests/entrypoints/speech_to_text/transcription/test_transcription_validation.py",
+    "tests/entrypoints/unit_tests/speech_to_text/transcription/test_transcription_validation.py",
+    "tests/entrypoints/e2e/speech_to_text/transcription/test_transcription_validation.py",
     "docs/governance/process.md", "docs/community/reviewers.md", "docs/assets/contributing/vllm_bench_serve_timeline.html", 
     "tests/v1/engine/test_fast_incdec_prefix_err.py", ".git/*", "csrc/cpu/sgl-kernels/*",
-    "tests/entrypoints/scale_out/token_in_token_out/test_protocol.py",
+    "tests/entrypoints/unit_tests/scale_out/token_in_token_out/test_protocol.py",
     "rust/src/chat/src/renderer/deepseek_v32/fixtures/*", "rust/src/parser/**",
     "rust/src/text/src/output/decoded.rs",
     "rust/src/tokenizer/src/incremental.rs",

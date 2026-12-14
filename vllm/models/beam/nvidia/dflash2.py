@@ -45,6 +45,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.model_executor.utils import refill_derived
+from vllm.models.common.ops.draft_context_kv import ContextKVWriter
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 
 logger = init_logger(__name__)
@@ -363,9 +364,7 @@ class DFlash2BeamModel(nn.Module):
             return_bias=False,
         )
         self.hidden_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self._context_cache_ptrs: torch.Tensor | None = None
-        self._context_scale_ptrs: torch.Tensor | None = None
-        self._context_cache_addresses: tuple[int, ...] | None = None
+        self._context_kv_writer = ContextKVWriter()
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.candidate_selector = DFlash2BeamCandidateSelector(
             hidden_size=config.hidden_size,
@@ -426,89 +425,14 @@ class DFlash2BeamModel(nn.Module):
         kv = F.linear(normed, self._context_kv_weight).view(
             num_ctx, num_layers, 2, num_kv_heads, head_dim
         )
-        self._store_fused_context_kv(kv, context_positions, context_slot_mapping)
-
-    def _store_fused_context_kv(
-        self,
-        kv: torch.Tensor,
-        positions: torch.Tensor,
-        slot_mapping: torch.Tensor | list[torch.Tensor | None] | None,
-    ) -> None:
-        from .dflash2_context_ops import store_context_kv
-
-        if slot_mapping is None:
-            return
-        if isinstance(slot_mapping, (list, tuple)):
-            slots = slot_mapping[0]
-            if slots is None:
-                assert all(s is None for s in slot_mapping)
-                return
-            assert all(
-                s is not None
-                and s.data_ptr() == slots.data_ptr()
-                and s.shape == slots.shape
-                and s.stride() == slots.stride()
-                for s in slot_mapping
-            )
-        else:
-            slots = slot_mapping
-        first = self.layers[0].self_attn
-        rotary = first.rotary_emb
-        assert kv.dtype == torch.bfloat16
-        assert rotary.rotary_dim == first.head_dim
-        assert rotary.cos_sin_cache.dtype == kv.dtype
-        assert slots.stride(0) == 1
-        attns = [layer.self_attn.attn for layer in self.layers]
-        caches = [attn.kv_cache for attn in attns]
-        cache = caches[0]
-        cache_dtype = attns[0].kv_cache_dtype
-        fp8_dtype = {
-            "fp8": torch.float8_e4m3fn,
-            "fp8_e4m3": torch.float8_e4m3fn,
-            "fp8_e5m2": torch.float8_e5m2,
-        }.get(cache_dtype)
-        for attn, c in zip(attns, caches):
-            assert attn.attn_backend.get_name() in ("FLASH_ATTN", "FLASHINFER")
-            assert attn.impl.dcp_world_size == 1
-            assert attn.kv_sharing_target_layer_name is None
-            assert attn.kv_cache_dtype == cache_dtype
-            assert c.dtype == cache.dtype and c.device == kv.device
-            assert c.dtype == kv.dtype or fp8_dtype is not None
-            assert c.ndim == 4 and c.stride(-1) == 1
-            assert c.shape[1] == kv.shape[3]
-            assert c.shape[-1] == 2 * kv.shape[-1]
-            assert c.shape == cache.shape and c.stride() == cache.stride()
-        cache_pointers = tuple(c.data_ptr() for c in caches)
-        scale_pointers = (
-            tuple(
-                s.data_ptr() for attn in attns for s in (attn._k_scale, attn._v_scale)
-            )
-            if fp8_dtype is not None
-            else ()
-        )
-        pointers = cache_pointers + scale_pointers
-        if self._context_cache_addresses != pointers:
-            self._context_cache_ptrs = torch.tensor(
-                cache_pointers, dtype=torch.int64, device=kv.device
-            )
-            self._context_scale_ptrs = (
-                torch.tensor(scale_pointers, dtype=torch.int64, device=kv.device)
-                if scale_pointers
-                else None
-            )
-            self._context_cache_addresses = pointers
-        assert self._context_cache_ptrs is not None
-        assert self._context_cache_ptrs.device == kv.device
-        store_context_kv(
+        self._context_kv_writer(
+            [layer.self_attn.attn for layer in self.layers],
             kv,
             self._context_k_norm_weight,
-            positions,
-            rotary.cos_sin_cache,
-            self._context_cache_ptrs,
-            slots,
-            cache.view(fp8_dtype) if fp8_dtype is not None else cache,
-            first.k_norm.variance_epsilon,
-            self._context_scale_ptrs,
+            context_positions,
+            self.layers[0].self_attn.rotary_emb.cos_sin_cache,
+            context_slot_mapping,
+            self.layers[0].self_attn.k_norm.variance_epsilon,
         )
 
     def forward(

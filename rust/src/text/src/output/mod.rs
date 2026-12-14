@@ -17,7 +17,7 @@ mod logprobs;
 use std::sync::Arc;
 
 use futures::{StreamExt as _, pin_mut};
-use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
+use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetrics};
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::WeightVersionSpan;
@@ -51,6 +51,9 @@ pub struct CollectedTextOutput {
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
     /// Routed-expert rows for the whole request, when the engine returned any.
     pub routed_experts: Option<WireNdArray>,
+    /// Listing of the request's auxiliary outputs in the object store, when
+    /// the engine writes them there.
+    pub aux_objects: Option<Vec<AuxObject>>,
 }
 
 #[allow(clippy::manual_async_fn, reason = "specify `Send` bound")]
@@ -120,6 +123,7 @@ impl<T: TextOutputStream> T {
                                 spec_decode_metrics: None,
                                 weight_versions: None,
                                 routed_experts: None,
+                                aux_objects: None,
                             })
                         };
 
@@ -135,6 +139,7 @@ impl<T: TextOutputStream> T {
                             collected.spec_decode_metrics = finished.spec_decode_metrics;
                             collected.weight_versions = finished.weight_versions;
                             collected.routed_experts = finished.routed_experts.map(|rows| *rows);
+                            collected.aux_objects = finished.aux_objects;
                             return Ok(collected);
                         }
                     }
@@ -216,6 +221,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             }),
@@ -348,6 +354,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             }),
