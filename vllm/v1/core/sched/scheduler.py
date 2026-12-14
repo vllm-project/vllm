@@ -101,6 +101,10 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
+# Waiting requests a prefill-throttled step visits past its first deferred prefill
+# (connector lookups, async KV loads); the rest are visited on later steps.
+THROTTLED_SCAN_LIMIT = 32
+
 
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
@@ -1144,6 +1148,7 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            scan_budget = float("inf")  # Set at the first throttle-deferred prefill.
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1167,10 +1172,13 @@ class Scheduler(SchedulerInterface):
                     request_queue = self.async_kv_waiting
                 else:
                     break
-                if not request_queue or (
-                    not loads_only and input_budget <= draft_slots
+                if (
+                    not request_queue
+                    or (not loads_only and input_budget <= draft_slots)
+                    or scan_budget <= 0
                 ):
                     break
+                scan_budget -= 1
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
@@ -1418,6 +1426,7 @@ class Scheduler(SchedulerInterface):
                         break
                     # Keep scanning for connector lookups and async KV loads.
                     # This request waits only for capacity, so is not deferred.
+                    scan_budget = min(scan_budget, THROTTLED_SCAN_LIMIT)
                     skip_request(request_queue)
                     self.deferred_waiting.discard(request)
                     continue

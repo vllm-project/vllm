@@ -73,7 +73,7 @@ from vllm.v1.core.sched.diffusion_scheduler import (
 )
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.sched.scheduler import THROTTLED_SCAN_LIMIT, Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     MambaManager,
@@ -2112,6 +2112,43 @@ def test_throttle_deferred_prefill_keeps_capacity_bound(num_lookup_defers: int):
     output = scheduler.schedule()
     assert output.num_scheduled_tokens == {"dec": 1, "a": 63}
     assert scheduler.prefill_capacity_bound
+
+
+def test_throttled_scan_past_deferred_prefill_is_bounded():
+    """An arrival burst does not turn a throttled step into a connector lookup per
+    waiting request: the scan stops THROTTLED_SCAN_LIMIT requests past the first
+    deferred prefill, keeps the queue order, and release steps are not limited."""
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+
+    scheduler = create_scheduler(
+        max_num_seqs=256, use_kv_connector=mock_kv(matched_tokens=0, is_async=False)
+    )
+    dec, *burst = create_requests(num_requests=1 + 4 * THROTTLED_SCAN_LIMIT)
+    assert scheduler.connector is not None
+    lookup = scheduler.connector.get_num_new_matched_tokens
+    lookups: list[str] = []
+
+    def counting_lookup(request, num_computed_tokens):
+        lookups.append(request.request_id)
+        return lookup(request, num_computed_tokens)
+
+    scheduler.connector.get_num_new_matched_tokens = counting_lookup  # type: ignore[method-assign]
+    scheduler.add_request(dec)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output([dec]))
+
+    for request in burst:
+        scheduler.add_request(request)
+    for _ in range(2):
+        lookups.clear()
+        output = scheduler.schedule(throttle_prefills=True)
+        assert output.num_scheduled_tokens == {dec.request_id: 1}
+        assert lookups == [r.request_id for r in burst[: THROTTLED_SCAN_LIMIT + 1]]
+        assert list(scheduler.waiting) == burst
+        scheduler.update_from_output(output, create_model_runner_output([dec]))
+
+    output = scheduler.schedule()
+    assert len(output.scheduled_new_reqs) > THROTTLED_SCAN_LIMIT + 1
 
 
 def test_same_step_duplicate_encoder_input_stays_cached():
