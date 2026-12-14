@@ -2715,12 +2715,18 @@ def _hybrid_hisparse_layers():
     return layer_configs, layers
 
 
-class _PackedHybridModel:
-    """A model that opts in: it packs its block rows and sizes the state groups."""
+class _PackedBlockOnlyModel:
+    """A model that packs its own block rows, as Kimi K3 does, but says nothing about
+    HiSparse: it is not opted in."""
 
     @classmethod
     def get_packed_hybrid_block_size(cls, *args):
         return 576
+
+
+class _OptInModel:
+    """A model that opted in to HiSparse's layout for hybrids: it sizes the state
+    groups."""
 
     @classmethod
     def get_hisparse_state_group_layers(cls, vllm_config, num_sparse_layers):
@@ -2728,22 +2734,41 @@ class _PackedHybridModel:
 
 
 @pytest.mark.parametrize(
-    ("model_cls", "block", "indexer_block", "state_groups"),
+    (
+        "model_cls",
+        "block",
+        "indexer_block",
+        "indexer_group_block",
+        "pool_block_bytes",
+        "state_groups",
+    ),
     [
         # Without the model's opt-in a hybrid model is laid out as on main: the
         # kernel page for the sparse caches, the largest indexer page that
-        # multiplies it, and the state layers in one group.
-        (object, 64, 768, [6]),
-        # The opt-in keeps the manager block, and the 6 state layers split into
-        # groups of the 2 sparse layers' size.
-        (_PackedHybridModel, 576, 64, [2, 2, 2]),
+        # multiplies it, a pool block of the largest state group and the state
+        # layers in one group.
+        (object, 64, 768, 24576, 1572864, [6]),
+        # Its own packing hook is not an opt-in: the same layout.
+        (_PackedBlockOnlyModel, 64, 768, 24576, 1572864, [6]),
+        # The opt-in keeps the manager block, the pool block shrinks to the sparse
+        # sources' pages, and the 6 state layers split into groups of the 2 sparse
+        # layers' size.
+        (_OptInModel, 576, 64, 8064, 524288, [2, 2, 2]),
     ],
 )
 def test_hisparse_hybrid_layout_changes_only_for_models_that_opt_in(
-    monkeypatch, model_cls, block, indexer_block, state_groups
+    monkeypatch,
+    model_cls,
+    block,
+    indexer_block,
+    indexer_group_block,
+    pool_block_bytes,
+    state_groups,
 ):
+    from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block
     from vllm.v1.hisparse import layout as hisparse_layout
     from vllm.v1.hisparse.binding import resolve_hisparse_specs
+    from vllm.v1.kv_cache_interface import KVCacheGroupRole
 
     monkeypatch.setattr(
         current_platform,
@@ -2778,3 +2803,9 @@ def test_hisparse_hybrid_layout_changes_only_for_models_that_opt_in(
         if any(".mixer" in n for n in g.layer_names)
     ]
     assert sorted(len(layer_names) for layer_names in state_layers) == state_groups
+    # The final layout, not only the inputs: the pool block and the indexer group.
+    (indexer_group,) = (
+        g for g in groups if g.role is KVCacheGroupRole.HISPARSE_INDEXER
+    )
+    assert indexer_group.block_size == indexer_group_block
+    assert _pool_bytes_per_block(config, groups) == pool_block_bytes

@@ -17,6 +17,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (  # noqa: E402
 )
 from vllm.v1.hisparse.layout import (  # noqa: E402
     get_state_group_layers,
+    opts_in_to_packed_hybrid,
     plan_state_groups,
 )
 
@@ -118,12 +119,14 @@ class _ModelWithHook:
         return 3
 
 
-@pytest.mark.parametrize("model_cls", [object, _ModelWithHook])
-def test_layout_asks_the_model_for_the_state_group_size(model_cls):
-    # HiSparse's layout knows no K/V dtype: a model opts in by setting the target,
-    # and other models keep the default grouping (None).
-    expected = None if model_cls is object else 3
-    config = SimpleNamespace(
+class _ModelWithPackingOnly:
+    @classmethod
+    def get_packed_hybrid_block_size(cls, *args):
+        return 576
+
+
+def _registry_config(model_cls):
+    return SimpleNamespace(
         model_config=SimpleNamespace(
             architectures=["Arch"],
             registry=SimpleNamespace(
@@ -134,7 +137,20 @@ def test_layout_asks_the_model_for_the_state_group_size(model_cls):
             ),
         )
     )
-    assert get_state_group_layers(config, NUM_SDSA) == expected
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "opted_in"),
+    [(object, False), (_ModelWithPackingOnly, False), (_ModelWithHook, True)],
+)
+def test_only_the_hisparse_hook_opts_a_model_in(model_cls, opted_in):
+    # A model's own packing hook says nothing about HiSparse.
+    assert opts_in_to_packed_hybrid(_registry_config(model_cls)) is opted_in
+
+
+def test_layout_asks_the_model_for_the_state_group_size():
+    # HiSparse's layout knows no K/V dtype: the model that opted in sets the target.
+    assert get_state_group_layers(_registry_config(_ModelWithHook), NUM_SDSA) == 3
 
 
 def test_block_holds_a_state_group_that_is_not_split():
