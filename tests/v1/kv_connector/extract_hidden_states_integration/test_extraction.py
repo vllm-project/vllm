@@ -86,9 +86,11 @@ PREDICTABLE_LLAMA_MODEL_CLS = (
 )
 
 
+@pytest.mark.parametrize("multiprocessing", [True, False])
+@pytest.mark.timeout(240)
 @create_new_process_for_each_test()
 def test_extract_hidden_states_with_predictable_dummy_model(
-    predictable_llama_config_path, tmp_path
+    predictable_llama_config_path, tmp_path, multiprocessing
 ):
     """Test hidden-state extraction with a predictable dummy model.
 
@@ -104,6 +106,7 @@ def test_extract_hidden_states_with_predictable_dummy_model(
        include_output_tokens — verifies per-request kv_transfer_params
        plumbing.
     """
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = str(int(multiprocessing))
     layer_ids = [5, 2, 10]
     expected_layer_ids = sorted(layer_ids)
     num_layers = len(layer_ids)

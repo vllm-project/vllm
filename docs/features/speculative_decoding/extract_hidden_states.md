@@ -7,6 +7,8 @@ The Hidden State Extraction feature allows vLLM to save intermediate layer activ
 
 ## Offline Example
 
+With `VLLM_ENABLE_V1_MULTIPROCESSING=0`, you can call `load_hidden_states()` as soon as `generate()` returns. It waits for the background file write to finish.
+
 ```python
 import tempfile
 
