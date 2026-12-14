@@ -581,16 +581,9 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             self.hyper_connection_mixer = None
 
         spec_config = vllm_config.speculative_config
-        draft_hf_cfg = getattr(
-            getattr(spec_config, "draft_model_config", None), "hf_config", None
+        self._aux_hidden_state_source = self._resolve_aux_hidden_state_source(
+            spec_config
         )
-        aux_source = getattr(draft_hf_cfg, "aux_hidden_state", "hc_mean") or "hc_mean"
-        if aux_source not in ("hc_mean", "block_input"):
-            raise ValueError(
-                f"Unsupported Qwen4Exp aux_hidden_state source: {aux_source!r}. "
-                "Expected 'hc_mean' or 'block_input'."
-            )
-        self._aux_hidden_state_source = aux_source
         # MTP HC multi-stream outputs: when speculative method=="mtp" and the
         # model uses HC with hc_count>1, retain the pre-final-mixer multi-stream
         # hidden state [T, hc_count*H] so the MTP drafter can feed a real
@@ -641,6 +634,28 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         if input_ids is None or query_start_loc is None or ngram_context is None:
             raise RuntimeError("PLE inputs were not prepared")
         ple.start_prefetch(input_ids, query_start_loc, ngram_context)
+
+    @staticmethod
+    def _resolve_aux_hidden_state_source(spec_config: object | None) -> str:
+        draft_model_config = getattr(spec_config, "draft_model_config", None)
+        draft_hf_cfg = getattr(draft_model_config, "hf_config", None)
+        aux_source = getattr(draft_hf_cfg, "aux_hidden_state", None)
+        if aux_source is None or aux_source == "":
+            draft_architectures = set(
+                getattr(draft_model_config, "architectures", ()) or ()
+            )
+            draft_architectures.update(getattr(draft_hf_cfg, "architectures", ()) or ())
+            aux_source = (
+                "block_input"
+                if "DFlash2DraftModel" in draft_architectures
+                else "hc_mean"
+            )
+        if aux_source not in ("hc_mean", "block_input"):
+            raise ValueError(
+                f"Unsupported Qwen4Exp aux_hidden_state source: {aux_source!r}. "
+                "Expected 'hc_mean' or 'block_input'."
+            )
+        return str(aux_source)
 
     def _cache_aux_pp_layout(self) -> None:
         if self._aux_hidden_state_source != "block_input":
@@ -720,6 +735,8 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         full_num_tokens = positions.shape[-1]
         aux_hidden_states: list[torch.Tensor] = []
         if get_pp_group().is_first_rank and 0 in self.aux_hidden_state_layers:
+            # Layer 0 captures the HC mean of the embeddings even in
+            # block_input mode.
             aux_hidden_states.append(self._reduce_hc_aux_hidden(hidden_states))
         block_output = None
         injection = None

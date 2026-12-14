@@ -495,7 +495,7 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
     assert torch.all(model_state.ple_query_start_loc[3:] >= 5)
 
 
-@pytest.mark.parametrize("method", ["dspark", "dflash", "dflash2"])
+@pytest.mark.parametrize("method", ["dspark", "dflash"])
 @pytest.mark.parametrize("backend", ["amd", "nvidia"])
 def test_qwen4_exp_dspark_config_and_aux_hidden_states(
     method: str, backend: str
@@ -515,9 +515,32 @@ def test_qwen4_exp_dspark_config_and_aux_hidden_states(
         ),
         speculative_config=SimpleNamespace(method=method),
     )
-    with patch(
-        "vllm.model_executor.models.config."
-        "Qwen3_5ForConditionalGenerationConfig.verify_and_update_config"
+    with (
+        patch("vllm.platforms.current_platform.is_cuda_alike", return_value=True),
+        patch("vllm.platforms.current_platform.is_out_of_tree", return_value=False),
+        patch(
+            "vllm.model_executor.models.config."
+            "Qwen3_5ForConditionalGenerationConfig.verify_and_update_config"
+        ),
+    ):
+        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(cfg)
+    with (
+        patch("vllm.platforms.current_platform.is_cuda_alike", return_value=False),
+        patch("vllm.platforms.current_platform.is_out_of_tree", return_value=True),
+        patch(
+            "vllm.model_executor.models.config."
+            "Qwen3_5ForConditionalGenerationConfig.verify_and_update_config"
+        ),
+    ):
+        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(cfg)
+    with (
+        patch("vllm.platforms.current_platform.is_cuda_alike", return_value=False),
+        patch("vllm.platforms.current_platform.is_out_of_tree", return_value=False),
+        patch(
+            "vllm.model_executor.models.config."
+            "Qwen3_5ForConditionalGenerationConfig.verify_and_update_config"
+        ),
+        pytest.raises(NotImplementedError, match="on this platform"),
     ):
         Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(cfg)
 
@@ -629,3 +652,105 @@ def test_qwen4_exp_dspark_config_and_aux_hidden_states(
         model.start_layer, model.end_layer = 1, 2
         model._set_aux_hidden_state_layers((0, 1, 2))
         assert model.aux_hidden_state_slot_keys() == (("aux_hidden_states_0",), ())
+
+
+@pytest.mark.parametrize("backend", ["amd", "nvidia"])
+def test_qwen4_exp_aux_hidden_state_source_resolution_and_dflash2_rejection(
+    backend: str,
+) -> None:
+    text_config = _text_config(ple_layer_ids=[])
+
+    def _cfg(method: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=text_config,
+                hf_config=text_config,
+                multimodal_config=None,
+            ),
+            parallel_config=SimpleNamespace(
+                use_sequence_parallel_moe=False,
+                pipeline_parallel_size=1,
+                enable_dbo=False,
+                ubatch_size=1,
+            ),
+            speculative_config=SimpleNamespace(method=method),
+        )
+
+    with (
+        patch("vllm.platforms.current_platform.is_cuda_alike", return_value=True),
+        patch("vllm.platforms.current_platform.is_out_of_tree", return_value=False),
+        patch(
+            "vllm.model_executor.models.config."
+            "Qwen3_5ForConditionalGenerationConfig.verify_and_update_config"
+        ),
+        pytest.raises(NotImplementedError),
+    ):
+        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(_cfg("dflash2"))
+
+    with (
+        patch("vllm.platforms.current_platform.is_cuda_alike", return_value=False),
+        patch("vllm.platforms.current_platform.is_out_of_tree", return_value=False),
+        patch(
+            "vllm.model_executor.models.config."
+            "Qwen3_5ForConditionalGenerationConfig.verify_and_update_config"
+        ),
+    ):
+        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(_cfg("mtp"))
+
+    resolve = import_module(
+        f"vllm.models.qwen4_exp.{backend}.model"
+    ).Qwen4ExpModel._resolve_aux_hidden_state_source
+
+    dflash2_default = SimpleNamespace(
+        draft_model_config=SimpleNamespace(
+            architectures=["DFlash2DraftModel"],
+            hf_config=SimpleNamespace(architectures=["DFlash2DraftModel"]),
+        )
+    )
+    assert resolve(dflash2_default) == "block_input"
+
+    dflash2_hf_only = SimpleNamespace(
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DFlash2DraftModel"]),
+        )
+    )
+    assert resolve(dflash2_hf_only) == "block_input"
+
+    dflash2_opt_in_hc_mean = SimpleNamespace(
+        draft_model_config=SimpleNamespace(
+            architectures=["DFlash2DraftModel"],
+            hf_config=SimpleNamespace(
+                architectures=["DFlash2DraftModel"],
+                aux_hidden_state="hc_mean",
+            ),
+        )
+    )
+    assert resolve(dflash2_opt_in_hc_mean) == "hc_mean"
+
+    dspark_default = SimpleNamespace(
+        draft_model_config=SimpleNamespace(
+            architectures=["Qwen3DSparkModel"],
+            hf_config=SimpleNamespace(architectures=["Qwen3DSparkModel"]),
+        )
+    )
+    assert resolve(dspark_default) == "hc_mean"
+    assert resolve(None) == "hc_mean"
+
+    dspark_opt_in_block_input = SimpleNamespace(
+        draft_model_config=SimpleNamespace(
+            architectures=["Qwen3DSparkModel"],
+            hf_config=SimpleNamespace(
+                architectures=["Qwen3DSparkModel"],
+                aux_hidden_state="block_input",
+            ),
+        )
+    )
+    assert resolve(dspark_opt_in_block_input) == "block_input"
+
+    invalid_source = SimpleNamespace(
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(aux_hidden_state="invalid"),
+        )
+    )
+    with pytest.raises(ValueError, match="Unsupported Qwen4Exp aux_hidden_state"):
+        resolve(invalid_source)
