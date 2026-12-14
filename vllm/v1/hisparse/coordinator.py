@@ -897,9 +897,24 @@ class HiSparseCoordinator:
                 token_position += num_rows
         return tuple(mirrors)
 
+    def prepare_residency(
+        self, requests: Sequence[tuple[str, int, int]]
+    ) -> tuple[bool, dict[str, HiSparseResidencyUpdate]]:
+        """Reuse fully resident rows for the first worker update in this step."""
+        initial_rows: dict[str, tuple[list[int], ...]] = {}
+        on_device = self.all_context_pages_on_device(
+            requests, _initial_rows=initial_rows
+        )
+        updates = self.take_residency_updates(
+            (req_id for req_id, _, _ in requests), _initial_rows=initial_rows
+        )
+        return on_device, updates
+
     def all_context_pages_on_device(
         self,
         requests: Iterable[tuple[str, int, int]],
+        *,
+        _initial_rows: dict[str, tuple[list[int], ...]] | None = None,
     ) -> bool:
         """Return whether every scheduled request can read only device KV."""
         if not self.device_managers:
@@ -913,17 +928,27 @@ class HiSparseCoordinator:
                 return False
             if request_id in self._on_device_requests:
                 continue
-            if any(
-                block.is_null
-                for manager in self.device_managers
-                for block in manager.get_residency_row(request_id)
-            ):
-                return False
+            state = self.request_states.get(request_id)
+            capture = (
+                state is not None and state.synced_pages == 0 and not state.stale_pages
+            )
+            rows: list[list[int]] = []
+            for manager in self.device_managers:
+                row = manager.get_residency_row(request_id)
+                if any(block.is_null for block in row):
+                    return False
+                if _initial_rows is not None and capture:
+                    rows.append([block.block_id for block in row])
+            if _initial_rows is not None and rows:
+                _initial_rows[request_id] = tuple(rows)
             self._on_device_requests.add(request_id)
         return True
 
     def take_residency_updates(
-        self, request_ids: Iterable[str]
+        self,
+        request_ids: Iterable[str],
+        *,
+        _initial_rows: Mapping[str, tuple[list[int], ...]] | None = None,
     ) -> dict[str, HiSparseResidencyUpdate]:
         """Device block ids the worker lacks for the scheduled requests:
         stale pages plus pages appended since the last update.
@@ -940,6 +965,12 @@ class HiSparseCoordinator:
             num_pages = len(first.req_to_blocks.get(request_id, ()))
             start = state.synced_pages
             if not state.stale_pages and start >= num_pages:
+                continue
+            if _initial_rows and request_id in _initial_rows:
+                updates[request_id] = HiSparseResidencyUpdate(
+                    pages=list(range(num_pages)), block_ids=_initial_rows[request_id]
+                )
+                state.synced_pages = num_pages
                 continue
             stale_pages = sorted(state.stale_pages)
             block_ids: list[list[int]] = []
