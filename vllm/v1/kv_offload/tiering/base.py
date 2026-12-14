@@ -200,8 +200,9 @@ class ParentManager(ABC):
 
     Steps 2-3 may be interleaved. Step 4 must be called even if no
     chunks were found, to avoid leaking async lookup state (e.g. in
-    the fs tier's AsyncLookupManager). A caller that wants a secondary
-    copy promoted claims it through `claim_hits()`.
+    the fs tier's AsyncLookupManager). `lookup()` never promotes, so a
+    caller that wants a secondary copy promoted claims it through
+    `claim_hits()`.
     """
 
     @abstractmethod
@@ -242,6 +243,13 @@ class ParentManager(ABC):
         ...
 
     @abstractmethod
+    def is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
+        """Whether `key` is on its way into the primary tier: a promotion of
+        it is queued or running, or a write into the primary is in flight. A
+        `HIT_PENDING` key that is not landing needs another claim."""
+        ...
+
+    @abstractmethod
     def on_request_finished(self, req_context: ReqContext) -> None: ...
 
     @abstractmethod
@@ -276,6 +284,9 @@ class SecondaryTierManager(ABC):
     # Cache tier reported for hits served from this tier. Derived from
     # ``medium`` unless a subclass sets it; ``None`` medium means unknown.
     cache_hit_source: ClassVar[CacheHitSource] = CacheHitSource.EXTERNAL_UNSPECIFIED
+    # Number of independent reads a staged window may issue in parallel.
+    # Zero keeps the tier on the eager, pre-allocation promotion path.
+    load_window_parallelism: int = 0
 
     # Opt-in tiers must defer primary-memory access until workers finish pinning.
     allows_deferred_primary: ClassVar[bool] = False

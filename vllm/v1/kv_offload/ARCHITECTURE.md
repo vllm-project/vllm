@@ -105,7 +105,10 @@ search for `from vllm` under the package and fix the one you touch.
 2. `get_num_new_matched_tokens` → connector lookup → `manager.lookup` /
    `commit_hits`. The scheduler gets a hit length, not storage detail.
 3. `allocate_slots` → `update_state_after_alloc` → `manager.prepare_load`; the
-   adapter builds a load spec of destination block ids.
+   adapter builds a load spec of destination block ids. If the manager
+   defers the load, the adapter retains this spec and calls `poll_load` to
+   obtain each source window. Only the adapter maps the chunk interval to
+   destination blocks across groups.
 4. `build_connector_meta` packs load/store jobs and calls
    `manager.on_schedule_end`.
 5. The model-runner hook `pre_forward` binds metadata for the connector worker,
@@ -115,7 +118,9 @@ search for `from vllm` under the package and fix the one you touch.
    same step.
 6. Completions flow back through the worker metadata, the output aggregator, and
    `update_connector_output` → `manager.on_step_end`; events and stats are
-   drained from the connector.
+   drained from the connector. Each window completes on every rank before
+   its CPU rows can be reused. The tiering manager may fill the next window
+   in other rows during the copy. Only a terminal result wakes the request.
 
 ## Where does my change go?
 

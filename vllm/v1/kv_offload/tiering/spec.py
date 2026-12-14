@@ -8,6 +8,8 @@ and configurable secondary tiers (e.g., Storage, Network).
 Configuration via kv_connector_extra_config:
   - cpu_bytes_to_use: (required) Bytes to allocate for CPU primary tier
   - block_size: (optional) Tokens per offloaded chunk (default: GPU block size)
+  - load_window_chunks: Maximum chunks per asynchronous filesystem load
+    window. Zero disables windowing.
   - eviction_policy: (optional) Primary tier eviction policy: built-in "lru"/
     "arc", or the name of a policy registered via CachePolicyFactory, or an
     out-of-tree CachePolicy class name paired with cache_policy_module_path
@@ -368,6 +370,25 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         if not isinstance(self.secondary_tier_configs, list):
             raise ValueError("secondary_tiers must be a list of tier configurations")
 
+        self.load_window_chunks = self.extra_config.get("load_window_chunks", 0)
+        if type(self.load_window_chunks) is not int or self.load_window_chunks < 0:
+            raise ValueError(
+                f"load_window_chunks must be a non-negative integer, "
+                f"got {self.load_window_chunks!r}"
+            )
+        if self.load_window_chunks and self.num_chunks < 1:
+            raise ValueError(
+                "load_window_chunks requires room for at least one chunk "
+                "in cpu_bytes_to_use"
+            )
+        if self.load_window_chunks and int(
+            self.extra_config.get("sync_load_budget_bytes", 0)
+        ):
+            raise ValueError(
+                "load_window_chunks requires asynchronous loads "
+                "(sync_load_budget_bytes=0)"
+            )
+
         if self.async_init:
             for _, tier_cls in self._get_secondary_tiers(self.extra_config):
                 if not tier_cls.allows_deferred_primary:
@@ -492,6 +513,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
+                    load_window_chunks=self.load_window_chunks,
                 )
                 self._manager = tiering_manager
             except Exception:

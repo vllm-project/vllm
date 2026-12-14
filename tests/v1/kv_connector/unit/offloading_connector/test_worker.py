@@ -31,6 +31,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
     GPULoadStoreSpec,
+    LoadFailed,
     LoadStoreSpec,
     OffloadingManager,
     OffloadingSpec,
@@ -386,6 +387,37 @@ def test_failed_load_fails_its_request():
     assert meta is not None
     assert meta.completed_jobs == {12: 1}
     assert meta.failed_jobs == {12}
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_intermediate_load_only_completes_the_job(success):
+    worker, _ = _make_worker(_kv_cache_config(1))
+    metadata = _load_metadata(12)
+    metadata.load_jobs[12].last = False
+    worker.start_kv_transfers(metadata)
+    worker.worker.get_finished.return_value = [
+        TransferResult(job_id=12, success=success)
+    ]
+    assert worker.get_finished(set()) == (set(), set())
+    assert not worker.take_failed_recving()
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_jobs == {12: 1}
+    assert (12 in meta.failed_jobs) == (not success)
+
+    final = _load_metadata(13)
+    if not success:
+        final.load_jobs[13].src_spec = LoadFailed()
+    worker.start_kv_transfers(final)
+    worker.worker.get_finished.return_value = (
+        [TransferResult(job_id=13, success=True)] if success else []
+    )
+    assert worker.worker.submit_load.call_count == (2 if success else 1)
+    assert worker.get_finished(set()) == (set(), {"req"})
+    assert worker.take_failed_recving() == (set() if success else {"req"})
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None and meta.completed_jobs == {13: 1}
+    assert (13 in meta.failed_jobs) == (not success)
 
 
 def test_failed_sync_load_raises():

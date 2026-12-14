@@ -35,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
 )
+from vllm.v1.kv_offload.base import LoadFailed
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
@@ -84,7 +85,7 @@ def _groups(layout):
     return [new_kv_cache_group([f"layer{i}"], s) for i, s in enumerate(specs)]
 
 
-def _run(layout, prompt_chunks, expected_hit_tokens):
+def _run(layout, prompt_chunks, expected_hit_tokens, window=0, fail_first=False):
     mixed = layout == "full/full8"
     vllm_config = create_vllm_config(
         block_size=2 * BS if mixed else BS,
@@ -95,11 +96,13 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
     vllm_config.kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
+        kv_load_failure_policy="recompute",
         kv_connector_extra_config={
             "spec_name": "TieringOffloadingSpec",
             "cpu_bytes_to_use": CAPACITY_CHUNKS
             * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
             "secondary_tiers": [{"type": "example"}],
+            "load_window_chunks": window,
         },
     )
     kv_cache_config = KVCacheConfig(
@@ -119,6 +122,7 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
         secondary = manager.secondary_tiers[0]
         assert isinstance(secondary, ExampleSecondaryTierManager)
         secondary.chunks = _HoldsEverything()
+        secondary.load_window_parallelism = 2
         assert manager.primary_tier._get_num_free_chunks() == CAPACITY_CHUNKS
 
         request = create_request(
@@ -127,6 +131,7 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
         scheduler.add_request(request)
         hit = None
         steps = 0
+        load_jobs = 0
         while not request.is_finished() and steps < MAX_STEPS:
             steps += 1
             output = scheduler.schedule()
@@ -139,20 +144,35 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
 
             step_requests = [request] if is_scheduled else []
 
-            # There is no worker. Once load_jobs are reported, fake all jobs
-            # complete; async loads therefore report finished_recving now.
+            # Every job completes. Only the last window wakes a waiting request.
             meta = output.kv_connector_metadata
             assert isinstance(meta, OffloadingConnectorMetadata)
             jobs = set(meta.load_jobs) | set(meta.store_jobs)
-            finished_recving = {e.req_id for e in meta.load_jobs.values() if not e.sync}
+            load_jobs += len(meta.load_jobs)
+            finished_recving = {
+                e.req_id for e in meta.load_jobs.values() if not e.sync and e.last
+            }
+            failed_recving = {
+                e.req_id
+                for e in meta.load_jobs.values()
+                if isinstance(e.src_spec, LoadFailed)
+            }
+            if window and meta.load_jobs:
+                assert connector.reset_cache() is False
+            failed_jobs = {
+                jid
+                for jid, e in meta.load_jobs.items()
+                if (fail_first and load_jobs == 1) or e.req_id in failed_recving
+            }
 
             scheduler.update_from_output(
                 output,
                 create_model_runner_output(
                     step_requests,
                     finished_recving=finished_recving or None,
+                    failed_recving=failed_recving,
                     kv_connector_worker_meta=OffloadingWorkerMetadata(
-                        completed_jobs=dict.fromkeys(jobs, 1)
+                        completed_jobs=dict.fromkeys(jobs, 1), failed_jobs=failed_jobs
                     ),
                 ),
             )
@@ -160,7 +180,11 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
         assert request.is_finished(), f"not finished within {MAX_STEPS} steps"
         assert hit is not None
         multi_group = len(kv_cache_config.kv_cache_groups) > 1
-        if multi_group and prompt_chunks > CAPACITY_CHUNKS:
+        if window:
+            assert load_jobs > 1
+            assert hit == expected_hit_tokens
+            assert connector.reset_cache() is True
+        elif multi_group and prompt_chunks > CAPACITY_CHUNKS:
             # The connector cannot yet shrink a multi-group promotion set:
             # joint demand over the capacity collapses the walk to zero.
             # Assert against expected_hit_tokens when it can.
@@ -193,3 +217,14 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
 )
 def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
     _run(layout, prompt_chunks, expected_hit_tokens)
+
+
+@pytest.mark.parametrize(
+    "layout", ["full", "full/full", "full/full8", "full/swa2", "full/swa3"]
+)
+def test_tiering_promotion_windows(layout):
+    _run(layout, prompt_chunks=16, expected_hit_tokens=16 * BS, window=5)
+
+
+def test_tiering_failure_in_first_window_recomputes():
+    _run("full/full", 16, expected_hit_tokens=0, window=5, fail_first=True)

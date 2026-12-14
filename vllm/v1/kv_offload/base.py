@@ -185,6 +185,20 @@ class LoadStoreSpec:
     """
 
 
+@dataclass(frozen=True, slots=True)
+class LoadWindow:
+    """A contiguous slice of a prepared load, in offloaded chunk order."""
+
+    start: int
+    stop: int
+    spec: LoadStoreSpec
+    last: bool
+
+
+class LoadFailed(LoadStoreSpec):
+    """The source lost a committed hit before it could be read."""
+
+
 @dataclass(slots=True)
 class PrepareStoreOutput:
     keys_to_store: list[OffloadKey]
@@ -375,7 +389,7 @@ class OffloadingManager(ABC):
             req_context: per-request context (e.g. kv_transfer_params).
 
         Returns:
-            HIT if the block is offloaded and ready, MISS if not found,
+            HIT if the block can be committed for loading, MISS if not found,
             HIT_PENDING if found but not yet readable, or RETRY if the
             lookup should be retried later.
 
@@ -389,17 +403,17 @@ class OffloadingManager(ABC):
         """Commit to reading `keys` after a converged `lookup`.
 
         The caller looks keys up first, then commits to the set it will read.
-        Keys may still be HIT_PENDING; the caller loads them only once all
-        are readable.
+        A commit accepts or rejects the whole set. HIT_PENDING keys must
+        become HIT before device allocation. A manager serving windowed
+        hits can defer staging until prepare_load receives the final keys.
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
-        allocated. A manager that pins (the tiering manager does; the CPU
-        manager does not yet) reserves the offloaded side only: an
+        allocated. A manager that pins reserves the offloaded side only: an
         unscheduled request's pins are released at the end of the step, and
-        its plan at finish or cache reset. An empty `keys` releases the plan, so it must
-        be handled as a release, not a no-op. A repeat call re-pins recorded
-        keys that are readable now.
+        its plan at finish or cache reset. An empty `keys` releases the plan,
+        so it must be handled as a release, not a no-op. A repeat call re-pins
+        recorded keys that are readable now.
 
         Args:
             keys: Every key the load will read.
@@ -418,11 +432,11 @@ class OffloadingManager(ABC):
         self,
         keys: Collection[OffloadKey],
         req_context: ReqContext,
-    ) -> LoadStoreSpec:
-        """Prepare the given blocks to be read.
-        The given blocks will be protected from eviction until
-        on_step_end() completes the load.
-        It assumes all given blocks are offloaded.
+    ) -> LoadStoreSpec | None:
+        """Prepare a committed load after device allocation.
+
+        Each returned source, including one returned by poll_load(), is
+        protected until on_step_end() completes its transfer.
 
         Args:
             keys: the keys identifying the blocks.
@@ -430,10 +444,18 @@ class OffloadingManager(ABC):
 
         Returns:
             A LoadStoreSpec that can be used by a worker to locate and load
-            the actual offloaded KV data.
+            the actual offloaded KV data, or None for a windowed load.
 
         """
         pass
+
+    def poll_load(self, req_context: ReqContext) -> LoadWindow | LoadFailed | None:
+        """Return the next window, a terminal failure, or None while pending.
+
+        Only called after prepare_load returned None. Each window is completed
+        through on_step_end on all ranks before polling for the next one.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def prepare_store(
