@@ -25,16 +25,24 @@ flowchart LR
 
 ## Support Matrix
 
-What works with each offloading mode, for the KV cache layout vLLM picks by default. "Not yet validated" means no test covers the combination yet; treat it as unsupported until one does. CPU is `CPUOffloadingSpec`; Tiered is `TieringOffloadingSpec`, either storing each worker's pages as they are (direct, the default) or with [`"canonical_layout": true`](#canonical-layout).
+What works with each offloading mode, for the KV cache layout vLLM picks by default. CPU is `CPUOffloadingSpec`; Tiered is `TieringOffloadingSpec`, either storing each worker's pages as they are (direct, the default) or with [`"canonical_layout": true`](#canonical-layout). Each cell names its evidence:
+
+- Reload validated: a test or a reported run stored the blocks, loaded them back after they left the GPU prefix cache, and checked the output.
+- Mapping test only: tests of the canonical mapping (including byte or file round trips through it) pass, but no completed reload is recorded.
+- Registration test only: a test checks how the connector registers the KV cache tensors, but nothing was stored and reloaded.
+- Not supported: rejected at startup or known to give wrong output.
+- Not yet validated: nothing covers the combination yet; treat it as unsupported.
 
 | Model family | CPU | Tiered (direct) | Tiered (canonical) | Restrictions |
 | --- | --- | --- | --- | --- |
-| Full attention | Supported | Supported | Supported | Canonical: KV heads must divide evenly across TP ranks, no per-token-head KV cache quantization. |
-| Sliding-window attention | Supported | Not yet validated | Supported | Same as full attention. |
-| MLA | Not yet validated | Not yet validated | Supported | |
-| Sparse MLA (for example DeepSeek-V3.2) | Supported with HiSparse only | Not yet validated | Not yet validated | |
-| Compressed MLA and packed caches (for example DeepSeek-V4) | Not yet validated | Not yet validated | Not supported | Each block is copied whole, as one region. |
-| Mamba/SSM and hybrid models | Supported | Not yet validated | Not supported | Only with the default layout; see [KV Cache Layouts](#kv-cache-layouts). |
+| Full attention | Reload validated | Reload validated | Mapping test only | Canonical: the KV heads must divide evenly across TP ranks, or TP must be a multiple of the KV head count with each head replicated ([#62160](https://github.com/vllm-project/vllm/pull/62160)); no per-token-head KV cache quantization. |
+| Sliding-window attention | Reload validated | Not yet validated | Mapping test only | Same as full attention. |
+| MLA | Not yet validated | Not yet validated | Mapping test only | |
+| Sparse MLA (for example DeepSeek-V3.2) | Reload validated with HiSparse only | Not yet validated | Not yet validated | |
+| Compressed MLA and packed caches (for example DeepSeek-V4) | Registration test only | Reload validated ([#57145](https://github.com/vllm-project/vllm/pull/57145)) | Not supported | Each block is copied whole, as one region. |
+| Mamba/SSM and hybrid models | Reload validated | Not yet validated | Not supported | Only with the default layout; see [KV Cache Layouts](#kv-cache-layouts). |
+
+The packed-cache Tiered (direct) result is from [#57145](https://github.com/vllm-project/vllm/pull/57145): DeepSeek-V4.1-Flash at TP4 on 4x H200, eager mode, an 8 GiB CPU tier, `blocks_per_chunk: 1` and an `fs` tier, reloaded from the CPU tier and from the `fs` tier after a server restart.
 
 Instances that share a secondary tier in direct mode must use the same KV cache layout: direct mode does not record the layout in its storage namespace ([#55904](https://github.com/vllm-project/vllm/issues/55904)). Canonical blocks carry it.
 
@@ -236,7 +244,7 @@ Enable it on **every** instance that shares a secondary tier. The canonical form
 
 Requirements and limitations:
 
-- Supported layers: full and sliding-window attention whose KV heads divide evenly across TP ranks, and MLA attention. Per-token-head KV-cache quantization isn't supported.
+- Supported layers: full and sliding-window attention, and MLA attention. The KV heads must divide evenly across TP ranks, or TP must be a multiple of the KV head count; then each head is replicated on TP / KV heads ranks, which take turns storing it. Per-token-head KV-cache quantization isn't supported.
 - Tensor parallelism only: pipeline parallelism, prefill context parallelism (PCP), and decode context parallelism (DCP) are not supported, and the offload workers must be exactly the TP group.
 - Packed and cross-layer KV cache layouts are not supported.
 - Among the built-in specs, only `TieringOffloadingSpec` supports it. Others, including `CPUOffloadingSpec` and `FSOffloadingSpec`, fail at startup; for direct storage, use `TieringOffloadingSpec` with an `fs` secondary tier instead.
@@ -260,12 +268,14 @@ The `LHBNC` and `BHLNC` rows apply only with the extensible KV cache off.
 
 | Layout | CPU | Tiered (direct) | Tiered (canonical) |
 | --- | --- | --- | --- |
-| `LBHNC` (the default) | Supported | Supported | Supported |
-| `LBNHC` | Not yet validated | Not yet validated | Supported |
-| `LHBNC` | Supported since [#69883](https://github.com/vllm-project/vllm/pull/69883) (one registered tensor per head) | Not yet validated | Not yet validated |
-| `BLHNC` | Supported with HiSparse only | Not yet validated | Not supported (cross-layer) |
-| `BLNHC` | Not yet validated | Not yet validated | Not supported (cross-layer) |
-| `BHLNC` | Not yet validated | Not yet validated | Not supported (cross-layer) |
+| `LBHNC` (the default) | Reload validated | Reload validated | Mapping test only |
+| `LBNHC` | Registration test only | Registration test only | Mapping test only |
+| `LHBNC` | Reload validated ([#69883](https://github.com/vllm-project/vllm/pull/69883)) | Registration test only | Not yet validated |
+| `BLHNC` | Reload validated with HiSparse; otherwise registration test only | Registration test only | Not supported (cross-layer) |
+| `BLNHC` | Registration test only | Registration test only | Not supported (cross-layer) |
+| `BHLNC` | Registration test only | Registration test only | Not supported (cross-layer) |
+
+The `LHBNC` CPU result is from [#69883](https://github.com/vllm-project/vllm/pull/69883): Qwen3-4B on one H100 with `VLLM_KV_CACHE_LAYOUT=LHBNC`, `--no-enable-extensible-kv-cache` and the `TRITON_ATTN` backend (the attention backend must accept `LHBNC`). Tiered reload with `LHBNC` is not yet validated.
 
 Mamba/SSM and hybrid models with `BLHNC`, `BLNHC` or `BHLNC` are not supported: local store and restore checks found incorrect addressing. Layout support is tracked in [#63718](https://github.com/vllm-project/vllm/issues/63718).
 
