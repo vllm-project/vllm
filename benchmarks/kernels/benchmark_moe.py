@@ -258,7 +258,6 @@ def benchmark_config(
         from vllm.model_executor.layers.fused_moe import override_config
 
         if use_fp8_w8a8:
-            # gfx942 is e4m3fnuz, not e4m3fn.
             quant_dtype = FP8_DTYPE
         elif use_int8_w8a16:
             quant_dtype = torch.int8
