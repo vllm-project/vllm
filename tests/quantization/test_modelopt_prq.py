@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ModelOpt PRQ1/PRQ2/PRQ3 tests: config dispatch, host phase split, TP loading,
+"""ModelOpt PRQ1/PRQ2/PRQ3 tests: config dispatch, host row threshold, TP loading,
 and real B12X GPU parity on SM12x."""
 
 from types import SimpleNamespace
@@ -53,20 +53,6 @@ def _moe_config(tp_size=1, tp_rank=0):
     )
 
 
-def _forward_context(monkeypatch, mode, metadata):
-    import vllm.forward_context as fc
-
-    context = SimpleNamespace(cudagraph_runtime_mode=mode, attn_metadata=metadata)
-    monkeypatch.setattr(fc, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(fc, "get_forward_context", lambda: context)
-
-
-def _no_forward_context(monkeypatch):
-    import vllm.forward_context as fc
-
-    monkeypatch.setattr(fc, "is_forward_context_available", lambda: False)
-
-
 def _random(shape, dtype):
     if dtype == torch.uint8:
         return torch.randint(0, 256, shape, dtype=torch.uint8)
@@ -89,18 +75,18 @@ def b12x_stub(monkeypatch):
         prq, "get_b12x_blockscaled", lambda: SimpleNamespace(is_supported=lambda: True)
     )
     config = SimpleNamespace(
-        compilation_config=SimpleNamespace(static_forward_context={})
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        compilation_config=SimpleNamespace(
+            static_forward_context={}, cudagraph_capture_sizes=()
+        ),
     )
     monkeypatch.setattr(prq, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(prq, "_check_parallel", lambda cfg: None)
-    monkeypatch.setattr(prq, "_graph_sizes", lambda cfg: ())
-    monkeypatch.setattr(prq, "_decode_capacity", lambda cfg: 8)
-    monkeypatch.setattr(prq, "_decode_query", lambda cfg: 1)
     return config
 
 
 # --------------------------------------------------------------------------
-# CPU unit tests: MIXED_PRECISION dispatch, phase split, guards, TP loading.
+# CPU unit tests: MIXED_PRECISION dispatch, row threshold, guards, TP loading.
 # --------------------------------------------------------------------------
 
 
@@ -200,66 +186,25 @@ def test_prq_mixed_config_and_mamba2_slices(b12x_stub, monkeypatch):
     assert isinstance(mixer.x_B_C_dt_proj.quant_method, ModelOptLinearMethod)
 
 
-def test_prq_decode_rows_dispatch(monkeypatch):
-    """Host-only A16/A4 dispatch, spec-decode lone-chunk A4 at max_num_seqs > 1,
-    and no-context encoder A4."""
-    from vllm.config import CUDAGraphMode
-
-    def split(decodes, prefills, decode_tokens=None, **extra):
-        return SimpleNamespace(
-            num_decodes=decodes,
-            num_decode_tokens=decodes if decode_tokens is None else decode_tokens,
-            num_prefills=prefills,
-            **extra,
-        )
-
-    def rows(
-        metadata,
-        n=100,
-        decode_query=1,
-        single_request=False,
-        mode=CUDAGraphMode.PIECEWISE,
-    ):
-        _forward_context(monkeypatch, mode, metadata)
-        return prq._decode_rows(n, decode_query, single_request)
-
-    _no_forward_context(monkeypatch)
-    assert (prq._decode_rows(8, 1), prq._decode_rows(9, 1)) == (0, 0)
-    assert rows(None, n=4, mode=CUDAGraphMode.FULL) == 4
-    assert rows(None, n=100, mode=CUDAGraphMode.NONE) == 0
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    assert rows(None, n=4, mode=CUDAGraphMode.NONE) == 4
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    assert rows({"mamba": split(1, 1)}) == 100
-    assert rows({"mamba": split(0, 1)}) == 0
-    gdn = split(0, 1, decode_tokens=0, num_spec_decodes=1, num_spec_decode_tokens=4)
-    assert rows({"gdn": gdn, "other": split(0, 1)}) == 100
-    assert (
-        rows({"mamba": split(0, 1, num_prefill_tokens=40)}, n=40, decode_query=4) == 0
+def test_prq_row_threshold():
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=2, max_num_new_slots_for_drafting=1
+        ),
     )
-    assert (
-        rows(
-            {"mamba": split(0, 1, num_spec_decodes=1, num_prefill_tokens=40)},
-            n=44,
-            decode_query=4,
-        )
-        == 44
-    )
-    assert rows({"mamba": split(0, 1, num_prefill_tokens=4)}, n=4, decode_query=4) == 4
-    attn_only = {"attn": SimpleNamespace(max_query_len=40)}
-    assert rows(attn_only, n=40, decode_query=4, single_request=False) == 40
-    assert rows(attn_only, n=40, decode_query=4, single_request=True) == 0
-    triton_one = {"attn": SimpleNamespace(max_query_len=4096, num_actual_tokens=4096)}
-    triton_two = {"attn": SimpleNamespace(max_query_len=4096, num_actual_tokens=4097)}
-    assert rows(triton_one, n=4096, decode_query=1, single_request=False) == 0
-    assert rows(triton_two, n=4097, decode_query=1, single_request=False) == 4097
+    rt = object.__new__(prq.PrqLinearRuntime)
+    rt.k, rt.outputs, rt.capacity = 4, 2, 256
+    rt.decode_capacity = prq._decode_capacity(config)
+    seen = []
+    rt._run = lambda x, bias, decode, out: seen.append((x.shape[0], decode))
+    for rows in (32, 33, 272):
+        rt(torch.zeros(rows, 4, dtype=torch.bfloat16))
+    assert seen == [(32, True), (33, False), (256, False), (16, False)]
 
 
-def test_prq_guards_graph_modes_and_reload(b12x_stub, monkeypatch):
-    """Splitting-op registration, graph-mode refusals, ReLU2 I % 128 check,
-    and pre-write reload refusal via WeightReloadValidator."""
-    from vllm.config import CUDAGraphMode, LoadConfig
+def test_prq_guards_and_reload(b12x_stub, monkeypatch):
+    from vllm.config import LoadConfig
     from vllm.model_executor.model_loader.reload.inplace import reload_weights
 
     moe = prq.ModelOptPrqMoEMethod(_moe_config(), G128, EXPERTS)
@@ -287,48 +232,11 @@ def test_prq_guards_graph_modes_and_reload(b12x_stub, monkeypatch):
             )
         assert torch.equal(model.embed.weight, torch.zeros(4, 4))
 
-    # Encoder capture without forward context skips decoder graph_sizes/warmed checks.
-    _no_forward_context(monkeypatch)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
-    rt = object.__new__(prq.PrqLinearRuntime)
-    rt.k, rt.outputs, rt.capacity, rt.decode_capacity = 4, 2, 256, 32
-    rt.decode_query, rt.graph_sizes, rt.warmed = 1, frozenset((1, 256)), {1, 256}
-    seen = []
-    rt._run = lambda x, bias, decode, out: seen.append((x.shape[0], decode))
-    rt(torch.zeros(96, 4, dtype=torch.bfloat16))
-    rt(torch.zeros(384, 4, dtype=torch.bfloat16))
-    assert seen == [(96, False), (256, False), (128, False)]
-
     monkeypatch.undo()
     with pytest.raises(ValueError, match="PRQ does not support sleep mode"):
         prq._check_parallel(
             SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=True))
         )
-
-    def engine_cfg(mode, splitting_ops, breakable=False):
-        return SimpleNamespace(
-            model_config=SimpleNamespace(enforce_eager=False),
-            speculative_config=None,
-            compilation_config=SimpleNamespace(
-                cudagraph_mode=CUDAGraphMode[mode],
-                cudagraph_capture_sizes=[1, 2, 4, 512],
-                max_cudagraph_capture_size=512,
-                splitting_ops=splitting_ops,
-                use_breakable_cudagraph=breakable,
-            ),
-        )
-
-    cfg = engine_cfg("FULL_AND_PIECEWISE", ["vllm::unified_attention"])
-    assert prq._graph_sizes(cfg) == (1, 2, 4, 512)
-    assert cfg.compilation_config.splitting_ops == [
-        "vllm::unified_attention",
-        *prq._PRQ_SPLITTING_OPS,
-    ]
-    with pytest.raises(ValueError, match="cudagraph_mode=FULL"):
-        prq._graph_sizes(engine_cfg("FULL", []))
-    with pytest.raises(ValueError, match="breakable CUDA graphs"):
-        prq._graph_sizes(engine_cfg("FULL_AND_PIECEWISE", None, breakable=True))
 
 
 @pytest.mark.parametrize("tp_size,tp_rank", [(1, 0), (2, 0), (2, 1)])
@@ -558,15 +466,6 @@ def _fold(scales, factor):
     return (scales.float() * factor.to(scales.device).reshape(shape)).to(scales.dtype)
 
 
-def _set_phase(monkeypatch, decode: bool):
-    from vllm.config import CUDAGraphMode
-
-    if decode:
-        _forward_context(monkeypatch, CUDAGraphMode.FULL, None)
-    else:
-        _no_forward_context(monkeypatch)
-
-
 _PARITY_RECIPES = [("PRQ1", 16), ("PRQ2", 128), ("PRQ3", 32)] + [
     (algo, group) for algo in prq.PRQ_QUANT_ALGOS for group in (64, 256)
 ]
@@ -576,7 +475,7 @@ _PARITY_RECIPES = [("PRQ1", 16), ("PRQ2", 128), ("PRQ3", 32)] + [
 @torch.inference_mode()
 @pytest.mark.parametrize("algo,group", _PARITY_RECIPES)
 @pytest.mark.parametrize("rows,decode", [(1, True), (300, False)])
-def test_prq_dense_gpu_parity(monkeypatch, algo, group, rows, decode):
+def test_prq_dense_gpu_parity(algo, group, rows, decode):
     """Dense PRQ matches the dequantized reference on A16 and A4."""
     torch.manual_seed(0)
     codec = prq.PRQ_CODECS[algo]
@@ -590,7 +489,6 @@ def test_prq_dense_gpu_parity(monkeypatch, algo, group, rows, decode):
         decode_capacity=32,
         codebook=codec.default_codebook,
     )
-    _set_phase(monkeypatch, decode)
     x = (torch.randn(rows, 512, device="cuda") * 0.125).bfloat16()
     quant = (
         (lambda t: t.float()) if decode else (lambda t: _nvfp4_quant(t, divide=False))
@@ -602,7 +500,7 @@ def test_prq_dense_gpu_parity(monkeypatch, algo, group, rows, decode):
 
 @_GPU_SKIP
 @torch.inference_mode()
-def test_prq_dense_optional_scales_gpu_parity(monkeypatch):
+def test_prq_dense_optional_scales_gpu_parity():
     """Dense input_scale, W2-s prefill_global, and weight_scale_2 match references."""
     from b12x._lib.prq_codec import w2s_global, w2s_scale_table
 
@@ -620,9 +518,7 @@ def test_prq_dense_optional_scales_gpu_parity(monkeypatch):
     static_rt = prq.PrqLinearRuntime(
         seeds, scales, input_scale=torch.tensor([8.0]), **kw
     )
-    _set_phase(monkeypatch, True)
     assert torch.equal(static_rt(x_a16), plain(x_a16))
-    _set_phase(monkeypatch, False)
     s_ref = _nvfp4_quant(x_a4, 1 / 8.0, divide=False) @ w1.T
     u_ref = _nvfp4_quant(x_a4, 1.0, divide=False) @ w1.T
     assert rel(u_ref, s_ref) > 0.05 and rel(static_rt(x_a4).float(), s_ref) < 0.2 * rel(
@@ -639,9 +535,7 @@ def test_prq_dense_optional_scales_gpu_parity(monkeypatch):
     w2s_w = w1 * torch.where(
         gabs > 0, mapped * g.to("cuda") / gabs, 0.0
     ).repeat_interleave(128, dim=1)
-    _set_phase(monkeypatch, True)
     assert torch.equal(w2s_rt(x_a16), plain(x_a16))
-    _set_phase(monkeypatch, False)
     w2s_ref = _nvfp4_quant(x_a4, divide=False) @ w2s_w.T
     assert rel(u_ref, w2s_ref) > 0.002 and rel(
         w2s_rt(x_a4).float(), w2s_ref
@@ -650,8 +544,7 @@ def test_prq_dense_optional_scales_gpu_parity(monkeypatch):
     s = torch.tensor([4.0])
     scaled_rt = prq.PrqLinearRuntime(seeds, scales, weight_scale_2=s, **kw)
     folded_rt = prq.PrqLinearRuntime(seeds, _fold(scales[None], s)[0], **kw)
-    for decode, inp in ((True, x_a16), (False, x_a4)):
-        _set_phase(monkeypatch, decode)
+    for inp in (x_a16, x_a4):
         out = scaled_rt(inp).float()
         torch.testing.assert_close(out, folded_rt(inp).float(), atol=1e-3, rtol=1e-2)
         assert not torch.allclose(out, plain(inp).float(), rtol=0.5)
@@ -661,7 +554,7 @@ def test_prq_dense_optional_scales_gpu_parity(monkeypatch):
 @torch.inference_mode()
 @pytest.mark.parametrize("algo,group", _PARITY_RECIPES)
 @pytest.mark.parametrize("tokens,decode", [(1, True), (8, False), (129, False)])
-def test_prq_moe_gpu_parity(monkeypatch, algo, group, tokens, decode):
+def test_prq_moe_gpu_parity(algo, group, tokens, decode):
     """Routed PRQ matches the dequantized reference on A16 and A4."""
     codec = prq.PRQ_CODECS[algo]
     recipe = prq.prq_recipe(_recipe(group, algo), EXPERTS)
@@ -673,12 +566,11 @@ def test_prq_moe_gpu_parity(monkeypatch, algo, group, tokens, decode):
     w13 = _planes((experts,), inter, hidden, "cuda", codec, group)
     w2 = _planes((experts,), hidden, inter, "cuda", codec, group)
     runtime = prq.PrqMoERuntime(
-        *w13, *w2, recipe=recipe, graph_sizes=(), decode_capacity=64
+        *w13, *w2, recipe=recipe, graph_sizes=(), decode_capacity=1
     )
     try:
         if recipe.staged_prefill_required and tokens > 128 and not decode:
             assert runtime._staged_geometry(top_k)
-        _set_phase(monkeypatch, decode)
         x = (torch.randn(tokens, hidden, device="cuda") * 0.125).bfloat16()
         ids, probs = _routes(tokens, experts, top_k, "cuda")
         out = runtime(x, probs, ids).float()
@@ -690,24 +582,24 @@ def test_prq_moe_gpu_parity(monkeypatch, algo, group, tokens, decode):
 
 @_GPU_SKIP
 @torch.inference_mode()
-def test_prq_moe_optional_scales_gpu_parity(monkeypatch):
+def test_prq_moe_optional_scales_gpu_parity():
     """Routed input_scale and weight_scale_2 match references on A16 and A4."""
     torch.manual_seed(0)
     experts, hidden, inter, top_k = 4, 512, 256, 2
     w13 = _planes((experts,), inter, hidden, "cuda")
     w2 = _planes((experts,), hidden, inter, "cuda")
     up, down = _dequant(*w13), _dequant(*w2)
-    plain = prq.PrqMoERuntime(*w13, *w2, graph_sizes=(), decode_capacity=32)
+    plain = prq.PrqMoERuntime(*w13, *w2, graph_sizes=(), decode_capacity=1)
     static_rt = prq.PrqMoERuntime(
         *w13,
         *w2,
         graph_sizes=(),
-        decode_capacity=32,
+        decode_capacity=1,
         input_scales=(torch.tensor([8.0]), torch.tensor([4.0])),
     )
     s13, s2 = torch.tensor([2.0, 4.0, 2.0, 4.0]), torch.tensor([4.0, 2.0, 2.0, 4.0])
     ws2_rt = prq.PrqMoERuntime(
-        *w13, *w2, graph_sizes=(), decode_capacity=32, weight_scales_2=(s13, s2)
+        *w13, *w2, graph_sizes=(), decode_capacity=1, weight_scales_2=(s13, s2)
     )
     folded_rt = prq.PrqMoERuntime(
         w13[0],
@@ -715,11 +607,10 @@ def test_prq_moe_optional_scales_gpu_parity(monkeypatch):
         w2[0],
         _fold(w2[1], s2),
         graph_sizes=(),
-        decode_capacity=32,
+        decode_capacity=1,
     )
     try:
         for tokens, decode in ((1, True), (8, False), (129, False)):
-            _set_phase(monkeypatch, decode)
             x = (torch.randn(tokens, hidden, device="cuda") * 0.125).bfloat16()
             ids, probs = _routes(tokens, experts, top_k, "cuda")
             if decode:
@@ -742,10 +633,7 @@ def test_prq_moe_optional_scales_gpu_parity(monkeypatch):
 
 @_GPU_SKIP
 @torch.inference_mode()
-def test_prq_mixed_step_and_plan_caches_gpu(monkeypatch):
-    """Mixed step runs all rows A16; eager decode reuses power-of-two plans;
-    workspace growth closes and re-warms the short prefill plan."""
-    from vllm.config import CUDAGraphMode
+def test_prq_plan_caches_gpu():
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
     torch.manual_seed(0)
@@ -757,25 +645,6 @@ def test_prq_mixed_step_and_plan_caches_gpu(monkeypatch):
     init_workspace_manager(torch.device("cuda"))
     runtime = prq.PrqMoERuntime(*w13, *w2, graph_sizes=(), decode_capacity=64)
     try:
-        x200 = (torch.randn(200, hidden, device="cuda") * 0.125).bfloat16()
-        ids200, probs200 = _routes(200, experts, top_k, "cuda")
-        _forward_context(
-            monkeypatch,
-            CUDAGraphMode.PIECEWISE,
-            {
-                "mamba": SimpleNamespace(
-                    num_decodes=5, num_decode_tokens=5, num_prefills=1
-                )
-            },
-        )
-        _assert_rel_close(
-            runtime(x200, probs200, ids200).float(),
-            _moe_ref(x200, probs200, ids200, up, down, False),
-        )
-
-        runtime.close()
-        runtime.prepared_calls = 0
-        _set_phase(monkeypatch, True)
         for tokens in (9, 10, 12, 9, 20, 40, 64, 3):
             x = (torch.randn(tokens, hidden, device="cuda") * 0.125).bfloat16()
             ids, probs = _routes(tokens, experts, top_k, "cuda")
@@ -786,8 +655,7 @@ def test_prq_mixed_step_and_plan_caches_gpu(monkeypatch):
 
         runtime.prefill_rows = 4096
         runtime.warmup(top_k)
-        _set_phase(monkeypatch, False)
-        for tokens in (50, 4096, 60):
+        for tokens in (65, 4096, 70):
             x = (torch.randn(tokens, hidden, device="cuda") * 0.125).bfloat16()
             ids, probs = _routes(tokens, experts, top_k, "cuda")
             out = runtime(x, probs, ids).float()

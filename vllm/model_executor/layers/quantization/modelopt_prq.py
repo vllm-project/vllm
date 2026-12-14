@@ -2,10 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ModelOpt PRQ1/PRQ2/PRQ3 random-seed weights through FlashInfer B12X.
 
-Decode steps run BF16 activations (A16) and pure prefill steps run NVFP4
-activations (A4) on the same uint8 seed planes. The phase comes from host
-attention metadata only, and PRQ ops are piecewise splitting ops so FULL decode
-CUDA graphs capture A16 safely. Optional checkpoint scalars: `prefill_global`
+Calls up to the maximum decode batch size use BF16 activations (A16).
+Larger calls use NVFP4 activations (A4) on the same uint8 seed planes.
+Optional checkpoint scalars: `prefill_global`
 (W2-s A4 scales), `input_scale` (static A4 quantizer multiplier 1/input_scale),
 and `weight_scale_2` (per-tensor multiplier applied by B12X).
 """
@@ -26,11 +25,6 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
-from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
-    _layer_name_type,
-    _resolve_layer_name,
-    get_layer_from_name,
-)
 from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     register_weight_loader_v2_supported_method,
@@ -43,17 +37,9 @@ from vllm.utils.b12x import (
     get_b12x_blockscaled,
     get_b12x_fused_moe,
 )
-from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 
-# Ops that hold PRQ layers; piecewise CUDA graphs split around them.
-# Attention metadata fields of backends that split decode and prefill rows.
-_SPLIT_FIELDS = ("num_decodes", "num_decode_tokens", "num_prefills")
-_PRQ_SPLITTING_OPS = (
-    "vllm::prq_linear_out",
-    "vllm::prq_moe_forward_out",
-)
 # Routed prefill chunks in this token range run the B12X staged kernels. Up to
 # 128 tokens the fused A4 loop is bitwise equal to them and faster on GB10.
 _STAGED_PREFILL_TOKENS = (129, 131072)
@@ -241,90 +227,33 @@ def prq_moe_layout(activation: MoEActivation) -> PrqMoELayout:
 # --------------------------------------------------------------------------
 
 
-def _decode_query(config) -> int:
-    """New tokens of the widest decode request: 1 + K speculative tokens plus
-    any extra drafting slots (vLLM's own decode/prefill builders use the same
-    limit)."""
+def _decode_capacity(config) -> int:
     from vllm.v1.attention.backend import max_decode_query_len
 
-    return max_decode_query_len(config)
+    return config.scheduler_config.max_num_seqs * max_decode_query_len(config)
 
 
-def _decode_capacity(config) -> int:
-    """Rows of the A16 decode plans: the largest decode step, padded up to a
-    CUDA graph size, and at most the largest graph size (FULL decode graphs are
-    no larger). Larger eager decode steps run A16 in pieces of this size."""
-    rows = config.scheduler_config.max_num_seqs * _decode_query(config)
-    sizes = config.compilation_config.cudagraph_capture_sizes or ()
-    return min(
-        (size for size in sizes if size >= rows), default=max(sizes, default=rows)
-    )
+def _pieces(rows: int, size: int):
+    for start in range(0, rows, size):
+        yield slice(start, start + size)
 
 
-def _pieces(start: int, stop: int, size: int):
-    """Row slices of at most `size` rows that cover [start, stop)."""
-    return [slice(i, min(i + size, stop)) for i in range(start, stop, size)]
-
-
-def _graph_sizes(config) -> tuple[int, ...]:
-    """Row counts that FULL CUDA graphs capture; () when vLLM runs eagerly.
-
-    The runtimes plan and warm these sizes at load time, and refuse to capture
-    a size that did not run eagerly first. With speculative decoding each size
-    is also rounded up to whole requests (Model Runner V2). Piecewise graphs
-    split around the PRQ ops (see the module docstring)."""
-    compilation = config.compilation_config
-    mode = getattr(compilation.cudagraph_mode, "name", "NONE")
-    if config.model_config.enforce_eager or mode == "NONE":
-        return ()
-    if getattr(compilation, "use_breakable_cudagraph", False):
-        raise ValueError(
-            "PRQ does not support breakable CUDA graphs; set "
-            "VLLM_USE_BREAKABLE_CUDAGRAPH=0"
-        )
-    if mode == "FULL":
-        raise ValueError(
-            "PRQ runs decode in A16 and prefill in A4; cudagraph_mode=FULL "
-            "captures mixed batches. Use FULL_AND_PIECEWISE or FULL_DECODE_ONLY."
-        )
-    if envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY:
-        raise ValueError("PRQ CUDA graphs require natural routing")
-    # The runner resolves the final graph mode after loading (speculative
-    # decoding can turn FULL_DECODE_ONLY into PIECEWISE): split around the PRQ
-    # ops whenever the graph is split.
-    if compilation.splitting_ops is not None:
-        for op in _PRQ_SPLITTING_OPS:
-            if op not in compilation.splitting_ops:
-                compilation.splitting_ops.append(op)
-    sizes = set(compilation.cudagraph_capture_sizes or ())
-    # The target runner captures 1 + K tokens per request (no drafting slots).
-    speculative = config.speculative_config
-    query = 1 + ((speculative and speculative.num_speculative_tokens) or 0)
-    if query > 1 and sizes:
-        sizes |= {-(-size // query) * query for size in sizes}
-    largest = getattr(compilation, "max_cudagraph_capture_size", None) or 0
-    if sizes and largest:
-        sizes.add(largest)
-    return tuple(sorted(sizes))
-
-
-def _token_capacity(config, graph_sizes) -> int:
+def _token_capacity(config) -> int:
     """The largest call in rows: a scheduled step or a graph size."""
     scheduler = config.scheduler_config
     return max(
         scheduler.max_num_batched_tokens,
         scheduler.max_num_scheduled_tokens or 0,
         *(config.compilation_config.cudagraph_capture_sizes or []),
-        *graph_sizes,
     )
 
 
-def _prefill_rows(config, graph_sizes) -> int:
+def _prefill_rows(config) -> int:
     """The largest reachable call in rows: the token capacity, capped by what the
     running sequences can hold (the profile run is capped the same way)."""
     scheduler = config.scheduler_config
     return min(
-        _token_capacity(config, graph_sizes),
+        _token_capacity(config),
         scheduler.max_num_seqs * config.model_config.max_model_len,
     )
 
@@ -348,8 +277,6 @@ def _check_parallel(config) -> None:
     ):
         raise ValueError("PRQ does not support weight offloading")
     parallel = config.parallel_config
-    # Context parallelism also changes the decode/prefill split (Mamba's
-    # decode threshold falls back to 1).
     for field in (
         "pipeline_parallel_size",
         "data_parallel_size",
@@ -361,120 +288,6 @@ def _check_parallel(config) -> None:
     for field in ("enable_expert_parallel", "enable_eplb", "enable_dbo"):
         if getattr(parallel, field, False):
             raise ValueError(f"PRQ requires {field}=False")
-
-
-def _step_split(context) -> tuple[int | None, int | None, int | None]:
-    """(decode rows, longest query, active request count) from host attention
-    metadata, cached once per step on the forward context."""
-    metadata = context.attn_metadata
-    cached = getattr(context, "_prq_step_split", None)
-    if cached is not None and cached[0] is metadata:
-        return cached[1]
-    decode = longest = requests = None
-    seen: set[int] = set()
-    for group in metadata if isinstance(metadata, list) else [metadata]:
-        for item in group.values() if isinstance(group, dict) else [group]:
-            if id(item) in seen:
-                continue
-            seen.add(id(item))
-            max_q = getattr(item, "max_query_len", None)
-            if isinstance(max_q, int):
-                longest = max(longest or 0, max_q)
-                if max_q > 0 and max_q == getattr(item, "num_actual_tokens", None):
-                    requests = max(requests or 0, 1)
-            prefill_tokens = getattr(item, "num_prefill_tokens", None)
-            if getattr(item, "num_prefills", None) == 1 and isinstance(
-                prefill_tokens, int
-            ):
-                # FlashInfer and Mamba metadata omit max_query_len.
-                longest = max(longest or 0, prefill_tokens)
-            decodes, decode_tokens, prefills = (
-                getattr(item, f, None) for f in _SPLIT_FIELDS
-            )
-            if not (
-                isinstance(decodes, int)
-                and isinstance(decode_tokens, int)
-                and isinstance(prefills, int)
-            ):
-                continue
-            spec_tokens = getattr(item, "num_spec_decode_tokens", None)
-            decode_tokens += spec_tokens if isinstance(spec_tokens, int) else 0
-            decode = max(decode or 0, decode_tokens)
-            spec_reqs = getattr(item, "num_spec_decodes", None)
-            requests = max(
-                requests or 0,
-                decodes + prefills + (spec_reqs if isinstance(spec_reqs, int) else 0),
-            )
-    split = (decode, longest, requests)
-    context._prq_step_split = (metadata, split)
-    return split
-
-
-def _decode_rows(rows: int, decode_query: int, single_request: bool = False) -> int:
-    """How many of the step's `rows` run as decode (A16): 0 or `rows`.
-
-    FULL CUDA graphs always run A16. Calls without a forward context (compiled
-    encoders) run A4. Otherwise, a step with any decode token runs all rows A16
-    and only a pure prefill step runs A4; with speculative decoding
-    (`decode_query` > 1), only a lone request with `longest > decode_query`
-    proves pure prefill."""
-    from vllm.config import CUDAGraphMode
-    from vllm.forward_context import get_forward_context, is_forward_context_available
-
-    if not is_forward_context_available():
-        return 0
-    context = get_forward_context()
-    if context.cudagraph_runtime_mode == CUDAGraphMode.FULL or (
-        context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
-        and torch.cuda.is_available()
-        and torch.cuda.is_current_stream_capturing()
-    ):
-        return rows
-    decode, longest, requests = _step_split(context)
-    if decode is None and longest is None:
-        return 0
-    one = requests == 1 or (requests is None and single_request)
-    if decode_query > 1:
-        return 0 if one and longest is not None and longest > decode_query else rows
-    if decode is not None:
-        return rows if decode > 0 else 0
-    assert longest is not None
-    if longest <= decode_query or not one:
-        if longest > decode_query:
-            logger.warning_once(
-                "PRQ: the attention backend reports no decode/prefill split, so "
-                "steps with prefill tokens run all rows with BF16 activations"
-            )
-        return rows
-    return 0
-
-
-def _check_capture(rows: int, graph_sizes, warmed) -> None:
-    """Allow capture of row counts up to the largest graph size that ran eagerly,
-    in FULL (decode) graphs only."""
-    from vllm.config import CUDAGraphMode
-    from vllm.forward_context import get_forward_context, is_forward_context_available
-
-    # FULL graphs capture with the runtime mode FULL (V1 runner) or NONE (Model
-    # Runner V2); a PIECEWISE capture means the PRQ ops were not split out.
-    if (
-        is_forward_context_available()
-        and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
-    ):
-        raise RuntimeError(
-            "PRQ ops must not be captured in piecewise CUDA graphs; they are "
-            f"splitting ops ({', '.join(_PRQ_SPLITTING_OPS)})"
-        )
-    limit = max(graph_sizes, default=0)
-    if rows > limit:
-        raise RuntimeError(
-            f"PRQ graph capture of {rows} rows is above the largest planned "
-            f"CUDA graph size {limit}"
-        )
-    if rows not in warmed:
-        raise RuntimeError(
-            f"PRQ graph capture of {rows} rows requires an eager call of that size"
-        )
 
 
 # PRQ linear layers by prefix, for compiled calls without a forward context (a
@@ -645,9 +458,6 @@ def _copy_dense_scalar(param, loaded_weight, loaded_shard_id=None, *args, **kwar
 def _prq_linear_out_op(
     x: torch.Tensor, bias: torch.Tensor | None, out: torch.Tensor, prefix: str
 ) -> None:
-    """Dense PRQ call into a caller output. As a piecewise splitting op its output
-    must keep its address between capture and replay (the next graph piece reads
-    it), so the caller allocates `out` in traced code, as for attention."""
     _linear_layer(prefix).quant_method.runtime(x, bias, out=out)
 
 
@@ -660,8 +470,6 @@ class PrqLinearRuntime:
     """Prepared B12X PRQ dense matrix: an A16 plan for decode rows and an A4
     plan for prefill rows, on the same packed weight."""
 
-    single_request = False  # the engine schedules one request (max_num_seqs 1)
-
     def __init__(
         self,
         seeds: torch.Tensor,
@@ -671,7 +479,6 @@ class PrqLinearRuntime:
         capacity: int,
         graph_sizes: tuple[int, ...],
         decode_capacity: int,
-        decode_query: int = 1,
         codebook: str | None = None,
         prefill_global: torch.Tensor | None = None,
         input_scale: torch.Tensor | None = None,
@@ -733,14 +540,10 @@ class PrqLinearRuntime:
                 exact_m=exact_m,
             )
 
-        self.graph_sizes = frozenset(graph_sizes)
-        self.warmed: set[int] = set()
         self.decode_capacity = decode_capacity
-        self.decode_query = decode_query
-        exact = {m for m in self.graph_sizes if m <= decode_capacity} | {1}
+        exact = set(graph_sizes) | {1}
         self.plans = {
             True: plan("a16", decode_capacity + 1, tuple(sorted(exact))),
-            # Prefill rows never run inside a CUDA graph: one capacity plan.
             False: plan("a4", capacity, ()),
         }
         self.capacity = capacity
@@ -758,9 +561,7 @@ class PrqLinearRuntime:
                 for decode, p in self.plans.items()
             }
 
-    def _run(self, x: torch.Tensor, bias, decode: bool, out=None) -> torch.Tensor:
-        if out is None:
-            out = x.new_empty((x.shape[0], self.outputs))
+    def _run(self, x: torch.Tensor, bias, decode: bool, out) -> None:
         options: dict[str, Any] = {}
         if self.workspace_bytes[decode]:
             options["workspace"] = _workspace_views(
@@ -769,19 +570,13 @@ class PrqLinearRuntime:
             )[0]
         if not decode:
             options["activation_global_scale"] = self.activation_scale
-        return self.api.mm(
-            x, self.packed, out, plan=self.plans[decode], bias=bias, **options
-        )
-
-    def _decode(self, rows: int) -> int:
-        return _decode_rows(rows, self.decode_query, self.single_request)
+        self.api.mm(x, self.packed, out, plan=self.plans[decode], bias=bias, **options)
 
     def __call__(
         self,
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
-        warmup: bool = False,
     ) -> torch.Tensor:
         if x.dtype != torch.bfloat16 or x.shape[-1] != self.k:
             raise ValueError("PRQ dense execution requires BF16 [..., K] input")
@@ -791,25 +586,15 @@ class PrqLinearRuntime:
             out = x.new_empty(shape)
         if not rows:
             return out
-        decode = rows if warmup else self._decode(rows)
-        if x.is_cuda and torch.cuda.is_current_stream_capturing():
-            from vllm.forward_context import is_forward_context_available
-
-            if is_forward_context_available():
-                if decode != rows:
-                    raise RuntimeError(
-                        "PRQ CUDA graph capture requires decode (A16) rows"
-                    )
-                _check_capture(rows, self.graph_sizes, self.warmed)
-        elif decode == rows and rows <= max(self.graph_sizes, default=0):
-            self.warmed.add(rows)
-        source = _aligned_contiguous(x.reshape(-1, self.k))
+        source = x.reshape(-1, self.k)
         target = out.view(rows, self.outputs)
-        is_decode = decode == rows
-        limit = self.decode_capacity if is_decode else self.capacity
-        for piece in _pieces(0, rows, limit):
-            rows_in = source if piece == slice(0, rows) else source[piece]
-            self._run(_aligned_contiguous(rows_in), bias, is_decode, target[piece])
+        if rows <= self.decode_capacity:
+            self._run(_aligned_contiguous(source), bias, True, target)
+        else:
+            for piece in _pieces(rows, self.capacity):
+                self._run(
+                    _aligned_contiguous(source[piece]), bias, False, target[piece]
+                )
         return out
 
 
@@ -825,11 +610,6 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
     """Load PRQ seeds and scales and run the prepared B12X dense API."""
 
     shared_experts_on_main_stream = True
-
-    def moe_forward_entry(self, has_shared_experts: bool):
-        """For a PRQ shared-expert linear inside a non-PRQ MoE layer: the MoE
-        layer runs through the PRQ splitting op (see MoERunner)."""
-        return prq_moe_forward_entry(has_shared_experts)
 
     def __init__(self, recipe: PrqRecipe, prefix: str):
         self.recipe = recipe
@@ -888,11 +668,9 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         layer.weight_scale_2.prq_layer = self.prefix
         config = get_current_vllm_config()
         _check_parallel(config)
-        self.graph_sizes = _graph_sizes(config)
-        self.decode_capacity = max(
-            _decode_capacity(config), max(self.graph_sizes, default=0)
-        )
-        self.decode_query = _decode_query(config)
+        self.decode_capacity = _decode_capacity(config)
+        sizes = config.compilation_config.cudagraph_capture_sizes or ()
+        self.graph_sizes = tuple(m for m in sizes if m <= self.decode_capacity)
         # prq_linear_out finds the layer through the forward context, or without
         # one (a compiled multimodal encoder) by its prefix in this process.
         forward_context = config.compilation_config.static_forward_context
@@ -928,7 +706,7 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             # A padded merged layer's loader zeroes extra rows in `weight` only.
             layer.weight_scale.data[-padding:].view(torch.uint8).zero_()
         config = get_current_vllm_config()
-        capacity = _token_capacity(config, self.graph_sizes)
+        capacity = _token_capacity(config)
         self.runtime = PrqLinearRuntime(
             layer.weight.data,
             layer.weight_scale.data,
@@ -936,7 +714,6 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             capacity=capacity,
             graph_sizes=self.graph_sizes,
             decode_capacity=self.decode_capacity,
-            decode_query=self.decode_query,
             codebook=self.recipe.codebook,
             prefill_global=_load_scalar(
                 layer.prefill_global, f"{self.prefix}.prefill_global"
@@ -951,7 +728,6 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             ),
         )
         del layer.prefill_global, layer.input_scale, layer.weight_scale_2
-        self.runtime.single_request = config.scheduler_config.max_num_seqs == 1
         # The packed weight owns the storage; drop the loader parameters.
         del layer.weight, layer.weight_scale
         layer.register_buffer("prq2_seed_pairs", self.runtime.packed.values)
@@ -967,8 +743,6 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         )
         # Prepare every decode graph size before capture.
         for rows in sorted(self.graph_sizes):
-            if rows > self.decode_capacity:
-                continue
             self.runtime(
                 torch.zeros(
                     rows,
@@ -976,16 +750,13 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                     dtype=torch.bfloat16,
                     device=layer.prq2_seed_pairs.device,
                 ),
-                warmup=True,
             )
 
     def apply(self, layer, x, bias=None):
         runtime = self.runtime
         if not torch.compiler.is_compiling():
             return runtime(x, bias)
-        # The runtime picks its plans per step; keep that out of the traced graph
-        # (a splitting op). The output is allocated here, in traced code, so its
-        # address is the same at capture and replay of the next graph piece.
+        # Keep B12X plan selection outside the traced code.
         out = x.new_empty((*x.shape[:-1], runtime.outputs))
         torch.ops.vllm.prq_linear_out(
             x.reshape(-1, x.shape[-1]), bias, out.view(-1, runtime.outputs), self.prefix
@@ -1001,18 +772,12 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
 class PrqMoERuntime:
     """Prepared B12X PRQ routed experts.
 
-    Decode rows run W2A16 on the A4 planes (B12X `a16_max_tokens`) and
-    prefill rows run W2A4; both handles share the weights. Decode executions
-    are planned for exact token counts: every count up to the largest CUDA graph
-    size is kept (graphs replay them); other decode counts use one capacity
-    plan per power of two. Prefill
-    executions are capacity plans (B12X binds fewer rows to them): one for
-    chunks of up to 128 rows and one up to `prefill_rows`, so prompts of new
-    lengths do not prepare B12X sessions (device syncs) while serving. Prefill
+    Both activation formats share the packed weights. A16 uses exact graph
+    sizes and power-of-two buckets for larger eager calls. A4 uses capacity
+    plans for short and long calls to avoid preparing new sessions. Prefill
     chunks in `_STAGED_PREFILL_TOKENS` run the staged kernels where B12X
     admits the shape."""
 
-    single_request = False  # see PrqLinearRuntime
     prefill_rows = 0  # the largest prefill call; 0: exact plans above 128 rows
 
     def __init__(
@@ -1026,7 +791,6 @@ class PrqMoERuntime:
         layout: PrqMoELayout = PRQ_MOE_LAYOUTS[MoEActivation.RELU2_NO_MUL],
         graph_sizes: tuple[int, ...],
         decode_capacity: int,
-        decode_query: int = 1,
         prefill_globals: tuple[torch.Tensor, torch.Tensor] | None = None,
         input_scales: tuple[torch.Tensor, torch.Tensor] | None = None,
         weight_scales_2: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -1042,7 +806,6 @@ class PrqMoERuntime:
         self.w2s = prefill_globals is not None
         self.graph_sizes = frozenset(graph_sizes)
         self.decode_capacity = decode_capacity
-        self.decode_query = decode_query
         self._pinned_executions: OrderedDict = OrderedDict()
         self._executions: OrderedDict = OrderedDict()
         self.prepared_calls = 0
@@ -1139,7 +902,11 @@ class PrqMoERuntime:
         `max_rows` rows can exceed 128 and B12X has no A4 kernel above 128
         tokens for these experts (PRQ1, PRQ3, G256/G64/G32/G16)."""
         low, _ = _STAGED_PREFILL_TOKENS
-        if max_rows < low or not self.staged_prefill_required:
+        if (
+            max_rows <= self.decode_capacity
+            or max_rows < low
+            or not self.staged_prefill_required
+        ):
             return
         group = self.experts.plan.source.prq2_group_size
         if not self._staged_geometry(top_k):
@@ -1192,11 +959,11 @@ class PrqMoERuntime:
         elif not decode and rows <= high:
             rows = max(rows, self._prefill_capacities(top_k)[1])  # the staged kernels
         elif decode and rows not in self.graph_sizes:
-            warmed = [s for s in self.graph_sizes if rows <= s <= self.decode_capacity]
+            warmed = [s for s in self.graph_sizes if rows <= s]
             rows = (
                 min(warmed)
                 if warmed
-                else min(1 << (rows - 1).bit_length(), max(rows, self.decode_capacity))
+                else min(1 << (rows - 1).bit_length(), self.decode_capacity)
             )
         return (rows, top_k, decode)
 
@@ -1324,8 +1091,7 @@ class PrqMoERuntime:
         """Prepare decode graph sizes and the short prefill plan during b12x
         warm-up (after the profile run sizes the shared workspace)."""
         for tokens in sorted(self.graph_sizes):
-            if tokens <= self.decode_capacity:
-                self._run(*self._inputs(tokens, top_k), True)
+            self._run(*self._inputs(tokens, top_k), True)
         if self.prefill_rows:
             self._warm_short_prefill(top_k)
 
@@ -1339,18 +1105,6 @@ class PrqMoERuntime:
 
     def _run(self, x, topk_weights, topk_ids, decode: bool) -> torch.Tensor:
         capturing = torch.cuda.is_current_stream_capturing()
-        key = self._key(x, topk_ids, decode)
-        if capturing:
-            if not decode:
-                raise RuntimeError(
-                    "PRQ MoE CUDA graph capture requires decode (A16) rows"
-                )
-            warmed = {
-                k[0]
-                for k in self._pinned_executions
-                if k[0] in self.graph_sizes and k[1:] == key[1:]
-            }
-            _check_capture(key[0], self.graph_sizes, warmed)
         session, execution, scratch = self._prepare(x, topk_ids, topk_weights, decode)
         output = torch.empty_like(x)
         with session.capture() if capturing else nullcontext():
@@ -1378,117 +1132,17 @@ class PrqMoERuntime:
         if topk_weights.dtype != torch.float32:
             topk_weights = topk_weights.float()
         topk_weights = topk_weights.contiguous()
-        is_decode = _decode_rows(rows, self.decode_query, self.single_request) == rows
-        limit = (
-            self.decode_capacity
-            if is_decode
-            else self._prefill_chunk_limit(topk_ids.shape[1])
-        )
+        if rows <= self.decode_capacity:
+            return self._run(x, topk_weights, topk_ids, True)
+        limit = self._prefill_chunk_limit(topk_ids.shape[1])
         if rows <= limit:
-            return self._run(x, topk_weights, topk_ids, is_decode)
+            return self._run(x, topk_weights, topk_ids, False)
         return torch.cat(
             [
-                self._run(x[r], topk_weights[r], topk_ids[r], is_decode)
-                for r in _pieces(0, rows, limit)
+                self._run(x[r], topk_weights[r], topk_ids[r], False)
+                for r in _pieces(rows, limit)
             ]
         )
-
-
-def _prq_moe_forward_out(
-    hidden_states: torch.Tensor,
-    router_logits: torch.Tensor,
-    shared_experts_input: torch.Tensor | None,
-    input_ids: torch.Tensor | None,
-    layer_name: _layer_name_type,
-    out: torch.Tensor,
-    shared_out: torch.Tensor | None,
-) -> None:
-    """The MoE layer (routing, shared experts, PRQ routed experts) into caller
-    outputs. As a piecewise splitting op its outputs must keep their addresses
-    between capture and replay (the next graph piece reads them), so the entry
-    allocates them in traced code, as for attention."""
-    layer = get_layer_from_name(_resolve_layer_name(layer_name))
-    result = layer._forward_impl(
-        hidden_states, router_logits, shared_experts_input, input_ids
-    )
-    shared, routed = result if isinstance(result, tuple) else (None, result)
-    out.copy_(routed)
-    if shared_out is not None:
-        shared_out.copy_(shared)
-
-
-def _prq_moe_forward_out_fake(
-    hidden_states,
-    router_logits,
-    shared_experts_input,
-    input_ids,
-    layer_name,
-    out,
-    shared_out,
-) -> None:
-    return None
-
-
-direct_register_custom_op(
-    op_name="prq_moe_forward_out",
-    op_func=_prq_moe_forward_out,
-    mutates_args=["out", "shared_out"],
-    fake_impl=_prq_moe_forward_out_fake,
-    tags=(torch.Tag.needs_exact_strides,),
-)
-
-
-def _routed_out(hidden_states: torch.Tensor, hidden_dim_unpadded: int):
-    """The routed output buffer, as the moe_forward fake: narrower than the
-    input when the routed kernel writes an unpadded hidden size (e.g. PRQ
-    shared experts next to TRT-LLM MXFP4 routed experts)."""
-    if hidden_dim_unpadded > 0:
-        return hidden_states.new_empty((*hidden_states.shape[:-1], hidden_dim_unpadded))
-    return torch.empty_like(hidden_states)
-
-
-def prq_moe_forward_entry(has_shared_experts: bool):
-    """The MoE forward entry for a layer whose routed or shared experts hold PRQ
-    layers: the splitting op keeps the PRQ calls out of piecewise graphs."""
-    return _prq_moe_shared_entry if has_shared_experts else _prq_moe_entry
-
-
-def _call_prq_moe_entry(
-    hidden_states,
-    router_logits,
-    shared_experts_input,
-    input_ids,
-    layer_name,
-    hidden_dim_unpadded,
-    *,
-    with_shared: bool,
-):
-    out = _routed_out(hidden_states, hidden_dim_unpadded)
-    shared_out = (
-        torch.empty_like(
-            hidden_states if shared_experts_input is None else shared_experts_input
-        )
-        if with_shared
-        else None
-    )
-    torch.ops.vllm.prq_moe_forward_out(
-        hidden_states,
-        router_logits,
-        shared_experts_input,
-        input_ids,
-        layer_name,
-        out,
-        shared_out,
-    )
-    return (shared_out, out) if with_shared else out
-
-
-def _prq_moe_entry(*args):
-    return _call_prq_moe_entry(*args, with_shared=False)
-
-
-def _prq_moe_shared_entry(*args):
-    return _call_prq_moe_entry(*args, with_shared=True)
 
 
 class ModelOptPrqMoEMethod(FusedMoEMethodBase):
@@ -1523,11 +1177,6 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
     @property
     def topk_indices_dtype(self) -> torch.dtype | None:
         return torch.int32
-
-    def moe_forward_entry(self, has_shared_experts: bool):
-        """The MoERunner forward entry: vllm::prq_moe_forward_out with outputs
-        allocated in traced code (a piecewise splitting op, see _graph_sizes)."""
-        return prq_moe_forward_entry(has_shared_experts)
 
     def maybe_roundup_sizes(
         self,
@@ -1615,13 +1264,10 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         config = get_current_vllm_config()
         _check_parallel(config)
         if getattr(config, "lora_config", None) is not None:
-            # moe_forward is opaque for the MoE-LoRA path; the PRQ entry is not.
             raise ValueError("PRQ routed experts do not support LoRA")
-        self.graph_sizes = _graph_sizes(config)
-        self.decode_capacity = max(
-            _decode_capacity(config), max(self.graph_sizes, default=0)
-        )
-        self.decode_query = _decode_query(config)
+        self.decode_capacity = _decode_capacity(config)
+        sizes = config.compilation_config.cudagraph_capture_sizes or ()
+        self.graph_sizes = tuple(m for m in sizes if m <= self.decode_capacity)
         layer._prq_no_reload = _PrqNoReload()
 
     def weight_loader(
@@ -1744,14 +1390,12 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
             layout=self.layout,
             graph_sizes=self.graph_sizes,
             decode_capacity=self.decode_capacity,
-            decode_query=self.decode_query,
             prefill_globals=self._pop_optional_pair(layer, "prefill_global"),
             input_scales=self._pop_optional_pair(layer, "input_scale"),
             weight_scales_2=self._pop_optional_pair(layer, "weight_scale_2"),
         )
         config = get_current_vllm_config()
-        self.runtime.single_request = config.scheduler_config.max_num_seqs == 1
-        self.runtime.prefill_rows = _prefill_rows(config, self.graph_sizes)
+        self.runtime.prefill_rows = _prefill_rows(config)
         self.runtime.check_long_prefill(
             self.moe.experts_per_token, self.runtime.prefill_rows
         )
