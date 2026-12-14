@@ -2099,6 +2099,19 @@ class TestToolDefinitions:
                 tools=[{"type": "custom", "name": "get_weather"}],
             )
 
+    @pytest.mark.parametrize(
+        "extra, expected_tool_choice",
+        [({}, None), ({"tool_choice": {"type": "auto"}}, "none")],
+    )
+    def test_empty_tools_do_not_enable_auto_tool_choice(
+        self, extra, expected_tool_choice
+    ):
+        req = _convert(
+            _make_request([{"role": "user", "content": "Hi"}], tools=[], **extra)
+        )
+        assert req.tools is None
+        assert req.tool_choice == expected_tool_choice
+
 
 # ======================================================================
 # thinking configuration pass-through
