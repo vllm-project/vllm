@@ -282,7 +282,8 @@ def replace_parameter(
                 new_data.untyped_storage().data_ptr()
                 != old_param.untyped_storage().data_ptr()
             ):
-                new_data = old_param._vllm_reoffload(new_data)
+                reoffload_fn = old_param._vllm_reoffload
+                new_data = reoffload_fn(new_data)
             old_param.data = new_data
         for attr_name, attr in new_tensor_attrs.items():
             setattr(old_param, attr_name, attr)
