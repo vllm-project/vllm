@@ -11,7 +11,6 @@
 mod types;
 
 use std::collections::HashSet;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -58,9 +57,12 @@ pub async fn generative_scoring(
         bail_invalid_request!(param = "items", "items must contain at least one item.");
     }
 
+    let text = state.chat.text();
+    text.llm().check_admission(request.items.len()).map_err(|error| {
+        text_request_error("failed to admit generative scoring request", error.into())
+    })?;
     let request_id = ctx.request_id.clone();
     let request_span = tracing::info_span!("generative_scoring", request_id = %request_id);
-    let text = state.chat.text();
     let GenerativeScoringRequest {
         model: _,
         query,
@@ -133,16 +135,17 @@ pub async fn generative_scoring(
         .collect::<Result<Vec<_>, _>>()?;
 
     let created = unix_timestamp();
-    let outputs = future::try_join_all(prepared.into_iter().map(|prepared| async {
-        let mut streams =
-            text.generate_prepared_n(prepared, NonZeroU32::MIN).await.map_err(|error| {
-                text_request_error("failed to submit generative scoring request", error)
-            })?;
-        let stream = streams.pop().expect("one output stream per sample");
-        stream.collect_output().await.map_err(|error| {
-            text_request_error("failed to collect generative scoring response", error)
-        })
-    }))
+    let outputs = async {
+        let streams = text.generate_prepared_batch(prepared).await.map_err(|error| {
+            text_request_error("failed to submit generative scoring request", error)
+        })?;
+        future::try_join_all(streams.into_iter().map(|stream| async move {
+            stream.collect_output().await.map_err(|error| {
+                text_request_error("failed to collect generative scoring response", error)
+            })
+        }))
+        .await
+    }
     .instrument(request_span)
     .await?;
 

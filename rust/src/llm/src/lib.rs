@@ -47,6 +47,7 @@ pub use weight_versions::{WeightVersionSpan, WeightVersions};
 use crate::admission::{Admission, AdmissionGuard};
 use crate::inflight::InflightRequests;
 use crate::log_stats::StatsLogger;
+use crate::request::PreparedGenerateRequest;
 use crate::request_metrics::{
     ParallelSamplingStats, RequestMetricHandles, RequestMetricsTracker,
     resolve_request_metric_handles,
@@ -115,6 +116,13 @@ pub trait Llm: Any + Send + Sync {
     // can serve now, one pushed without a reason, one pulled from a fresh probe.
     async fn check_health_generate(&self, timeout: Duration) -> std::result::Result<(), NotReady>;
 
+    /// Check whether `n` engine requests can be admitted now without reserving
+    /// slots. Implementations without frontend admission control accept every
+    /// request.
+    fn check_admission(&self, _n: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// Submit one tokenized request and stream its outputs. Dropping the
     /// stream before the terminal output aborts the request.
     async fn generate(&self, request: GenerateRequest) -> Result<BoxGenerateOutputStream> {
@@ -131,6 +139,16 @@ pub trait Llm: Any + Send + Sync {
         request: GenerateRequest,
         n: NonZeroU32,
     ) -> Result<Vec<BoxGenerateOutputStream>>;
+
+    /// Submit a batch of tokenized requests, returning one output stream per
+    /// request in input order.
+    async fn generate_batch(
+        &self,
+        requests: Vec<GenerateRequest>,
+    ) -> Result<Vec<BoxGenerateOutputStream>> {
+        futures::future::try_join_all(requests.into_iter().map(|request| self.generate(request)))
+            .await
+    }
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
     /// An empty slice aborts every in-flight request.
@@ -255,6 +273,12 @@ impl EngineCoreLlm {
         &self.client
     }
 
+    /// Check whether `n` engine requests would fit under the queue limits
+    /// without reserving slots.
+    pub fn check_admission(&self, n: usize) -> Result<()> {
+        self.admission.check(n)
+    }
+
     /// Submit one tokenized generate request and return a per-request output
     /// stream.
     pub async fn generate(&self, req: GenerateRequest) -> Result<GenerateOutputStream> {
@@ -307,6 +331,22 @@ impl EngineCoreLlm {
         Ok(())
     }
 
+    fn prepare_request(&self, mut req: GenerateRequest) -> Result<PreparedGenerateRequest> {
+        self.check_prompt_logprobs_supported(&req.sampling_params)?;
+        self.check_mm_embeds_fit(req.mm_features.as_ref())?;
+
+        // Clamp the request's stream interval to the frontend-level one, like
+        // Python. Engine-core ignores it; the client batches deliveries by it.
+        let stream_interval = (req.sampling_params.stream_interval)
+            .map_or(self.stream_interval, |interval| {
+                interval.max(self.stream_interval)
+            });
+        req.sampling_params.stream_interval =
+            (stream_interval > NonZeroU32::MIN).then_some(stream_interval);
+
+        req.prepare(self.randomize_request_id)
+    }
+
     /// Submit one request as `n` parallel samples, returning one output stream
     /// per sample in index order.
     ///
@@ -320,22 +360,10 @@ impl EngineCoreLlm {
     /// <https://github.com/vllm-project/vllm/blob/913fccd11847f5b4d4769e3a69c8925f955bc29e/vllm/v1/engine/parallel_sampling.py#L56-L96>
     pub async fn generate_n(
         &self,
-        mut req: GenerateRequest,
+        req: GenerateRequest,
         n: NonZeroU32,
     ) -> Result<Vec<GenerateOutputStream>> {
-        self.check_prompt_logprobs_supported(&req.sampling_params)?;
-        self.check_mm_embeds_fit(req.mm_features.as_ref())?;
-
-        // Clamp the request's stream interval to the frontend-level one, like
-        // Python. Engine-core ignores it; the client batches deliveries by it.
-        let stream_interval = (req.sampling_params.stream_interval)
-            .map_or(self.stream_interval, |interval| {
-                interval.max(self.stream_interval)
-            });
-        req.sampling_params.stream_interval =
-            (stream_interval > NonZeroU32::MIN).then_some(stream_interval);
-
-        let prepared = req.prepare(self.randomize_request_id)?;
+        let prepared = self.prepare_request(req)?;
         let remote_prefill_cached_tokens = prepared.remote_prefill_cached_tokens();
         let prompt_token_ids = prepared.prompt_token_ids;
         let engine_request = prepared.engine_request;
@@ -376,6 +404,42 @@ impl EngineCoreLlm {
                     remote_prefill_cached_tokens,
                     Some(parallel_sampling.clone()),
                     admissions.next().expect("one admission per sample"),
+                )
+                .await?,
+            );
+        }
+        Ok(streams)
+    }
+
+    /// Submit a batch of tokenized requests under one atomic admission check,
+    /// returning one output stream per request in input order.
+    pub async fn generate_batch(
+        &self,
+        requests: Vec<GenerateRequest>,
+    ) -> Result<Vec<GenerateOutputStream>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prepared: Vec<_> = requests
+            .into_iter()
+            .map(|req| self.prepare_request(req))
+            .collect::<Result<_>>()?;
+        let prompt_lens: Vec<u64> =
+            prepared.iter().map(|req| req.prompt_token_ids.len() as u64).collect();
+        // Unsubmitted guards drop with the error, freeing their slots.
+        let admissions = self.admission.admit_batch(&prompt_lens)?;
+
+        let mut streams = Vec::with_capacity(prepared.len());
+        for (prepared, admission) in prepared.into_iter().zip(admissions) {
+            let remote_prefill_cached_tokens = prepared.remote_prefill_cached_tokens();
+            // A failed submission drops the earlier streams, which aborts them.
+            streams.push(
+                self.submit(
+                    prepared.engine_request,
+                    &prepared.prompt_token_ids,
+                    remote_prefill_cached_tokens,
+                    None,
+                    admission,
                 )
                 .await?,
             );
@@ -484,12 +548,24 @@ impl Llm for EngineCoreLlm {
         self.client.check_health_generate(timeout).await
     }
 
+    fn check_admission(&self, n: usize) -> Result<()> {
+        EngineCoreLlm::check_admission(self, n)
+    }
+
     async fn generate_n(
         &self,
         request: GenerateRequest,
         n: NonZeroU32,
     ) -> Result<Vec<BoxGenerateOutputStream>> {
         let streams = EngineCoreLlm::generate_n(self, request, n).await?;
+        Ok(streams.into_iter().map(|stream| stream.boxed()).collect())
+    }
+
+    async fn generate_batch(
+        &self,
+        requests: Vec<GenerateRequest>,
+    ) -> Result<Vec<BoxGenerateOutputStream>> {
+        let streams = EngineCoreLlm::generate_batch(self, requests).await?;
         Ok(streams.into_iter().map(|stream| stream.boxed()).collect())
     }
 

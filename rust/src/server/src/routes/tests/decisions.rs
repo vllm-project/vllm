@@ -765,3 +765,84 @@ async fn decision_read_stream_errors_are_classified() {
         "the remote engine rejected the request"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn batch_routes_enforce_atomic_admission() {
+    let pred = json!({"type": "predicate", "instructions": "Q?"});
+    let noul = json!({"type": "noul", "instructions": "Q?"});
+    let model = "Qwen/Qwen1.5-0.5B-Chat";
+    for (uri, prefix, invalid, over_limit, fitting) in [
+        (
+            "/v1/decisions",
+            "decision-fit",
+            json!({"model": model, "input": "x", "questions": [&pred, &pred, &pred], "joint": true}),
+            json!({"model": model, "input": "x", "questions": [&pred, &pred, &pred]}),
+            json!({"model": model, "input": "x", "questions": [&pred, &pred]}),
+        ),
+        (
+            "/v1/systemone",
+            "decision-fit",
+            json!({"state": "x", "questions": {"a": &noul, "b": &noul, "c": &noul}, "joint": true}),
+            json!({"state": "x", "questions": {"a": &noul, "b": &noul, "c": &noul}}),
+            json!({"state": "x", "questions": {"a": &noul, "b": &noul}, "request_id": "fit"}),
+        ),
+        (
+            "/generative_scoring",
+            "generative-scoring-fit",
+            json!({"query": "Q:", "items": [], "label_token_ids": [89, 78]}),
+            json!({"query": "Q:", "items": ["a", "b", "c"], "label_token_ids": [89, 78]}),
+            json!({"query": "Q:", "items": ["a", "b"], "label_token_ids": [89, 78], "request_id": "fit"}),
+        ),
+    ] {
+        let model_name = format!("batch-admission-{}", uuid::Uuid::new_v4().simple());
+        let requests = Arc::default();
+        // `max_num_queued_tokens = 1` ensures the 2-item fitting batch only
+        // succeeds when the whole batch checks the token limit once.
+        let (state, engine_task) = test_state_with_admission_limits(
+            &model_name,
+            crate::AdmissionLimits {
+                max_num_queued_reqs: Some(2),
+                max_num_queued_tokens: Some(1),
+            },
+            chatml_backend(true),
+            with_probed_decisions,
+            generative_scoring_script(vec![vec![-0.1, -2.5]; 2], Arc::clone(&requests)),
+        )
+        .await;
+        let mut app = build_router(state);
+
+        let (status, _) = post(&mut app, uri, Some("invalid"), invalid).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert!(
+            has_admission_rejections(&model_name, "max_num_queued_reqs", 0),
+            "{uri}"
+        );
+
+        let (status, json) = post(&mut app, uri, Some("over"), over_limit).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {json}");
+        assert!(
+            has_admission_rejections(&model_name, "max_num_queued_reqs", 1),
+            "{uri}"
+        );
+        assert!(
+            has_admission_rejections(&model_name, "max_num_queued_tokens", 0),
+            "{uri}"
+        );
+
+        let (status, json) = post(&mut app, uri, Some("fit"), fitting).await;
+        engine_task.finish().await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {json}");
+        let ids: Vec<_> =
+            requests.lock().unwrap().iter().map(|req| req.request_id.clone()).collect();
+        assert_eq!(ids, [format!("{prefix}-0"), format!("{prefix}-1")], "{uri}");
+        assert!(
+            has_admission_rejections(&model_name, "max_num_queued_reqs", 1),
+            "{uri}"
+        );
+        assert!(
+            has_admission_rejections(&model_name, "max_num_queued_tokens", 0),
+            "{uri}"
+        );
+    }
+}

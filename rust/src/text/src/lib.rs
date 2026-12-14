@@ -355,19 +355,58 @@ impl TextLlm {
             .collect())
     }
 
-    /// Submit one lowered request to the engine as `n` parallel samples.
-    async fn submit(
+    /// Submit a batch of already prepared requests under one admission check
+    /// and stream each request's incrementally decoded text, in input order.
+    pub async fn generate_prepared_batch(
         &self,
-        generate_request: GenerateRequest,
-        n: NonZeroU32,
-    ) -> Result<Vec<BoxGenerateOutputStream>> {
+        requests: Vec<PreparedTextRequest>,
+    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+        let mut text_requests = Vec::with_capacity(requests.len());
+        let mut generate_requests = Vec::with_capacity(requests.len());
+        for PreparedTextRequest {
+            text_request,
+            generate_request,
+        } in requests
+        {
+            self.check_structured_outputs(&generate_request)?;
+            text_requests.push(text_request);
+            generate_requests.push(generate_request);
+        }
+
+        let raw_streams = self.llm.generate_batch(generate_requests).await?;
+        let tokenizer = self.processor.tokenizer();
+        Ok(text_requests
+            .into_iter()
+            .zip(raw_streams)
+            .map(|(text_request, raw_stream)| {
+                output::decoded_text_event_stream(
+                    text_request.request_id,
+                    tokenizer.clone(),
+                    raw_stream,
+                    text_request.decode_options,
+                    text_request.intermediate,
+                )
+            })
+            .collect())
+    }
+
+    fn check_structured_outputs(&self, generate_request: &GenerateRequest) -> Result<()> {
         // The engine compiles grammars with its own tokenizer, which it skips
         // along with this frontend under `--skip-tokenizer-init`. A render-only
         // frontend forwards the constraint to an engine it does not configure.
         if !self.has_tokenizer() && generate_request.sampling_params.structured_outputs.is_some() {
             return Err(Error::TokenizerUnavailable);
         }
+        Ok(())
+    }
 
+    /// Submit one lowered request to the engine as `n` parallel samples.
+    async fn submit(
+        &self,
+        generate_request: GenerateRequest,
+        n: NonZeroU32,
+    ) -> Result<Vec<BoxGenerateOutputStream>> {
+        self.check_structured_outputs(&generate_request)?;
         Ok(self.llm.generate_n(generate_request, n).await?)
     }
 

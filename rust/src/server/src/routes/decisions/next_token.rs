@@ -8,7 +8,6 @@
 //! `vllm/entrypoints/openai/decisions/strategies.py`.
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
 
 use futures::future;
 use serde_json::Value;
@@ -126,8 +125,11 @@ impl NextTokenReads {
         {
             bail_invalid_request!("a read is the reply's first token, so thinking must be off");
         }
-        let template_kwargs = thinking_off(options.chat_template_kwargs.clone());
         let text = chat.text();
+        text.llm()
+            .check_admission(questions.len())
+            .map_err(|error| text_request_error("failed to admit decision reads", error.into()))?;
+        let template_kwargs = thinking_off(options.chat_template_kwargs.clone());
 
         // Prepare every read before submitting any, so a request that fails
         // validation leaves nothing in flight.
@@ -174,10 +176,9 @@ impl NextTokenReads {
         // Python's `NextTokenStrategy._warm_shared_prefix`. Reads that start
         // together cannot reuse each other's recurrent state, so each read
         // prefills it again and reports fewer `cached_tokens` than Python.
-        let outputs = future::try_join_all(prepared.into_iter().map(|prepared| async {
-            let mut streams = (text.generate_prepared_n(prepared, NonZeroU32::MIN).await)
-                .map_err(|error| text_request_error("failed to submit a decision read", error))?;
-            let stream = streams.pop().expect("one output stream per sample");
+        let streams = (text.generate_prepared_batch(prepared).await)
+            .map_err(|error| text_request_error("failed to submit a decision read", error))?;
+        let outputs = future::try_join_all(streams.into_iter().map(|stream| async move {
             stream
                 .collect_output()
                 .await

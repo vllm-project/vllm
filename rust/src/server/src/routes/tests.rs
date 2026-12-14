@@ -3242,21 +3242,33 @@ async fn chat_and_completions_reject_response_format_with_structured_outputs() {
         /v1/completions -> 400 Bad Request {"error":{"message":"Cannot specify both structured_outputs and a non-text response_format.","type":"BadRequestError","param":"structured_outputs","code":400}}"#]].assert_eq(&results.join("\n"));
 }
 
-/// A request over a queue limit gets a retryable 503 before it reaches the
-/// engine, on both the text and the chat path.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn requests_over_a_queue_limit_return_503() {
+fn has_admission_rejections(model_name: &str, reason: &str, count: u64) -> bool {
+    let line = format!(
+        "vllm:admission_rejections_total{{model_name=\"{model_name}\",reason=\"{reason}\"}} {count}"
+    );
+    METRICS.render().unwrap().lines().any(|rendered| rendered == line)
+}
+
+async fn test_state_with_admission_limits<F>(
+    model_name: &str,
+    limits: crate::AdmissionLimits,
+    backend: Arc<FakeChatBackend>,
+    configure: impl FnOnce(AppState) -> AppState,
+    script: F,
+) -> (Arc<AppState>, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
     let engine_task = MockEngineTask::new(spawn_mock_engine_task(
         handshake_address.clone(),
         b"engine-queue-limit".to_vec(),
-        |_dealer, _push| boxed_test_future(async {}),
+        move |dealer, push| script(dealer, push),
     ));
     let client = EngineCoreClient::connect(
         EngineCoreClientConfig::new_single(handshake_address)
-            .with_model_name("test-model")
+            .with_model_name(model_name)
             .with_local_input_output_addresses(
                 Some(ipc.input_endpoint()),
                 Some(ipc.output_endpoint()),
@@ -3264,16 +3276,34 @@ async fn requests_over_a_queue_limit_return_503() {
     )
     .await
     .expect("connect client");
-    let llm = test_llm(client).with_admission_limits(crate::AdmissionLimits {
-        max_num_queued_reqs: Some(0),
-        max_num_queued_tokens: None,
-    });
-    let chat = ChatLlm::from_shared_backend(llm, Arc::new(FakeChatBackend::new()))
-        .with_served_model_name("test-model");
-    let mut app = build_router(Arc::new(AppState::new(
-        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
-        chat,
-    )));
+    let llm = test_llm(client).with_admission_limits(limits);
+    let chat = ChatLlm::from_shared_backend(llm, backend).with_served_model_name(model_name);
+    (
+        Arc::new(configure(AppState::new(
+            vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+            chat,
+        ))),
+        engine_task,
+    )
+}
+
+/// A request over a queue limit gets a retryable 503 before it reaches the
+/// engine, on both the text and the chat path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn requests_over_a_queue_limit_return_503() {
+    let (state, engine_task) = test_state_with_admission_limits(
+        "test-model",
+        crate::AdmissionLimits {
+            max_num_queued_reqs: Some(0),
+            max_num_queued_tokens: None,
+        },
+        Arc::new(FakeChatBackend::new()),
+        |state| state,
+        |_dealer, _push| boxed_test_future(async {}),
+    )
+    .await;
+    let mut app = build_router(state);
 
     let mut results = Vec::new();
     for (uri, body) in [
