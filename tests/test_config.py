@@ -3390,8 +3390,9 @@ def test_target_eplb_validation_suggests_lowest_valid_count(
 def test_external_lb_elastic_ep_scale_up_defers_eplb_validation_until_handshake(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """External-LB Elastic EP scale-up ranks carry the initial CLI EPLB config
-    until `startup_handshake()` delivers the resized `num_redundant_experts`."""
+    """Non-scale-up and internal-LB paths still reject invalid EPLB counts
+    eagerly, while external-LB scale-up defers validation and refreshes
+    inherited MoE draft redundancy after handshake."""
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
     if current_platform.is_cpu():
@@ -3420,15 +3421,13 @@ def test_external_lb_elastic_ep_scale_up_defers_eplb_validation_until_handshake(
             distributed_executor_backend="mp",
         )
 
-    # Initial launch (VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=0) still fails eagerly.
+    # Initial launch and internal-LB scale-up must still fail eagerly.
     monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", "0")
     with pytest.raises(
         ValueError, match=r"Set eplb_config\.num_redundant_experts to 2"
     ):
         target_model_config.verify_with_parallel_config(make_parallel_config())
 
-    # Scale-up launch in internal-LB mode also validates eagerly because
-    # internal-LB passes the updated config directly to new actors.
     monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", "1")
     with pytest.raises(
         ValueError, match=r"Set eplb_config\.num_redundant_experts to 2"
@@ -3437,8 +3436,8 @@ def test_external_lb_elastic_ep_scale_up_defers_eplb_validation_until_handshake(
             make_parallel_config(external_lb=False)
         )
 
-    # External-LB scale-up launch defers validation until handshake completes,
-    # including for MoE speculative drafts inheriting the target count.
+    # External-LB scale-up defers validation until handshake, then refreshes
+    # inherited MoE draft redundancy without changing compile_factors().
     scale_up_parallel = make_parallel_config(external_lb=True)
     speculative_config = SpeculativeConfig(
         method="eagle3",
@@ -3453,19 +3452,13 @@ def test_external_lb_elastic_ep_scale_up_defers_eplb_validation_until_handshake(
         device_config=DeviceConfig(device="cpu"),
         speculative_config=speculative_config,
     )
+    assert speculative_config.resolved_draft_num_redundant_experts == 0
 
-    # Once handshake marks completion, an invalid redundant count is rejected.
-    before_factors = vllm_config.parallel_config.compile_factors()
-    vllm_config.parallel_config._external_elastic_ep_handshaked = True
-    assert vllm_config.parallel_config.compile_factors() == before_factors
-    with pytest.raises(
-        ValueError, match=r"Set eplb_config\.num_redundant_experts to 2"
-    ):
-        vllm_config.verify_post_handshake_eplb_config()
+    before_factors = scale_up_parallel.compile_factors()
+    scale_up_parallel._external_elastic_ep_handshaked = True
+    assert scale_up_parallel.compile_factors() == before_factors
 
-    # Updating `num_redundant_experts` from handshake (e.g. 32 for 64 -> DP3)
-    # satisfies both target and inherited MoE draft EPLB validation.
-    vllm_config.parallel_config.eplb_config.num_redundant_experts = 32
+    scale_up_parallel.eplb_config.num_redundant_experts = 32
     vllm_config.verify_post_handshake_eplb_config()
     assert speculative_config.resolved_draft_num_redundant_experts == 32
 

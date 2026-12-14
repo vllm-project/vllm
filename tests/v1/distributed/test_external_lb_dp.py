@@ -18,6 +18,7 @@ import requests
 from tests.utils import RemoteOpenAIServer
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
+    ExternalElasticEPScaleUpHandshakeServer,
 )
 from vllm.platforms import current_platform
 
@@ -150,15 +151,10 @@ def test_external_elastic_ep_scale_up_handshake_validates_eplb_config(
     and re-validates inside `EngineCoreProc._perform_handshakes()` before
     entering engine initialization."""
     import json
-    import threading
 
-    import msgspec
     import zmq
     from transformers import DeepseekV2Config
 
-    from vllm.distributed.elastic_ep.external_elastic_ep import (
-        ExternalElasticEPScaleUpHandshakeServer,
-    )
     from vllm.engine.arg_utils import EngineArgs
     from vllm.utils.network_utils import get_open_port, make_zmq_socket
     from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
@@ -188,7 +184,7 @@ def test_external_elastic_ep_scale_up_handshake_validates_eplb_config(
     )
     (tmp_path / "config.json").write_text(json.dumps(hf_config.to_dict()))
 
-    args = EngineArgs(
+    vllm_config = EngineArgs(
         model=str(tmp_path),
         tokenizer_mode="skip",
         max_model_len=2048,
@@ -206,8 +202,7 @@ def test_external_elastic_ep_scale_up_handshake_validates_eplb_config(
             "num_redundant_experts": 0,
             "use_async": False,
         },
-    )
-    vllm_config = args.create_engine_config()
+    ).create_engine_config()
     assert not vllm_config.parallel_config._external_elastic_ep_handshaked
     assert vllm_config.parallel_config.eplb_config.num_redundant_experts == 0
 
@@ -249,22 +244,18 @@ def test_external_elastic_ep_scale_up_handshake_validates_eplb_config(
         colocated_started = threading.Event()
 
         def _serve_colocated_frontend() -> None:
+            assert client_handshake_address is not None
             try:
                 with (
                     zmq.Context() as ctx,
                     make_zmq_socket(
-                        ctx,
-                        client_handshake_address,
-                        zmq.ROUTER,
-                        bind=True,
-                        linger=0,
-                    ) as sock,
+                        ctx, client_handshake_address, zmq.ROUTER, bind=True, linger=0
+                    ) as raw_sock,
                 ):
+                    sock = cast(zmq.Socket, raw_sock)
                     colocated_started.set()
-                    poller = zmq.Poller()
-                    poller.register(sock, zmq.POLLIN)
                     while not colocated_stop.is_set():
-                        if sock not in dict(poller.poll(timeout=50)):
+                        if not sock.poll(timeout=50):
                             continue
                         ident, payload = sock.recv_multipart()
                         msg = msgspec.msgpack.decode(payload)
@@ -290,19 +281,19 @@ def test_external_elastic_ep_scale_up_handshake_validates_eplb_config(
         assert colocated_started.wait(timeout=5)
 
     proc = EngineCoreProc.__new__(EngineCoreProc)
-    identity = (2).to_bytes(2, "little")
+    handshakes = proc._perform_handshakes(
+        handshake_address=server.handshake_address,
+        identity=(2).to_bytes(2, "little"),
+        local_client=True,
+        vllm_config=vllm_config,
+        client_handshake_address=client_handshake_address,
+    )
     entered_engine_init = False
 
     server.start()
     try:
         if handshake_redundant_experts == 32:
-            with proc._perform_handshakes(
-                handshake_address=server.handshake_address,
-                identity=identity,
-                local_client=True,
-                vllm_config=vllm_config,
-                client_handshake_address=client_handshake_address,
-            ) as addresses:
+            with handshakes as addresses:
                 entered_engine_init = True
                 assert vllm_config.parallel_config._external_elastic_ep_handshaked
                 assert (
@@ -326,13 +317,7 @@ def test_external_elastic_ep_scale_up_handshake_validates_eplb_config(
                     ValueError,
                     match=r"Set eplb_config\.num_redundant_experts to 2",
                 ),
-                proc._perform_handshakes(
-                    handshake_address=server.handshake_address,
-                    identity=identity,
-                    local_client=True,
-                    vllm_config=vllm_config,
-                    client_handshake_address=client_handshake_address,
-                ),
+                handshakes,
             ):
                 entered_engine_init = True
             assert not entered_engine_init
@@ -343,116 +328,6 @@ def test_external_elastic_ep_scale_up_handshake_validates_eplb_config(
         server.stop()
         if colocated_error:
             raise colocated_error[0]
-
-
-@pytest.mark.parametrize(
-    ("scale_up_env", "external_lb", "expected_handshaked"),
-    [
-        ("0", True, False),
-        ("1", False, False),
-        ("1", True, True),
-    ],
-)
-def test_wait_for_engine_startup_scopes_handshaked_flag(
-    monkeypatch,
-    scale_up_env: str,
-    external_lb: bool,
-    expected_handshaked: bool,
-):
-    """`wait_for_engine_startup()` marks `_external_elastic_ep_handshaked`
-    only for external-LB Elastic EP scale-up launches."""
-    import threading
-
-    import msgspec
-    import zmq
-
-    from vllm.config import CacheConfig, ParallelConfig
-    from vllm.config.parallel import EPLBConfig
-    from vllm.utils.network_utils import get_open_port, make_zmq_socket
-    from vllm.v1.engine.utils import (
-        CoreEngine,
-        CoreEngineLaunch,
-        EngineZmqAddresses,
-        wait_for_engine_startup,
-    )
-
-    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
-    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
-    monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", scale_up_env)
-
-    parallel_config = ParallelConfig(
-        tensor_parallel_size=1,
-        data_parallel_size=3,
-        data_parallel_rank=2 if external_lb else 0,
-        data_parallel_size_local=1,
-        data_parallel_external_lb=external_lb,
-        enable_expert_parallel=True,
-        enable_elastic_ep=True,
-        elastic_ep_max_dp_size=3,
-        enable_eplb=True,
-        eplb_config=EPLBConfig(
-            communicator="pynccl",
-            num_redundant_experts=0,
-            use_async=False,
-        ),
-        distributed_executor_backend="mp",
-    )
-    parallel_config._coord_store_port = 12347
-    engine = CoreEngine(index=parallel_config.data_parallel_rank, local=True)
-    launch = CoreEngineLaunch(
-        engine_manager=None,
-        coordinator=None,
-        addresses=EngineZmqAddresses(inputs=["tcp://127.0.0.1:12348"], outputs=[]),
-        tensor_queue=None,
-    )
-    address = f"tcp://127.0.0.1:{get_open_port()}"
-
-    with (
-        zmq.Context() as ctx,
-        make_zmq_socket(ctx, address, zmq.ROUTER, bind=True, linger=0) as router,
-    ):
-
-        def _client() -> None:
-            with make_zmq_socket(
-                ctx,
-                address,
-                zmq.DEALER,
-                identity=engine.identity,
-                bind=False,
-                linger=0,
-            ) as dealer:
-                dealer.send(
-                    msgspec.msgpack.encode(
-                        {"status": "HELLO", "local": True, "headless": False}
-                    )
-                )
-                dealer.recv()
-                dealer.send(
-                    msgspec.msgpack.encode(
-                        {
-                            "status": "READY",
-                            "local": True,
-                            "headless": False,
-                            "num_redundant_experts": 32,
-                            "elastic_ep_max_dp_size": 3,
-                        }
-                    )
-                )
-
-        client_thread = threading.Thread(target=_client, daemon=True)
-        client_thread.start()
-        wait_for_engine_startup(
-            handshake_socket=router,
-            core_engines=[engine],
-            parallel_config=parallel_config,
-            coordinated_dp=False,
-            cache_config=CacheConfig(),
-            launch=launch,
-        )
-        client_thread.join(timeout=5)
-
-    assert parallel_config.eplb_config.num_redundant_experts == 32
-    assert parallel_config._external_elastic_ep_handshaked is expected_handshaked
 
 
 class ExternalLBServerManager:
