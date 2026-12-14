@@ -42,6 +42,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
+    kFp8StaticTensorSym,
     kInt4Static,
     kInt8DynamicTokenSym,
     kInt8StaticChannelSym,
@@ -49,7 +50,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import CpuArchEnum, current_platform
-from vllm.utils.math_utils import round_up
+from vllm.utils.math_utils import cdiv, round_up
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -61,6 +62,7 @@ _CPU_ACT_METHODS = {
     MoEActivation.GELU: CPUActMethod.GELU_AND_MUL,
     MoEActivation.GELU_TANH: CPUActMethod.GELU_TANH_AND_MUL,
     MoEActivation.SWIGLUOAI: CPUActMethod.SWIGLU,
+    MoEActivation.RELU2_NO_MUL: CPUActMethod.RELU2_NO_MUL,
 }
 
 # ===========================================================================
@@ -460,8 +462,27 @@ def prepare_fp8_moe_layer_for_cpu(
     return packed_w13, packed_w2
 
 
+_CPU_FP8_MOE_BLOCK = 128
+
+
+def _expand_fp8_tensor_scale(scale: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Per-expert scales `[E]` as the `[E, N / 128, K / 128]` block grid the
+    kernel reads."""
+    num_experts, n, k = w.shape
+    return (
+        scale.to(torch.float32)
+        .reshape(num_experts, 1, 1)
+        .expand(
+            num_experts,
+            cdiv(n, _CPU_FP8_MOE_BLOCK),
+            cdiv(k, _CPU_FP8_MOE_BLOCK),
+        )
+        .contiguous()
+    )
+
+
 class CPUExpertsFp8(mk.FusedMoEExpertsModular):
-    """CPU FP8 W8A16 block-quantized modular MoE experts."""
+    """CPU FP8 W8A16 modular MoE experts, block- or per-tensor-quantized."""
 
     @staticmethod
     def prepare_fp8_weights(
@@ -473,6 +494,9 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
         w13_input_scale: torch.Tensor | None,
         w2_input_scale: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if w13_scale.dim() == 1:
+            w13_scale = _expand_fp8_tensor_scale(w13_scale, w13)
+            w2_scale = _expand_fp8_tensor_scale(w2_scale, w2)
         w13, w2 = prepare_fp8_moe_layer_for_cpu(w13, w2)
         return w13, w2, w13_scale, w2_scale
 
@@ -504,7 +528,7 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
-        return False
+        return True
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
@@ -513,6 +537,7 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
             MoEActivation.SILU,
             MoEActivation.GELU,
             MoEActivation.GELU_TANH,
+            MoEActivation.RELU2_NO_MUL,
         )
 
     @staticmethod
@@ -535,6 +560,7 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
     ) -> bool:
         SUPPORTED_W_A = [
             (kFp8Static128BlockSym, None),
+            (kFp8StaticTensorSym, None),
         ]
         return (weight_key, activation_key) in SUPPORTED_W_A
 
@@ -603,15 +629,14 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
             raise NotImplementedError(
                 "CPUExpertsFp8 does not support apply_router_weight_on_input=True."
             )
-        block_shape = (
-            list(self.quant_config.block_shape)
-            if self.quant_config.block_shape
-            else (
-                [self.quant_config._w1.shape.row, self.quant_config._w1.shape.col]
-                if self.quant_config._w1.shape is not None
-                else None
-            )
-        )
+        w1_shape = self.quant_config._w1.shape
+        if self.quant_config.block_shape:
+            block_shape = list(self.quant_config.block_shape)
+        elif w1_shape is not None and w1_shape.row > 0:
+            block_shape = [w1_shape.row, w1_shape.col]
+        else:
+            # Per-tensor scales, expanded to this grid in prepare_fp8_weights.
+            block_shape = [_CPU_FP8_MOE_BLOCK, _CPU_FP8_MOE_BLOCK]
 
         fused_experts_cpu(
             output,

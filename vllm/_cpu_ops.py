@@ -452,6 +452,7 @@ class CPUActMethod(IntEnum):
     SWIGLU = 1
     GELU_AND_MUL = 2
     GELU_TANH_AND_MUL = 3
+    RELU2_NO_MUL = 4
 
 
 class CPUQuantMethod(IntEnum):
