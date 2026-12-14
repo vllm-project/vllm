@@ -89,8 +89,6 @@ def _is_local_resource_error(exc: BaseException) -> bool:
 
 def _unreachable_reason(exc: Exception) -> str:
     """Describe an unreachable media host without echoing hosts or addresses."""
-    if _is_dns_error(exc):
-        return "Could not resolve host"
     if isinstance(exc, aiohttp.ClientResponseError):
         return f"HTTP {exc.status} error"
     if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
