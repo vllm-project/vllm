@@ -2423,8 +2423,6 @@ class EngineArgs:
 
         if per_layer := cache_config.get_kv_cache_dtype_per_layer():
             num_layers = model_config.get_total_num_hidden_layers()
-            if not model_config.use_mla:
-                raise ValueError("kv_cache_dtype_per_layer requires an MLA model.")
             if bad := [i for i in per_layer if i >= num_layers]:
                 raise ValueError(
                     f"kv_cache_dtype_per_layer layer indices {bad} are out of "
