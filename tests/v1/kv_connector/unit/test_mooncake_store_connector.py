@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import zmq
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     circular_buffer_layer,
@@ -943,6 +944,21 @@ def _make_lookup_client(extra_config=None):
     return client, make_socket.return_value
 
 
+@pytest.mark.parametrize("reply_ready", [True, False])
+def test_lookup_waits_for_current_reply_after_stale_reply(reply_ready):
+    client, sock = _make_lookup_client()
+    # REQ_CORRELATE drops the stale reply in recv(), after POLLIN.
+    sock.poll.side_effect = [zmq.POLLOUT, zmq.POLLIN, zmq.POLLIN if reply_ready else 0]
+    sock.recv.side_effect = [zmq.Again(), (32).to_bytes(4, "big")]
+    try:
+        result = client.lookup("req", 48, [])
+        assert result is not None
+        assert result.hit_length == (32 if reply_ready else 0)
+        assert sock.send_multipart.call_count == 1
+    finally:
+        client.close()
+
+
 @pytest.mark.parametrize("limit", [None, 0, 1])
 def test_lookup_prefetch_cap_bounds_in_flight_prefetches(limit):
     client, sock = _make_lookup_client(
@@ -1148,10 +1164,9 @@ def test_get_num_new_matched_tokens_async_defers_then_reports():
     mock_client = mock_client_cls.return_value
 
     block_size = sched._block_size
-    request = MagicMock()
-    request.request_id = "r1"
-    request.num_tokens = 4 * block_size
-    request.block_hashes = []
+    request = Request(
+        "r1", list(range(4 * block_size)), SamplingParams(max_tokens=1), None
+    )
 
     # Lookup not ready -> defer.
     mock_client.lookup.return_value = None
