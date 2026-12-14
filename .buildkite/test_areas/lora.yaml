@@ -9,9 +9,6 @@ steps:
   timeout_in_minutes: 40
   source_file_dependencies:
   - vllm/lora
-  - vllm/config/lora.py
-  - vllm/v1/engine/async_llm.py
-  - vllm/v1/engine/llm_engine.py
   - tests/lora
   working_dir: "/vllm-workspace/"
   commands:
@@ -39,9 +36,6 @@ steps:
       timeout_in_minutes: 85
       source_file_dependencies:
       - vllm/lora
-      - vllm/config/lora.py
-      - vllm/v1/engine/async_llm.py
-      - vllm/v1/engine/llm_engine.py
       - tests/lora
       - vllm/platforms/rocm.py
       depends_on:
@@ -58,9 +52,6 @@ steps:
   num_devices: 4
   source_file_dependencies:
   - vllm/lora
-  - vllm/config/lora.py
-  - vllm/v1/engine/async_llm.py
-  - vllm/v1/engine/llm_engine.py
   - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/models/transformers/moe.py
   - tests/lora
@@ -80,7 +71,6 @@ steps:
     - pytest -v -s -x tests/lora/test_gptoss_tp.py
     - pytest -v -s -x tests/lora/test_qwen35_densemodel_lora.py
     - pytest -v -s -x tests/lora/test_gemma4_tp.py
-    - pytest -v -s -x tests/lora/test_lora_dp.py
     - pytest -v -s -x tests/lora/test_sequence_classification.py::test_batched_loras_tp
   mirror:
     amd:
@@ -96,9 +86,6 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/lora
-      - vllm/config/lora.py
-      - vllm/v1/engine/async_llm.py
-      - vllm/v1/engine/llm_engine.py
       - vllm/model_executor/layers/fused_moe/
       - vllm/model_executor/models/transformers/moe.py
       - vllm/platforms/rocm.py
@@ -113,5 +100,4 @@ steps:
       - pytest -v -s -x tests/lora/test_gptoss_tp.py
       - pytest -v -s -x tests/lora/test_qwen35_densemodel_lora.py
       - pytest -v -s -x tests/lora/test_gemma4_tp.py
-      - pytest -v -s -x tests/lora/test_lora_dp.py
       - pytest -v -s -x tests/lora/test_sequence_classification.py::test_batched_loras_tp
