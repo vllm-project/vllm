@@ -1101,13 +1101,15 @@ async def benchmark(
         # The main session's pool is capped at max_concurrency, so probes use
         # their own connection.
         async with make_session(1) as probe_session:
+            loop = asyncio.get_running_loop()
             while not probe_stop.is_set():
+                next_start = loop.time() + interval
                 probe_outputs.append(
                     await request_func(
                         request_func_input=probe_input, session=probe_session
                     )
                 )
-                await asyncio.sleep(interval)
+                await asyncio.sleep(max(0.0, next_start - loop.time()))
 
     probe_task: asyncio.Task | None = None
     if probe_request_rate > 0:
