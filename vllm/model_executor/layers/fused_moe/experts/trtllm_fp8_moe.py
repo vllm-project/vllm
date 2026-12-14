@@ -140,10 +140,15 @@ class TrtLlmFp8ExpertsBase:
                 "parameters only for block-scaled weights with a SwiGLU "
                 f"activation, but got {weight_key} and {moe_config.activation}"
             )
-        if moe_config.num_experts > 2048:
+        num_experts = (
+            moe_config.num_logical_experts
+            if cls.is_monolithic()
+            else moe_config.num_experts
+        )
+        if num_experts > 2048:
             return False, (
                 "FlashInfer TRTLLM routing supports at most 2048 experts, "
-                f"but got {moe_config.num_experts}"
+                f"but got {num_experts}"
             )
         return True, None
 
@@ -390,7 +395,12 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
 class TrtLlmFp8ExpertsMonolithic(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsMonolithic):
     """Fp8 TRTLLM-Gen MoE kernels. Supports monolithic interface."""
 
-    def supports_routing_replay_capture(self) -> bool:
+    @staticmethod
+    def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
+        return True
+
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
         return True
 
     def __init__(
