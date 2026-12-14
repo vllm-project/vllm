@@ -244,6 +244,9 @@ class ModelOptQuantConfigBase(QuantizationConfig):
         super().__init__()
         self.exclude_modules: list[str] = exclude_modules
 
+    def _is_directly_quantized(self, prefix: str) -> bool:
+        return False
+
     def is_layer_excluded(self, prefix: str) -> bool:
         """Check if a layer should be excluded from quantization.
 
@@ -266,7 +269,9 @@ class ModelOptQuantConfigBase(QuantizationConfig):
         if shards:
             if all(self.is_layer_excluded(shard) for shard in shards):
                 return True
-            if all(self.get_linear_format(shard) is None for shard in shards):
+            if not self._is_directly_quantized(prefix) and all(
+                self.get_linear_format(shard) is None for shard in shards
+            ):
                 return self._matches_exclude_modules(prefix)
 
         # Exact names must cover all shards of a fused layer or none.
@@ -2294,6 +2299,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             mxfp8_config=mxfp8_config,
         )
 
+    def _is_directly_quantized(self, prefix: str) -> bool:
+        return any(
+            candidate in self.quantized_layers
+            for candidate in self._quantized_layer_prefix_candidates(prefix)
+        )
+
     def get_linear_format(self, prefix: str) -> Hashable:
         """The layer's `quantized_layers` entry; None for unquantized layers."""
         if self.is_layer_excluded(prefix):
@@ -2301,7 +2312,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         for candidate in self._quantized_layer_prefix_candidates(prefix):
             if candidate in self.quantized_layers:
                 info = self.quantized_layers[candidate]
-                return tuple(sorted((key, str(value)) for key, value in info.items()))
+                return tuple(
+                    sorted(
+                        (key, value.upper() if isinstance(value, str) else str(value))
+                        for key, value in info.items()
+                    )
+                )
         return None
 
     def _resolve_quant_algo(self, prefix: str) -> str | None:

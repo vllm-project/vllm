@@ -2250,6 +2250,14 @@ def test_modelopt_fused_layer_exclusions(exclude_modules, excluded):
         assert config.is_layer_excluded(QKV) is excluded
 
 
+def test_directly_quantized_qkv_rejects_partial_exclusion():
+    config = _mixed_precision_config({QKV: {"quant_algo": "NVFP4"}})
+    config.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+    config.exclude_modules = ["model.layers.0.self_attn.q_proj"]
+    with pytest.raises(ValueError, match="some but not all shards"):
+        config.is_layer_excluded(QKV)
+
+
 def test_modelopt_mixed_precision_group_of_excluded_and_absent_slices():
     # Layer 1 excludes z_proj and leaves x_proj out of quantized_layers, so its
     # z_x_proj (registered by layer 0, which quantizes both) stays unquantized.
