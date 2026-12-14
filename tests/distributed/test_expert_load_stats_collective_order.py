@@ -23,7 +23,7 @@ from vllm.distributed import (
     get_pcp_group,
     get_tp_group,
 )
-from vllm.distributed.expert_load import ExpertLoadLayer
+from vllm.distributed.expert_load import ExpertLoadLayer, ExpertLoadState
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     init_distributed_environment,
@@ -470,13 +470,16 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
                     expert_load_sp_size=world_size,
                     prefix="model.layers.3.moe.experts",
                 )
-            native_load_buffer = torch.zeros((1, 4), dtype=torch.int32, device=device)
+            native_load_owner = ExpertLoadState(device, history_size=0)
+            native_load_state = native_load_owner.add_model(1, 4)
+            native_load_buffer = native_load_state.current_buffer
             native_experts.set_eplb_state(
                 0,
                 native_load_buffer,
                 torch.arange(4, device=device).view(1, 4, 1),
                 torch.ones((1, 4), dtype=torch.int64, device=device),
             )
+            native_experts.eplb_state.expert_load_state = native_load_state
             native_stats = ExpertLoadStats.create(
                 native_config,
                 torch.nn.ModuleList([native_experts]),

@@ -378,7 +378,11 @@ def test_compatibility_and_explicit_modes_share_stats_reporting(caplog_vllm):
         finish_eplb_step(runner)
         stats.close()
 
-    lines = [record.getMessage() for record in caplog_vllm.records]
+    lines = [
+        record.getMessage()
+        for record in caplog_vllm.records
+        if record.getMessage().startswith("Expert balancedness")
+    ]
     assert lines == [
         (
             "Expert balancedness [target:unknown] step=0 "
@@ -3210,6 +3214,8 @@ def test_reports_reduce_once_per_distinct_ep_group(monkeypatch, defer_report):
         return SimpleNamespace(
             config=ExpertLoadStatsConfig(enabled=True),
             report_snapshot=snapshot,
+            _report_snapshot=snapshot,
+            report_collective=None,
             pending_report=report,
             ep_group=ep_group,
             device=torch.device("cpu"),
@@ -3622,7 +3628,14 @@ def test_expert_load_counter_warmup_uses_routed_ids(monkeypatch):
     valid_tokens = torch.zeros((), dtype=torch.int32)
     enabled = torch.tensor(False)
     layer = ExpertLoadLayer(
-        counts, valid_tokens, 0, 0, 1, False, record_enabled=enabled
+        counts,
+        valid_tokens,
+        0,
+        0,
+        1,
+        False,
+        record_enabled=enabled,
+        recording_enabled=False,
     )
     ids = torch.zeros((4, 7), dtype=torch.int32)[:, :5]
 

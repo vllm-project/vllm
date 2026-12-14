@@ -361,15 +361,17 @@ def test_elastic_eplb_reconfigure_preserves_policy_history(monkeypatch):
     )
     model_state.expert_load_state = load_state
     map_metadata = ExpertLoadStatsMetadata(snapshot_capacity=3)
+    model_config = _EplbTestModelConfig("elastic")
+    model_key = hash_config_cached(model_config)
     map_metadata.register_model(
-        "elastic",
+        model_key,
         [[0, 1, 2, 3], [3, 2, 1, 0]],
         ep_size=2,
         local_slots=2,
         num_layers=num_layers,
         num_physical_experts=old_size,
     )
-    map_metadata_model = map_metadata.get_model("elastic")
+    map_metadata_model = map_metadata.get_model(model_key)
     assert map_metadata_model is not None
     map_metadata_model.map_generations[:] = [2, 3]
 
@@ -397,12 +399,11 @@ def test_elastic_eplb_reconfigure_preserves_policy_history(monkeypatch):
     state.expert_load_state.history_step = 2
     assert state.expert_load_state.history_size == history_size
     assert state.expert_load_state.policy_eligibility is not None
-    model_config = _EplbTestModelConfig("elastic")
     state.model_states[hash_config_cached(model_config)] = model_state
     monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: _EplbTestGroup())
 
     state.reconfigure_physical_expert_slots(model_config, new_size)
-    map_metadata_model = map_metadata.get_model("elastic")
+    map_metadata_model = map_metadata.get_model(model_key)
     assert map_metadata_model is not None
 
     assert model_state.expert_load_state.current.shape == (num_layers, new_size)
