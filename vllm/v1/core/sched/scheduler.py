@@ -551,7 +551,7 @@ class Scheduler(SchedulerInterface):
         self._aborted_kv_loads: set[str] = set()
         # Requests with an async KV load in progress or blocks held for a send.
         # Workers poll for finished transfers while it is non-empty.
-        self._kv_transfer_req_ids = self.kv_cache_manager.kv_transfer_req_ids
+        self._kv_transfer_req_ids = self.kv_cache_manager.block_pool.kv_transfer_req_ids
 
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int

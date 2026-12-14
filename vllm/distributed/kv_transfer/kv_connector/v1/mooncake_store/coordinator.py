@@ -16,8 +16,8 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_dcp_kv_block_size,
 )
 from vllm.v1.core.prefix_cache_lookup import (
-    find_common_state_hit,
-    find_full_attention_hit,
+    find_group_cache_hit,
+    match_limited_context_groups,
     split_lookup_groups,
 )
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
@@ -117,7 +117,7 @@ class MooncakeStoreCoordinator:
             g._replace(manager_config=_coverage_config(g.manager_config))
             for g in prefix_lookup_groups(self.kv_cache_groups)
         ]
-        self.full_attention_groups, self.state_groups = split_lookup_groups(
+        self.full_context_groups, self.limited_context_groups = split_lookup_groups(
             self.attention_groups
         )
 
@@ -171,19 +171,24 @@ class MooncakeStoreCoordinator:
         pool = cast(BlockPool, cached_block_pool)
         alignment = self.cache_hit_alignment_tokens
         hit_length = max_length
-        for group in self.full_attention_groups:
-            _, hit_length = find_full_attention_hit(
+        for group in self.full_context_groups:
+            _, hit_length = find_group_cache_hit(
                 group, pool, block_hashes, hit_length, alignment
             )
 
         masks: list[list[bool]] = [[] for _ in self.kv_cache_groups]
-        if self.state_groups:
-            blocks, hit_length, _ = find_common_state_hit(
-                self.state_groups, pool, block_hashes, hit_length, alignment, max_length
+        if self.limited_context_groups:
+            blocks, hit_length, _ = match_limited_context_groups(
+                self.limited_context_groups,
+                pool,
+                block_hashes,
+                hit_length,
+                alignment,
+                max_length,
             )
-            for i, row in blocks.items():
-                masks[i] = [block is not pool.null_block for block in row]
-        for group in self.full_attention_groups:
+            for i, group_blocks in blocks.items():
+                masks[i] = [block is not pool.null_block for block in group_blocks]
+        for group in self.full_context_groups:
             for i in group.group_ids:
                 masks[i] = [True] * cdiv(hit_length, group.block_size)
         return tuple(masks), hit_length

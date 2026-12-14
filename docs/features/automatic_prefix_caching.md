@@ -39,11 +39,11 @@ A follow-up turn can resume there only if every group has the state it needs, in
 
 ### Checkpoint eviction
 
-Prefill checkpoints and the final decode checkpoint follow least recently used (LRU) order. When a request saves a newer decode checkpoint, its previous decode checkpoint moves to the front of the eviction queue unless another request has reused it. For example, if a request prefills 48 tokens and saves decode checkpoints at 64 and 80, only the checkpoint at 64 gets early eviction priority.
+The queue evicts from the front. New checkpoints and admitted hits go to the back. A hit refreshes only the matched checkpoint.
 
-Branch points are protected while multiple continuations share them. If only checkpoints of running requests remain, vLLM first reclaims their idle states, then those of the nearest branch points, whose continuations keep the shared history.
+For hybrid models, adding a checkpoint moves its parent to the front if the parent lies beyond the current prompt. For example, after a 48-token prompt, saving token 80 moves the previous decode checkpoint at 64 to the front. A subsequent hit at 64 moves it back. Branch points stay out of the queue while they have multiple children.
 
-vLLM uses free blocks before evicting cached prefixes. When it retires a checkpoint, blocks needed by other checkpoints remain available for reuse. Under pressure, it can also release a previous decode state retained for a future turn once the running request and any transfers no longer need it. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
+vLLM uses free blocks first. Under pressure, it retires checkpoints in queue order until enough blocks are free. A checkpoint may release no blocks if other checkpoints, requests or transfers still need them. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
 
 ### FlashInfer ReplaySSM
 

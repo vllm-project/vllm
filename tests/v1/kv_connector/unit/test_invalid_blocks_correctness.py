@@ -228,9 +228,6 @@ def test_sync_fail_invalid_blocks_evicted(
     manager = fail_scheduler.kv_cache_manager
     block = manager.block_pool.blocks[invalid_block_id]
     assert block.block_hash is not None
-    cache = manager.block_pool.checkpoint_cache
-    # The sync load has a hash, but has not completed a checkpoint yet.
-    assert not cache.nodes
     assert block.cache_ref_cnt == 0
 
     # report invalid blocks - request should fail
@@ -286,8 +283,6 @@ def test_sync_fail_invalid_blocks_evicted(
         manager.get_computed_blocks(request)[1]
         == invalid_block_idx * fail_scheduler.block_size
     )
-    # The valid prefix is still available by hash after the failed load.
-    assert not cache.nodes
 
     # Verify connector prefix cache stats:
     # - queries = num_prompt_tokens (total tokens not in local cache)

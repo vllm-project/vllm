@@ -922,6 +922,21 @@ class PrefixLookupGroup(NamedTuple):
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
         return self.manager_config.manager_cls
 
+    def get_required_context_block_range(
+        self, hit_length: int, num_request_tokens: int
+    ) -> tuple[int, int]:
+        """Return the half-open block range needed to resume at this prefix."""
+        context_tokens = self.manager_cls.get_num_required_context_tokens(
+            self.manager_config.params, hit_length, num_request_tokens
+        )
+        end = cdiv(hit_length, self.block_size)
+        start = (
+            max(0, hit_length - context_tokens) // self.block_size
+            if context_tokens
+            else end
+        )
+        return start, end
+
 
 def prefix_lookup_groups(
     groups: Sequence[KVCacheGroup],

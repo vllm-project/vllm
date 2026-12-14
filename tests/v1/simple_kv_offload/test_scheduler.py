@@ -27,6 +27,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.kv_events import KVEventsConfig
+from vllm.distributed.kv_transfer.kv_connector.utils import get_offload_candidates
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector,
@@ -1052,17 +1053,8 @@ def _flush_old_blocks_to_lru_head(
     gpu_pool: BlockPool,
     num_filler_blocks: int,
 ) -> list:
-    """Allocate filler blocks so that previously-freed (hashed) blocks migrate
-    to the LRU head of the free queue.  Returns the filler blocks (caller must
-    free them later to restore pool capacity).
-
-    In a real engine the same thing happens naturally: after one request
-    finishes and frees its blocks, subsequent requests allocate from the LRU
-    head, consuming the unhashed blocks and leaving the old hashed blocks at
-    the front of the queue.
-    """
-    fillers = gpu_pool.get_new_blocks(num_filler_blocks)
-    return fillers
+    """Consume empty blocks to bring the cached blocks closer to eviction."""
+    return gpu_pool.get_new_blocks(num_filler_blocks)
 
 
 @pytest.mark.cpu_test
@@ -1276,7 +1268,7 @@ def test_lazy_duplicate_store_skipped() -> None:
     num_blocks = 2
     req = make_request(num_blocks=num_blocks)
 
-    # Schedule + finish → hashed blocks in free queue
+    # Finishing leaves the hashed blocks available for eviction.
     gpu_blocks = _allocate_gpu_blocks(gpu_pool, req, num_blocks, group_id=0)
     gpu_pool.free_blocks(gpu_blocks)
 
@@ -1377,8 +1369,9 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
     target = sched._target_free
 
     req = make_request(num_blocks=target)
-    gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, target))
-    # The queue now holds target uncached blocks, then target cached ones.
+    blocks = _allocate_gpu_blocks(gpu_pool, req, target)
+    gpu_pool.free_blocks(blocks)
+    # Leave exactly target empty blocks before the first cached block.
     fillers = _flush_old_blocks_to_lru_head(
         gpu_pool, num_filler_blocks=gpu_pool.get_num_free_blocks() - 2 * target
     )
@@ -1386,6 +1379,11 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
     for _ in range(2):
         meta = sched.build_connector_meta(make_scheduler_output({}))
         assert not meta.store_gpu_blocks
+    # Copied blocks are first among cached candidates, after empty slots.
+    gpu_pool.touch(blocks[:1])
+    gpu_pool.free_blocks(blocks[:1], evict_first=True)
+    assert not get_offload_candidates(gpu_pool, target)
+    assert get_offload_candidates(gpu_pool, target + 1) == blocks[:1]
     gpu_pool.free_blocks(fillers)
 
 
@@ -1689,9 +1687,7 @@ def test_cpu_prefix_refresh_waits_for_final_flush() -> None:
 
 @pytest.mark.parametrize("via", ["load", "lookup"])
 def test_cpu_hit_release_requeues_tail_first(via: str) -> None:
-    """CPU blocks pinned by a hit go back to the free queue tail first, when
-    the load lands or when the lookup pin is dropped, so the eviction does not
-    take block 0 first."""
+    """After a load or a dropped lookup, evict the CPU prefix tail first."""
     fix = make_scheduler(num_cpu_blocks=5, num_gpu_blocks=16, lazy=False)
     sched = fix.scheduler
     req_a = make_request(num_blocks=4)
@@ -2437,7 +2433,7 @@ def test_reset_pending_lazy_stores() -> None:
     num_blocks = 2
     req = make_request(num_blocks=num_blocks)
 
-    # Allocate, hash, and free — blocks move to free queue with hashes
+    # Release the hashed blocks for eviction.
     gpu_blocks = _allocate_gpu_blocks(gpu_pool, req, num_blocks, group_id=0)
     gpu_pool.free_blocks(gpu_blocks)
 
@@ -3718,7 +3714,7 @@ def test_boundary_handoff_keeps_block_meta_index_parallel() -> None:
 def test_finished_eager_store_recovers_nulled_window_tail() -> None:
     """A sliding-window group nulls pages that left the window before the
     connector sees the finished request's block table, while the GPU keeps
-    them hashed in its free queue. The eager store must copy those pages, or
+    them cached. The eager store must copy those pages, or
     the CPU lookup (which needs the whole window) misses every time."""
     fix = make_scheduler(num_cpu_blocks=16, num_gpu_blocks=32, num_groups=2, lazy=False)
     sched = fix.scheduler

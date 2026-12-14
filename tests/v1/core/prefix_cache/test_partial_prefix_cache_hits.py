@@ -24,7 +24,7 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     resolve_cache_hit_alignment_tokens,
 )
-from vllm.v1.core.prefix_cache_lookup import find_full_attention_hit
+from vllm.v1.core.prefix_cache_lookup import find_group_cache_hit
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -2026,7 +2026,7 @@ def test_full_attention_keeps_proven_partial_hash_boundary():
     req = make_request("0", [0, 0, 1, 1, 2, 2, 3, 3], hash_block_size, sha256)
 
     def find():
-        return find_full_attention_hit(
+        return find_group_cache_hit(
             group,
             pool,
             req.block_hashes,
@@ -3130,8 +3130,6 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         num_prefill_checkpoint_blocks=1,
     )
     manager.coordinator.retention_interval = 0
-    mamba_manager = manager.coordinator.single_type_managers[1]
-    mamba_manager.keep_decode_resume_state = True
 
     tokens = list(range(200))
     if resume_from_hit:
@@ -3210,6 +3208,7 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         request2.append_output_token_ids([tokens[pos]])
         assert manager.allocate_slots(request2, 1) is not None
         request2.num_computed_tokens = pos + 1
+        manager.coordinator.cache_checkpoints(request2)
         manager.new_step_starts()
 
     manager.free(request2)
@@ -3236,8 +3235,6 @@ def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_
         num_prefill_checkpoint_blocks=1,
     )
     manager.coordinator.retention_interval = 0
-    mamba_manager = manager.coordinator.single_type_managers[1]
-    mamba_manager.keep_decode_resume_state = True
 
     tokens = list(range(80))
     request = make_request("resumed_2tok", tokens[:50], hash_block_size, sha256)

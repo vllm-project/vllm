@@ -97,10 +97,9 @@ def _decode_lazy_block_hash(
 class _StoreEvent:
     plan_groups: tuple[Sequence[BlockTransferPlan], ...]
     result: StoreEventResult = field(default_factory=StoreEventResult)
-    # Free-queue blocks pinned by a lazy scan.
+    # Blocks pinned by a lazy scan.
     lazy_block_ids: tuple[int, ...] = ()
-    # Those the scan found in its window, in free-queue order. The others are
-    # prefix blocks pulled in from elsewhere in the queue.
+    # Candidates in eviction order, excluding blocks added to complete a prefix.
     lazy_window_block_ids: tuple[int, ...] = ()
 
     def iter_plans(self):
@@ -911,9 +910,7 @@ class UMBPStoreConnectorScheduler:
         lazy_plans: list[BlockTransferPlan] = []
         lazy_window: tuple[int, ...] = ()
         if self.lazy_offload:
-            # Requests finishing (request_finished), admitted or preempted, or
-            # growing into new blocks are what move the eviction end of the
-            # free queue. Steps without them skip the scan.
+            # Skip steps that cannot change the eviction order.
             if (
                 scheduler_output.scheduled_new_reqs
                 or scheduler_output.preempted_req_ids
@@ -1060,15 +1057,14 @@ class UMBPStoreConnectorScheduler:
                 and expected_tail_hash not in aliases.get(block.block_id, ())
             ):
                 # Block IDs are recycled. Do not expand a prefix chain whose
-                # tail identity no longer matches the free-queue block.
+                # tail identity no longer matches the candidate.
                 del self._lazy_prefix_chains_by_block[block.block_id]
                 continue
             start = expanded_chains.get(id(chain), 0)
             if chain_index < start:
                 continue
             expanded_chains[id(chain)] = chain_index + 1
-            # Tail first, as core freed them, so completed stores return the
-            # chain to the free queue in its original eviction order.
+            # Preserve tail-first eviction order when the store completes.
             for block_id, key, group_id, block_hash in reversed(
                 chain[start : chain_index + 1]
             ):

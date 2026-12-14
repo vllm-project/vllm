@@ -34,6 +34,11 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_block_hashes,
     to_event_extra_keys,
 )
+from vllm.v1.core.prefix_cache_lookup import (
+    find_group_cache_hit,
+    match_limited_context_groups,
+)
+from vllm.v1.kv_cache_interface import PrefixLookupGroup
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -126,13 +131,6 @@ class CheckpointNode:
     first_block: list[int]
     blocks: list[list[KVCacheBlock]]
     children: set[BlockHash] = field(default_factory=set)
-    is_branch: bool = False
-    decode_request_id: str | None = None
-
-    def add_children(self, children: Iterable[BlockHash]) -> None:
-        self.children.update(children)
-        if len(self.children) > 1:
-            self.is_branch = True
 
 
 class CheckpointCache:
@@ -140,11 +138,10 @@ class CheckpointCache:
 
     def __init__(self, pool: "BlockPool") -> None:
         self.blocks = pool.blocks
+        self.pools: list[weakref.ReferenceType[BlockPool]] = []
         self.block_sizes: dict[int, int] = {}
-        self.full_attention_only = False
-        self.has_sliding_window = False
-        self.live_groups: tuple[int, ...] = ()
-        self.detached_groups: set[int] = set()
+        self.full_context_groups: list[PrefixLookupGroup] = []
+        self.limited_context_groups: list[PrefixLookupGroup] = []
         self.hash_block_size = pool.hash_block_size
         self.null_block = pool.null_block
         self.nodes: dict[BlockHash, CheckpointNode] = {}
@@ -158,7 +155,6 @@ class CheckpointCache:
         block_hashes: list[BlockHash],
         max_length: int,
         alignment: int,
-        min_length: int = 0,
     ) -> BlockHash | None:
         """Find the longest indexed prefix at an aligned token boundary."""
         if not self.nodes:
@@ -166,13 +162,15 @@ class CheckpointCache:
         max_length = min(max_length, self.max_tokens)
         end = round_down(max_length, alignment) // self.hash_block_size
         step = alignment // self.hash_block_size
-        for pos in range(end, min_length // self.hash_block_size, -step):
+        for pos in range(end, 0, -step):
             key = block_hashes[pos - 1]
             if key in self.nodes:
                 return key
         return None
 
-    def insert(self, prefix_hash: BlockHash, node: CheckpointNode) -> None:
+    def insert(
+        self, prefix_hash: BlockHash, node: CheckpointNode, num_prompt_tokens: int
+    ) -> None:
         self.nodes[prefix_hash] = node
         self.max_tokens = max(self.max_tokens, node.num_tokens)
         for block in chain.from_iterable(node.blocks):
@@ -182,81 +180,143 @@ class CheckpointCache:
         self.eviction_order[prefix_hash] = None
         if node.parent is not None:
             parent = self.nodes[node.parent]
-            parent.add_children((prefix_hash,))
-            # With full attention alone, only a leaf can free blocks.
-            if self.full_attention_only or len(parent.children) > 1:
+            parent.children.add(prefix_hash)
+            if not self.limited_context_groups or len(parent.children) > 1:
                 self.eviction_order.pop(node.parent, None)
-            elif (
-                parent.decode_request_id is not None
-                and parent.decode_request_id == node.decode_request_id
-            ):
-                # A newer decode checkpoint supersedes this request's old tail.
+            elif parent.num_tokens > num_prompt_tokens:
+                # Prefer the superseded decode checkpoint until it is reused.
                 self.eviction_order.move_to_end(node.parent, last=False)
-            parent.decode_request_id = None
 
     def touch(self, prefix_hash: BlockHash) -> None:
-        node = self.nodes.get(prefix_hash)
-        if node is None:
-            return
-        # Leave expired windows and superseded decode checkpoints in place.
-        if node.decode_request_id is not None:
-            node.decode_request_id = None
-        elif not self.live_groups and (node.children or not self.has_sliding_window):
-            path = []
-            while node.parent is not None:
-                path.append(node.parent)
-                node = self.nodes[node.parent]
-            for key in reversed(path):
-                if key in self.eviction_order:
-                    self.eviction_order.move_to_end(key)
+        """Refresh only the checkpoint at the matched boundary."""
         if prefix_hash in self.eviction_order:
             self.eviction_order.move_to_end(prefix_hash)
-
-    def finish(self, prefix_hash: BlockHash, branch_hash: BlockHash | None) -> None:
-        if branch_hash is not None and branch_hash in self.nodes:
-            branch = self.nodes[branch_hash]
-            branch.is_branch = True
-        self.touch(prefix_hash)
 
     def _inherited_block_range(
         self, node: CheckpointNode, gid: int, first_block: int
     ) -> tuple[int, int]:
-        """Return the row indices [start, end) a descendant can reuse."""
+        """Return the block indices [start, end) a descendant can reuse."""
         size = self.block_sizes[gid]
         num_full_blocks = node.num_tokens // size
         if first_block >= num_full_blocks:
             return 0, 0
-        # The row stores only a suffix, including any partial tail.
-        row_start = cdiv(node.num_tokens, size) - len(node.blocks[gid])
-        return max(0, first_block - row_start), num_full_blocks - row_start
+        # The checkpoint stores only a suffix, including any partial tail.
+        block_offset = cdiv(node.num_tokens, size) - len(node.blocks[gid])
+        return max(0, first_block - block_offset), num_full_blocks - block_offset
+
+    def _pool_for(self, group: PrefixLookupGroup) -> "BlockPool":
+        pool = self.pools[group.group_ids[0]]()
+        assert pool is not None
+        return pool
 
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
         max_length: int,
         alignment: int,
-        rows: list[list[KVCacheBlock]],
-    ) -> int:
-        """Fill the block tables and return the matched prefix length in tokens."""
-        key = self.find_checkpoint(block_hashes, max_length, alignment)
+        num_request_tokens: int,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        """Return blocks, resumable tokens and any extra shared prefix."""
+        hit = round_down(
+            min(max_length, len(block_hashes) * self.hash_block_size), alignment
+        )
+        full = self.full_context_groups
+        limited = self.limited_context_groups
+        if len(self.pools) == 1 and full:
+            group = full[0]
+            blocks, hit = find_group_cache_hit(
+                group, self._pool_for(group), block_hashes, hit, alignment
+            )
+            return blocks, hit, 0
+
+        blocks_by_group, cached = self._get_checkpoint_blocks(
+            block_hashes, hit, alignment
+        )
+        if cached == hit:
+            return tuple(blocks_by_group), hit, 0
+
+        # Each lookup narrows the next one. The first match gives the shared
+        # prefix, even if a later group must resume earlier.
+        shared = cached
+        for group in full:
+            start = cached // group.block_size
+            blocks, hit = find_group_cache_hit(
+                group,
+                self._pool_for(group),
+                block_hashes,
+                hit,
+                alignment,
+                start_block=start,
+            )
+            for gid, group_blocks in zip(group.group_ids, blocks):
+                blocks_by_group[gid][start:] = group_blocks
+            shared = max(shared, hit)
+
+        if limited and hit > cached:
+            matches, hit, first_hit = match_limited_context_groups(
+                limited,
+                self._pool_for(limited[0]),
+                block_hashes,
+                hit,
+                alignment,
+                num_request_tokens,
+                min_length=cached,
+            )
+            for gid, group_blocks in matches.items():
+                blocks_by_group[gid] = group_blocks
+            shared = max(shared, first_hit)
+
+        for group in full:
+            if not group.manager_cls.retains_longer_hit:
+                self._truncate_hit(group, blocks_by_group, block_hashes, hit)
+        extra = shared - hit if limited else 0
+        return tuple(blocks_by_group), hit, extra
+
+    def _truncate_hit(
+        self,
+        group: PrefixLookupGroup,
+        blocks_by_group: list[list[KVCacheBlock]],
+        block_hashes: list[BlockHash],
+        hit_length: int,
+    ) -> None:
+        """Trim a longer attention hit to the common checkpoint."""
+        num_blocks = cdiv(hit_length, group.block_size)
+        for gid in group.group_ids:
+            group_blocks = blocks_by_group[gid]
+            del group_blocks[num_blocks:]
+            if not hit_length % group.block_size:
+                continue
+            pool = self._pool_for(group)
+            if pool.is_block_unmaterialized(group_blocks[-1]):
+                # A same-step block cannot be copied before the forward pass.
+                key = block_hashes[hit_length // self.hash_block_size - 1]
+                cached = pool.get_cached_block(key, [gid])
+                if cached and not pool.is_block_unmaterialized(cached[0]):
+                    group_blocks[-1] = cached[0]
+
+    def _get_checkpoint_blocks(
+        self, block_hashes: list[BlockHash], end: int, alignment: int
+    ) -> tuple[list[list[KVCacheBlock]], int]:
+        blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in self.pools]
+        key = self.find_checkpoint(block_hashes, end, alignment)
         if key is None:
-            return 0
+            return blocks_by_group, 0
         node = self.nodes[key]
         for gid, size in self.block_sizes.items():
             first = node.first_block[gid]
             count = cdiv(node.num_tokens, size) - first
-            row = rows[gid]
-            row.extend(reversed(node.blocks[gid]))
+            group_blocks = blocks_by_group[gid]
+            group_blocks.extend(reversed(node.blocks[gid]))
             ancestor = node
-            while len(row) < count:
+            while len(group_blocks) < count:
                 assert ancestor.parent is not None
                 ancestor = self.nodes[ancestor.parent]
                 start, end = self._inherited_block_range(ancestor, gid, first)
-                row.extend(reversed(ancestor.blocks[gid][start:end]))
-            row.reverse()
+                group_blocks.extend(reversed(ancestor.blocks[gid][start:end]))
+            group_blocks.reverse()
             if first:
-                row[:0] = [self.null_block] * first
-        return node.num_tokens
+                group_blocks[:0] = [self.null_block] * first
+        return blocks_by_group, node.num_tokens
 
     def release(self, blocks: list[KVCacheBlock], evict_first: bool = False) -> None:
         """Queue idle blocks in caller order, ahead of any checkpoints."""
@@ -295,7 +355,8 @@ class CheckpointCache:
                 yield self.blocks[key]
                 continue
 
-            for block in self._iter_released_blocks(self.nodes[key]):
+            node = self.nodes[key]
+            for block in self._iter_released_blocks(node):
                 if not block.ref_cnt and block.cache_ref_cnt == 1:
                     seen.add(block.block_id)
                     yield block
@@ -312,60 +373,16 @@ class CheckpointCache:
                 seen.add(block.block_id)
                 yield block
 
-    def _is_live_leaf(self, node: CheckpointNode) -> bool:
-        return not node.children and all(
-            node.blocks[i] and node.blocks[i][-1].ref_cnt
-            for i in self.live_groups or self.block_sizes
-        )
-
-    def _has_idle_released_block(self, node: CheckpointNode) -> bool:
-        return any(
-            not block.ref_cnt
-            and block.cache_ref_cnt == 1
-            and block.block_hash is not None
-            for block in self._iter_released_blocks(node)
-        )
-
     def evict(self, num_blocks: int) -> list[KVCacheBlock]:
-        """Retire whole checkpoints until at least num_blocks are available."""
+        """Evict in queue order until at least num_blocks are available."""
         released: list[KVCacheBlock] = []
-        live: list[BlockHash] = []
-
-        def drain(defer_live: bool) -> None:
-            while len(released) < num_blocks and self.eviction_order:
-                key, _ = self.eviction_order.popitem(last=False)
-                if isinstance(key, int):
-                    released.append(self.blocks[key])
-                elif defer_live and self._is_live_leaf(self.nodes[key]):
-                    live.append(key)
-                else:
-                    released.extend(self._evict(key))
-
-        drain(defer_live=True)
-        # Only live leaves and their branch ancestors remain. Running requests
-        # hold most of a live leaf, so reclaim its idle state first. Draining
-        # may uncover more live leaves, which get the same treatment.
-        i = 0
-        while i < len(live) and len(released) < num_blocks:
-            key = live[i]
-            i += 1
-            if self._has_idle_released_block(self.nodes[key]):
+        while len(released) < num_blocks:
+            key, _ = self.eviction_order.popitem(last=False)
+            if isinstance(key, int):
+                released.append(self.blocks[key])
+            else:
+                # Children or active requests may still need every block.
                 released.extend(self._evict(key))
-            if i == len(live):
-                drain(defer_live=True)
-        # Then the nearest branches, which fewer continuations share, keeping
-        # the live leaves that inherit their history.
-        for key in live:
-            parent = self.nodes[key].parent if key in self.nodes else None
-            while parent is not None and len(released) < num_blocks:
-                node = self.nodes[parent]
-                if self._has_idle_released_block(node):
-                    released.extend(self._evict(parent))
-                parent = node.parent
-        for key in live:
-            if key in self.nodes:
-                self.eviction_order[key] = None
-        drain(defer_live=False)
         return released
 
     def clear(self) -> None:
@@ -384,12 +401,12 @@ class CheckpointCache:
                     if index >= node.first_block[gid]:
                         missing.setdefault(key, {})[gid] = index
             for gid, size in self.block_sizes.items():
-                row = node.blocks[gid]
-                for i, block in enumerate(row):
+                group_blocks = node.blocks[gid]
+                for i, block in enumerate(group_blocks):
                     if block.block_hash is not None:
                         continue
                     lost = missing.setdefault(key, {})
-                    index = cdiv(node.num_tokens, size) - len(row) + i
+                    index = cdiv(node.num_tokens, size) - len(group_blocks) + i
                     if index < node.num_tokens // size:
                         lost[gid] = index
 
@@ -403,15 +420,15 @@ class CheckpointCache:
         if node.parent is not None:
             parent = self.nodes[node.parent]
             parent.children.remove(prefix_hash)
-            parent.add_children(node.children)
-            if not parent.children or (
-                not self.full_attention_only and len(parent.children) == 1
-            ):
-                self.eviction_order[node.parent] = None
-                if self.full_attention_only and not parent.is_branch:
-                    self.eviction_order.move_to_end(node.parent, last=False)
-            elif len(parent.children) > 1:
+            parent.children.update(node.children)
+            if len(parent.children) > 1:
                 self.eviction_order.pop(node.parent, None)
+            elif self.limited_context_groups:
+                self.eviction_order[node.parent] = None
+            elif not parent.children:
+                # Full context can only reclaim the tail of a prefix.
+                self.eviction_order[node.parent] = None
+                self.eviction_order.move_to_end(node.parent, last=False)
 
         # The earliest child inherits the widest window, so only the other
         # children of a branch need extra references.
@@ -496,6 +513,7 @@ class BlockPool:
         # current step (via CoW or forward()) and therefore not yet materialized
         # on device before this step's forward pass starts.
         self._unmaterialized_block_ids: set[int] = set()
+        self.kv_transfer_req_ids: set[str] = set()
 
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
@@ -776,10 +794,7 @@ class BlockPool:
     ) -> None:
         if block.block_hash is None:
             block.set_block_hash(block_hash_with_group_id, num_tokens=num_tokens)
-            if (
-                block.prev_free_block is not None
-                and block.block_id not in self._reuse_watchers
-            ):
+            if block.prev_free_block is not None:
                 self.free_block_queue.remove(block)
                 self.checkpoint_cache.release([block])
         elif (
@@ -818,9 +833,9 @@ class BlockPool:
             node = self.checkpoint_cache.nodes.get(get_block_hash(key))
             if node is None:
                 continue
-            row = node.blocks[get_group_id(key)]
-            if row and row[-1] is src_block:
-                row[-1] = dst_block
+            group_blocks = node.blocks[get_group_id(key)]
+            if group_blocks and group_blocks[-1] is src_block:
+                group_blocks[-1] = dst_block
                 src_block.cache_ref_cnt -= 1
                 dst_block.cache_ref_cnt += 1
         assert not src_block.cache_ref_cnt
@@ -934,19 +949,7 @@ class BlockPool:
                     if self.metrics_collector and self.enable_caching:
                         self.metrics_collector.on_block_evicted(block)
                 elif not block.cache_ref_cnt:
-                    # A detached state can be released before the completed
-                    # forward registers its checkpoint.
-                    if (
-                        self.checkpoint_cache.detached_groups
-                        and not evict_first
-                        and block.block_hash is not None
-                        and self.is_block_unmaterialized(block)
-                        and get_group_id(block.block_hash)
-                        in self.checkpoint_cache.detached_groups
-                    ):
-                        self.checkpoint_cache.eviction_order[block.block_id] = None
-                    else:
-                        cached.append(block)
+                    cached.append(block)
 
         self.free_block_queue.prepend_n(free)
         if cached:
@@ -971,7 +974,7 @@ class BlockPool:
             self._remove_cached_block_hashes(block)
             if block.cache_ref_cnt:
                 invalidate_checkpoints = True
-            if not block.ref_cnt:
+            if not block.ref_cnt and block.prev_free_block is None:
                 if block_id in self._reuse_watchers:
                     self.checkpoint_cache.eviction_order[block_id] = None
                 else:

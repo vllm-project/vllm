@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Lazy offload: store cached blocks only once they near eviction.
 
-The scheduler scans the eviction end of the real `BlockPool` free queue, so
-these tests drive a real pool and real `Request` objects through it.
+These tests use a real `BlockPool` and real `Request` objects.
 """
 
 from types import SimpleNamespace
@@ -155,8 +154,7 @@ def _free_queue(pool: BlockPool) -> list[int]:
 
 def _take_empty_blocks(pool: BlockPool) -> None:
     """Allocate every uncached free block, as a busy engine would."""
-    empty = [block for block in get_free_blocks(pool) if block.block_hash is None]
-    pool.get_new_blocks(len(empty))
+    pool.get_new_blocks(pool.get_num_uncached_free_blocks(pool.num_gpu_blocks))
 
 
 def test_lazy_offload_defers_store_until_blocks_enter_free_queue(lazy_scheduler):

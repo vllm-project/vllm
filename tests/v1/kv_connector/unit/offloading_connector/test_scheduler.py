@@ -6382,6 +6382,9 @@ def test_async_load_fences_block_writes(
                 mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
             ),
         )
+        # We stop the producer after one chunk to force a store overlap.
+        # The full prompt would need one more state block.
+        config.scheduler_config.scheduler_reserve_full_isl = False
         prefix_tokens, producer_tokens = 8, 20
     else:
         swa_spec = (

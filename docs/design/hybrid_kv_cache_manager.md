@@ -195,7 +195,7 @@ A sliding-window lookup can search from right to left and stop at the first comp
 
 ### Hybrid models
 
-A `CheckpointNode` records a token position, its parent and children, and one row per KV cache group. Each row stores only the blocks added since the parent. The group's `first_block` index tells lookup how far back to follow the parent links.
+A `CheckpointNode` records a token position, its parent and children, and the blocks added since the parent for each KV cache group. The group's `first_block` index tells lookup how far back to follow the parent links.
 
 For example, with 16-token blocks and a two-block window, a checkpoint at 48 needs full attention from 0, window blocks from 16, and the Mamba state at 48. If the parent is at 32, the child adds just one block per group. A partial tail belongs to the child because it cannot inherit a complete block at that position.
 

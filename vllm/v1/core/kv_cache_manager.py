@@ -189,12 +189,6 @@ class KVCacheManager:
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
-        self.kv_transfer_req_ids: set[str] = set()
-        self._decode_state_managers = tuple(
-            m
-            for m in self.coordinator.single_type_managers
-            if isinstance(m, MambaManager) and m.keep_decode_resume_state
-        )
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -409,10 +403,11 @@ class KVCacheManager:
 
         """
         coordinator = self.coordinator
+        full_context_groups = self.block_pool.checkpoint_cache.full_context_groups
         if not (
-            self.kv_cache_config.has_mamba_layers
+            full_context_groups
             and isinstance(coordinator, HybridKVCacheCoordinator)
-            and coordinator.full_attention_group_id is not None
+            and self.kv_cache_config.has_mamba_layers
         ):
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
@@ -420,46 +415,19 @@ class KVCacheManager:
             return self.empty_kv_cache_blocks, 0, 0, False
 
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
-        fa_group_id = coordinator.full_attention_group_id
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
-        if any(hit > per_group_hits[fa_group_id] for hit in per_group_hits):
+        num_local = per_group_hits[full_context_groups[0].group_ids[0]]
+        if max(per_group_hits) > num_local:
             # A lagging group hit deeper than full attention means its
             # full-attention blocks were evicted; use the reconciled boundary
             # that every group agrees on.
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
-        num_local = per_group_hits[fa_group_id]
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
-
-    def _reclaim_decode_states(self, needed: int, *, admission: bool = False) -> int:
-        """Drop retained decode checkpoints before preempting running requests."""
-        # On admission, leave room for a decode step (one state per group
-        # and one more block). A running request can use the last spare.
-        reserve = len(self._decode_state_managers) + 1 if admission else 0
-        # Skip the scan when even every retained state would not suffice.
-        managers = self._decode_state_managers
-        if sum(m.num_decode_states for m in managers) < needed + reserve:
-            return 0
-        candidates: dict[str, list[MambaManager]] = {}
-        for manager in managers:
-            for request_id in manager.reclaimable_decode_states():
-                if request_id not in self.kv_transfer_req_ids:
-                    candidates.setdefault(request_id, []).append(manager)
-        if sum(map(len, candidates.values())) < needed + reserve:
-            return 0
-
-        # Once a checkpoint loses a group, the other states cannot resume it.
-        blocks = []
-        for request_id, managers in candidates.items():
-            blocks.extend(m.pop_decode_state(request_id) for m in managers)
-            if len(blocks) >= needed:
-                break
-        self.block_pool.free_blocks(blocks)
-        return len(blocks)
 
     def allocate_slots(
         self,
@@ -616,6 +584,7 @@ class KVCacheManager:
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
 
+        num_tokens_main_model = total_computed_tokens + num_new_tokens
         full_sequence_shortfall = 0
         if full_sequence_must_fit:
             # First check whether the full request sequence fits.
@@ -630,6 +599,7 @@ class KVCacheManager:
                 num_local_computed_tokens=num_local_computed_tokens,
                 num_tokens_main_model=full_num_tokens,
                 apply_admission_cap=True,
+                is_chunked_prefill=num_tokens_main_model < full_num_tokens,
                 prefill_end=prefill_end,
                 num_prompt_tokens=request.num_prompt_tokens,
             )
@@ -638,13 +608,8 @@ class KVCacheManager:
                 required_blocks - self.block_pool.get_num_free_blocks()
             )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
-                if not self._reclaim_decode_states(
-                    full_sequence_shortfall, admission=True
-                ):
-                    return None
-                full_sequence_shortfall = 0
+                return None
 
-        num_tokens_main_model = total_computed_tokens + num_new_tokens
         num_tokens_need_slot = min(
             num_tokens_main_model + num_lookahead_tokens, self.max_model_len
         )
@@ -677,8 +642,6 @@ class KVCacheManager:
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
             deficit = max(deficit, full_sequence_shortfall)
-        if deficit > 0 and request.status == RequestStatus.RUNNING:
-            deficit -= self._reclaim_decode_states(deficit)
         # Blocks taken by the hook could evict this request's untouched hits.
         if deficit > 0 and (
             self.reclaim_blocks is None

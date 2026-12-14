@@ -606,12 +606,12 @@ class SimpleCPUOffloadScheduler:
     ]:
         """Prepare store specs for the store event."""
         if self._lazy_mode:
-            return self._prepare_lazy_store_specs()
+            return self._prepare_lazy_store_specs(scheduler_output)
         else:
             return self._prepare_eager_store_specs(scheduler_output)
 
     def _prepare_lazy_store_specs(
-        self,
+        self, scheduler_output: SchedulerOutput
     ) -> tuple[
         list[int],
         list[int],
@@ -630,7 +630,20 @@ class SimpleCPUOffloadScheduler:
 
         gpu_ids: list[int] = []
 
-        for block in get_offload_candidates(gpu_pool, self._target_free):
+        target = self._target_free
+        # A checkpoint can release a whole attention prefix. Only look ahead
+        # by another prefix while the CPU cache has space without eviction.
+        if (
+            scheduler_output.scheduled_new_reqs
+            or scheduler_output.finished_req_ids
+            or self._reqs_to_load
+        ):
+            prefix_blocks = cdiv(
+                gpu_pool.checkpoint_cache.max_tokens, self.fa_block_size
+            )
+            spare = cpu_pool.get_num_uncached_free_blocks(prefix_blocks)
+            target = max(target, prefix_blocks + spare)
+        for block in get_offload_candidates(gpu_pool, target):
             if len(gpu_ids) >= num_cpu_free:
                 break
 
