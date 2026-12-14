@@ -10,6 +10,7 @@ combine gives the bytes of `fp8_combine`, eager and replayed from a CUDA graph,
 and the MoE stays within the FP8 combine's error; by default nothing changes.
 """
 
+import dataclasses
 import os
 from contextlib import contextmanager
 from functools import partial
@@ -26,7 +27,10 @@ from vllm.distributed.device_communicators.fp8_combine import (
     fp8_combine,
 )
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.layers.fused_moe.config import mxfp4_w4a16_moe_quant_config
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEParallelConfig,
+    mxfp4_w4a16_moe_quant_config,
+)
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
     column_blocks,
@@ -101,6 +105,18 @@ def _moe_config(num_experts: int = NUM_EXPERTS, parallel_config=None):
     if parallel_config is not None:
         moe_config.moe_parallel_config = parallel_config
     return moe_config
+
+
+def _dp2_parallel_config(rank: int = 0) -> FusedMoEParallelConfig:
+    """Two DP ranks without expert parallelism, with the AG/RS all2all."""
+    return dataclasses.replace(
+        FusedMoEParallelConfig.make_no_parallel(),
+        tp_size=2,
+        tp_rank=rank,
+        dp_size=2,
+        dp_rank=rank,
+        all2all_backend="allgather_reducescatter",
+    )
 
 
 def _raw_weights(num_experts: int, seed: int, device) -> tuple[torch.Tensor, ...]:
@@ -295,6 +311,90 @@ def test_off_by_default(monkeypatch):
         assert experts._stage2_override(torch.empty(4, HIDDEN)) is None
         assert torch.equal(w2, original[0])
         assert torch.equal(w2_scale, original[1])
+
+
+def test_rearranged_weights_are_marked_and_kept(monkeypatch):
+    """Loading marks w2 and its scale with their number of column blocks.
+    Loading the marked tensors again (other experts) uses them as they are,
+    with another number of blocks (or none) it fails, and they refuse to be
+    dequantized."""
+    import vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe as aiter_moe
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    monkeypatch.setenv("VLLM_MOE_AG_RS_FP8_COMBINE", "1")
+    monkeypatch.setenv(PARTS_ENV, "2")
+    monkeypatch.setattr(
+        rocm_aiter_ops, "fused_moe_supports_stage2_override", lambda: True
+    )
+    monkeypatch.setattr(aiter_moe, "column_combine_stream", lambda device: None)
+    num_experts = 8
+    w2 = torch.randint(0, 256, (num_experts, HIDDEN, 4), dtype=torch.uint8)
+    w2_scale = torch.randint(0, 256, (num_experts * HIDDEN, 8), dtype=torch.uint8)
+    expected = [
+        t.view(num_experts, 2, -1).transpose(0, 1).clone() for t in (w2, w2_scale)
+    ]
+    moe_config = _moe_config(num_experts, _dp2_parallel_config())
+    moe_config.is_fused_shared_expert_requested = False
+
+    def load() -> AiterMxfp4Experts:
+        experts = AiterMxfp4Experts(
+            moe_config, mxfp4_w4a16_moe_quant_config(w1_scale=None, w2_scale=w2_scale)
+        )
+        experts.process_weights_after_loading(SimpleNamespace(w2_weight=w2))
+        return experts
+
+    for _ in range(2):
+        assert load().gemm2_column_blocks == 2
+        assert w2.gemm2_column_blocks == w2_scale.gemm2_column_blocks == 2
+        assert torch.equal(w2.view(2, num_experts, -1), expected[0])
+        assert torch.equal(w2_scale.view(2, num_experts, -1), expected[1])
+    for parts in ("4", "0"):
+        monkeypatch.setenv(PARTS_ENV, parts)
+        with pytest.raises(AssertionError, match="already rearranged into 2"):
+            load()
+
+    layer = SimpleNamespace(w2_weight=w2, w2_weight_scale=w2_scale)
+    with pytest.raises(RuntimeError, match="rearranged into 2 column blocks"):
+        Mxfp4MoEMethod.dequantize_weight(None, layer)
+
+
+@requires_gfx950
+@torch.inference_mode()
+def test_reload_rearranges_fresh_weights_once(monkeypatch):
+    """A reload writes freshly shuffled weights into the kept parameters, which
+    still carry the marker from before: loading rearranges them once again."""
+    from vllm.model_executor.utils import replace_parameter
+
+    _skip_without_stage2_override()
+    monkeypatch.setenv("VLLM_MOE_AG_RS_FP8_COMBINE", "1")
+    monkeypatch.setenv(PARTS_ENV, "2")
+    num_experts = 16
+    raw = _raw_weights(num_experts, 0, "cuda")
+    moe_config = _moe_config(num_experts, _dp2_parallel_config())
+    moe_config.is_fused_shared_expert_requested = False
+    w13, w13_scale, w2, w2_scale = _shuffle(*raw)
+    assert w2.gemm2_column_blocks == w2_scale.gemm2_column_blocks == 0
+    layer = torch.nn.Module()
+    layer.w2_weight = w2
+    layer.w2_weight_scale = torch.nn.Parameter(w2_scale, requires_grad=False)
+
+    def load() -> tuple[torch.Tensor, torch.Tensor]:
+        quant_config = mxfp4_w4a16_moe_quant_config(
+            w1_scale=w13_scale, w2_scale=layer.w2_weight_scale
+        )
+        experts = AiterMxfp4Experts(moe_config, quant_config)
+        experts.process_weights_after_loading(layer)
+        assert layer.w2_weight.gemm2_column_blocks == 2
+        return layer.w2_weight.clone(), layer.w2_weight_scale.clone()
+
+    rearranged = load()
+    _, _, w2, w2_scale = _shuffle(*raw)
+    replace_parameter(layer, "w2_weight", w2)
+    replace_parameter(layer, "w2_weight_scale", w2_scale)
+    for _ in range(2):
+        for actual, expected in zip(load(), rearranged):
+            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
 @pytest.mark.parametrize("num_blocks, has_combine", [(0, True), (2, False), (2, True)])
@@ -610,14 +710,11 @@ def _dp2_moe_worker(rank: int, dp_port: int, cases: list[list[int]]):
         VLLM_MOE_AG_RS_FP8_COMBINE="1",
         VLLM_MOE_AG_RS_FP8_COMBINE_MIN_TOKENS=str(FP8_MIN_TOKENS),
     )
-    import dataclasses
-
     import torch.distributed as dist
 
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.distributed import get_dp_group
     from vllm.distributed.parallel_state import graph_capture
-    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
     from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
         MoEPrepareAndFinalizeNaiveDPEPModular,
     )
@@ -625,15 +722,7 @@ def _dp2_moe_worker(rank: int, dp_port: int, cases: list[list[int]]):
     rocm_aiter_ops.refresh_env_variables()
     with _dp2(rank, dp_port) as metadata, torch.inference_mode():
         device = torch.device("cuda", rank)
-        parallel_config = dataclasses.replace(
-            FusedMoEParallelConfig.make_no_parallel(),
-            tp_size=2,
-            tp_rank=rank,
-            dp_size=2,
-            dp_rank=rank,
-            all2all_backend="allgather_reducescatter",
-        )
-        moe_config = _moe_config(parallel_config=parallel_config)
+        moe_config = _moe_config(parallel_config=_dp2_parallel_config(rank))
         w13, w13_scale, w2, w2_scale = _shuffle(
             *_raw_weights(NUM_EXPERTS, rank, device)
         )

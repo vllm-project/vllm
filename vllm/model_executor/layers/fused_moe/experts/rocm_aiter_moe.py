@@ -1066,6 +1066,9 @@ class AiterMxfp4Experts(AiterExperts):
 
         w13_weight.is_shuffled = True
         w2_weight.is_shuffled = True
+        # Fresh bytes. A reload keeps the parameter objects and their attributes
+        # (`replace_parameter`), including a `gemm2_column_blocks` from before.
+        w2_weight.gemm2_column_blocks = shuffled_w2_scale.gemm2_column_blocks = 0
 
         return (
             w13_weight,
@@ -1177,24 +1180,35 @@ class AiterMxfp4Experts(AiterExperts):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Rearrange w2 and its scale into blocks of output columns for
-        `_gemm2_in_column_blocks` (VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS).
-        The layer then computes GEMM2 by column blocks on every call."""
+        `_gemm2_in_column_blocks` (VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS)
+        and mark both with `gemm2_column_blocks`; marked tensors are not
+        rearranged again. The layer then computes GEMM2 by column blocks on
+        every call."""
         num_blocks = envs.VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS
+        w2, w2_scale = layer.w2_weight, self.quant_config.w2_scale
+        rearranged = getattr(w2, "gemm2_column_blocks", 0)
+        scale_rearranged = getattr(w2_scale, "gemm2_column_blocks", 0)
+        assert rearranged == scale_rearranged and rearranged in (0, num_blocks), (
+            f"w2 and its scale are already rearranged into {rearranged} and "
+            f"{scale_rearranged} column blocks, but "
+            f"VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS={num_blocks}."
+        )
         if not num_blocks:
             return
-        w2, w2_scale = layer.w2_weight, self.quant_config.w2_scale
-        reason = self._gemm2_column_blocks_unsupported(w2, w2_scale, num_blocks)
-        if reason is not None:
-            logger.warning_once(
-                "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS=%d is not used for "
-                "an MoE layer: %s.",
-                num_blocks,
-                reason,
-            )
-            return
-        assert w2_scale is not None
-        rearrange_column_blocks_(w2, w2.shape[0], num_blocks)
-        rearrange_column_blocks_(w2_scale, w2.shape[0], num_blocks)
+        if not rearranged:
+            reason = self._gemm2_column_blocks_unsupported(w2, w2_scale, num_blocks)
+            if reason is not None:
+                logger.warning_once(
+                    "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS=%d is not used for "
+                    "an MoE layer: %s.",
+                    num_blocks,
+                    reason,
+                )
+                return
+            assert w2_scale is not None
+            rearrange_column_blocks_(w2, w2.shape[0], num_blocks)
+            rearrange_column_blocks_(w2_scale, w2.shape[0], num_blocks)
+            w2.gemm2_column_blocks = w2_scale.gemm2_column_blocks = num_blocks
         self.gemm2_column_blocks = num_blocks
         self._overlap_stream = column_combine_stream(w2.device)
         logger.info_once(
