@@ -2607,3 +2607,15 @@ def test_muse_spark_qkv_gate_adapter_shards(default_vllm_config, dist_init, tp_r
         ],
     ):
         assert torch.equal(stacked[0, 0], global_b.chunk(2)[tp_rank])
+
+    # A fused checkpoint is already in runtime order, including Q and K.
+    packed = torch.cat([q, k, k, gate])
+    layer.set_lora(0, a, packed)
+    for stacked, part in zip(layer.lora_b_stacked, (q, k, k, gate)):
+        assert torch.equal(stacked[0, 0], part.chunk(2)[tp_rank])
+
+    # Replacing the adapter must clear previously populated Q/K/V slices.
+    layer.set_lora(0, [None, None, None, a], [None, None, None, gate])
+    for stacked in layer.lora_b_stacked[:3]:
+        assert torch.count_nonzero(stacked) == 0
+    assert torch.equal(layer.lora_b_stacked[3][0, 0], gate.chunk(2)[tp_rank])
