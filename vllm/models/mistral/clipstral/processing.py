@@ -53,15 +53,13 @@ def compute_keep_ratio_size(
     return new_h, new_w
 
 
-def _to_chw_float_tensor(
+def _to_chw_tensor(
     image: Image.Image | np.ndarray | torch.Tensor,
 ) -> torch.Tensor:
-    """Convert image input to float32 `(3, H, W)` in [0, 1]."""
+    """Convert image input to `(3, H, W)`, either uint8 or float32 in [0, 1]."""
     if isinstance(image, Image.Image):
         arr = np.array(image.convert("RGB"), dtype=np.uint8, copy=True)
-        return (
-            torch.from_numpy(arr).permute(2, 0, 1).to(dtype=torch.float32).div_(255.0)
-        )
+        return torch.from_numpy(arr).permute(2, 0, 1)
     if isinstance(image, np.ndarray):
         arr = (
             np.array(image, copy=True)
@@ -80,9 +78,7 @@ def _to_chw_float_tensor(
             raise ValueError(
                 f"Expected 3-channel RGB image array, got shape {arr.shape}"
             )
-        if t.dtype == torch.uint8:
-            return t.to(dtype=torch.float32).div_(255.0)
-        return t.to(dtype=torch.float32)
+        return t if t.dtype == torch.uint8 else t.to(dtype=torch.float32)
     if isinstance(image, torch.Tensor):
         if image.ndim != 3:
             raise ValueError(
@@ -98,9 +94,7 @@ def _to_chw_float_tensor(
             raise ValueError(
                 f"Expected 3-channel RGB tensor, got shape {tuple(image.shape)}"
             )
-        if t.dtype == torch.uint8:
-            return t.to(dtype=torch.float32).div_(255.0)
-        return t.to(dtype=torch.float32)
+        return t if t.dtype == torch.uint8 else t.to(dtype=torch.float32)
     raise TypeError(f"Unsupported image type: {type(image)!r}")
 
 
@@ -110,24 +104,23 @@ def _resize_chw_tensor(
     new_w: int,
     use_cv2_resize: bool,
 ) -> torch.Tensor:
-    """Resize float32 `(3, H, W)` tensor using cv2 INTER_AREA or bicubic."""
+    """Resize a `(3, H, W)` tensor using cv2 INTER_AREA or bicubic."""
     if use_cv2_resize:
         import cv2
 
         np_img = img.permute(1, 2, 0).numpy()
         np_img = cv2.resize(np_img, (new_w, new_h), interpolation=cv2.INTER_AREA)
         return torch.from_numpy(np_img).permute(2, 0, 1).contiguous()
-    return (
-        F.interpolate(
-            img.unsqueeze(0),
-            size=(new_h, new_w),
-            mode="bicubic",
-            align_corners=False,
-            antialias=True,
-        )
-        .squeeze(0)
-        .contiguous()
-    )
+    out = F.interpolate(
+        img.unsqueeze(0).float(),
+        size=(new_h, new_w),
+        mode="bicubic",
+        align_corners=False,
+        antialias=True,
+    ).squeeze(0)
+    if img.dtype == torch.uint8:
+        out = out.round_().clamp_(0, 255).to(torch.uint8)
+    return out.contiguous()
 
 
 def _center_crop_chw(img: torch.Tensor, crop_h: int, crop_w: int) -> torch.Tensor:
@@ -147,9 +140,18 @@ def transform_image(
     size: int = 448,
     use_cv2_resize: bool = True,
     grid_unit: int = GRID_UNIT,
+    do_rescale: bool = True,
+    do_normalize: bool = True,
 ) -> torch.Tensor:
-    """Apply Clipstral resize + normalization, returning float32 `(3, H, W)`."""
-    img = _to_chw_float_tensor(image)
+    """Apply Clipstral resize + normalization to a `(3, H, W)` image.
+
+    With `do_rescale=False` pixels stay uint8 in [0, 255] throughout.
+    """
+    img = _to_chw_tensor(image)
+    if do_rescale and img.dtype == torch.uint8:
+        img = img.float().div_(255.0)
+    elif not do_rescale and img.dtype != torch.uint8:
+        img = img.mul(255.0).round_().clamp_(0, 255).to(torch.uint8)
     _, h, w = img.shape
 
     if transform == "keep_ratio":
@@ -168,8 +170,10 @@ def transform_image(
             f"Unknown transform {transform!r}; expected one of {VALID_TRANSFORMS}"
         )
 
-    mean = torch.tensor(IMAGE_MEAN, dtype=img.dtype).view(3, 1, 1)
-    std = torch.tensor(IMAGE_STD, dtype=img.dtype).view(3, 1, 1)
+    if not do_normalize:
+        return img
+    mean = torch.tensor(IMAGE_MEAN).view(3, 1, 1)
+    std = torch.tensor(IMAGE_STD).view(3, 1, 1)
     return (img - mean) / std
 
 
@@ -195,6 +199,8 @@ class MistralContrastiveImageProcessor(BaseImageProcessor):
 
     model_input_names: ClassVar[list[str]] = ["pixel_values"]
     valid_kwargs = MistralContrastiveImageProcessorKwargs
+    do_rescale = True
+    do_normalize = True
 
     def __init__(
         self,
@@ -249,6 +255,8 @@ class MistralContrastiveImageProcessor(BaseImageProcessor):
         transform: str | None = None,
         size: int | Mapping[str, int] | None = None,
         use_cv2_resize: bool | None = None,
+        do_rescale: bool | None = None,
+        do_normalize: bool | None = None,
         **kwargs: Any,
     ) -> BatchFeature:
         if isinstance(images, Image.Image | np.ndarray):
@@ -278,6 +286,10 @@ class MistralContrastiveImageProcessor(BaseImageProcessor):
                 transform=active_transform,
                 size=active_size,
                 use_cv2_resize=active_cv2,
+                do_rescale=self.do_rescale if do_rescale is None else do_rescale,
+                do_normalize=(
+                    self.do_normalize if do_normalize is None else do_normalize
+                ),
             )
             for img in image_list
         ]
@@ -336,6 +348,8 @@ class MistralContrastiveVideoProcessor(BaseVideoProcessor):
     size = {"longest_edge": 224}
     transform = "keep_ratio"
     use_cv2_resize = True
+    do_rescale = True
+    do_normalize = True
     do_sample_frames = True
     num_frames = 16
     min_frames = 1
@@ -428,6 +442,8 @@ class MistralContrastiveVideoProcessor(BaseVideoProcessor):
         size: int | Mapping[str, int] | None = None,
         transform: str | None = None,
         use_cv2_resize: bool | None = None,
+        do_rescale: bool | None = None,
+        do_normalize: bool | None = None,
         return_tensors: str | None = None,
         **kwargs: Any,
     ) -> BatchFeature:
@@ -445,6 +461,8 @@ class MistralContrastiveVideoProcessor(BaseVideoProcessor):
         active_size = _extract_size_int(size, default=_extract_size_int(self.size, 224))
         active_transform = self.transform if transform is None else transform
         active_cv2 = self.use_cv2_resize if use_cv2_resize is None else use_cv2_resize
+        active_rescale = self.do_rescale if do_rescale is None else do_rescale
+        active_normalize = self.do_normalize if do_normalize is None else do_normalize
 
         clips: list[torch.Tensor] = []
         for frames, meta in zip(video_list, meta_list):
@@ -475,6 +493,8 @@ class MistralContrastiveVideoProcessor(BaseVideoProcessor):
                     transform=active_transform,
                     size=active_size,
                     use_cv2_resize=active_cv2,
+                    do_rescale=active_rescale,
+                    do_normalize=active_normalize,
                 )
                 for frame in frames
             ]
@@ -567,7 +587,8 @@ class MistralContrastiveProcessor(ProcessorMixin):
             img_kwargs = {
                 k: v
                 for k, v in kwargs.items()
-                if k in {"transform", "size", "use_cv2_resize"}
+                if k
+                in {"transform", "size", "use_cv2_resize", "do_rescale", "do_normalize"}
             }
             inputs.update(
                 self.image_processor(
@@ -587,6 +608,8 @@ class MistralContrastiveProcessor(ProcessorMixin):
                     "transform",
                     "size",
                     "use_cv2_resize",
+                    "do_rescale",
+                    "do_normalize",
                 }
             }
             inputs.update(

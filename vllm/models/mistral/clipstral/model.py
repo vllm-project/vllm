@@ -30,6 +30,10 @@ from vllm.inputs import MultiModalDataDict, MultiModalInput
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention, MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -105,7 +109,12 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
 )
 
 from .configs import MistralContrastiveConfig, MistralContrastiveTextConfig
-from .processing import MistralContrastiveProcessor, _extract_size_int
+from .processing import (
+    IMAGE_MEAN,
+    IMAGE_STD,
+    MistralContrastiveProcessor,
+    _extract_size_int,
+)
 from .video import MistralContrastiveVideoBackend  # noqa: F401 (registers backend)
 
 
@@ -618,9 +627,16 @@ class MistralContrastiveVisionModel(nn.Module):
         config: MistralContrastiveConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        device_normalize: bool = False,
     ) -> None:
         super().__init__()
         self.config = config
+        # Patches arrive as raw uint8 pixels when normalized on device.
+        self.input_norm = (
+            FusedMMInputNorm(list(IMAGE_MEAN), list(IMAGE_STD), rescale_factor=1 / 255)
+            if device_normalize
+            else IdentityInputNorm()
+        )
         self.patch_size = config.patch_size
         self.spatial_merge_size = config.spatial_merge_size
         self.vision_dim = config.vision_dim
@@ -729,6 +745,10 @@ class MistralContrastiveVisionModel(nn.Module):
     def device(self) -> torch.device:
         return self.patch_conv.weight.device
 
+    @property
+    def input_dtype(self) -> torch.dtype:
+        return self.input_norm.input_dtype or self.dtype
+
     _MAX_VISION_TOKENS_PER_CHUNK = 65536
 
     def _run_transformer_packed(
@@ -740,7 +760,7 @@ class MistralContrastiveVisionModel(nn.Module):
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         packed = F.linear(
-            patches,
+            self.input_norm(patches, self.dtype),
             self.patch_conv.weight.flatten(1),
             self.patch_conv.bias,
         ).unsqueeze(0)  # (1, total_patches, D)
@@ -795,8 +815,9 @@ class MistralContrastiveVisionModel(nn.Module):
         images: list[torch.Tensor],
     ) -> tuple[torch.Tensor, list[tuple[int, int]]]:
         device = self.device
-        dtype = self.dtype
-        images_on_device = [img.to(device=device, dtype=dtype) for img in images]
+        images_on_device = [
+            img.to(device=device, dtype=self.input_dtype) for img in images
+        ]
         patches, grid_sizes = pack_image_patches(
             images_on_device, (self.patch_size, self.patch_size)
         )
@@ -1350,6 +1371,7 @@ class MistralContrastiveEmbeddingModel(
     """vLLM pooling/embedding model for Mistral Contrastive (Clipstral)."""
 
     is_pooling_model = True
+    supports_mm_device_do_normalize = True
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_stacked={
@@ -1379,7 +1401,7 @@ class MistralContrastiveEmbeddingModel(
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
         self.config = config
-        self.multimodal_config = vllm_config.model_config.multimodal_config
+        self.multimodal_config = vllm_config.model_config.get_multimodal_config()
 
         text_config = config.get_text_config()
         self.projection_dim = config.projection_dim
@@ -1400,6 +1422,7 @@ class MistralContrastiveEmbeddingModel(
                 config=config,
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "vision_model"),
+                device_normalize=bool(self.multimodal_config.mm_device_do_normalize),
             )
 
         with self._mark_tower_model(vllm_config, "video"):
@@ -1525,8 +1548,7 @@ class MistralContrastiveEmbeddingModel(
             tower.attn_backend != AttentionBackendEnum.TORCH_SDPA
             and not attn._fp8_dynamic_scale
         )
-        mm_config = self.multimodal_config
-        pixels_only = mm_config is None or not mm_config.is_mm_embeds_enabled("image")
+        pixels_only = not self.multimodal_config.is_mm_embeds_enabled("image")
         return EncoderCudaGraphConfig(
             modalities=["image"] if graph_safe and pixels_only else [],
             buffer_keys=[
@@ -1616,7 +1638,7 @@ class MistralContrastiveEmbeddingModel(
                 num_patches,
                 tower.patch_conv.weight[0].numel(),
                 device=device,
-                dtype=dtype,
+                dtype=tower.input_dtype,
             ),
             "positions": torch.zeros(num_patches, 2, dtype=torch.long, device=device),
             "cu_seqlens": cu_seqlens,
@@ -1642,7 +1664,7 @@ class MistralContrastiveEmbeddingModel(
         tower = self.vision_model
         m = tower.spatial_merge_size
         images = [
-            img.to(device=tower.device, dtype=tower.dtype)
+            img.to(device=tower.device, dtype=tower.input_dtype)
             for img in _as_image_list(mm_kwargs["pixel_values"])
         ]
         patches, grid_sizes = pack_image_patches(
