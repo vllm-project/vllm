@@ -18,14 +18,12 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     int8_w8a8_moe_quant_config,
 )
-from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
-    ZenCPUExpertsInt8,
-    select_experts,
-)
+from vllm.model_executor.layers.fused_moe.experts.cpu_moe import ZenCPUExpertsInt8
 from vllm.model_executor.layers.fused_moe.oracle.int8 import (
     Int8MoeBackend,
     backend_to_kernel_cls,
 )
+from vllm.model_executor.layers.fused_moe.router.cpu_router import _softmax_topk
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8DynamicTokenSym,
     kInt8StaticChannelSym,
@@ -134,6 +132,75 @@ def _make_int8_moe_weights(use_bias: bool, dtype: torch.dtype = torch.bfloat16):
     return w13, w2, w13_scale, w2_scale, w13_bias, w2_bias
 
 
+@pytest.fixture
+def mock_zentorch_preprocess_weights():
+    """Reference zentorch_preprocess_weights, registered when zentorch is absent."""
+    if hasattr(torch.ops.zentorch, "zentorch_preprocess_weights"):
+        yield None
+        return
+
+    def _preprocess_weights(weight, zentorch_op_name=""):
+        if weight.dim() != 3 or weight.dtype is not torch.int8:
+            return weight
+        e, n, k = weight.shape
+        pad = ((n * 4 + 63) // 64) * 64 + 64
+        storage = weight.new_empty((e, 1, n * k + pad))
+        out = storage.as_strided((e, n, k), (n * k + pad, k, 1))
+        out.copy_(weight)
+        return out
+
+    lib_def = torch.library.Library("zentorch", "DEF")
+    lib_def.define(
+        "zentorch_preprocess_weights(Tensor weight, str "
+        "zentorch_op_name='zentorch::zentorch_preprocess_weights') -> Tensor"
+    )
+    lib_impl = torch.library.Library("zentorch", "IMPL", "CPU")
+    lib_impl.impl("zentorch_preprocess_weights", _preprocess_weights)
+
+    yield True
+
+    lib_impl._destroy()
+    lib_def._destroy()
+
+
+def test_zen_int8_moe_weights_get_per_expert_slack(
+    default_vllm_config, mock_zentorch_preprocess_weights, monkeypatch
+):
+    """The experts' load hook pads both projections through the op."""
+    monkeypatch.setattr(current_platform, "is_zen_cpu", lambda: True)
+    w13, w2, w13_scale, w2_scale, _, _ = _make_int8_moe_weights(use_bias=False)
+    moe_config = _make_moe_config(
+        EXPERT_NUM,
+        HIDDEN_SIZE,
+        INTERMEDIATE_SIZE,
+        EXPERT_NUM // 2,
+        torch.bfloat16,
+        MoEActivation.SILU,
+        False,
+    )
+    quant_config = int8_w8a8_moe_quant_config(
+        w1_scale=w13_scale.unsqueeze(-1),
+        w2_scale=w2_scale.unsqueeze(-1),
+        a1_scale=None,
+        a2_scale=None,
+        per_act_token_quant=True,
+    )
+
+    layer = torch.nn.Module()
+    for name, w in (("w13_weight", w13), ("w2_weight", w2)):
+        layer.register_parameter(
+            name, torch.nn.Parameter(w.clone(), requires_grad=False)
+        )
+
+    ZenCPUExpertsInt8(moe_config, quant_config).process_weights_after_loading(layer)
+
+    for name, original in (("w13_weight", w13), ("w2_weight", w2)):
+        padded = getattr(layer, name).data
+        n, k = original.shape[1:]
+        assert padded.stride(0) > n * k
+        assert torch.equal(padded, original)
+
+
 def test_zen_int8_first_in_cpu_backend_priority():
     """The Zen experts are preferred over the generic CPU int8 experts."""
     assert backend_to_kernel_cls(Int8MoeBackend.CPU)[0] is ZenCPUExpertsInt8
@@ -193,33 +260,43 @@ def test_zen_int8_dispatch_contract(
         w1_bias=w13_bias,
         w2_bias=w2_bias,
         per_act_token_quant=True,
+        per_out_ch_quant=True,
     )
 
     input = torch.randn((BATCH_SIZE, HIDDEN_SIZE), dtype=torch.bfloat16) / (
         0.5 * HIDDEN_SIZE**0.5
     )
     router_logits = torch.randn((BATCH_SIZE, EXPERT_NUM), dtype=torch.bfloat16)
+    topk_weights, topk_ids = _softmax_topk(router_logits, topk_num, False)
 
     experts = ZenCPUExpertsInt8(moe_config, quant_config)
     # zentorch_fused_moe takes no expert_map.
     assert not experts.supports_expert_map()
-    output = experts.apply(
+    output = torch.empty_like(input)
+    experts.apply(
+        output=output,
         hidden_states=input,
         w1=w13,
         w2=w2,
-        router_logits=router_logits,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
         activation=act,
         global_num_experts=EXPERT_NUM,
         expert_map=None,
         a1q_scale=None,
+        a2_scale=None,
+        workspace13=torch.empty(0),
+        workspace2=torch.empty(0),
+        expert_tokens_meta=None,
         apply_router_weight_on_input=False,
     )
 
     call = mock_zentorch_fused_moe["fused_moe"]
     assert call["w13_scales"].shape == (EXPERT_NUM, 2 * INTERMEDIATE_SIZE)
     assert call["w2_scales"].shape == (EXPERT_NUM, HIDDEN_SIZE)
-    assert call["w13_scales"].dtype == torch.bfloat16
-    assert call["w2_scales"].dtype == torch.bfloat16
+    # f32 scales keep the layer on zentorch's fast routed MoE executor.
+    assert call["w13_scales"].dtype == torch.float32
+    assert call["w2_scales"].dtype == torch.float32
     assert call["act"] == act.value.lower()
     assert call["skip_weighted"] is False
     assert call["topk_weights"].dtype == torch.float32
@@ -230,14 +307,6 @@ def test_zen_int8_dispatch_contract(
     else:
         assert call["w13_bias"] is None and call["w2_bias"] is None
 
-    topk_weights, topk_ids = select_experts(
-        hidden_states=input,
-        router_logits=router_logits,
-        use_grouped_topk=False,
-        top_k=topk_num,
-        renormalize=False,
-        scoring_func="softmax",
-    )
     ref = ref_fused_moe_int8(
         input,
         w13,

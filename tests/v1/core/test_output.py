@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
+import gc
+
 import torch
 
 from vllm.multimodal.inputs import (
@@ -10,7 +13,9 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.multimodal.utils import strip_covered_mm_data
+from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.request import Request
 
 
 def _create_new_requests_data(prompt_embeds: torch.Tensor | None) -> NewRequestData:
@@ -23,6 +28,7 @@ def _create_new_requests_data(prompt_embeds: torch.Tensor | None) -> NewRequestD
         block_ids=([],),
         num_computed_tokens=0,
         lora_request=None,
+        prefill_token_ids=[],
         prompt_embeds=prompt_embeds,
     )
 
@@ -105,24 +111,6 @@ def _mm_feature_mixed(offset: int, length: int) -> MultiModalFeatureSpec:
     )
 
 
-def test_strip_covered_mm_data_xdrope() -> None:
-    """XD-RoPE models (e.g. HunyuanOCR) compute positions the same way, so a
-    covered item must keep its grid dims: stripping them made the worker index
-    an empty ``image_grid_thw`` and crash the engine on the second request with
-    an identical prompt."""
-    covered = _mm_feature_mixed(offset=0, length=100)
-    uncovered = _mm_feature_mixed(offset=300, length=100)
-
-    stripped = strip_covered_mm_data(
-        [covered, uncovered], num_computed_tokens=250, uses_xdrope=True
-    )
-
-    assert stripped[0].data is not None
-    assert list(stripped[0].data.keys()) == ["image_grid_thw"]
-    assert stripped[1].data is not None
-    assert set(stripped[1].data.keys()) == {"pixel_values", "image_grid_thw"}
-
-
 def test_strip_covered_mm_data_mrope() -> None:
     """For M-RoPE models, covered items keep their keep_on_cpu metadata fields
     (the worker needs them to compute positions); payload fields are dropped."""
@@ -138,6 +126,7 @@ def test_strip_covered_mm_data_mrope() -> None:
     assert stripped[1].data is not None
     assert set(stripped[1].data.keys()) == {"pixel_values", "image_grid_thw"}
     # original list is not mutated
+    assert covered.data is not None
     assert set(covered.data.keys()) == {"pixel_values", "image_grid_thw"}
 
 
@@ -162,3 +151,55 @@ def test_strip_covered_mm_data_shm_address_item() -> None:
     stripped = strip_covered_mm_data([feature], num_computed_tokens=250)
 
     assert stripped[0].data is address_item
+
+
+def test_unpickled_long_lists_are_untracked() -> None:
+    """Workers receive these by pickle (deepcopy takes the same __setstate__
+    path); long lists come back hidden from the cyclic GC, short ones (the
+    common per-step case) are left alone."""
+    long, short = list(range(1000)), [1, 2]
+    new = _create_new_requests_data(None)
+    new.block_ids = (long, short)
+    new = copy.deepcopy(new)
+    assert not gc.is_tracked(new.block_ids[0]) and gc.is_tracked(new.block_ids[1])
+    assert new.block_ids[0] == long
+
+
+def _embeds_new_request_data(
+    num_computed_tokens: int, strip: bool = True
+) -> tuple[NewRequestData, Request]:
+    request = Request(
+        request_id="test_req",
+        prompt_token_ids=[0] * 6,
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+        prompt_embeds=torch.randn(6, 4),
+        prompt_is_token_ids=[True, False, False, True, False, False],
+    )
+    request.num_computed_tokens = num_computed_tokens
+    new_req = NewRequestData.from_request(
+        request, ([],), request.prefill_token_ids, strip_computed_prompt_embeds=strip
+    )
+    return new_req, request
+
+
+def test_from_request_strips_computed_prompt_embeds() -> None:
+    """Rows and token-id flags of computed positions are not sent, and past the
+    prompt none are."""
+    new_req, request = _embeds_new_request_data(4)
+    assert request.prompt_embeds is not None and request.prompt_is_token_ids
+    assert new_req.prompt_embeds_offset == 4
+    assert new_req.prompt_embeds is not None
+    torch.testing.assert_close(new_req.prompt_embeds, request.prompt_embeds[4:])
+    assert new_req.prompt_is_token_ids == request.prompt_is_token_ids[4:]
+    assert new_req.prompt_len == 6
+
+    new_req, _ = _embeds_new_request_data(9)
+    assert new_req.prompt_embeds_offset == 6
+    assert new_req.prompt_embeds is not None and len(new_req.prompt_embeds) == 0
+
+
+def test_from_request_keeps_computed_prompt_embeds_unless_stripped() -> None:
+    new_req, request = _embeds_new_request_data(4, strip=False)
+    assert new_req.prompt_embeds_offset == 0
+    assert new_req.prompt_embeds is request.prompt_embeds

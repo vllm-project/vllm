@@ -35,9 +35,143 @@ from vllm.utils.flashinfer import has_flashinfer
 
 
 class TrtLlmMxfp4ExpertsBase:
-    """
-    MXFP4 TRTLLM-Gen MoE kernels. Shared base for modular and monolithic.
-    """
+    """MXFP4 TRTLLM-Gen MoE kernels. Shared base for modular and monolithic."""
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        num_experts = w13_weight.shape[0]
+        intermediate_size = w2_weight.shape[2] * 2
+        hidden_size = w13_weight.shape[2] * 2
+
+        sf_block_size = 32  # mxfp4 block size
+
+        cache_permute_indices: dict[torch.Size, torch.Tensor] = {}
+        from flashinfer.fp4_quantization import nvfp4_block_scale_interleave
+        from flashinfer.fused_moe.core import get_w2_permute_indices_with_cache
+
+        w13_weight = w13_weight.data
+        w2_weight = w2_weight.data
+        w13_weight_scale = w13_weight_scale.data
+        w2_weight_scale = w2_weight_scale.data
+        if w13_bias is not None:
+            w13_bias = w13_bias.data.to(torch.float32)
+        if w2_bias is not None:
+            w2_bias = w2_bias.data.to(torch.float32)
+
+        # Non-gated activations (relu2) have no gate rows to swap.
+        if w13_weight.shape[1] == 2 * intermediate_size:
+            # Swap w1/w3 and interleave to match TRTLLM SwiGLU convention.
+            # Standard loading gives contiguous [w1/gate, w3/up].
+            # TRTLLM kernel expects interleaved [w3_0, w1_0, w3_1, w1_1, ...].
+            w1_weight = w13_weight[:, :intermediate_size, :]
+            w3_weight = w13_weight[:, intermediate_size:, :]
+            w13_weight = torch.stack([w3_weight, w1_weight], dim=2).reshape(
+                w13_weight.shape
+            )
+
+            w1_scale = w13_weight_scale[:, :intermediate_size, :]
+            w3_scale = w13_weight_scale[:, intermediate_size:, :]
+            w13_weight_scale = torch.stack([w3_scale, w1_scale], dim=2).reshape(
+                w13_weight_scale.shape
+            )
+
+            if w13_bias is not None:
+                b1 = w13_bias[:, :intermediate_size]
+                b3 = w13_bias[:, intermediate_size:]
+                w13_bias = torch.stack([b3, b1], dim=2).reshape(w13_bias.shape)
+
+        # Shuffle weights and scaling factors for transposed mma output.
+        # Permute indices depend only on shape (cached by torch.Size),
+        # so compute once and apply to all experts via batched indexing.
+        epilogue_tile_m = 128
+
+        # w13 weight permute
+        w13_perm = get_w2_permute_indices_with_cache(
+            cache_permute_indices,
+            w13_weight[0].view(torch.uint8),
+            epilogue_tile_m,
+        ).to(w13_weight.device)
+        w13_weight = w13_weight.view(torch.uint8)[:, w13_perm].contiguous()
+
+        # w13 scale permute + interleave
+        w13_sf_perm = get_w2_permute_indices_with_cache(
+            cache_permute_indices,
+            w13_weight_scale[0].view(torch.uint8),
+            epilogue_tile_m,
+            num_elts_per_sf=16,
+        ).to(w13_weight_scale.device)
+        w13_s = w13_weight_scale.view(torch.uint8)[:, w13_sf_perm].contiguous()
+        E, N_s, K_s = w13_s.shape
+        w13_weight_scale = (
+            nvfp4_block_scale_interleave(w13_s.reshape(E * N_s, K_s))
+            .reshape(num_experts, N_s, hidden_size // sf_block_size)
+            .view(torch.float8_e4m3fn)
+        )
+
+        # w2 weight permute
+        w2_perm = get_w2_permute_indices_with_cache(
+            cache_permute_indices,
+            w2_weight[0].view(torch.uint8),
+            epilogue_tile_m,
+        ).to(w2_weight.device)
+        w2_weight = w2_weight.view(torch.uint8)[:, w2_perm].contiguous()
+
+        # w2 scale permute + interleave
+        w2_sf_perm = get_w2_permute_indices_with_cache(
+            cache_permute_indices,
+            w2_weight_scale[0].view(torch.uint8),
+            epilogue_tile_m,
+            num_elts_per_sf=16,
+        ).to(w2_weight_scale.device)
+        w2_s = w2_weight_scale.view(torch.uint8)[:, w2_sf_perm].contiguous()
+        E2, N2_s, K2_s = w2_s.shape
+        w2_weight_scale = (
+            nvfp4_block_scale_interleave(w2_s.reshape(E2 * N2_s, K2_s))
+            .reshape(num_experts, hidden_size, intermediate_size // sf_block_size)
+            .view(torch.float8_e4m3fn)
+        )
+
+        # w13 bias permute
+        if w13_bias is not None:
+            w13_b_perm = get_w2_permute_indices_with_cache(
+                cache_permute_indices,
+                w13_bias[0].reshape(-1, 1),
+                epilogue_tile_m,
+            ).to(w13_bias.device)
+            w13_bias = w13_bias.reshape(num_experts, -1, 1)[:, w13_b_perm].reshape(
+                num_experts, -1
+            )
+
+        # w2 bias permute
+        if w2_bias is not None:
+            w2_b_perm = get_w2_permute_indices_with_cache(
+                cache_permute_indices,
+                w2_bias[0].reshape(-1, 1),
+                epilogue_tile_m,
+            ).to(w2_bias.device)
+            w2_bias = w2_bias.reshape(num_experts, -1, 1)[:, w2_b_perm].reshape(
+                num_experts, -1
+            )
+
+        return (
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
+
+    kept_constants: tuple[str, ...] = ("gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit")
 
     def __init__(
         self,
@@ -124,20 +258,12 @@ class TrtLlmMxfp4ExpertsBase:
         p = current_platform
         return p.is_cuda() and p.is_device_capability_family(100) and has_flashinfer()
 
-    @staticmethod
-    def _supports_no_act_and_mul() -> bool:
-        return False
+    def output_hidden_dim(self, hidden_dim: int) -> int:
+        return self.hidden_dim_unpadded
 
     @staticmethod
-    def _supports_quant_scheme(
-        weight_key: QuantKey | None,
-        activation_key: QuantKey | None,
-    ) -> bool:
-        SUPPORTED_W_A = [
-            (kMxfp4Static, None),
-            (kMxfp4Static, kMxfp8Dynamic),
-        ]
-        return (weight_key, activation_key) in SUPPORTED_W_A
+    def _supports_no_act_and_mul() -> bool:
+        return True
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
@@ -146,6 +272,7 @@ class TrtLlmMxfp4ExpertsBase:
         return activation in (
             MoEActivation.SWIGLUOAI,
             MoEActivation.SILU,
+            MoEActivation.RELU2_NO_MUL,
         )
 
     @staticmethod
@@ -164,13 +291,28 @@ class TrtLlmMxfp4ExpertsBase:
 class TrtLlmMxfp4ExpertsMonolithic(
     TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsMonolithic
 ):
-    """
-    Monolithic version of the MXFP4 TRTLLM kernel (router + experts).
+    """Monolithic version of the MXFP4 TRTLLM kernel (router + experts).
     Wraps flashinfer.trtllm_fp4_block_scale_moe().
     """
 
-    def supports_routing_replay_capture(self) -> bool:
+    @staticmethod
+    def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
         return True
+
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
+        return True
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        SUPPORTED_W_A = [
+            (kMxfp4Static, None),
+            (kMxfp4Static, kMxfp8Dynamic),
+        ]
+        return (weight_key, activation_key) in SUPPORTED_W_A
 
     @staticmethod
     def _supports_parallel_config(
@@ -218,6 +360,7 @@ class TrtLlmMxfp4ExpertsMonolithic(
         e_score_correction_bias: torch.Tensor | None = None,
         routed_scaling_factor: float | None = None,
         topk_group: int | None = None,
+        routing_replay_out: torch.Tensor | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         from flashinfer import trtllm_fp4_block_scale_moe
 
@@ -239,10 +382,6 @@ class TrtLlmMxfp4ExpertsMonolithic(
                 device=hidden_states.device,
             )
 
-        routing_replay_out = self._maybe_make_routing_replay_buffer(
-            num_tokens=num_tokens,
-            device=hidden_states.device,
-        )
         flashinfer_output = trtllm_fp4_block_scale_moe(
             routing_logits=router_logits,
             routing_bias=e_score_correction_bias,
@@ -282,16 +421,32 @@ class TrtLlmMxfp4ExpertsMonolithic(
             top_k=self.topk,
             finalized_output=finalized_output,
         )
-        self._maybe_dispatch_routing_replay(routing_replay_out, num_tokens=num_tokens)
         return routed_output
 
 
-class TrtLlmMxfp4ExpertsModular(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsModular):
-    """
-    Modular version of the MXFP4 TRTLLM kernel (just the experts).
+class TrtLlmMxfp4ExpertsModularBase(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsModular):
+    """Modular base version of the MXFP4 TRTLLM kernel (just the experts).
     Wraps flashinfer.trtllm_fp4_block_scale_routed_moe().
-    Moved from trtllm_moe.py.
+
+    The TRTLLM-Gen kernel skips padding rows (topk_ids == -1), so every
+    subclass consumes the padded contiguous layout DeepEP v2 produces.
     """
+
+    @staticmethod
+    def activation_format() -> mk.FusedMoEActivationFormat:
+        return mk.FusedMoEActivationFormat.PaddedStandard
+
+    def __init__(
+        self,
+        moe_config: FusedMoEConfig,
+        quant_config: FusedMoEQuantConfig,
+        **kwargs,
+    ):
+        super().__init__(moe_config, quant_config, **kwargs)
+        # Each launch permutes into its own buffer, so a chunked call finalizes.
+        moe_config.limit_deferred_moe_finalize(
+            self._max_supported_tokens(self.topk, moe_config.num_experts)
+        )
 
     @staticmethod
     def _supports_parallel_config(
@@ -333,8 +488,8 @@ class TrtLlmMxfp4ExpertsModular(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsModula
         """Max tokens per kernel call before the batched-GEMM grid overflows.
 
         The TRTLLM-Gen batched GEMM launches a static grid whose batch (Y)
-        dimension is ``getMaxNumCtasInBatchDim(num_tokens, top_k, num_experts,
-        tileTokensDim)`` and must stay <= 65535. Solving that for num_tokens
+        dimension is `getMaxNumCtasInBatchDim(num_tokens, top_k, num_experts,
+        tileTokensDim)` and must stay <= 65535. Solving that for num_tokens
         with the smallest tile the kernel may pick (tileTokensDim=8, the runner
         default) gives a bound that is safe regardless of the tactic selected.
         Without it, large batches (e.g. Kimi-K3 top_k=16, EP16 profiling with
@@ -347,7 +502,7 @@ class TrtLlmMxfp4ExpertsModular(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsModula
 
     def _invoke_kernel(
         self,
-        output: torch.Tensor,
+        output: torch.Tensor | None,
         x_quant: torch.Tensor,
         x_scale: torch.Tensor | None,
         topk_ids: torch.Tensor,
@@ -359,10 +514,11 @@ class TrtLlmMxfp4ExpertsModular(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsModula
         local_num_experts: int,
         local_expert_offset: int,
         topk: int,
-    ) -> None:
+    ) -> UnfinalizedMoEOutput | None:
+        """Finalize into `output`, or stop after GEMM2 when it is None."""
         from flashinfer import trtllm_fp4_block_scale_routed_moe
 
-        trtllm_fp4_block_scale_routed_moe(
+        flashinfer_output = trtllm_fp4_block_scale_routed_moe(
             topk_ids=(topk_ids, topk_weights),
             routing_bias=None,
             hidden_states=x_quant,
@@ -390,12 +546,22 @@ class TrtLlmMxfp4ExpertsModular(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsModula
             # Modular kernel receives pre-routed tokens, so routing is already
             # done. Use Renormalize as a safe default the TRTLLM kernel supports.
             routing_method_type=RoutingMethodType.Renormalize,
-            do_finalize=True,
+            do_finalize=output is not None,
             enable_pdl=True,
             activation_type=self._flashinfer_activation_type(activation),
             output=output,
             tune_max_num_tokens=fi_moe_largest_bucket(self.moe_config),
         )
+        if output is not None:
+            return None
+        routed_output = convert_flashinfer_moe_output(
+            flashinfer_output,
+            do_finalize=False,
+            num_tokens=x_quant.shape[0],
+            top_k=topk,
+        )
+        assert isinstance(routed_output, UnfinalizedMoEOutput)
+        return routed_output
 
     def apply(
         self,
@@ -414,7 +580,7 @@ class TrtLlmMxfp4ExpertsModular(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsModula
         workspace2: torch.Tensor,
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
-    ):
+    ) -> UnfinalizedMoEOutput | None:
         topk_ids = topk_ids.to(dtype=torch.int32)
 
         topk = topk_ids.size(-1)
@@ -432,13 +598,22 @@ class TrtLlmMxfp4ExpertsModular(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsModula
         assert self.w1_scale is not None
         assert self.w2_scale is not None
 
-        # Chunk tokens so the batched-GEMM grid stays within CUDA limits.
+        # Chunk tokens so the batched-GEMM grid stays within CUDA limits. Each
+        # launch permutes into its own buffer, so only a run that fits in one
+        # launch can leave the top-k reduction to a deferring consumer.
         M = x_quant.size(0)
         chunk_size = self._max_supported_tokens(topk, global_num_experts)
+        hooked = self._uses_post_gemm2_hook(M)
+        defer = (
+            not hooked
+            and chunk_size >= M
+            and self.moe_config.should_defer_moe_finalize(M)
+        )
+        unfinalized: UnfinalizedMoEOutput | None = None
         for start in range(0, M, chunk_size):
             end = min(start + chunk_size, M)
-            self._invoke_kernel(
-                output[start:end],
+            unfinalized = self._invoke_kernel(
+                None if defer or hooked else output[start:end],
                 x_quant[start:end],
                 None if x_scale is None else x_scale[start:end],
                 topk_ids[start:end],
@@ -451,5 +626,37 @@ class TrtLlmMxfp4ExpertsModular(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsModula
                 local_expert_offset,
                 topk,
             )
+            if hooked:
+                assert unfinalized is not None
+                unfinalized.topk_ids = topk_ids[start:end]
+                self._run_post_gemm2_hook(unfinalized, output[start:end])
 
-        return output
+        return None if hooked else unfinalized
+
+
+class TrtLlmMxfp4ExpertsModular(TrtLlmMxfp4ExpertsModularBase):
+    """Modular MXFP4 TRTLLM experts with unquantized activations."""
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        SUPPORTED_W_A = [
+            (kMxfp4Static, None),
+        ]
+        return (weight_key, activation_key) in SUPPORTED_W_A
+
+
+class TrtLlmMxfp4Mxfp8ExpertsModular(TrtLlmMxfp4ExpertsModularBase):
+    """Modular MXFP4 TRTLLM experts with dynamic MXFP8 activations."""
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        SUPPORTED_W_A = [
+            (kMxfp4Static, kMxfp8Dynamic),
+        ]
+        return (weight_key, activation_key) in SUPPORTED_W_A

@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from vllm.model_executor.kernels.linear.mixed_precision.allspark import (
-    AllSparkLinearKernel,
-)
 from vllm.model_executor.kernels.linear.mixed_precision.conch import (
     ConchLinearKernel,
 )
@@ -15,9 +12,6 @@ from vllm.model_executor.kernels.linear.mixed_precision.cutlass import (
 )
 from vllm.model_executor.kernels.linear.mixed_precision.dynamic_4bit import (
     Dynamic4bitLinearKernel,
-)
-from vllm.model_executor.kernels.linear.mixed_precision.exllama import (
-    ExllamaLinearKernel,
 )
 from vllm.model_executor.kernels.linear.mixed_precision.humming import (
     HummingLinearKernel,
@@ -52,12 +46,10 @@ from vllm.model_executor.kernels.linear.mixed_precision.zentorch import (
 __all__ = [
     "MPLinearKernel",
     "MPLinearLayerConfig",
-    "AllSparkLinearKernel",
     "ConchLinearKernel",
     "CPUWNA16LinearKernel",
     "CutlassW4A8LinearKernel",
     "Dynamic4bitLinearKernel",
-    "ExllamaLinearKernel",
     "HummingLinearKernel",
     "MacheteLinearKernel",
     "MarlinLinearKernel",

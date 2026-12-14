@@ -9,19 +9,23 @@ import torch
 
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
+    CanonicalKVCaches,
+    CanonicalKVCacheTensor,
     CanonicalPageMapping,
     CopyRun,
     GPULoadStoreSpec,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.cpu.gpu_worker import (
+from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
+from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.worker import (
     SingleDirectionOffloadingHandler,
     _build_copy_plan,
     _canonical_block_sizes,
     _canonical_page_ids,
     pin_mmap_region,
 )
-from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 
 def _ref(mapping: CanonicalPageMapping, tensor_idx: int = 0) -> CanonicalKVCacheRef:
@@ -42,7 +46,7 @@ def _nhd_mapping() -> CanonicalPageMapping:
 
 
 def test_copy_plan_unrolls_runs():
-    plan = _build_copy_plan(_ref(_nhd_mapping()), gpu_to_cpu=True)
+    plan = _build_copy_plan(_ref(_nhd_mapping()), device_to_cpu=True)
     k_dst = [256, 768, 1280, 1792]
     assert plan.frag_offsets_src.tolist() == [0, 128, 256, 384, 512, 640, 768, 896]
     assert plan.frag_offsets_dst.tolist() == k_dst + [2048 + o for o in k_dst]
@@ -51,8 +55,8 @@ def test_copy_plan_unrolls_runs():
 
 
 def test_load_direction_swaps_offsets():
-    store = _build_copy_plan(_ref(_nhd_mapping()), gpu_to_cpu=True)
-    load = _build_copy_plan(_ref(_nhd_mapping()), gpu_to_cpu=False)
+    store = _build_copy_plan(_ref(_nhd_mapping()), device_to_cpu=True)
+    load = _build_copy_plan(_ref(_nhd_mapping()), device_to_cpu=False)
     assert np.array_equal(store.frag_offsets_src, load.frag_offsets_dst)
     assert np.array_equal(store.frag_offsets_dst, load.frag_offsets_src)
     assert np.array_equal(store.frag_sizes, load.frag_sizes)
@@ -93,14 +97,14 @@ def _whole_page_mapping() -> CanonicalPageMapping:
     return CanonicalPageMapping(2048, 2048, (identity,), 1, 0, True)
 
 
-def _transfer(handler, num_blocks: int, gpu_to_cpu: bool) -> None:
+def _transfer(handler, kv_caches, num_blocks: int) -> None:
     block_ids = list(range(num_blocks))
     gpu_spec = GPULoadStoreSpec(
         block_ids, group_sizes=(num_blocks,), block_indices=(0,)
     )
     cpu_spec = CPULoadStoreSpec(block_ids)
-    src, dst = (gpu_spec, cpu_spec) if gpu_to_cpu else (cpu_spec, gpu_spec)
-    assert handler.transfer_async(0, src, dst)
+    device_ptrs = resolve_device_pointers(gpu_spec, kv_caches)
+    assert handler.transfer_async(0, device_ptrs, cpu_spec)
     deadline = time.time() + 30
     while time.time() < deadline:
         if handler.get_finished():
@@ -109,16 +113,30 @@ def _transfer(handler, num_blocks: int, gpu_to_cpu: bool) -> None:
     raise TimeoutError("transfer did not complete")
 
 
-def _canonical_handler(gpu_tensor, cpu_tensor, mapping, gpu_to_cpu):
+def _make_kv_caches(gpu_tensor, mapping):
+    page = mapping.local_page_size_bytes
+    return CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(tensor=gpu_tensor, page_size_bytes=page)],
+        group_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page, mapping=mapping)]
+        ],
+    )
+
+
+def _canonical_handler(cpu_tensor, mapping, device_to_cpu):
     page = mapping.local_page_size_bytes
     refs = [[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page, mapping=mapping)]]
     return SingleDirectionOffloadingHandler(
-        gpu_tensors=[gpu_tensor],
         cpu_tensors=[cpu_tensor],
         blocks_per_chunk=1,
         layer_refs_per_group=refs,
-        gpu_to_cpu=gpu_to_cpu,
+        device_to_cpu=device_to_cpu,
         canonical_layout=True,
+        engine=get_device_runtime().create_copy_engine(
+            device_to_cpu=device_to_cpu,
+            host_memory_is_pinned=True,
+            page_sizes=(page,),
+        ),
     )
 
 
@@ -136,10 +154,10 @@ def test_gpu_roundtrip_assembles_canonical_page_across_ranks():
     cpu_canonical = torch.zeros(num_blocks, 2048, dtype=torch.int8, pin_memory=True)
 
     for rank in (0, 1):
-        store = _canonical_handler(
-            gpu_rank[rank], cpu_canonical, _tp2_rank_mapping(rank), gpu_to_cpu=True
-        )
-        _transfer(store, num_blocks, gpu_to_cpu=True)
+        mapping = _tp2_rank_mapping(rank)
+        kv_caches = _make_kv_caches(gpu_rank[rank], mapping)
+        store = _canonical_handler(cpu_canonical, mapping, device_to_cpu=True)
+        _transfer(store, kv_caches, num_blocks)
     torch.accelerator.synchronize()
 
     # independent oracle: replay each rank's runs in numpy
@@ -157,19 +175,19 @@ def test_gpu_roundtrip_assembles_canonical_page_across_ranks():
 
     # each rank reloads its shard bit-exact
     gpu_back = torch.zeros(num_blocks, 1024, dtype=torch.int8, device="cuda")
-    load = _canonical_handler(
-        gpu_back, cpu_canonical, _tp2_rank_mapping(0), gpu_to_cpu=False
-    )
-    _transfer(load, num_blocks, gpu_to_cpu=False)
+    mapping = _tp2_rank_mapping(0)
+    kv_caches = _make_kv_caches(gpu_back, mapping)
+    load = _canonical_handler(cpu_canonical, mapping, device_to_cpu=False)
+    _transfer(load, kv_caches, num_blocks)
     torch.accelerator.synchronize()
     assert torch.equal(gpu_back, gpu_rank[0])
 
     # a whole-page reader (TP1 topology) sees the assembled page
     gpu_full = torch.zeros(num_blocks, 2048, dtype=torch.int8, device="cuda")
-    load_full = _canonical_handler(
-        gpu_full, cpu_canonical, _whole_page_mapping(), gpu_to_cpu=False
-    )
-    _transfer(load_full, num_blocks, gpu_to_cpu=False)
+    mapping = _whole_page_mapping()
+    kv_caches = _make_kv_caches(gpu_full, mapping)
+    load_full = _canonical_handler(cpu_canonical, mapping, device_to_cpu=False)
+    _transfer(load_full, kv_caches, num_blocks)
     torch.accelerator.synchronize()
     assert torch.equal(gpu_full.cpu(), cpu_canonical)
 
@@ -232,38 +250,43 @@ def test_cross_topology_roundtrip(writer_tp: int, reader_tp: int):
     def canonical_view(rank: int, world_size: int) -> torch.Tensor:
         region = SharedOffloadRegion(
             engine_id=engine_id,
-            num_blocks=num_blocks,
+            num_chunks=num_blocks,
             rank=rank,
-            kv_bytes_per_block=row_stride,
+            kv_bytes_per_chunk=row_stride,
             cpu_page_size=row_stride // world_size,
+            registrar=get_device_runtime(),
         )
         regions.append(region)
         # The Triton load path dereferences CPU pointers on the GPU, which is
         # only legal on pinned memory; production pins via CPUOffloadingWorker
         pin_mmap_region(region)
+        assert region.is_pinned
         return region.create_next_canonical_view(_CANONICAL_PAGE)
 
     try:
         for rank in range(writer_tp):
+            mapping = _nhd_shard_mapping(writer_tp, rank)
+            gpu_shard = _head_shard(full_kv, writer_tp, rank).cuda()
+            kv_caches = _make_kv_caches(gpu_shard, mapping)
             store = _canonical_handler(
-                _head_shard(full_kv, writer_tp, rank).cuda(),
                 canonical_view(rank, writer_tp),
-                _nhd_shard_mapping(writer_tp, rank),
-                gpu_to_cpu=True,
+                mapping,
+                device_to_cpu=True,
             )
-            _transfer(store, num_blocks, gpu_to_cpu=True)
+            _transfer(store, kv_caches, num_blocks)
         torch.accelerator.synchronize()
 
         for rank in range(reader_tp):
             expected = _head_shard(full_kv, reader_tp, rank)
             gpu_out = torch.zeros_like(expected, device="cuda")
+            mapping = _nhd_shard_mapping(reader_tp, rank)
+            kv_caches = _make_kv_caches(gpu_out, mapping)
             load = _canonical_handler(
-                gpu_out,
                 canonical_view(rank, reader_tp),
-                _nhd_shard_mapping(reader_tp, rank),
-                gpu_to_cpu=False,
+                mapping,
+                device_to_cpu=False,
             )
-            _transfer(load, num_blocks, gpu_to_cpu=False)
+            _transfer(load, kv_caches, num_blocks)
             torch.accelerator.synchronize()
             assert torch.equal(gpu_out.cpu(), expected), (
                 f"reader tp={reader_tp} rank={rank} bytes diverge from the "

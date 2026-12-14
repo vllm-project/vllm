@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING, cast
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -8,6 +12,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
+)
+from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRAContext
+from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
+    LoRAExpertsMixin,
 )
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
@@ -25,71 +33,17 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kMxfp8Static,
 )
+from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.platforms import current_platform
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 if current_platform.is_xpu():
     from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
 
 
-def _validate_expert_map(
-    expert_map: torch.Tensor,
-    global_num_experts: int,
-    local_num_experts: int,
-    device: torch.device,
-) -> None:
-    """Validate that ``expert_map`` matches the expected XPU MoE contract.
-
-    Raises:
-        ValueError: If the dtype, shape, contiguity, device, or value range
-            of ``expert_map`` does not match the expected contract.
-    """
-    if expert_map.dtype != torch.int32:
-        raise ValueError("XPU MoE expert_map must have dtype torch.int32")
-    if expert_map.dim() != 1 or expert_map.numel() != global_num_experts:
-        raise ValueError(
-            "XPU MoE expert_map must have shape "
-            f"({global_num_experts},), got {tuple(expert_map.shape)}"
-        )
-    if not expert_map.is_contiguous():
-        raise ValueError("XPU MoE expert_map must be contiguous")
-    if expert_map.device != device:
-        raise ValueError(
-            "XPU MoE expert_map and hidden states must be on the same device"
-        )
-    if bool(((expert_map < -1) | (expert_map >= local_num_experts)).any()):
-        raise ValueError(
-            "XPU MoE expert_map values must be -1 or local expert IDs in "
-            f"[0, {local_num_experts})"
-        )
-
-
-def prepare_fp8_moe_layer_for_xpu(
-    w13: torch.Tensor,
-    w13_scale: torch.Tensor,
-    w2: torch.Tensor,
-    w2_scale: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Transpose fp8 MoE weights and scales into the XPU kernel layout.
-
-    Returns:
-        The ``(w13, w13_scale, w2, w2_scale)`` tuple with weights transposed
-        on their last two dimensions and 3-D scales similarly transposed.
-    """
-    if w13_scale is not None and w13_scale.ndim == 3:
-        w13_scale = w13_scale.transpose(-1, -2).contiguous()
-    if w2_scale is not None and w2_scale.ndim == 3:
-        w2_scale = w2_scale.transpose(-1, -2).contiguous()
-    return (
-        w13.transpose(-1, -2).contiguous(),
-        w13_scale,
-        w2.transpose(-1, -2).contiguous(),
-        w2_scale,
-    )
-
-
-class XPUExperts(mk.FusedMoEExpertsModular):
-    """Fused MoE expert execution backed by ``vllm_xpu_kernels.XpuFusedMoe``."""
-
+class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -97,7 +51,6 @@ class XPUExperts(mk.FusedMoEExpertsModular):
         max_num_tokens: int | None = None,
         num_dispatchers: int | None = None,
     ):
-        """Initialize the expert module and check for Xe2/Xe3 GPU support."""
         super().__init__(
             moe_config,
             quant_config,
@@ -106,48 +59,43 @@ class XPUExperts(mk.FusedMoEExpertsModular):
         )
         self.gemm1_clamp_limit = quant_config.gemm1_clamp_limit
         self.fused_moe_impl: XpuFusedMoe | None = None
-        is_xe2_or_xe3 = torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
-        if not is_xe2_or_xe3:
-            raise NotImplementedError(
-                "XPUExperts is only supported on Intel Xe2/Xe3 GPUs"
-            )
-        self._expects_unquantized_inputs = is_xe2_or_xe3
+        self._weight_bindings: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._layer: RoutedExperts | None = None
+        self._lora_ones = torch.empty(0)
+        self._expects_unquantized_inputs = self._uses_unquantized_inputs()
+
+    @staticmethod
+    def _uses_unquantized_inputs() -> bool:
+        return torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
 
     @property
     def expects_unquantized_inputs(self) -> bool:
-        """Whether this expert implementation expects unquantized inputs."""
         return self._expects_unquantized_inputs
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
-        """Return the activation tensor layout expected by this backend."""
         return mk.FusedMoEActivationFormat.Standard
 
     @staticmethod
     def _supports_current_device() -> bool:
-        """Return whether the current platform is XPU."""
         return current_platform.is_xpu()
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
-        """Return whether activation-without-multiply variants are supported."""
         return True
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        """Return whether ``activation`` is supported by the XPU kernel."""
         return activation in [
             MoEActivation.SILU,
             MoEActivation.GELU,
             MoEActivation.GELU_TANH,
-            MoEActivation.SITU,
             MoEActivation.SWIGLUOAI,
             MoEActivation.RELU2_NO_MUL,
         ]
 
     @staticmethod
     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
-        """Return whether ``moe_parallel_config`` is supported (always True)."""
         return True
 
     @staticmethod
@@ -155,7 +103,6 @@ class XPUExperts(mk.FusedMoEExpertsModular):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        """Return whether the given weight/activation quantization is supported."""
         SUPPORTED_W_A = [
             (None, None),
             (kFp8StaticTensorSym, None),
@@ -164,7 +111,6 @@ class XPUExperts(mk.FusedMoEExpertsModular):
         return (weight_key, activation_key) in SUPPORTED_W_A
 
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
-        """Return the no-op finalizer, since weighting/reduce happens in-kernel."""
         return TopKWeightAndReduceNoOP()
 
     def workspace_shapes(
@@ -178,11 +124,73 @@ class XPUExperts(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        """Return workspace and output shapes; no extra workspace is needed."""
         workspace1 = (0,)
         workspace2 = (0,)
         output = (M, K)
         return (workspace1, workspace2, output)
+
+    def _weights_match(self, w1: torch.Tensor, w2: torch.Tensor) -> bool:
+        return (
+            self.fused_moe_impl is not None
+            and self._weight_bindings is not None
+            and w1 is self._weight_bindings[0]
+            and w2 is self._weight_bindings[1]
+        )
+
+    def initialize_weights(
+        self,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk: int,
+        activation: MoEActivation,
+        expert_map: torch.Tensor | None,
+    ) -> None:
+        """Bind XpuFusedMoe without prepacking; reuse while weight bindings match."""
+        if self._weights_match(w1, w2):
+            return
+        weight_bindings = (w1, w2)
+        if self._layer is not None:
+            quant_config = self._layer.quant_method.get_fused_moe_quant_config(
+                self._layer
+            )
+            assert quant_config is not None
+            self.quant_config = quant_config
+        if (
+            self.quant_config is not None
+            and self.quant_config.weight_quant_dtype == "mxfp4"
+        ):
+            w1 = w1.view(torch.float4_e2m1fn_x2)
+            w2 = w2.view(torch.float4_e2m1fn_x2)
+        self.fused_moe_impl = XpuFusedMoe(
+            w13=w1,
+            w13_scales=self.w1_scale,
+            w13_bias=self.w1_bias,
+            w2=w2,
+            w2_scales=self.w2_scale,
+            w2_bias=self.w2_bias,
+            n_experts_per_token=topk,
+            activation=activation.value,
+            num_experts=self.moe_config.num_local_experts,
+            ep_rank=self.moe_config.ep_rank,
+            ep_size=self.moe_config.ep_size,
+            expert_map=expert_map,
+            gemm1_clamp_limit=self.gemm1_clamp_limit,
+        )
+        self._weight_bindings = weight_bindings
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Bind XpuFusedMoe and prepack weights in place for this device's GEMM."""
+        self._layer = cast("RoutedExperts", layer)
+        self.initialize_weights(
+            self._layer.w13_weight,
+            self._layer.w2_weight,
+            self.moe_config.experts_per_token,
+            self._layer.activation,
+            self._layer.expert_map,
+        )
+        assert self.fused_moe_impl is not None
+        if not is_weights_pre_processed():
+            self.fused_moe_impl.prepack_weights()
 
     def apply(
         self,
@@ -202,61 +210,140 @@ class XPUExperts(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
-        """Run the fused MoE forward pass, writing results into ``output``.
-
-        Lazily constructs the underlying ``XpuFusedMoe`` kernel wrapper on
-        first call, then dispatches tokens to experts and writes the
-        combined result into ``output`` in place.
-        """
-        if expert_map is not None:
-            _validate_expert_map(
-                expert_map,
-                global_num_experts,
-                self.moe_config.num_local_experts,
-                hidden_states.device,
+        if self.moe_config.is_lora_enabled and apply_router_weight_on_input:
+            raise NotImplementedError(
+                "XPU MoE LoRA requires routing weights on the output."
             )
-        if self.fused_moe_impl is None:
-            topk = topk_ids.size(-1)
-            if (
-                self.quant_config is not None
-                and self.quant_config.weight_quant_dtype == "mxfp4"
-            ):
-                w1 = w1.view(torch.float4_e2m1fn_x2)
-                w2 = w2.view(torch.float4_e2m1fn_x2)
-            self.fused_moe_impl = XpuFusedMoe(
-                w13=w1,
-                w13_scales=self.w1_scale,
-                w13_bias=self.w1_bias,
-                w2=w2,
-                w2_scales=self.w2_scale,
-                w2_bias=self.w2_bias,
-                n_experts_per_token=topk,
-                activation=activation.value,
-                num_experts=self.moe_config.num_local_experts,
-                ep_rank=self.moe_config.ep_rank,
-                ep_size=self.moe_config.ep_size,
-                expert_map=expert_map,
-                gemm1_clamp_limit=self.gemm1_clamp_limit,
-                activation_situ_beta=self.moe_config.activation_situ_beta,
-                activation_situ_linear_beta=(
-                    self.moe_config.activation_situ_linear_beta
-                ),
-            )
+        if not self._weights_match(w1, w2):
+            self.initialize_weights(w1, w2, topk_ids.size(-1), activation, expert_map)
         assert self.fused_moe_impl is not None
-        if expert_map is not None:
-            self.fused_moe_impl.expert_map = expert_map
+        if self.moe_config.ep_size > 1:
+            # Avoid topk_ids = -1, remap them to an
+            # expert not owned by this rank so they are skipped.
+            sentinel = global_num_experts - 1 if self.moe_config.ep_rank == 0 else 0
+            topk_ids = torch.where(topk_ids < 0, sentinel, topk_ids)
+        self._apply_experts(
+            output,
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            expert_map,
+            a1q_scale,
+        )
+
+    def _apply_experts(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+    ) -> None:
+        assert self.fused_moe_impl is not None
+        hooks = {}
+        if self._lora_context is not None:
+            hooks = self._lora_hooks(
+                self._lora_context,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                expert_map,
+            )
         self.fused_moe_impl.apply(
             output=output,
             hidden_states=hidden_states,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             a1q_scale=a1q_scale,
+            **hooks,
         )
+
+    def _lora_hooks(
+        self,
+        ctx: MoELoRAContext,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+    ) -> dict[str, Callable[..., None]]:
+        """Builds XpuFusedMoe hooks that add the LoRA deltas in place.
+
+        gemm1_output / act_output / gemm2_output hold one row per
+        (token, topk) pair grouped by expert; `row_map` gives each pair's
+        row (-1 for skipped pairs), so the LoRA kernels read and accumulate
+        into those rows directly.
+        """
+        impl = self.fused_moe_impl
+        assert impl is not None
+        num_tokens, top_k = topk_ids.shape
+        # The LoRA config lookup only reads the logical [E, N, K] shapes. The
+        # stored weights cannot provide them for every recipe (XpuFusedMoe
+        # relayouts bf16 to [E, K, N]; int4 is packed), so pass shape-only
+        # meta tensors. They allocate no memory, and the real weights held by
+        # fused_moe_impl are untouched.
+        inter_size = impl.inter_size * impl.inter_size_scale
+        hidden_size = hidden_states.shape[-1]
+        w1_shape = torch.empty(
+            (ctx.local_num_experts, 2 * impl.inter_size, hidden_size), device="meta"
+        )
+        w2_shape = torch.empty(
+            (ctx.local_num_experts, hidden_size, inter_size), device="meta"
+        )
+        # moe_gather applies the routing weights to base and LoRA outputs.
+        if self._lora_ones.shape[0] < num_tokens:
+            self._lora_ones = torch.ones_like(topk_weights)
+        unweighted = self._lora_ones[:num_tokens]
+        w13_meta: tuple = ()
+
+        def activation_hook(gemm1_output: torch.Tensor, row_map: torch.Tensor):
+            nonlocal w13_meta
+            w13_meta = self.apply_w13_lora(
+                ctx,
+                y=gemm1_output,
+                x=hidden_states,
+                topk_ids=topk_ids,
+                topk_weights=unweighted,
+                expert_map=expert_map,
+                w1=w1_shape,
+                w2=w2_shape,
+                num_tokens=num_tokens,
+                top_k_num=top_k,
+                row_map=row_map.view(-1),
+            )
+
+        def output_hook(
+            gemm2_output: torch.Tensor,
+            act_output: torch.Tensor,
+            row_map: torch.Tensor,
+        ):
+            sorted_token_ids, expert_ids, num_tokens_post_padded, token_lora_map = (
+                w13_meta
+            )
+            self.apply_w2_lora(
+                ctx,
+                y=gemm2_output.view(num_tokens, top_k, -1),
+                x=act_output,
+                topk_weights=unweighted,
+                sorted_token_ids_lora=sorted_token_ids,
+                expert_ids_lora=expert_ids,
+                num_tokens_post_padded_lora=num_tokens_post_padded,
+                token_lora_mapping=token_lora_map,
+                num_tokens=num_tokens,
+                w1=w1_shape,
+                w2=w2_shape,
+                top_k_num=top_k,
+                row_map=row_map.view(-1),
+            )
+
+        return dict(activation_hook=activation_hook, output_hook=output_hook)
 
 
 class XPUExpertsFp8(XPUExperts):
-    """XPU MoE experts for static-tensor fp8 weight quantization."""
-
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -264,7 +351,6 @@ class XPUExpertsFp8(XPUExperts):
         max_num_tokens: int | None = None,
         num_dispatchers: int | None = None,
     ):
-        """Initialize the fp8 expert module."""
         super().__init__(
             moe_config,
             quant_config,
@@ -277,7 +363,6 @@ class XPUExpertsFp8(XPUExperts):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        """Return whether the given weight/activation quantization is supported."""
         SUPPORTED_W_A = [
             (kFp8StaticTensorSym, None),
             (kFp8StaticTensorSym, kFp8DynamicTensorSym),
@@ -286,7 +371,9 @@ class XPUExpertsFp8(XPUExperts):
 
 
 class XPUExpertsMxFp8(XPUExpertsFp8):
-    """XPU MoE experts for static mxfp8 weight quantization."""
+    @staticmethod
+    def supports_lora() -> bool:
+        return False
 
     def __init__(
         self,
@@ -295,7 +382,6 @@ class XPUExpertsMxFp8(XPUExpertsFp8):
         max_num_tokens: int | None = None,
         num_dispatchers: int | None = None,
     ):
-        """Initialize the mxfp8 expert module and assert the quant dtype."""
         super().__init__(
             moe_config,
             quant_config,
@@ -309,7 +395,6 @@ class XPUExpertsMxFp8(XPUExpertsFp8):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        """Return whether the given weight/activation quantization is supported."""
         SUPPORTED_W_A = [
             (kMxfp8Static, None),
             (kMxfp8Static, kMxfp8Dynamic),
@@ -318,8 +403,6 @@ class XPUExpertsMxFp8(XPUExpertsFp8):
 
 
 class XPUExpertsBlockFp8(XPUExperts):
-    """XPU MoE experts for block-wise fp8 weight quantization."""
-
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -327,7 +410,6 @@ class XPUExpertsBlockFp8(XPUExperts):
         max_num_tokens: int | None = None,
         num_dispatchers: int | None = None,
     ):
-        """Initialize the block-fp8 expert module."""
         super().__init__(
             moe_config,
             quant_config,
@@ -340,7 +422,6 @@ class XPUExpertsBlockFp8(XPUExperts):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        """Return whether the given weight/activation quantization is supported."""
         SUPPORTED_W_A = [
             (kFp8Static128BlockSym, kFp8Dynamic128Sym),
         ]
@@ -367,7 +448,6 @@ class XPUExpertsWNA16(XPUExperts):
         max_num_tokens: int | None = None,
         num_dispatchers: int | None = None,
     ):
-        """Initialize the INT4-symmetric expert module."""
         super().__init__(
             moe_config,
             quant_config,
@@ -380,7 +460,6 @@ class XPUExpertsWNA16(XPUExperts):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        """Return whether the given weight/activation quantization is supported."""
         return (weight_key, activation_key) in (
             (kInt4Static, None),
             (kInt4Static32, None),
@@ -388,7 +467,30 @@ class XPUExpertsWNA16(XPUExperts):
 
 
 class XPUExpertsMxFp4(XPUExperts):
-    """XPU MoE experts for static mxfp4 weight quantization."""
+    @classmethod
+    def activation_key(cls) -> QuantKey | None:
+        return None if cls._uses_unquantized_inputs() else kMxfp4Dynamic
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        # The XPU kernels read the checkpoint layout.
+        return (
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
 
     def __init__(
         self,
@@ -397,7 +499,6 @@ class XPUExpertsMxFp4(XPUExperts):
         max_num_tokens: int | None = None,
         num_dispatchers: int | None = None,
     ):
-        """Initialize the mxfp4 expert module."""
         super().__init__(
             moe_config,
             quant_config,
@@ -416,7 +517,6 @@ class XPUExpertsMxFp4(XPUExperts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        """Return workspace and output shapes, accounting for mxfp4 packing."""
         # K = a1q.size(-1). When activations are pre-quantized packed mxfp4,
         # K is the packed hidden_size (= logical / 2); the kernel output is at
         # logical hidden_size (2 * K). When unquantized (bf16), K is already
@@ -429,9 +529,8 @@ class XPUExpertsMxFp4(XPUExperts):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        """Return whether the given weight/activation quantization is supported."""
-        SUPPORTED_W_A = [
-            (kMxfp4Static, None),
-            (kMxfp4Static, kMxfp4Dynamic),
-        ]
-        return (weight_key, activation_key) in SUPPORTED_W_A
+        return (
+            current_platform.is_xpu()
+            and weight_key == kMxfp4Static
+            and activation_key == XPUExpertsMxFp4.activation_key()
+        )

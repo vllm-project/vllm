@@ -7,6 +7,7 @@
 
 """Inference-only OpenCUA-7B model compatible with HuggingFace weights."""
 
+import typing
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -18,8 +19,10 @@ from transformers.models.qwen2_vl import (
     Qwen2VLProcessor,
     Qwen2VLVideoProcessor,
 )
+from transformers.models.qwen2_vl.processing_qwen2_vl import Qwen2VLProcessorKwargs
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -27,6 +30,7 @@ from vllm.multimodal.inputs import (
 )
 from vllm.multimodal.parse import MultiModalDataItems
 from vllm.multimodal.processing import (
+    BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
     PromptReplacement,
     PromptUpdate,
@@ -78,7 +82,14 @@ class OpenCUAProcessingInfo(Qwen2VLProcessingInfo):
 
 
 class OpenCUAProcessor(Qwen2VLProcessor):
-    def check_argument_for_proper_class(self, attribute_name: str, arg: object) -> None:
+    @classmethod
+    def get_attributes(cls) -> list[str]:  # unref: ignore[unused-method]
+        # `__init__` builds the image and video processors from `vision_config`
+        return ["image_processor", "tokenizer", "video_processor"]
+
+    def check_argument_for_proper_class(  # unref: ignore[unused-method]
+        self, attribute_name: str, arg: object
+    ) -> None:
         if attribute_name == "tokenizer":
             return
         return super().check_argument_for_proper_class(attribute_name, arg)
@@ -122,9 +133,16 @@ class OpenCUAProcessor(Qwen2VLProcessor):
             if not isinstance(images, list):
                 images = [images]
             if len(images) > 0:
-                image_inputs = self.image_processor(
-                    images, return_tensors=return_tensors or "pt"
+                output_kwargs = self._merge_kwargs(
+                    Qwen2VLProcessorKwargs,
+                    tokenizer_init_kwargs=self.tokenizer.init_kwargs,
+                    **kwargs,
                 )
+                images_kwargs = {
+                    **output_kwargs["images_kwargs"],
+                    "return_tensors": return_tensors or "pt",
+                }
+                image_inputs = self.image_processor(images, **images_kwargs)
 
         combined_inputs = {**text_inputs, **image_inputs}
 
@@ -178,7 +196,13 @@ class OpenCUAMultiModalProcessor(BaseMultiModalProcessor[OpenCUAProcessingInfo])
         ]
 
 
-class OpenCUADummyInputsBuilder(Qwen2VLDummyInputsBuilder):
+if typing.TYPE_CHECKING:
+    _OpenCUADummyInputsBuilderBase = BaseDummyInputsBuilder[OpenCUAProcessingInfo]
+else:
+    _OpenCUADummyInputsBuilderBase = Qwen2VLDummyInputsBuilder
+
+
+class OpenCUADummyInputsBuilder(_OpenCUADummyInputsBuilderBase):
     def get_dummy_text(self, mm_counts: Mapping[str, int]) -> str:
         num_images = mm_counts.get("image", 0)
 
@@ -220,10 +244,11 @@ class OpenCUAForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
         nn.Module.__init__(self)
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
-        multimodal_config = vllm_config.model_config.multimodal_config
+        multimodal_config = vllm_config.model_config.get_multimodal_config()
 
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
         self.config = config
+        self.model_config = vllm_config.model_config
         self.vllm_config = vllm_config
         self.multimodal_config = multimodal_config
         self.quant_config = quant_config
@@ -236,6 +261,7 @@ class OpenCUAForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
                 vision_config=config.vision_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 quant_config=self.quant_config,
+                input_norm=build_mm_input_norm(self.model_config),
                 prefix=maybe_prefix(prefix, "visual"),
             )
 

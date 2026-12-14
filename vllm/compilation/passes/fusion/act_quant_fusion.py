@@ -9,7 +9,6 @@ from torch._higher_order_ops.auto_functionalize import auto_functionalized
 from torch._ops import OpOverload
 
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic64Sym,
@@ -22,8 +21,6 @@ from vllm.platforms import current_platform
 from ..vllm_inductor_pass import VllmFusionPatternMatcherPass, VllmPatternReplacement
 from .matcher_utils import MatcherQuantFP8, MatcherSiluAndMul
 from .rms_quant_fusion import QUANT_OPS, empty_bf16, empty_fp32, empty_i32
-
-logger = init_logger(__name__)
 
 FP8_DTYPE = current_platform.fp8_dtype()
 FP4_DTYPE = torch.uint8
@@ -45,8 +42,7 @@ if current_platform.is_cuda_alike():
 
 
 class ActivationQuantPattern(VllmPatternReplacement):
-    """
-    Base class for Activation+Quant fusions.
+    """Base class for Activation+Quant fusions.
     Should not be used directly.
     """
 
@@ -79,9 +75,7 @@ class ActivationQuantPattern(VllmPatternReplacement):
 
 
 class SiluMulFp8StaticQuantPattern(ActivationQuantPattern):
-    """
-    Fusion for SiluMul+Fp8StaticQuant Pattern
-    """
+    """Fusion for SiluMul+Fp8StaticQuant Pattern."""
 
     def __init__(self) -> None:
         super().__init__(kFp8StaticTensorSym)
@@ -126,9 +120,7 @@ class SiluMulFp8StaticQuantPattern(ActivationQuantPattern):
 
 
 class SiluMulNvfp4QuantPattern(ActivationQuantPattern):
-    """
-    Fusion for SiluMul+Nvfp4Quant Pattern
-    """
+    """Fusion for SiluMul+Nvfp4Quant Pattern."""
 
     def __init__(self) -> None:
         super().__init__(kNvfp4Dynamic)
@@ -182,8 +174,7 @@ class SiluMulNvfp4QuantPattern(ActivationQuantPattern):
 
 
 class SiluMulBlockQuantPattern(ActivationQuantPattern):
-    """
-    Fusion for SiluMul+BlockQuant (FP8 dynamic per-group) Pattern.
+    """Fusion for SiluMul+BlockQuant (FP8 dynamic per-group) Pattern.
     Supports group_size 128 and 64 via QuantKey.
     Parameterized on is_scale_transposed for different scale layouts.
     """
@@ -281,8 +272,7 @@ class SiluMulBlockQuantPattern(ActivationQuantPattern):
 
 
 class ActivationQuantFusionPass(VllmFusionPatternMatcherPass):
-    """
-    This pass fuses a pre-defined set of custom ops into fused ops.
+    """This pass fuses a pre-defined set of custom ops into fused ops.
     It uses the torch pattern matcher to find the patterns and replace them.
 
     Because patterns can only be registered once, the pass is a singleton.

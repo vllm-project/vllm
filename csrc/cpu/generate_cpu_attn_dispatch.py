@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-Generate CPU attention dispatch switch cases and kernel instantiations.
-"""
+"""Generate CPU attention dispatch switch cases and kernel instantiations."""
 
 import os
 
@@ -159,7 +157,7 @@ def generate_header_file() -> str:
 #endif
 
 #ifdef __aarch64__
-  #include "cpu_attn_neon.hpp"
+  #include "neon/cpu_attn_neon.hpp"
 #endif
 
 #ifdef __s390x__
