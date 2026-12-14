@@ -28,6 +28,8 @@ def validate_remote_parallel_config(
             "Remote NixlConnector PCP+DCP does not span the full PCP group. "
             f"Remote PCP/DCP={remote_pcp_size}/{remote_dcp_size}."
         )
+    # Replicated-KV PCP peers expose PCP rank 0 for transfers and notifications.
+    # The remaining PCP ranks report send completions locally.
     if (local_pcp_size > 1 and local_dcp_size == 1 and remote_dcp_size > 1) or (
         remote_pcp_size > 1 and remote_dcp_size == 1 and local_dcp_size > 1
     ):
