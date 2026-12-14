@@ -95,6 +95,36 @@ vllm serve <model> \
   }'
 ```
 
+### With HiSparse
+
+With HiSparse, the offloading connector stores the indexer's KV through the CPU tier as usual, and the secondary tiers also hold the sparse attention KV of HiSparse's own host pool. That pool stays the primary tier of those blocks: tiers store each host block once HiSparse publishes it, and a request whose host prefix a tier still holds waits while those blocks are restored into the pool, then proceeds as a host prefix hit. Restored blocks are ordinary host pool blocks, evicted by the pool's own policy and reported in its KV events; restores compete with HiSparse's spills for host capacity, and one that finds the pool full is skipped.
+
+Run HiSparseConnector and OffloadingConnector together:
+
+```bash
+vllm serve <model> --hisparse-config '{...}' \
+  --kv-transfer-config '{
+    "kv_connector": "MultiConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "connectors": [
+        {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"},
+        {
+          "kv_connector": "OffloadingConnector",
+          "kv_role": "kv_both",
+          "kv_connector_extra_config": {
+            "spec_name": "TieringOffloadingSpec",
+            "cpu_bytes_to_use": 10737418240,
+            "secondary_tiers": [{"type": "fs", "root_dir": "/mnt/kv_cache"}]
+          }
+        }
+      ]
+    }
+  }'
+```
+
+The scheduler maps the host pool, so it must be shared memory on one node: pipeline and context parallel size 1, every rank a local tensor-parallel rank, and the `mp` executor when tensor parallel size is above 1. `blocks_per_chunk` must be 1. The `fs`, `obj` and `p2p` tiers support it; vLLM rejects other tiers in this setup at startup.
+
 ## `kv_connector_extra_config` Reference
 
 | Key | Required | Default | Scope | Notes |

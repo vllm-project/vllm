@@ -149,12 +149,12 @@ into registered host memory. Pages needed immediately are mirrored into their
 resident destinations during that copy. Both landing targets then use the same
 fused decode resolver described above.
 
-## Indexer KV offloading
+## KV offloading tiers
 
 HiSparse does not keep a private CPU copy of indexer KV. The indexer remains a
 normal prefix-cacheable GPU cache group. If `OffloadingConnector` is configured
 with HiSparse, it stores and restores that group through the generic KV
-offloading path; HiSparse continues to own only the sparse MLA host tier.
+offloading path.
 
 The two prefix sources can have different hit lengths. When the HiSparse host
 prefix extends beyond the GPU-resident indexer prefix, the scheduler asks
@@ -162,6 +162,28 @@ prefix extends beyond the GPU-resident indexer prefix, the scheduler asks
 host prefix boundary. If that suffix is unavailable, all groups fall back to
 the shorter prefix they share. NIXL P/D transfers continue to place indexer KV
 directly in its GPU group.
+
+With secondary tiers (`TieringOffloadingSpec`), the host pool is also the
+primary tier of the source group's keys (`HiSparseHostPrimary`). The host
+`BlockPool` stays their only allocator and eviction policy; the offloading
+manager only routes source-group keys to it:
+
+- **Mapping.** Workers create the pool as one shared mmap and keep its path;
+  the scheduler maps it and unlinks the path. Tiers see it as a second KV
+  region whose rows are layer-split: block `b` is its page in every layer
+  slab. The pool stays layer-major.
+- **Store.** Each publication of host blocks is stored to the tiers, pinning
+  the blocks until stored. A finished request whose last pages are still in
+  flight keeps a detached publication holding their blocks, so a P/D producer
+  publishes and serves them after finishing; its tiers are finalized after.
+- **Restore.** Beyond the host prefix, the connector looks up source keys in
+  the tiers. Hits are restored into new host blocks and the request waits.
+  Blocks are allocated and published only between scheduler steps, so the
+  pool never changes between a request's prefix lookup and its allocation.
+  Published blocks get the pool's `BlockStored` events; failed restores free
+  their blocks unpublished.
+- **Serving.** Peer lookups go through the same routing, so symmetric P2P
+  serves published host blocks.
 
 ## Spill transaction
 
