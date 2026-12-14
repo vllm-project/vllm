@@ -361,8 +361,7 @@ class StructuredOutputManager:
             return None
 
         # Covers both speculative decoding and diffusion LLMs (canvas_length).
-        # Match the worker's mask stride (decode_query_len), which reserves no
-        # draft rows on a P/D prefill instance (prefill_skip_draft_verification).
+        # Must match the worker's mask stride (decode_query_len).
         max_num_spec_tokens = self.vllm_config.num_spec_tokens_for_verification
         is_diffusion = self.vllm_config.model_config.is_diffusion
         mask_stride = max_num_spec_tokens + (0 if is_diffusion else 1)
