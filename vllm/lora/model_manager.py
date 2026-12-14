@@ -690,19 +690,14 @@ class LoRAModelManager:
     ) -> LoRAModel:
         """Create zero-initialized LoRAModel for warmup."""
         model = LoRAModel(lora_id, rank, {})
-        for module_name, module in self.model.named_modules():
-            if (
-                not is_supported_lora_module(
-                    module_name,
-                    module,
-                    self.supported_lora_modules,
-                )
-                or not isinstance(module, BaseLayerWithLoRA)
-                or (
-                    not isinstance(module, FusedMoEWithLoRA)
-                    and not self._match_target_modules(module_name)
-                )
-                or self._get_punica_wrapper(module_name) is None
+        # Not named_modules(): the lm_head wrapper is registered as `lm_head`
+        # but mounted at `logits_processor`.
+        for module_name, module in self.modules.items():
+            if not is_supported_lora_module(
+                module_name, module, self.supported_lora_modules
+            ) or (
+                not isinstance(module, FusedMoEWithLoRA)
+                and not self._match_target_modules(module_name)
             ):
                 continue
             parts = module_name.split(".")
