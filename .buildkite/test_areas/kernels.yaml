@@ -1653,10 +1653,11 @@ steps:
 - label: ":amd: (MI355) amd-kernels Suite"
   key: amd-kernels-suite-mi355
   automatic_shard: false
+  parallelism: 4
   dind: false
   device: mi355_8
   num_devices: 8
-  timeout_in_minutes: 90
+  timeout_in_minutes: 60
   working_dir: "/vllm-workspace/"
   depends_on:
   - image-build-amd

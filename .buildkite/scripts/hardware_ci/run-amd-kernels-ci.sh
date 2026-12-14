@@ -42,12 +42,18 @@ for pkg in ("amd-kernels", "amd-aiter", "flydsl", "torch"):
 print("visible GPUs:", torch.cuda.device_count())
 PY
 
-python3 "$SRC/tools/ci/ci.py" plan --mode all > "$WORK/targets.tsv"
-echo "Planned $(wc -l < "$WORK/targets.tsv") amd-kernels CI targets"
+SHARD_ID="${BUILDKITE_PARALLEL_JOB:-0}"
+NUM_SHARDS="${BUILDKITE_PARALLEL_JOB_COUNT:-1}"
+
+python3 "$SRC/tools/ci/ci.py" plan \
+  --mode all \
+  --shard-id "$SHARD_ID" \
+  --num-shards "$NUM_SHARDS" > "$WORK/targets.tsv"
+echo "Shard $SHARD_ID/$NUM_SHARDS: planned $(wc -l < "$WORK/targets.tsv") amd-kernels CI targets"
 
 SECONDS=0
 rc=0
-AKR_STRICT_ENV=1 python3 "$SRC/tools/ci/ci.py" run \
+AKR_STRICT_ENV=1 AKR_FLYDSL_CACHE_DIR="$WORK/flydsl-cache" python3 "$SRC/tools/ci/ci.py" run \
   --runner direct \
   --use-installed \
   --targets "$WORK/targets.tsv" \

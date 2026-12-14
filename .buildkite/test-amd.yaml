@@ -6715,7 +6715,8 @@ steps:
   - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx1201.txt
 
 - label: ":amd: (MI355) amd-kernels Suite"
-  timeout_in_minutes: 90
+  timeout_in_minutes: 60
+  parallelism: 4
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx950nightly, amdmi355]
   dind: false
   agent_pool: mi355_8
