@@ -8,12 +8,14 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer
-from vllm.config import ParallelConfig
+from vllm.config import EPLBConfig, ParallelConfig, SpeculativeConfig
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.gpu import model_runner
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import _get_dspark_parallel_config
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
@@ -273,3 +275,156 @@ def test_runner_marks_only_replicated_draft_caches(monkeypatch, draft_dcp_size):
 
     assert layer_configs["target"].spec.dcp_sharded
     assert layer_configs["draft"].spec.dcp_sharded == (draft_dcp_size == 4)
+
+
+@pytest.mark.parametrize("pcp_size", [1, 2])
+def test_dspark_draft_logits_stay_replicated_under_pcp(monkeypatch, pcp_size: int):
+    from vllm.v1.worker.gpu.spec_decode import draft_logits as draft_logits_module
+    from vllm.v1.worker.gpu.spec_decode import speculator as speculator_module
+
+    target_parallel = ParallelConfig(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=pcp_size,
+        distributed_executor_backend="mp",
+    )
+    speculative_config = SimpleNamespace(
+        draft_decode_context_parallel_size=1,
+        enable_adaptive_verification=False,
+    )
+    speculative_config.speculator_config = DSparkSpeculatorConfig(speculative_config)
+    target_config = SimpleNamespace(
+        parallel_config=target_parallel,
+        speculative_config=speculative_config,
+        model_config=SimpleNamespace(head_dtype=torch.float32),
+    )
+
+    class _StopInit(Exception):
+        pass
+
+    created: list[DSparkSpeculator] = []
+
+    def _capture_init(self, config, device):
+        self.vllm_config = config
+        self.max_num_reqs = 8
+        self.num_speculative_steps = 2
+        self.vocab_size = 4
+        self.device = torch.device("cpu")
+        self.draft_watermarker = None
+        self.model = SimpleNamespace()
+        created.append(self)
+        raise _StopInit
+
+    monkeypatch.setattr(DraftModelSpeculator, "__init__", _capture_init)
+    with pytest.raises(_StopInit):
+        DSparkSpeculator(target_config, device=torch.device("cpu"))
+
+    speculator = created[0]
+    monkeypatch.setattr(
+        speculator_module, "batch_sharded_sampling_enabled", lambda *_: True
+    )
+    monkeypatch.setattr(
+        draft_logits_module,
+        "get_tp_group",
+        lambda: SimpleNamespace(rank_in_group=0, world_size=2),
+    )
+    speculator._init_draft_logits(target_model=None)
+
+    assert speculator.draft_logits is not None
+    assert (speculator.draft_logits.row_mapping is not None) == (pcp_size == 1)
+    assert speculator.draft_logits.values.shape[0] == (4 if pcp_size == 1 else 8)
+
+
+def test_dspark_pcp_dummy_run_resets_block_tables(monkeypatch):
+    dummy_calls: list[int] = []
+    speculator = object.__new__(DSparkSpeculator)
+    speculator.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=128)
+    )
+    speculator.context_kv_only = False
+    speculator.num_query_per_req = 4
+    speculator.pcp_manager = object()
+    speculator._replicated_pcp_draft = False
+    speculator.draft_kv_cache_group_id = 0
+    speculator.draft_kv_cache_group_ids = []
+    speculator.draft_tokens = torch.zeros((4, 4), dtype=torch.int32)
+    speculator.block_tables = SimpleNamespace(
+        get_dummy_block_tables=lambda n: dummy_calls.append(n)
+    )
+    monkeypatch.setattr(speculator, "_store_hidden_states", lambda *_: None)
+    monkeypatch.setattr(speculator, "_precompute_context_kv", lambda *_: None)
+
+    input_batch = SimpleNamespace(
+        num_reqs=2,
+        num_tokens=4,
+        seq_lens_cpu_upper_bound=torch.tensor([8, 8], dtype=torch.int32),
+    )
+    speculator.propose(
+        input_batch=input_batch,
+        attn_metadata={},
+        slot_mappings={},
+        last_hidden_states=torch.empty(0),
+        aux_hidden_states=None,
+        num_sampled=torch.empty(0),
+        num_rejected=torch.empty(0),
+        last_sampled=torch.empty(0),
+        next_prefill_tokens=torch.empty(0),
+        temperature=torch.empty(0),
+        seeds=torch.empty(0),
+        dummy_run=True,
+        num_speculative_tokens=0,
+    )
+
+    assert dummy_calls == [2]
+
+
+@pytest.mark.parametrize(
+    ("draft_enable_eplb", "model_type"),
+    [(False, "deepseek_v41"), (True, "mistral_large_4")],
+)
+def test_dspark_pcp_only_disables_unused_draft_eplb(
+    monkeypatch, draft_enable_eplb: bool, model_type: str
+):
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    target_parallel = ParallelConfig(
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=4,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(num_redundant_experts=4),
+        distributed_executor_backend="mp",
+    )
+
+    class _FakeSpecConfig(SpeculativeConfig):
+        @property
+        def speculator_config(self):
+            return DSparkSpeculatorConfig(self)
+
+    speculative_config = object.__new__(_FakeSpecConfig)
+    speculative_config.draft_enable_eplb = draft_enable_eplb
+    speculative_config.draft_decode_context_parallel_size = 1
+    speculative_config.enable_adaptive_verification = False
+    speculative_config.resolved_draft_num_redundant_experts = None
+    speculative_config.draft_model_config = _FakeModelConfig(
+        hf_config=_FakeHFConfig(model_type=model_type)
+    )
+    target_config = SimpleNamespace(
+        parallel_config=target_parallel, speculative_config=speculative_config
+    )
+
+    class _CapturedConfig(Exception):
+        pass
+
+    def _capture_init(self, config, device):
+        raise _CapturedConfig(config)
+
+    monkeypatch.setattr(DraftModelSpeculator, "__init__", _capture_init)
+    with pytest.raises(_CapturedConfig) as captured:
+        DSparkSpeculator(target_config, device=torch.device("cpu"))
+
+    draft_parallel = captured.value.args[0].parallel_config
+    assert draft_parallel.prefill_context_parallel_size == 1
+    assert not draft_parallel.enable_eplb
+    assert draft_parallel.eplb_config.num_redundant_experts == 0
+    assert target_parallel.prefill_context_parallel_size == 4
+    assert target_parallel.enable_eplb
+    assert target_parallel.eplb_config.num_redundant_experts == 4
