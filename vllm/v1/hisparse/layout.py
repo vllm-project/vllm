@@ -494,6 +494,30 @@ def _build_hisparse_kv_cache_tensors(
     return tensors
 
 
+def hisparse_host_kv_cache_tensors(
+    host_group: KVCacheGroup, num_blocks: int
+) -> list[KVCacheTensor]:
+    """Placement of the host pool's layers. Each worker allocates the pool
+    this way; the scheduler, whose KV cache config places no tensors,
+    recomputes it to map the pool."""
+    from vllm.v1.core.kv_cache_planning import (
+        _get_kv_cache_bytes_per_block,
+        validate_kv_cache_layout,
+    )
+
+    host_layout = KVCacheLayout.LBNHC
+    validate_kv_cache_layout(host_layout, [host_group])
+    bytes_per_block = _get_kv_cache_bytes_per_block([host_group], host_layout)
+    return _build_hisparse_kv_cache_tensors(
+        [host_group],
+        num_blocks,
+        bytes_per_block * num_blocks,
+        host_layout,
+        bytes_per_block,
+        host_resident=True,
+    )
+
+
 def get_hisparse_kv_cache_config(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroup],
@@ -515,19 +539,11 @@ def get_hisparse_kv_cache_config(
         device_pool_groups, num_blocks, size, layout, bytes_per_block
     )
 
-    host_groups = [hisparse_layout.host_group]
-    host_layout = KVCacheLayout.LBNHC
-    validate_kv_cache_layout(host_layout, host_groups)
-    host_bytes_per_block = _get_kv_cache_bytes_per_block(host_groups, host_layout)
-    host_size = host_bytes_per_block * hisparse_layout.host_num_blocks
-    kv_cache_tensors[:0] = _build_hisparse_kv_cache_tensors(
-        host_groups,
-        hisparse_layout.host_num_blocks,
-        host_size,
-        host_layout,
-        host_bytes_per_block,
-        host_resident=True,
+    host_tensors = hisparse_host_kv_cache_tensors(
+        hisparse_layout.host_group, hisparse_layout.host_num_blocks
     )
+    host_size = host_tensors[0].size
+    kv_cache_tensors[:0] = host_tensors
     logger.info_once(
         "HiSparse HMA: %.1f GiB host pool (%d blocks), %.1f GiB shared "
         "GPU indexer/device/hot pool (%d blocks).",
@@ -539,7 +555,7 @@ def get_hisparse_kv_cache_config(
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=kv_cache_tensors,
-        kv_cache_groups=[*host_groups, *device_pool_groups],
+        kv_cache_groups=[hisparse_layout.host_group, *device_pool_groups],
         hisparse_host_num_blocks=hisparse_layout.host_num_blocks,
         hisparse_host_block_stride=hisparse_layout.host_block_stride,
         hisparse_shared_host_pool=hisparse_layout.shared_host_pool,

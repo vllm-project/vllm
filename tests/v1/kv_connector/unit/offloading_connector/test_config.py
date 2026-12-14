@@ -621,35 +621,17 @@ def test_hisparse_partial_group_size_survives_scheduler_flattening():
 
 
 def _hisparse_host_kv_cache_config(num_blocks: int, page: int) -> KVCacheConfig:
-    """A HiSparse config whose host pool holds two source layers, laid out
-    layer-major: each layer is a slab of num_blocks pages."""
+    """The scheduler's config for a HiSparse host pool of two source layers.
+    Like every scheduler config, it places no tensors."""
     spec = _full_attention_spec()
     assert spec.page_size_bytes == page
     source = make_kv_cache_group(["source.0", "source.1"], spec, host_resident=True)
     indexer = make_kv_cache_group(
         ["indexer"], _full_attention_spec(), role=KVCacheGroupRole.HISPARSE_INDEXER
     )
-    host_size = 2 * num_blocks * page
     return KVCacheConfig(
         num_blocks=4,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=host_size,
-                layers=["source.1"],
-                layer_stride=num_blocks * page,
-                block_stride=page,
-                offset=num_blocks * page,
-                host_resident=True,
-            ),
-            KVCacheTensor(
-                size=host_size,
-                layers=["source.0"],
-                layer_stride=num_blocks * page,
-                block_stride=page,
-                offset=0,
-                host_resident=True,
-            ),
-        ],
+        kv_cache_tensors=[],
         kv_cache_groups=[source, indexer],
         hisparse_host_num_blocks=num_blocks,
         hisparse_host_block_stride=2 * page + 512,

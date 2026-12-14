@@ -79,6 +79,7 @@ def build_hisparse_host_pool_config(
     Raises for setups where the scheduler cannot map the pool or a tier
     cannot move its layer-split blocks.
     """
+    from vllm.v1.hisparse.layout import hisparse_host_kv_cache_tensors
     from vllm.v1.hisparse.runtime import (
         hisparse_host_pool_offloaded,
         hisparse_host_region_id,
@@ -123,8 +124,7 @@ def build_hisparse_host_pool_config(
             tensor.block_stride,
             group.kv_cache_specs[layer].page_size_bytes,
         )
-        for tensor in kv_cache_config.kv_cache_tensors
-        if tensor.host_resident
+        for tensor in hisparse_host_kv_cache_tensors(group, num_blocks)
         for i, layer in enumerate(tensor.layers)
     )
     return OffloadingHostPoolConfig(
