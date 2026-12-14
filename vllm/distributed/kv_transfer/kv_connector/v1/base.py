@@ -97,6 +97,10 @@ class KVConnectorTransferResults:
     finished_sending: set[str] = field(default_factory=set)
     finished_recving: set[str] = field(default_factory=set)
     failed_recving: set[str] = field(default_factory=set)
+    kv_checksums: dict[str, bytes] = field(default_factory=dict)
+    """Producer KV checksums of loads, reported once on receipt (before or
+    with the load's `finished_recving`), by connectors that carry them in
+    their own messages (see `SchedulerOutput.kv_checksums_to_send`)."""
 
 
 class SupportsHMA(ABC):
@@ -187,6 +191,17 @@ class KVConnectorBase_V1(ABC):
     _cache_hit_source = CacheHitSource.EXTERNAL_UNSPECIFIED
 
     @property
+    def supports_transfer_polling(self) -> bool:
+        """Whether the worker may call `get_transfer_results()` and
+        `get_block_ids_with_load_errors()` between steps, as often as every
+        fraction of a millisecond and with no finished request IDs, to report
+        finished transfers sooner, followed by `build_connector_worker_meta()`
+        when they find any. These calls are made on the thread that runs the
+        model, on its stream. Defaults to False.
+        """
+        return False
+
+    @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         """Whether external hits can complete divergent local hybrid hits.
 
@@ -225,6 +240,16 @@ class KVConnectorBase_V1(ABC):
         """
         return self._kv_transfer_config.is_kv_producer
 
+    @property
+    def has_unordered_loads(self) -> bool:
+        """Whether this connector may load KV into blocks without ordering the
+        writes after GPU work already enqueued on the compute stream.
+
+        If True, blocks must not be reused until the steps that write them have
+        completed, including the drafter. Defaults to the consumer role.
+        """
+        return self._kv_transfer_config.is_kv_consumer
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Whether the connector can follow the KV cache remap of sleep mode."""
@@ -252,6 +277,11 @@ class KVConnectorBase_V1(ABC):
         """
         return False
 
+    @classmethod
+    def supports_checkpoint(cls, vllm_config: "VllmConfig") -> bool:
+        """Whether a process checkpoint of the engine can be restored."""
+        return False
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -275,6 +305,16 @@ class KVConnectorBase_V1(ABC):
     @property
     def role(self) -> KVConnectorRole:
         return self._role
+
+    def checkpoint_prepare(self) -> None:
+        """Release transports and peer state before a process checkpoint. The
+        KV cache is already released."""
+        return
+
+    def checkpoint_restore(self) -> None:
+        """Bring back what `checkpoint_prepare` released, under the new
+        `kv_transfer_config.engine_id`."""
+        return
 
     # ==============================
     # Worker-side methods
@@ -378,7 +418,10 @@ class KVConnectorBase_V1(ABC):
 
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata):
         """Handle preempted requests or evicted blocks BEFORE they are overwritten.
-        Needed for connectors which use async saves (e.g., OffloadingConnector)
+
+        The model runner calls this before updating request state, including
+        steps with no scheduled tokens. Connectors with asynchronous saves must
+        ensure their reads complete before page reuse.
         """
         return
 
@@ -457,11 +500,14 @@ class KVConnectorBase_V1(ABC):
         to track which workers are done.
 
         Returns:
-            ids of requests that have finished asynchronous transfer
-            (requests that previously returned True from request_finished()),
-            tuple of (sending/saving ids, recving/loading ids).
-            The finished saves/sends req ids must belong to a set provided in a
-            call to this method (this call or a prior one).
+            ids of requests that have finished asynchronous transfer,
+            tuple of (sending/saving ids, recving/loading ids). Report each
+            completed send only once per worker. Normally these requests
+            previously returned True from request_finished() and their ids were
+            provided in this call or a prior one. A connector reporting sends
+            earlier must defer their release in update_connector_output() until
+            request_finished() and discard completions for requests whose blocks
+            have already been freed.
 
         """
         return None, None

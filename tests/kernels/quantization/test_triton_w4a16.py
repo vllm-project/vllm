@@ -23,6 +23,8 @@ if not current_platform.is_rocm():
 
 pytest.importorskip("triton")
 
+from vllm.platforms.rocm import on_gfx950  # noqa: E402
+
 device = "cuda"
 
 triton_w4a16_module = importlib.import_module(
@@ -79,6 +81,9 @@ def _w4a16_reference(
 ) -> torch.Tensor:
     """Reference implementation for W4A16.
 
+    Dequantized weights are rounded to a_mk.dtype like the kernel does, so
+    fp32 summation order is the only source of error.
+
     a_mk: [M,K] fp16/bf16
     b_packed_kn8: [K, N//8] int32, N-packed int4 weights
     scales_gn: [K//G, N] fp16/bf16
@@ -105,8 +110,8 @@ def _w4a16_reference(
         z_gn = _unpack_int4_along_n(qzeros_gn8, bits)  # [G,N] in groups
         z_full = z_gn.repeat_interleave(G, dim=0)  # [K,N]
 
-    s_full = scales_gn.repeat_interleave(G, dim=0).to(torch.float32)  # [K,N]
-    w_fp = (w_int4 - z_full).to(torch.float32) * s_full  # [K,N]
+    s_full = scales_gn.repeat_interleave(G, dim=0)  # [K,N]
+    w_fp = ((w_int4 - z_full).to(a_mk.dtype) * s_full).to(torch.float32)  # [K,N]
 
     out = a_mk.to(torch.float32) @ w_fp  # [M,N]
     return out.to(a_mk.dtype)
@@ -159,6 +164,14 @@ def test_triton_w4a16_gemm_fake_impl():
         (1, 256, 256, 16, False, 8),
         (33, 512, 512, 32, False, 8),
         (256, 1024, 512, 128, False, 8),
+        # Channelwise (group_size == K) with K not a power of two.
+        (1, 96, 256, 96, False, 4),
+        # gfx950: decode split-K, prefill 256x128 tiles with a 2-way split, and
+        # prefill 128x128 tiles.
+        (16, 4096, 1024, 128, False, 4),
+        (512, 1024, 4096, 128, True, 4),
+        (512, 1024, 4096, 128, False, 8),
+        (128, 1024, 8192, 128, False, 4),
     ],
 )
 def test_triton_w4a16_gemm_matches_reference(dtype, M, K, N, G, has_zp, bits):
@@ -203,6 +216,65 @@ def test_triton_w4a16_gemm_matches_reference(dtype, M, K, N, G, has_zp, bits):
     )
 
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="gfx950 split-K dispatch only")
+@pytest.mark.parametrize(
+    "M,K,N,G,has_zp,bits",
+    [
+        (1, 4096, 256, 128, False, 4),
+        (32, 2048, 512, 32, True, 4),
+        (128, 2048, 256, 64, False, 4),
+        (1, 4096, 256, 128, False, 8),
+        (32, 2048, 512, 32, True, 8),
+    ],
+)
+def test_triton_w4a16_gemm_split_k_matches_reference(M, K, N, G, has_zp, bits):
+    """Split-K partials are reduced in fixed order: accurate and deterministic."""
+    assert triton_w4a16_module._gfx950_config(M, N, K)[3] > 1
+
+    set_random_seed(0)
+    dtype = torch.bfloat16
+    zp_bias = 1 << (bits - 1)
+    a = (0.25 * torch.randn((M, K), device=device, dtype=torch.float32)).to(dtype)
+    w_int = torch.randint(0, 1 << bits, (K, N), device=device, dtype=torch.int32)
+    b_packed = _pack_int4_along_n(w_int, bits)
+    # Keep outputs at the int4 magnitude so one tolerance fits both widths.
+    scale_max = 0.05 / (1 << (bits - 4))
+    scales = (scale_max * torch.rand((K // G, N), device=device)).to(dtype)
+    qzeros = None
+    if has_zp:
+        zeros = torch.randint(
+            0, 1 << bits, (K // G, N), device=device, dtype=torch.int32
+        )
+        qzeros = _pack_int4_along_n(zeros, bits)
+
+    def run():
+        return triton_w4a16_gemm(
+            a=a,
+            b_q=b_packed,
+            scales=scales,
+            qzeros=qzeros,
+            group_size=G,
+            zp_bias=zp_bias,
+            bits=bits,
+        )
+
+    out = run()
+    ref = _w4a16_reference(
+        a,
+        b_packed,
+        scales,
+        group_size=G,
+        qzeros_gn8=qzeros,
+        zp_bias=zp_bias,
+        bits=bits,
+    )
+    torch.testing.assert_close(out, ref)
+
+    # No atomics in the reduction, so repeated launches are bitwise identical.
+    for _ in range(3):
+        torch.testing.assert_close(run(), out, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")

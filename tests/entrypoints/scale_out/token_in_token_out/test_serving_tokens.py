@@ -260,10 +260,6 @@ async def test_generate_explicit_null_max_tokens_respects_server_cap(client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="parallel sampling (n > 1) is not supported by the Rust frontend",
-)
 async def test_generate_returns_all_choices_when_n_greater_than_one(client):
     """Regression: `n > 1` must return `n` choices.
 
@@ -532,9 +528,9 @@ async def test_stop_string_workflow(client, tokenizer, messages):
     # stop_checker = StopChecker(
     #     max_model_len=1024, get_tokenizer_for_seq=lambda _: tokenizer
     # )
-    stop_str, truncate_to = check_stop_strings(
-        generate_res, len(generate_res), ["27 member"], False
-    )
+    stop = check_stop_strings(generate_res, len(generate_res), ["27 member"], False)
+    assert stop is not None
+    stop_str, truncate_to = stop
     assert stop_str == "27 member"
     # abort request that hit stop string (requires tokens-only mode)
     # res = await client.post("/abort_requests", json={"request_ids": ["generate-tokens-42"]}) # noqa: E501
@@ -581,10 +577,6 @@ async def test_stop_strings_rejected_without_tokenizer(client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="the Rust frontend has no --tokens-only and words this error differently",
-)
 @pytest.mark.parametrize(
     "server", [["--tokens-only"], ["--skip-tokenizer-init"]], indirect=True
 )
@@ -600,7 +592,8 @@ async def test_bad_words_rejected_without_tokenizer(client):
     }
     resp = await client.post(GEN_ENDPOINT, json=payload)
     assert resp.status_code == 400
-    assert "bad_words" in resp.json()["error"]["message"]
+    # Python names the field; the Rust frontend names the missing tokenizer.
+    assert "tokenizer" in resp.json()["error"]["message"]
 
     sampling_params["bad_words"] = None
     resp = await client.post(GEN_ENDPOINT, json=payload)
@@ -614,8 +607,8 @@ async def test_bad_words_rejected_without_tokenizer(client):
         [
             "--enable-lora",
             "--lora-modules",
-            "Alice=vllm-project/self_cognition_Alice",
-            "Bob=vllm-project/self_cognition_Bob",
+            "Alice=vllm/self_cognition_Alice",
+            "Bob=vllm/self_cognition_Bob",
             "--max-lora-rank",
             "64",
             "--max-cpu-loras",
@@ -837,10 +830,6 @@ def _text_mode_payload(token_ids, **sampling_params) -> dict:
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="output_mode is not supported by the Rust frontend",
-)
 async def test_text_mode_matches_chat_completions(client, tokenizer, messages):
     token_ids = _chat_prompt_token_ids(tokenizer, messages)
 
@@ -865,10 +854,6 @@ async def test_text_mode_matches_chat_completions(client, tokenizer, messages):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="output_mode is not supported by the Rust frontend",
-)
 async def test_text_mode_stream_matches_non_stream(client, tokenizer, messages):
     token_ids = _chat_prompt_token_ids(tokenizer, messages)
     payload = _text_mode_payload(token_ids)
@@ -892,10 +877,6 @@ async def test_text_mode_stream_matches_non_stream(client, tokenizer, messages):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="output_mode is not supported by the Rust frontend",
-)
 @pytest.mark.parametrize(
     "overrides, expected",
     [
@@ -1088,10 +1069,6 @@ async def _wait_for_gauge(client, name: str, value: float) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="the Rust frontend does not read X-Vllm-Priority on this endpoint",
-)
 @pytest.mark.parametrize(
     "server",
     [["--scheduling-policy", "priority", "--max-num-seqs", "1"]],
@@ -1137,10 +1114,6 @@ async def test_generate_priority_header_overrides_body(client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="the Rust frontend does not read X-Vllm-Priority on this endpoint",
-)
 @pytest.mark.parametrize(
     "server",
     [["--scheduling-policy", "priority", "--max-num-seqs", "1"]],
