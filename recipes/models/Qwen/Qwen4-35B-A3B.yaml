@@ -343,13 +343,10 @@ guide: |
     NVFP4 QSA support on SM121 and needs `--kv-cache-dtype fp8`. The vision
     encoder needs an R595+ driver (CUDA 13.2). GPU and CPU share memory, so
     `--gpu-memory-utilization 0.75` leaves room for the host.
-  - **RTX PRO 6000:** the MTP drafter reads the 1 GB BF16 `lm_head` once per
-    draft token. Giving it an NVFP4 copy of the head
-    (`draft_lm_head_quantization`) raises output tokens/s by 15% at
-    concurrency 1 and by 3% at 64 on the FP8 checkpoint. The target still
-    verifies with its BF16 head, so only the acceptance rate can change. To
-    use it, pass this `--speculative-config` instead of the default:
-    `'{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true,"draft_lm_head_quantization":"nvfp4"}'`.
+  - **RTX PRO 6000:** add `"draft_lm_head_quantization":"nvfp4"` to
+    `--speculative-config` to speed up decode: MTP drafts with an NVFP4
+    `lm_head` while the target still verifies with its BF16 head, so the
+    output distribution is unchanged.
   - **MI350X / MI355X:** both checkpoints serve the routed experts as MXFP4. The
     default command serves the BF16 checkpoint with `--quantization mxfp4`,
     which quantizes them at load; its `--quantization-config` keeps attention
