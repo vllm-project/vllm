@@ -459,7 +459,8 @@ def test_prompt_logprob_token_ids_validation():
         )
         return params.prompt_logprob_token_ids
 
-    assert verify(prompt_logprob_token_ids=[[], [1], [4, 3, 2, 1]]).tolist() == [
+    ragged = [[], [np.int32(1)], [4, 3, 2, 1]]
+    assert verify(prompt_logprob_token_ids=ragged).tolist() == [
         [-1] * 4,
         [1, -1, -1, -1],
         [4, 3, 2, 1],
@@ -480,7 +481,15 @@ def test_prompt_logprob_token_ids_validation():
         verify(prompt_logprob_token_ids=np.array([1, 2]))
     with pytest.raises(VLLMValidationError, match=r"shape \[num_rows, num_ids\]"):
         verify(prompt_logprob_token_ids=[1, 2])
-    for bad_ids in ([[None]], [[2**63]], [[[1]]], [[[1], 2]]):
+    for bad_ids in (
+        [[1.5]],
+        [["3"]],
+        [[True]],
+        [[None]],
+        [[2**63]],
+        [[[1]]],
+        [[[1], 2]],
+    ):
         with pytest.raises(VLLMValidationError, match="integer token ids"):
             verify(prompt_logprob_token_ids=bad_ids)
     with pytest.raises(VLLMValidationError, match="out-of-vocab"):
@@ -504,6 +513,15 @@ def test_prompt_logprob_token_ids_validation():
     verify(prompt_logprobs=1, prompt_logprob_start=3)
     with pytest.raises(VLLMValidationError, match="non-negative"):
         verify(prompt_logprobs=1, prompt_logprob_start=-1)
+
+
+def test_prompt_logprob_token_ids_reject_fractional_ids(vllm_model):
+    prompt = TokensPrompt(prompt_token_ids=[10, 20, 30])
+    params = SamplingParams(
+        temperature=0, max_tokens=1, prompt_logprob_token_ids=[[10], [20, 30.9]]
+    )
+    with pytest.raises(VLLMValidationError, match="integer token ids"):
+        vllm_model.llm.generate(prompt, params)
 
 
 def test_prompt_logprob_token_ids_reject_fast_prefill():
