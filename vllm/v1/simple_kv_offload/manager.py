@@ -20,7 +20,7 @@ from vllm.distributed.kv_events import (
 from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, free_blocks
 from vllm.v1.core.kv_cache_coordinator import (
     KVCacheCoordinator,
     get_kv_cache_coordinator,
@@ -234,8 +234,6 @@ class SimpleCPUOffloadScheduler:
         # LCM) but is NOT assumed to equal it.
         self.fa_block_size: int = self.group_block_sizes[self.fa_gidx]
         assert self.block_size % self.fa_block_size == 0
-        # Shares the CPU slabs, and with them the free count, with every pool.
-        self.cpu_block_pool: BlockPool = self.cpu_coordinator.block_pool
         # CPU block pool of each KV cache group, whose block ids are its own.
         self._cpu_block_pools = tuple(
             manager.block_pool for manager in self.cpu_coordinator.single_type_managers
@@ -359,7 +357,7 @@ class SimpleCPUOffloadScheduler:
     ) -> None:
         """Unpin GPU blocks, each returning to its group's pool."""
         pools = self._gpu_block_pools
-        pools[0].free_blocks(
+        free_blocks(
             (pools[group].blocks[block] for group, block in zip(group_ids, block_ids)),
             evict_first=evict_first,
         )
@@ -383,7 +381,7 @@ class SimpleCPUOffloadScheduler:
         pool = self._cpu_block_pools[group_id]
         spare = self._spare_cpu_blocks[pool]
         if not spare:
-            if not pool.get_num_free_blocks():
+            if not pool.slab_pool.get_num_free_slabs():
                 return None
             spare.extend(reversed(pool.get_new_blocks(pool.blocks_per_slab)))
         return spare.pop().block_id
@@ -885,6 +883,7 @@ class SimpleCPUOffloadScheduler:
             secondary_mm_idx = 0
             start = state.num_stored_blocks[g]
             gpu_block_pool = self._gpu_block_pools[g]
+            cpu_block_pool = self._cpu_block_pools[g]
             for i, gpu_block_id in enumerate(group_gpu_ids[start:ready], start=start):
                 gpu_block = gpu_block_pool.blocks[gpu_block_id]
                 if gpu_block.is_null:
@@ -922,10 +921,8 @@ class SimpleCPUOffloadScheduler:
                         else maybe_convert_block_hash(resolved_hashes[i - 1])
                     )
                     lora_req = request.lora_request
-                    extra_keys, curr_mm_idx = (
-                        self.cpu_block_pool.generate_event_extra_keys(
-                            request, token_start, token_end, curr_mm_idx
-                        )
+                    extra_keys, curr_mm_idx = cpu_block_pool.generate_event_extra_keys(
+                        request, token_start, token_end, curr_mm_idx
                     )
                     meta_by_hash = {
                         primary_block_hash: BlockStoreMeta(
@@ -937,10 +934,10 @@ class SimpleCPUOffloadScheduler:
                             lora_name=lora_req.name if lora_req else None,
                             extra_keys=extra_keys,
                             lookahead_token_ids=(
-                                self.cpu_block_pool.get_lookahead_token_ids(
+                                cpu_block_pool.get_lookahead_token_ids(
                                     request, token_end
                                 )
-                                if self.cpu_block_pool.num_hash_lookahead_tokens
+                                if cpu_block_pool.num_hash_lookahead_tokens
                                 else None
                             ),
                         )
@@ -956,7 +953,7 @@ class SimpleCPUOffloadScheduler:
                         hash_start = hash_idx * self.hash_block_size
                         hash_end = hash_start + self.hash_block_size
                         secondary_extra_keys, secondary_mm_idx = (
-                            self.cpu_block_pool.generate_event_extra_keys(
+                            cpu_block_pool.generate_event_extra_keys(
                                 request,
                                 hash_start,
                                 hash_end,
@@ -977,10 +974,10 @@ class SimpleCPUOffloadScheduler:
                             extra_keys=secondary_extra_keys,
                             block_size=self.hash_block_size,
                             lookahead_token_ids=(
-                                self.cpu_block_pool.get_lookahead_token_ids(
+                                cpu_block_pool.get_lookahead_token_ids(
                                     request, hash_end
                                 )
-                                if self.cpu_block_pool.num_hash_lookahead_tokens
+                                if cpu_block_pool.num_hash_lookahead_tokens
                                 else None
                             ),
                         )
@@ -1031,7 +1028,7 @@ class SimpleCPUOffloadScheduler:
 
         stats.set_gauge(
             MetricName.USED_BLOCKS,
-            self.num_cpu_blocks - self.cpu_block_pool.get_num_free_blocks(),
+            self.num_cpu_blocks - self.cpu_coordinator.slab_pool.get_num_free_slabs(),
         )
         pending = sum(
             len(t.cpu_block_ids)
@@ -1178,7 +1175,7 @@ class SimpleCPUOffloadScheduler:
                         token_ids = meta.token_ids if meta else []
                         parent_block_hash = meta.parent_block_hash if meta else None
                         extra_keys = meta.extra_keys if meta else None
-                    self.cpu_block_pool.kv_event_queue.append(
+                    self.cpu_coordinator.kv_event_queue.append(
                         BlockStored(
                             block_hashes=[
                                 maybe_convert_block_hash(get_block_hash(block_hash))
@@ -1210,14 +1207,14 @@ class SimpleCPUOffloadScheduler:
 
         # Free CPU and GPU blocks' ref counts to turn them into prefix cache.
         # Lazy stores come from the GPU eviction end; return them there.
-        self.cpu_block_pool.free_blocks(cpu_blocks)
+        free_blocks(cpu_blocks)
         self._free_gpu_blocks(
             transfer.group_ids, gpu_block_ids, evict_first=self._lazy_mode
         )
 
     def _release_transfer_refs(self, transfer: TransferMeta) -> None:
         """Release transfer refs without making copied data cacheable."""
-        self.cpu_block_pool.free_blocks(self._cpu_blocks(transfer))
+        free_blocks(self._cpu_blocks(transfer))
         self._free_gpu_blocks(transfer.group_ids, transfer.gpu_block_ids)
 
     def has_pending_stores(self) -> bool:
@@ -1342,7 +1339,7 @@ class SimpleCPUOffloadScheduler:
         boundary_tokens = min(
             get_reusable_prefix_length(
                 request.num_prompt_tokens,
-                num_hash_lookahead_tokens=self.cpu_block_pool.num_hash_lookahead_tokens,
+                num_hash_lookahead_tokens=self.cpu_coordinator.num_hash_lookahead_tokens,
                 alignment_tokens=self.hash_block_size,
             ),
             len(request.block_hashes) * self.hash_block_size,
@@ -1390,7 +1387,7 @@ class SimpleCPUOffloadScheduler:
             blk for grp in cpu_hit_blocks for blk in grp if not blk.is_null
         ]
         if blocks_to_free:
-            self.cpu_block_pool.free_blocks(reversed(blocks_to_free))  # tail first
+            free_blocks(reversed(blocks_to_free))  # tail first
 
     def _cleanup_load_request(self, req_id: str) -> int:
         """Release all load resources for a request.
@@ -1419,9 +1416,7 @@ class SimpleCPUOffloadScheduler:
 
         if state.transfer_meta is not None:
             # Free CPU touch refs, tail first
-            self.cpu_block_pool.free_blocks(
-                reversed(self._cpu_blocks(state.transfer_meta))
-            )
+            free_blocks(reversed(self._cpu_blocks(state.transfer_meta)))
             # Free GPU touch refs
             self._free_gpu_blocks(
                 state.transfer_meta.group_ids, state.transfer_meta.gpu_block_ids
@@ -1447,7 +1442,7 @@ class SimpleCPUOffloadScheduler:
             request.block_hashes, max_length
         )
         self._touch_cpu_blocks(hit)
-        self.cpu_block_pool.free_blocks(reversed([blk for grp in hit for blk in grp]))
+        free_blocks(reversed([blk for grp in hit for blk in grp]))
 
     def _cleanup_store_request(self, req_id: str) -> None:
         """Release store metadata for a request.
@@ -1467,7 +1462,7 @@ class SimpleCPUOffloadScheduler:
         state.store_events.clear()
 
     def take_events(self) -> Iterable[KVCacheEvent]:
-        events = self.cpu_block_pool.take_events()
+        events = self.cpu_coordinator.take_events()
         for event in events:
             if isinstance(event, BlockRemoved):
                 event.medium = self.kv_event_medium

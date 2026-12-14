@@ -18,7 +18,7 @@ from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, free_blocks
 from vllm.v1.core.kv_cache_coordinator import (
     get_kv_cache_coordinator,
     replay_boundaries,
@@ -320,7 +320,6 @@ class UMBPStoreConnectorScheduler:
         )
         self._local_cache_lookup: Callable[[int, bytes], bool] | None = None
         if self._lookup_coordinator is not None:
-            self._lookup_coordinator.block_pool = self._lookup_pool
             for manager in self._lookup_coordinator.single_type_managers:
                 manager.block_pool = self._lookup_pool
                 manager._null_block = self._lookup_pool.null_block
@@ -431,8 +430,7 @@ class UMBPStoreConnectorScheduler:
     def _free(self, block_ids: Iterable[tuple[int, int]]) -> None:
         """Unpin (group, block id) pairs, first evicted first."""
         pools = self._gpu_block_pools
-        # Each block returns to its own pool.
-        pools[0].free_blocks(pools[group].blocks[block] for group, block in block_ids)
+        free_blocks(pools[group].blocks[block] for group, block in block_ids)
 
     def bind_local_cache_lookup(self, lookup: Callable[[int, bytes], bool]) -> None:
         self._local_cache_lookup = lookup

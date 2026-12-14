@@ -290,4 +290,4 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
 
     scheduler.update_from_output(out3, mock_output(out3))
     scheduler.kv_cache_manager.free(req_b)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == num_blocks - 1

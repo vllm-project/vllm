@@ -163,7 +163,7 @@ class AuxOutputSchedulerConnector(ABC):
         self._group_id = getattr(coordinator, "full_attention_group_id", None) or 0
         self._manager = coordinator.single_type_managers[self._group_id]
         self._block_size = self._manager.block_size
-        self._hash_block_size = kv_cache_manager.block_pool.hash_block_size
+        self._hash_block_size = coordinator.hash_block_size
 
     @abstractmethod
     def build_connector_meta(

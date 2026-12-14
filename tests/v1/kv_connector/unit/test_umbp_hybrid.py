@@ -513,7 +513,7 @@ def test_hybrid_lookup_uses_latest_mamba_checkpoint(lookup_async, monkeypatch):
     )
     try:
         assert scheduler._lookup_coordinator is not None
-        pool = scheduler._lookup_coordinator.block_pool
+        pool = scheduler._lookup_pool
         for operation in (
             "get_new_blocks",
             "_insert_block_hash",
@@ -571,7 +571,7 @@ def test_hybrid_shadow_lookup_cleans_up_after_failure(monkeypatch, failure_stage
     handle.hits = {codec.key(h, g): True for h in request.block_hashes for g in (0, 1)}
     coordinator = scheduler._lookup_coordinator
     assert coordinator is not None
-    pool = coordinator.block_pool
+    pool = scheduler._lookup_pool
     assert isinstance(pool, umbp_scheduler._LookupBlockPool)
     free_blocks = pool.get_num_free_blocks()
 
@@ -839,7 +839,13 @@ def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish(
 
     mamba_pool = BlockPool(16, True, 4)
     pools = (
-        mamba_pool.new_group_pool(attention_blocks_per_slab),
+        BlockPool(
+            16,
+            True,
+            4,
+            slab_pool=mamba_pool.slab_pool,
+            blocks_per_slab=attention_blocks_per_slab,
+        ),
         mamba_pool,
     )
     scheduler.bind_gpu_block_pools(pools)

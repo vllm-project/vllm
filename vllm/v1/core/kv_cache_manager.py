@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.block_pool import BlockPool, free_blocks
 from vllm.v1.core.kv_cache_coordinator import (
     MAMBA_STATE_HEADROOM_TOKENS,
     HybridKVCacheCoordinator,
@@ -188,8 +189,7 @@ class KVCacheManager:
                 if isinstance(manager, MambaManager):
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
-        self.block_pool = self.coordinator.block_pool
-        self.slab_pool = self.block_pool.slab_pool
+        self.slab_pool = self.coordinator.slab_pool
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -244,6 +244,12 @@ class KVCacheManager:
         )
 
     @property
+    def block_pool(self) -> BlockPool:
+        """The block pool of a model with one KV cache group."""
+        (manager,) = self.coordinator.single_type_managers
+        return manager.block_pool
+
+    @property
     def usage(self) -> float:
         """Get the KV cache usage.
 
@@ -251,7 +257,7 @@ class KVCacheManager:
             The KV cache usage (between 0.0 and 1.0).
 
         """
-        return self.block_pool.get_usage()
+        return self.slab_pool.get_usage()
 
     def get_num_free_slabs(self) -> int:
         """Free slabs, including those that keep cached blocks."""
@@ -313,7 +319,7 @@ class KVCacheManager:
             request
         ):
             return num_tokens
-        block_size = self.block_pool.hash_block_size
+        block_size = self.coordinator.hash_block_size
         block_hashes = request.block_hashes
         # The last token is always recomputed.
         max_blocks = min(len(block_hashes), (request.num_tokens - 1) // block_size)
@@ -720,14 +726,19 @@ class KVCacheManager:
         """
         return self.coordinator.pop_blocks_for_free(request)
 
-    def evict_blocks(self, block_ids: set[int]) -> None:
+    def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
+        """Free blocks popped by `pop_blocks_for_free`, the first evicted first."""
+        free_blocks(ordered_blocks)
+
+    def evict_blocks(self, block_ids: Sequence[Iterable[int]]) -> None:
         """Evict blocks from the prefix cache by their block IDs.
 
         Args:
-            block_ids: Set of block IDs to evict from cache.
+            block_ids: The IDs to evict from each KV cache group, whose block
+                IDs are its own.
 
         """
-        self.block_pool.evict_blocks(block_ids)
+        self.coordinator.evict_blocks(block_ids)
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
@@ -747,13 +758,13 @@ class KVCacheManager:
         return True
 
     def take_events(self) -> list[KVCacheEvent]:
-        """Take the KV cache events from the block pool.
+        """Take the KV cache events from the block pools.
 
         Returns:
             A list of KV cache events.
 
         """
-        events = self.block_pool.take_events()
+        events = self.coordinator.take_events()
         for event in events:
             if not isinstance(event, BlockStored):
                 continue
@@ -919,7 +930,7 @@ class KVCacheManager:
             return 0
         return get_reusable_prefix_length(
             num_tokens,
-            num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+            num_hash_lookahead_tokens=self.coordinator.num_hash_lookahead_tokens,
             alignment_tokens=self.state_checkpoint_alignment,
         )
 

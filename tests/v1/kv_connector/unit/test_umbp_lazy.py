@@ -89,9 +89,17 @@ def lazy_scheduler(clock):
             hash_block_size=_BLOCK_SIZE,
             blocks_per_slab=first.blocks_per_slab,
         )
-        scheduler.bind_gpu_block_pools(
-            [pool, *(pool.new_group_pool(group.blocks_per_slab) for group in rest)]
+        rest_pools = (
+            BlockPool(
+                num_gpu_blocks,
+                enable_caching=True,
+                hash_block_size=_BLOCK_SIZE,
+                slab_pool=pool.slab_pool,
+                blocks_per_slab=group.blocks_per_slab,
+            )
+            for group in rest
         )
+        scheduler.bind_gpu_block_pools([pool, *rest_pools])
         return scheduler, pool
 
     yield make

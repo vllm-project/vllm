@@ -44,7 +44,7 @@ from vllm.multimodal.inputs import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
-from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
+from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool, unpin_blocks
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
 from vllm.v1.core.kv_cache_utils import (
@@ -464,7 +464,7 @@ def test_hisparse_reports_when_context_is_fully_on_device():
     _publish_hisparse_pages(manager)
     coordinator.take_residency_updates([request.request_id])
     core_row = manager.get_block_ids(request.request_id)[2]
-    pool = manager.block_pool
+    pool = get_hisparse_coordinator(manager).gpu_pool
     pool.get_new_blocks(pool.get_num_free_blocks())
 
     assert not coordinator.all_context_pages_on_device(scheduled)
@@ -491,7 +491,7 @@ def test_hisparse_residency_update_sends_only_changed_pages():
         hot_manager.request_hot_buffer(request.request_id)
     assert _allocate_scheduled(manager, request, num_new_tokens=len(tokens))
     coordinator.take_residency_updates([request.request_id])
-    pool = manager.block_pool
+    pool = get_hisparse_coordinator(manager).gpu_pool
     num_never_used = pool.get_num_free_blocks()
     # Pages are released as their host copies complete, so page 0 is evicted first.
     _publish_hisparse_pages(manager)
@@ -573,7 +573,7 @@ def test_hisparse_host_prefix_can_be_completed_by_indexer_offload():
     _, indexer_blocks, _, _ = manager.get_blocks(original.request_id).blocks
     evicted_indexer_id = indexer_blocks[2].block_id
     manager.free(original)
-    manager.block_pool.evict_blocks({evicted_indexer_id})
+    manager.evict_blocks(((), {evicted_indexer_id}))
 
     resumed = make_request("resumed", tokens, HISPARSE_BLOCK_SIZE, sha256)
     blocks, num_local, _ = manager.get_computed_blocks(resumed)
@@ -651,7 +651,7 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     missing_indexer = indexer[1].block_id
     missing_host = host[0].block_id
     manager.free(original)
-    manager.block_pool.evict_blocks({missing_indexer})
+    manager.evict_blocks(((), {missing_indexer}))
 
     defer = True
 
@@ -964,7 +964,7 @@ def test_hisparse_keeps_device_pages_until_hot_buffer_is_allocated(enable_cachin
     assert _allocate_scheduled(manager, first, num_new_tokens=128) is not None
     _publish_hisparse_pages(manager)
     first.num_computed_tokens = 128
-    pool = manager.block_pool
+    pool = get_hisparse_coordinator(manager).gpu_pool
     held = pool.get_new_blocks(pool.get_num_free_blocks() - 3)
 
     assert _allocate_scheduled(manager, first, num_new_tokens=1) is not None
@@ -1032,7 +1032,7 @@ def test_hisparse_hot_transition_releases_pages_before_next_prefill_chunk(
         )
     for hot in coordinator.hot_managers:
         hot.request_hot_buffer(request.request_id)
-    free = manager.block_pool.get_num_free_blocks()
+    free = manager.get_num_free_slabs()
     # Two new indexer blocks, plus two device and two hot blocks per group.
     indexer_slabs = 0 if packed_indexer else 2
     gross_budget = indexer_slabs + 4 * num_device_groups
@@ -1048,10 +1048,8 @@ def test_hisparse_hot_transition_releases_pages_before_next_prefill_chunk(
     )
 
     assert blocks is not None
-    assert manager.block_pool.get_num_free_blocks() == (
-        free + releasable - gross_budget
-    )
-    assert manager.block_pool.get_num_free_blocks() >= reserved
+    assert manager.get_num_free_slabs() == (free + releasable - gross_budget)
+    assert manager.get_num_free_slabs() >= reserved
     assert not coordinator.request_states[
         request.request_id
     ].pinned_host_synced_pages & set(range(4))
@@ -1094,7 +1092,7 @@ def test_hisparse_release_must_fund_full_sequence(shared_pages, admitted):
         )
     for hot in coordinator.hot_managers:
         hot.request_hot_buffer(request.request_id)
-    assert manager.block_pool.get_num_free_blocks() == 10
+    assert manager.get_num_free_slabs() == 10
     assert coordinator.get_num_releasable_slabs(request.request_id) == 12 - 3 * len(
         shared_pages
     )
@@ -1112,7 +1110,7 @@ def test_hisparse_release_must_fund_full_sequence(shared_pages, admitted):
     assert not any(
         hot.has_hot_buffer(request.request_id) for hot in coordinator.hot_managers
     )
-    assert manager.block_pool.get_num_free_blocks() == 10
+    assert manager.get_num_free_slabs() == 10
 
     blocks = manager.allocate_slots(
         request, 2 * HISPARSE_BLOCK_SIZE, full_sequence_must_fit=True
@@ -1124,7 +1122,7 @@ def test_hisparse_release_must_fund_full_sequence(shared_pages, admitted):
         == admitted
     )
     if not admitted:
-        assert manager.block_pool.get_num_free_blocks() == 10
+        assert manager.get_num_free_slabs() == 10
 
 
 def test_hisparse_full_pool_keeps_pages_pinned_until_preemption():
@@ -1133,7 +1131,7 @@ def test_hisparse_full_pool_keeps_pages_pinned_until_preemption():
     first = make_request("first", list(range(128)), HISPARSE_BLOCK_SIZE, sha256)
     assert _allocate_scheduled(manager, first, num_new_tokens=128) is not None
     _publish_hisparse_pages(manager)
-    assert manager.block_pool.get_num_free_blocks() == 1
+    assert manager.get_num_free_slabs() == 1
     first.num_computed_tokens = 128
     assert _allocate_scheduled(manager, first, num_new_tokens=1) is None
     assert get_hisparse_coordinator(manager).all_context_pages_on_device(
@@ -1233,7 +1231,7 @@ def test_hisparse_deferred_free_retains_host_blocks_until_fence():
     host_pool = get_hisparse_coordinator(manager).get_host_block_pool()
     assert host_pool is not None
     host_free = host_pool.get_num_free_blocks()
-    device_free = manager.block_pool.get_num_free_blocks()
+    device_free = manager.get_num_free_slabs()
     request = make_request("free", list(range(16)), HISPARSE_BLOCK_SIZE, sha256)
     assert (
         _allocate_scheduled(manager, request, 16, delay_cache_blocks=True) is not None
@@ -1241,9 +1239,9 @@ def test_hisparse_deferred_free_retains_host_blocks_until_fence():
     blocks = manager.pop_blocks_for_free(request)
     assert host_pool.get_num_free_blocks() < host_free
     assert blocks and any(host_pool.blocks[b.block_id] is b for b in blocks)
-    manager.block_pool.free_blocks(reversed(blocks))
+    manager.free_blocks(reversed(blocks))
     assert host_pool.get_num_free_blocks() == host_free
-    assert manager.block_pool.get_num_free_blocks() == device_free
+    assert manager.get_num_free_slabs() == device_free
 
 
 def test_hisparse_host_cow_copy_is_drained_without_a_gpu_pool():
@@ -1379,13 +1377,13 @@ def test_hisparse_async_import_preserves_hot_transition_reservation(tmp_path):
 
     # Thirteen blocks are free. The import would take eleven; the first
     # request needs six for its hot buffer before it can release twelve device blocks.
-    assert manager.block_pool.get_num_free_blocks() == 13
+    assert manager.get_num_free_slabs() == 13
     second = _add_hisparse_request(scheduler, "second", 2, offset=1000)
     assert second.status == RequestStatus.WAITING
     assert scheduler._remaining_prefill_slabs(first) == 14
-    assert manager.block_pool.get_num_free_blocks() == 13
+    assert manager.get_num_free_slabs() == 13
     assert manager.allocate_slots(first, 2 * block, reserved_slabs=8) is None
-    assert manager.block_pool.get_num_free_blocks() == 13
+    assert manager.get_num_free_slabs() == 13
     assert manager.allocate_slots(first, 2 * block) is not None
 
 
@@ -1461,7 +1459,7 @@ def test_hisparse_streaming_resume_under_pressure(tmp_path, resume_tokens):
     assert output.num_scheduled_tokens == {"A": 96}
     _finish_hisparse_step(scheduler, output, {"A": [7]})
     assert first.status == RequestStatus.WAITING_FOR_STREAMING_REQ
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 13
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == 13
 
     scheduler.add_request(chunk(list(range(1000, 1000 + resume_tokens))))
     scheduler.add_request(make_request("B", [2000], HISPARSE_BLOCK_SIZE, sha256))
@@ -1471,7 +1469,7 @@ def test_hisparse_streaming_resume_under_pressure(tmp_path, resume_tokens):
         # releasable. A rejected admission must not allocate or request a hot buffer.
         assert not output.num_scheduled_tokens
         manager = scheduler.kv_cache_manager
-        assert manager.block_pool.get_num_free_blocks() == 13
+        assert manager.get_num_free_slabs() == 13
         assert all(
             "A" not in hot.hot_buffer_requests
             for hot in get_hisparse_coordinator(manager).hot_managers
@@ -1625,9 +1623,9 @@ def test_hisparse_host_exhaustion_defers_allocation(enable_caching):
     donor = make_request("donor", [99] * 16, HISPARSE_BLOCK_SIZE, sha256)
     assert _allocate_scheduled(manager, donor, 16) is not None
     request = make_request("device", list(range(64)), HISPARSE_BLOCK_SIZE, sha256)
-    free_gpu = manager.block_pool.get_num_free_blocks()
+    free_gpu = manager.get_num_free_slabs()
     assert manager.allocate_slots(request, 64) is None
-    assert manager.block_pool.get_num_free_blocks() == free_gpu
+    assert manager.get_num_free_slabs() == free_gpu
 
     # The donor's in-flight write-back holds its host block until acked.
     manager.free(donor)
@@ -1741,7 +1739,7 @@ def test_hisparse_device_request_can_grow_without_hot_capacity():
     request.num_computed_tokens = 32
 
     # Three free blocks fit the next indexer/device pages, but not a hot buffer.
-    assert manager.block_pool.get_num_free_blocks() == 3
+    assert manager.get_num_free_slabs() == 3
     assert _allocate_scheduled(manager, request, num_new_tokens=1) is not None
     assert manager.get_block_ids(request.request_id)[3] == []
 
@@ -1810,7 +1808,7 @@ def test_hisparse_mamba_prefix_hit_leaves_a_writable_tail():
         manager.new_step_starts()
         assert _allocate_scheduled(manager, producer, count) is not None
         _, retained = manager.take_kv_cache_block_copies()
-        manager.block_pool.free_blocks(retained)
+        manager.free_blocks(retained)
         _publish_hisparse_pages(manager)
         producer.num_computed_tokens += count
 
@@ -1934,7 +1932,7 @@ def test_hisparse_prefix_hit_revives_gpu_copies():
         ((resumed.request_id, num_computed, len(tokens) - num_computed),)
     )
     # Reviving a copy took it out of the free blocks; the rest stay allocatable.
-    pool = manager.block_pool
+    pool = get_hisparse_coordinator(manager).gpu_pool
     taken = pool.get_new_blocks(pool.get_num_free_blocks())
     assert len({block.block_id for block in taken}) == len(taken)
     assert all(block.ref_cnt == 1 for block in taken)
@@ -1961,7 +1959,7 @@ def test_hisparse_prefix_hit_under_pressure_revives_surviving_copies(
     _publish_hisparse_pages(manager)
     copy_ids = [block.block_id for block in manager.get_blocks("original").blocks[2]]
     manager.free(original)
-    pool = manager.block_pool
+    pool = get_hisparse_coordinator(manager).gpu_pool
     pool.get_new_blocks(pool.get_num_free_blocks() - free_blocks)
 
     resumed = make_request("resumed", tokens, HISPARSE_BLOCK_SIZE, sha256)
@@ -2045,7 +2043,8 @@ def test_hisparse_host_synced_pages_release_in_write_completion_order():
         for request_id, page_idx in pages
         for device_manager in coordinator.device_managers
     ]
-    free_ids = [block.block_id for block in manager.block_pool.iter_free_blocks()]
+    gpu_pool = get_hisparse_coordinator(manager).gpu_pool
+    free_ids = [block.block_id for block in gpu_pool.iter_free_blocks()]
     assert free_ids[-len(expected) :] == expected
 
 
@@ -2068,7 +2067,8 @@ def test_hisparse_freed_request_write_backs_are_reused_newest_first():
     written_back = [
         block_id for transfer in transfers for block_id in transfer.device_block_ids
     ]
-    free_ids = [block.block_id for block in manager.block_pool.iter_free_blocks()]
+    gpu_pool = get_hisparse_coordinator(manager).gpu_pool
+    free_ids = [block.block_id for block in gpu_pool.iter_free_blocks()]
     assert free_ids[: len(written_back)] == written_back[::-1]
 
 
@@ -2085,7 +2085,7 @@ def test_hisparse_finished_request_leaves_free_copies():
 
     coordinator = get_hisparse_coordinator(manager)
     assert coordinator.gpu_copies
-    pool = manager.block_pool
+    pool = get_hisparse_coordinator(manager).gpu_pool
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
     pool.get_new_blocks(pool.get_num_free_blocks())
     assert not coordinator.gpu_copies
@@ -2110,7 +2110,7 @@ def test_hisparse_finished_copies_do_not_evict_older_prefix():
         indexer = manager.get_blocks(name).blocks[1]
         num_cached += sum(block.block_hash is not None for block in indexer)
         manager.free(request)
-    pool = manager.block_pool
+    pool = get_hisparse_coordinator(manager).gpu_pool
     pool.get_new_blocks(pool.get_num_free_blocks() - num_cached)
 
     prefix = make_request("again", list(range(num_tokens)), HISPARSE_BLOCK_SIZE, sha256)
@@ -2346,7 +2346,7 @@ def test_hisparse_external_import_uses_hard_gpu_footprint():
     assert all(block.is_null for block in device_blocks[:-1])
     assert not device_blocks[-1].is_null
     assert len(hot) == 2
-    assert manager.block_pool.get_num_free_blocks() == 0
+    assert manager.get_num_free_slabs() == 0
 
 
 def test_hisparse_external_import_survives_capacity_retry():
@@ -2615,13 +2615,13 @@ def test_prefill(hash_fn):
         assert block.ref_cnt == 2
 
     # At this point, we should have 5 free blocks left.
-    assert manager.block_pool.get_num_free_blocks() == 5
+    assert manager.get_num_free_slabs() == 5
 
     manager.free(req0)
     manager.free(req1)
 
     # All blocks should be available.
-    assert manager.block_pool.get_num_free_blocks() == 10
+    assert manager.get_num_free_slabs() == 10
     # The order should be
     # [partial without hashes from req1 and req0 (5, 4) - prepended for immediate reuse]
     # [unallocated (6, 7, 8, 9, 10)]
@@ -2646,7 +2646,7 @@ def test_prefill(hash_fn):
 
     # Although we only have 6 free blocks, we have 8 blocks in
     # the free block queue due to lazy removal.
-    assert manager.block_pool.get_num_free_blocks() == 6
+    assert manager.get_num_free_slabs() == 6
     assert all([b.ref_cnt == 0 for b in manager.block_pool.iter_free_blocks()])
     assert len([b for b in manager.block_pool.iter_free_blocks()]) == 6
 
@@ -2665,7 +2665,7 @@ def test_prefill(hash_fn):
         [5, 4, 6, 7, 8, 9, 10, 3, 2, 1],
     )
 
-    assert manager.block_pool.get_num_free_blocks() == 0
+    assert manager.get_num_free_slabs() == 0
     assert not list(manager.block_pool.iter_free_blocks())
 
 
@@ -2903,10 +2903,11 @@ def test_prefill_hybrid_model_hash_lookahead():
                 b.is_null or b is group.block_pool.blocks[b.block_id] for b in hits
             )
     # Losing a full-attention block still limits every group's shared hit.
-    cached = manager.block_pool.get_cached_block(prime.block_hashes[4], [0])
+    fa_pool = manager.coordinator.single_type_managers[0].block_pool
+    cached = fa_pool.get_cached_block(prime.block_hashes[4], [0])
     assert cached is not None
     (evicted,) = cached
-    manager.block_pool.evict_blocks({evicted.block_id})
+    manager.evict_blocks(({evicted.block_id},))
     _, hit, _ = manager.get_computed_blocks(prime)
     assert hit == 64
 
@@ -3290,7 +3291,7 @@ def test_sliding_window_same_step_duplicate_keeps_warm_hit():
     )
 
     # Evicting the warm block exposes the same-step duplicate, which must wait.
-    manager.evict_blocks({warm_conv_block.block_id})
+    manager.evict_blocks(((), {warm_conv_block.block_id}))
     deferred = make_request("deferred", prompt, block_size, sha256)
     blocks, num_computed, _ = manager.get_computed_blocks(deferred)
     assert num_computed == 3 * block_size
@@ -3511,13 +3512,13 @@ def test_prefill_plp():
         assert block.ref_cnt == 2
 
     # At this point, we should have 5 free blocks left.
-    assert manager.block_pool.get_num_free_blocks() == 5
+    assert manager.get_num_free_slabs() == 5
 
     manager.free(req0)
     manager.free(req1)
 
     # All blocks should be available.
-    assert manager.block_pool.get_num_free_blocks() == 10
+    assert manager.get_num_free_slabs() == 10
     # The order should be
     # [partial without hashes from req1 and req0 (5, 4) - prepended for immediate reuse]
     # [unallocated (6, 7, 8, 9, 10)]
@@ -3649,14 +3650,14 @@ def test_evict():
     last_token_id += 3 * 16
 
     # 10 - (6 + 3) == 1
-    assert manager.block_pool.get_num_free_blocks() == 1
+    assert manager.get_num_free_slabs() == 1
 
     manager.free(req0)
     # partial blocks (without hash) at head, other at tail (LRU policy):
     free_ids = [b.block_id for b in manager.block_pool.iter_free_blocks()]
     assert free_ids == [6, 10, 5, 4, 3, 2, 1]
     manager.free(req1)
-    assert manager.block_pool.get_num_free_blocks() == 10
+    assert manager.get_num_free_slabs() == 10
     free_ids = [b.block_id for b in manager.block_pool.iter_free_blocks()]
     assert free_ids == [6, 10, 5, 4, 3, 2, 1, 9, 8, 7]
 
@@ -3669,7 +3670,7 @@ def test_evict():
         req2, 3, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
     assert blocks is not None and blocks.get_block_ids() == ([6],)
-    assert manager.block_pool.get_num_free_blocks() == 7
+    assert manager.get_num_free_slabs() == 7
 
 
 def test_hash_block_correct_reuse():
@@ -4267,7 +4268,7 @@ def test_prefill_not_enough_free_blocks_with_computed_blocks():
     # Req3 is Req2 + 3 new blocks, so the first 6 blocks are computed,
     # but it cannot be allocated due to insufficient free blocks (2).
     # In this case, the ref_cnt of the computed blocks should not be changed.
-    assert manager.block_pool.get_num_free_blocks() == 5
+    assert manager.get_num_free_slabs() == 5
     req3 = make_request("3", common_token_ids * 3, block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req3)
     assert computed_blocks.blocks[0] == block_part1
@@ -4427,7 +4428,7 @@ def test_kv_cache_events(blocks_to_cache: int):
     )
     assert len(block.token_ids) == block.block_size * len(block.block_hashes)
     assert block.kv_cache_spec_kind == KVCacheSpecKind.FULL_ATTENTION.value
-    assert len(manager.block_pool.kv_event_queue) == 0
+    assert len(manager.coordinator.kv_event_queue) == 0
 
     stored_block_hash = block.block_hashes
 
@@ -4600,7 +4601,7 @@ def test_block_stored_event_group_idx(group_id: int):
         enable_kv_cache_events=True,
         hash_block_size=block_size,
     )
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[0].block_pool
 
     req = make_request(
         "req_grp_idx",
@@ -4748,7 +4749,7 @@ def test_block_stored_event_group_idx_multiple_groups():
         enable_kv_cache_events=True,
         hash_block_size=block_size,
     )
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[0].block_pool
 
     req = make_request(
         "req_multi_grp",
@@ -4811,7 +4812,7 @@ def test_block_stored_event_group_idx_out_of_bounds(monkeypatch):
         lora_name=None,
         group_idx=1,
     )
-    manager.block_pool.kv_event_queue.append(event)
+    manager.coordinator.kv_event_queue.append(event)
     warnings = []
 
     def collect_warning(message, *args, **kwargs):
@@ -5158,7 +5159,7 @@ def test_lookahead_checkpoint_has_available_hash(
             1: {request.request_id: (expected_boundary, blocks[0].block_id)}
         }
         assert blocks[0].block_id not in manager.get_block_ids(request.request_id)[1]
-        manager.block_pool.free_blocks(retained)
+        manager.free_blocks(retained)
 
     request.num_computed_tokens = len(tokens)
     manager.free(request)
@@ -6617,7 +6618,7 @@ def test_swa_free_split_keeps_cached_tail_ahead_of_scratch():
 
     manager.free(req)
 
-    order = [b.block_id for b in manager.block_pool.iter_free_blocks()]
+    order = [b.block_id for b in swa_manager.block_pool.iter_free_blocks()]
     pos = {bid: i for i, bid in enumerate(order)}
     # Every scratch block is recycled before every retained block.
     assert max(pos[bid] for bid in uncached_ids) < min(pos[bid] for bid in cached_ids)
@@ -7046,7 +7047,7 @@ def test_mamba_decode_retains_only_latest_common_boundary(
     assert manager.get_computed_blocks(req1)[1] == resume
     assert peak == (2 if alignment == mamba_block_size else 3) + lookahead
     assert req0.num_computed_tokens - resume < alignment
-    assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
+    assert manager.get_num_free_slabs() == manager.kv_cache_config.num_blocks - 1
 
     changed = list(req0.all_token_ids)
     changed[52] = 8
@@ -7118,7 +7119,7 @@ def test_mamba_decode_free_skips_null_common_boundary_without_empty_event():
     manager.free(req)
     stored = [e for e in manager.take_events() if isinstance(e, BlockStored)]
     assert stored == []
-    assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
+    assert manager.get_num_free_slabs() == manager.kv_cache_config.num_blocks - 1
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
@@ -7442,7 +7443,7 @@ def test_device_eviction_keeps_host_prefix():
     assert device_block.block_id == host_block.block_id
     manager.free(request)
     assert host_block.block_hash is not None and device_block.block_hash is not None
-    manager.evict_blocks({device_block.block_id})
+    manager.evict_blocks(((), {device_block.block_id}))
     assert device_block.block_hash is None, (
         "Device eviction left the indexer prefix cached"
     )
@@ -7570,7 +7571,7 @@ def test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group():
 
     # Evicting one group's last hashed block lowers the estimate to that group's.
     full_attention_blocks = manager.get_blocks(request.request_id).blocks[0]
-    manager.block_pool.evict_blocks({full_attention_blocks[3].block_id})
+    manager.evict_blocks(({full_attention_blocks[3].block_id},))
     assert manager.estimate_cached_tokens(request) == 3 * block_size
 
 
@@ -7829,7 +7830,7 @@ def test_block_candidates_follow_cache_and_watcher_changes(
     release_order = [watched, cached] if watched_first else [cached, watched]
     for block in release_order:
         if block is watched:
-            pool.unpin_blocks([block], lambda block: reused.append(block.block_id))
+            unpin_blocks([block], lambda block: reused.append(block.block_id))
         else:
             pool.free_blocks([block])
     pool.free_blocks([clean])
@@ -8033,7 +8034,7 @@ def test_mamba_sync_external_hit_fits_at_capacity(
     computed_blocks, num_computed_tokens = manager.get_computed_blocks(req)[:2]
     assert num_computed_tokens == num_local_tokens
 
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[0].block_pool
     filler = pool.get_new_blocks(pool.get_num_free_blocks() - capacity)
     blocks = manager.allocate_slots(
         req,

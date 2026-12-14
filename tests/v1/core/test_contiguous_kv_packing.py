@@ -446,8 +446,11 @@ class TestCSALinearGrouping:
         )
         blocks = manager.create_kv_cache_blocks(
             tuple(
-                manager.block_pool.get_new_blocks(3) if group.prefix_cacheable else []
-                for group in scheduler_config.kv_cache_groups
+                m.block_pool.get_new_blocks(3) if group.prefix_cacheable else []
+                for m, group in zip(
+                    manager.coordinator.single_type_managers,
+                    scheduler_config.kv_cache_groups,
+                )
             )
         )
         truncated = manager.truncate_computed_blocks(blocks, 48)

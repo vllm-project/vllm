@@ -187,7 +187,7 @@ def test_hybrid_gdn_remote_prefill_keeps_local_attention_prefix(
         fill.num_computed_tokens += block_size
         gdn_ids.append(manager.get_block_ids(fill.request_id)[1][i])
     manager.free(fill)
-    manager.block_pool.evict_blocks(set(gdn_ids))
+    manager.evict_blocks(((), set(gdn_ids)))
 
     replay = create_request(
         num_tokens=6 * block_size, common_prefix_len=prefix_len, max_tokens=1

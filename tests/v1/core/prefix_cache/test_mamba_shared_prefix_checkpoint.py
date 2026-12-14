@@ -60,7 +60,7 @@ def _stub(manager, block_size, hash_block_size):
         kv_cache_manager=manager,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         max_num_scheduled_tokens=1 << 20,
-        num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+        num_hash_lookahead_tokens=manager.coordinator.num_hash_lookahead_tokens,
         hash_block_size=hash_block_size,
         mamba_has_prefill_checkpoint_blocks=False,
         mamba_partial_cache_hit=partial_hit,
@@ -105,7 +105,7 @@ def _prefill(manager, stub, request, *, external=0) -> list[int]:
         ends.append(request.num_computed_tokens)
         _, retained = manager.take_kv_cache_block_copies()
         if retained:
-            manager.block_pool.free_blocks(retained)
+            manager.free_blocks(retained)
         manager.new_step_starts()
         first = False
     return ends
@@ -124,7 +124,7 @@ def _orphaned_full_attention_tail(manager, stub, prompt_len):
         PREFIX[:prompt_len],
         stub.hash_block_size,
         sha256,
-        num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+        num_hash_lookahead_tokens=manager.coordinator.num_hash_lookahead_tokens,
     )
     _prefill(manager, stub, producer, external=prompt_len - 1)
 
@@ -135,7 +135,7 @@ def _sibling_hit(manager, shared, suffix, hash_block_size):
         PREFIX[:shared] + suffix,
         hash_block_size,
         sha256,
-        num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+        num_hash_lookahead_tokens=manager.coordinator.num_hash_lookahead_tokens,
     )
     return manager.get_computed_blocks(request)[1]
 
@@ -157,7 +157,7 @@ def test_sibling_resumes_from_the_observed_junction():
         PREFIX[:2017] + [-1] * 583,
         hash_block_size,
         sha256,
-        num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+        num_hash_lookahead_tokens=manager.coordinator.num_hash_lookahead_tokens,
     )
     junction = manager.get_computed_blocks(consumer)[2]
     assert junction == 2016
@@ -182,7 +182,7 @@ def test_sibling_resumes_below_the_block_grid_when_the_prefix_ends_early():
         PREFIX[:shared] + [-1] * 16,
         hash_block_size,
         sha256,
-        num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+        num_hash_lookahead_tokens=manager.coordinator.num_hash_lookahead_tokens,
     )
     _prefill(manager, stub, owner)
 
@@ -191,7 +191,7 @@ def test_sibling_resumes_below_the_block_grid_when_the_prefix_ends_early():
         PREFIX[:shared] + [-2] * 16,
         hash_block_size,
         sha256,
-        num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+        num_hash_lookahead_tokens=manager.coordinator.num_hash_lookahead_tokens,
     )
     _prefill(manager, stub, follower)
 
@@ -260,7 +260,7 @@ def test_scheduler_never_stops_where_the_manager_refuses():
                 PREFIX[:shared] + suffix,
                 hash_block_size,
                 sha256,
-                num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+                num_hash_lookahead_tokens=manager.coordinator.num_hash_lookahead_tokens,
             )
             junction = manager.get_computed_blocks(consumer)[2]
             if not junction:
@@ -351,7 +351,7 @@ def test_enabling_never_reduces_reuse(lookahead):
             PREFIX[:2017] + [-1] * 583,
             hash_block_size,
             sha256,
-            num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+            num_hash_lookahead_tokens=manager.coordinator.num_hash_lookahead_tokens,
         )
         _prefill(manager, stub, consumer)
         return _sibling_hit(manager, 2017, [-2] * 583, hash_block_size)
@@ -372,7 +372,7 @@ def test_disabled_by_default():
         PREFIX[:2016] + [-1] * 584,
         hash_block_size,
         sha256,
-        num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+        num_hash_lookahead_tokens=manager.coordinator.num_hash_lookahead_tokens,
     )
     junction = manager.get_computed_blocks(consumer)[2]
     assert junction, "expected a junction"

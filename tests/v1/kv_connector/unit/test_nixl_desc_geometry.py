@@ -52,7 +52,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerBackend,
 )
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, SlabPool
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -2105,12 +2105,18 @@ def test_real_model_layout_pull_copies_every_page(
     groups = d_kv_config.transfer_groups
 
     def allocate(kv_config, order):
-        pool = BlockPool(kv_config.num_blocks, False, kv_config.hash_block_size or 1)
+        slab_pool = SlabPool(kv_config.num_blocks)
         side_groups = kv_config.transfer_groups
         ids: list[list[int]] = [[] for _ in side_groups]
         for i in order:
             n = _blocks_per_request(side_groups[i])
-            group_pool = pool.new_group_pool(side_groups[i].blocks_per_slab)
+            group_pool = BlockPool(
+                kv_config.num_blocks,
+                False,
+                kv_config.hash_block_size or 1,
+                slab_pool=slab_pool,
+                blocks_per_slab=side_groups[i].blocks_per_slab,
+            )
             ids[i] = [b.block_id for b in group_pool.get_new_blocks(n)[:n]]
         return ids
 

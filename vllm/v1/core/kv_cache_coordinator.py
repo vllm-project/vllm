@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Sequence, Set
+from collections.abc import Iterable, Sequence, Set
 from dataclasses import dataclass
 from typing import Any
 
-from vllm.distributed.kv_events import AllBlocksCleared
+from vllm.distributed.kv_events import AllBlocksCleared, KVCacheEvent
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, SlabPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -179,36 +179,37 @@ class KVCacheCoordinator(ABC):
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
 
+        # hash_block_size: the block size used to compute block hashes.
+        # The actual block size usually equals hash_block_size, but in cases where
+        # different KV cache groups have different block sizes, the actual block size
+        # can be a multiple of hash_block_size.
+        self.hash_block_size = hash_block_size
+        self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
+        self.enable_kv_cache_events = enable_kv_cache_events
+        # Every group's block pool takes its slabs from, and publishes its events
+        # to, these.
+        self.slab_pool = SlabPool(kv_cache_config.num_blocks)
+        self.kv_event_queue: list[KVCacheEvent] = []
         groups = kv_cache_config.kv_cache_groups
-        # Packed groups fill the free blocks of their slabs before taking one.
-        preferences = [
-            "shared"
-            if group.manager_cls.packs_slabs
-            else kv_cache_config.slab_sharing_preference
-            for group in groups
-        ] or [kv_cache_config.slab_sharing_preference]
-        self.block_pool = BlockPool(
-            num_gpu_blocks=kv_cache_config.num_blocks,
-            enable_caching=enable_caching,
-            hash_block_size=hash_block_size,
-            enable_kv_cache_events=enable_kv_cache_events,
-            metrics_collector=metrics_collector,
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-            slab_sharing_preference=preferences[0],
-            blocks_per_slab=groups[0].blocks_per_slab if groups else 1,
-        )
-
         self.single_type_managers = tuple(
             create_single_type_manager(
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=(
-                    self.block_pool
-                    if i == 0
-                    else self.block_pool.new_group_pool(
-                        kv_cache_group.blocks_per_slab, preferences[i]
-                    )
+                block_pool=BlockPool(
+                    kv_cache_config.num_blocks,
+                    enable_caching,
+                    hash_block_size,
+                    enable_kv_cache_events,
+                    metrics_collector,
+                    num_hash_lookahead_tokens,
+                    slab_pool=self.slab_pool,
+                    kv_event_queue=self.kv_event_queue,
+                    blocks_per_slab=kv_cache_group.blocks_per_slab,
+                    # Packed groups fill the free blocks of their slabs first.
+                    slab_sharing_preference="shared"
+                    if kv_cache_group.manager_cls.packs_slabs
+                    else kv_cache_config.slab_sharing_preference,
                 ),
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
@@ -314,7 +315,7 @@ class KVCacheCoordinator(ABC):
         prefer them over free blocks of held slabs only while the prefix-cached
         Mamba states of other requests keep room to grow.
         """
-        num_free_slabs = self.block_pool.slab_pool.get_num_free_slabs()
+        num_free_slabs = self.slab_pool.get_num_free_slabs()
         if not any(g.num_blocks or g.hits for g in plan.groups):
             # Most decode steps stay in their blocks.
             if keep_free > num_free_slabs:
@@ -448,7 +449,7 @@ class KVCacheCoordinator(ABC):
         """
         boundaries = replay_boundaries(
             request.num_prompt_tokens,
-            num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
         )
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
         for manager in self.single_type_managers:
@@ -485,9 +486,20 @@ class KVCacheCoordinator(ABC):
             return False
         for manager in self.single_type_managers:
             manager.reset_prefix_cache()
-        if self.block_pool.enable_kv_cache_events:
-            self.block_pool.kv_event_queue.append(AllBlocksCleared())
+        if self.enable_kv_cache_events:
+            self.kv_event_queue.append(AllBlocksCleared())
         return True
+
+    def take_events(self) -> list[KVCacheEvent]:
+        """Take the KV cache events of every group's block pool."""
+        events = self.kv_event_queue[:]
+        self.kv_event_queue.clear()
+        return events
+
+    def evict_blocks(self, block_ids: Sequence[Iterable[int]]) -> None:
+        """Evict blocks from the prefix cache, given their IDs per group."""
+        for manager, group_block_ids in zip(self.single_type_managers, block_ids):
+            manager.block_pool.evict_blocks(group_block_ids)
 
     def free(self, request: Request) -> None:
         """Free the blocks for the request.
@@ -589,8 +601,7 @@ class KVCacheCoordinator(ABC):
         )
 
     def new_step_starts(self) -> None:
-        """Notify each pool and manager that a new step is starting."""
-        self.block_pool.new_step_starts()
+        """Notify each manager that a new step is starting."""
         for manager in self.single_type_managers:
             manager.new_step_starts()
 
@@ -747,11 +758,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
-        # hash_block_size: the block size used to compute block hashes.
-        # The actual block size usually equals hash_block_size, but in cases where
-        # different KV cache groups have different block sizes, the actual block size
-        # can be a multiple of hash_block_size.
-        self.hash_block_size = hash_block_size
         self.dcp_world_size = dcp_world_size
         # Only groups that participate in prefix caching must satisfy the
         # divisibility constraint; groups that opt out (e.g. circular buffers

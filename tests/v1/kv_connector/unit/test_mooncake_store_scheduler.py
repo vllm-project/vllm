@@ -1817,7 +1817,14 @@ def test_store_job_pins_current_non_null_non_mamba_blocks(attention_blocks_per_s
     the groups' slabs hold different numbers of blocks."""
     scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
     mamba = scheduler._gpu_block_pools[1]
-    attention = _recycle(mamba.new_group_pool(attention_blocks_per_slab), 7, 2, 6)
+    attention = BlockPool(
+        mamba.num_gpu_blocks,
+        True,
+        mamba.hash_block_size,
+        slab_pool=mamba.slab_pool,
+        blocks_per_slab=attention_blocks_per_slab,
+    )
+    attention = _recycle(attention, 7, 2, 6)
     scheduler._store_group_ids = (0, 1)
     scheduler.bind_gpu_block_pools((attention, mamba))
     request = SimpleNamespace(

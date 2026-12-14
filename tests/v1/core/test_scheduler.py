@@ -4063,7 +4063,7 @@ def _assert_right_kv_cache_manager(
     # Make sure we actually touched all the blocks.
     BLOCKS_PER_REQ = num_tokens / block_size
     assert (
-        scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+        scheduler.kv_cache_manager.get_num_free_slabs()
         == num_total_blocks - num_requests * BLOCKS_PER_REQ
     )
 
@@ -4391,7 +4391,7 @@ def test_kv_connector_basic(is_async: bool):
         ),
         block_size=BLOCK_SIZE,
     )
-    NUM_TOTAL_BLOCKS = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    NUM_TOTAL_BLOCKS = scheduler.kv_cache_manager.get_num_free_slabs()
 
     ######################################################
     # FIRST SET OF REQUESTS - External Hit Only
@@ -4438,9 +4438,7 @@ def test_kv_connector_basic(is_async: bool):
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
     _ = scheduler.schedule()
     # Confirm we clean up the memory properly.
-    assert (
-        scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_TOTAL_BLOCKS
-    )
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_TOTAL_BLOCKS
 
     ######################################################
     # SECOND SET OF REQUESTS - Local And External Hit
@@ -4491,9 +4489,7 @@ def test_kv_connector_basic(is_async: bool):
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
     _ = scheduler.schedule()
     # Confirm we clean up the memory properly.
-    assert (
-        scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_TOTAL_BLOCKS
-    )
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_TOTAL_BLOCKS
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -4664,7 +4660,7 @@ def test_kv_connector_unable_to_allocate(use_ec_connector, ec_role):
 
     # All memory should be freed, with one request waiting.
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_BLOCKS - 1
     assert len(scheduler.running) == 0
     assert len(scheduler.waiting) == 1
 
@@ -4680,7 +4676,7 @@ def test_kv_connector_unable_to_allocate(use_ec_connector, ec_role):
 
     # All memory should be freed, with no requests waiting / running.
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_BLOCKS - 1
     assert len(scheduler.running) == 0
     assert len(scheduler.waiting) == 0
 
@@ -4790,7 +4786,7 @@ def test_kv_connector_handles_preemption(is_async, use_ec_connector, ec_role):
     _ = scheduler.update_from_output(output, MODEL_RUNNER_OUTPUT)
     assert len(scheduler.running) == 0
     # All memory should be freed since nothing is running.
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_BLOCKS - 1
 
     # Restarts the preempted request - generate 3rd token.
     # This will have a local and remote cache hit.
@@ -4837,7 +4833,7 @@ def test_kv_connector_handles_preemption(is_async, use_ec_connector, ec_role):
     _ = scheduler.update_from_output(output, MODEL_RUNNER_OUTPUT)
     assert len(scheduler.running) == 0
     # All memory should be freed since nothing is running.
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_BLOCKS - 1
 
 
 def make_output(scheduler: Scheduler):
@@ -4877,7 +4873,7 @@ def assert_scheduler_empty(scheduler: Scheduler):
         )
         == 0
     )
-    num_free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    num_free_blocks = scheduler.kv_cache_manager.get_num_free_slabs()
     assert num_free_blocks == (scheduler.kv_cache_manager.block_pool.num_gpu_blocks - 1)
 
     # NOTE(rob): just the ref count on blocks will be 0. The hash
@@ -5847,7 +5843,7 @@ def test_priority_scheduling_preemption_and_resumption_when_out_of_kv(
     # 2nd schedule
     output = scheduler.schedule()
     # KV cache should be full at this point
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == 0
     assert len(output.scheduled_new_reqs) == 1
     assert output.scheduled_cached_reqs.num_reqs == 1
     assert len(scheduler.waiting) == 0
@@ -6710,7 +6706,7 @@ def test_ec_connector_unable_to_allocate(use_kv_connector):
 
     # All memory should be freed, with one request waiting.
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_BLOCKS - 1
     assert len(scheduler.running) == 0
     assert len(scheduler.waiting) == 1
 
@@ -6729,7 +6725,7 @@ def test_ec_connector_unable_to_allocate(use_kv_connector):
 
     # All memory should be freed, with no requests waiting / running.
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == NUM_BLOCKS - 1
     assert len(scheduler.running) == 0
     assert len(scheduler.waiting) == 0
 
@@ -6828,7 +6824,7 @@ def test_priority_scheduling_ec_connector_preemption_and_resumption(
     output = scheduler.schedule()
 
     # KV cache should be full at this point
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+    assert scheduler.kv_cache_manager.get_num_free_slabs() == 0
     assert len(output.scheduled_new_reqs) == 1
     assert output.scheduled_cached_reqs.num_reqs == 1
     assert len(scheduler.waiting) == 0
@@ -9701,7 +9697,7 @@ def test_hybrid_per_group_hit_divergence_with_connector(
 
     # Evict the FA tail and the middle mamba states; block 0 (both groups)
     # and the deep mamba state at block 3 survive.
-    manager.block_pool.evict_blocks({fa_ids[2], fa_ids[3], mamba_ids[1], mamba_ids[2]})
+    manager.evict_blocks(({fa_ids[2], fa_ids[3]}, {mamba_ids[1], mamba_ids[2]}))
 
     # A replay of the prefix plus one extra block now sees diverged
     # per-group hits: FA stops at the evicted tail, while the mamba lookup
@@ -9735,7 +9731,7 @@ def test_hybrid_divergent_hit_fallback_is_capped_at_retained_auxiliary_outputs(
     scheduler = _create_hybrid_mamba_connector_scheduler(16)
     manager = scheduler.kv_cache_manager
     _, mamba_ids = _seed_hybrid_prefix(manager, 4, block_size)
-    manager.block_pool.evict_blocks({mamba_ids[1], mamba_ids[2], mamba_ids[3]})
+    manager.evict_blocks(((), {mamba_ids[1], mamba_ids[2], mamba_ids[3]}))
     connector = _aux_output_connector(scheduler)
     connector.max_cache_hit = Mock(  # type: ignore[method-assign]
         return_value=max_cache_hit
@@ -9792,7 +9788,7 @@ def test_hybrid_fa_deeper_hit_respects_connector_lookup_policy(
 
     # Keep all FA blocks; evict every mamba state but block 0. FA reaches 4
     # blocks, the mamba hit only reaches 1 -> diverged (FA > Mamba).
-    manager.block_pool.evict_blocks({mamba_ids[1], mamba_ids[2], mamba_ids[3]})
+    manager.evict_blocks(((), {mamba_ids[1], mamba_ids[2], mamba_ids[3]}))
 
     [replay] = create_requests(
         num_requests=1,

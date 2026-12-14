@@ -39,7 +39,7 @@ def _commit_held_blocks(
     ensure_kv_cache_blocks(
         model_runner,
         kv_cache_manager.kv_cache_config.num_blocks
-        - kv_cache_manager.block_pool.get_num_free_blocks(),
+        - kv_cache_manager.get_num_free_slabs(),
     )
 
 

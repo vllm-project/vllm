@@ -26,7 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, free_blocks
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
     is_mamba_group,
@@ -811,8 +811,7 @@ class MooncakeStoreScheduler:
             )
             del self._pinned_saves[store_job_id]
             # Tail-first, as elsewhere, so the shared prefix is evicted last.
-            # Each block returns to its own pool.
-            pools[0].free_blocks(
+            free_blocks(
                 pools[group_id].blocks[block_id]
                 for group_id, block_id in reversed(block_ids)
             )

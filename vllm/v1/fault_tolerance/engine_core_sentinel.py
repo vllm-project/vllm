@@ -246,7 +246,9 @@ class EngineCoreSentinel:
         """Evict KV blocks possibly contaminated by the failed step."""
         scheduler = cast(Scheduler, self.engine.scheduler)
         kv_cache_manager = scheduler.kv_cache_manager
-        dirty_block_ids: set[int] = set()
+        managers = kv_cache_manager.coordinator.single_type_managers
+        # Block IDs are per group.
+        dirty_block_ids: list[set[int]] = [set() for _ in managers]
 
         for request in scheduler.running:
             num_written = request.num_in_flight_tokens
@@ -255,7 +257,7 @@ class EngineCoreSentinel:
             start = max(request.num_computed_tokens - num_written, 0)
             end = request.num_computed_tokens - 1
 
-            for mgr in kv_cache_manager.coordinator.single_type_managers:
+            for mgr, group_block_ids in zip(managers, dirty_block_ids):
                 blocks = mgr.req_to_blocks.get(request.request_id)
                 if not blocks:
                     continue
@@ -263,9 +265,9 @@ class EngineCoreSentinel:
                 blk_end = end // mgr.block_size
                 for blk in blocks[blk_start : blk_end + 1]:
                     if not blk.is_null:
-                        dirty_block_ids.add(blk.block_id)
+                        group_block_ids.add(blk.block_id)
 
-        if dirty_block_ids:
+        if any(dirty_block_ids):
             kv_cache_manager.evict_blocks(dirty_block_ids)
 
     def _install_executor_failure_callback(self) -> None:

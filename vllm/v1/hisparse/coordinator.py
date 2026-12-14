@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, unpin_blocks
 from vllm.v1.core.kv_cache_coordinator import (
     BlockSelection,
     HybridKVCacheCoordinator,
@@ -466,7 +466,7 @@ class HiSparseCoordinator:
         if released:
             state.pinned_host_synced_pages.difference_update(released_pages)
             state.released_pages.update(released_pages)
-            self.gpu_pool.unpin_blocks(released, self._eviction_watcher)
+            unpin_blocks(released, self._eviction_watcher)
 
     def _release_host_synced_pages(
         self, request_id: str, state: _HiSparseRequestState
@@ -1194,7 +1194,7 @@ class HiSparseCoordinator:
                 deprioritized.append(block)
                 row_dropped.append(page_idx)
         if released:
-            self.gpu_pool.unpin_blocks(released, self._eviction_watcher)
+            unpin_blocks(released, self._eviction_watcher)
         if deprioritized:
             self.gpu_pool.deprioritize_blocks(
                 block
@@ -1250,7 +1250,7 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
         )
         if num_host_slabs > host.block_pool.slab_pool.get_num_free_slabs():
             # Host exhaustion makes admission impossible regardless of GPU space.
-            return len(self.block_pool.slab_pool.slabs) + 1
+            return len(self.slab_pool.slabs) + 1
         required = super().estimate_full_slabs(plan, full_num_tokens)
         if hisparse.device_managers and not any(plan.hits):
             upfront, fulfilled = hisparse.hot_transition_slabs(
@@ -1258,10 +1258,7 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
             )
             # Only credit releasable slabs when this step must release them.
             # Otherwise allocation could consume the hot buffer's space.
-            if (
-                upfront
-                and plan.num_slabs() > self.block_pool.slab_pool.get_num_free_slabs()
-            ):
+            if upfront and plan.num_slabs() > self.slab_pool.get_num_free_slabs():
                 releasable = hisparse.get_num_releasable_slabs(request.request_id)
                 required = min(
                     required,

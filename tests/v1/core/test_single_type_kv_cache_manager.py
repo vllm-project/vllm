@@ -10,7 +10,7 @@ from tests.v1.core.utils import allocate_step, count_step, new_kv_cache_group
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, SlabPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
@@ -1314,17 +1314,18 @@ def new_slab_group(layer=None, blocks_per_slab=1):
 
 
 def new_slab_managers(*groups, num_slabs=8, slab_sharing_preference="exclusive"):
-    pool = BlockPool(
-        num_slabs,
-        enable_caching=True,
-        hash_block_size=2,
-        slab_sharing_preference=slab_sharing_preference,
-        blocks_per_slab=groups[0].blocks_per_slab,
-    )
+    slab_pool = SlabPool(num_slabs)
     return [
         group.manager_cls(
             group,
-            block_pool=pool if i == 0 else pool.new_group_pool(group.blocks_per_slab),
+            block_pool=BlockPool(
+                num_slabs,
+                enable_caching=True,
+                hash_block_size=2,
+                slab_pool=slab_pool,
+                slab_sharing_preference=slab_sharing_preference,
+                blocks_per_slab=group.blocks_per_slab,
+            ),
             enable_caching=True,
             kv_cache_group_id=i,
             scheduler_block_size=2,
@@ -1348,12 +1349,12 @@ def test_slab_groups_with_different_blocks_per_slab_share_slabs():
     # Slab 1 goes to the first group, so the second one gets slab 2.
     assert block_ids(allocate_step(by_4, "a", 2, 2)) == [4]
     assert block_ids(allocate_step(by_2, "b", 2, 2)) == [4]
-    assert pool.get_num_free_blocks() == 0
+    assert pool.slab_pool.get_num_free_slabs() == 0
 
     by_4.free("a")
 
     assert block_ids(allocate_step(by_2, "c", 2, 2)) == [2]
-    assert pool.get_num_free_blocks() == 0
+    assert pool.slab_pool.get_num_free_slabs() == 0
 
 
 @pytest.mark.parametrize(
@@ -1374,7 +1375,7 @@ def test_slab_sharing_preference_picks_free_blocks_by_mode(
     )
     pool = manager.block_pool
     for num_blocks, ids in zip((1, 2, 2, 3), expected):
-        num_free_slabs = pool.get_num_free_blocks()
+        num_free_slabs = pool.slab_pool.get_num_free_slabs()
         num_slabs = selected_slab_count(pool, num_blocks, [])
         if ids is None:
             assert num_slabs == num_free_slabs == 0

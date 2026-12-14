@@ -220,7 +220,7 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
         assert manager.allocate_slots(producer, scheduled) is not None
         producer.num_computed_tokens += scheduled
     _, retained = manager.take_mamba_prefill_checkpoints()
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
     manager.free(producer)
     manager.new_step_starts()
 
@@ -579,7 +579,7 @@ def test_partial_hit_then_internal_checkpoint_uses_distinct_mamba_blocks():
     mamba_cow_block_id = realigned_blocks.get_block_ids()[1][0]
     copies, retained = manager.take_kv_cache_block_copies()
     assert KVCacheBlockCopy(partial_block_id, mamba_cow_block_id, 1) in copies
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
 
     replay.num_computed_tokens = 8
     manager.new_step_starts()
@@ -593,7 +593,7 @@ def test_partial_hit_then_internal_checkpoint_uses_distinct_mamba_blocks():
     mamba_blocks = manager.get_blocks(replay.request_id).blocks[1]
     assert mamba_blocks[2].is_null
     assert mamba_blocks[3].block_id == running_block_id
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
 
 
 def test_internal_checkpoint_uses_partial_hash_lifecycle():
@@ -635,7 +635,7 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
         request.request_id: [(1, checkpoint_block.block_id, 112)]
     }
 
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
     manager.free(request)
     manager.new_step_starts()
     replay = make_request("replay", list(range(120)), hash_block_size, sha256)
@@ -658,7 +658,7 @@ def _resume_mid_block(retention_interval, prompt_len):
     owner = make_request("owner", list(range(100)), 16, sha256)
     assert manager.allocate_slots(owner, 100) is not None
     _, retained = manager.take_mamba_prefill_checkpoints()
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
     manager.free(owner)
     manager.new_step_starts()
     request = make_request("resume", list(range(prompt_len)), 16, sha256)
@@ -704,7 +704,7 @@ def test_mid_block_resume_exports_checkpoint_into_detached_block(retention_inter
     hit = get_cached_block(manager, request.block_hashes[144 // 16 - 1], 1)
     assert hit is not None and hit[0].block_id == checkpoint_block_id
     assert get_cached_block(manager, request.block_hashes[7], 1) is None
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
 
 
 @pytest.mark.parametrize("retention_interval", [None, 0])
@@ -727,7 +727,7 @@ def test_mid_block_resume_run_past_keeps_resumed_block_unkeyed(retention_interva
     # The stale resumed block must not reach a connector either.
     offloads = drain_boundary_state_offloads(manager).get(request.request_id, [])
     assert offloads == [(1, checkpoint_block_id, 224)]
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
 
 
 def test_running_request_resuming_mid_block_exports_detached_checkpoint():
@@ -755,7 +755,7 @@ def test_running_request_resuming_mid_block_exports_detached_checkpoint():
     hit = get_cached_block(manager, request.block_hashes[144 // 16 - 1], 1)
     assert hit is not None and hit[0].block_id == checkpoint_block_id
     assert get_cached_block(manager, request.block_hashes[7], 1) is None
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
 
 
 @pytest.mark.parametrize(("num_new", "num_accepted"), [(17, 15), (40, 40)])
@@ -897,7 +897,7 @@ def test_prompt_end_checkpoint_survives_block_aligned_cache_count(prompt_len):
     assert hit[0].block_hash_num_tokens == checkpoint_position
 
     _, retained = manager.take_mamba_prefill_checkpoints()
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
     manager.free(request)
     replay = make_request("replay", list(range(prompt_len)), hash_block_size, sha256)
     _, num_computed, _ = manager.get_computed_blocks(replay)
@@ -925,7 +925,7 @@ def test_intermediate_chunk_checkpoint_reserved_only_under_dense_retention(
 
     request = make_request("producer", list(range(240)), hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(request)
-    free_before = manager.block_pool.get_num_free_blocks()
+    free_before = manager.get_num_free_slabs()
 
     # Mid-prompt chunk: under dense retention the full block boundary (96) is
     # exported; under retention_interval=0 no checkpoint block is allocated.
@@ -933,9 +933,9 @@ def test_intermediate_chunk_checkpoint_reserved_only_under_dense_retention(
     assert chunk1 is not None
     ckpts1, retained1 = manager.take_mamba_prefill_checkpoints()
     assert (1 in ckpts1) == reserved
-    allocated = free_before - manager.block_pool.get_num_free_blocks()
+    allocated = free_before - manager.get_num_free_slabs()
     assert allocated == 128 // hash_block_size + 1 + int(reserved)
-    manager.block_pool.free_blocks(retained1)
+    manager.free_blocks(retained1)
 
     request.num_computed_tokens = 128
     manager.new_step_starts()
@@ -946,7 +946,7 @@ def test_intermediate_chunk_checkpoint_reserved_only_under_dense_retention(
     assert ckpts2[1][request.request_id][0] == 224 - 128
     end_hash = request.block_hashes[224 // hash_block_size - 1]
     assert get_cached_block(manager, end_hash, 1) is not None
-    manager.block_pool.free_blocks(retained2)
+    manager.free_blocks(retained2)
 
 
 def test_hash_aligned_query_end_uses_regular_partial_tail():
@@ -1216,7 +1216,7 @@ def test_boundary_state_offloads_returns_cow_target():
     # boundary a second time.
     assert manager.finalize_partial_tail_offloads(req0) == []
 
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
     manager.free(req0)
 
 
@@ -1373,7 +1373,7 @@ def test_boundary_state_offload_dropped_when_request_freed_before_drain():
     assert manager.allocate_slots(req0, 1) is not None
 
     # The request dies (preempt/abort) before the scheduler drains.
-    manager.block_pool.free_blocks(manager.pop_blocks_for_free(req0))
+    manager.free_blocks(manager.pop_blocks_for_free(req0))
     assert manager.take_boundary_state_offloads() == {}
 
 
@@ -1756,7 +1756,7 @@ def test_hybrid_full_attention_partial_hash_hit_uses_cow():
         in copies
     )
     assert partial_full_block[0].ref_cnt == 1
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
     assert partial_full_block[0].ref_cnt == 0
 
 
@@ -1872,7 +1872,7 @@ def test_hybrid_partial_hash_truncates_full_attention_hit_length():
         enable_caching=True,
         hash_block_size=hash_block_size,
     )
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[0].block_pool
     req = make_request(
         "0",
         [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5],
@@ -1962,7 +1962,7 @@ def test_cow_retained_blocks_returned_for_release():
     }
     # Not freed yet: the retention refs are still held.
     assert all(b.ref_cnt > 0 for b in retained)
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
 
 
 def test_free_cow_retained_blocks_defers_until_copy_step_processed():
@@ -1973,9 +1973,7 @@ def test_free_cow_retained_blocks_defers_until_copy_step_processed():
     freed: list = []
     blocks = [SimpleNamespace(block_id=7), SimpleNamespace(block_id=9)]
     mock = SimpleNamespace(
-        kv_cache_manager=SimpleNamespace(
-            block_pool=SimpleNamespace(free_blocks=freed.extend)
-        ),
+        kv_cache_manager=SimpleNamespace(free_blocks=freed.extend),
         deferred_frees=deque(),
         defer_block_free=True,
         processed_step_seq=2,
@@ -2518,7 +2516,7 @@ def test_hybrid_partial_hash_hit_uses_cow_under_dcp(dcp_world_size: int):
         KVCacheBlockCopy(partial_mamba_block[0].block_id, mamba_new_block_id, 1)
         in copies
     )
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
 
 
 @pytest.mark.parametrize("dcp_world_size", [2, 4])
@@ -2565,7 +2563,7 @@ def test_dcp_partial_hit_resumes_on_replicated_mamba_snapshot(
     assert all(
         copy.src_block_id != computed_blocks.blocks[1][-1].block_id for copy in copies
     )
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
 
 
 def test_dcp_joint_hit_is_bounded_by_replicated_mamba_snapshots():
@@ -2922,7 +2920,7 @@ def test_scheduler_checkpoint_plan_is_detached_and_valid(
             assert cached[0].block_hash_num_tokens == position
             if retention_interval == 0:
                 assert position == prompt_checkpoint
-        manager.block_pool.free_blocks(retained)
+        manager.free_blocks(retained)
         request.num_computed_tokens = end
         manager.new_step_starts()
         start = end
@@ -2949,11 +2947,12 @@ def test_dcp_truncated_partial_hit_reuses_materialized_block_without_chained_cow
     assert manager.allocate_slots(req0, len(req0.all_token_ids), nc0, cb0) is not None
     manager.take_kv_cache_block_copies()
     _, ckpt_retained = manager.take_mamba_prefill_checkpoints()
-    manager.block_pool.free_blocks(ckpt_retained)
+    manager.free_blocks(ckpt_retained)
     manager.free(req0)
     manager.new_step_starts()
 
-    b1 = manager.block_pool.get_cached_block(req0.block_hashes[1024 // 128 - 1], [0])
+    fa_pool = manager.coordinator.single_type_managers[0].block_pool
+    b1 = fa_pool.get_cached_block(req0.block_hashes[1024 // 128 - 1], [0])
     assert b1 is not None
 
     # Step 2: req1 and req2 share [0, 7500), crossing the 7168 full-attn block.
@@ -2976,7 +2975,7 @@ def test_dcp_truncated_partial_hit_reuses_materialized_block_without_chained_cow
     dst_ids = {c.dst_block_id for c in copies}
     assert not (src_ids & dst_ids), f"Chained CoW copies: {copies}"
     assert b1[0].block_id in src_ids
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
 
 
 def test_partial_hit_defers_when_only_unmaterialized_full_attention_block_exists():
@@ -2998,14 +2997,15 @@ def test_partial_hit_defers_when_only_unmaterialized_full_attention_block_exists
     assert manager.allocate_slots(req0, len(req0.all_token_ids), nc0, cb0) is not None
     manager.take_kv_cache_block_copies()
     _, ckpt_retained = manager.take_mamba_prefill_checkpoints()
-    manager.block_pool.free_blocks(ckpt_retained)
+    manager.free_blocks(ckpt_retained)
     manager.free(req0)
     manager.new_step_starts()
 
     # Evict the full-attention block while the Mamba checkpoint at 1024 stays.
-    b1 = manager.block_pool.get_cached_block(req0.block_hashes[1024 // 128 - 1], [0])
+    fa_pool = manager.coordinator.single_type_managers[0].block_pool
+    b1 = fa_pool.get_cached_block(req0.block_hashes[1024 // 128 - 1], [0])
     assert b1 is not None
-    manager.evict_blocks({b1[0].block_id})
+    manager.evict_blocks(({b1[0].block_id},))
 
     # Step 2: req1 starts from 0 and caches fresh block B3 at 7168.
     shared_7500 = prefix_1024 + list(range(10000, 10000 + 6476))
@@ -3032,7 +3032,7 @@ def test_partial_hit_defers_when_only_unmaterialized_full_attention_block_exists
     )
     copies, retained = manager.take_kv_cache_block_copies()
     assert any(c.src_block_id == b3.block_id for c in copies)
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
 
 
 def test_full_attention_decode_does_not_re_mark_committed_partial_block():
@@ -3135,7 +3135,7 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         assert manager.allocate_slots(seed, 50) is not None
         seed_ckpts, seed_retained = manager.take_mamba_prefill_checkpoints()
         assert seed_ckpts[1][seed.request_id][0] == 48
-        manager.block_pool.free_blocks(seed_retained)
+        manager.free_blocks(seed_retained)
         manager.free(seed)
         manager.new_step_starts()
 
@@ -3176,10 +3176,10 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         # Step 1 now completes: processed_computed_tokens becomes 95.
         request.num_computed_tokens = 96
         request.num_in_flight_tokens = 1
-        manager.block_pool.free_blocks(ckpt_retained + cow_retained)
+        manager.free_blocks(ckpt_retained + cow_retained)
     else:
         request.num_computed_tokens = 95
-        manager.block_pool.free_blocks(ckpt_retained + cow_retained)
+        manager.free_blocks(ckpt_retained + cow_retained)
         manager.new_step_starts()
 
     # Freeing before crossing 128 must NEVER cache block 0 under the 64-token hash.
@@ -3197,7 +3197,7 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
     assert req2_blocks is not None
     _, ckpt_retained = manager.take_mamba_prefill_checkpoints()
     _, cow_retained = manager.take_kv_cache_block_copies()
-    manager.block_pool.free_blocks(ckpt_retained + cow_retained)
+    manager.free_blocks(ckpt_retained + cow_retained)
     request2.num_computed_tokens = 95
     manager.new_step_starts()
 
@@ -3241,7 +3241,7 @@ def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_
     # Chunk 1 stops at 63 (mid-block), leaving state@63 in block 0.
     assert manager.allocate_slots(request, 63) is not None
     _, retained = manager.take_mamba_prefill_checkpoints()
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
     request.num_computed_tokens = 63
     manager.new_step_starts()
 
@@ -3271,7 +3271,7 @@ def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
         retention_interval=0,
     )
 
-    free_before = manager.block_pool.get_num_free_blocks()
+    free_before = manager.get_num_free_slabs()
     tokens = list(range(120))
     request = make_request("victim", tokens[:50], hash_block_size, sha256)
     assert manager.allocate_slots(request, 50) is not None
@@ -3284,7 +3284,7 @@ def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
     assert manager.estimate_cached_tokens(request) == 0
     assert manager.take_boundary_state_offloads() == {}
     assert manager.take_mamba_prefill_checkpoints() == ({}, [])
-    assert manager.block_pool.get_num_free_blocks() == free_before
+    assert manager.get_num_free_slabs() == free_before
     manager.new_step_starts()
 
     # Two running requests finishing chunk 2 [64, 120) in the same step cache
@@ -3309,5 +3309,5 @@ def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
     assert manager.allocate_slots(late, 8, num_hit, computed_blocks) is None
     ckpts, retained = manager.take_mamba_prefill_checkpoints()
     assert set(ckpts[1]) == {peer.request_id}
-    manager.block_pool.free_blocks(retained)
+    manager.free_blocks(retained)
     manager.free(peer)

@@ -45,7 +45,7 @@ We use a single memory pool for all layer types, divided into equal slabs. Each 
 
 In the figure, the full attention group takes 4 blocks per slab and the Mamba group takes 1. Block IDs are local to their group: block `b` lives in slab `b // blocks_per_slab`, so slab 1 holds full attention blocks 4-7. Slab 0 is never allocated: block 0 of every group is the null block.
 
-The slab pool counts the referenced blocks and the cached blocks of each slab. A slab is in use while any of its blocks is referenced, and free once none is. A free slab keeps its cached blocks, which prefix caching can still hit, until a group takes the slab again; slab 4 above is such a slab. A block pool reaches the slabs through three calls: `claim` takes a free slab for new blocks, `hold` references a block of a slab again (for example on a prefix-cache hit), and `release` drops a reference when a block is freed.
+The slab pool counts the referenced blocks and the cached blocks of each slab. A slab is in use while any of its blocks is referenced, and free once none is. A free slab keeps its cached blocks, which prefix caching can still hit, until a group takes the slab again; slab 4 above is such a slab. The block pool that took a slab last owns it until another takes it. A block pool reaches the slabs through three calls: `claim` takes a free slab for new blocks and tells only its previous owner to drop the blocks it kept there, `hold` references a block of a slab again (for example on a prefix-cache hit), and `release` drops a reference when a block is freed and tells only the owner when the slab becomes free. Because block IDs are local to their group, the cache manager takes the IDs of blocks to evict per group.
 
 ### KV cache groups
 

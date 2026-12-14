@@ -129,7 +129,7 @@ def test_multi_cpu_coordinator_uses_parent_hash_protocol(supported):
     assert config.num_hash_lookahead_tokens == num_lookahead
     assert child.scheduler_manager is not None
     coord = child.scheduler_manager.cpu_coordinator
-    assert coord.block_pool.num_hash_lookahead_tokens == num_lookahead
+    assert coord.num_hash_lookahead_tokens == num_lookahead
 
 
 @pytest.mark.cpu_test

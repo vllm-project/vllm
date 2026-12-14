@@ -376,7 +376,8 @@ def test_manager_get_stats_gauges_and_info_labels() -> None:
     stats = sched.get_stats()
     assert _values(stats, PENDING_STORE_BLOCKS) == {(): 3}
     used = _values(stats, USED_BLOCKS)[()]
-    assert used == sched.num_cpu_blocks - sched.cpu_block_pool.get_num_free_blocks()
+    num_free_slabs = sched.cpu_coordinator.slab_pool.get_num_free_slabs()
+    assert used == sched.num_cpu_blocks - num_free_slabs
 
     info = _values(stats, INFO)
     assert info == {("cpu", "false", "false", str(sched.num_cpu_blocks)): 1}
@@ -419,7 +420,7 @@ def test_manager_counts_load_blocks_completed() -> None:
 
     request = make_request(num_blocks=2)
     gpu_blocks = fixture.gpu_block_pool.get_new_blocks(2)
-    cpu_blocks = sched.cpu_block_pool.get_new_blocks(2)
+    cpu_blocks = sched._cpu_block_pools[0].get_new_blocks(2)
     sched._reqs_to_load[request.request_id] = LoadRequestState(
         request=request,
         transfer_meta=TransferMeta(
@@ -447,7 +448,7 @@ def test_manager_abandoned_load_counts_as_completed_after_reset() -> None:
 
     request = make_request(num_blocks=2)
     gpu_blocks = fixture.gpu_block_pool.get_new_blocks(2)
-    cpu_blocks = sched.cpu_block_pool.get_new_blocks(2)
+    cpu_blocks = sched._cpu_block_pools[0].get_new_blocks(2)
     sched._reqs_to_load[request.request_id] = LoadRequestState(
         request=request,
         transfer_meta=TransferMeta(

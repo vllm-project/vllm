@@ -22,7 +22,6 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_block_hashes,
     trim_null_head,
 )
-from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
@@ -2978,7 +2977,7 @@ class HiSparseHostManager(FullAttentionManager):
     def bind_host_pool(self, num_blocks: int) -> None:
         """Replace the device pool this group was built with by a host one."""
         device_pool = self.block_pool
-        self.block_pool = SharedEventQueueBlockPool(
+        self.block_pool = BlockPool(
             num_gpu_blocks=num_blocks,
             enable_caching=self.enable_caching
             and self.prefix_cacheable(self.manager_config),
@@ -2991,7 +2990,7 @@ class HiSparseHostManager(FullAttentionManager):
                 else None
             ),
             medium=MEDIUM_CPU,
-            event_owner=device_pool,
+            kv_event_queue=device_pool.kv_event_queue,
         )
         self._null_block = self.block_pool.null_block
 
