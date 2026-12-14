@@ -32,6 +32,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.mxfp4_mla.read import load_mxfp4_rows
+from vllm.v1.attention.ops.octave_mla.read import load_octave3_rope, load_octave3_rows
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -2730,6 +2731,11 @@ def _sparse_kv_row_offset(slot, stride):
     return slot.to(tl.int64) * stride
 
 
+def packed_kv_code(kv_cache_dtype: str) -> int:
+    """Packed latent row format read by the sparse Triton kernels; 0 is bf16."""
+    return {"mxfp4_mla": 1, "octave3_mla": 2}.get(kv_cache_dtype, 0)
+
+
 @triton.jit
 def _sparse_attn_prefill_ragged_kernel(
     q_ptr,
@@ -2751,7 +2757,8 @@ def _sparse_attn_prefill_ragged_kernel(
     num_kv,
     scale,
     HAS_ATTN_SINK: tl.constexpr,
-    IS_MXFP4: tl.constexpr,
+    PACKED_KV: tl.constexpr,
+    ROPE_D: tl.constexpr,
     OUT_DV: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -2773,6 +2780,16 @@ def _sparse_attn_prefill_ragged_kernel(
         mask=head_mask[:, None] & dim_mask[None, :],
         other=0.0,
     )
+    if ROPE_D > 0:
+        # Packed rows with rope: q's rope dims follow its BLOCK_D latent dims.
+        q_rope = tl.load(
+            q_ptr
+            + query_idx * q_stride_t
+            + head_offsets[:, None] * q_stride_h
+            + (BLOCK_D + tl.arange(0, ROPE_D))[None, :] * q_stride_d,
+            mask=head_mask[:, None],
+            other=0.0,
+        )
 
     neg_large = -3.4028234663852886e38
     m_i = tl.full((BLOCK_H,), neg_large, dtype=tl.float32)
@@ -2793,9 +2810,13 @@ def _sparse_attn_prefill_ragged_kernel(
         valid = in_range & (slot >= 0) & (slot < num_kv)
         safe_slot = tl.where(valid, slot, 0)
 
-        if IS_MXFP4:
-            # mxfp4_mla: kv_stride_n is the packed row pitch in bytes.
+        # Packed rows (see packed_kv_code): kv_stride_n is the row pitch in bytes.
+        if PACKED_KV == 1:
             kv = load_mxfp4_rows(
+                kv_ptr, safe_slot, valid, kv_stride_n, BLOCK_K, BLOCK_D
+            ).to(q.dtype)
+        elif PACKED_KV == 2:
+            kv = load_octave3_rows(
                 kv_ptr, safe_slot, valid, kv_stride_n, BLOCK_K, BLOCK_D
             ).to(q.dtype)
         else:
@@ -2812,7 +2833,13 @@ def _sparse_attn_prefill_ragged_kernel(
             kv_indices_ptr + kv_start + next_k_pos, mask=next_k_pos < kv_len, other=-1
         )
 
-        scores = tl.dot(q, tl.trans(kv)) * scale
+        scores = tl.dot(q, tl.trans(kv))
+        if ROPE_D > 0:
+            k_rope = load_octave3_rope(
+                kv_ptr, safe_slot, valid, kv_stride_n, BLOCK_D, ROPE_D
+            ).to(q.dtype)
+            scores += tl.dot(q_rope, tl.trans(k_rope))
+        scores = scores * scale
         scores = tl.where(head_mask[:, None] & valid[None, :], scores, neg_large)
 
         m_block = tl.max(scores, axis=1)
@@ -2876,7 +2903,8 @@ def _sparse_attn_decode_ragged_bf16_partial_kernel(
     head_dim,
     num_kv,
     scale,
-    IS_MXFP4: tl.constexpr,
+    PACKED_KV: tl.constexpr,
+    ROPE_D: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -2899,6 +2927,16 @@ def _sparse_attn_decode_ragged_bf16_partial_kernel(
         mask=head_mask[:, None] & dim_mask[None, :],
         other=0.0,
     )
+    if ROPE_D > 0:
+        # Packed rows with rope: q's rope dims follow its BLOCK_D latent dims.
+        q_rope = tl.load(
+            q_ptr
+            + query_idx * q_stride_t
+            + head_offsets[:, None] * q_stride_h
+            + (BLOCK_D + tl.arange(0, ROPE_D))[None, :] * q_stride_d,
+            mask=head_mask[:, None],
+            other=0.0,
+        )
 
     neg_large = -3.4028234663852886e38
     m_i = tl.full((BLOCK_H,), neg_large, dtype=tl.float32)
@@ -2924,9 +2962,13 @@ def _sparse_attn_decode_ragged_bf16_partial_kernel(
         valid = in_range & (slot >= 0) & (slot < num_kv)
         safe_slot = tl.where(valid, slot, 0)
 
-        if IS_MXFP4:
-            # mxfp4_mla: kv_stride_n is the packed row pitch in bytes.
+        # Packed rows (see packed_kv_code): kv_stride_n is the row pitch in bytes.
+        if PACKED_KV == 1:
             kv = load_mxfp4_rows(
+                kv_ptr, safe_slot, valid, kv_stride_n, BLOCK_K, BLOCK_D
+            ).to(q.dtype)
+        elif PACKED_KV == 2:
+            kv = load_octave3_rows(
                 kv_ptr, safe_slot, valid, kv_stride_n, BLOCK_K, BLOCK_D
             ).to(q.dtype)
         else:
@@ -2943,7 +2985,13 @@ def _sparse_attn_decode_ragged_bf16_partial_kernel(
             kv_indices_ptr + kv_start + next_k_pos, mask=next_k_pos < kv_hi, other=-1
         )
 
-        scores = tl.dot(q, tl.trans(kv)) * scale
+        scores = tl.dot(q, tl.trans(kv))
+        if ROPE_D > 0:
+            k_rope = load_octave3_rope(
+                kv_ptr, safe_slot, valid, kv_stride_n, BLOCK_D, ROPE_D
+            ).to(q.dtype)
+            scores += tl.dot(q_rope, tl.trans(k_rope))
+        scores = scores * scale
         scores = tl.where(head_mask[:, None] & valid[None, :], scores, neg_large)
 
         m_block = tl.max(scores, axis=1)
@@ -4132,7 +4180,7 @@ def _rocm_sparse_attn_prefill_ragged_triton(
     nope_head_dim: int,
     rope_head_dim: int,
     out: torch.Tensor | None = None,
-    is_mxfp4: bool = False,
+    packed_kv: int = 0,
 ) -> torch.Tensor:
     assert q.ndim == 3, f"expected q=[sq,h,d], got {q.shape}"
     assert kv.ndim == 2, f"expected kv=[skv,d], got {kv.shape}"
@@ -4160,7 +4208,9 @@ def _rocm_sparse_attn_prefill_ragged_triton(
     )
 
     block_h = 16
-    block_d = triton.next_power_of_2(head_dim)
+    # Packed rows tile only the latent; their rope dims are a separate term.
+    rope_d = rope_head_dim if packed_kv else 0
+    block_d = nope_head_dim if packed_kv else triton.next_power_of_2(head_dim)
     block_k = 16 if head_dim >= 256 else 32
     num_warps = 4
     if out is None:
@@ -4192,7 +4242,8 @@ def _rocm_sparse_attn_prefill_ragged_triton(
         kv.shape[0],
         float(scale),
         HAS_ATTN_SINK=has_attn_sink,
-        IS_MXFP4=is_mxfp4,
+        PACKED_KV=packed_kv,
+        ROPE_D=rope_d,
         OUT_DV=out.shape[-1],
         BLOCK_H=block_h,
         BLOCK_D=block_d,
@@ -4212,7 +4263,7 @@ def _rocm_sparse_attn_prefill_triton(
     rope_head_dim: int,
     topk_length: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
-    is_mxfp4: bool = False,
+    packed_kv: int = 0,
 ) -> torch.Tensor:
     ragged_indices, ragged_indptr = build_ragged_indices_from_dense(
         indices,
@@ -4231,7 +4282,7 @@ def _rocm_sparse_attn_prefill_triton(
         nope_head_dim=nope_head_dim,
         rope_head_dim=rope_head_dim,
         out=out,
-        is_mxfp4=is_mxfp4,
+        packed_kv=packed_kv,
     )
 
 
@@ -4508,7 +4559,7 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
     rope_head_dim: int,
     num_splits: int,
     out: torch.Tensor | None = None,
-    is_mxfp4: bool = False,
+    packed_kv: int = 0,
 ) -> torch.Tensor:
     """Split-K decode over an bf16 ragged KV cache.
 
@@ -4526,7 +4577,7 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
         rope_head_dim: RoPE width of `d`.
         num_splits: Number of KV splits per query.
         out: Optional destination with `d` trailing elements.
-        is_mxfp4: `kv` holds packed `mxfp4_mla` rows instead of bf16.
+        packed_kv: `kv` holds packed rows instead of bf16 (`packed_kv_code`).
 
     Returns:
         The attention output, `out` when provided.
@@ -4558,15 +4609,19 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
     )
     if out is None:
         out = torch.empty_like(q)
-    assert out.shape[-1] == head_dim, (
-        f"expected out trailing dim {head_dim}, got {out.shape[-1]}"
-    )
+    # Packed rows produce only the latent, so their output may be that wide.
+    assert out.shape[-1] == head_dim or (
+        packed_kv and out.shape[-1] == nope_head_dim
+    ), f"expected out trailing dim {head_dim}, got {out.shape[-1]}"
 
     block_h = _SPARSE_DECODE_BF16_BLOCK_H
-    block_d = triton.next_power_of_2(head_dim)
+    # Packed rows tile only the latent; their rope dims are a separate term.
+    rope_d = rope_head_dim if packed_kv else 0
+    block_d = nope_head_dim if packed_kv else triton.next_power_of_2(head_dim)
     block_k = _SPARSE_DECODE_BF16_BLOCK_K
     heads_blocks = triton.cdiv(num_heads, block_h)
-    comb_dim = nope_head_dim + rope_head_dim
+    # The output is the latent: packed rows accumulate only their latent dims.
+    comb_dim = block_d if packed_kv else nope_head_dim + rope_head_dim
 
     part_m = torch.empty(
         (num_queries, num_splits, num_heads), dtype=torch.float32, device=q.device
@@ -4602,7 +4657,8 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
         head_dim,
         kv.shape[0],
         float(scale),
-        IS_MXFP4=is_mxfp4,
+        PACKED_KV=packed_kv,
+        ROPE_D=rope_d,
         BLOCK_H=block_h,
         BLOCK_D=block_d,
         BLOCK_K=block_k,
@@ -5140,7 +5196,7 @@ def rocm_sparse_attn_prefill(
             nope_head_dim=nope_head_dim,
             rope_head_dim=rope_head_dim,
             out=output,
-            is_mxfp4=kv_cache_dtype == "mxfp4_mla",
+            packed_kv=packed_kv_code(kv_cache_dtype),
         )
     else:
         assert indices is not None
@@ -5155,7 +5211,7 @@ def rocm_sparse_attn_prefill(
             rope_head_dim=rope_head_dim,
             topk_length=topk_length,
             out=output,
-            is_mxfp4=kv_cache_dtype == "mxfp4_mla",
+            packed_kv=packed_kv_code(kv_cache_dtype),
         )
 
 
@@ -5188,7 +5244,7 @@ def rocm_sparse_attn_decode_bf16(
         ragged_indptr: Segment offsets into `ragged_indices`, `[sq + 1]`.
         num_splits: KV splits per query, from
             `rocm_sparse_decode_bf16_num_splits`.
-        kv_cache_dtype: `"mxfp4_mla"` reads `kv` as packed rows.
+        kv_cache_dtype: packed latent dtypes read `kv` as packed rows.
 
     """
     assert kv.ndim == 3 and kv.shape[1] == 1, (
@@ -5201,7 +5257,10 @@ def rocm_sparse_attn_decode_bf16(
         "rocm_sparse_attn_decode_bf16",
     )
     num_queries, num_heads = q.shape[0], q.shape[1]
-    direct = output.shape[-1] == head_dim
+    packed = packed_kv_code(kv_cache_dtype)
+    direct = output.shape[-1] == head_dim or (
+        packed != 0 and output.shape[-1] == nope_head_dim
+    )
     out = (
         output
         if direct
@@ -5222,7 +5281,7 @@ def rocm_sparse_attn_decode_bf16(
         rope_head_dim=rope_head_dim,
         num_splits=num_splits,
         out=out,
-        is_mxfp4=kv_cache_dtype == "mxfp4_mla",
+        packed_kv=packed,
     )
     if not direct:
         output.copy_(out[..., : output.shape[-1]])
