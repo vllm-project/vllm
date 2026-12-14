@@ -37,7 +37,7 @@ logger = init_logger(__name__)
 
 @dataclasses.dataclass(frozen=True)
 class PrefixCachePublish:
-    """What a model's `state_hook` gets after sampling with prefix caching, to
+    """What a model's `state_manager` gets after sampling with prefix caching, to
     save each request's state at the block boundary its kept tokens reached
     (Mamba-2's ReplaySSM postprocess reads the same)."""
 
@@ -55,17 +55,17 @@ class PrefixCachePublish:
     lives in column c."""
 
 
-def get_state_hook_block_copy_tensors(
+def get_state_manager_block_copy_tensors(
     forward_context: Mapping[str, Any],
 ) -> list[torch.Tensor]:
-    """The per-block tensors of the model's state hooks, which scheduler block
+    """The per-block tensors of the model's state managers, which scheduler block
     copies move with the KV cache pages."""
-    hooks = {
-        id(layer.state_hook): layer.state_hook
+    managers = {
+        id(layer.state_manager): layer.state_manager
         for layer in forward_context.values()
-        if isinstance(layer, MambaBase) and layer.state_hook is not None
+        if isinstance(layer, MambaBase) and layer.state_manager is not None
     }
-    return [tensor for hook in hooks.values() for tensor in hook.block_copy_tensors()]
+    return [t for manager in managers.values() for t in manager.block_copy_tensors()]
 
 
 # 16 saturates HBM on H100/GB200 across the reqs=8..128 range in
@@ -769,8 +769,8 @@ def _get_mamba_gpu_state_copy_funcs(
     copy_funcs: MambaStateCopyFuncsByType,
 ) -> MambaStateCopyFuncs:
     state_copy_funcs = copy_funcs[spec.mamba_type]
-    if isinstance(layer, MambaBase) and layer.state_hook is not None:
-        # The model's hook moves and publishes this layer's states itself.
+    if isinstance(layer, MambaBase) and layer.state_manager is not None:
+        # The model's manager moves and publishes this layer's states itself.
         return ()
     scale_pages = _mamba2_ssm_scale_pages(spec)
     if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
@@ -1217,7 +1217,7 @@ class MambaSpecDecodeGPUContext:
                 None means batch order already equals request state order.
 
         """
-        # No states: every Mamba layer's hook moves its own.
+        # No states: every Mamba layer's manager moves its own.
         if num_reqs == 0 or not self.is_initialized or self.num_states == 0:
             return
         total_states = self.num_states
@@ -1263,7 +1263,7 @@ class MambaSpecDecodeGPUContext:
         (PRECOMPUTED_NEW_COMPUTED).
         `idx_mapping` maps batch row -> req-state slot (HAS_IDX_MAPPING).
         """
-        # No states: every Mamba layer's hook publishes its own.
+        # No states: every Mamba layer's manager publishes its own.
         if num_reqs == 0 or not self.is_initialized or self.num_states == 0:
             return
 

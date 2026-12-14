@@ -199,7 +199,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     maybe_build_ubatch_runner,
 )
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
-from vllm.v1.worker.mamba_utils import get_state_hook_block_copy_tensors
+from vllm.v1.worker.mamba_utils import get_state_manager_block_copy_tensors
 from vllm.v1.worker.utils import (
     KVBlockZeroer,
     clear_layer_kv_caches,
@@ -1410,7 +1410,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             copy_kv_cache_blocks_inplace(
                 [
                     *self.kv_caches,
-                    *get_state_hook_block_copy_tensors(
+                    *get_state_manager_block_copy_tensors(
                         self.compilation_config.static_forward_context
                     ),
                 ],

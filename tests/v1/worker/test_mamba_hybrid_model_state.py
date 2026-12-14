@@ -988,7 +988,7 @@ def test_flashinfer_replayssm_prefix_uses_original_accepted_counts() -> None:
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
-def test_state_hooks_commit_right_after_sampling() -> None:
+def test_state_managers_commit_right_after_sampling() -> None:
     """Model-owned bookkeeping (GDP replay's trackers) commits each sampled
     step with every batch row; a step that sampled nothing commits nothing."""
     state = object.__new__(MambaHybridModelState)
@@ -997,19 +997,19 @@ def test_state_hooks_commit_right_after_sampling() -> None:
     state._use_replayssm_trackers = False
     state.recoverssm = None
     state._mamba_ctx = None
-    hook = Mock()
-    state._state_hooks = [hook]
+    manager = Mock()
+    state._state_managers = [manager]
     idx_mapping = torch.tensor([2, 0, 1], dtype=torch.int32, device="cuda")
     num_sampled = torch.tensor([3, 1, 0], dtype=torch.int32, device="cuda")
 
     state.postprocess_state(idx_mapping, num_sampled)
     state.postprocess_state(idx_mapping, 0)
 
-    hook.commit_sampled.assert_called_once_with(num_sampled, 3, publish=None)
+    manager.commit_sampled.assert_called_once_with(num_sampled, 3, publish=None)
 
 
-def test_state_hooks_get_the_steps_block_boundaries_with_prefix_caching() -> None:
-    """With prefix caching, the hooks' commit after sampling also gets what
+def test_state_managers_get_the_steps_block_boundaries_with_prefix_caching() -> None:
+    """With prefix caching, the managers' commit after sampling also gets what
     saving states at the step's block boundaries needs: the post-step token
     counts, the columns the step ran in and every group's batch-ordered
     table."""
@@ -1036,8 +1036,8 @@ def test_state_hooks_get_the_steps_block_boundaries_with_prefix_caching() -> Non
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
-def test_state_hooks_move_their_states_after_the_align_preprocess() -> None:
-    """With prefix caching, a model's state hook moves its layers' states
+def test_state_managers_move_their_states_after_the_align_preprocess() -> None:
+    """With prefix caching, a model's state manager moves its layers' states
     before the forward, from the columns the align preprocess just advanced:
     each request's last-step column and this step's, with the step's block
     tables."""
@@ -1059,9 +1059,9 @@ def test_state_hooks_move_their_states_after_the_align_preprocess() -> None:
             num_rows=num_rows,
         )
 
-    hook = Mock()
-    hook.migrate.side_effect = migrate
-    state._state_hooks = [hook]
+    manager = Mock()
+    manager.migrate.side_effect = migrate
+    state._state_managers = [manager]
     batch = SimpleNamespace(
         num_reqs=2,
         idx_mapping=torch.tensor([2, 0], dtype=torch.int32).cuda(),

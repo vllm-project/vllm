@@ -61,9 +61,12 @@ def _launches(worker) -> tuple[list[str], bool]:
     """The GDP trackers' compiled after-sampling launches, by name, and
     whether capturing the publish's materialize launch failed."""
     context = worker.model_runner.compilation_config.static_forward_context
-    hooks = {id(layer.state_hook): layer.state_hook for layer in context.values()
-             if getattr(layer, "state_hook", None) is not None}  # fmt: skip
-    (trackers,) = hooks.values()
+    managers = {
+        id(layer.state_manager): layer.state_manager
+        for layer in context.values()
+        if getattr(layer, "state_manager", None) is not None
+    }
+    (trackers,) = managers.values()
     names = sorted(key[0] for key, compiled in trackers._compiled.items() if compiled)
     return names, trackers._materialize_graph is False
 

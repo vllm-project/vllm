@@ -46,7 +46,7 @@ from vllm.v1.worker.mamba_utils import (
     get_mamba_group_ids,
     get_mamba_group_params,
     get_mamba_groups,
-    get_state_hook_block_copy_tensors,
+    get_state_manager_block_copy_tensors,
     postprocess_mamba_fused_kernel,
 )
 from vllm.v1.worker.replayssm_utils import ReplaySSMModelContext
@@ -863,11 +863,11 @@ def test_mamba_groups_support_different_state_specs():
     assert ctx.state_conv_widths.tolist() == [4, 0, 4, 0, 12]
 
 
-def test_layers_with_a_state_hook_leave_their_states_to_it():
-    """A layer whose model moves its states itself (a state hook: GDP
+def test_layers_with_a_state_manager_leave_their_states_to_it():
+    """A layer whose model moves its states itself (a state manager: GDP
     replay's) adds no states to the generic copies, which keep the other
-    layers' in their groups; its hook's trackers join the scheduler's block
-    copies, once however many layers share the hook."""
+    layers' in their groups; its manager's trackers join the scheduler's block
+    copies, once however many layers share the manager."""
     spec = MambaSpec(
         block_size=16,
         shapes=((4, 4), (2, 4, 4)),
@@ -884,12 +884,12 @@ def test_layers_with_a_state_hook_leave_their_states_to_it():
         ],
     )
     trackers = torch.arange(16, dtype=torch.int32).view(2, 8)
-    hook = SimpleNamespace(block_copy_tensors=lambda: tuple(trackers))
+    manager = SimpleNamespace(block_copy_tensors=lambda: tuple(trackers))
     forward_context: dict[str, Any] = {}
     for name in ("gdn.0", "gdn.1", "gdn.2", "gdn.3"):
         if name in ("gdn.1", "gdn.3"):
             attention = MagicMock(
-                spec=MambaBase, use_replayssm_trackers=False, state_hook=hook
+                spec=MambaBase, use_replayssm_trackers=False, state_manager=manager
             )
         else:
             attention = MagicMock(use_flashinfer_replayssm=False)
@@ -916,7 +916,7 @@ def test_layers_with_a_state_hook_leave_their_states_to_it():
         for name in ("gdn.0", "gdn.2")
         for state in forward_context[name].kv_cache
     ]
-    copied = get_state_hook_block_copy_tensors(forward_context)
+    copied = get_state_manager_block_copy_tensors(forward_context)
     assert [t.data_ptr() for t in copied] == [t.data_ptr() for t in trackers]
 
 

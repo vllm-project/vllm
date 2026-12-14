@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.mamba_utils import PrefixCachePublish
 
 
-class MambaStateHook(Protocol):
+class MambaStateManager(Protocol):
     """Model-owned bookkeeping of Mamba layers' recurrent states (GDP replay's
     trackers), shared by the model's layers, which the model state calls."""
 
@@ -77,9 +77,7 @@ class MambaBase(AttentionLayerBase):
     use_replayssm_trackers: bool = False
     replayssm_buffer_len: int | None = None
     requires_grid_checkpoint_alignment: bool = False
-    # Set when the model keeps the layer's recurrent-state bookkeeping itself;
-    # it then also moves the layer's states in place of the generic copies.
-    state_hook: MambaStateHook | None = None
+    state_manager: MambaStateManager | None = None
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         """View a raw `[B, 1, 1, C]` int8 page view as the layer's states
