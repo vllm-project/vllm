@@ -621,6 +621,15 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def supports_shared_sync_kv_loads(self, request: "Request", end_token: int) -> bool:
+        """Whether synchronous imports may be reused before load confirmation.
+
+        Opt in only when load failures identify invalid blocks so the scheduler
+        can recover every request sharing them. Request-level errors alone do
+        not identify those consumers.
+        """
+        return False
+
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         """KV cache groups restored by this connector's load for `request`.
 

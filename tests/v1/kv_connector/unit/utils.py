@@ -89,8 +89,9 @@ if TYPE_CHECKING:
 EOS_TOKEN_ID = 50256
 
 
-def create_mock_connector() -> Mock:
-    connector = Mock()
+def create_mock_connector(spec: type | None = None) -> Mock:
+    connector = Mock(spec=spec)
+    connector.supports_shared_sync_kv_loads = Mock(return_value=True)
     connector.get_loaded_kv_cache_group_ids.return_value = (0,)
     connector.get_loaded_kv_cache_group_ids_for_prefix.side_effect = (
         lambda request, end_token: connector.get_loaded_kv_cache_group_ids(request)

@@ -193,6 +193,20 @@ The figure below shows how the worker connector works with the attention module 
 
 ![Disaggregated prefilling workflow](../assets/features/disagg_prefill/workflow.png)
 
+## KV load failure policy with multiple connectors
+
+For `MultiConnector`, set `kv_load_failure_policy` on the top-level
+`--kv-transfer-config`. Child connectors inherit this value unless explicitly
+configured otherwise. The scheduler uses the top-level policy: `fail` terminates
+affected requests, while `recompute` discards the failed work and retries with
+valid local prefixes still available. After a reported load failure, retries
+skip external KV reads for that request.
+
+Synchronous imports are withheld from shared prefix lookup until their result
+is accepted, unless the connector declares block-level failure recovery that
+covers every consumer. Existing valid local prefixes remain reusable. For a
+range-aware load, every assigned source must support this early sharing.
+
 ## Third-party contributions
 
 Disaggregated prefilling is highly related to infrastructure, so vLLM relies on third-party connectors for production-level disaggregated prefilling (and vLLM team will actively review and merge new PRs for third-party connectors).

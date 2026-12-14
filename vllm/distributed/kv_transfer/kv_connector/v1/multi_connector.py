@@ -307,7 +307,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def _build_child_config(
         parent: "KVTransferConfig", child: dict[str, Any]
     ) -> "KVTransferConfig":
-        cfg: dict[str, Any] = {"engine_id": parent.engine_id, **child}
+        cfg: dict[str, Any] = {
+            "engine_id": parent.engine_id,
+            "kv_load_failure_policy": parent.kv_load_failure_policy,
+            **child,
+        }
         return KVTransferConfig(**cfg)
 
     @classmethod
@@ -629,6 +633,17 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     # ==============================
     # Scheduler-side methods
     # ==============================
+    def supports_shared_sync_kv_loads(self, request: "Request", end_token: int) -> bool:
+        if self._range_load:
+            plan = self._resolve_plan_for_prefix(request, end_token)
+            indices = plan.connector_indices
+        else:
+            indices = (self._requests_to_connector[request.request_id],)
+        return all(
+            self._connectors[i].supports_shared_sync_kv_loads(request, end_token)
+            for i in indices
+        )
+
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         if self._range_load:
             return self._load_plans[request.request_id].loaded_group_ids

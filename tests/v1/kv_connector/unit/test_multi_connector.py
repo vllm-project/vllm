@@ -383,6 +383,9 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
     def get_loaded_kv_cache_group_ids(self, request):
         return tuple(self.options.get("groups", [0]))
 
+    def supports_shared_sync_kv_loads(self, request, end_token):
+        return self.options.get("shared_sync_loads", False)
+
     def get_loadable_window_group_ids(self, request, end_token):
         if "windows" in self.options:
             return tuple(self.options["windows"].get(str(end_token), []))
@@ -548,6 +551,27 @@ def _range_loads(connector: MultiConnector):
 
 def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDULER):
     return MultiConnector(_range_config(options, policy), role, _range_cache())
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("policy", [None, "range_aware"])
+@pytest.mark.parametrize("second_can_share", [False, True])
+def test_sync_sharing_requires_every_assigned_source(policy, second_can_share):
+    connector = _range_connector(
+        [
+            {"endpoint": 64, "async": False, "shared_sync_loads": True},
+            {"endpoint": 96, "async": False, "shared_sync_loads": second_can_share},
+        ],
+        policy,
+    )
+    request = create_request(num_tokens=128)
+    hit, is_async = connector.get_num_new_matched_tokens(request, 0)
+    assert not is_async
+    assert hit == (64 if policy is None else 96)
+    assert connector.supports_shared_sync_kv_loads(request, hit) == (
+        policy is None or second_can_share
+    )
+    assert connector.supports_shared_sync_kv_loads(request, 64)
 
 
 @pytest.mark.parametrize(
