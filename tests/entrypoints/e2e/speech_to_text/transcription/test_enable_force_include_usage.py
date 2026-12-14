@@ -49,6 +49,7 @@ async def test_transcription_with_enable_force_include_usage(
         )
     )
 
+    usage = None
     async for chunk in res:
         if not len(chunk.choices):
             # final usage sent
@@ -59,3 +60,5 @@ async def test_transcription_with_enable_force_include_usage(
             assert usage["total_tokens"] > 0
         else:
             assert not hasattr(chunk, "usage")
+
+    assert usage is not None, "Expected a final usage chunk"
