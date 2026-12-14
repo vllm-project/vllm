@@ -416,11 +416,8 @@ def prepare_moe_mxfp4_layer_for_marlin(
     torch.Tensor | None,
     torch.Tensor | None,
 ]:
-    """Pure-function version of prepare_moe_fp4_layer_for_marlin for MXFP4.
-
-    Takes weight tensors as inputs and returns transformed tensors.
-    Does NOT modify the layer in-place.
-    """
+    """Repack MXFP4 MoE weights and scales for Marlin without modifying the
+    layer."""
     group_size = 32  # MXFP4 block size
 
     # Derive dimensions from actual weight shapes to handle both gated (2*N)
