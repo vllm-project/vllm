@@ -1,8 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
+
+if TYPE_CHECKING:
+    from vllm.v1.metrics.stats import SchedulerStats
+
+PREEMPTION_PRESSURE_MIN_KV_USAGE = 0.5
 
 
 class _SlotCounter(IntEnum):
@@ -78,3 +86,97 @@ class SharedAdmissionStats:
             ]
             for client_index in range(self._client_count)
         )
+
+
+@dataclass
+class _PreemptionWindow:
+    events: deque[tuple[float, int]] = field(default_factory=deque)
+    count: int = 0
+    deadline: float = 0.0
+    under_pressure: bool = False
+
+    def prune(self, cutoff: float) -> None:
+        while self.events and self.events[0][0] <= cutoff:
+            self.count -= self.events.popleft()[1]
+
+
+class PreemptionRateLimiter:
+    """Track per-engine preemptions and publish the latest active deadline."""
+
+    def __init__(
+        self,
+        max_rate: float,
+        window_seconds: float,
+        shared: SharedAdmissionStats | None = None,
+    ) -> None:
+        self.max_rate = max_rate
+        self.window_seconds = window_seconds
+        self._scale = 60.0 / window_seconds
+        self._shared = shared
+        self._windows: defaultdict[int, _PreemptionWindow] = defaultdict(
+            _PreemptionWindow
+        )
+        self._deadline = 0.0
+
+    def update(
+        self, stats: "SchedulerStats", engine_index: int = 0, now: float | None = None
+    ) -> None:
+        ts = time.monotonic() if now is None else now
+        window = self._windows[engine_index]
+        window.prune(ts - self.window_seconds)
+        pressure = stats.num_running_reqs > 0 and (
+            stats.num_waiting_reqs > 0
+            or stats.num_skipped_waiting_reqs > 0
+            or stats.kv_cache_usage >= PREEMPTION_PRESSURE_MIN_KV_USAGE
+        )
+        if stats.num_preemptions:
+            window.events.append((ts, stats.num_preemptions))
+            window.count += stats.num_preemptions
+            # Only new events can extend the threshold crossing time.
+            if window.count * self._scale >= self.max_rate:
+                count = 0
+                for event_ts, delta in reversed(window.events):
+                    count += delta
+                    if count * self._scale >= self.max_rate:
+                        window.deadline = event_ts + self.window_seconds
+                        break
+        elif pressure == window.under_pressure:
+            return
+
+        window.under_pressure = pressure
+        deadline = max(
+            (w.deadline for w in self._windows.values() if w.under_pressure),
+            default=0.0,
+        )
+        self._publish(deadline)
+
+    def _publish(self, deadline: float) -> None:
+        self._deadline = deadline
+        if self._shared is not None:
+            self._shared.set_preemption_overload_until_ns(int(deadline * 1e9))
+
+    def on_drain(self) -> None:
+        if self._shared is None or not self._shared.get_num_requests():
+            self._windows.clear()
+            self._publish(0.0)
+
+    def is_overloaded(self, now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        if self._shared is not None:
+            return self._shared.is_preemption_overloaded(int(ts * 1e9))
+        return ts < self._deadline
+
+    def get_rate_per_min(self, now: float | None = None) -> float:
+        """Return the highest local rate across engines."""
+        ts = time.monotonic() if now is None else now
+        peak = 0
+        for window in self._windows.values():
+            window.prune(ts - self.window_seconds)
+            peak = max(peak, window.count)
+        return peak * self._scale
+
+    def remaining_seconds(self) -> float:
+        deadline = self._deadline
+        if self._shared is not None:
+            deadline = self._shared.get_preemption_overload_until_ns() / 1e9
+        return max(0.0, deadline - time.monotonic())

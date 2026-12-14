@@ -11334,54 +11334,46 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert manager.num_free_slots == cache_size
 
 
-def test_make_stats_tracks_num_preemptions_delta():
-    """make_stats peeks by default and resets only when consume_preemptions=True."""
-    scheduler_logged = create_scheduler(
-        block_size=16, num_blocks=21, collect_stats=True
+@pytest.mark.parametrize(
+    "collect_stats,limit", [(True, None), (False, None), (False, 1.0)]
+)
+def test_make_stats_preemption_delta(collect_stats: bool, limit: float | None) -> None:
+    # Two full prompts leave no free block for the first decode token.
+    scheduler = create_scheduler(
+        block_size=16,
+        num_blocks=11,
+        enable_prefix_caching=False,
+        collect_stats=collect_stats,
+        max_preemption_rate=limit,
     )
-    req = create_requests(num_requests=1, num_tokens=16, block_size=16)[0]
-    scheduler_logged.add_request(req)
-    scheduler_logged.schedule()
-    scheduler_logged.running.remove(req)
-    scheduler_logged._preempt_request(req, 0.0)
-
-    # Out-of-band peek (e.g. log_error_detail) must not lose the delta.
-    peek_stats = scheduler_logged.make_stats()
-    assert peek_stats is not None
-    assert peek_stats.num_preemptions == 1
-    consumed_stats = scheduler_logged.make_stats(consume_preemptions=True)
-    assert consumed_stats is not None
-    assert consumed_stats.num_preemptions == 1
-    stats_next = scheduler_logged.make_stats(consume_preemptions=True)
-    assert stats_next is not None
-    assert stats_next.num_preemptions == 0
-
-    scheduler_unlogged = create_scheduler(
-        block_size=16, num_blocks=21, collect_stats=False, max_preemption_rate=None
+    requests = create_requests(num_requests=2, num_tokens=80, block_size=16)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[r.request_id for r in requests],
+            sampled_token_ids=[[0], [0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
     )
-    assert scheduler_unlogged.make_stats() is None
+    scheduler.schedule()
+    assert scheduler.get_request_counts() == (1, 1)
 
-    scheduler_gated = create_scheduler(
-        block_size=16, num_blocks=21, collect_stats=False, max_preemption_rate=10.0
-    )
-    req2 = create_requests(num_requests=1, num_tokens=16, block_size=16)[0]
-    scheduler_gated.add_request(req2)
-    scheduler_gated.schedule()
-    scheduler_gated.running.remove(req2)
-    scheduler_gated._preempt_request(req2, 0.0)
-    gated_peek = scheduler_gated.make_stats()
-    assert gated_peek is not None
-    assert gated_peek.num_preemptions == 1
-    gated_stats = scheduler_gated.make_stats(consume_preemptions=True)
-    assert gated_stats is not None
-    assert gated_stats.num_preemptions == 1
-    gated_next = scheduler_gated.make_stats(consume_preemptions=True)
-    assert gated_next is not None
-    assert gated_next.num_preemptions == 0
+    peek = scheduler.make_stats()
+    if not collect_stats and limit is None:
+        assert peek is None
+        return
+    assert peek is not None and peek.num_preemptions == 1
+    consumed = scheduler.make_stats(consume_preemptions=True)
+    assert consumed is not None and consumed.num_preemptions == 1
+    following = scheduler.make_stats()
+    assert following is not None and following.num_preemptions == 0
 
 
-def test_reset_prefix_cache_does_not_count_as_preemption_overload():
-    """Administrative reset_prefix_cache must not inflate preemption stats."""
+def test_reset_prefix_cache_does_not_count_as_preemption_overload() -> None:
     scheduler = create_scheduler(
         block_size=16,
         num_blocks=21,
@@ -11392,16 +11384,16 @@ def test_reset_prefix_cache_does_not_count_as_preemption_overload():
     for req in reqs:
         scheduler.add_request(req)
     scheduler.schedule()
-    assert len(scheduler.running) == 2
+    assert scheduler.get_request_counts() == (2, 0)
 
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert scheduler.get_request_counts() == (0, 2)
     stats = scheduler.make_stats(consume_preemptions=True)
     assert stats is not None
     assert stats.num_preemptions == 0
 
 
-def test_update_from_output_routes_scheduler_stats_to_client_zero_for_preemption_rate():
-    """With max_preemption_rate enabled, scheduler_stats always route to client 0."""
+def test_preemption_stats_route_to_client_zero() -> None:
     scheduler = create_scheduler(
         block_size=16,
         num_blocks=21,

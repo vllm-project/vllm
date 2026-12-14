@@ -2090,7 +2090,9 @@ class Scheduler(SchedulerInterface):
         request.num_output_placeholders = 0
         request.num_output_placeholder_steps = 0
         request.num_preemptions += 1
-        if count_preemption:
+        if count_preemption and (
+            self.collect_stats or self.scheduler_config.max_preemption_rate is not None
+        ):
             self._pending_preemptions += 1
         if self.collect_stats:
             self._num_preempted_reqs += 1
@@ -3125,15 +3127,13 @@ class Scheduler(SchedulerInterface):
                 consume_preemptions=True,
             )
         ) is not None:
-            # Return stats to only one of the front-ends. When preemption-rate
-            # overload gating is enabled, route consistently to client 0 so
-            # multi-frontend deployments do not split preemption deltas across
-            # separate sliding windows; client 0 broadcasts the overload
-            # deadline to all front-ends via SharedAdmissionStats.
-            if self.scheduler_config.max_preemption_rate is not None:
-                if (eco := engine_core_outputs.get(0)) is None:
-                    engine_core_outputs[0] = eco = EngineCoreOutputs()
-            elif (eco := next(iter(engine_core_outputs.values()), None)) is None:
+            # Route deltas to one frontend to keep a single window per engine.
+            eco = (
+                engine_core_outputs.get(0)
+                if self.scheduler_config.max_preemption_rate is not None
+                else next(iter(engine_core_outputs.values()), None)
+            )
+            if eco is None:
                 # We must return the stats even if there are no request
                 # outputs this step.
                 engine_core_outputs[0] = eco = EngineCoreOutputs()
@@ -3878,14 +3878,16 @@ class Scheduler(SchedulerInterface):
         ec_connector_stats: ECConnectorStats | None = None,
         consume_preemptions: bool = False,
     ) -> SchedulerStats | None:
+        if not self.collect_stats and self.scheduler_config.max_preemption_rate is None:
+            self._pending_preemptions = 0
+            return None
+
         num_preemptions = self._pending_preemptions
         if consume_preemptions:
             self._pending_preemptions = 0
         num_running, num_waiting = self.get_request_counts()
         num_deferred = len(self.deferred_waiting)
         if not self.collect_stats:
-            if self.scheduler_config.max_preemption_rate is None:
-                return None
             return SchedulerStats(
                 num_running_reqs=num_running,
                 num_waiting_reqs=num_waiting - num_deferred,

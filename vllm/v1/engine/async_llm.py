@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import logging
 import os
 import socket
 import time
@@ -199,10 +200,8 @@ class AsyncLLM(EngineClient):
             stream_interval=self.vllm_config.scheduler_config.stream_interval,
             tracing_enabled=tracing_endpoint is not None,
             admission_stats=self.admission_stats,
-            max_preemption_rate=self.vllm_config.scheduler_config.max_preemption_rate,
-            preemption_window_seconds=(
-                self.vllm_config.scheduler_config.preemption_window_seconds
-            ),
+            max_preemption_rate=self.scheduler_config.max_preemption_rate,
+            preemption_window_seconds=self.scheduler_config.preemption_window_seconds,
         )
 
         # EngineCore (starts the engine in background process).
@@ -365,9 +364,7 @@ class AsyncLLM(EngineClient):
           counts as `n` slots.
         - `max_num_queued_tokens`: TTFT QoS — cap on the total prompt
           tokens of requests still in prefill.
-        - `max_preemption_rate`: KV-cache thrashing protection — reject new
-          admissions while recent preemption rate exceeds the threshold and
-          the engine is actively busy (returns HTTP 503).
+        - `max_preemption_rate`: reject new traffic during KV cache thrashing.
 
         Note: `get_num_queued_tokens` uses `prompt_len` for all prefilling requests.
         Chunked prefill progress and prefix-cache hits are not subtracted because the
@@ -384,7 +381,7 @@ class AsyncLLM(EngineClient):
                 FT recovery.
             QueueOverflowError: If `max_num_queued_reqs` would be exceeded.
             MaxQueuedTokensError: If `max_num_queued_tokens` would be exceeded.
-            PreemptionOverloadError: If `max_preemption_rate` is exceeded.
+            PreemptionOverloadError: If the rate reaches the limit under pressure.
 
         """
         if (
@@ -399,13 +396,15 @@ class AsyncLLM(EngineClient):
             raise EngineFaultedError()
 
         max_num_reqs = self.scheduler_config.max_num_queued_reqs
-        if max_num_reqs is not None:
+        max_rate = self.vllm_config.scheduler_config.max_preemption_rate
+        current_requests = 0
+        if max_num_reqs is not None or max_rate is not None:
             current_requests = (
                 self.admission_stats.get_num_requests()
                 if self.admission_stats is not None
                 else self.get_num_unfinished_requests()
             )
-            if current_requests + n > max_num_reqs:
+            if max_num_reqs is not None and current_requests + n > max_num_reqs:
                 logger.debug(
                     "Request queue full - rejecting request %s "
                     "(current=%d, n=%d, max=%d).",
@@ -431,28 +430,20 @@ class AsyncLLM(EngineClient):
                 self._record_admission_rejection("max_num_queued_tokens")
                 raise MaxQueuedTokensError()
 
-        max_preemption_rate = self.scheduler_config.max_preemption_rate
-        if max_preemption_rate is not None:
-            active_requests = (
-                self.admission_stats.get_num_requests()
-                if self.admission_stats is not None
-                else self.get_num_unfinished_requests()
-            )
-            if active_requests > 0 and self.output_processor.is_preemption_overloaded():
-                # With multiple API servers only client 0 receives scheduler
-                # stats, so other servers have a local rate of 0 and reject
-                # based on the shared deadline; log both to avoid confusion.
-                logger.debug(
-                    "High preemption rate - rejecting request %s "
-                    "(active_requests=%d, rate(local)=%.1f/min, max=%.1f/min, "
-                    "overload_remaining=%.1fs, source=%s).",
-                    request_id,
-                    active_requests,
-                    self.output_processor.get_preemption_rate_per_min(),
-                    max_preemption_rate,
-                    self.output_processor.get_preemption_overload_remaining_s(),
-                    "shared" if self.admission_stats is not None else "local",
-                )
+        if max_rate is not None and current_requests:
+            limiter = self.output_processor.preemption_limiter
+            assert limiter is not None
+            if limiter.is_overloaded():
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "Rejecting request %s (active=%d, local rate=%.1f/min, "
+                        "max=%.1f/min, overload remaining=%.1fs).",
+                        request_id,
+                        current_requests,
+                        limiter.get_rate_per_min(),
+                        max_rate,
+                        limiter.remaining_seconds(),
+                    )
                 self._record_admission_rejection("max_preemption_rate")
                 raise PreemptionOverloadError()
 
