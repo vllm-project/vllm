@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Any
+from typing import Any, cast
 
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
 
@@ -29,6 +29,27 @@ from .inputs.preprocess import parse_dec_only_prompt
 from .params import ChatParams
 
 logger = init_logger(__name__)
+
+
+def _prepare_refusals(
+    messages: list[ChatCompletionMessageParam],
+) -> list[ChatCompletionMessageParam]:
+    """Replay refusal-only replies as text for mistral-common."""
+    prepared = messages.copy()
+    for i, message in enumerate(messages):
+        if message["role"] != "assistant" or message.get("tool_calls"):
+            continue
+        refusal = message.get("refusal")
+        if not isinstance(refusal, str) or not refusal:
+            continue
+        # Both chat parsing and mistral-common need to read the same parts.
+        content = message.get("content")
+        if content is not None and not isinstance(content, str):
+            content = list(content)
+        prepared[i] = cast(
+            ChatCompletionMessageParam, {**message, "content": content or refusal}
+        )
+    return prepared
 
 
 def safe_apply_chat_template(
@@ -110,6 +131,7 @@ class MistralRenderer(BaseHfRenderer[MistralTokenizer]):
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         tokenizer = self.get_tokenizer()
+        messages = _prepare_refusals(messages)
         conversation, mm_data, mm_uuids = parse_chat_messages(
             messages,
             self.model_config,
@@ -136,6 +158,7 @@ class MistralRenderer(BaseHfRenderer[MistralTokenizer]):
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         tokenizer = self.get_tokenizer()
+        messages = _prepare_refusals(messages)
         conversation, mm_data, mm_uuids = await parse_chat_messages_async(
             messages,
             self.model_config,
