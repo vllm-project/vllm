@@ -82,23 +82,39 @@ class _PreSessionBlockStored(  # type: ignore[call-arg]
 
 
 class _StrictPreMetadataBlockStored(
-    _PreSessionBlockStored,
+    msgspec.Struct,
+    tag="BlockStored",
+    omit_defaults=True,
     forbid_unknown_fields=True,  # type: ignore[call-arg]
 ):
     """Exact store schema immediately before source and scope were introduced."""
 
     block_hashes: list[bytes | int]
     parent_block_hash: bytes | int | None
+    token_ids: list[int]
+    block_size: int
+    lora_id: int | None
+    medium: str | None
+    lora_name: str | None
+    extra_keys: list[tuple[Any, ...] | None] | None = None
+    group_idx: int | None = None
+    kv_cache_spec_kind: str | None = None
+    kv_cache_spec_sliding_window: int | None = None
+    locality: str | None = None
     ownership: str | None = None
     session_id: str | None = None
     lookahead_token_ids: list[list[int]] | None = None
 
 
 class _StrictPreMetadataBlockRemoved(
-    _LegacyBlockRemoved,
+    msgspec.Struct,
+    tag="BlockRemoved",
+    omit_defaults=True,
     forbid_unknown_fields=True,  # type: ignore[call-arg]
 ):
     block_hashes: list[bytes | int]
+    medium: str | None
+    group_idx: int | None = None
     locality: str | None = None
     ownership: str | None = None
 

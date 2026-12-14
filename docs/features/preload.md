@@ -271,10 +271,10 @@ an ordinary weight cache daemon: it forms its own world group and rendezvous
 like any preload (the multi-node `--weight-cache-master-port` requirements
 apply unchanged) and builds the model itself, so the model's config files
 must be present locally — only the safetensors are never read. What changes
-is where the weights come from: the daemon's loader pulls the
-post-processed, TP-sharded weights directly from its rank-matched source
-daemon. The FlashInfer autotune table does not travel with the weights;
-instead each mirror daemon adopts it from the same source through the
+is where the weights come from: the daemon pulls the post-processed,
+TP-sharded weights directly from its rank-matched source daemon via
+`ModelShareEngine.load_model`. Each mirror daemon fetches the FlashInfer autotune table
+separately from the same source through the
 ordinary [warmup-cache seeding](#seeding-warmup-caches-between-daemons-d2d)
 path — with `--weight-cache-seed` set and no explicit `--seed-source-*`,
 each daemon automatically seeds its warmup caches from its weights source,
@@ -359,6 +359,26 @@ Mooncake RDMA and requires `--seed-token`.
     use it only on a trusted network and keep the token secret. Exporting IPC
     handles remains a local operation over the owner-verified Unix socket.
 
+## Copying weights from a running engine (`model_share`)
+
+`--load-format model_share` copies a running `vllm serve` engine's weights
+over Mooncake RDMA without a daemon. Setting `--model-share-config.peers`
+auto-selects `model_share` when `--load-format` is `auto`; engines export
+after loading (`export=true`) on `port + device_index` by default (or
+`port + (rank % ranks_per_node)` when `ranks_per_node` is set).
+
+```bash
+# Source engine
+vllm serve <model> --tensor-parallel-size 8 --model-share-config.token_file /run/secrets/token
+# Target engine (pulls over RDMA, then exports to subsequent replicas)
+vllm serve <model> --tensor-parallel-size 8 --model-share-config.peers <source-host>:29700 --model-share-config.token_file /run/secrets/token
+```
+
+Options: `peers`, `ranks_per_node`, `export` (`true`), `port` (`29700`),
+required `token_file` (`0600`) or `token` (mutually exclusive), `fallback` (`true`).
+EPLB / elastic EP / sleep mode (export) unsupported; drafts load from disk.
+Control-plane TCP is unencrypted JSON with a shared token; use on trusted networks only.
+
 ## Sharing warmup caches through Mooncake (optional)
 
 For autotune tables, pluggable shared stores are an alternative to D2D seeding
@@ -408,11 +428,11 @@ daemons at a trusted deployment.
    their storage records through the selected sharing backend (CUDA IPC by
    default). It drops the model and startup runtime resources before accepting
    engine connections.
-2. An engine started with `--load-format ipc_cache` builds its model on the
-   meta device (no storage) and requests the storage entries and state metadata
-   from the daemon on its GPU. It rebuilds each entry into a `StorageRecord`,
-   constructs `WeightCacheState`, then uses the manifest to recreate all tensor
-   views.
+2. With `--load-format ipc_cache`, the engine uses `IpcWeightCacheLoader` to
+   build its model on the meta device (no storage) and request the storage
+   entries and state metadata from the daemon on its GPU. It rebuilds each
+   entry into a `StorageRecord`, constructs `WeightCacheState`, then uses the
+   manifest to recreate all tensor views.
 3. Before serving anything, the engine and daemon compare a fingerprint of the
    cached weights: checkpoint content (hashed from safetensors metadata, so
    identical weights in different directories still match), model
@@ -567,6 +587,9 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   CUTLASS block-FP8 kernel. Online `mxfp8` linear layers can reuse weights
   with an MXFP8 kernel that supports pre-processed weights, including
   FlashInfer CUTLASS on Blackwell.
+  Serialized AutoRound MXFP8 dense linear layers can also reuse weights with
+  an MXFP8 kernel that supports pre-processed weights. Select matching kernels
+  for the daemon and engine.
   The engine reuses the quantized weights and scales without running online
   quantization again. This does not enable online MoE quantization or
   conversion from an already quantized checkpoint.

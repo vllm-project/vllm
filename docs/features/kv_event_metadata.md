@@ -35,7 +35,8 @@ resolved publisher endpoints for each data-parallel rank, including ports
 selected by `tcp://*:0` and rank-specific port offsets. A rank's configuration
 includes `"enable_kv_event_metadata": true` only when enabled. A missing field
 means metadata is disabled. The Rust gRPC method `GetKvEventSources` exposes
-the same setting as a boolean on each returned source.
+the same setting on the ZMQ source. The gRPC event stream omits these fields
+and reports the setting as false.
 
 ## Event fields and compatibility
 

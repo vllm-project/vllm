@@ -17,6 +17,7 @@ from vllm.config import (
     ModelConfig,
     config,
 )
+from vllm.config.utils import is_runtime_default
 from vllm.engine.arg_utils import (
     EngineArgs,
     _expand_json_human_readable_numbers,
@@ -474,7 +475,7 @@ def test_optimization_level(args, expected):
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     parsed_args = parser.parse_args(args)
     assert parsed_args.optimization_level == expected
-    assert parsed_args.compilation_config.mode is None
+    assert is_runtime_default(parsed_args.compilation_config.mode)
 
 
 @pytest.mark.parametrize(

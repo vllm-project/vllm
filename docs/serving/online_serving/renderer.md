@@ -23,53 +23,10 @@ vllm serve <model> --enable-scale-out
     - Render completion requests
 - [Chat Completions Render API](renderer.md) (`/v1/chat/completions/render`)
     - Render chat completions
+- [Messages Render API](renderer.md) (`/v1/messages/render`)
+    - Render an Anthropic Messages request
 - [Responses Render API](renderer.md) (`/v1/responses/render`)
     - Render a self-contained Responses request
-
-## Rust raw-JSON gRPC rendering
-
-The experimental Rust frontend can render a raw OpenAI Chat Completions JSON
-request without running inference. Start the Rust render server with
-`vllm-rs render <model> --grpc-port 50051` to enable the `vllm.Render` gRPC
-service alongside its HTTP render endpoints. The gRPC service is disabled
-unless `--grpc-port` is set.
-
-Call `Render.Render` with `api = API_CHAT` and the UTF-8 JSON request in the
-`body` bytes field. Only Chat Completions are supported by this raw RPC;
-Completions, Anthropic Messages, Responses, and an unspecified API are rejected.
-For example, this protobuf text-format request supplies the raw body:
-
-```protobuf
-api: API_CHAT
-body: "{\"model\":\"<model>\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}"
-mm_payload: MM_PAYLOAD_TENSORS
-```
-
-Choose returned multimodal data with the **proto `mm_payload` field**:
-
-| Value | Returned media |
-| --- | --- |
-| `MM_PAYLOAD_UNSPECIFIED` (default) | Same as `MM_PAYLOAD_TENSORS`. |
-| `MM_PAYLOAD_TENSORS` | Preprocessed inline tensors, hashes, and placeholder ranges. |
-| `MM_PAYLOAD_NONE` | Hashes and placeholder ranges, without inline tensors. |
-
-The JSON body's `mm_payload` and `return_mm_kwargs` fields do not select the
-gRPC output mode. `MM_PAYLOAD_NONE` is useful for routing on the prompt layout;
-its media cannot be forwarded directly to `Inference.Generate` without tensor
-data. Metadata-only mode is currently available on the Python HTTP render routes
-([#65018](https://github.com/vllm-project/vllm/pull/65018)). The Rust gRPC
-service rejects unknown enum values. The existing typed `Render.RenderChat` RPC keeps its
-`omit_media_kwargs` boolean unchanged.
-
-The response returns prompt token IDs, an effective structured-output
-constraint, a reasoning gate, and preprocessed media. **It does not yet return
-lowered sampling or stopping parameters**, including temperature, max_tokens,
-stop, bad_words, or n. To preserve the request's generation behavior, supply
-equivalent generation parameters separately when constructing the
-`Inference.Generate` request. Copying only the render response is insufficient;
-for example, a temperature and multiple samples requested in JSON would not be
-preserved by those fields alone. This remaining contract work is tracked in
-[#65503](https://github.com/vllm-project/vllm/issues/65503).
 
 ## Get Responses prompt token IDs
 
@@ -200,6 +157,10 @@ exposes placeholder-metadata or `keep_on_cpu` fields (for example
 `mm_metadata` entry is a base64-encoded `MultiModalKwargsItem` containing
 only those fields, not encoder inputs such as `pixel_values`.
 
+The Python generate endpoint delegates validation of preprocessed features to
+the active model's multimodal processor before sending them to the engine.
+Forward the field layouts as returned by render.
+
 The arrays in `mm_hashes`, `mm_placeholders`, `kwargs_data`, and
 `mm_metadata` use the same per-modality item order. Downstream workers
 should split those fields:
@@ -208,8 +169,8 @@ should split those fields:
 - Prefill requests may omit `kwargs_data` and send `mm_metadata` only when
   `ec_transfer_params` is also set, so embeddings are loaded by the EC
   connector.
-- A separate decode worker using Python Generate can receive the same
-  `token_ids` and `mm_metadata` with the prefill response's
+- A separate decode worker can receive the same `token_ids` and
+  `mm_metadata` with the prefill response's
   `kv_transfer_params` (`do_remote_prefill: true`) instead. The worker must
   be a multimodal KV consumer. Do not forward EC parameters or media tensors
   to it for this handoff. If remote KV does not cover an item and its encoder
@@ -415,8 +376,12 @@ print(prefill_response["choices"][0]["token_ids"])
 ```
 
 Single-process clients can keep passing the full render response to
-`/inference/v1/generate` unchanged; `mm_metadata` is optional and ignored
-when `kwargs_data` is present.
+`/inference/v1/generate` unchanged. If both payloads contain the same field,
+`mm_metadata` supplies the effective value. For Qwen2-VL and Qwen2.5-VL images,
+the Python frontend rejects malformed decoded tensors or grid and placeholder
+mismatches with HTTP 400 before engine submission. Image grids must describe
+exactly one frame. Both frontends return HTTP 400 for a reserved `self` field
+in `kwargs_data` or `mm_metadata` for any model or modality.
 
 ### Payload shape
 

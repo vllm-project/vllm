@@ -13,12 +13,9 @@ from vllm.entrypoints.serve.utils.api_utils import (
     create_json_response,
     validate_json_request,
 )
-from vllm.logger import init_logger
 
 from ..token_in_token_out.protocol import GenerateRequest
 from .serving import ServingRender
-
-logger = init_logger(__name__)
 
 router = APIRouter()
 

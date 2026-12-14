@@ -72,6 +72,10 @@ class _KVEventsToggle:
 class KVEventsConfig(PublisherConfig, _KVEventsToggle):
     """Configuration for KV event publishing."""
 
+    _frontend_endpoint: str | None = None
+    """Private address the Rust frontend reads events from, bound in addition
+    to `endpoint`. Set from the engine's startup handshake, not by users."""
+
     enable_kv_event_metadata: bool = False
     """Include logical source and known resource sharing scope in KV events.
     Requires `enable_kv_cache_events`. When False, both fields are omitted.
