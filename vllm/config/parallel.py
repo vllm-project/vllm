@@ -284,7 +284,7 @@ class ExpertReplicaConfig:
     - "ring1": every expert of the next rank (rank r copies rank r + 1's, the
       last rank rank 0's), without a profile. The copies are as large as the
       rank's own experts, so this trades the most KV cache for the widest
-      choice of moves. Unlike "hot", it can be combined with the monokernel."""
+      choice of moves."""
 
     num_replicas: int = Field(default=0, ge=0)
     """Copies of other ranks' experts each expert-parallel rank holds per MoE
