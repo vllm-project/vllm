@@ -231,10 +231,6 @@ cd vllm
 VLLM_CUTLASS_SRC_DIR=/path/to/cutlass uv pip install -e . --torch-backend=auto
 ```
 
-For native Rubin (`10.7`) builds, use CUDA 13.4 or newer and a CUTLASS checkout
-with SM107 support, such as the pinned v4.8.1. FlashMLA uses the CUTLASS
-submodule from its own checkout.
-
 ##### Troubleshooting
 
 To avoid your system being overloaded, you can limit the number of compilation jobs
