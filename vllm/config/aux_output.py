@@ -17,8 +17,8 @@ class AuxOutputConfig:
     """Capture and return routed-experts auxiliary outputs."""
 
     max_bytes: int | None = Field(default=None, gt=0)
-    """Initial capacity, or `None` to derive it from the KV cache capacity.
-    Grows when every object is referenced."""
+    """Initial capacity, or `None` to size it for retained and active request
+    rows based on the KV cache capacity. Grows when every object is referenced."""
 
     object_key_prefix: str | None = None
     """Deliver every request's auxiliary outputs as shared objects under this
