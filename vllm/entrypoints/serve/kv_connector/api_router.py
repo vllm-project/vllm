@@ -11,9 +11,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
 )
 from vllm.engine.protocol import EngineClient
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
 
 router = APIRouter()
 
@@ -28,8 +25,7 @@ def _too_large(max_bytes: int) -> HTTPException:
     return HTTPException(
         status_code=HTTPStatus.REQUEST_ENTITY_TOO_LARGE.value,
         detail=(
-            "Request body exceeds VLLM_HTTP_MAX_REQUEST_BODY_SIZE "
-            f"({max_bytes} bytes)."
+            f"Request body exceeds VLLM_HTTP_MAX_REQUEST_BODY_SIZE ({max_bytes} bytes)."
         ),
     )
 
@@ -75,6 +71,13 @@ async def kv_connector_rpc(
     per-child results (see `MultiConnector.decode_fanout_reply`). `connector`
     must not be set for any other KV connector.
 
+    The route is registered only when `VLLM_SERVER_DEV_MODE` is set.
+
+    Limitations: a `MultiConnector` nested inside another cannot be targeted,
+    and a `MultiConnector` subclass or a connector loaded through
+    `kv_connector_module_path` is not recognized by the API-side `connector`
+    name check, which rejects a target with 400.
+
     !!! warning "Experimental"
         This endpoint and the `KVConnectorBase_V1.on_rpc` hook are
         experimental. Their path, parameters, status codes, and semantics may
@@ -84,11 +87,11 @@ async def kv_connector_rpc(
         200: The connector handled the RPC. The body is the response bytes
             (an empty body is a valid success/ack).
         400: `dp_rank` is missing while this server fronts several engines,
-            or names an engine this server does not front; or `connector` is
-            missing, unknown, or ambiguous for this KV connector.
+            names an engine this server does not front, or is not a
+            non-negative integer; or `connector` is missing, unknown, or
+            ambiguous for this KV connector.
         404: No KV connector is configured.
         413: The body exceeds `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`.
-        422: `dp_rank` is not a non-negative integer.
         501: The connector does not implement the RPC hook.
         500: The connector's handler raised.
     """

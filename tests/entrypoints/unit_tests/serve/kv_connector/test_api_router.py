@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 
 from vllm.entrypoints.serve.exception_handling.handlers.exception import (
@@ -27,6 +28,9 @@ from vllm.entrypoints.serve.exception_handling.handlers.exception import (
 )
 from vllm.entrypoints.serve.exception_handling.handlers.http import (
     http_exception_handler,
+)
+from vllm.entrypoints.serve.exception_handling.handlers.validation import (
+    validation_exception_handler,
 )
 from vllm.entrypoints.serve.kv_connector import api_router
 from vllm.entrypoints.serve.kv_connector.api_router import attach_router
@@ -64,6 +68,8 @@ def _build_app(client: _FakeEngineClient | None) -> FastAPI:
     app.state.engine_client = client
     app.state.args = Namespace(log_error_stack=False)
     app.exception_handler(HTTPException)(http_exception_handler)
+    # Production maps RequestValidationError to 400, not FastAPI's default 422.
+    app.exception_handler(RequestValidationError)(validation_exception_handler)
     app.exception_handler(Exception)(exception_handler)
     return app
 
@@ -163,10 +169,10 @@ def test_dp_rank_query_param_forwarded():
     assert captured["dp_rank"] == 3
 
 
-def test_negative_dp_rank_is_422():
+def test_negative_dp_rank_is_400():
     client, _ = _capture_dp_rank()
     resp = _post(client, params={"dp_rank": -1})
-    assert resp.status_code == HTTPStatus.UNPROCESSABLE_ENTITY.value
+    assert resp.status_code == HTTPStatus.BAD_REQUEST.value
 
 
 def test_target_resolution_error_is_400():
