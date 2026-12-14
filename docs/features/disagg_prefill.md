@@ -90,6 +90,32 @@ prefix length.
 Recurrent state and legacy hybrid loaders use the existing single-source load
 path, with bounded replay handled by the backend.
 
+## Handing the decoder the prompt's last hidden states
+
+By default the decode instance recomputes the last prompt token (or more: one
+token for Mamba and DeepSeek-V4.1 sliding-window replay, the lookahead window
+for multi-module MTP) before it samples the first output token. Set
+`"hidden_state_handoff": true` in `kv_connector_extra_config` on both the
+prefill and the decode instance to have the prefill instance compute the whole
+prompt and send the hidden states of its last positions with the KV cache
+instead. The decode instance then samples the first token from them without
+running the model over the prompt, and a drafter that reads the target's
+hidden states (EAGLE, MTP, DFlash, DSpark) takes its inputs from them too.
+
+The hidden states travel in KV cache slots just past the prompt, so they need
+no extra memory or transfer setup. Supported with `NixlConnector` (pull and
+push), `MooncakeConnector` and `MooncakePullConnector`. A prefill instance with
+pipeline parallelism keeps them on its last stage: set
+`"hidden_state_handoff_producer_pp_size"` on the decode instance to the prefill
+instance's pipeline-parallel size. Not supported with context parallelism,
+pipeline parallelism on the decode instance, HiSparse, NIXL host buffers,
+Mooncake layer-wise transfers, attention-free or pooling models, or multimodal
+models with multi-module MTP.
+
+```bash
+--kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_connector_extra_config":{"hidden_state_handoff":true}}'
+```
+
 ## Reusing prefill token ids on decode
 
 !!! note
