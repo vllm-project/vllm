@@ -2,19 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Compile AITER unified attention's launch variants before serving.
 
-AITER's `unified_attention` launcher picks the kernel, the KV split and the tile
-config from the batch (requests, query tokens, longest query and context), and
-each pick is a separate Triton compile. Graph capture records few of them, so
-eager steps (mixed batches, batches above the capture sizes, long contexts)
-reached the rest while serving and compiled them there, 0.5-1.4 s each.
+AITER's launcher picks a Triton variant from each batch's shape. Eager steps
+otherwise compile new variants while serving.
 
-A backend that calls the launcher exposes the cache views and the call it serves
-with, `attention_kv_views(kv_cache)` and `causal_attention(layer, query,
-key_cache, value_cache, output, cu_seqlens_q, max_seqlen_q, seqused_k,
-max_seqlen_k, block_table)`, and registers each layer whose batches can reach
-it. The warmup makes that call over the batches the scheduler can build, with
-Triton launches turned into compiles: the cost is the compiles plus the
-launcher's host time per batch, and no batch reads the cache.
+Backends expose `attention_kv_views` and `causal_attention`, the views and call
+they serve with. The warmup makes that call over the batches the scheduler can
+build. Launches only compile, so no batch reads the cache.
 """
 
 from collections.abc import Iterator
@@ -32,12 +25,7 @@ from vllm.v1.attention.backend import max_decode_query_len
 
 @contextmanager
 def _compile_only() -> Iterator[None]:
-    """Make Triton launches compile without running.
-
-    `JITFunction.run(..., warmup=True)` builds the variant the arguments select
-    (constexprs, integer and pointer specialization) and returns before the
-    launch. Gluon kernels share `JITFunction.run`.
-    """
+    """Make Triton and Gluon launches compile without running."""
     from triton.runtime.jit import JITFunction
 
     run = JITFunction.run
@@ -54,8 +42,7 @@ def _compile_only() -> Iterator[None]:
 
 
 def _lengths(lo: int, hi: int) -> list[int]:
-    """Each power of two in [lo, hi], one past it, and hi: where the launcher's
-    size thresholds flip."""
+    """Powers of two in [lo, hi], each plus one, and hi."""
     lengths = {hi}
     p = 1
     while p <= hi:
@@ -65,7 +52,7 @@ def _lengths(lo: int, hi: int) -> list[int]:
 
 
 def _powers_of_two(lo: int, hi: int) -> list[int]:
-    """Each power of two in [lo, hi], and hi."""
+    """Powers of two in [lo, hi], and hi."""
     return sorted({hi} | {1 << j for j in range(hi.bit_length()) if lo <= 1 << j})
 
 
@@ -75,13 +62,10 @@ def warmup_batches(
     max_model_len: int,
     max_num_batched_tokens: int,
 ) -> Iterator[tuple[int, int, int, int]]:
-    """The batches to compile, as (requests, first request's query length, the
-    others' query length, longest context).
+    """Yield (requests, first query length, other query length, context).
 
-    Decode batches: 1 to `max_num_seqs` requests of one decode query length.
-    With a token budget, also batches of one prefill chunk and the rest
-    decoding, at chunk lengths and contexts of powers of two. The request count
-    takes every value: it sets the launcher's query blocks, and so the split.
+    Decode batches, plus one prefill chunk with decodes if there is a token
+    budget. Every request count is used: it sets the KV split.
     """
     contexts = _lengths(1, max_model_len)
     for query_len in decode_query_lens:
@@ -103,7 +87,7 @@ def warmup_batches(
 
 
 class AiterUnifiedAttentionKernel(VllmJitKernel["AiterUnifiedAttentionKernel.Key"]):
-    """Warm AITER `unified_attention` for the batches serving can launch."""
+    """Warm AITER `unified_attention` for the batches serving launches."""
 
     @dataclass(frozen=True)
     class Key:
@@ -131,7 +115,7 @@ class AiterUnifiedAttentionKernel(VllmJitKernel["AiterUnifiedAttentionKernel.Key
 
     def __init__(self) -> None:
         super().__init__()
-        # The layer and cache views a key was read from; the key stays hashable.
+        # Tensors stay out of the hashable key.
         self._inputs: dict = {}
 
     def get_warmup_keys(  # type: ignore[override]
@@ -141,8 +125,7 @@ class AiterUnifiedAttentionKernel(VllmJitKernel["AiterUnifiedAttentionKernel.Key
         vllm_config: VllmConfig,
         prefills: bool,
     ) -> list[Key]:
-        """Keys for `layer`'s decode batches, and prefill-chunk batches too if
-        `prefills`."""
+        """Key for `layer`; `prefills` adds the prefill-chunk batches."""
         from vllm.model_executor.warmup.jit_warmup_triton_helper import (
             triton_ptr_range,
         )
@@ -176,8 +159,7 @@ class AiterUnifiedAttentionKernel(VllmJitKernel["AiterUnifiedAttentionKernel.Key
             k_strides=tuple(key_cache.stride()),
             v_strides=tuple(value_cache.stride()),
             cache_ptr_range=triton_ptr_range(key_cache),
-            # Plain decode, a draft step over the drafted slots, and the
-            # target's verification of them.
+            # Decode, draft step, verification.
             decode_query_lens=tuple(
                 sorted({1, max(1, max_query_len - 1), max_query_len})
             ),
@@ -217,7 +199,7 @@ class AiterUnifiedAttentionKernel(VllmJitKernel["AiterUnifiedAttentionKernel.Key
         with _compile_only():
             for num_seqs, first, rest, max_seqlen_k in batches:
                 num_tokens = first + (num_seqs - 1) * rest
-                # [0, first, first + rest, first + 2 * rest, ...]
+                # [0, first, first + rest, ...]
                 cu_seqlens_q = (steps[: num_seqs + 1] * rest + (first - rest)).clamp_(
                     min=0
                 )

@@ -650,7 +650,7 @@ class AiterFlashAttentionMetadataBuilder(
             sliding_window_configs.add(layer.impl.sliding_window)
             windowed.append(layer.impl.sliding_window[0] != -1)
             if vllm_config.kernel_config.enable_jit_warmup:
-                # The decodes forward() sends to AITER's unified_attention.
+                # Decodes that forward() sends to unified_attention.
                 if not rocm_aiter_ops.is_shuffle_kv_cache_enabled() and (
                     layer.impl.sliding_window[0] != -1
                     or layer.impl.sinks is not None
