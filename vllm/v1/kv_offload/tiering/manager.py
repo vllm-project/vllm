@@ -819,12 +819,22 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> None:
         transfer_job = job_metadata.transfer_job
 
+        region_keys = [
+            key for key in transfer_job.requested_keys if self._in_region(key)
+        ]
+        if region_keys and (
+            transfer_job.is_cancelled or not transfer_job.is_materialized()
+        ):
+            # Region rows were allocated at submission; nothing was written.
+            assert self.region_primary is not None
+            self.region_primary.complete_restore(region_keys, False)
         if transfer_job.is_cancelled:
             assert not transfer_job.is_materialized()
             return
-        if self._in_region(next(iter(transfer_job.requested_keys))):
-            self._complete_region_restore(job_metadata, completed_job)
-            return
+        if region_keys and transfer_job.is_materialized():
+            self._complete_region_restore(job_metadata, completed_job, region_keys)
+            if len(region_keys) == len(transfer_job.requested_keys):
+                return
 
         self._inflight_promotion_keys.difference_update(transfer_job.requested_keys)
 
@@ -838,15 +848,22 @@ class TieringOffloadingManager(OffloadingManager):
             )
             return
 
+        primary_keys = [key for key in transfer_job.keys if not self._in_region(key)]
         if completed_job.success:
-            successful_keys = transfer_job.keys
+            successful_keys = primary_keys
         else:
-            successful_keys = completed_job.successful_keys or ()
-            assert set(transfer_job.keys).issuperset(successful_keys), (
+            assert set(transfer_job.keys).issuperset(
+                completed_job.successful_keys or ()
+            ), (
                 f"Finished promotion job_id {completed_job.job_id} "
                 "reported unknown successful keys"
             )
-        failed_keys = set(transfer_job.keys) - set(successful_keys)
+            successful_keys = [
+                key
+                for key in completed_job.successful_keys or ()
+                if not self._in_region(key)
+            ]
+        failed_keys = set(primary_keys) - set(successful_keys)
 
         # Keys the promotion skipped because they were already in the
         # primary and were not fetched from the tier for this request; drop
@@ -880,16 +897,17 @@ class TieringOffloadingManager(OffloadingManager):
             )
 
     def _complete_region_restore(
-        self, job_metadata: JobMetadata, completed_job: JobResult
+        self,
+        job_metadata: JobMetadata,
+        completed_job: JobResult,
+        keys: Collection[OffloadKey],
     ) -> None:
-        """Hand a finished restore to the region primary, which publishes
-        or frees its rows on the scheduler thread."""
+        """Hand finished restores to the region primary, which publishes
+        or frees their rows on the scheduler thread."""
         assert self.region_primary is not None
-        transfer_job = job_metadata.transfer_job
-        keys = transfer_job.keys
-        successful = set(keys if completed_job.success else ())
+        successful = set(keys)
         if not completed_job.success:
-            successful.update(completed_job.successful_keys or ())
+            successful.intersection_update(completed_job.successful_keys or ())
         failed = [key for key in keys if key not in successful]
         if successful:
             self.region_primary.complete_restore(successful, True)
@@ -1483,40 +1501,68 @@ class TieringOffloadingManager(OffloadingManager):
             tier = self.secondary_tiers[tier_idx]
             alloc_fn = functools.partial(self._promotion_allocation, tier_idx)
             for entry in pending_by_ctx.values():
-                if entry.region_keys:
-                    self._submit_restore(tier_idx, entry)
-                if not entry.keys:
+                job_metadata = self._promotion_job(tier_idx, entry, alloc_fn)
+                if job_metadata is None:
                     continue
-                job_id = self._next_job_id()
-                job_metadata = TieringTransferJob(
-                    is_promotion=True,
-                    job_id=job_id,
-                    req_context=entry.req_context,
-                    keys=entry.keys,
-                    alloc_fn=alloc_fn,
-                )
                 self._register_job(job_metadata, tier_idx)
                 tier.submit_load(job_metadata)
 
         self._pending_load_submissions.clear()
 
-    def _submit_restore(self, tier_idx: int, entry: PendingPromotion) -> None:
-        """Allocate region rows for reserved restores and submit their job."""
-        assert self.region_primary is not None
-        rows = self.region_primary.allocate_restores(entry.region_keys)
-        if rows is None:
-            self._metrics.on_promotion_allocation_failure()
-            self._on_restores_failed(entry.req_context.req_id, entry.region_keys)
-            return
-        job = TieringTransferJob(
+    def _promotion_job(
+        self,
+        tier_idx: int,
+        entry: PendingPromotion,
+        alloc_fn: PrimaryAllocFn,
+    ) -> TieringTransferJob | None:
+        """One job for a request's promotions from a tier: a peer serves a
+        request's loads as one round. Region rows are allocated now, on the
+        scheduler thread; primary slots when the job materializes."""
+        region_keys = entry.region_keys
+        rows = None
+        if region_keys:
+            assert self.region_primary is not None
+            rows = self.region_primary.allocate_restores(region_keys)
+            if rows is None:
+                self._metrics.on_promotion_allocation_failure()
+                self._on_restores_failed(entry.req_context.req_id, region_keys)
+                region_keys = []
+        if not entry.keys:
+            if rows is None:
+                return None
+            return TieringTransferJob(
+                is_promotion=True,
+                job_id=self._next_job_id(),
+                req_context=entry.req_context,
+                keys=region_keys,
+                chunk_ids=rows,
+            )
+        if rows is not None and region_keys:
+            alloc_fn = functools.partial(
+                self._with_region_rows, alloc_fn, region_keys, rows
+            )
+        return TieringTransferJob(
             is_promotion=True,
             job_id=self._next_job_id(),
             req_context=entry.req_context,
-            keys=entry.region_keys,
-            chunk_ids=rows,
+            keys=[*entry.keys, *region_keys],
+            alloc_fn=alloc_fn,
         )
-        self._register_job(job, tier_idx)
-        self.secondary_tiers[tier_idx].submit_load(job)
+
+    def _with_region_rows(
+        self,
+        alloc_fn: PrimaryAllocFn,
+        region_keys: list[OffloadKey],
+        rows: np.ndarray,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+    ) -> tuple[list[OffloadKey], np.ndarray] | None:
+        primary_keys = [key for key in keys if not self._in_region(key)]
+        alloc = alloc_fn(primary_keys, req_context)
+        if alloc is None:
+            return None
+        allocated_keys, chunk_ids = alloc
+        return [*allocated_keys, *region_keys], np.concatenate((chunk_ids, rows))
 
     def _on_restores_failed(self, req_id: str, keys: Collection[OffloadKey]) -> None:
         """Let a request whose restores failed recompute instead of retrying."""

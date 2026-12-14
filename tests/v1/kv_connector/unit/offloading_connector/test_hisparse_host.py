@@ -448,3 +448,27 @@ def test_host_pool_keeps_an_idle_engine_stepping_for_peers():
         assert s.manager.has_pending_work()
     finally:
         s.manager.shutdown()
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_restores_and_promotions_of_a_request_share_one_job(success):
+    """A peer serves a request's loads as one round (a P/D prefiller has only
+    one), so host restores and primary promotions from a tier are one job."""
+    s = Setup()
+    host_key = s.source_key(0)
+    indexer_key = make_offload_key(s.request.block_hashes[0], INDEXER_GROUP)
+    s.positions[indexer_key] = BLOCK_SIZE
+    s.tier.keys.update((host_key, indexer_key))
+
+    assert s.manager.commit_hits([host_key, indexer_key], s.req_context())
+    s.end_step()
+
+    (job,) = s.tier.loads
+    rows = dict(zip(job.keys, job.chunk_ids.tolist()))
+    assert rows[indexer_key] < NUM_PRIMARY_CHUNKS <= rows[host_key]
+    s.tier.finish(job, success=success)
+    s.end_step()
+    hit = LookupResult.HIT if success else LookupResult.MISS
+    assert s.manager.lookup(host_key, s.req_context()) is hit
+    assert s.manager.lookup(indexer_key, s.req_context()) is hit
+    assert (s.cached(0) is not None) is success
