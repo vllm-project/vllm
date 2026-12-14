@@ -302,7 +302,7 @@ def as_embedding_model(cls: type[_T]) -> type[_T]:
 
     pooling_cls: type[nn.Module] = _create_pooling_model_cls(cls)
 
-    class ModelForEmbedding(pooling_cls):  # type: ignore[misc]
+    class ModelForEmbedding(pooling_cls):  # type: ignore[valid-type,misc]
         def _init_pooler(
             self,
             vllm_config: "VllmConfig",
@@ -368,7 +368,7 @@ def as_seq_cls_model(cls: type[_T]) -> type[_T]:
     pooling_cls: type[nn.Module] = _create_pooling_model_cls(cls)
 
     class ModelForSequenceClassification(
-        pooling_cls,  # type: ignore[misc]
+        pooling_cls,  # type: ignore[valid-type,misc]
         SupportsCrossEncoding,
     ):
         def _init_pooler(

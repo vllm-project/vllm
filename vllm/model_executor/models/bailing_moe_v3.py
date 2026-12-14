@@ -261,7 +261,7 @@ def _configure_ling_fp8_quant_config(
 
     # `is_scale_e8m0` is not declared on Fp8Config: it is attached
     # dynamically here and read back via getattr in Fp8LinearMethod.
-    quant_config.is_scale_e8m0 = (  # ty: ignore[missing-attribute]
+    quant_config.is_scale_e8m0 = (  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         hf_quant_config.get("scale_fmt") == "ue8m0"
     )
 
