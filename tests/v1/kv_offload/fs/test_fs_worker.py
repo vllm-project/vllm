@@ -16,6 +16,8 @@ from vllm.v1.kv_offload.fs.worker import (
     FileOp,
     FSOffloadingWorker,
     ThreadPoolFSWorker,
+    new_temp_path,
+    publish_temp_file,
 )
 
 
@@ -234,3 +236,38 @@ def test_missing_file_raises_without_warning(posix_worker, tmp_path, monkeypatch
     with pytest.raises(FileNotFoundError):
         _load(posix_worker, tmp_path / "block.bin")
     warning.assert_not_called()
+
+
+def test_new_temp_path_skips_existing_file(tmp_path):
+    """File names are content hashes, so an existing file is not stored
+    again; otherwise the temp file sits next to the final path."""
+    existing = tmp_path / "existing.bin"
+    existing.write_bytes(b"x")
+    assert new_temp_path(str(existing)) is None
+    final = tmp_path / "sub" / "new.bin"
+    tmp = new_temp_path(str(final))
+    assert tmp is not None and tmp.startswith(f"{final}_") and tmp.endswith(".tmp")
+    assert final.parent.is_dir() and not final.exists()
+
+
+@pytest.mark.parametrize("error", [None, FileExistsError, PermissionError])
+def test_publish_temp_file(tmp_path, monkeypatch, error):
+    """A temp file is renamed into place. A shared filesystem that refuses
+    the rename with EEXIST already holds the block from another writer, so
+    the temp file is dropped; any other error is raised to the caller."""
+    final, tmp = tmp_path / "b.bin", tmp_path / "b.bin_1.tmp"
+    tmp.write_bytes(b"new")
+    if error is not None:
+        final.write_bytes(b"old")
+
+        def replace(src, dst):
+            raise error(src)
+
+        monkeypatch.setattr(fs_worker.os, "replace", replace)
+    if error is PermissionError:
+        with pytest.raises(PermissionError):
+            publish_temp_file(str(tmp), str(final))
+        return
+    publish_temp_file(str(tmp), str(final))
+    assert final.read_bytes() == (b"new" if error is None else b"old")
+    assert not tmp.exists()

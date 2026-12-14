@@ -148,7 +148,7 @@ Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU 
 
 - `gds` (default): NVIDIA GPUDirect Storage (cuFile). Requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.
 - `hipfile`: AMD hipFile. Requires an AMD GPU, ROCm's `libhipfile`, and a filesystem `ais-check` reports as hipFile-capable (xfs or ext4 on local NVMe). hipFile does not yet accept the memory of the extensible KV cache, so this backend turns it off. The size in bytes of an offloaded KV block must be a multiple of 4096.
-- `nixl`: moves blocks through a [NIXL](https://github.com/ai-dynamo/nixl) storage backend, `GDS_MT` by default. It requires the `nixl` package (1.5.0 or newer), and NIXL's GDS backends also need `libcufile`. The `gds` and `nixl` backends read and write the same files.
+- `nixl`: moves blocks through a [NIXL](https://github.com/ai-dynamo/nixl) storage backend, `GDS_MT` by default. It requires the `nixl` package (1.5.2 or newer), and NIXL's GDS backends also need `libcufile`. The `gds` and `nixl` backends read and write the same files.
 
 The `gds` and `hipfile` backends disable their library's compatibility mode and, at startup, round-trip one KV block through `root_dir`, so the engine fails to start rather than silently falling back to POSIX I/O through a host bounce buffer.
 
@@ -178,13 +178,14 @@ To use NIXL, set `fs_backend` to `nixl` and pass backend parameters unchanged th
 }
 ```
 
-The NIXL backend owns the I/O parallelism: each job is moved by NIXL transfers of up to 32 files, and at most `nixl_max_inflight_files` files are open at once. Notes on NIXL's GDS backends:
+The NIXL backend owns the I/O parallelism: each job is moved by NIXL transfers of up to 32 files, NIXL opens the files itself ([path mode](https://github.com/ai-dynamo/nixl/blob/main/src/utils/file/README.md#path-mode-file-registration)), and at most `nixl_max_inflight_files` files are open at once per GPU worker. Notes on NIXL's GDS backends:
 
 - `GDS_MT` runs `thread_count` threads per GPU worker, `hardware_concurrency / 2` unless set; `32` matches the `gds` backend default.
+- With `nixl_max_inflight_files` below `128`, fewer than 4 transfers run at once and a single GPU worker is slower. When many GPU workers share one storage device, a lower value can store faster: with 8 H100 GPUs on one NVMe RAID, `64` stored 5% faster than `128`, and loads did not change.
 - On NIXL 1.6 or newer, the same engine is `nixl_backend: "GDS"` with `"mode": "mt"`. NIXL's `GDS` batch mode (cuFile batch API) is refused on older NIXL, which reports failed and short I/O as successful. Each of its transfers takes `ceil(ops / batch_limit)` batches from a pool of `batch_pool_size`, and a file has one op per KV cache tensor and block, so set `batch_pool_size` to at least `nixl_max_inflight_files * ceil(ops_per_file / batch_limit)`.
 - The KV cache is registered with NIXL (and cuFile) once at startup. NIXL 1.5 passes block addresses inside that registration as buffer bases, so cuFile moves them through its bounce buffers, as with the `gds` backend.
 - Unlike the `gds` backend, NIXL leaves cuFile compatibility mode to the cuFile configuration: set `"allow_compat_mode": false` in the file named by `CUFILE_ENV_PATH_JSON` to fail instead of silently falling back to POSIX I/O.
-- The startup probe (store and load of one block under `root_dir`) is skipped with `access_mode: read`, so a misconfigured read-only setup fails at the first load. Sleep mode is not supported with this backend: the KV cache stays registered with NIXL while sleep mode releases its memory.
+- The startup probe (store and load of one block under `root_dir`) is skipped with `access_mode: read`, so a misconfigured read-only setup fails at the first load. vLLM refuses to start this backend with sleep mode (`--enable-sleep-mode`): the KV cache stays registered with NIXL, while sleep mode releases its memory.
 
 Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model and parallel configuration are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
 
@@ -210,7 +211,7 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `hipfile_max_io_threads` | no | `32` | direct storage | Thread pool size for the `hipfile` backend's hipFile calls. |
 | `nixl_backend` | no | `GDS_MT` | direct storage | NIXL storage backend (plugin) of the `nixl` backend. It must support local VRAM and FILE transfers. |
 | `nixl_backend_params` | no | `{}` | direct storage | Initialization parameters passed to the NIXL backend, e.g. `thread_count` for `GDS_MT`. |
-| `nixl_max_inflight_files` | no | `256` | direct storage | Maximum number of files whose NIXL transfers run at once in the `nixl` backend (open file descriptors per GPU worker). At least `32`. |
+| `nixl_max_inflight_files` | no | `128` | direct storage | Maximum number of files whose NIXL transfers run at once in the `nixl` backend (open file descriptors per GPU worker). At least `32`. |
 | `block_size` | no | GPU block size | both | Offloaded block size in tokens; must be a multiple of the GPU block size. Mutually exclusive with `blocks_per_chunk`. |
 | `blocks_per_chunk` | no | `1` | both | Offloaded chunk size in GPU blocks; must be > 0. Alternative to `block_size` for models whose KV cache groups have different block sizes. |
 | `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |

@@ -42,6 +42,35 @@ class FileOp:
     file_offset: int
 
 
+def new_temp_path(path: str) -> str | None:
+    """Return a unique temp path to store the file `path` through, or None if
+    `path` exists: file names are content hashes, so it holds the block."""
+    if os.path.exists(path):
+        return None
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return f"{path}_{uuid.uuid4().hex}.tmp"
+
+
+def remove_temp_file(tmp_path: str) -> None:
+    try:
+        os.remove(tmp_path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.warning("Failed to remove temp file %s: %s", tmp_path, e)
+
+
+def publish_temp_file(tmp_path: str, path: str) -> None:
+    """Rename a fully written temp file into place, so readers never see a
+    partial block."""
+    try:
+        os.replace(tmp_path, path)
+    except FileExistsError:
+        # Some shared filesystems fail the rename with EEXIST instead of
+        # replacing: another writer already published this block.
+        remove_temp_file(tmp_path)
+
+
 DEFAULT_MAX_THREADS = 400
 
 
@@ -62,6 +91,8 @@ class FSOffloadingWorker(OffloadingWorker):
     """
 
     extra_config_keys: ClassVar[frozenset[str]] = frozenset()
+    # Whether the backend can follow the KV cache remap of sleep mode.
+    supports_sleep_mode: ClassVar[bool] = True
 
     @classmethod
     def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
@@ -448,29 +479,14 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
     def write_block(self, file_path: str, ops: list[FileOp]) -> None:
         """Write to a temp file, then atomically rename it into place, so
         readers never see a partially written file."""
-        # File names are content hashes: an existing file holds this block.
-        if os.path.exists(file_path):
+        tmp_path = new_temp_path(file_path)
+        if tmp_path is None:
             return
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        tmp_path = f"{file_path}_{uuid.uuid4().hex}.tmp"
         try:
             self._write(tmp_path, ops)
-            try:
-                os.replace(tmp_path, file_path)
-            except FileExistsError:
-                # Some shared filesystems fail the rename with EEXIST instead
-                # of replacing; another writer already published this block.
-                with contextlib.suppress(OSError):
-                    os.remove(tmp_path)
+            publish_temp_file(tmp_path, file_path)
         except Exception:
-            try:
-                os.remove(tmp_path)
-            except FileNotFoundError:
-                pass
-            except OSError as cleanup_exc:
-                logger.warning(
-                    "Failed to remove temp file %s: %s", tmp_path, cleanup_exc
-                )
+            remove_temp_file(tmp_path)
             raise
 
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:

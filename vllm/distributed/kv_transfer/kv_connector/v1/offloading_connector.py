@@ -262,6 +262,12 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return KVCacheAccess[spec_cls.kv_cache_access(extra_config).name]
 
     @classmethod
+    def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        extra_config = kv_transfer_config.kv_connector_extra_config
+        spec_cls = OffloadingSpecFactory.get_spec_cls(extra_config)
+        return spec_cls.supports_sleep_mode(extra_config)
+
+    @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
         if vllm_config.attention_config.hisparse_config is not None:
             # Match HiSparseConnector. Offload copies whole blocks, which works

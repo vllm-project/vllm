@@ -52,6 +52,11 @@ class FSOffloadingSpec(OffloadingSpec):
     def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
         return FSWorkerFactory.kv_cache_access(extra_config)
 
+    @classmethod
+    @override
+    def supports_sleep_mode(cls, extra_config: Mapping[str, Any]) -> bool:
+        return FSWorkerFactory.get_worker_cls(extra_config).supports_sleep_mode
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self.kv_events_config = replace(
