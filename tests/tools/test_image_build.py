@@ -20,10 +20,10 @@ case "$1 $2" in
   "buildx bake")
     [[ " $* " == *" --print "* ]] && exit 0
     for arg in "$@"; do
-      if [[ $arg == kernel-symbol-map.output=* && $EMPTY_MAP != 1 ]]; then
+      if [[ $arg == kernel-symbol-map.output=* ]]; then
         out=${arg##*dest=}
         mkdir -p "$out"
-        echo map > "$out/kernel_symbol_map.json.gz"
+        [[ $EMPTY_MAP == 1 ]] || echo map > "$out/kernel_symbol_map.json.gz"
       fi
     done
     echo "bake $* | $CACHE_TO $CACHE_FROM $CACHE_FROM_BASE_BRANCH $CACHE_FROM_MAIN" \
@@ -33,7 +33,8 @@ esac
 exit 0
 """
 FAKE_AGENT = """#!/bin/bash
-if [[ "$1 $2" == "artifact upload" && -s $3 ]]; then
+if [[ "$1 $2 $3" == "artifact upload kernel_symbol_map.json.gz" ]]; then
+    [[ -s $3 ]] || echo missing >> "$CALLS"
     echo "upload $3" >> "$CALLS"
 fi
 """
@@ -133,6 +134,8 @@ def test_kernel_map_bakes_once_and_uploads_only_if_present(tmp_path, cached, emp
     )
     assert status == 0
     bake, *uploads = calls
-    assert "kernel-symbol-map.output=" in bake
+    allowed = bake.split("--allow fs.write=")[1].split()[0]
+    dest = bake.split("kernel-symbol-map.output=type=local,dest=")[1].split()[0]
+    assert Path(dest).is_relative_to(allowed)
     assert ("test-ci" in bake.split()) is not cached
     assert uploads == ([] if empty else ["upload kernel_symbol_map.json.gz"])
