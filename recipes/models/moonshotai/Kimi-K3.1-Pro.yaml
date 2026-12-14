@@ -5,7 +5,7 @@ meta:
   provider: "Moonshot AI"
   description: "2.8T-parameter native multimodal MoE with Kimi Delta Attention, sparse MLA, and a 1M-token context window"
   date_added: 2026-11-02
-  date_updated: 2026-12-10
+  date_updated: 2026-12-14
   tasks:
     - multimodal
     - text
@@ -1967,9 +1967,9 @@ presets:
     variants: [default]
     workload: "Agentic (InferenceX AgentX)"
     description: "Concurrency 46 on 48 GPUs: one TP8 + DCP8 prefill worker with EP8 on MegaMoE and five TP8 + DCP8 decode workers on the low-latency decode backend, two GB300 trays each, served by Dynamo with the K3.1 DSpark draft (5 tokens) and a shared Mooncake KV store in host DRAM."
-    source: { label: "InferenceX #5466", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5466", key: "kimik3.1-fp4-gb300-dynamo-vllm-agentic-dspark-mooncake-dcp8-disagg", revision: "7371c4eab973d1a436d4e3cff1fdeb5852b1a605" }
+    source: { label: "InferenceX #5466", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5466", key: "kimik3.1-fp4-gb300-dynamo-vllm-agentic-dspark-mooncake-dcp8-disagg", revision: "eb1b49986e0f63704754a624a8b84e117bbcaa01" }
     image: &k31_gb300_image
-      vllm: "vllm/vllm-openai:kimi-k31-cbadf19@sha256:70c8dc0e1e5815e30c00044666cb6f16d9c2b73e556e99365bf16310888ccd17"
+      vllm: "vllm/vllm-openai:kimi-k31-mc-cu132-d72a8848@sha256:81b0cbd5269fc6f9ee3219b86678c0ba5f858a90f669d81c80712c3baa2a49df"
       dynamo: "1.8.0.dev20261203"
       pip: ["ai-dynamo-runtime==1.8.0.dev20261203", "ai-dynamo==1.8.0.dev20261203"]
     select:
@@ -2200,7 +2200,7 @@ presets:
     variants: [nvfp4]
     workload: "Agentic (InferenceX AgentX)"
     description: "Concurrency 352 and 448 on 48 GPUs with the NVFP4 checkpoint: one DEP16 prefill worker (TP1 x DP16 with EP16) across four GB300 trays, and one decode worker across eight trays that runs four TP8 + DCP8 data-parallel ranks with EP32 on MegaMoE and the low-latency decode backend, served by Dynamo with the K3.1 DSpark draft (5 tokens) and a shared Mooncake KV store in host DRAM."
-    source: { label: "InferenceX #5466", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5466", key: "kimik3.1-fp4-gb300-dynamo-vllm-agentic-dspark-mooncake-ep-disagg", revision: "7371c4eab973d1a436d4e3cff1fdeb5852b1a605" }
+    source: { label: "InferenceX #5466", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5466", key: "kimik3.1-fp4-gb300-dynamo-vllm-agentic-dspark-mooncake-ep-disagg", revision: "eb1b49986e0f63704754a624a8b84e117bbcaa01" }
     image: *k31_gb300_image
     select:
       pd_router: dynamo
@@ -2420,7 +2420,7 @@ presets:
     variants: [nvfp4]
     workload: "Agentic (InferenceX AgentX)"
     description: "Concurrency 752 and 1024 on 56 GPUs with the NVFP4 checkpoint: one prefill worker across eight GB300 trays with one data-parallel rank per tray and expert parallelism on MegaMoE (the lane runs each rank as four pipeline stages; see the runbook), and one DEP24 decode worker (TP1 x DP24 with EP24 on MegaMoE) across six trays on the low-latency decode backend, served by Dynamo with the K3.1 DSpark draft (5 tokens), pushed NIXL KV transfer and a shared Mooncake KV store in host DRAM."
-    source: { label: "InferenceX #5466", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5466", key: "kimik3.1-fp4-gb300-dynamo-vllm-agentic-dspark-mooncake-ep-disagg", revision: "7371c4eab973d1a436d4e3cff1fdeb5852b1a605" }
+    source: { label: "InferenceX #5466", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5466", key: "kimik3.1-fp4-gb300-dynamo-vllm-agentic-dspark-mooncake-ep-disagg", revision: "eb1b49986e0f63704754a624a8b84e117bbcaa01" }
     image: *k31_gb300_image
     select:
       pd_router: dynamo
@@ -2603,7 +2603,7 @@ presets:
     variants: [default]
     workload: "Agentic (InferenceX AgentX)"
     description: "Concurrency 1 on four GB300 trays: one aggregated TP16 + DCP16 engine on the low-latency decode backend, with the K3.1 DSpark draft (7 tokens) and the Mooncake KV store in host DRAM."
-    source: { label: "InferenceX #5466", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5466", key: "kimik3.1-fp4-gb300-dynamo-vllm-agentic-dspark-mooncake-agg", revision: "7371c4eab973d1a436d4e3cff1fdeb5852b1a605" }
+    source: { label: "InferenceX #5466", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5466", key: "kimik3.1-fp4-gb300-dynamo-vllm-agentic-dspark-mooncake-agg", revision: "eb1b49986e0f63704754a624a8b84e117bbcaa01" }
     image: *k31_gb300_image
     select:
       nodes: 4
