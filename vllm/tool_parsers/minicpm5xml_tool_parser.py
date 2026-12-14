@@ -365,8 +365,13 @@ class MiniCPM5XMLToolParser(ToolParser):
         return "".join(content), calls, pos
 
     def extract_tool_calls(
-        self, model_output: str, request: ChatCompletionRequest | ResponsesRequest
+        self,
+        model_output: str,
+        request: ChatCompletionRequest | ResponsesRequest,
+        model_output_token_ids: Sequence[int] = (),
     ) -> ExtractedToolCallInformation:
+        # Accepted for the engine_based_streaming contract. This parser is
+        # text-only and does not consume token IDs.
         text = _normalize_model_output(model_output)
         content, calls, _ = self._scan(text, request, final=True)
         if _FUNCTION_START in text:
