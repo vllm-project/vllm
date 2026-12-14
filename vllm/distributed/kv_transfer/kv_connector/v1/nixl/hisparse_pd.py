@@ -202,7 +202,6 @@ def describe_regions(
             if (
                 not isinstance(params, MambaManager.Params)
                 or params.num_speculative_blocks
-                or params.num_prefill_checkpoint_blocks
                 or spec.tp_replicated
                 or group.host_resident
                 or view_pages != 1
