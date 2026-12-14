@@ -23,8 +23,8 @@ meta:
     # NVFP4 + --cpu-offload-gb on 1× GB300 (252 GB HBM + unified host RAM).
     # Do not raise taxonomy vram_gb — host RAM is recipe-specific, not HBM.
     dgx_station_gb300: verified
-    # FP8 + 2-token MTP validated 2026-12-13 on 8× Hygon BW1100 DCU (TP8).
-    bw1100: verified
+    # FP8 + 2-token MTP validated 2026-12-13 on 8× Hygon BW1100 HCU/DCU (TP8).
+    bw1100_8x: verified
 
 model:
   model_id: "zai-org/GLM-5.3"
@@ -65,7 +65,7 @@ features:
       - "--reasoning-parser"
       - "glm47"
     hardware_overrides:
-      dcu:
+      hcu:
         args:
           - "--reasoning-parser"
           - "glm45"
@@ -84,7 +84,7 @@ features:
             args:
               - "--speculative-config"
               - '{"method":"mtp","num_speculative_tokens":4,"moe_backend":"flashinfer_trtllm"}'
-          dcu:
+          hcu:
             args:
               - "--speculative-config"
               - '{"method":"mtp","num_speculative_tokens":2}'
@@ -94,7 +94,7 @@ features:
         variants: [default]
         hardware:
           amd: unsupported
-          dcu: unsupported
+          hcu: unsupported
         args:
           - "--speculative-config"
           - '{"method":"dflash","model":"incoai/GLM-5.3-DFlash2","num_speculative_tokens":7}'
@@ -103,7 +103,7 @@ features:
         description: "External DSpark drafter (RedHatAI/GLM-5.3-speculator.dspark), with a Markov head and confidence head. The model card specifies 8 draft tokens."
         variants: [default]
         hardware:
-          dcu: unsupported
+          hcu: unsupported
         args:
           - "--speculative-config"
           - '{"method":"dspark","model":"RedHatAI/GLM-5.3-speculator.dspark","num_speculative_tokens":8}'
@@ -128,7 +128,7 @@ variants:
       # checkpoint (including MTP head and TP8 replicated layers) occupies
       # 94.5 GiB/DCU in vLLM, leaving 35.0 GiB/DCU (601,472 tokens at
       # fp8_ds_mla, 2.0x concurrency at 300K context) at --gpu-memory-utilization 0.92.
-      bw1100:
+      bw1100_8x:
         docker_image: "harbor.sourcefind.cn:5443/dcu/admin/base/vllm:0.18.1-ubuntu22.04-dtk26.04-py3.10"
         docker_serve_command: "vllm serve"
         install:
@@ -221,9 +221,9 @@ compatible_strategies:
 
 strategy_hardware:
   single_node_tep:
-    dcu: unsupported
+    hcu: unsupported
   pd_cluster:
-    dcu: unsupported
+    hcu: unsupported
 
 hardware_overrides:
   hopper:
@@ -248,8 +248,8 @@ hardware_notes:
   dgx_station_gb300:
     title: "CPU weight offload (NVFP4)"
     body: "1× GB300 (252 GB HBM) plus unified host RAM. NVFP4 offloads MoE expert weights (w13_weight, w2_weight) with --offload-backend uva and --cpu-offload-gb 222. Set VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY=1. Context is capped at 262K / 8 seqs. FP8/BF16 still do not fit this box."
-  bw1100:
-    title: "Hygon BW1100 DCU (DTK 26.04 / vLLM 0.18.1)"
+  bw1100_8x:
+    title: "Hygon BW1100 8x (DTK 26.04 / vLLM 0.18.1)"
     body: "8× BW1100 (144 GiB HBM each, 1152 GiB total) serves the 704 GiB FP8 checkpoint via the SourceFind DTK 26.04 container (vLLM 0.18.1, vllm_hcu plugin) with VLLM_HCU_USE_FLASHMLA=1 (FLASHMLA_SPARSE + fp8_ds_mla KV cache). Loaded weights (including MTP and TP8 replicated layers) occupy 94.5 GiB/DCU, leaving 35.0 GiB/DCU (601,472 tokens, 2.0x concurrency at 300K context) at --gpu-memory-utilization 0.92. Because v0.18.1 predates VLLM_USE_RUST_FRONTEND, --tokenizer-mode glm5_next, and the glm47 reasoning parser, this image serves with the Python frontend (ignoring VLLM_USE_RUST_FRONTEND=1) and selects --tokenizer-mode auto and --reasoning-parser glm45."
 
 guide: |
@@ -334,7 +334,7 @@ guide: |
 
   ### FP8 on 8x Hygon BW1100 DCU
 
-  Select **BW1100** under **Hygon** in the command builder above to generate the full DTK 26.04
+  Select **BW1100 8x** under **Hygon** in the command builder above to generate the full DTK 26.04
   `docker run` launch command (`harbor.sourcefind.cn:5443/dcu/admin/base/vllm:0.18.1-ubuntu22.04-dtk26.04-py3.10`).
   On 8x BW1100 (144 GiB HBM per DCU, 1152 GiB total), the official `zai-org/GLM-5.3` FP8
   checkpoint (704 GiB on disk) runs at TP8 with `VLLM_HCU_USE_FLASHMLA=1` (`FLASHMLA_SPARSE`
