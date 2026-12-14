@@ -1456,3 +1456,50 @@ def test_target_modules_match_packed_runtime_modules(
         ],
         vllm_config=default_vllm_config,
     )
+
+
+@pytest.mark.parametrize("gate_only", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_single_3d_expert_projection(gate_only, mixed):
+    module = MagicMock(spec=FusedMoE3DWithLoRA)
+    module.global_num_experts = module.local_num_experts = 2
+    module.tp_size = 1
+    module.ep_rank = 0
+    module.moe_config = MagicMock(
+        hidden_dim_unpadded=8, intermediate_size_per_partition_unpadded=16
+    )
+    module.w13_lora_a_stacked = (torch.zeros(1, 2, 4, 8),)
+    width, out = (8, 32) if gate_only else (16, 8)
+    a = torch.randn(8, width)
+    b = torch.randn(out, 8)
+    weights = LoRALayerWeights("experts", 4, 4, a, b)
+    adapter = LoRAModel(1, 4, {"experts": weights})
+    manager = _bare_manager(modules={"experts": module})
+    if mixed:
+        manager.model = MagicMock()
+        manager.model.config.architectures = ["Qwen3MoeForCausalLM"]
+        manager._convert_3d_to_2d_moe_lora(adapter, module, "experts")
+    else:
+        manager._stack_moe_lora_weights(adapter, module, "experts")
+
+    active, missing = (0, 1) if gate_only else (1, 0)
+    torch.testing.assert_close(weights.lora_a[active], a.reshape(2, 4, width))
+    expected = b.reshape(out, 4, 2).permute(2, 0, 1)
+    actual = weights.lora_b[active]
+    if mixed and gate_only:
+        actual = torch.cat([actual, weights.lora_b[2]], dim=1)
+    torch.testing.assert_close(actual, expected)
+    assert weights.lora_a[missing].numel() == weights.lora_b[missing].numel() == 0
+
+
+@pytest.mark.parametrize("target", ["gate_up_proj", "down_proj"])
+def test_single_expert_projection_scaling(target):
+    name = f"mlp.experts.{target}"
+    helper = PEFTHelper(
+        r=4,
+        lora_alpha=4,
+        target_modules=[],
+        target_parameters=[name],
+        alpha_pattern={name: 8},
+    )
+    assert helper.get_rank_and_scaling("model.layers.0.mlp.experts") == (4, 2.0)
