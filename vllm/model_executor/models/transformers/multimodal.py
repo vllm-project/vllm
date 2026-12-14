@@ -990,8 +990,8 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         mm_is_cached, mm_missing_items = super()._get_cache_missing_items(
             cache, mm_data_items, mm_hashes
         )
-        pairs = zip(mm_is_cached.get("video", []), mm_is_cached.get("audio", []))
-        if self.info._fuses_audio_into_video and any(v != a for v, a in pairs):
+        videos, audios = mm_is_cached.get("video", []), mm_is_cached.get("audio", [])
+        if self.info._fuses_audio_into_video and videos and audios and videos != audios:
             for modality in ("video", "audio"):
                 mm_is_cached[modality] = [False] * len(mm_is_cached[modality])
                 mm_missing_items[modality] = mm_data_items[modality]

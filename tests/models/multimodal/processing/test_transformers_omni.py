@@ -163,34 +163,35 @@ def test_omni_audio_in_video_shares_one_span():
 
 
 def test_omni_audio_in_video_needs_one_audio_per_video():
-    """A video carries one audio, so a request with videos needs as many audios."""
-    model_id = "Qwen/Qwen2.5-Omni-3B"
-    mm_processor = MULTIMODAL_REGISTRY.create_processor(
-        ModelConfig(
-            model=model_id,
-            model_impl="transformers",
-            mm_processor_kwargs={"use_audio_in_video": True},
-        )
+    """A video carries one audio, so a request with videos needs as many audios,
+    whether or not some of them are cached."""
+    model_config = ModelConfig(
+        model="Qwen/Qwen2.5-Omni-3B",
+        model_impl="transformers",
+        mm_processor_kwargs={"use_audio_in_video": True},
     )
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(model_config)
     hf_processor = mm_processor.info.get_hf_processor()
+    cache = MultiModalProcessorOnlyCache(model_config)
 
     def process(mm_data, *modalities):
         return mm_processor(
             prompt=_prompt(hf_processor, *modalities),
             mm_items=mm_processor.info.parse_mm_data(mm_data),
             hf_processor_mm_kwargs={},
+            cache=cache,
         )
+
+    (audio,) = process({"audio": [_audio()]}, "audio")["mm_placeholders"]["audio"]
+    assert audio.get_num_embeds() > 0
 
     too_many_videos = {"audio": [_audio()], "video": [_video(), _video(num_frames=2)]}
     with pytest.raises(ValueError, match="num_audios=1, num_videos=2"):
         process(too_many_videos, "video", "video")
 
-    too_many_audios = {"audio": [_audio(), _audio(1.3)], "video": [_video()]}
+    too_many_audios = {"audio": [_audio(1.3), _audio()], "video": [_video()]}
     with pytest.raises(ValueError, match="num_audios=2, num_videos=1"):
         process(too_many_audios, "audio", "video")
-
-    (audio,) = process({"audio": [_audio()]}, "audio")["mm_placeholders"]["audio"]
-    assert audio.get_num_embeds() > 0
 
 
 def test_omni_audio_in_video_hits_the_processor_cache():
