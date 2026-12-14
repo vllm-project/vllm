@@ -104,7 +104,7 @@ _QWEN3_5_ARCHITECTURES = frozenset(
     }
 )
 
-_DYNAMIC_CHUNK_MODEL_TYPES: frozenset[str] = frozenset()
+_DYNAMIC_CHUNK_MODEL_TYPES: frozenset[str] = frozenset({"bolmo"})
 
 DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
