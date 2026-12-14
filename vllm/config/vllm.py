@@ -412,6 +412,55 @@ OPTIMIZATION_LEVEL_TO_CONFIG = {
 }
 
 
+def _extend_prefill_grid(config: "VllmConfig", sizes: list[int]) -> None:
+    """Keep the decode range dense and space larger mixed batches geometrically."""
+    model = config.model_config
+    cache = config.cache_config
+    scheduler = config.scheduler_config
+    if (
+        not sizes
+        or sizes[-1] >= min(2048, scheduler.max_num_batched_tokens)
+        or config.speculative_config is not None
+        or config.lora_config is not None
+        or config.parallel_config.world_size_across_dp != 1
+        or not config.compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+        or not scheduler.enable_chunked_prefill
+        or not cache.enable_prefix_caching
+        or cache.kv_cache_memory_bytes is not None
+        or model.hf_text_config.model_type != "qwen3_moe"
+        or model.quantization != "fp8"
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability(90)
+    ):
+        return
+
+    # Charge even FP8 weights at two bytes, including all routed experts.
+    hf = model.hf_text_config
+    hidden = hf.hidden_size
+    layers = hf.num_hidden_layers
+    attention = 2 * hf.head_dim * (hf.num_attention_heads + hf.num_key_value_heads)
+    experts = 3 * hf.moe_intermediate_size * hf.num_experts
+    weights = 2 * hidden * (2 * hf.vocab_size + layers * (attention + experts))
+    try:
+        total = current_platform.get_device_total_memory()
+    except (NotImplementedError, RuntimeError):
+        return
+    remaining = int(total * cache.resolved_gpu_memory_utilization) - weights
+    # Allow 1/64 of the remainder for per-layer outputs and routed MLP scratch.
+    per_token = 2 * (
+        layers * hidden + 3 * hf.num_experts_per_tok * hf.moe_intermediate_size
+    )
+    budget = remaining // 64 // per_token
+    limit = min(2048, scheduler.max_num_batched_tokens, budget // 16 * 16)
+    if limit <= sizes[-1]:
+        return
+    while sizes[-1] > scheduler.max_num_seqs:
+        sizes.pop()
+    while sizes[-1] < limit:
+        # Grow by 3/8, rounding up to a multiple of 16 except at the limit.
+        sizes.append(min(limit, 16 * cdiv(11 * sizes[-1], 8 * 16)))
+
+
 # top_k values the pinned FlashInfer NVLinkOneSidedAlltoAll accepts.
 _ONE_SIDED_SUPPORTED_TOP_K = frozenset({1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 18, 22})
 
@@ -3063,6 +3112,13 @@ class VllmConfig:
             )
         else:
             prefill_sizes = list(shared_sizes)
+            if (
+                compilation_config.extend_prefill_cudagraphs
+                and not legacy_sizes
+                and not uses_split_sizes
+                and compilation_config.max_decode_cudagraph_capture_tokens is None
+            ):
+                _extend_prefill_grid(self, prefill_sizes)
 
         if decode_sizes is not None:
             decode_sizes = explicit(

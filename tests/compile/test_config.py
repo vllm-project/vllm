@@ -818,6 +818,104 @@ def _resolve_capture_sizes(
     return compilation_config
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA capture policy")
+@pytest.mark.parametrize(
+    "memory_gib,tokens,expected",
+    [
+        (141, 2048, 2048),
+        (141, 8192, 2048),
+        (141, 333, 333),
+        (80, 2048, 512),
+        (48, 2048, 128),
+        (24, 2048, 128),
+    ],
+)
+def test_extend_prefill_cudagraphs(monkeypatch, memory_gib, tokens, expected):
+    _select_capture_defaults_platform(monkeypatch, sm100=False)
+    monkeypatch.setattr(
+        "vllm.config.vllm.current_platform.get_device_total_memory",
+        lambda: memory_gib << 30,
+    )
+    config = EngineArgs(
+        model="Qwen/Qwen3-30B-A3B-FP8",
+        max_num_seqs=64,
+        max_num_batched_tokens=tokens,
+        gpu_memory_utilization=0.8,
+        compilation_config=CompilationConfig(extend_prefill_cudagraphs=True),
+    ).create_engine_config()
+    cc = config.compilation_config
+    sizes = cc.prefill_cudagraph_capture_token_sizes
+    assert sizes is not None
+    assert sizes[:11] == [1, 2, 4, *range(8, 65, 8)]
+    assert sizes[-1] == cc.max_cudagraph_capture_size == expected
+    assert cc.decode_cudagraph_capture_request_sizes == [1, 2, 4, *range(8, 65, 8)]
+    if expected == 128:
+        assert sizes[11:] == list(range(72, 129, 8))
+    else:
+        assert all(n % 16 == 0 for n in sizes[11:-1])
+        assert len(sizes) <= 11 + 14
+        if expected == 2048:
+            assert sizes[11:] == [96, 144, 208, 288, 400, 560, 784, 1088, 1504, 2048]
+    config._set_cudagraph_sizes()
+    assert cc.prefill_cudagraph_capture_token_sizes == sizes
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA capture policy")
+@pytest.mark.parametrize(
+    "args,overrides",
+    [
+        ({"model": "Qwen/Qwen3-32B"}, {}),
+        ({"enable_lora": True, "max_loras": 4}, {}),
+        ({"enforce_eager": True}, {}),
+        ({"gpu_memory_utilization": 0.3}, {}),
+        ({"kv_cache_memory_bytes": 1 << 30}, {}),
+        ({"enable_prefix_caching": False}, {}),
+        ({}, {"cudagraph_mode": CUDAGraphMode.NONE}),
+        ({}, {"cudagraph_mode": CUDAGraphMode.FULL_DECODE_ONLY}),
+        ({}, {"max_decode_cudagraph_capture_requests": 32}),
+        ({}, {"max_decode_cudagraph_capture_tokens": 32}),
+        ({}, {"max_cudagraph_capture_size": 256}),
+        ({}, {"cudagraph_capture_sizes": [1, 8, 64]}),
+        ({}, {"max_prefill_cudagraph_capture_tokens": 256}),
+        ({}, {"prefill_cudagraph_capture_token_sizes": [8, 192]}),
+    ],
+)
+def test_extend_prefill_cudagraphs_preserves_config(monkeypatch, args, overrides):
+    _select_capture_defaults_platform(monkeypatch, sm100=False)
+    monkeypatch.setattr(
+        "vllm.config.vllm.current_platform.get_device_total_memory", lambda: 141 << 30
+    )
+
+    def resolve(enabled):
+        config = EngineArgs(
+            **{"model": "Qwen/Qwen3-30B-A3B-FP8", **args},
+            max_num_seqs=64,
+            max_num_batched_tokens=2048,
+            compilation_config=CompilationConfig(
+                extend_prefill_cudagraphs=enabled, **overrides
+            ),
+        ).create_engine_config()
+        return [getattr(config.compilation_config, f) for f in _CAPTURE_SIZE_FIELDS]
+
+    assert resolve(True) == resolve(False)
+
+
+@pytest.mark.parametrize("schedule", [None, [(1, 16, 4), (17, 64, 2)]])
+def test_extend_prefill_cudagraphs_preserves_spec_decode(monkeypatch, schedule):
+    _select_capture_defaults_platform(monkeypatch, sm100=False)
+
+    def resolve(enabled):
+        cc = CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            extend_prefill_cudagraphs=enabled,
+        )
+        config = _mock_config_for_cudagraph_sizes(64, 4, 2048, cc, schedule)
+        VllmConfig._set_cudagraph_sizes(config)
+        return [getattr(cc, f) for f in _CAPTURE_SIZE_FIELDS]
+
+    assert resolve(True) == resolve(False)
+
+
 @pytest.fixture
 def off_sm100(monkeypatch):
     """The default sizes these tests pin are the ones kept off SM100; model

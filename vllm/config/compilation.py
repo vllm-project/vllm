@@ -799,6 +799,10 @@ class CompilationConfig:
     see `decode_cudagraph_capture_request_sizes`. `[]` captures none, and sizes
     above `max_num_batched_tokens` are dropped. None (default): the token-count
     grid up to `max_prefill_cudagraph_capture_tokens`."""
+    extend_prefill_cudagraphs: bool = False
+    """Extend the default prefill grid geometrically up to 2048 tokens for
+    single-GPU Qwen3 MoE FP8 on Hopper, subject to a memory estimate. Explicit
+    sizes or caps take precedence. May trade KV cache capacity for latency."""
     max_prefill_cudagraph_capture_tokens: int | None = Field(default=None, ge=0)
     """Largest token count of a prefill CUDA graph. None (default): 8192 on SM100
     GPUs, otherwise the platform's default `max_cudagraph_capture_size`; at most
