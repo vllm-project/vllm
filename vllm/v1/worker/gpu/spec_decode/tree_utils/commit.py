@@ -524,7 +524,7 @@ class MambaCommit:
     ) -> None:
         """Take the caches (conv state, SSM state) of the Mamba2 tree layers;
         to be called after every allocation of the caches. With FlashInfer
-        ReplaySSM (`replay`) the caches go on with the x, B and dt rings and
+        ReplaySSM (`replay`) the caches end with the x, B and dt rings and
         the ring trackers."""
         tree = self.tree
         if tree.conv_history < 1:
@@ -592,7 +592,7 @@ class MambaCommit:
                 ("RING_LEN", "NUM_HEADS", "HEAD_DIM", "NUM_GROUPS", "STATE_SIZE"), 1
             )
             return
-        rings = [caches[2:6] for caches in kv_caches]
+        rings = [caches[-4:] for caches in kv_caches]
         x_ring, b_ring, dt_ring, trackers = rings[0]
         supported = (
             all(
