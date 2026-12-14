@@ -10,9 +10,9 @@ decode steps. `topk_pack` and `swa_decode_meta` build the decode
 attention metadata, `fused_markov` is DSpark's Markov sampling in one
 launch, and `draft_lm_head` keeps the DSpark draft's 5-row logits GEMM off
 wvSplitK. All of them run only when `enabled()` is true, except
-`fused_markov`, which runs when `monokernel_cdna3_or_4()` is true,
-`swa_decode_meta`, which runs on gfx950 and gfx942, and `topk_pack`, which
-runs on gfx942 (`on_gfx942()`).
+`swa_decode_meta`, which runs on gfx950 and gfx942, `topk_pack` and
+`draft_lm_head`, which run on gfx942 (`on_gfx942()`), and `fused_markov`,
+which runs on gfx942 and, when `monokernel_cdna3_or_4()` is true, on gfx950.
 """
 
 import functools
