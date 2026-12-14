@@ -277,6 +277,8 @@ pub struct TlsConfig {
     /// OpenSSL cipher string for TLS 1.2 and below, mirroring Python's
     /// `ssl.set_ciphers`. `None` keeps the forward-secret AEAD default.
     pub ciphers: Option<String>,
+    /// Reload the TLS certificate/key/CA when the files change.
+    pub enable_ssl_refresh: bool,
 }
 
 impl TlsConfig {

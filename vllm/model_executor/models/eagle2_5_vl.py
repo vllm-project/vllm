@@ -17,11 +17,12 @@ from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.siglip import SiglipVisionModel
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.processors.internvl import (
-    InternVLChatImageProcessor,
-    InternVLChatProcessor,
+from vllm.transformers_utils.processors.nemotron_vl import (
+    SIGLIP_MEAN,
+    SIGLIP_STD,
+    LlamaNemotronVLEmbedImageProcessor,
+    LlamaNemotronVLEmbedProcessor,
 )
-from vllm.transformers_utils.processors.nemotron_vl import SIGLIP_MEAN, SIGLIP_STD
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
@@ -83,12 +84,10 @@ class Eagle2_5_VLProcessingInfo(BaseInternVLProcessingInfo):
         kwargs.setdefault("max_dynamic_patch", config.max_dynamic_patch)
         kwargs.setdefault("dynamic_image_size", config.dynamic_image_size)
         kwargs.setdefault("use_thumbnail", config.use_thumbnail)
-        kwargs.setdefault("image_mean", SIGLIP_MEAN)
-        kwargs.setdefault("image_std", SIGLIP_STD)
 
-        return InternVLChatImageProcessor(**kwargs)
+        return LlamaNemotronVLEmbedImageProcessor(**kwargs)
 
-    def get_hf_processor(self, **kwargs) -> InternVLChatProcessor:
+    def get_hf_processor(self, **kwargs) -> LlamaNemotronVLEmbedProcessor:
         config = self.get_hf_config()
         vision_config = config.vision_config
 
@@ -98,7 +97,7 @@ class Eagle2_5_VLProcessingInfo(BaseInternVLProcessingInfo):
         downsample_ratio = config.downsample_ratio
         image_seq_length = int((image_size // patch_size) ** 2 * (downsample_ratio**2))
 
-        return InternVLChatProcessor(
+        return LlamaNemotronVLEmbedProcessor(
             tokenizer=self.get_tokenizer(),
             image_processor=image_processor,
             image_seq_length=image_seq_length,
