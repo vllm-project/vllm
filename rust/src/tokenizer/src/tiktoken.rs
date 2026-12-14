@@ -492,6 +492,18 @@ impl Tokenizer for TiktokenTokenizer {
         })
     }
 
+    fn token_bytes(&self, token_id: u32) -> Option<Vec<u8>> {
+        match &self.backend {
+            Backend::Riptoken(backend) => backend.inner.decode_single_token_bytes(token_id).ok(),
+            // Same bound as `TiktokenRsBackend::decode`, which would panic past it.
+            Backend::TiktokenRs(backend) => {
+                (token_id < self.metadata.vocab_upper_bound).then(|| {
+                    backend.inner._decode_native_and_split(vec![token_id]).flatten().collect()
+                })
+            }
+        }
+    }
+
     fn token_to_id(&self, token: &str) -> Option<u32> {
         match &self.backend {
             Backend::Riptoken(backend) => backend.token_to_id(token),
@@ -622,6 +634,30 @@ mod tests {
                 let result = backend.decode(&[id], false);
                 assert!(result.is_ok(), "decode of token {id} should not error");
             }
+        }
+    }
+
+    /// Per-token bytes keep a multi-byte character split across tokens, join
+    /// to the decoded text, and give a special token's spelling.
+    #[test]
+    fn tiktoken_token_bytes_are_raw_bytes() {
+        let (backends, _dir) = tiktoken_backends();
+        for backend in backends {
+            let ids = backend.encode("你!", false).unwrap();
+            let bytes = ids.iter().map(|&id| backend.token_bytes(id).unwrap()).collect::<Vec<_>>();
+            assert_eq!(bytes, [[0xe4], [0xbd], [0xa0], [b'!']]);
+            for (&id, bytes) in ids.iter().zip(&bytes) {
+                assert_eq!(
+                    backend.decode(&[id], false).unwrap(),
+                    String::from_utf8_lossy(bytes)
+                );
+            }
+            assert_eq!(backend.token_bytes(300).unwrap(), b"<|reserved_token_300|>");
+            assert_eq!(
+                backend.decode(&[300], false).unwrap(),
+                "<|reserved_token_300|>"
+            );
+            assert_eq!(backend.token_bytes(600), None);
         }
     }
 

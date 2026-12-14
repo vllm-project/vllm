@@ -243,19 +243,17 @@ fn position_to_chat_logprobs_content(
         server_error!("decoded chat logprobs position unexpectedly had no token candidates")
     })?;
 
-    let token_str = format_token(chosen, return_tokens_as_token_ids);
+    // `bytes` are the token's raw bytes, as OpenAI reports them, whatever
+    // `return_tokens_as_token_ids` does to its label.
     Ok(ChatLogProbsContent {
-        token: token_str.clone(),
+        token: format_token(chosen, return_tokens_as_token_ids),
         logprob: clamp_logprob(chosen.logprob),
-        bytes: Some(token_bytes(&token_str)),
+        bytes: Some(chosen.bytes.clone()),
         top_logprobs: chat_top_logprob_entries(position, top_logprobs)
-            .map(|entry| {
-                let t = format_token(entry, return_tokens_as_token_ids);
-                TopLogProb {
-                    logprob: clamp_logprob(entry.logprob),
-                    bytes: Some(token_bytes(&t)),
-                    token: t,
-                }
+            .map(|entry| TopLogProb {
+                token: format_token(entry, return_tokens_as_token_ids),
+                logprob: clamp_logprob(entry.logprob),
+                bytes: Some(entry.bytes.clone()),
             })
             .collect(),
     })
@@ -274,10 +272,6 @@ fn chat_top_logprob_entries(
     // The engine row is the sampled token followed by the top-k or requested
     // tokens, so the sampled token may repeat. Keep each token's first entry.
     position.entries.iter().unique_by(|entry| entry.token_id).take(limit)
-}
-
-fn token_bytes(token: &str) -> Vec<u8> {
-    token.as_bytes().to_vec()
 }
 
 pub fn clamp_logprob(logprob: f32) -> f64 {
@@ -341,24 +335,9 @@ mod tests {
         DecodedLogprobs {
             positions: vec![DecodedPositionLogprobs {
                 entries: vec![
-                    DecodedTokenLogprob {
-                        token_id: 1,
-                        token: "A".to_string(),
-                        logprob: -0.1,
-                        rank: 1,
-                    },
-                    DecodedTokenLogprob {
-                        token_id: 2,
-                        token: "B".to_string(),
-                        logprob: -1.0,
-                        rank: 2,
-                    },
-                    DecodedTokenLogprob {
-                        token_id: 3,
-                        token: "C".to_string(),
-                        logprob: -2.0,
-                        rank: 3,
-                    },
+                    DecodedTokenLogprob::from_text(1, "A", -0.1, 1),
+                    DecodedTokenLogprob::from_text(2, "B", -1.0, 2),
+                    DecodedTokenLogprob::from_text(3, "C", -2.0, 3),
                 ],
             }],
         }
@@ -394,12 +373,9 @@ mod tests {
         }
         let sampled = logprobs.positions[0].entries[2].clone();
         logprobs.positions[0].entries.insert(0, sampled);
-        logprobs.positions[0].entries.push(DecodedTokenLogprob {
-            token_id: 4,
-            token: "D".to_string(),
-            logprob: -3.0,
-            rank: 4,
-        });
+        logprobs.positions[0]
+            .entries
+            .push(DecodedTokenLogprob::from_text(4, "D", -3.0, 4));
         logprobs
     }
 
@@ -530,6 +506,65 @@ mod tests {
               ]
             }"#]]
         .assert_eq(&json);
+    }
+
+    /// Chat `bytes` are each candidate's raw bytes, so tokens that split a
+    /// character join back into it while a token that is U+FFFD itself keeps
+    /// its own bytes; `return_tokens_as_token_ids` changes only the label.
+    #[test]
+    fn chat_logprob_bytes_are_the_raw_token_bytes() {
+        let entry = |token_id: u32, bytes: &[u8]| DecodedTokenLogprob {
+            token_id,
+            token: String::from_utf8_lossy(bytes).into_owned(),
+            bytes: bytes.to_vec(),
+            logprob: -1.0,
+            rank: 1,
+        };
+        // 你 = E4 BD A0, one byte per token; 300 is the character U+FFFD.
+        let logprobs = DecodedLogprobs {
+            positions: vec![
+                DecodedPositionLogprobs {
+                    entries: vec![
+                        entry(0xe4, &[0xe4]),
+                        entry(300, "\u{FFFD}".as_bytes()),
+                        entry(b'a'.into(), b"a"),
+                    ],
+                },
+                DecodedPositionLogprobs {
+                    entries: vec![entry(0xbd, &[0xbd])],
+                },
+                DecodedPositionLogprobs {
+                    entries: vec![entry(0xa0, &[0xa0])],
+                },
+            ],
+        };
+        let render = |as_token_ids| {
+            let content = decoded_logprobs_to_openai_chat(&logprobs, -1, as_token_ids)
+                .unwrap()
+                .content
+                .unwrap();
+            content
+                .iter()
+                .map(|content| {
+                    let tokens = std::iter::once((&content.token, &content.bytes))
+                        .chain(content.top_logprobs.iter().map(|top| (&top.token, &top.bytes)));
+                    let tokens = tokens
+                        .map(|(token, bytes)| format!("{token:?} {:x?}", bytes.as_ref().unwrap()));
+                    tokens.collect::<Vec<_>>().join(", ")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        expect_test::expect![[r#"
+            "�" [e4], "�" [e4], "�" [ef, bf, bd], "a" [61]
+            "�" [bd], "�" [bd]
+            "�" [a0], "�" [a0]"#]]
+        .assert_eq(&render(false));
+        expect_test::expect![[r#"
+            "token_id:228" [e4], "token_id:228" [e4], "token_id:300" [ef, bf, bd], "token_id:97" [61]
+            "token_id:189" [bd], "token_id:189" [bd]
+            "token_id:160" [a0], "token_id:160" [a0]"#]].assert_eq(&render(true));
     }
 
     /// Python reads fp32 logprobs into Python floats and writes those

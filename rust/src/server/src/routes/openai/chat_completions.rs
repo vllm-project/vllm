@@ -1136,12 +1136,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "hi".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "hi", -0.1, 1)],
                     }],
                 }),
                 token_ids: vec![],
@@ -1248,12 +1243,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "think".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "think", -0.1, 1)],
                     }],
                 }),
                 token_ids: vec![],
@@ -1445,12 +1435,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 11,
-                            token: "think".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(11, "think", -0.1, 1)],
                     }],
                 }),
                 token_ids: vec![11],
@@ -1464,12 +1449,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 22,
-                            token: "answer".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(22, "answer", -0.2, 1)],
                     }],
                 }),
                 token_ids: vec![22],
@@ -1544,12 +1524,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 11,
-                            token: "<think>".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(11, "<think>", -0.1, 1)],
                     }],
                 }),
                 token_ids: vec![11],
@@ -1563,12 +1538,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 12,
-                            token: "think".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(12, "think", -0.2, 1)],
                     }],
                 }),
                 token_ids: vec![12],
@@ -1582,12 +1552,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 13,
-                            token: "</think>".to_string(),
-                            logprob: -0.3,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(13, "</think>", -0.3, 1)],
                     }],
                 }),
                 token_ids: vec![13],
@@ -1605,12 +1570,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 22,
-                            token: "answer".to_string(),
-                            logprob: -0.4,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(22, "answer", -0.4, 1)],
                     }],
                 }),
                 token_ids: vec![22],

@@ -12,7 +12,7 @@ use tokenizers::{
 };
 use tracing::{info, warn};
 
-use crate::byte_level_decode::decode_byte_level;
+use crate::byte_level_decode::{byte_level_token_bytes, decode_byte_level};
 use crate::hf::added_tokens::load_tokenizer_json_with_extra_tokens;
 use crate::{AddedTokens, Result, Tokenizer};
 
@@ -273,6 +273,15 @@ impl Tokenizer for HuggingFaceTokenizer {
             Backend::FastokensByteLevel(t) => {
                 decode_fastokens_byte_level(t, token_ids, skip_special_tokens)
             }
+        }
+    }
+
+    fn token_bytes(&self, token_id: u32) -> Option<Vec<u8>> {
+        match &self.backend {
+            Backend::FastokensByteLevel(t) => t.id_to_token(token_id).map(byte_level_token_bytes),
+            // Byte-level tokenizers load with fastokens. The `tokenizers` fallback
+            // is for components fastokens lacks, which byte-level ones rarely use.
+            Backend::Hf { .. } | Backend::Fastokens(_) => None,
         }
     }
 
@@ -608,6 +617,49 @@ mod tests {
             assert!((256..=258).all(|id| ids.contains(&id)), "ids={ids:?}");
             assert_eq!(wrapper.decode(&ids, true).expect("decode"), text);
         }
+    }
+
+    /// A byte-level tokenizer reports each token's raw bytes, so a character
+    /// split across tokens stays split, the bytes join to the decoded text,
+    /// and decoding one token gives their lossy UTF-8; added tokens give their
+    /// spelling. The `tokenizers` fallback and other decoders have none.
+    #[test]
+    fn byte_level_token_bytes_join_to_decoded_text() {
+        let dir = tempdir().expect("create temp dir");
+        let path = write_tokenizer_json(
+            dir.path(),
+            "tokenizer.json",
+            &ordinary_test_tokenizer_json(false, true),
+        );
+        let text = format!("é€ {REGULAR_TOKEN}{SPECIAL_TOKEN}");
+        let tokenizer = HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens wrapper");
+        let ids = tokenizer.encode(&text, false).unwrap();
+        let bytes: Vec<Vec<u8>> =
+            ids.iter().map(|&id| tokenizer.token_bytes(id).unwrap()).collect();
+        assert_eq!(bytes.concat(), text.as_bytes());
+        assert_eq!(bytes[..5], [[0xc3], [0xa9], [0xe2], [0x82], [0xac]]);
+        assert_eq!(
+            bytes[6..],
+            [REGULAR_TOKEN.as_bytes(), SPECIAL_TOKEN.as_bytes()]
+        );
+        assert_eq!(tokenizer.decode(&ids, false).unwrap(), text);
+        for (&id, bytes) in ids.iter().zip(&bytes) {
+            assert_eq!(
+                tokenizer.decode(&[id], false).unwrap(),
+                String::from_utf8_lossy(bytes)
+            );
+        }
+        assert_eq!(tokenizer.token_bytes(10_000), None);
+
+        let hf = HuggingFaceTokenizer::new_hf(&path).expect("load hf wrapper");
+        assert_eq!(hf.token_bytes(ids[0]), None);
+
+        let mut no_decoder = tiny_bpe_tokenizer();
+        no_decoder.add_special_tokens(&[AddedToken::from("<|im_end|>", true)]);
+        let path = dir.path().join("no-decoder.json");
+        no_decoder.save(&path, false).expect("save tokenizer json");
+        let tokenizer = HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens wrapper");
+        assert_eq!(tokenizer.token_bytes(8), None);
     }
 
     /// fastokens reuses regex matches from the previous input on the same thread
