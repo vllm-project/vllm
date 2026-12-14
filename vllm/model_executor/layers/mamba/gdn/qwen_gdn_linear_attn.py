@@ -1063,8 +1063,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # The FlashInfer, Triton/FLA and SYCL prefills emit mid-prefill states,
         # so a prefix-cache checkpoint needs no split prefill. SYCL writes them
         # straight into the cache, without the exporter. AITER FlyDSL's fused
-        # prefill emits them too with an fp32 state; otherwise AITER FlyDSL
-        # runs the Triton/FLA prefill for steps that carry a checkpoint.
+        # prefill emits them too with an fp32 state; otherwise AITER FlyDSL,
+        # like CuteDSL, runs the Triton/FLA prefill for steps that carry a
+        # checkpoint.
         self._checkpoint_alignment: int | None = None
         if vllm_config.cache_config.enable_prefix_caching:
             if self.gdn_prefill_backend == "flashinfer":
@@ -1074,7 +1075,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # prefix-cache grid bounds the states emitted.
                 self.requires_grid_checkpoint_alignment = True
             elif (
-                self.gdn_prefill_backend in ("triton", "aiter_flydsl")
+                self.gdn_prefill_backend in ("triton", "aiter_flydsl", "cutedsl")
                 and current_platform.is_cuda_alike()
             ):
                 self._checkpoint_alignment = FLA_CHUNK_SIZE
@@ -3136,7 +3137,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         buffer, which the exporter moves into the checkpoint block together
         with the conv window. Returns the output and the rows' final states.
         """
-        assert self.gdn_prefill_backend in ("triton", "aiter_flydsl")
+        assert self.gdn_prefill_backend in ("triton", "aiter_flydsl", "cutedsl")
         checkpoint = attn_metadata.checkpoint
         assert checkpoint is not None
         assert attn_metadata.prefill_state_indices is not None
