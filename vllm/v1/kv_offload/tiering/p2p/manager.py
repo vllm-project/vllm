@@ -10,7 +10,8 @@ from __future__ import annotations
 import contextlib
 import time
 import uuid
-from collections.abc import Iterable, Sequence
+from collections import OrderedDict, defaultdict
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -91,6 +92,9 @@ _IDLE_REAP_HEADROOM = 8
 # repeat within the max of the previous wait expiring doubles the wait.
 # Expiry is by time alone: no successful transfer is required, so a peer
 # that is merely idle for the max starts over at an immediate reconnect.
+# Fetched keys whose source peer is remembered for a bad-block report.
+# ~100 B per entry; a key fetched longer ago is not reported.
+_MAX_FETCHED_KEYS = 65536
 _RECONNECT_MIN_BACKOFF_S = 1.0
 _RECONNECT_MAX_BACKOFF_S = 60.0
 
@@ -419,6 +423,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._init_region(init_data)
 
         self._sessions: dict[str, P2PSession] = {}
+        # key → peer_id it was last fetched from, oldest first.
+        self._fetched_from: OrderedDict[OffloadKey, str] = OrderedDict()
         # peer_id → (backoff, retry_at); see _schedule_reconnect_backoff.
         self._reconnect_backoff: dict[str, tuple[float, float]] = {}
         # peer_id → data-plane faults over this process's lifetime. Unlike
@@ -789,6 +795,11 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             session.ready,
         )
         self._load_job_to_req_id[job_id] = req_id
+        for key in keys:
+            self._fetched_from[key] = peer_id
+            self._fetched_from.move_to_end(key)
+        while len(self._fetched_from) > _MAX_FETCHED_KEYS:
+            self._fetched_from.popitem(last=False)
         session.request_blocks(job_id, kv_request_id, keys, block_ids)
         if request is not None and not source.do_probe:
             request.pd_fetch_submitted = True
@@ -902,6 +913,19 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         for session in (*self._reaped_sessions, *self._sessions.values()):
             session.report_demand(parent)
         self._reaped_sessions.clear()
+
+    @override
+    def discard(self, keys: Collection[OffloadKey]) -> None:
+        """Report bad keys to the peers they were fetched from."""
+        by_peer: defaultdict[str, list[OffloadKey]] = defaultdict(list)
+        for key in keys:
+            peer_id = self._fetched_from.pop(key, None)
+            if peer_id is not None:
+                by_peer[peer_id].append(key)
+        for peer_id, peer_keys in by_peer.items():
+            session = self._sessions.get(peer_id)
+            if session is not None:
+                session.report_bad_blocks(peer_keys)
 
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> None:

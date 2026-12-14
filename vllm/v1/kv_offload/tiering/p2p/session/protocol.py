@@ -49,6 +49,17 @@ Abort Flow (timeout path)
 3. Client receives AbortAckMsg and reports the load job as failed.
 4. If AbortAckMsg itself times out, the client fails the job anyway.
 
+Bad Block Flow (KV checksum mismatch)
+-------------------------------------
+
+1. A consumer that finds blocks it fetched from a peer bad (its KV
+   checksums do not match) sends DropChunksMsg with their keys to that
+   peer. No reply: a lost message only means the next consumer fails its
+   load the same way and reports again.
+2. The server drops the keys it served to this peer recently from its own
+   tiers, and ignores the rest, so a peer cannot evict arbitrary entries.
+   A server that predates this message ignores it as an unknown type.
+
 Message Format
 --------------
 
@@ -345,3 +356,29 @@ class AbortAckMsg:
         """Raise ValueError if any field has an invalid type or value."""
         _require(msg, AbortAckMsg.KV_REQUEST_ID, str)
         _require_non_neg_int(msg, AbortAckMsg.ROUND_SEQ)
+
+
+class DropChunksMsg:
+    """Client → Server: blocks fetched from the server failed verification.
+
+    Fields:
+        KEYS: List of block keys (OffloadKey bytes), at most MAX_KEYS.
+    """
+
+    TYPE = "drop_chunks"
+    KEYS = "keys"
+    # Bounds one message; a sender splits a longer report.
+    MAX_KEYS = 4096
+
+    @staticmethod
+    def validate(msg: dict) -> None:
+        """Raise ValueError if any field has an invalid type or value."""
+        _require_list(msg, DropChunksMsg.KEYS)
+        keys = msg[DropChunksMsg.KEYS]
+        if len(keys) > DropChunksMsg.MAX_KEYS:
+            raise ValueError(
+                f"keys: expected at most {DropChunksMsg.MAX_KEYS}, got {len(keys)}"
+            )
+        for key in keys:
+            if not isinstance(key, (bytes, bytearray)):
+                raise ValueError(f"keys: invalid key {key!r}")

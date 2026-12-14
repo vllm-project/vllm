@@ -13,6 +13,7 @@ import mmap
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from concurrent.futures import Future
 from types import SimpleNamespace
 
@@ -173,6 +174,7 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr._fetching = {}
     mgr._load_job_to_req_id = {}
     mgr._sessions = {}
+    mgr._fetched_from = OrderedDict()
     mgr._reaped_sessions = []
     mgr._reconnect_backoff = {}
     mgr._data_plane_faults = {}
@@ -697,6 +699,34 @@ class TestSubmitLoad:
         assert existing.requests == [(42, "req-42")]
         assert mgr._finished_jobs == []
         assert "req-42" not in mgr._failed_req_ids
+
+    @pytest.mark.parametrize(
+        "kv_params", [_remote_prefiller_kv_params, _remote_kv_source_kv_params]
+    )
+    def test_discard_reports_each_key_to_the_peer_it_came_from(self, kv_params):
+        """Bad keys go back to their source peer once; local-only keys don't."""
+        mgr = _make_manager()
+        peers = {}
+        for host in ["10.0.0.1", "10.0.0.2"]:
+            peers[host] = _FakeSession(peer_id=f"{host}:8000", connected=True)
+            mgr._sessions[f"{host}:8000"] = peers[host]
+        k1, k2, k3, local = (OffloadKey(b"k%d" % i) for i in range(4))
+        for job_id, host, keys in [(1, "10.0.0.1", [k1, k2]), (2, "10.0.0.2", [k3])]:
+            mgr.submit_load(
+                _job_metadata(
+                    job_id=job_id,
+                    keys=keys,
+                    kv_params=kv_params(
+                        remote_host=host, kv_request_id=f"req-{job_id}"
+                    ),
+                    req_id=f"req-{job_id}",
+                )
+            )
+
+        mgr.discard([k1, k3, local])
+        mgr.discard([k1])
+        assert peers["10.0.0.1"].bad_block_reports == [[k1]]
+        assert peers["10.0.0.2"].bad_block_reports == [[k3]]
 
     @pytest.mark.parametrize("symmetric", [False, True])
     @pytest.mark.parametrize("empty", [False, True])
@@ -1229,6 +1259,7 @@ class _FakeSession:
         self.notify_finishes: list[str] = []
         self.demand_reports: list[object] = []
         self._resolved_lookups: list[str] = []
+        self.bad_block_reports: list[list[OffloadKey]] = []
         self.last_activity_at: float = (
             last_activity_at if last_activity_at is not None else time.monotonic()
         )
@@ -1269,6 +1300,9 @@ class _FakeSession:
 
     def request_blocks(self, job_id, kv_request_id, keys, block_ids):
         self.requests.append((job_id, kv_request_id))
+
+    def report_bad_blocks(self, keys):
+        self.bad_block_reports.append(list(keys))
 
     def add_stored_blocks(self, kv_request_id, keys, block_ids, job_id):
         self.stores_added.append((kv_request_id, list(keys), block_ids, job_id))
