@@ -19,6 +19,7 @@ struct ExpansionLane<'a> {
     modality: Modality,
     marker_token_ids: &'a [u32],
     embed_token_id: u32,
+    embed_all_tokens: bool,
     placeholder_token: &'a str,
     replacements: VecDeque<&'a PromptReplacement>,
 }
@@ -33,6 +34,7 @@ impl<'a> ExpansionLane<'a> {
             modality: media.modality,
             marker_token_ids: &media.placeholder.marker_token_ids,
             embed_token_id: media.placeholder.embed_token_id,
+            embed_all_tokens: media.placeholder.embed_all_tokens,
             placeholder_token: &media.placeholder.token,
             replacements: media.replacements.iter().map(AsRef::as_ref).collect(),
         })
@@ -112,7 +114,10 @@ pub(super) fn expand_prompt_token_ids(
             let mut mask = Vec::with_capacity(range_len);
             mask.extend(std::iter::repeat_n(false, structural_prefix));
             mask.extend(
-                replacement.tokens.iter().map(|&token| token as u32 == lane.embed_token_id),
+                replacement
+                    .tokens
+                    .iter()
+                    .map(|&token| lane.embed_all_tokens || token as u32 == lane.embed_token_id),
             );
             WireTensor::from_bool(vec![range_len], mask).map_err(Error::Multimodal)?
         };
@@ -173,6 +178,7 @@ mod tests {
                 token: placeholder_token.to_string(),
                 marker_token_ids: vec![marker_token_id],
                 embed_token_id,
+                embed_all_tokens: false,
             },
             replacements,
             Vec::new(),
@@ -194,6 +200,7 @@ mod tests {
                 token: "<image-placeholder>".to_string(),
                 marker_token_ids: marker_token_ids.clone(),
                 embed_token_id: QWEN3_IMAGE_PAD_ID,
+                embed_all_tokens: false,
             },
             replacements: vec![replacement.into()],
             items: Vec::new(),
@@ -669,6 +676,7 @@ mod tests {
                 token: placeholder_token.to_string(),
                 marker_token_ids: vec![start, embed, end],
                 embed_token_id: embed,
+                embed_all_tokens: false,
             },
             replacements,
             Vec::new(),
