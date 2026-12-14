@@ -1617,18 +1617,26 @@ class Qwen2VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessingInfo])
         ):
             return super()._call_hf_processor(hf_data, hf_kwargs)
 
-        hf_data = {k: v for k, v in hf_data.items() if k != "images"}
-        processed = (
-            super()._call_hf_processor(hf_data, hf_kwargs)
-            if hf_data
-            else BatchFeature()
-        )
         image_processor = self.info.get_image_processor(**hf_kwargs)
         patch_size = image_processor.patch_size
         images_kwargs = self.info._merge_and_resolve_mm_processor_kwargs(hf_kwargs).get(
             "images_kwargs", {}
         )
         do_resize = images_kwargs.get("do_resize", image_processor.do_resize)
+        resample = images_kwargs.get("resample", image_processor.resample)
+        factor = patch_size * image_processor.merge_size
+        if resample != Image.Resampling.BICUBIC or (
+            not do_resize
+            and any(image.width % factor or image.height % factor for image in images)
+        ):
+            return super()._call_hf_processor(hf_data, hf_kwargs)
+
+        hf_data = {k: v for k, v in hf_data.items() if k != "images"}
+        processed = (
+            super()._call_hf_processor(hf_data, hf_kwargs)
+            if hf_data
+            else BatchFeature()
+        )
         image_grid_thw = []
         for image in images:
             size, _ = self.info._get_vision_info(
