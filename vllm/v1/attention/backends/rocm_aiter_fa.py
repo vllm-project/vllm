@@ -18,6 +18,9 @@ from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+from vllm.model_executor.warmup.rocm_aiter_unified_attn_warmup import (
+    AITER_UNIFIED_ATTENTION_WARMUP,
+)
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.math_utils import cdiv
@@ -647,6 +650,16 @@ class AiterFlashAttentionMetadataBuilder(
             sliding_window_configs.add(layer.impl.sliding_window)
             windowed.append(layer.impl.sliding_window[0] != -1)
             if vllm_config.kernel_config.enable_jit_warmup:
+                # The decodes forward() sends to AITER's unified_attention.
+                if not rocm_aiter_ops.is_shuffle_kv_cache_enabled() and (
+                    layer.impl.sliding_window[0] != -1
+                    or layer.impl.sinks is not None
+                    or layer.impl.head_size < 64
+                    or max_decode_query_len(vllm_config) > 1
+                ):
+                    AITER_UNIFIED_ATTENTION_WARMUP.register_warmup(
+                        layer=layer, vllm_config=vllm_config, prefills=False
+                    )
                 _AITER_FA_EXTEND_KERNEL.register_warmup(
                     dtype=self.model_config.dtype,
                     head_dim=layer.impl.head_size,
@@ -1299,6 +1312,50 @@ class AiterFlashAttentionImpl(AttentionImpl):
             layer._v_scale.expand(descale_shape),
         )
 
+    def attention_kv_views(
+        self, kv_cache: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The key and value caches as the attention kernels read them."""
+        return self._split_kv_cache(kv_cache, use_typed=True)
+
+    def causal_attention(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        max_seqlen_q: int,
+        seqused_k: torch.Tensor,
+        max_seqlen_k: int,
+        block_table: torch.Tensor,
+    ) -> None:
+        """AITER's causal unified attention over `attention_kv_views`."""
+        from aiter.ops.triton.unified_attention import unified_attention
+
+        k_descale, v_descale = self._get_kv_cache_descales(layer, seqused_k.shape[0])
+        unified_attention(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            out=output,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q,
+            seqused_k=seqused_k,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=self.scale,
+            causal=True,
+            alibi_slopes=self.alibi_slopes,
+            window_size=self.sliding_window,
+            block_table=block_table,
+            softcap=self.logits_soft_cap,
+            q_descale=None,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            sinks=self.sinks,
+        )
+
     def extend_for_sliding_window(
         self,
         attn_metadata: AiterFlashAttentionMetadata,
@@ -1727,7 +1784,6 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 or decode_max_query_len > 1
                 or self.sinks is not None
             ):
-                k_descale, v_descale = self._get_kv_cache_descales(layer, num_decodes)
                 assert not rocm_aiter_ops.is_shuffle_kv_cache_enabled(), (
                     "Shuffle KV cache layout is not supported with sliding "
                     "window, sinks, or speculative decoding (multi-token decode)."
@@ -1735,6 +1791,10 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 if not attn_metadata.causal:
                     from aiter.ops.triton.attention.mha_v3 import (
                         flash_attn_with_kvcache,
+                    )
+
+                    k_descale, v_descale = self._get_kv_cache_descales(
+                        layer, num_decodes
                     )
 
                     decode_query = query[:num_decode_tokens].reshape(
@@ -1768,29 +1828,17 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     # Non-uniform query lengths can appear in real serving
                     # traffic (e.g. mixed datasets). Fall back to varlen
                     # unified_attention instead of asserting.
-                    from aiter.ops.triton.unified_attention import (
-                        unified_attention,
-                    )
-
-                    unified_attention(
-                        q=query[:num_decode_tokens],
-                        k=key_cache,
-                        v=value_cache,
-                        out=output[:num_decode_tokens],
-                        cu_seqlens_q=attn_metadata.query_start_loc[: num_decodes + 1],
-                        max_seqlen_q=decode_max_query_len,
-                        seqused_k=attn_metadata.seq_lens[:num_decodes],
-                        max_seqlen_k=attn_metadata.max_seq_len,
-                        softmax_scale=self.scale,
-                        causal=True,
-                        alibi_slopes=self.alibi_slopes,
-                        window_size=self.sliding_window,
-                        block_table=attn_metadata.block_table[:num_decodes],
-                        softcap=self.logits_soft_cap,
-                        q_descale=None,
-                        k_descale=k_descale,
-                        v_descale=v_descale,
-                        sinks=self.sinks,
+                    self.causal_attention(
+                        layer,
+                        query[:num_decode_tokens],
+                        key_cache,
+                        value_cache,
+                        output[:num_decode_tokens],
+                        attn_metadata.query_start_loc[: num_decodes + 1],
+                        decode_max_query_len,
+                        attn_metadata.seq_lens[:num_decodes],
+                        attn_metadata.max_seq_len,
+                        attn_metadata.block_table[:num_decodes],
                     )
                 return
 
@@ -1803,34 +1851,21 @@ class AiterFlashAttentionImpl(AttentionImpl):
             use_unified_attention = self.head_size < _MIN_HEAD_SIZE_FOR_LL4MI
 
             if use_unified_attention:
-                k_descale, v_descale = self._get_kv_cache_descales(layer, num_decodes)
                 assert not rocm_aiter_ops.is_shuffle_kv_cache_enabled(), (
                     "unified_attention fallback with shuffle layout "
                     "is not supported yet."
                 )
-                from aiter.ops.triton.unified_attention import (
-                    unified_attention,
-                )
-
-                decode_cu_seqlens_q = attn_metadata.query_start_loc[: num_decodes + 1]
-                unified_attention(
-                    q=query[:num_decode_tokens],
-                    k=key_cache,
-                    v=value_cache,
-                    out=output[:num_decode_tokens],
-                    cu_seqlens_q=decode_cu_seqlens_q,
-                    max_seqlen_q=1,
-                    seqused_k=attn_metadata.seq_lens[:num_decodes],
-                    max_seqlen_k=attn_metadata.max_seq_len,
-                    softmax_scale=self.scale,
-                    causal=True,
-                    alibi_slopes=self.alibi_slopes,
-                    window_size=self.sliding_window,
-                    block_table=attn_metadata.block_table[:num_decodes],
-                    softcap=self.logits_soft_cap,
-                    q_descale=None,
-                    k_descale=k_descale,
-                    v_descale=v_descale,
+                self.causal_attention(
+                    layer,
+                    query[:num_decode_tokens],
+                    key_cache,
+                    value_cache,
+                    output[:num_decode_tokens],
+                    attn_metadata.query_start_loc[: num_decodes + 1],
+                    1,
+                    attn_metadata.seq_lens[:num_decodes],
+                    attn_metadata.max_seq_len,
+                    attn_metadata.block_table[:num_decodes],
                 )
             elif rocm_aiter_ops.is_shuffle_kv_cache_enabled():
                 _, num_heads, head_size = query.shape
