@@ -716,4 +716,3 @@ def test_packed_attention_projection(rows, qkv_rows, gate_rows):
     ):
         expected = (x.double() @ weight.double().T).to(x.dtype)
         torch.testing.assert_close(actual, expected, rtol=0.008, atol=1e-5)
-
