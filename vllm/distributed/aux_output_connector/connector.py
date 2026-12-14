@@ -162,15 +162,10 @@ def _cpu_tier_tokens(
             return 0
         num_cpu_blocks = extra.get("num_cpu_blocks")
         if num_cpu_blocks is None:
-            if kv_cache_config.num_blocks <= 0 or not kv_cache_config.kv_cache_tensors:
-                return 0
             from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (  # noqa: E501
                 DEFAULT_CPU_CAPACITY_BYTES,
             )
-            from vllm.v1.simple_kv_offload.sizing import (
-                gpu_total_bytes,
-                num_offload_blocks,
-            )
+            from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
 
             per_rank = (
                 int(extra["cpu_bytes_to_use_per_rank"])
@@ -180,11 +175,7 @@ def _cpu_tier_tokens(
             )
             if per_rank <= 0:
                 return 0
-            num_cpu_blocks = num_offload_blocks(
-                kv_cache_config,
-                per_rank,
-                gpu_total_bytes(kv_cache_config) // kv_cache_config.num_blocks,
-            )
+            num_cpu_blocks = num_offload_blocks(kv_cache_config, per_rank)
         elif type(num_cpu_blocks) is not int or num_cpu_blocks <= 0:
             return 0
         return num_cpu_blocks * block_size

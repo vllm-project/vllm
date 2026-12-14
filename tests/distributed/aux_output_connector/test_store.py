@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm.config import KVTransferConfig
 from vllm.distributed.aux_output_connector import connector as connector_module
 from vllm.distributed.aux_output_connector import store as store_module
@@ -2156,8 +2157,9 @@ def _offload_test_configs(
             max_model_len=1024,
         ),
         kv_events_config=None,
+        attention_config=SimpleNamespace(hisparse_config=None),
     )
-    return vllm_config, kv_cache_config
+    return vllm_config, as_single_stage(kv_cache_config)
 
 
 @pytest.mark.parametrize(
