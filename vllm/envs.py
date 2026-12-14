@@ -1452,7 +1452,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the FP8 combine, so not where the ROCm AITER custom reduce-scatter runs
     # (see VLLM_MOE_AG_RS_FP8_COMBINE). Needs an AITER whose _fused_moe_impl
     # takes _stage2_override and, for the layer's shapes, a two-stage AITER MoE
-    # config (AITER raises for a one-stage one).
+    # config (AITER raises for a one-stage one). The MoE of a DSpark/MTP draft
+    # model is left out only if it is not a4w4 (#72389); otherwise it is
+    # rearranged and overlapped too.
     "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS": lambda: int(
         env_with_choices(
             "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS", "0", ["0", "2", "4"]
