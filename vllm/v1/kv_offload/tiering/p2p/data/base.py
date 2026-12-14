@@ -28,6 +28,12 @@ The local node exposes a contiguous block region:
 
     Each block is block_len bytes.
 
+A node may also expose extra regions (e.g. the HiSparse host pool) whose
+rows are split into pieces at fixed strides. Their rows continue the block
+index space after the contiguous region's blocks, so an index names a row
+of any region; a row moves as its pieces, in order. Peers must agree on
+each extra region's piece sizes (checked during the handshake).
+
 Remote peers expose the same layout. write_blocks() copies local
 blocks to a remote peer's block region by index:
 
@@ -113,6 +119,10 @@ from collections.abc import Iterable, Sequence
 from concurrent.futures import Future
 from typing import Literal, NamedTuple
 
+import numpy as np
+
+from vllm.v1.kv_offload.region import KVRegion
+
 CancelMode = Literal["immediate", "wait"]
 
 
@@ -133,6 +143,73 @@ class PollResult(NamedTuple):
     peer_fault: str | None = None
 
 
+class RegionLayout(NamedTuple):
+    """Wire description of an extra region: ``num_rows`` rows, each the
+    concatenation of one piece per segment; segment ``s``'s piece of row
+    ``r`` sits at ``segments[s][0] + r * segments[s][1]`` and spans
+    ``segments[s][2]`` bytes."""
+
+    num_rows: int
+    segments: list[tuple[int, int, int]]
+
+    @classmethod
+    def of(cls, region: KVRegion) -> RegionLayout:
+        return cls(
+            region.num_rows,
+            [
+                (region.base_addr + seg.offset, seg.stride, seg.nbytes)
+                for seg in region.segments
+            ],
+        )
+
+    @property
+    def piece_nbytes(self) -> tuple[int, ...]:
+        return tuple(nbytes for _, _, nbytes in self.segments)
+
+
+class RowDescriptors:
+    """Maps rows of the block index space to their pieces' descriptors: row
+    ``i``'s pieces are descriptors ``start[i] .. start[i + 1] - 1``."""
+
+    def __init__(
+        self,
+        base_addr: int,
+        num_blocks: int,
+        block_len: int,
+        extra_regions: Sequence[RegionLayout],
+    ) -> None:
+        self.descs: list[tuple[int, int]] = [
+            (base_addr + i * block_len, block_len) for i in range(num_blocks)
+        ]
+        counts = [1] * num_blocks
+        regions = [0] * num_blocks
+        for index, layout in enumerate(extra_regions, start=1):
+            for row in range(layout.num_rows):
+                self.descs.extend(
+                    (addr + row * stride, nbytes)
+                    for addr, stride, nbytes in layout.segments
+                )
+            counts += [len(layout.segments)] * layout.num_rows
+            regions += [index] * layout.num_rows
+        self.contiguous = not extra_regions
+        self.start = np.zeros(len(counts) + 1, dtype=np.int64)
+        np.cumsum(counts, out=self.start[1:])
+        self.region = np.asarray(regions, dtype=np.int32)
+
+    @property
+    def num_rows(self) -> int:
+        return len(self.region)
+
+    def expand(self, rows: np.ndarray) -> np.ndarray:
+        """Descriptor indexes of ``rows``' pieces, row by row."""
+        if self.contiguous:
+            return rows.astype(np.int32, copy=False)
+        starts = self.start[rows]
+        counts = self.start[rows + 1] - starts
+        offsets = np.repeat(starts - np.cumsum(counts) + counts, counts)
+        return (offsets + np.arange(counts.sum())).astype(np.int32)
+
+
 class DataTransport(ABC):
     """Abstract data-plane transport for RDMA-style block transfers.
 
@@ -145,15 +222,28 @@ class DataTransport(ABC):
         config_fields: Dict of model config values used to compute the
                        compatibility fingerprint. None → empty fingerprint
                        (compatible with any peer).
+        extra_regions: Regions of split rows that continue the block
+                       index space after the view's blocks.
     """
 
-    def __init__(self, view: memoryview, config_fields: dict | None = None) -> None:
+    def __init__(
+        self,
+        view: memoryview,
+        config_fields: dict | None = None,
+        extra_regions: Sequence[KVRegion] = (),
+    ) -> None:
         assert view.shape is not None
         self._view = view
         self._base_addr = ctypes.addressof(ctypes.c_char.from_buffer(view))
         self._num_blocks = view.shape[0]
         self._block_len = view.shape[1]
         self._config_fingerprint = self._compute_fingerprint(config_fields)
+        self._extra_regions = tuple(extra_regions)
+
+    @property
+    def extra_region_layouts(self) -> list[RegionLayout]:
+        """Wire description of the extra regions, for the handshake."""
+        return [RegionLayout.of(region) for region in self._extra_regions]
 
     @property
     def base_addr(self) -> int:
@@ -203,6 +293,7 @@ class DataTransport(ABC):
         base_addr: int,
         num_blocks: int,
         block_len: int,
+        extra_regions: Sequence[RegionLayout] = (),
     ) -> None:
         """Register a remote peer for block transfers.
 
@@ -214,6 +305,11 @@ class DataTransport(ABC):
             base_addr: Base address of the peer's block memory region.
             num_blocks: Number of blocks in the peer's region.
             block_len: Size of each block (must match local block_len).
+            extra_regions: The peer's extra regions, whose piece sizes must
+                match the local ones.
+
+        Raises:
+            ValueError: If the peer's extra regions' piece sizes differ.
 
         """
         ...
@@ -225,6 +321,7 @@ class DataTransport(ABC):
         base_addr: int,
         num_blocks: int,
         block_len: int,
+        extra_regions: Sequence[RegionLayout] = (),
     ) -> Future[None]:
         """Register a remote peer without blocking the caller.
 
@@ -244,6 +341,7 @@ class DataTransport(ABC):
             base_addr: Base address of the peer's block memory region.
             num_blocks: Number of blocks in the peer's region.
             block_len: Size of each block (must match local block_len).
+            extra_regions: The peer's extra regions (see add_remote_peer).
 
         Returns:
             A future resolving to None on success. A failed future means
@@ -258,6 +356,7 @@ class DataTransport(ABC):
                 base_addr=base_addr,
                 num_blocks=num_blocks,
                 block_len=block_len,
+                extra_regions=extra_regions,
             )
         except Exception as exc:
             future.set_exception(exc)
@@ -303,7 +402,9 @@ class DataTransport(ABC):
             peer_id: Target peer (must be registered via add_remote_peer).
             local_idxs: Indexes of local blocks to read from.
             remote_idxs: Indexes of remote blocks to write to.
-                         Must be same length as local_idxs.
+                         Must be same length as local_idxs, and each
+                         remote row must be in the same region as its
+                         local row.
 
         Returns:
             A unique transfer_id (int) to track this transfer, or

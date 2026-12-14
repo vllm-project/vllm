@@ -223,6 +223,7 @@ def _init_offloading_spec() -> SimpleNamespace:
         config=SimpleNamespace(parallel=SimpleNamespace(data_parallel_index=0)),
         async_init=False,
         blocks_per_chunk=1,
+        extra_kv_regions=(),
     )
 
 
@@ -1827,6 +1828,7 @@ class _FakeData:
         self.base_addr = 0x1000
         self.num_blocks = 16
         self.config_fingerprint = ""
+        self.extra_region_layouts: list = []
         self._remote_peers: dict[str, dict] = {}
         self._inflight_done: list[int] = []
         self._next_id = 0
@@ -1835,7 +1837,13 @@ class _FakeData:
         return f"meta-{self._local_id}".encode()
 
     def add_remote_peer(
-        self, peer_id, agent_metadata, base_addr, num_blocks, block_len
+        self,
+        peer_id,
+        agent_metadata,
+        base_addr,
+        num_blocks,
+        block_len,
+        extra_regions=(),
     ) -> None:
         self._remote_peers[peer_id] = {
             "agent_metadata": agent_metadata,
@@ -1845,7 +1853,13 @@ class _FakeData:
         }
 
     def add_remote_peer_async(
-        self, peer_id, agent_metadata, base_addr, num_blocks, block_len
+        self,
+        peer_id,
+        agent_metadata,
+        base_addr,
+        num_blocks,
+        block_len,
+        extra_regions=(),
     ):
         future: Future[None] = Future()
         self.add_remote_peer(peer_id, agent_metadata, base_addr, num_blocks, block_len)
@@ -2352,6 +2366,7 @@ class TestAcceptNewPeers:
             base_addr = 0x1000
             num_blocks = 16
             config_fingerprint = ""
+            extra_region_layouts: list = []
 
             def get_agent_metadata(self):
                 return b"meta"
@@ -2845,6 +2860,7 @@ class TestBindHostPortDefaults:
         spec = SimpleNamespace(
             async_init=False,
             blocks_per_chunk=1,
+            extra_kv_regions=(),
             config=SimpleNamespace(
                 parallel=SimpleNamespace(data_parallel_index=dp_index)
             ),
