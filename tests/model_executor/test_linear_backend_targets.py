@@ -485,12 +485,17 @@ def test_drafter_fused_layers_match_by_the_model_class_shards(use_config, monkey
 
     from vllm.model_executor.model_loader import utils as loader_utils
     from vllm.model_executor.models import expert_substitution
+    from vllm.model_executor.models import utils as model_utils
 
     # Only the construction itself is under test.
     monkeypatch.setattr(
         loader_utils, "set_current_vllm_config", lambda *a, **k: nullcontext()
     )
     monkeypatch.setattr(loader_utils, "record_metadata_for_reloading", lambda m: None)
+    monkeypatch.setattr(
+        model_utils, "build_target_embed_for_drafter", lambda *a, **k: None
+    )
+    monkeypatch.setattr(loader_utils, "maybe_offload_embeddings", lambda *a: None)
     monkeypatch.setattr(
         expert_substitution, "as_expert_substitution_model", lambda cls, c: cls
     )
